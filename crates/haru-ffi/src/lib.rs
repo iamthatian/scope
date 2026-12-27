@@ -176,3 +176,51 @@ mod tests {
         }
     }
 }
+
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn haru_envelope(
+    seal: bool,
+    domain: String,
+    purpose: String,
+    library: Vec<u8>,
+    epoch: u64,
+    name: String,
+    key: Vec<u8>,
+    bytes: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let key = zeroize::Zeroizing::new(key);
+    let bytes = zeroize::Zeroizing::new(bytes);
+    let scope = haru_crypto::Scope {
+        domain: &domain,
+        purpose: &purpose,
+        library: &library,
+        epoch,
+        name: &name,
+    };
+    if seal {
+        scope.seal(&key, &bytes)
+    } else {
+        scope.open(&key, &bytes)
+    }
+}
+#[uniffi::export]
+pub fn haru_policy(current: String, previous: String, write: bool) -> bool {
+    haru_crypto::policy::check(&current, &previous, write)
+}
+
+#[uniffi::export]
+pub fn haru_register_index(path: String, key: Vec<u8>) -> bool {
+    haru_core::Store::register_index(path, key)
+}
+
+#[uniffi::export]
+pub fn haru_advance_policy(
+    current: String,
+    rotate: bool,
+    removed: bool,
+    verified: bool,
+    close: bool,
+) -> Option<String> {
+    haru_crypto::policy::advance(&current, rotate, removed, verified, close)
+}

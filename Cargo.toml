@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/haru-api", "crates/haru-cli", "crates/haru-mcp", "crates/haru-model", "crates/haru-storage", "crates/haru-core", "crates/haru-ffi", "crates/haru-replica"]
+members = ["crates/haru-crypto", "crates/haru-api", "crates/haru-cli", "crates/haru-mcp", "crates/haru-model", "crates/haru-storage", "crates/haru-core", "crates/haru-ffi", "crates/haru-replica"]
 resolver = "2"
 
 [workspace.package]

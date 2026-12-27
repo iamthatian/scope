@@ -19,7 +19,7 @@ struct ProtectionControls<Record: Entity>: View {
       if state.available {
         Label(library.ready ? "Encrypted on this device" : "Key saved on this device",
               systemImage: "lock.fill")
-        Text("Save this device’s recovery key in a password manager. Only sync keys are shared through iCloud Keychain. Exports remain readable.")
+        Text("Save this device’s recovery key in a password manager. The initial sync key uses iCloud Keychain. Keep encrypted backups and their recovery key separately. JSON exports are readable.")
           .font(.caption)
         if state.revealed.isEmpty {
           Button("Show recovery key…") { reveal() }

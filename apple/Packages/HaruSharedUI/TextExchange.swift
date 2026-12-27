@@ -34,8 +34,12 @@ struct TextExchange<Record: Entity>: View {
                       ? "Editing draft" : "Review draft " + String(file.lastPathComponent.prefix(6))
                   ) {
                     do {
-                      let draft = try TextCapture.read([file])[0]
-                      state.capture = TextCapture(body: draft.body)
+                      if file.pathExtension == "draft" {
+                        guard let inbox = ShareInbox(app: w.kind.rawValue) else { throw CocoaError(.fileReadNoPermission) }
+                        state.capture = TextCapture(body: try inbox.read(file))
+                      } else {
+                        state.capture = TextCapture(body: try TextCapture.read([file])[0].body)
+                      }
                       state.shared = file
                     } catch { state.message = error.localizedDescription }
                   }.disabled(

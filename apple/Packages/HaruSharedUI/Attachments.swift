@@ -119,9 +119,7 @@ struct AttachmentTools<Record: Entity>: View {
   func preview(_ key: String, name: String) {
     do {
       let data = try library.file(key, for: row.id)
-      let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-      try FileManager.default.createDirectory(
-        at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      let folder = try MediaStaging.make()
       state.clean()
       state.directory = folder
       let safe = String(name.prefix(70)).replacingOccurrences(of: "/", with: "_")

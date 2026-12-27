@@ -8,8 +8,37 @@ use haru_model::{
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::Value;
 
+// Registration is restricted to the signed host, outside JSON and automation.
+static INDEX: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, zeroize::Zeroizing<Vec<u8>>>>,
+> = std::sync::OnceLock::new();
+impl Store {
+    pub fn register_index(path: String, key: Vec<u8>) -> bool {
+        let key = zeroize::Zeroizing::new(key);
+        if key.len() != 32 || !path.ends_with("/entities.sqlite") {
+            return false;
+        }
+        let Ok(mut entries) = INDEX.get_or_init(Default::default).lock() else {
+            return false;
+        };
+        if let Some(old) = entries.get(&path) {
+            return old == &key;
+        }
+        entries.insert(path, key);
+        true
+    }
+}
 fn cache(path: &str) -> Result<Connection> {
-    let db = Connection::open(path)?;
+    let key = INDEX
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| "Index unavailable")?
+        .get(path)
+        .cloned();
+    let db = match key {
+        Some(key) => crate::cipher::protected_cache(path, &key)?,
+        None => Connection::open(path)?,
+    };
     db.busy_timeout(std::time::Duration::from_millis(100))?;
     db.execute_batch("PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS backlinks(owner TEXT,entity TEXT,link TEXT PRIMARY KEY,target_domain TEXT,target_id TEXT,relation TEXT);
@@ -97,5 +126,36 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[cfg(test)]
+mod privacy {
+    #[test]
+    fn encrypt_existing_index() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("entities.sqlite");
+        let p = path.to_str().unwrap();
+        super::cache(p)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO backlinks VALUES('Tasks','test','unique','Notes','peer','related')",
+            )
+            .unwrap();
+        assert!(super::Store::register_index(p.to_string(), vec![7; 32]));
+        let db = super::cache(p).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM backlinks", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(!std::fs::read(&path)
+            .unwrap()
+            .starts_with(b"SQLite format 3"));
+        assert!(!super::Store::register_index(p.to_string(), vec![8; 32]));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -261,3 +261,104 @@ private extension Data {
   var hex: String { map { String(format: "%02x", $0) }.joined() }
 }
 #endif
+
+extension LibraryProtection {
+  static let v3 = Data("HARU-SEALED-3".utf8)
+  func scoped(_ purpose: String) -> Data {
+    derive("v3/" + purpose).withUnsafeBytes { Data($0) }
+  }
+  func envelope(_ seal: Bool, _ bytes: Data, purpose: String, name: String,
+                library: Data? = nil, epoch: UInt64 = 1, key: Data? = nil) throws -> Data {
+    guard let result = haruEnvelope(seal: seal, domain: domain.rawValue, purpose: purpose,
+      library: library ?? identifier, epoch: epoch, name: name, key: key ?? scoped(purpose),
+      bytes: bytes) else {
+      throw Failure("Unsupported or damaged encrypted data, or a different recovery key.")
+    }
+    return result
+  }
+  // The bootstrap key is the only group credential published automatically.
+  // Never publish rotated keys through the synchronizable Keychain.
+  func bootstrap(_ id: Data? = nil) throws -> Data {
+    if let id {
+      guard let bytes = try Self.read(cloudQuery(id)), bytes.count == 32,
+            Data(SHA256.hash(data: bytes)) == id else {
+        throw Failure("Waiting for the original sync key in iCloud Keychain.")
+      }
+      return bytes
+    }
+    try publish()
+    return cloudBytes
+  }
+}
+
+extension LibraryProtection {
+  private func pinQuery(_ account: String) -> [String: Any] {
+    var query = Self.query(domain, Data(SHA256.hash(data: Data(account.utf8) + identifier)))
+    query[kSecAttrService as String] = "dev.ianpark.haru.pin." + domain.rawValue
+    return query
+  }
+  func pinned(_ account: String) throws -> SecurityManifest.Pin? {
+    try Self.read(pinQuery(account)).map {
+      try JSONDecoder().decode(SecurityManifest.Pin.self, from: $0)
+    }
+  }
+  func pin(_ session: SecuritySession) throws {
+    let account = session.manifest.account
+    try Self.cache.lock.withLock {
+      let old = try pinned(account)
+      try session.manifest.validate(old, digest: session.pin.digest, write: false)
+      guard old?.digest != session.pin.digest else { return }
+      let data = try JSONEncoder().encode(session.pin)
+      let query = pinQuery(account)
+      if old == nil { try Self.save(data, query: query) }
+      else {
+        guard SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecSuccess
+          else { throw Failure("Unable to persist sync security policy.") }
+      }
+    }
+  }
+}
+
+extension LibraryProtection {
+  private var authorityQuery: [String: Any] {
+    var query = Self.query(domain, identifier)
+    query[kSecAttrService as String] = "dev.ianpark.haru.authority." + domain.rawValue
+    return query
+  }
+  func saveAuthority(_ owner: LibraryProtection) throws {
+    guard domain == owner.domain else { throw CocoaError(.fileWriteNoPermission) }
+    try Self.save(owner.secret.withUnsafeBytes { Data($0) }, query: authorityQuery)
+  }
+  func authority() throws -> Self {
+    guard let bytes = try Self.read(authorityQuery) else { return self }
+    return try Self(domain, raw: bytes)
+  }
+}
+
+extension LibraryProtection {
+  private static let indexLock = NSLock()
+  private static let registered = Keys()
+  static func protectIndex(_ path: String) throws {
+    let id = Data(SHA256.hash(data: Data(path.utf8)))
+    try indexLock.withLock {
+      if registered.published.contains(id) { return }
+      var query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecUseDataProtectionKeychain as String: true,
+        kSecAttrAccount as String: "backlinks",
+        kSecAttrService as String: "dev.ianpark.haru.index.v1"
+      ]
+      #if HARU_APP_GROUPS
+      query[kSecAttrAccessGroup as String] = "group.haru.integration"
+      #endif
+      if try read(query) == nil {
+        let bytes = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        do { try save(bytes, query: query) }
+        catch { guard try read(query) != nil else { throw error } }
+      }
+      guard let bytes = try read(query), haruRegisterIndex(path: path, key: bytes)
+      else { throw Failure("Unable to protect the backlink index.") }
+      registered.published.insert(id)
+    }
+  }
+}
