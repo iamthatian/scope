@@ -200,6 +200,11 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
             }
             Ok(json!({"name":token}))
         }
+        Command::ImportTickTick(q) => {
+            let count=store.import_ticktick(&q.body,&q.parse_zone,v["now"].as_f64().ok_or("Missing time")?)?;
+            refresh(store);
+            Ok(json!({"changed":true,"name":count.to_string()}))
+        }
         Command::CreateTasks(_) => {
             let rows: Vec<Value> = serde_json::from_str(field(v, "data")?)?;
             let token = creation_inverse(&rows)?;
@@ -328,6 +333,10 @@ pub(crate) fn pure(command: &Command, v: &Value) -> Option<Result<Value>> {
         Command::Input(q) => Domain::parse(field(v,"domain").unwrap_or(""))
             .and_then(|domain|haru_input::analyze(domain,q,chrono::Utc::now())),
         Command::CapturePlan(q) => crate::capture::plan(&q.body, q.zone.as_deref().unwrap_or("UTC")),
+        Command::SpokenTasks(q) => Ok(json!(haru_model::productivity::extract(&q.body))),
+        Command::FocusPhases(q) => haru_model::productivity::phases(q.start,q.minutes.into()).map(Value::Array),
+        Command::Tracking(q) => haru_model::productivity::tracking(v["rows"].as_array()?.as_slice(),&q.today),
+        Command::TickTick(q) => haru_model::ticktick::parse(&q.body,&q.zone),
         Command::CaptureTitles(q) => Ok(json!(tasks::capture_titles(&q.body))),
         Command::Outline(q) => Ok(writing::outline(&q.body)),
         Command::Schedule(_) => tasks::plan(v),

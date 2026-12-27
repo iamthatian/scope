@@ -1,10 +1,12 @@
 #if TASKS
   import EventKit
   import SwiftUI
+  private typealias CalendarPanelState<T> = SwiftUI.State<T>
 
   struct CalendarPanel: View {
     @ObservedObject var w: TaskList
     @ObservedObject var calendar: AppleCalendar
+    @CalendarPanelState private var taskBlocksOnly = false
     @Environment(\.scenePhase) private var phase
     #if os(iOS)
       private let touchSize: CGFloat = 44
@@ -20,7 +22,8 @@
             calendar.disconnect()
             calendar.visible = false
           } label: {
-            Image(systemName: "xmark").frame(minWidth: touchSize, minHeight: touchSize).contentShape(Rectangle())
+            Image(systemName: "xmark").frame(minWidth: touchSize, minHeight: touchSize)
+              .contentShape(Rectangle())
           }.accessibilityLabel("Close calendar")
         }
         if let error = calendar.error { Text(error).font(.caption).foregroundStyle(.red) }
@@ -33,18 +36,37 @@
             Button {
               shift(-1)
             } label: {
-              Image(systemName: "chevron.left").frame(minWidth: touchSize, minHeight: touchSize).contentShape(Rectangle())
+              Image(systemName: "chevron.left").frame(minWidth: touchSize, minHeight: touchSize)
+                .contentShape(Rectangle())
             }.accessibilityLabel("Previous")
             DatePicker("Date", selection: $calendar.date, displayedComponents: .date).labelsHidden()
             Button {
               shift(1)
             } label: {
-              Image(systemName: "chevron.right").frame(minWidth: touchSize, minHeight: touchSize).contentShape(Rectangle())
+              Image(systemName: "chevron.right").frame(minWidth: touchSize, minHeight: touchSize)
+                .contentShape(Rectangle())
             }.accessibilityLabel("Next")
             Spacer()
             Button("Today") { calendar.date = Date() }
           }
           if calendar.span != .day { calendarGrid }
+          Toggle("Only show task blocks", isOn: $taskBlocksOnly)
+          DisclosureGroup("Unscheduled tasks") {
+            let scheduled = Set(calendar.events.compactMap(\.task))
+            let unscheduled = w.visible.filter { row in
+              row.planned == nil && row.completed == nil && row.canceled == nil && !row.trashed
+                && !scheduled.contains(row.id)
+            }
+            if unscheduled.isEmpty { Text("No unscheduled tasks in this view").font(.caption) }
+            ScrollView(.horizontal) {
+              LazyHStack {
+                ForEach(unscheduled) { row in
+                  Button(row.name) { calendar.prepare(row, day: calendar.date) }
+                    .buttonStyle(.bordered).draggable(row.id.uuidString)
+                }
+              }
+            }.frame(height: 46)
+          }
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
               if !calendar.reviews.isEmpty {
@@ -123,7 +145,12 @@
       let end = Calendar.current.dateInterval(of: .day, for: day)?.end ?? day
       return VStack(alignment: .leading, spacing: 8) {
         Text(day, format: .dateTime.weekday().month().day()).font(.headline)
-        ForEach(calendar.events.filter { $0.start < end && ($0.end > day || $0.start >= day) }) {
+        ForEach(
+          calendar.events.filter {
+            (!taskBlocksOnly || $0.task != nil) && $0.start < end
+              && ($0.end > day || $0.start >= day)
+          }
+        ) {
           event in
           VStack(alignment: .leading) {
             if event.allDay {
@@ -138,6 +165,9 @@
               Button(event.title) {
                 w.receive(URL(string: "haru-tasks://task/" + task.id.uuidString)!)
               }.buttonStyle(.plain).foregroundStyle(.tint)
+              if !event.allDay {
+                BlockLength(calendar: calendar, event: event, task: task).id(event.end)
+              }
               if !calendar.reviews.contains(where: { $0.id == event.identifier }) {
                 Button("Track edits on this device") { calendar.adopt(event, task: task) }.font(
                   .caption)
@@ -241,6 +271,39 @@
           Button("Unlink block") { calendar.unlink(review) }
         }
       }.font(.callout)
+    }
+  }
+
+  private struct BlockLength: View {
+    @ObservedObject var calendar: AppleCalendar
+    let event: AppleCalendar.Appointment
+    let task: Todo
+    @CalendarPanelState private var proposed: Int?
+    var minutes: Int { Int(event.end.timeIntervalSince(event.start) / 60) }
+    var body: some View {
+      VStack(alignment: .leading) {
+        HStack {
+          Stepper(
+            "\(proposed ?? minutes) min",
+            value: Binding(
+              get: { proposed ?? minutes }, set: { proposed = $0 }), in: 1...1440, step: 5)
+          if let proposed {
+            Button("Apply") {
+              calendar.resize(event, task: task, minutes: proposed)
+              self.proposed = nil
+            }
+            Button("Cancel") { self.proposed = nil }
+          }
+        }
+        Capsule().fill(.secondary.opacity(0.5)).frame(width: 44, height: 4)
+          .frame(maxWidth: .infinity, minHeight: 26).contentShape(Rectangle())
+          .gesture(
+            DragGesture(minimumDistance: 6).onChanged { drag in
+              proposed = max(
+                1, min(1440, minutes + Int((drag.translation.height / 6).rounded()) * 5))
+            }
+          ).accessibilityHidden(true)
+      }
     }
   }
 

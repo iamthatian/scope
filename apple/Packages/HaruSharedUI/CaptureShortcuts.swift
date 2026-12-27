@@ -25,6 +25,12 @@ struct SaveCaptureIntent: AppIntent {
 }
 struct CaptureShortcuts: AppShortcutsProvider {
   static var appShortcuts: [AppShortcut] {
+    #if TASKS
+      AppShortcut(intent: AddHaruTask(), phrases: ["Add a task in \(.applicationName)"],
+                  shortTitle: "Add Task", systemImageName: "checkmark.circle")
+      AppShortcut(intent: EmailToTask(), phrases: ["Create a task from email in \(.applicationName)"],
+                  shortTitle: "Email to Task", systemImageName: "envelope")
+    #endif
     AppShortcut(
       intent: OpenCaptureIntent(), phrases: ["Capture in \(.applicationName)"],
       shortTitle: "Quick Capture", systemImageName: "square.and.pencil")
@@ -46,3 +52,40 @@ extension View {
     ) { _ in consume() }
   }
 }
+
+#if TASKS
+private enum IntentIssue: LocalizedError {
+  case unlock, invalid
+  var errorDescription: String? {
+    switch self {
+    case .unlock: "Open and unlock Haru Tasks first."
+    case .invalid: "Enter a task title."
+    }
+  }
+}
+struct AddHaruTask: AppIntent {
+  static var title: LocalizedStringResource = "Add Task"
+  static var authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
+  static var openAppWhenRun: Bool = true
+  @Parameter(title: "Task") var text: String
+  @MainActor func perform() throws -> some IntentResult {
+    guard !Privacy.shared.locked else { throw IntentIssue.unlock }
+    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw IntentIssue.invalid }
+    _ = try CaptureDraft(body:text, destination:.tasks, parse:true).commit(.tasks,catalog:Catalog(),as:Todo.self)
+    return .result()
+  }
+}
+struct EmailToTask: AppIntent {
+  static var title: LocalizedStringResource = "Create Task from Email"
+  static var authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
+  static var openAppWhenRun: Bool = true
+  @Parameter(title: "Subject") var subject: String
+  @Parameter(title: "Message") var message: String
+  @MainActor func perform() throws -> some IntentResult {
+    guard !Privacy.shared.locked else { throw IntentIssue.unlock }
+    guard !subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw IntentIssue.invalid }
+    _ = try TaskAccess.create([Todo(title:subject,body:message,revision:1)])
+    return .result()
+  }
+}
+#endif

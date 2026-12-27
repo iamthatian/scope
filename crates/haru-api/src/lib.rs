@@ -37,7 +37,7 @@ patch! {
     archived:bool, aliases:Vec<String>, properties:Vec<Map>, manualRank:u64, board:Map,
     date:DateInput, activities:Vec<String>, mood:String, place:String, favorite:bool,
     planned:DateInput, start:DateInput, priority:u8, duration:u32, parentID:String,
-    reminder:DateInput, placeAlert:Map, waiting:bool, someday:bool, todayRank:i64,
+    reminder:DateInput, alertMinutes:Vec<u32>, tracking:String, placeAlert:Map, waiting:bool, someday:bool, todayRank:i64,
     section:String, effort:u8, position:u64, milestone:bool, milestoneID:String,
     autoFinish:bool, dependencies:Vec<String>, recurrence:Map,
     name:String, removed:bool, filter:Map, planning:Map, sequential:bool,
@@ -176,7 +176,7 @@ impl Fields {
                 || (d != Domain::Journal && matches!(key, "title" | "pinned"))
                 || match d {
                     Domain::Journal => {
-                        matches!(key, "date" | "activities" | "place" | "mood" | "favorite")
+                        matches!(key, "date" | "tracking" | "activities" | "place" | "mood" | "favorite")
                     }
                     Domain::Notes => {
                         matches!(key, "archived" | "aliases" | "properties" | "manualRank" | "board")
@@ -374,6 +374,11 @@ commands! {
     Input "input" ALL Read true "Preview text with UTF-16 caret and optional candidates. No writes. Zone is an IANA name." {body:String,surface:input::Surface,caret:Option<u32>,marked:Option<bool>,zone:Option<String>,candidates:Option<Vec<input::Candidate>>,dismissed:Option<Vec<u32>>}
     CapturePreview "capturePreview" T Read false "Resolve a task against local projects and tags without writing. Pass an IANA time zone." {body:String,zone:String,dismissed:Option<Vec<u32>>}
     CaptureTask "captureTask" T Write false "Capture a single task with recognized metadata. Preview first. Dismiss by UTF-16 start offset." {body:String,zone:String,dismissed:Option<Vec<u32>>}
+    SpokenTasks "spokenTasks" T Read true "Split spoken actions for review." {body:String}
+    FocusPhases "focusPhases" T Read true "Plan four focus intervals and breaks." {start:f64,minutes:u32}
+    Tracking "tracking" ALL Read true "Review supplied check-ins and milestones on a local calendar day." {rows:Vec<Map>,today:String}
+    ImportTickTick "importTickTick" T Write false "Import a reviewed TickTick CSV as a single transaction." {body:String,parse_zone:String}
+    TickTick "tickTick" T Read true "Preview TickTick backup CSV without writing." {body:String,zone:String}
     CaptureTitles "captureTitles" T Read true "Parse task titles from pasted lines." {body:String}
     Outline "outline" ALL Read true "Build the document outline." {body:String}
     Schedule "schedule" T Read true "Plan supplied tasks using the native scheduling engine." {rows:Vec<Map>,scope:String,day_end:f64,sequential:Option<Vec<String>>,rule:Option<Map>,dates:Option<Map>,workflows:Option<Map>,deadline_ends:Option<Map>,sort:Option<String>,include_closed:Option<bool>}

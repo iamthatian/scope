@@ -16,6 +16,9 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
     let mut timeline = vec![];
     let mut dependencies = vec![];
     let mut focus = 0.;
+    let mut sessions = 0;
+    let mut longest = 0_f64;
+    let mut skipped = 0;
     let mut completions = 0;
     let scope = v["names"].as_array().map(|values| {
         values
@@ -37,10 +40,17 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
         for work in row["sessions"].as_array().into_iter().flatten() {
             let a = work["start"].as_f64().ok_or("Missing start")?.max(start);
             let b = work["end"].as_f64().ok_or("Missing end")?.min(end);
-            focus += (b - a).max(0.);
+            if b > a {
+                sessions += 1;
+                longest = longest.max(b - a);
+                focus += b - a;
+            }
         }
         let mut count = usize::from(within(&row["completed"]));
         for event in row["history"].as_array().into_iter().flatten() {
+            if event["skipped"] == true && within(&event["at"]) {
+                skipped += 1;
+            }
             if event["skipped"] == false
                 && within(&event["at"])
                 && event["at"].as_f64() != row["completed"].as_f64()
@@ -63,9 +73,7 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
         }
         let state = row["status"].as_str().unwrap_or_default().trim();
         board.entry(state.into()).or_default().push(id);
-        let deps: Vec<_> = dag.effective(row)
-            .filter(|d| !done.contains(d))
-            .collect();
+        let deps: Vec<_> = dag.effective(row).filter(|d| !done.contains(d)).collect();
         if let Some(at) = row["planned"]
             .as_f64()
             .or_else(|| row["start"].as_f64())
@@ -95,7 +103,7 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
             .total_cmp(&b["at"].as_f64().unwrap_or(f64::INFINITY))
     });
     Ok(
-        json!({"insights":insights(rows,v),"timeline":timeline,"board":board,"done":finished,"planned":upcoming,"dependencies":dependencies,"focus":focus,"count":completions}),
+        json!({"insights":insights(rows,v),"timeline":timeline,"board":board,"done":finished,"planned":upcoming,"dependencies":dependencies,"focus":focus,"count":completions,"sessionCount":sessions,"longest":longest,"skips":skipped}),
     )
 }
 #[test]

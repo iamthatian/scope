@@ -170,6 +170,7 @@ extension Storage {
     var reverse: [String:[UUID]]?
     var upcoming: [String: Date]?
     var places: [String:PlaceAlert] = [:]
+    var matrix: [[UUID]] = []
     var alerts: [String: [Date]] = [:]
     var reminders: [String: Date] = [:]
     var blocked: Set<UUID> = []
@@ -384,6 +385,9 @@ struct ProjectInsights:Decodable{
   let statusTime:[String:Double]
 }
 struct TaskReport: Decodable {
+  var sessionCount = 0
+  var longest = 0.0
+  var skips = 0
   var insights:[String:ProjectInsights]?
   struct Interval: Decodable, Identifiable {
     let id: UUID

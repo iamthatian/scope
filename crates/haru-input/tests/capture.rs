@@ -128,3 +128,20 @@ fn malformed_caret_and_dst_gap() {
         assert!(analyze(Tasks, &q, "2026-03-08T12:00:00Z".parse().unwrap()).is_err());
     }
 }
+#[test]
+fn interval_and_workday_capture() {
+    for (text, unit, n) in [
+        ("매일 읽기", "day", 1),
+        ("read every 3 months", "month", 3),
+        ("평일마다 읽기", "weekdays", 1),
+        ("read every weekday at 14:30", "weekdays", 1),
+    ] {
+        let p = plan(Tasks, json!({"body":text}));
+        let r = &p["fields"]["recurrence"];
+        assert_eq!(r["unit"], unit, "{p}");
+        assert_eq!(r["interval"], n);
+        if unit == "weekdays" {
+            assert_eq!(r["days"], 31);
+        }
+    }
+}
