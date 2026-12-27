@@ -414,7 +414,7 @@ pub fn restructure(
                     .flatten()
                     .filter_map(|d| ids.get(d.as_str()?))
                     .collect::<Vec<_>>());
-                for key in ["planned", "date", "reminder", "start", "recurrence"] {
+                for key in ["planned", "date", "reminder", "alertMinutes", "snoozedUntil", "start", "recurrence"] {
                     copy[key] = Value::Null;
                 }
                 copy["body"] = json!(crate::recurrence::reset(field(item, "body")?));

@@ -136,6 +136,24 @@ pub fn parse(
             continue;
         }
         let repeat = match w {
+            ["every", unit @ ("day" | "week" | "month" | "year"), ..] => {
+                Some((planned.unwrap_or(today), 2, *unit, 1))
+            }
+            ["every", count, unit @ ("days" | "weeks" | "months" | "years"), ..] => count
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=999).contains(n))
+                .map(|n| (planned.unwrap_or(today), 3, unit.trim_end_matches('s'), n)),
+            ["매일", ..] => Some((planned.unwrap_or(today), 1, "day", 1)),
+            ["매년", ..] => Some((planned.unwrap_or(today), 1, "year", 1)),
+            ["매달", ..] => Some((planned.unwrap_or(today), 1, "month", 1)),
+            ["every", "weekday", ..] | ["평일마다", ..] => {
+                let d = planned.unwrap_or(today);
+                let next = (0..3)
+                    .filter_map(|n| d.checked_add_days(Days::new(n)))
+                    .find(|day| day.weekday().num_days_from_monday() < 5);
+                next.map(|day| (day, if w[0] == "every" { 2 } else { 1 }, "weekdays", 1))
+            }
             ["every", "other", "week", ..] => Some((today, 3, "week", 2)),
             ["격주", ..] => Some((today, 1, "week", 2)),
             ["every" | "매주", day, ..] if weekday(day).is_some() => {
@@ -146,6 +164,8 @@ pub fn parse(
                     .and_then(|day| last(day, today))
                     .map(|d| (d, if w[0] == "last" { 5 } else { 3 }, "lastWeekday", 1))
             }
+            ["매주", ..] => Some((planned.unwrap_or(today), 1, "week", 1)),
+            ["매월", ..] => Some((planned.unwrap_or(today), 1, "month", 1)),
             _ => None,
         };
         if let Some((d, n, unit, interval)) = repeat {
@@ -156,7 +176,7 @@ pub fn parse(
             continue;
         }
         let at = match w {
-            ["at", h, ..] => clock(h).map(|t| (t, 2)),
+            ["at", h, ..] => clock(h).or_else(|| NaiveTime::parse_from_str(h, "%H:%M").ok()).map(|t| (t, 2)),
             ["오전" | "오후", h, ..] => {
                 let (hour, rest) = h.split_once('시').unwrap_or(("", ""));
                 let suffix = if w[0] == "오전" { "am" } else { "pm" };
@@ -213,7 +233,12 @@ pub fn parse(
         let at = stamp(day, t)?;
         fields["planned"] = json!(at);
         if let Some((unit, interval)) = rule {
-            fields["recurrence"] = json!({"unit":unit,"interval":interval,"zone":zone,"anchor":at,"cursor":at,"after":false,"reset":true,"index":0,"days":1<<day.weekday().num_days_from_monday()})
+            let mask = if unit == "weekdays" {
+                31
+            } else {
+                1 << day.weekday().num_days_from_monday()
+            };
+            fields["recurrence"] = json!({"unit":unit,"interval":interval,"zone":zone,"anchor":at,"cursor":at,"after":false,"reset":true,"index":0,"days":mask})
         }
     }
     if let Some((m, e)) = reminder {

@@ -1024,6 +1024,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "csv",
  "haru-api",
  "haru-search",
  "html5ever",

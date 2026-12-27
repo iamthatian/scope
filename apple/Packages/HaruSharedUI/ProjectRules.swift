@@ -14,7 +14,7 @@ import SwiftUI
     private let effects = [
       ("move", "Move to stage"), ("priority", "Set priority"), ("complete", "Complete task"),
       ("pin", "Pin"), ("unpin", "Unpin"), ("focus", "Start focus"), ("stop", "Stop focus"),
-      ("duration", "Set estimate"), ("wait", "Mark waiting"), ("resume", "Clear waiting"),
+      ("remindAfter", "Remind after"), ("duration", "Set estimate"), ("wait", "Mark waiting"), ("resume", "Clear waiting"),
       ("clearPlan", "Clear planned date"), ("clearDeadline", "Clear deadline"),
     ]
     private var rules: Binding<[ProjectRule]> {
@@ -43,6 +43,7 @@ import SwiftUI
       {
         return "Move to " + stage.name
       }
+      if action.kind == "remindAfter" { return "Remind after \(action.minutes ?? 30) min" }
       if action.kind == "duration" { return "Estimate \(action.minutes ?? 30) min" }
       if action.kind == "priority" {
         return ["Clear priority", "Low priority", "Medium priority", "High priority"].enumerated()
@@ -53,7 +54,7 @@ import SwiftUI
     private func newAction(_ kind: String) -> TaskRuleAction {
       TaskRuleAction(
         kind: kind, destination: kind == "move" ? plan.stages.first?.id : nil,
-        priority: kind == "priority" ? 2 : nil, minutes: kind == "duration" ? 30 : nil)
+        priority: kind == "priority" ? 2 : nil, minutes: ["duration", "remindAfter"].contains(kind) ? 30 : nil)
     }
     var body: some View {
       Section {
@@ -89,7 +90,7 @@ import SwiftUI
                 }.onChange(of: action.kind) {
                   action.destination = action.kind == "move" ? plan.stages.first?.id : nil
                   action.priority = action.kind == "priority" ? 2 : nil
-                  action.minutes = action.kind == "duration" ? 30 : nil
+                  action.minutes = ["duration", "remindAfter"].contains(action.kind) ? 30 : nil
                 }
                 if rule.actions.count > 1 {
                   Button(role: .destructive) {
@@ -100,7 +101,7 @@ import SwiftUI
                   }.accessibilityLabel("Remove action")
                 }
               }
-              if action.kind == "duration" {
+              if ["duration", "remindAfter"].contains(action.kind) {
                 Stepper(
                   "\(action.minutes ?? 30) minutes",
                   value: Binding(

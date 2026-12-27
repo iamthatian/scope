@@ -68,8 +68,11 @@ struct Todo: Pinnable {
   var recurrence: RepeatRule?
   var history: [Occurrence]?
   var focusStart: Date?
+  var pomodoro: Int?
   var sessions: [WorkSession]?
   var reminder, canceled: Date?
+  var alertMinutes: [Int]?
+  var snoozedUntil: Date?
   var placeAlert: PlaceAlert?
   var dependencies: [String]?
   var waiting, someday: Bool?
@@ -154,6 +157,7 @@ struct Entry: Written {
   var favorite: Bool?
   var mood,place:String?
   var activities:[String]?
+  var tracking: String?
   var body = ""
   var trashed = false
   var modified = Date()

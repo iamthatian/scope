@@ -174,7 +174,7 @@ pub fn operation(mut group: Value, items: Vec<Value>, v: &Value) -> Result<Vec<V
                     "planned",
                     "date",
                     "start",
-                    "reminder",
+                    "reminder", "alertMinutes", "snoozedUntil",
                     "recurrence",
                     "status",
                 ] {

@@ -142,6 +142,12 @@ struct ScheduleFields: View {
   @Binding var duration: Int?
   @Binding var priority: Int?
   @Binding var reminder: Date?
+  @Binding var alertMinutes: [Int]?
+  @Binding var snoozedUntil: Date?
+  @AppStorage("taskDefaultPriority") private var defaultPriority = 0
+  @AppStorage("taskDefaultDuration") private var defaultDuration = 0
+  @AppStorage("taskDefaultEarlyAlert") private var defaultEarlyAlert = 0
+  @AppStorage("taskSnoozeMinutes") private var snoozeMinutes = 10
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       date("Start", $start)
@@ -151,10 +157,33 @@ struct ScheduleFields: View {
         if let at = reminder {
           DatePicker(
             "Remind me", selection: Binding(get: { reminder ?? at }, set: { reminder = $0 }))
-          Button("Clear") { reminder = nil }
+          Button("Clear") { reminder = nil; alertMinutes = nil }
         } else {
-          Button("Set reminder") { reminder = Date().addingTimeInterval(3600) }
+          Button("Set reminder") {
+            reminder = Date().addingTimeInterval(3600)
+            alertMinutes = defaultEarlyAlert > 0 ? [defaultEarlyAlert] : nil
+          }
         }
+      }
+      HStack {
+        if reminder != nil {
+          Menu("Early alerts") {
+            ForEach([5, 10, 15, 30, 60, 120, 1440, 2880], id: \.self) { minutes in
+              Toggle(minutes >= 1440 ? (minutes == 1440 ? "1 day before" : "2 days before") : "\(minutes) min before",
+                isOn: Binding(get: { alertMinutes?.contains(minutes) == true }, set: { enabled in
+                  var values = Set(alertMinutes ?? [])
+                  if enabled { values.insert(minutes) } else { values.remove(minutes) }
+                  alertMinutes = values.isEmpty ? nil : values.sorted()
+                }))
+            }
+          }
+          if let alertMinutes {
+            Text(alertMinutes.map { "\($0)m" }.joined(separator: ", ") + " before").font(.caption)
+          }
+        }
+      }
+      if let until = snoozedUntil, until > Date() {
+        Button("Cancel snooze until " + until.formatted()) { snoozedUntil = nil }
       }
       HStack {
         Text("Minutes")
@@ -177,6 +206,25 @@ struct ScheduleFields: View {
         Text("Low").tag(Optional(1))
         Text("Medium").tag(Optional(2))
         Text("High").tag(Optional(3))
+      }
+      Menu("Defaults on this device") {
+        Picker("New task priority", selection: $defaultPriority) {
+          Text("None").tag(0)
+          Text("Low").tag(1)
+          Text("Medium").tag(2)
+          Text("High").tag(3)
+        }
+        Picker("New task estimate", selection: $defaultDuration) {
+          Text("None").tag(0)
+          ForEach([5, 15, 30, 45, 60, 90, 120], id: \.self) { Text("\($0) min").tag($0) }
+        }
+        Picker("New reminder early alert", selection: $defaultEarlyAlert) {
+          Text("None").tag(0)
+          ForEach([5, 10, 15, 30], id: \.self) { Text("\($0) min before").tag($0) }
+        }
+        Picker("Snooze", selection: $snoozeMinutes) {
+          ForEach([5, 10, 15, 30, 60, 120], id: \.self) { Text("\($0) min").tag($0) }
+        }
       }
     }.padding().frame(idealWidth: 310)
   }

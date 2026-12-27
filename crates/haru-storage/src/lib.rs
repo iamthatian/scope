@@ -6,6 +6,7 @@ mod database;
 mod projection;
 mod replication;
 mod transaction;
+mod ticktick;
 pub use database::Store;
 mod history;
 mod import_catalog;

@@ -145,6 +145,7 @@
     var body: some View {
       NavigationStack {
         List {
+          NavigationLink("Habits and important dates") { JournalTracking(w: w) }
           Section(w.journalID.map { w.catalog.label($0) } ?? "All journals") {
             Picker("Period", selection: $draft.period) {
               ForEach(ReviewDraft.Period.allCases, id: \.self) { p in Text(p.rawValue).tag(p) }

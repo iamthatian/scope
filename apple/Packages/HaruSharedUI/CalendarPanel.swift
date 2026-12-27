@@ -1,6 +1,7 @@
 #if TASKS
   import EventKit
   import SwiftUI
+private typealias CalendarPanelState<T> = SwiftUI.State<T>
 
   struct CalendarPanel: View {
     @ObservedObject var w: TaskList
@@ -45,6 +46,21 @@
             Button("Today") { calendar.date = Date() }
           }
           if calendar.span != .day { calendarGrid }
+          DisclosureGroup("Unscheduled tasks") {
+            let unscheduled = w.visible.filter { row in
+              row.planned == nil && row.completed == nil && row.canceled == nil && !row.trashed
+                && !calendar.events.contains { $0.task == row.id }
+            }
+            if unscheduled.isEmpty { Text("No unscheduled tasks in this view").font(.caption) }
+            ScrollView(.horizontal) {
+              LazyHStack {
+                ForEach(unscheduled) { row in
+                  Button(row.name) { calendar.prepare(row, day: calendar.date) }
+                    .buttonStyle(.bordered).draggable(row.id.uuidString)
+                }
+              }
+            }.frame(height: 46)
+          }
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
               if !calendar.reviews.isEmpty {
@@ -138,6 +154,9 @@
               Button(event.title) {
                 w.receive(URL(string: "haru-tasks://task/" + task.id.uuidString)!)
               }.buttonStyle(.plain).foregroundStyle(.tint)
+              if !event.allDay {
+                BlockLength(calendar: calendar, event: event).id(event.end)
+              }
               if !calendar.reviews.contains(where: { $0.id == event.identifier }) {
                 Button("Track edits on this device") { calendar.adopt(event, task: task) }.font(
                   .caption)
@@ -241,6 +260,30 @@
           Button("Unlink block") { calendar.unlink(review) }
         }
       }.font(.callout)
+    }
+  }
+
+  private struct BlockLength: View {
+    @ObservedObject var calendar: AppleCalendar
+    let event: AppleCalendar.Appointment
+    @CalendarPanelState private var proposed: Int?
+    var minutes: Int { Int(event.end.timeIntervalSince(event.start) / 60) }
+    var body: some View {
+      VStack(alignment: .leading) {
+        HStack {
+          Stepper("\(proposed ?? minutes) min", value: Binding(
+            get: { proposed ?? minutes }, set: { proposed = $0 }), in: 1...1440, step: 5)
+          if let proposed {
+            Button("Apply") { calendar.resize(event, minutes: proposed); self.proposed = nil }
+            Button("Cancel") { self.proposed = nil }
+          }
+        }
+        Capsule().fill(.secondary.opacity(0.5)).frame(width: 44, height: 4)
+          .frame(maxWidth: .infinity, minHeight: 26).contentShape(Rectangle())
+          .gesture(DragGesture(minimumDistance: 6).onChanged { drag in
+            proposed = max(1, min(1440, minutes + Int((drag.translation.height / 6).rounded()) * 5))
+          }).accessibilityHidden(true)
+      }
     }
   }
 

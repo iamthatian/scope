@@ -9,6 +9,7 @@ import SwiftUI
   @Published var message: String?
   @Published var showing = false
   @Published var started = Date()
+  @Published var review = false
   @Published var recognizing = false
   @Published var transcript = ""
   private var speech: SFSpeechRecognitionTask?
@@ -149,6 +150,7 @@ import SwiftUI
     speech = nil
     recognizer = nil
     recognizing = false
+    review = false
     transcript = ""
     player?.stop()
     player = nil
@@ -189,6 +191,31 @@ struct VoiceAttachment: View {
               Text("This transcript will be added as ordinary searchable text.").font(.caption)
               TextEditor(text: $draft.transcript).frame(height: 95)
             }
+            #if TASKS
+              if !draft.transcript.isEmpty {
+                Button("Review as separate tasks") {
+                  do {
+                    let input = try JSONEncoder().encode(["action":"spokenTasks","body":draft.transcript])
+                    let result = haruCommand(input: String(decoding: input, as: UTF8.self))
+                    let lines = try JSONDecoder().decode([String].self, from: Data(result.utf8))
+                    guard !lines.isEmpty else { return }
+                    draft.transcript = lines.joined(separator: "\n")
+                    draft.review = true
+                  } catch { draft.message = error.localizedDescription }
+                }
+                if draft.review {
+                  Text("One task per line. The audio stays out of these tasks.").font(.caption)
+                  Button("Save as task drafts") {
+                    do {
+                      _ = try CaptureQueue(kind: .tasks, name: "editing").save(
+                        CaptureDraft(body: draft.transcript, destination: .tasks, batch: true))
+                      draft.message = "Saved in Quick Capture → Drafts."
+                      draft.review = false
+                    } catch { draft.message = error.localizedDescription }
+                  }
+                }
+              }
+            #endif
             Button(draft.transcript.isEmpty ? "Attach recording" : "Attach recording and text") {
               do {
                 let data = try draft.data()

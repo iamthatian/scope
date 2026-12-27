@@ -172,6 +172,8 @@ extension Storage {
     var reverse: [String:[UUID]]?
     var upcoming: [String: Date]?
     var places: [String:PlaceAlert] = [:]
+    var matrix: [[UUID]] = []
+    var alerts: [String: [Date]] = [:]
     var reminders: [String: Date] = [:]
     var blocked: Set<UUID> = []
     var order: [UUID] = []
@@ -187,6 +189,8 @@ extension Storage {
     let pinned, trashed: Bool
     let collectionID, parentID: String?
     let reminder, canceled: Date?
+    let alertMinutes: [Int]?
+    let snoozedUntil: Date?
     let placeAlert:PlaceAlert?
     let dependencies: [String]?
     let waiting, someday: Bool?
@@ -236,7 +240,7 @@ extension Storage {
           id: $0.id, planned: $0.planned, start: $0.start, date: $0.date,
           completed: $0.completed, pinned: $0.pinned, trashed: $0.trashed,
           collectionID: $0.collectionID, parentID: $0.parentID, reminder: $0.reminder,
-          canceled: $0.canceled, placeAlert:$0.placeAlert, dependencies: $0.dependencies, waiting: $0.waiting,
+          canceled: $0.canceled, alertMinutes: $0.alertMinutes, snoozedUntil: $0.snoozedUntil, placeAlert:$0.placeAlert, dependencies: $0.dependencies, waiting: $0.waiting,
           someday: $0.someday, todayRank: $0.todayRank, position: $0.position,status:$0.status,milestoneID:$0.milestoneID,tagIDs:$0.tagIDs,priority:$0.priority,duration:$0.duration,effort:$0.effort,modified:$0.modified)
       }
     let input = String(decoding: try JSONEncoder().encode(query), as: UTF8.self)
@@ -383,6 +387,9 @@ struct ProjectInsights:Decodable{
   let statusTime:[String:Double]
 }
 struct TaskReport: Decodable {
+  var sessionCount = 0
+  var longest = 0.0
+  var skips = 0
   var insights:[String:ProjectInsights]?
   struct Interval: Decodable, Identifiable {
     let id: UUID
