@@ -91,6 +91,24 @@ Calendar strings accept today, tomorrow, yesterday or YYYY-MM-DD. Editable date 
 
 Archive export includes trash and media. Exports are plaintext, including exports from protected libraries. Store them appropriately. Restore is atomic per app and requires a local library without a bound sync account. Undoable operations return a token in `name`. Supply it as `data` to `reverseSelection` with destructive permission. For text changes use `versions`, `previewVersion` and `restoreVersion`.
 
+## Relationship graphs
+
+The read-only `graph` action is available with whole-library read access. Its MCP tools are `tasks_graph`, `notes_graph` and `journal_graph`. The first object in `rows` contains the snapshot.
+
+```sh
+haru tasks graph --input '{"projection":"dependencies","projectID":"group:UUID","depth":0}'
+haru tasks graph --input '{"focus":"UUID","direction":"incoming","depth":4,"hideCompleted":true}'
+haru notes graph --input '{"projection":"backlinks","focus":"UUID","depth":1}'
+haru tasks graph --input '{"projection":"all","focus":"UUID","relations":["references","blocks"]}'
+haru tasks taskChange --input '{"targets":[{"id":"DEPENDENT","revision":2}],"command":"require","value":"PREREQUISITE"}'
+```
+
+Use the existing `release` command to remove a prerequisite. Pass unqualified local IDs as inputs. Join output nodes and edges by their domain-qualified keys. The graph includes up to 500 nodes, nearest first when focused. Check `truncated` before interpreting results. Direction is `incoming`, `outgoing` or `both`. Depth accepts 0 through 12. A project or `ids` selects the starting set. Use depth zero for the induced subgraph. A single `focus` overrides the starting set.
+
+The dependencies projection orders prerequisites before dependents. The `ready` array describes unblocked, open tasks outside Someday and active work. It does not apply a calendar window. The critical path is the longest duration-weighted chain in the displayed DAG, including completed work. Missing estimates or truncation suppress the estimate. Synced cycles are reported in `conflicts`. The planner ignores back edges from a depth-first walk ordered by stable IDs. Removing a conflict is an explicit, revision-checked edit.
+
+Backlinks include pasted Haru links, Markdown destinations, reference properties and explicit item links. The all projection adds task hierarchy, project membership and duplicates. Native Notes and Tasks can discover incoming cross-app IDs from the shared index. Automation reads only its own store, including outbound link targets stored there. Journal never contributes to the shared index and other apps cannot traverse into Journal. Titles and excerpts stay in the source library. Geometry and filters remain local.
+
 ## Verification
 
 `cargo test --workspace --locked` runs the CLI and MCP contract matrix with Python 3 in a temporary directory. A new portable command needs a successful test on every advertised app. The suite also covers encrypted UniFFI round trips, pending sync writes, stale revisions, restricted sessions and MCP resource updates. On macOS, `./scripts/check-automation.sh` also builds an isolated Swift test executable. It runs the portable MCP matrix through the app pipes, uses a disposable SQLCipher key, and decodes every committed library with the native models. Live approval prompts, Keychain, Calendar, Vision and iCloud require separate device verification.

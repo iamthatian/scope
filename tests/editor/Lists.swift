@@ -235,6 +235,14 @@ struct Lists {
     precondition(view.performEdit("link", target: "https://example.org"))
     expect("[한글🌱](https://example.org)")
     precondition(view.textStorage?.attribute(.link, at: 2, effectiveRange: nil) != nil)
+    let styled = NSAttributedString(string: "공유 & 🌱", attributes: [
+      .font: NSFont.boldSystemFont(ofSize: 15), .strikethroughStyle: 1,
+      .link: URL(string: "https://example.org")!
+    ])
+    let expected = "[~~**공유 & 🌱**~~](https://example.org)"
+    precondition(Formatting.markdown(styled) == expected)
+    precondition(Formatting.markdown(html: Formatting.html(styled)) == expected)
+    precondition(Formatting.markdown(html: Data("<i>한글</i><br>👩🏽‍💻".utf8)) == "*한글*\n👩🏽‍💻")
     let linkedHTML = Formatting.html(view.textStorage!)
     precondition(
       Formatting.markdown(html: linkedHTML) == view.string,

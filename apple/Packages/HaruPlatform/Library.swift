@@ -125,7 +125,16 @@ import SwiftUI
       }
     })
   }
-  @Published var items = [Record]() { didSet { recordsChanged() } }
+  private var replacement: (Record, Record)?
+  @Published var items = [Record]() {
+    didSet {
+      if let (old, new) = replacement {
+        replacement = nil
+        recordReplaced(old, with: new)
+      } else { recordsChanged() }
+    }
+  }
+  func recordReplaced(_ old: Record, with new: Record) { recordsChanged() }
   func recordsChanged() {}
   var kind: Kind { Record.domain }
   var readingPositions = [UUID: (hash: Int, selection: NSRange, scroll: CGPoint)]()
@@ -304,6 +313,7 @@ import SwiftUI
   @Published var previews = [TaskPreview]()
   @Published var tasksAvailable = false
   private var version: Int?
+  private(set) var loadingGeneration: Int?
   private var previewVersion: Int?
   private var previewSource: EntityRef?
   private var staged: [UUID: [String: Data]] = [:]
@@ -331,14 +341,31 @@ import SwiftUI
   init() { reload() }
   func reload() {
     do {
-      var request = try Storage.Request(kind, "load")
+      let incremental = version != nil && drafts.isEmpty && !catalog.records.contains { $0.id.hasPrefix("legacy:") }
+      var request = try Storage.Request(kind, incremental ? "loadChanges" : "load")
       request.version = version
       let result = try Storage.perform(request, as: Record.self)
       if let rows = result.rows {
         version = result.version
-        catalog = Catalog(records: result.groups ?? [], paths: result.paths ?? [:])
-        refreshSearch()
-        items = rows.filter { drafts[$0.id] == nil } + Array(drafts.values)
+        loadingGeneration = drafts.isEmpty ? version : nil
+        defer { loadingGeneration = nil }
+        if result.changed == true {
+          var updated = items
+          var positions = [UUID: Int]()
+          if rows.count > 4 {
+            positions = Dictionary(uniqueKeysWithValues: items.indices.map { (items[$0].id, $0) })
+          }
+          for row in rows {
+            let index = rows.count > 4 ? positions[row.id] : items.firstIndex { $0.id == row.id }
+            if let index { updated[index] = row } else { updated.append(row) }
+          }
+          refreshSearch()
+          items = updated
+        } else {
+          catalog = Catalog(records: result.groups ?? [], paths: result.paths ?? [:])
+          refreshSearch()
+          items = rows.filter { drafts[$0.id] == nil } + Array(drafts.values)
+        }
       }
       ready = true
     } catch { self.error = error.localizedDescription }
@@ -367,9 +394,14 @@ import SwiftUI
       next.revision += 1
       let media = staged[row.id]?.filter { next.body.contains("](haru-file:" + $0.key + ")") }
       let properties = row.revision > 0 && index.map { items[$0].body == next.body } == true
-      // The integration index holds identities and edges only. A body edit
-      // needs no second SQLite writer. Retry failed drafts with a full refresh.
-      let updateLinks = drafts[row.id] != nil || index.map { items[$0].links != row.links } != false
+      // A pasted or removed deep link also changes the shared identity index.
+      // Ordinary prose edits still avoid a second SQLite writer.
+      let updateLinks = drafts[row.id] != nil || index.map { i in
+        let prior = items[i]
+        return prior.links != row.links || prior.trashed != row.trashed
+          || (!properties && (prior.body.contains("haru-") || row.body.contains("haru-")))
+          || (prior as? Note)?.properties != (row as? Note)?.properties
+      } != false
       let token = try Storage.write(
         next, in: kind, media: media, properties: properties, updateLinks: updateLinks
       ) { next = $0 }
@@ -384,7 +416,10 @@ import SwiftUI
     }
     refreshSearch()
     if blankPage?.id == next.id { blankPage = nil }
-    if let index { items[index] = next } else { items.append(next) }
+    if let index {
+      replacement = (items[index], next)
+      items[index] = next
+    } else { items.append(next) }
   }
   func retry() { for row in Array(drafts.values) { save(row) } }
   func binding<T>(_ row: Record, _ key: WritableKeyPath<Record, T>) -> Binding<T> {

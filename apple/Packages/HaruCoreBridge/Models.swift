@@ -203,7 +203,14 @@ struct Milestone: Codable, Equatable, Identifiable {
   var name = ""
   var target: Date?
 }
+struct StageRule: Codable, Equatable, Identifiable {
+  var id = UUID().uuidString
+  var stage: String
+  var action = "priority"
+  var amount = 2
+}
 struct ProjectPlan: Codable, Equatable {
+  var rules: [StageRule]?
   var summary = ""
   var status = "Active"
   var health = "On track"

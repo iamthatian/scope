@@ -20,7 +20,7 @@ for platform in iphoneos iphonesimulator; do
   export SDKROOT="$(xcrun --sdk "$platform" --show-sdk-path)"
   DYLD_LIBRARY_PATH="$rust_lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" cargo build --offline --locked --release --lib -p haru-ffi --target "$triple"
   for product in Tasks Notes Journal; do
-    xcrun swiftc -parse-as-library -module-cache-path build/modules -sdk "$SDKROOT" -target "$target" \
+    xcrun swiftc -whole-module-optimization -num-threads 4 -parse-as-library -module-cache-path build/modules -sdk "$SDKROOT" -target "$target" \
       -D ${product:u} -D DEBUG -D HARU_APP_GROUPS -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
       -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
       build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift \

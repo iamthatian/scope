@@ -55,7 +55,7 @@ fn journal(text: &str, rows: &mut Vec<Value>) -> Result<()> {
                 resources.extend(list)
             }
         }
-        rows.push(json!({"id":id(),"title":"","body":body,"resources":resources,"date": seconds as f64/1000.0-978307200.0,"favorite":entry["starred"]==true || entry["favorite"]==true}));
+        rows.push(json!({"id":id(),"title":"","body":body,"resources":resources,"importTags":entry.get("tags").or_else(||entry.get("Tags")),"importPlace":entry["location"]["placeName"].as_str().or_else(||entry["Location"]["Name"].as_str()),"date": seconds as f64/1000.0-978307200.0,"favorite":entry["starred"]==true || entry["favorite"]==true}));
     }
     Ok(())
 }
@@ -118,7 +118,7 @@ fn evernote(text: &str, rows: &mut Vec<Value>, files: &mut Value) -> Result<()> 
         let source = child("note-attributes")
             .and_then(|n| n.children().find(|c| c.has_tag_name("source-url")))
             .and_then(|n| n.text());
-        rows.push(json!({"id":id(),"title":title,"body":body,"html":false,"source":source}));
+        rows.push(json!({"id":id(),"title":title,"body":body,"html":false,"source":source,"importTags":note.children().filter(|n|n.has_tag_name("tag")).filter_map(|n|n.text()).collect::<Vec<_>>()}));
     }
     Ok(())
 }

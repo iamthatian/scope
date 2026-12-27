@@ -60,12 +60,21 @@ fn migrate(path: &Path, key: &str, domain: Domain) -> Result<()> {
     if mode != "delete" {
         return Err("Close all Haru apps and reopen to encrypt".into());
     }
-    let tmp = path.with_extension(format!("{}.encrypted", uuid::Uuid::new_v4()));
+    // Only the lock holder uses this staging path. The original still owns
+    // all committed data until rename. Discard only our reserved scratch file.
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".haru-migration.tmp");
+    let tmp = Path::new(&staging);
+    match fs::remove_file(tmp) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
     let file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
-        .open(&tmp)?;
+        .open(tmp)?;
     let result = (|| -> Result<()> {
         db.execute(
             "ATTACH DATABASE ?1 AS secured KEY ?2",
@@ -73,7 +82,7 @@ fn migrate(path: &Path, key: &str, domain: Domain) -> Result<()> {
         )?;
         db.query_row("SELECT sqlcipher_export('secured')", [], |_| Ok(()))?;
         db.execute_batch(&format!("PRAGMA secured.application_id={tag}; PRAGMA secured.user_version={version}; DETACH DATABASE secured;"))?;
-        let check = keyed(&tmp, key)?;
+        let check = keyed(tmp, key)?;
         let integrity: String = check.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if integrity != "ok" {
             return Err("Encrypted copy failed verification".into());
@@ -90,7 +99,11 @@ fn migrate(path: &Path, key: &str, domain: Domain) -> Result<()> {
         }
         drop(check);
         file.sync_all()?;
-        fs::rename(&tmp, path)?;
+        #[cfg(test)]
+        if std::env::var_os("HARU_TEST_EXIT_BEFORE_RENAME").as_deref() == Some(path.as_os_str()) {
+            std::process::exit(76);
+        }
+        fs::rename(tmp, path)?;
         File::open(path.parent().ok_or("Missing parent")?)?.sync_all()?;
         Ok(())
     })();
@@ -195,6 +208,121 @@ mod tests {
                     assert!(!bytes.windows(text.len()).any(|w| w == text.as_bytes()));
                 }
             }
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}
+
+// Fault injection uses only disposable stores in a child test process.
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use serde_json::json;
+    const CHILD: &str = "HARU_RECOVERY_CHILD_PATH";
+    const KEY: [u8; 32] = [91; 32];
+
+    #[test]
+    fn crash_worker() -> Result<()> {
+        let Ok(path) = std::env::var(CHILD) else {
+            return Ok(());
+        };
+        let domain = Domain::parse(&std::env::var("HARU_RECOVERY_DOMAIN")?)?;
+        let mut db = Store::open_encrypted(&path, domain, &KEY)?;
+        db.sync(&json!({"action":"syncBind","account":"original"}))?;
+        db.sync(&json!({"action":"syncState","account":"original","state":"saved"}))?;
+        db.capture(&json!({"now":10,"data":json!([{"id":"one","date":10,"body":"committed 한글","title":"test"}]).to_string()}))?;
+        // Force dirty pages into WAL and exit without destructors or a commit.
+        db.db.execute_batch(
+            "PRAGMA cache_size=2; BEGIN IMMEDIATE; DELETE FROM outbound;
+            UPDATE transport SET state='lost'; DELETE FROM documents;
+            CREATE TABLE crash_probe(data BLOB); INSERT INTO crash_probe VALUES(zeroblob(200000));",
+        )?;
+        std::process::exit(75);
+    }
+
+    #[test]
+    fn interrupted_migration_retries_from_original() -> Result<()> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir)?;
+        for domain in [Domain::Notes, Domain::Tasks, Domain::Journal] {
+            let file = dir.join(domain.name());
+            let path = file.to_str().unwrap();
+            let mut db = Store::open(path, domain)?;
+            db.capture(&json!({"now":10,"data":json!([{"id":"source","date":10,"body":"before","title":"test"}]).to_string()}))?;
+            let before = db.get("source")?;
+            drop(db);
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "cipher::recovery_tests::crash_worker"])
+                .env(CHILD, path)
+                .env("HARU_RECOVERY_DOMAIN", domain.name())
+                .env("HARU_TEST_EXIT_BEFORE_RENAME", path)
+                .status()?;
+            assert_eq!(status.code(), Some(76));
+            let tmp = format!("{path}.haru-migration.tmp");
+            assert!(Path::new(&tmp).exists());
+            assert_eq!(Store::open(path, domain)?.get("source")?, before);
+            let encrypted = Store::open_encrypted(path, domain, &KEY)?;
+            assert!(!Path::new(&tmp).exists());
+            assert_eq!(encrypted.get("source")?, before);
+            assert!(Store::open(path, domain).is_err());
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_wal_account_fence_and_disk_full() -> Result<()> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir)?;
+        for domain in [Domain::Notes, Domain::Tasks, Domain::Journal] {
+            let file = dir.join(domain.name());
+            let path = file.to_str().unwrap();
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "cipher::recovery_tests::crash_worker"])
+                .env(CHILD, path)
+                .env("HARU_RECOVERY_DOMAIN", domain.name())
+                .status()?;
+            assert_eq!(status.code(), Some(75));
+            assert!(Store::open_encrypted(path, domain, &[92; 32]).is_err());
+            let mut db = Store::open_encrypted(path, domain, &KEY)?;
+            let pending = json!({"action":"syncPending","account":"original"});
+            let queued = db.sync(&pending)?;
+            assert!(!queued["records"].as_array().unwrap().is_empty());
+            let before = db.get("one")?;
+            assert_eq!(before["body"], "committed 한글");
+            let generation = db.version()?;
+            for action in [
+                "syncBind",
+                "syncPending",
+                "syncState",
+                "syncImport",
+                "syncAck",
+            ] {
+                let err=db.sync(&json!({"action":action,"account":"other","state":"invalid","names":[queued["records"][0]["name"]]})).unwrap_err();
+                assert!(err.to_string().contains("another account"));
+            }
+            let pages: i64 = db.db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            db.db
+                .execute_batch(&format!("PRAGMA max_page_count={pages}"))?;
+            let mut edit = before.clone();
+            edit["revision"] = json!(2);
+            edit["body"] = json!("overflow ".repeat(1100));
+            let err = db.save(&edit).unwrap_err();
+            assert!(err.to_string().contains("full"), "{err}");
+            drop(db);
+            let mut db = Store::open_encrypted(path, domain, &KEY)?;
+            assert_eq!(db.get("one")?, before);
+            assert_eq!(db.version()?, generation);
+            assert_eq!(db.sync(&pending)?, queued);
+            assert_eq!(
+                db.sync(&json!({"action":"syncBind","account":"original"}))?["state"],
+                "saved"
+            );
+            assert!(db
+                .library_status()?
+                .starts_with("integrity=ok rows=1 documents=1"));
+            db.save(&edit)?;
         }
         fs::remove_dir_all(dir)?;
         Ok(())

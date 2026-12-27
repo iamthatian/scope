@@ -52,7 +52,8 @@ fn cyclic_references_and_private_targets() {
     assert_eq!(g.nodes.len(), 2);
     assert_eq!(g.edges.len(), 2);
     assert!(g.conflicts.is_empty());
-    assert!(g.edges[0].context.as_ref().unwrap().contains("design"));
+    assert_eq!(g.edges[0].context.as_deref(), Some("See design"));
+    assert_eq!(g.nodes[0].title, "See design");
     assert!(!serde_json::to_string(&g).unwrap().contains("secret"));
     let g = run(
         Domain::Notes,
@@ -64,7 +65,22 @@ fn cyclic_references_and_private_targets() {
 
 #[test]
 fn large_graph_is_bounded_and_non_overlapping() {
-    let rows:Vec<_>=(0..1000).map(|i|json!({"id":format!("{i:04}"),"dependencies":if i==0 {vec![]} else {vec![format!("{:04}",i-1)]}})).collect();
+    let rows: Vec<_> = (0..1000)
+        .map(|i| {
+            let prerequisites = if i == 0 {
+                vec![]
+            } else {
+                vec![format!("{:04}", i - 1)]
+            };
+            // A chain of dependencies and a separate, cyclic reference network.
+            let body = if i == 0 {
+                "haru-tasks://task/0001"
+            } else {
+                "[Source](haru-tasks://task/0000)"
+            };
+            json!({"id":format!("{i:04}"),"dependencies":prerequisites,"body":body})
+        })
+        .collect();
     for projection in ["dependencies", "backlinks"] {
         let now = std::time::Instant::now();
         let g = run(Domain::Tasks, &rows, json!({"projection":projection}));
@@ -75,6 +91,15 @@ fn large_graph_is_bounded_and_non_overlapping() {
         );
         assert_eq!(g.nodes.len(), LIMIT);
         assert!(g.truncated);
+        assert!(g.edges.len() >= LIMIT - 1);
+        assert!(g.critical_minutes.is_none());
+        for edge in &g.edges {
+            assert!(edge.points.len() >= 2);
+            assert!(edge
+                .points
+                .iter()
+                .all(|[x, y]| *x >= 0. && *y >= 0. && *x <= g.width && *y <= g.height));
+        }
         for (i, n) in g.nodes.iter().enumerate() {
             assert!(
                 n.x >= 0.
@@ -89,4 +114,34 @@ fn large_graph_is_bounded_and_non_overlapping() {
             }
         }
     }
+}
+
+#[test]
+fn blockers_and_all_projection_are_distinct() {
+    let rows = vec![
+        json!({"id":"p","kind":"project","name":"Ship","planning":{"stages":[{"id":"proof","category":"started"}]}}),
+        json!({"id":"a","collectionID":"p","body":"haru-tasks://task/c","status":"proof"}),
+        json!({"id":"b","collectionID":"p","dependencies":["a"]}),
+        json!({"id":"c","collectionID":"p","dependencies":["b","d"],"parentID":"a"}),
+        json!({"id":"d","completed":2}),
+    ];
+    let graph = run(
+        Domain::Tasks,
+        &rows,
+        json!({"focus":"c","projection":"dependencies"}),
+    );
+    assert_eq!(graph.edges.iter().filter(|e| e.blocking).count(), 2);
+    assert_eq!(graph.nodes[0].state, NodeState::InProgress);
+    let links = run(
+        Domain::Tasks,
+        &rows,
+        json!({"projectID":"p","projection":"all"}),
+    );
+    assert!(links.edges.iter().any(|e| e.kind == Relation::References));
+    assert!(links
+        .edges
+        .iter()
+        .any(|e| e.kind == Relation::ParentOf && e.source == "Tasks/p"));
+    assert!(links.order.is_empty());
+    assert!(links.conflicts.is_empty());
 }

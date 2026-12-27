@@ -191,9 +191,9 @@ extension Storage {
     let workflows: [String:[Stage]]
     let deadlineEnds: [String:Date]
     let sort: String?
-    let rows: [Timing]
+    var rows: [Timing]
   }
-  static func schedule(_ tasks: [Todo], scope: String, until end: Date, sequential: [String] = [], filter: SearchFilter = SearchFilter(), workflows: [String:[Stage]] = [:], deadlineEnds:[String:Date] = [:], includeClosed:Bool=false)
+  static func schedule(_ tasks: [Todo], scope: String, until end: Date, sequential: [String] = [], filter: SearchFilter = SearchFilter(), workflows: [String:[Stage]] = [:], deadlineEnds:[String:Date] = [:], includeClosed:Bool=false, generation: Int? = nil)
     throws -> TaskPlan
   {
     var dates = ["1":end]
@@ -206,16 +206,23 @@ extension Storage {
       rule.children?.forEach(boundaries)
     }
     if let rule = filter.rule { boundaries(rule) }
-    let query = ScheduleQuery(
+    var query = ScheduleQuery(
       dayEnd: end, scope: scope, sequential: sequential, includeClosed:includeClosed,rule:filter.rule,dates:dates,workflows:workflows,deadlineEnds:deadlineEnds,sort:filter.sort,
-      rows: tasks.map {
+      rows: [])
+    if let generation {
+      var request = try Request(.tasks, "localSchedule")
+      request.version = generation
+      request.data = String(decoding: try JSONEncoder().encode(query), as: UTF8.self)
+      if let plan = try perform(request, as: TaskPlan.self).rows?.first { return plan }
+    }
+    query.rows = tasks.map {
         Timing(
           id: $0.id, planned: $0.planned, start: $0.start, date: $0.date,
           completed: $0.completed, pinned: $0.pinned, trashed: $0.trashed,
           collectionID: $0.collectionID, parentID: $0.parentID, reminder: $0.reminder,
           canceled: $0.canceled, placeAlert:$0.placeAlert, dependencies: $0.dependencies, waiting: $0.waiting,
           someday: $0.someday, todayRank: $0.todayRank, position: $0.position,status:$0.status,milestoneID:$0.milestoneID,tagIDs:$0.tagIDs,priority:$0.priority,duration:$0.duration,effort:$0.effort,modified:$0.modified)
-      })
+      }
     let input = String(decoding: try JSONEncoder().encode(query), as: UTF8.self)
     return try JSONDecoder().decode(TaskPlan.self, from: Data(haruCommand(input: input).utf8))
   }
@@ -266,6 +273,7 @@ struct ItemTarget: Encodable {
   let revision: Int
 }
 enum TaskValue: Encodable {
+  case block(TaskAccess.CalendarFields)
   case number(Int), stage(Stage)
   case date(Date)
   case rule(RepeatRule)
@@ -274,6 +282,7 @@ enum TaskValue: Encodable {
   func encode(to encoder: Encoder) throws {
     var box = encoder.singleValueContainer()
     switch self {
+    case .block(let event): try box.encode(event)
     case .stage(let s): try box.encode(s)
     case .number(let n): try box.encode(n)
     case .date(let d): try box.encode(d)
@@ -388,5 +397,32 @@ extension TaskAccess {
     }
     req.now=Date()
     return try Storage.perform(req, as: TaskReport.self).rows?.first ?? TaskReport()
+  }
+}
+
+extension TaskAccess {
+  struct CalendarFields: Codable, Equatable {
+    let title: String
+    let start: Date
+    let minutes: Int
+  }
+  struct CalendarLink: Decodable {
+    let name: String
+    let id: UUID
+  }
+  struct CalendarDecision: Decodable, Equatable {
+    let status: String
+    let revision: Int
+    let proposed: CalendarFields?
+  }
+  static func calendarLinks(_ command: String, link: CalendarLink? = nil, revision: Int? = nil,
+                            event: CalendarFields? = nil) throws -> Storage.Request {
+    var req = try Storage.Request(.tasks, "calendarLinks")
+    req.command = command
+    req.name = link?.name
+    req.id = link?.id
+    req.revision = revision
+    if let event { req.data = String(decoding: try JSONEncoder().encode(event), as: UTF8.self) }
+    return req
   }
 }

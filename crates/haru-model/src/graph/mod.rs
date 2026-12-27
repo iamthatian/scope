@@ -99,7 +99,7 @@ pub fn snapshot(
     if !tasks && layered {
         return Err("Dependencies require Tasks".into());
     }
-    if query.depth.is_some_and(|n| n > 12) {
+    if query.depth.is_some_and(|n| n > MAX_DEPTH) {
         return Err("Maximum graph depth is 12".into());
     }
     let dag = Dependencies::new(if tasks { rows } else { &[] });
@@ -159,14 +159,12 @@ pub fn snapshot(
         let k = key(domain, id);
         let mut node = linked(domain, id, NodeState::Linked);
         node.revision = row["revision"].as_i64();
-        node.title = row[if project { "name" } else { "title" }]
+        let title = row[if project { "name" } else { "title" }]
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| row["body"].as_str()?.lines().find(|s| !s.trim().is_empty()))
-            .unwrap_or("Untitled")
-            .chars()
-            .take(100)
-            .collect();
+            .unwrap_or("Untitled");
+        node.title = references::preview(title, 100);
         if project {
             node.state = NodeState::Project
         } else if tasks {
@@ -216,6 +214,7 @@ pub fn snapshot(
                         kind: Relation::Blocks,
                         context: None,
                         points: vec![],
+                        blocking: false,
                     });
                 }
             }
@@ -325,6 +324,7 @@ pub fn snapshot(
             kind,
             context,
             points: vec![],
+            blocking: false,
         })
         .collect();
     let mut graph = Snapshot {

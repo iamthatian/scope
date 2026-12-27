@@ -133,6 +133,9 @@ def exercise(root, protocol, catalog, signed_specs=None):
             data["fields"]["mood"] = "Good"
         row = run("create", **data)["row"]
         item = row["id"]
+        graph_props = catalog[app, "graph"]["inputSchema"]["properties"]
+        assert graph_props["depth"]["maximum"] == 12
+        assert ("dependencies" in graph_props["projection"]["enum"]) == (app == "tasks")
         graph = run("graph", focus=item, depth=2)["rows"][0]
         assert [node["id"] for node in graph["nodes"]] == [item]
         assert graph["edges"] == []

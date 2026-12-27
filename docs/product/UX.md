@@ -60,3 +60,20 @@ Tasks capture and completion including reload measured 6.17 and 6.53 ms at p95 o
 Earlier runs under concurrent builds included a 1084.78 ms Tasks layout and a 36.32 ms Notes save p95. The Mac results above were recorded after avoiding redundant backlink writes for unchanged links and title preparation for date sorting. Load differed across runs. The iPhone results predate that optimization. The Mac layout was offscreen. The iPhone model time starts inside an already running process after seeding. Neither proves cold launch to a usable window.
 
 All three physical-device editor checks passed in separate runs. They mounted PhoneDetail at accessibility size 2 with right-to-left layout, set Korean marked text, verified the committed text after reopening the library, revisited an emoji selection, then linked and trashed an item and reversed both operations. The test calls the drop handler directly. Tasks and Journal used a fixed source snapshot with its matching linked Rust library. This test does not exercise the physical drag gesture, a real input-method keyboard, VoiceOver speech or live CloudKit delivery.
+
+## December 27 follow-up
+
+The Mac run used `HARU_BENCH_COUNT=2500 scripts/bench.sh` with an isolated copy of the release library. The simulator ran the Debug Benchmark schemes with 250 records on an iPhone 18 Pro running iOS 27.3. Each cell is p95 in milliseconds over 40 operations. Search includes materializing visible rows. Each import test checked 40 records.
+
+| Platform and product | Search | Warm open and layout | Durable save | Search during import |
+| --- | ---: | ---: | ---: | ---: |
+| Mac Notes | 39.61 | 1.23 | 10.10 | 44.58 |
+| Mac Tasks | 41.06 | 1.30 | 1.87 | 42.39 |
+| Mac Journal | 60.50 | 2.42 | 2.29 | 63.45 |
+| Simulator Notes | 5.50 | 7.53 | 4.47 | 5.75 |
+| Simulator Tasks | 5.98 | 8.82 | 4.13 | 6.83 |
+| Simulator Journal | 3.76 | 4.16 | 1.39 | 3.44 |
+
+Tasks completion and capture including reload reached 6.03 and 5.55 ms on Mac, and 5.21 and 3.90 ms in the simulator. A generation-checked projection in Rust avoids re-encoding the whole task catalog on each change. It falls back to the full schedule input when the loaded generation has changed.
+
+The three simulator runs mounted the editor, checked Korean marked text isolation, committed mixed-script input, restored an emoji selection after navigation, linked another item and undid changes. The fixture uses UIKit calls. Physical keyboard composition, actual VoiceOver navigation, cloud propagation and cold launch timing require independent checks. Synthetic editor benchmarks use temporary stores without Keychain-backed encryption.

@@ -36,6 +36,9 @@ enum Writing {
     let reply = haruCommand(input: String(decoding: message, as: UTF8.self))
     return try? JSONDecoder().decode(type, from: Data(reply.utf8))
   }
+  static func pasteHTML(_ html: String) -> String? {
+    run(["action": "pasteHtml", "body": html], as: String.self)
+  }
   static func spans(_ text: String) -> [Span] {
     run(["action": "decorations", "body": text], as: [Span].self) ?? []
   }

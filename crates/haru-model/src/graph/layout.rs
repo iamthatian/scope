@@ -6,22 +6,54 @@ trait GraphLayoutEngine {
     fn position(&self, nodes: &mut [Node], levels: &[usize], w: f64, h: f64);
 }
 
-struct Layered {
+struct Layered<'a> {
+    next: &'a [Vec<usize>],
     vertical: bool,
 }
-impl GraphLayoutEngine for Layered {
+impl GraphLayoutEngine for Layered<'_> {
     fn position(&self, nodes: &mut [Node], levels: &[usize], w: f64, h: f64) {
-        let mut slots = BTreeMap::new();
-        for (node, &rank) in nodes.iter_mut().zip(levels) {
-            let slot = slots.entry(rank).or_insert(0);
-            let (col, row) = if self.vertical {
-                (*slot, rank)
-            } else {
-                (rank, *slot)
+        let mut ranks = vec![Vec::new(); levels.iter().max().copied().unwrap_or(0) + 1];
+        let mut previous = vec![vec![]; nodes.len()];
+        let mut slot = vec![0.; nodes.len()];
+        for (i, &rank) in levels.iter().enumerate() {
+            slot[i] = ranks[rank].len() as f64;
+            ranks[rank].push(i);
+            for &child in &self.next[i] {
+                previous[child].push(i)
+            }
+        }
+        // Alternating barycenter sweeps keep connected lanes together.
+        // Stable sorting preserves ID order whenever neighbors tie.
+        for forward in [true, false, true] {
+            let links = if forward { &previous[..] } else { self.next };
+            let mut reorder = |rank: &mut Vec<usize>| {
+                let center = |i: usize| {
+                    if links[i].is_empty() {
+                        slot[i]
+                    } else {
+                        links[i].iter().map(|&j| slot[j]).sum::<f64>() / links[i].len() as f64
+                    }
+                };
+                rank.sort_by(|&a, &b| center(a).total_cmp(&center(b)));
+                for (position, &i) in rank.iter().enumerate() {
+                    slot[i] = position as f64;
+                }
             };
-            node.x = col as f64 * (w + if self.vertical { 24. } else { 74. });
-            node.y = row as f64 * (h + if self.vertical { 60. } else { 30. });
-            *slot += 1;
+            if forward {
+                ranks.iter_mut().for_each(&mut reorder)
+            } else {
+                ranks.iter_mut().rev().for_each(&mut reorder)
+            }
+        }
+        for (i, node) in nodes.iter_mut().enumerate() {
+            let rank = levels[i] as f64;
+            let (col, row) = if self.vertical {
+                (slot[i], rank)
+            } else {
+                (rank, slot[i])
+            };
+            node.x = col * (w + if self.vertical { 24. } else { 74. });
+            node.y = row * (h + if self.vertical { 60. } else { 30. });
         }
     }
 }
@@ -110,6 +142,23 @@ pub(super) fn arrange(
         if g.order.len() != count {
             return Err("Dependency graph is cyclic".into());
         }
+        // Propagate the focused task's active blockers back through the
+        // topological order. Completed tasks terminate a blocking path.
+        let mut blocking = vec![false; count];
+        if let Some(&root) = focus.as_ref().and_then(|k| index.get(k)) {
+            blocking[root] = g.nodes[root].state == NodeState::Blocked;
+            for key in g.order.iter().rev() {
+                let i = index[key];
+                if g.nodes[i].state != NodeState::Completed
+                    && outgoing[i].iter().any(|&j| blocking[j])
+                {
+                    blocking[i] = true;
+                }
+            }
+            for e in &mut g.edges {
+                e.blocking = blocking[index[&e.source]] && blocking[index[&e.target]];
+            }
+        }
         if complete {
             let mut cursor = (0..count).max_by_key(|&i| cost[i]);
             g.critical_minutes = cursor.map(|i| cost[i]);
@@ -119,7 +168,10 @@ pub(super) fn arrange(
             }
             g.critical_path.reverse();
         }
-        &Layered { vertical }
+        &Layered {
+            vertical,
+            next: &outgoing,
+        }
     } else {
         let root = focus.and_then(|f| index.get(&f).copied()).unwrap_or(0);
         levels.fill(usize::MAX);

@@ -1,6 +1,6 @@
 # Haru
 
-Haru Tasks, Haru Notes and Haru Journal are independent Mac apps. Each owns its data and can run on its own. They use stable references and shared libraries for optional cross-app workflows.
+Haru Tasks, Haru Notes and Haru Journal are independent macOS and iOS apps. Each owns its data and can run on its own. They use stable references and shared libraries for optional cross-app workflows.
 
 ## Build and run
 
@@ -48,3 +48,5 @@ Run `./scripts/check.sh` to build and verify all Mac products. Run `./scripts/ch
 - [Interaction checks and benchmarks](docs/product/UX.md)
 
 The default ad hoc builds use Loro locally. Run `./scripts/replicas.sh` for two isolated replicas. See [replication and development signing](docs/architecture/SYNC.md) before upgrading or enabling iCloud.
+
+See [Release checks](docs/RELEASE.md) for simulator replication, performance tests, signed verification and archive validation.

@@ -10,3 +10,4 @@ unicode-segmentation = "1.13.3"
 unicode-normalization = "0.1.26"
 chrono = { version = "0.4.46", default-features = false, features = ["std"] }
 chrono-tz = "0.9"
+html5ever = "0.35"

@@ -19,12 +19,12 @@ struct BackupControls<Record: Entity>: View {
   @ObservedObject var state: BackupState<Record>
   @StateObject private var copy = BackupCopy()
   var body: some View {
-    Section("Local backups") {
+    Section("Encrypted on-device snapshots") {
       Toggle(
         "Daily backup on this device", isOn: Binding(get: { state.enabled }, set: state.enable)
       ).disabled(state.busy)
       Text(
-        "Keeps seven backup days with attachments and Trash. Export creates readable JSON. Turning off stops future copies. Export a copy elsewhere before removing this app."
+        "Keeps up to seven encrypted daily snapshots on this device, including attachments and Trash. They are excluded from device backups, so save a copy elsewhere before removing Haru or this device. Exported JSON is readable. Import a snapshot only into an empty local library. Haru cannot replace or restore a synced library from this screen yet."
       ).font(.caption)
       if state.busy { ProgressView() }
       if let message = state.message {
@@ -34,7 +34,7 @@ struct BackupControls<Record: Entity>: View {
       ForEach(state.files, id: \.self) { file in
         if let stamp = TimeInterval(file.deletingPathExtension().lastPathComponent.dropFirst(6)) {
           Button(
-            "Export "
+            "Save snapshot "
               + Date(timeIntervalSince1970: stamp).formatted(date: .abbreviated, time: .omitted)
               + "…"
           ) {

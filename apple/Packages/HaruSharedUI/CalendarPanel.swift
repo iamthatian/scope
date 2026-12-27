@@ -6,6 +6,11 @@
     @ObservedObject var w: TaskList
     @ObservedObject var calendar: AppleCalendar
     @Environment(\.scenePhase) private var phase
+    #if os(iOS)
+      private let touchSize: CGFloat = 44
+    #else
+      private let touchSize: CGFloat = 30
+    #endif
     var body: some View {
       VStack(alignment: .leading, spacing: 12) {
         HStack {
@@ -15,7 +20,7 @@
             calendar.disconnect()
             calendar.visible = false
           } label: {
-            Image(systemName: "xmark")
+            Image(systemName: "xmark").frame(minWidth: touchSize, minHeight: touchSize).contentShape(Rectangle())
           }.accessibilityLabel("Close calendar")
         }
         if let error = calendar.error { Text(error).font(.caption).foregroundStyle(.red) }
@@ -28,13 +33,13 @@
             Button {
               shift(-1)
             } label: {
-              Image(systemName: "chevron.left")
+              Image(systemName: "chevron.left").frame(minWidth: touchSize, minHeight: touchSize).contentShape(Rectangle())
             }.accessibilityLabel("Previous")
             DatePicker("Date", selection: $calendar.date, displayedComponents: .date).labelsHidden()
             Button {
               shift(1)
             } label: {
-              Image(systemName: "chevron.right")
+              Image(systemName: "chevron.right").frame(minWidth: touchSize, minHeight: touchSize).contentShape(Rectangle())
             }.accessibilityLabel("Next")
             Spacer()
             Button("Today") { calendar.date = Date() }
@@ -42,6 +47,9 @@
           if calendar.span != .day { calendarGrid }
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
+              if !calendar.reviews.isEmpty {
+                CalendarChanges(w: w, calendar: calendar)
+              }
               ForEach(
                 calendar.span == .month
                   ? [Calendar.current.startOfDay(for: calendar.date)] : calendar.days, id: \.self
@@ -59,6 +67,7 @@
       }.padding().onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
         calendar.refresh()
       }
+      .onChange(of: w.items) { if calendar.connected { calendar.reviewLinks() } }
       .onChange(of: phase) { if phase == .active { calendar.refresh() } }
       .sheet(item: $calendar.draft) { draft in BlockEditor(calendar: calendar, draft: draft) }
     }
@@ -86,10 +95,13 @@
             VStack(spacing: 2) {
               Text(day, format: .dateTime.day())
               Circle().fill(busy ? Color.accentColor : .clear).frame(width: 4, height: 4)
-            }.frame(width: 30, height: 30).background(
+            }.frame(maxWidth: .infinity, minHeight: touchSize).contentShape(Rectangle()).background(
               cal.isDate(day, inSameDayAs: calendar.date) ? Color.accentColor.opacity(0.2) : .clear,
               in: Circle())
           }.buttonStyle(.plain)
+            .accessibilityLabel(day.formatted(date: .complete, time: .omitted))
+            .accessibilityValue(busy ? "Has events" : "No events")
+            .accessibilityAddTraits(cal.isDate(day, inSameDayAs: calendar.date) ? .isSelected : [])
             .dropDestination(for: String.self) { values, _ in
               guard let value = values.first, let id = EntityRef.taskID(value),
                 let task = w.item(id)
@@ -126,6 +138,10 @@
               Button(event.title) {
                 w.receive(URL(string: "haru-tasks://task/" + task.id.uuidString)!)
               }.buttonStyle(.plain).foregroundStyle(.tint)
+              if !calendar.reviews.contains(where: { $0.id == event.identifier }) {
+                Button("Track edits on this device") { calendar.adopt(event, task: task) }.font(
+                  .caption)
+              }
             } else {
               Text(event.title)
             }
@@ -151,6 +167,83 @@
     }
   }
 
+  private struct CalendarChanges: View {
+    @ObservedObject var w: TaskList
+    @ObservedObject var calendar: AppleCalendar
+    var body: some View {
+      let changes = calendar.reviews.filter { $0.decision.status != "current" }
+      VStack(alignment: .leading, spacing: 10) {
+        if !changes.isEmpty {
+          Text("Review changes").font(.headline)
+          ForEach(changes) { review in
+            CalendarChange(w: w, calendar: calendar, review: review)
+            Divider()
+          }
+        }
+        DisclosureGroup("Tracked blocks on this device") {
+          ForEach(calendar.reviews) { review in
+            HStack {
+              Text(w.item(review.link.id)?.name ?? "Unavailable task").lineLimit(2)
+              Spacer()
+              Button("Unlink") { calendar.unlink(review) }
+            }
+            if let fields = review.event { Text(fields.start.formatted()).font(.caption) }
+          }
+          Text("Unlinking stops tracking edits and keeps both items.").font(.caption)
+        }
+      }
+    }
+  }
+
+  private struct CalendarChange: View {
+    @ObservedObject var w: TaskList
+    @ObservedObject var calendar: AppleCalendar
+    let review: AppleCalendar.Review
+    private func summary(_ fields: TaskAccess.CalendarFields) -> String {
+      "\(fields.title) · \(fields.start.formatted()) · \(fields.minutes) min"
+    }
+    var body: some View {
+      VStack(alignment: .leading, spacing: 6) {
+        Text(w.item(review.link.id)?.name ?? "Unavailable task").font(.subheadline.bold())
+        if let row = w.item(review.link.id), let fields = review.event,
+          review.decision.status != "inactive"
+        {
+          if review.decision.status == "conflict" {
+            Label(
+              "Both changed. Choose which version to keep.", systemImage: "exclamationmark.triangle"
+            )
+          }
+          if let proposed = review.decision.proposed, review.writable,
+            review.decision.status != "event"
+          {
+            Text("From Tasks · " + summary(proposed))
+            Button("Update calendar event") {
+              calendar.resolve(review, task: row, useCalendar: false) { _ in nil }
+            }.disabled(w.hasDrafts)
+          }
+          if review.decision.status != "task" {
+            Text("From Calendar · " + summary(fields))
+            Button("Use event title, time and duration") {
+              calendar.resolve(review, task: row, useCalendar: true) { event in
+                guard w.change([row], "importBlock", .block(event)) else { return nil }
+                return w.item(row.id)
+              }
+            }.disabled(w.hasDrafts)
+          } else if !review.writable || review.decision.proposed == nil {
+            Text("This block can’t be updated. Unlink it to keep the event unchanged.")
+          }
+        } else {
+          Text(
+            review.decision.status == "inactive"
+              ? "Task closed or occurrence ended. The event is unchanged."
+              : "Event removed, unavailable or no longer a supported time block. The task is unchanged."
+          )
+          Button("Unlink block") { calendar.unlink(review) }
+        }
+      }.font(.callout)
+    }
+  }
+
   private struct BlockEditor: View {
     @ObservedObject var calendar: AppleCalendar
     let draft: AppleCalendar.Draft
@@ -167,7 +260,7 @@
             DatePicker("Start", selection: binding.start)
             Stepper("\(binding.minutes.wrappedValue) minutes", value: binding.minutes, in: 1...1440)
             Text(
-              "The event includes the task title and link. Changes in Apple Calendar won’t change the task."
+              "The event shares the task title and link. Review later edits here before applying them to either app."
             ).font(.caption).foregroundStyle(.secondary)
             if let error = calendar.error { Text(error).foregroundStyle(.red) }
           }.formStyle(.grouped)
@@ -185,7 +278,7 @@
         }
       }
       #if os(macOS)
-        .frame(width: 420, height: 340)
+        .frame(minWidth: 420, minHeight: 390)
       #endif
     }
   }

@@ -51,7 +51,13 @@ actor CloudSync: CKSyncEngineDelegate {
       }
       try enqueue()
       await report(nil)
-    } catch { await report(error.localizedDescription) }
+    } catch {
+      if (error as? CKError)?.code == .notAuthenticated {
+        await pauseForAccountChange()
+      } else {
+        await report(error.localizedDescription)
+      }
+    }
   }
 
   // CKSyncEngine state is a scheduling hint. The Rust outbox is authoritative.
@@ -82,7 +88,13 @@ actor CloudSync: CKSyncEngineDelegate {
       try await engine.sendChanges()
       try await engine.fetchChanges(.init(scope: .zoneIDs([DomainTransport.zone])))
       if !stopped { await report(nil) }
-    } catch { await report(error.localizedDescription) }
+    } catch {
+      if (error as? CKError)?.code == .notAuthenticated {
+        await pauseForAccountChange()
+      } else {
+        await report(error.localizedDescription)
+      }
+    }
   }
   private func halt(_ reason: String) async {
     stopped = true
@@ -91,6 +103,20 @@ actor CloudSync: CKSyncEngineDelegate {
     queue.removeAll()
     Task { await active?.cancelOperations() }
     await report(reason)
+  }
+
+  // An Apple Account change is recoverable. Keep the local library bound to its
+  // original account, while allowing a later sign-in to restart the engine.
+  private func pauseForAccountChange() async {
+    let active = engine
+    engine = nil
+    transport = nil
+    container = nil
+    queue.removeAll()
+    Task { await active?.cancelOperations() }
+    await report(
+      "Sync paused because the Apple Account changed. Switch back to the account this library used to sync, then choose Sync Now."
+    )
   }
   private func checkAccount() async throws {
     guard let container, let transport,
@@ -113,7 +139,11 @@ actor CloudSync: CKSyncEngineDelegate {
       }
       return records.isEmpty ? nil : CKSyncEngine.RecordZoneChangeBatch(recordsToSave: records)
     } catch {
-      await report(error.localizedDescription)
+      if (error as? CKError)?.code == .notAuthenticated {
+        await pauseForAccountChange()
+      } else {
+        await report(error.localizedDescription)
+      }
       return nil
     }
   }
@@ -126,7 +156,7 @@ actor CloudSync: CKSyncEngineDelegate {
         if case .signIn(let user) = change.changeType, user.recordName == transport.account {
           return
         }
-        await halt("iCloud account changed. Sync paused. Reopen with the original account.")
+        await pauseForAccountChange()
       case .stateUpdate(let state):
         // Every preceding fetched packet is durable before this cursor can advance.
         try transport.persist(JSONEncoder().encode(state.stateSerialization))
@@ -176,7 +206,11 @@ actor CloudSync: CKSyncEngineDelegate {
       }
     } catch {
       // Fail closed: never save a cursor after a failed import or account check.
-      await halt("Sync paused. " + error.localizedDescription)
+      if (error as? CKError)?.code == .notAuthenticated {
+        await pauseForAccountChange()
+      } else {
+        await halt("Sync paused. " + error.localizedDescription)
+      }
     }
   }
 }

@@ -116,6 +116,18 @@ pub fn capture(
                 }
             }
         }
+        if domain != Domain::Tasks
+            && (source["relative"].is_string() || source["importTags"].is_array())
+        {
+            row["_import"] = json!({"relative":source["relative"],"tags":source["importTags"]});
+        }
+        if domain == Domain::Journal {
+            if let Some(place) = source["importPlace"].as_str().map(str::trim).filter(|s| {
+                !s.is_empty() && s.chars().count() <= 128 && !s.chars().any(char::is_control)
+            }) {
+                row["place"] = json!(place);
+            }
+        }
         rows.push(row)
     }
     Ok((rows, files))

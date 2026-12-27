@@ -40,6 +40,14 @@ fn checkpoint(tx: &Transaction, id: &str, bytes: &[u8]) -> Result<()> {
         params![id, bytes],
     )?;
     tx.execute("UPDATE transport SET generation=generation+1", [])?;
+    tx.execute(
+        "INSERT INTO recent_changes SELECT generation,? FROM transport",
+        [id],
+    )?;
+    tx.execute(
+        "DELETE FROM recent_changes WHERE generation <= (SELECT generation-512 FROM transport)",
+        [],
+    )?;
     Ok(())
 }
 pub(crate) fn local(

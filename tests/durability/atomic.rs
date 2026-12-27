@@ -364,3 +364,82 @@ fn overlapping_undo_redo_preserves_unrelated_edits() {
         "Newer edit"
     );
 }
+
+#[test]
+fn incremental_load_is_complete_or_falls_back() {
+    let mut db = Store::open(":memory:", Domain::Tasks).unwrap();
+    let mut row =
+        json!({"id":"x","title":"one","revision":1,"body":"","project":"","trashed":false});
+    db.save(&row).unwrap();
+    row["revision"] = json!(2);
+    row["title"] = json!("two");
+    db.save(&row).unwrap();
+    let query = json!({"action":"loadChanges","version":0});
+    let delta = run(&mut db, &query).unwrap();
+    assert_eq!(delta["changed"], true);
+    assert_eq!(delta["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["rows"][0]["title"], "two");
+    assert!(run(
+        &mut db,
+        &json!({"action":"loadChanges","version":delta["version"]})
+    )
+    .unwrap()["rows"]
+        .is_null());
+    db.save(&json!({"kind":"project","id":"group:test","name":"Test","body":"","revision":1}))
+        .unwrap();
+    let full = run(&mut db, &query).unwrap();
+    assert!(full["changed"].is_null());
+    assert_eq!(full["groups"][0]["name"], "Test");
+}
+
+#[test]
+fn calendar_import_is_undoable_and_link_state_is_local() {
+    let mut db = Store::open(":memory:", Domain::Tasks).unwrap();
+    db.save(&json!({"id":"a","title":"one","revision":1,"date":88,"body":"secret","project":"","trashed":false})).unwrap();
+    let event = json!({"title":"one","start":10.0,"minutes":30});
+    let mut link = json!({"action":"calendarLinks","id":"a","name":"private-id","command":"remember","revision":1,"data":event.to_string()});
+    let status = db.library_status().unwrap();
+    run(&mut db, &link).unwrap();
+    assert_eq!(db.library_status().unwrap(), status);
+    link["command"] = json!("review");
+    assert_eq!(run(&mut db, &link).unwrap()["rows"][0]["status"], "current");
+    let updated = json!({"title":"two","start":12.0,"minutes":55});
+    link["data"] = json!(updated.to_string());
+    assert_eq!(run(&mut db, &link).unwrap()["rows"][0]["status"], "event");
+    let cmd = json!({"action":"taskChange","targets":[{"id":"a","revision":1}],"now":2,"command":"importBlock","value":updated});
+    let undo = run(&mut db, &cmd).unwrap()["name"].clone();
+    assert!(run(&mut db, &cmd).is_err());
+    let task = db.get("a").unwrap();
+    assert_eq!(task["date"], 88);
+    assert_eq!(task["planned"], 12.0);
+    assert!(!task.to_string().contains("private-id"));
+    run(
+        &mut db,
+        &json!({"action":"reverseSelection","data":undo,"now":3}),
+    )
+    .unwrap();
+    assert_eq!(db.get("a").unwrap()["title"], "one");
+    link["command"] = json!("unlink");
+    run(&mut db, &link).unwrap();
+    let list = run(&mut db, &json!({"action":"calendarLinks","command":"list"})).unwrap();
+    assert_eq!(list["rows"], json!([]));
+}
+
+#[test]
+fn native_planner_matches_committed_changes_and_rejects_stale_versions() {
+    let mut db = Store::open(":memory:", Domain::Tasks).unwrap();
+    let mut row =
+        json!({"id":"x","title":"one","revision":1,"body":"","project":"","trashed":false});
+    db.save(&row).unwrap();
+    let mut q = json!({"action":"localSchedule","version":db.version().unwrap(),"data":json!({"scope":"All","dayEnd":100}).to_string()});
+    let plan = run(&mut db, &q).unwrap();
+    assert_eq!(plan["rows"][0]["order"], json!(["x"]));
+    row["revision"] = json!(2);
+    row["completed"] = json!(20);
+    db.save(&row).unwrap();
+    assert!(run(&mut db, &q).unwrap()["rows"].is_null());
+    q["version"] = json!(db.version().unwrap());
+    let plan = run(&mut db, &q).unwrap();
+    assert_eq!(plan["rows"][0]["order"], json!([]));
+    assert_eq!(plan["rows"][0]["stages"]["x"], "done");
+}

@@ -45,10 +45,13 @@ struct HaruGraphView: View {
   @GraphState private var critical = false
   @GraphState private var target: String?
   @GraphState private var showingList = false
+  @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+  @Environment(\.dynamicTypeSize) private var typeSize
 
   init(w: AppModel, projection: GraphProjection, focus: UUID? = nil) {
     self.w = w
-    _options = SwiftUI.State(initialValue: GraphOptions(projection: projection, focus: focus?.uuidString))
+    _options = SwiftUI.State(
+      initialValue: GraphOptions(projection: projection, focus: focus?.uuidString))
   }
 
   private var focusKey: String? { options.focus.map { w.kind.rawValue + "/" + $0 } }
@@ -61,31 +64,45 @@ struct HaruGraphView: View {
         controls
         if let message {
           HStack {
+            if options.focus != nil { Button("Overview") { options.focus = nil } }
             Text(message).font(.callout).foregroundStyle(.orange)
             Spacer()
             Button("Retry") { options.generation += 1 }
           }
         }
         if let graph {
-          if graph.truncated { Text("Showing 500 items. Focus on one to see its neighbors.").font(.caption) }
+          if graph.truncated {
+            Text("Showing 500 items. Focus on one to see its neighbors.").font(.caption)
+          }
           if !graph.conflicts.isEmpty { conflictMenu(graph) }
           if graph.nodes.isEmpty {
-            ContentUnavailableView("No matching items", systemImage: "point.3.connected.trianglepath.dotted",
+            ContentUnavailableView(
+              "No matching items", systemImage: "point.3.connected.trianglepath.dotted",
               description: Text("Change the filters or choose a different task."))
           } else {
             summary(graph)
             if showingList {
               List(graph.nodes, id: \.key) { node in
-                Button { selected = node.key } label: {
+                Button {
+                  selected = node.key
+                } label: {
                   Label(node.title, systemImage: symbol(node))
                 }
+                .accessibilityValue([node.domain.rawValue, node.state].filter { !$0.isEmpty }.joined(separator: ", "))
+                .accessibilityAddTraits(selected == node.key ? .isSelected : [])
               }
             } else {
-              GraphViewport(graph: graph, selection: selected, focus: focusKey, zoom: zoom,
-                highlight: critical ? Set(graph.criticalPath) : []) { node in card(node) }
-              .simultaneousGesture(MagnifyGesture().updating($magnification) { value, state, _ in
-                state = value.magnification
-              }.onEnded { scale = min(2, max(0.45, scale * $0.magnification)) })
+              GraphViewport(
+                graph: graph, selection: selected, focus: focusKey, zoom: zoom,
+                highlight: critical
+                  ? Dictionary(
+                    uniqueKeysWithValues: zip(graph.criticalPath, graph.criticalPath.dropFirst()))
+                  : [:], tint: w.kind.tint
+              ) { node in card(node) }
+              .simultaneousGesture(
+                MagnifyGesture().updating($magnification) { value, state, _ in
+                  state = value.magnification
+                }.onEnded { scale = min(2, max(0.45, scale * $0.magnification)) })
             }
             if let node = graph.nodes.first(where: { $0.key == selected }) {
               inspector(node, graph)
@@ -100,11 +117,19 @@ struct HaruGraphView: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .onChange(of: voiceOver || typeSize.isAccessibilitySize, initial: true) {
+      if voiceOver || typeSize.isAccessibilitySize { showingList = true }
+    }
     .task(id: options) { await load() }
     .onChange(of: w.items) { options.generation += 1 }
     .onChange(of: w.catalog.records) { options.generation += 1 }
     .onChange(of: sizeClass) { options.generation += 1 }
-    .onChange(of: privacy.locked) { if privacy.locked { graph = nil; dismiss() } }
+    .onChange(of: privacy.locked) {
+      if privacy.locked {
+        graph = nil
+        dismiss()
+      }
+    }
   }
 
   private func load() async {
@@ -126,6 +151,7 @@ struct HaruGraphView: View {
       guard !Task.isCancelled, !privacy.locked else { return }
       graph = next
       if !next.nodes.contains(where: { $0.key == selected }) { selected = focusKey }
+      if next.criticalMinutes == nil { critical = false }
       message = nil
     } catch {
       guard !Task.isCancelled else { return }
@@ -140,7 +166,10 @@ struct HaruGraphView: View {
         Picker("Connections", selection: $options.projection) {
           ForEach(GraphProjection.allCases, id: \.self) { p in Text(p.rawValue.capitalized).tag(p) }
         }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 370)
-          .onChange(of: options.projection) { options.relation = ""; critical = false }
+          .onChange(of: options.projection) {
+            options.relation = ""
+            critical = false
+          }
       #else
         Text("Backlinks").font(.headline)
       #endif
@@ -152,7 +181,7 @@ struct HaruGraphView: View {
           Text(layered ? "Dependents" : "Outgoing").tag("outgoing")
         }
         Picker("Depth", selection: $options.depth) {
-          ForEach([1,2,3,4,6,12], id: \.self) { Text("\($0) steps").tag($0) }
+          ForEach([1, 2, 3, 4, 6, 12], id: \.self) { Text("\($0) steps").tag($0) }
         }
         if !layered {
           Toggle("Only this app", isOn: $options.localOnly)
@@ -173,7 +202,10 @@ struct HaruGraphView: View {
         #endif
         Toggle("List view", isOn: $showingList)
         Button("Refresh", systemImage: "arrow.clockwise") { options.generation += 1 }
-      } label: { Label("Graph options", systemImage: "line.3.horizontal.decrease.circle").labelStyle(.iconOnly) }
+      } label: {
+        Label("Graph options", systemImage: "line.3.horizontal.decrease.circle").labelStyle(
+          .iconOnly)
+      }
     }
   }
 
@@ -194,10 +226,10 @@ struct HaruGraphView: View {
       }
       Spacer()
       if !showingList {
-        Button("Zoom out", systemImage: "minus.magnifyingglass") { scale = max(0.45, scale/1.2) }
+        Button("Zoom out", systemImage: "minus.magnifyingglass") { scale = max(0.45, scale / 1.2) }
           .labelStyle(.iconOnly).keyboardShortcut("-")
         Button("\(Int(zoom*100))%") { scale = 1 }.monospacedDigit().keyboardShortcut("0")
-        Button("Zoom in", systemImage: "plus.magnifyingglass") { scale = min(2, scale*1.2) }
+        Button("Zoom in", systemImage: "plus.magnifyingglass") { scale = min(2, scale * 1.2) }
           .labelStyle(.iconOnly).keyboardShortcut("=")
       }
     }.buttonStyle(.borderless)
@@ -218,19 +250,30 @@ struct HaruGraphView: View {
 
   @ViewBuilder private func card(_ node: GraphSnapshot.Node) -> some View {
     let active = selected == node.key || target == node.key
-    let color = node.state == "blocked" ? Color.orange : node.domain.tint
+    let color = node.state == "blocked" ? Kind.journal.tint : node.domain.tint
     let card = Button {
       selected = node.key
     } label: {
       VStack(alignment: .leading, spacing: 5) {
-        Label(node.state == "linked" ? node.domain.rawValue : node.state == "inProgress" ? "In progress" : node.state.capitalized,
-          systemImage: symbol(node)).font(.caption.weight(.medium)).foregroundStyle(color)
-        Text(node.title).font(.callout.weight(.medium)).lineLimit(2).multilineTextAlignment(.leading)
-          .strikethrough(node.state == "completed")
-      }.padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(Paper().clipShape(.rect(cornerRadius: 11)))
-        .overlay(RoundedRectangle(cornerRadius: 11).stroke(active ? node.domain.tint : .secondary.opacity(0.25), lineWidth: active ? 2 : 1))
-        .contentShape(Rectangle())
+        Label(
+          node.state == "linked"
+            ? node.domain.rawValue
+            : node.state == "inProgress" ? "In progress" : node.state.capitalized,
+          systemImage: symbol(node)
+        ).font(.caption.weight(.medium)).foregroundStyle(color)
+        Text(node.title).font(.callout.weight(.medium)).lineLimit(2).multilineTextAlignment(
+          .leading
+        )
+        .strikethrough(node.state == "completed")
+      }.padding(.horizontal, 12).frame(
+        maxWidth: .infinity, maxHeight: .infinity, alignment: .leading
+      )
+      .background(Paper().clipShape(.rect(cornerRadius: 11)))
+      .overlay(
+        RoundedRectangle(cornerRadius: 11).stroke(
+          active ? node.domain.tint : .secondary.opacity(0.25), lineWidth: active ? 2 : 1)
+      )
+      .contentShape(Rectangle())
     }.buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
       .contextMenu { actions(node) }
     #if TASKS
@@ -238,10 +281,15 @@ struct HaruGraphView: View {
         card.draggable(ref.address)
           .dropDestination(for: String.self) { items, _ in
             guard items.count == 1, let source = EntityRef.parse(items[0]), source.domain == .tasks,
-              source != ref, let task = w.item(source.id), !task.trashed else { return false }
+              source != ref, let task = w.item(source.id), !task.trashed
+            else { return false }
             return change(node, "require", source.id.uuidString)
-          } isTargeted: { hovering in target = hovering ? node.key : nil }
-      } else { card }
+          } isTargeted: { hovering in
+            target = hovering ? node.key : nil
+          }
+      } else {
+        card
+      }
     #else
       card
     #endif
@@ -264,11 +312,16 @@ struct HaruGraphView: View {
               let other = incoming ? edge.source : edge.target
               if let peer = g.nodes.first(where: { $0.key == other }) {
                 VStack(alignment: .leading) {
-                  Button { selected = peer.key } label: {
+                  Button {
+                    selected = peer.key
+                  } label: {
                     Label(peer.title, systemImage: incoming ? "arrow.down.left" : "arrow.up.right")
                   }
-                  Text(edge.context ?? relation(edge.kind, incoming: incoming))
-                    .foregroundStyle(.secondary).lineLimit(2)
+                  Text(
+                    relation(edge.kind, incoming: incoming)
+                      + (edge.context.map { " · " + $0 } ?? "")
+                  )
+                  .foregroundStyle(.secondary).lineLimit(2)
                 }.frame(maxWidth: 240, alignment: .leading)
                 #if TASKS
                   if edge.kind == "blocks", incoming {
@@ -301,11 +354,16 @@ struct HaruGraphView: View {
       Button("Focus") { options.focus = node.id }
     }
     #if TASKS
-      if node.domain == .tasks && node.revision != nil && node.ref != nil && node.state != "canceled" {
+      if node.domain == .tasks && node.revision != nil && node.ref != nil
+        && node.state != "canceled"
+      {
         Button(node.state == "completed" ? "Reopen" : "Complete") { _ = change(node, "toggle") }
       }
       if node.state == "project" {
-        Button("Open") { dismiss(); w.browse(group: node.id) }
+        Button("Open") {
+          dismiss()
+          w.browse(group: node.id)
+        }
       }
     #endif
     if let ref = node.ref, node.state != "unavailable" {
@@ -340,14 +398,19 @@ struct HaruGraphView: View {
           }
         }
       } label: {
-        Label("\(g.conflicts.count) ignored to prevent a dependency cycle", systemImage: "exclamationmark.triangle")
-          .foregroundStyle(.orange)
+        Label(
+          "\(g.conflicts.count) ignored to prevent a dependency cycle",
+          systemImage: "exclamationmark.triangle"
+        )
+        .foregroundStyle(.orange)
       }
     #endif
   }
 
   #if TASKS
-    private func change(_ node: GraphSnapshot.Node, _ command: String, _ value: String? = nil) -> Bool {
+    private func change(_ node: GraphSnapshot.Node, _ command: String, _ value: String? = nil)
+      -> Bool
+    {
       guard let task = w.item(node.ref?.id), task.revision == node.revision else {
         message = "This task changed. Refresh before editing."
         return false

@@ -16,7 +16,7 @@ import SwiftUI
     #endif
     let w = AppModel()
     precondition(w.ready)
-    let count = 250
+    let count = UXWorkload.count
     switch CommandLine.arguments[1] {
     case "seed":
       try UXWorkload.seed()

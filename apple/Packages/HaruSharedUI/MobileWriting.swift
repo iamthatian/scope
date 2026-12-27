@@ -87,6 +87,7 @@
       item[UTType.rtf.identifier] = try? rich.data(
         from: NSRange(location: 0, length: rich.length),
         documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+      item[UTType.html.identifier] = Formatting.html(rich)
       UIPasteboard.general.items = [item]
     }
     override func paste(_ sender: Any?) {
@@ -102,6 +103,10 @@
           documentAttributes: nil), rich.length > 0, !rich.string.contains("\u{fffc}")
       {
         insertText(Formatting.markdown(rich))
+      } else if let data = board.data(forPasteboardType: UTType.html.identifier),
+        let value = Formatting.markdown(html: data), !value.isEmpty
+      {
+        insertText(value)
       } else if board.hasImages, let attachImage,
         let type = board.types.first(where: { UTType($0)?.conforms(to: .image) == true }),
         let data = board.data(forPasteboardType: type)

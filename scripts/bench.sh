@@ -5,7 +5,7 @@ cd "${0:A:h:h}"
 export HARU_TEST_DIR=$(mktemp -d /tmp/haru-bench.XXXXXX)
 trap 'rm -rf "$HARU_TEST_DIR"' EXIT
 for product in Notes Tasks Journal; do
-  echo "$product • 250 local documents"
+  echo "$product • ${HARU_BENCH_COUNT:-250} local documents"
   swiftc -D HARU_BENCH -O -whole-module-optimization -num-threads 4 -D ${product:u} -module-cache-path build/modules -parse-as-library \
     -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings \
     -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift \

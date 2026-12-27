@@ -10,6 +10,7 @@ pub fn validate(project: &Value) -> Result<()> {
     if project["kind"] != "project" {
         return Err("Expected a project".into());
     }
+    crate::stage_rules::validate(plan)?;
     let mut ids = HashSet::new();
     let mut names = HashSet::new();
     let mut categories = HashSet::new();

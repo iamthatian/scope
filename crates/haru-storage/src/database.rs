@@ -3,6 +3,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 pub struct Store {
+    pub(crate) task_cache: Option<crate::schedule::Cache>,
     pub(crate) automation: Option<crate::automation::Origin>,
     pub(crate) key_id: Option<String>,
     pub(crate) db: Connection,
@@ -72,6 +73,7 @@ impl Store {
             return Err("Incompatible Haru database".into());
         }
         tx.execute_batch("CREATE TABLE IF NOT EXISTS history(entity TEXT NOT NULL,rev INTEGER NOT NULL,at INTEGER NOT NULL,frontier BLOB NOT NULL,PRIMARY KEY(entity,rev)) WITHOUT ROWID")?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS recent_changes(generation INTEGER PRIMARY KEY, entity TEXT NOT NULL)")?;
         if version < 2 {
             tx.execute_batch(&format!("
         CREATE TABLE IF NOT EXISTS {table}(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
@@ -110,6 +112,7 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(Self {
+            task_cache: None,
             key_id: None,
             automation: None,
             db,
@@ -128,5 +131,41 @@ impl Store {
             rows.push(serde_json::from_str(&s?)?);
         }
         Ok(rows)
+    }
+}
+
+impl Store {
+    /// A gap (older app, media-only update, eviction) means the caller must
+    /// refresh the full snapshot. Read the generation and rows under one lock.
+    pub fn changed_items(&self, since: i64, version: i64) -> Result<Option<Vec<Value>>> {
+        if since < 0 || since >= version || version - since > 512 {
+            return Ok(None);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM recent_changes WHERE generation>? AND generation<=?",
+            [since, version],
+            |r| r.get(0),
+        )?;
+        if count != version - since || self.version()? != version {
+            return Ok(None);
+        }
+        let mut q=tx.prepare(&format!("SELECT data FROM {} WHERE id IN (SELECT entity FROM recent_changes WHERE generation>?) ORDER BY rowid",self.table))?;
+        let mut rows = vec![];
+        for result in q.query_map([since], |r| r.get::<_, String>(0))? {
+            let row: Value = serde_json::from_str(&result?)?;
+            if row.get("kind").is_some()
+                || row["collectionID"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("legacy:"))
+                || row[haru_model::organization::primary(self.domain)]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return Ok(None);
+            }
+            rows.push(row);
+        }
+        Ok(Some(rows))
     }
 }

@@ -1,5 +1,7 @@
 //! Shared graph query vocabulary and local, disposable drawing geometry.
 use serde::{Deserialize, Serialize};
+pub const MAX_DEPTH: u8 = 12;
+
 macro_rules! choices {
     ($name:ident { $($variant:ident),* }) => {
         #[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Serialize,Deserialize)]
@@ -62,6 +64,7 @@ pub struct Edge {
     pub kind: Relation,
     pub context: Option<String>,
     pub points: Vec<[f64; 2]>,
+    pub blocking: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

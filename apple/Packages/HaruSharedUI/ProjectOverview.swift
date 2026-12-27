@@ -218,6 +218,7 @@
           Text("1, 2, 3, 5, 8, 13").tag(Optional("Fibonacci"))
         }
       }
+      StageRulesEditor(plan: $plan)
       Section("Automation") {
         Toggle("Start focus when work begins", isOn: $plan.startFocus)
         Toggle("Move unblocked tasks to Ready", isOn: $plan.readyOnUnblock)
@@ -230,6 +231,66 @@
           Text("Never").tag(0)
           ForEach([7, 14, 30, 90], id: \.self) { Text("\($0) days").tag($0) }
         }
+      }
+    }
+  }
+#endif
+
+#if TASKS
+  private struct StageRulesEditor: View {
+    @Binding var plan: ProjectPlan
+    private var stages: [Stage] {
+      plan.stages.filter { !["done", "canceled"].contains($0.category) }
+    }
+    private var rules: Binding<[StageRule]> {
+      Binding(get: { plan.rules ?? [] }, set: { plan.rules = $0 })
+    }
+    var body: some View {
+      Section {
+        ForEach(rules) { $rule in
+          VStack(alignment: .leading) {
+            Picker("When moved to", selection: $rule.stage) {
+              ForEach(stages) { Text($0.name).tag($0.id) }
+            }
+            Picker("Then set", selection: $rule.action) {
+              Text("Priority").tag("priority")
+              Text("Estimate").tag("duration")
+              Text("Waiting").tag("waiting")
+              Text("Focus timer").tag("focus")
+            }.onChange(of: rule.action) {
+              rule.amount = rule.action == "duration" ? 30 : 1
+            }
+            switch rule.action {
+            case "duration":
+              Stepper("\(rule.amount) minutes", value: $rule.amount, in: 1...1440)
+            case "priority":
+              Picker("Priority", selection: $rule.amount) {
+                Text("None").tag(0)
+                Text("Low").tag(1)
+                Text("Medium").tag(2)
+                Text("High").tag(3)
+              }
+            default:
+              Picker("Value", selection: $rule.amount) {
+                Text(rule.action == "focus" ? "Start" : "On").tag(1)
+                Text(rule.action == "focus" ? "Stop" : "Off").tag(0)
+              }
+            }
+            Button("Remove rule", role: .destructive) {
+              let id = rule.id
+              plan.rules?.removeAll { $0.id == id }
+            }.buttonStyle(.borderless)
+          }
+        }
+        Button("Add stage rule", systemImage: "plus") {
+          if let first = stages.first { rules.wrappedValue.append(StageRule(stage: first.id)) }
+        }.disabled(stages.isEmpty || rules.wrappedValue.count >= 32)
+      } header: {
+        Text("Stage rules")
+      } footer: {
+        Text(
+          "Rules run when you move a task into an open stage. Undo reverses the move and the changes together."
+        )
       }
     }
   }

@@ -188,13 +188,36 @@
     }
   }
 
+  static func markdown(html: Data) -> String? {
+    guard html.count <= 2 * 1024 * 1024, let source = String(data: html, encoding: .utf8)
+    else { return nil }
+    return Writing.pasteHTML(source)
+  }
+
+  static func html(_ rich: NSAttributedString) -> Data {
+    Data(render(rich, html: true).utf8)
+  }
+
   static func markdown(_ rich: NSAttributedString) -> String {
-    var markdown = ""
+    render(rich, html: false)
+  }
+
+  private static func render(_ rich: NSAttributedString, html: Bool) -> String {
+    func escape(_ value: String) -> String {
+      value.replacingOccurrences(of: "&", with: "&amp;")
+        .replacingOccurrences(of: "<", with: "&lt;")
+        .replacingOccurrences(of: ">", with: "&gt;")
+        .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+    var result = html ? "<div style=\"white-space: pre-wrap\">" : ""
     rich.enumerateAttributes(in: NSRange(location: 0, length: rich.length)) {
       attributes, range, _ in
-      let value = (rich.string as NSString).substring(with: range)
-      let font = attributes[.font] as? EditorFont
-      let traits = font?.fontDescriptor.symbolicTraits ?? []
+      var value = (rich.string as NSString).substring(with: range)
+      let url = (attributes[.link] as? URL)?.absoluteString ?? attributes[.link] as? String
+      if let url, value.hasPrefix("["), value.hasSuffix("](" + url + ")") {
+        value = String(value.dropFirst().dropLast(url.count + 3))
+      }
+      let traits = (attributes[.font] as? EditorFont)?.fontDescriptor.symbolicTraits ?? []
       #if os(macOS)
         let mono = traits.contains(.monoSpace)
         let bold = traits.contains(.bold)
@@ -204,24 +227,25 @@
         let bold = traits.contains(.traitBold)
         let italic = traits.contains(.traitItalic)
       #endif
-      let token: String
-      if attributes[.strikethroughStyle] as? Int ?? 0 != 0 {
-        token = "~~"
-      } else if mono {
-        token = "`"
-      } else if bold {
-        token = "**"
-      } else if italic {
-        token = "*"
-      } else {
-        token = ""
-      }
-      markdown += value.components(separatedBy: "\n").map { part in
+      let strike = (attributes[.strikethroughStyle] as? Int ?? 0) != 0
+      result += value.components(separatedBy: "\n").map { part in
         let core = part.trimmingCharacters(in: .whitespaces)
         guard !core.isEmpty, let r = part.range(of: core) else { return part }
-        return part.replacingCharacters(in: r, with: token + core + token)
+        var label = html ? escape(core) : core
+        func wrap(_ tag: String, _ marker: String) {
+          label = html ? "<\(tag)>\(label)</\(tag)>" : marker + label + marker
+        }
+        if mono { wrap("code", "`") }
+        if bold { wrap("strong", "**") }
+        if italic { wrap("em", "*") }
+        if strike { wrap("s", "~~") }
+        if let url, let edit = Writing.edit("link", text: label,
+          selection: NSRange(location: 0, length: label.utf16.count), target: url) {
+          label = html ? "<a href=\"\(escape(url))\">\(label)</a>" : edit.body
+        }
+        return part.replacingCharacters(in: r, with: label)
       }.joined(separator: "\n")
     }
-    return markdown
+    return result + (html ? "</div>" : "")
   }
 }

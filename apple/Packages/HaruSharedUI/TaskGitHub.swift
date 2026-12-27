@@ -1,11 +1,11 @@
 #if TASKS
   import SwiftUI
 
-  // Only the normalized public repository and issue number leave the device,
-  // and only after the user requests an update.
+  // Restrict requests to the canonical REST endpoint for this issue or pull request.
   struct GitHubReference: Equatable {
     let url: URL
     let endpoint: URL
+    let repository: String
     let label: String
     let pull: Bool
     init?(_ value: String) {
@@ -27,6 +27,7 @@
         let api = URL(
           string: "https://api.github.com/repos/\(repo)/\(isPull ? "pulls":"issues")/\(number)")
       else { return nil }
+      repository = repo.lowercased()
       url = web
       endpoint = api
       label = repo + " #\(number)"
@@ -40,19 +41,42 @@
         merged == true || (merged == nil && state == "closed" && state_reason == "completed")
       }
     }
-    func check() async throws -> Result {
+    func request(token: String?) throws -> URLRequest {
       var request = URLRequest(
         url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
       request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
       request.setValue("Haru-Tasks", forHTTPHeaderField: "User-Agent")
+      if let token {
+        guard !token.isEmpty, token.utf8.count <= 512,
+          token.utf8.allSatisfy({ $0 > 32 && $0 < 127 })
+        else {
+          throw GitHubAccess.Failure("Check the token for spaces or line breaks.")
+        }
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+      }
+      return request
+    }
+    func check(token: String? = nil) async throws -> Result {
+      let request = try request(token: token)
       let config = URLSessionConfiguration.ephemeral
       config.httpShouldSetCookies = false
       config.urlCredentialStorage = nil
-      let session = URLSession(configuration: config)
+      let session = URLSession(
+        configuration: config, delegate: GitHubAccess.NoRedirect(), delegateQueue: nil)
       defer { session.finishTasksAndInvalidate() }
       let (data, response) = try await session.data(for: request)
-      guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-        throw URLError(.badServerResponse)
+      switch (response as? HTTPURLResponse)?.statusCode {
+      case 200: break
+      case 401: throw GitHubAccess.Failure("Token invalid or expired. Reconnect GitHub.")
+      case 403, 429:
+        throw GitHubAccess.Failure(
+          "Check repository permissions or retry after the GitHub rate limit resets.")
+      case 404:
+        throw GitHubAccess.Failure(
+          "Item unavailable. Check the link and token access to this repository.")
+      case 301, 302, 307, 308:
+        throw GitHubAccess.Failure("Repository moved. Paste its new GitHub link.")
+      default: throw GitHubAccess.Failure("Couldn’t reach GitHub. Try again later.")
       }
       let result = try JSONDecoder().decode(Result.self, from: data)
       guard !pull || result.merged != nil else { throw URLError(.cannotParseResponse) }
@@ -65,7 +89,9 @@
     let row: Todo
     @PlanningState var address: String
     @PlanningState private var result: GitHubReference.Result?
-    @PlanningState private var failed = false
+    @PlanningState private var message: String?
+    @PlanningState private var token = ""
+    @PlanningState private var connected = false
     @PlanningState private var busy = false
     @Environment(\.dismiss) private var dismiss
     var body: some View {
@@ -73,26 +99,45 @@
         TextField("GitHub issue or pull request URL", text: $address).textFieldStyle(.roundedBorder)
           .onChange(of: address) {
             result = nil
-            failed = false
+            message = nil
+            token = ""
+            connected = false
           }
         if let ref = GitHubReference(address) {
           Link(ref.label, destination: ref.url)
           if row.githubURL != ref.url.absoluteString {
             Button("Save link") { save(ref.url.absoluteString) }.buttonStyle(.borderedProminent)
           } else {
-            Button(busy ? "Checking…" : "Check public status") {
-              busy = true
-              Task {
-                defer { busy = false }
+            Button(busy ? "Checking…" : "Refresh status") { refresh(ref) }
+              .disabled(busy)
+              .task(id: ref.url) {
                 do {
-                  let update = try await ref.check()
-                  if ref == GitHubReference(address) {
-                    result = update
-                    failed = false
-                  }
-                } catch { failed = true }
+                  connected = try GitHubAccess.token(ref.repository) != nil
+                  if connected { refresh(ref) }
+                } catch { message = error.localizedDescription }
               }
-            }.disabled(busy).buttonStyle(.bordered)
+            DisclosureGroup(
+              connected ? "Connected to " + ref.repository : "Private repository access"
+            ) {
+              if connected {
+                Button("Disconnect repository", role: .destructive) {
+                  do {
+                    try GitHubAccess.set(nil, for: ref.repository)
+                    connected = false
+                    result = nil
+                    message = nil
+                  } catch { message = error.localizedDescription }
+                }.disabled(busy)
+              } else {
+                Text(
+                  "Use a fine-grained token with read access to Issues or Pull requests for this repository. It stays in this device’s Keychain."
+                )
+                .font(.caption).foregroundStyle(.secondary)
+                SecureField("GitHub token", text: $token).autocorrectionDisabled()
+                Button("Verify and connect") { refresh(ref, connecting: true) }
+                  .disabled(busy || token.isEmpty)
+              }
+            }
             if let result {
               Text(result.title).font(.headline)
               Text(result.merged == true ? "Merged" : result.state.capitalized)
@@ -105,13 +150,30 @@
         } else if !address.isEmpty {
           Text("Use a github.com issue or pull request link.").foregroundStyle(.secondary)
         }
-        if failed {
-          Text("Couldn’t check GitHub. Check your connection and public repository access.")
-            .foregroundStyle(.secondary)
-        }
+        if let message { Text(message).foregroundStyle(.red) }
         if row.githubURL != nil { Button("Remove link", role: .destructive) { save(nil) } }
       } footer: {
-        Text("Checking sends the repository and number to GitHub. The task stays private.")
+        Text("Connected repositories refresh when you open this link. The task body stays private.")
+      }
+    }
+    func refresh(_ ref: GitHubReference, connecting: Bool = false) {
+      guard !busy else { return }
+      busy = true
+      message = nil
+      result = nil
+      let input = token.trimmingCharacters(in: .whitespacesAndNewlines)
+      token = ""
+      Task {
+        defer { busy = false }
+        do {
+          let credential = try connecting ? input : GitHubAccess.token(ref.repository)
+          let update = try await ref.check(token: credential)
+          guard ref == GitHubReference(address), w.item(row.id)?.githubURL == ref.url.absoluteString
+          else { return }
+          if connecting { try GitHubAccess.set(input, for: ref.repository) }
+          connected = credential != nil
+          result = update
+        } catch { if ref == GitHubReference(address) { message = error.localizedDescription } }
       }
     }
     func save(_ value: String?) {

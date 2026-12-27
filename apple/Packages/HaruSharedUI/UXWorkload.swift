@@ -2,10 +2,10 @@
   import SwiftUI
 
   @MainActor enum UXWorkload {
-    static let count = 250
+    static let count = max(250, min(50000, Int(ProcessInfo.processInfo.environment["HARU_BENCH_COUNT"] ?? "") ?? 250))
     static func seed() throws {
       for i in 0..<count {
-        let body = String(repeating: "하루 👩🏽‍💻 café مرحبا world\n", count: 16) + " needle\(i)"
+        let body = String(repeating: "하루 👩🏽‍💻 café مرحبا world\n", count: 16) + " needle\(i)!"
         #if TASKS
           let row = Todo(title: "Task \(i)", body: body, revision: 1)
         #elseif NOTES
@@ -30,7 +30,7 @@
             samples[37] < limit ? "PASS" : "OVER TARGET"))
       }
       measure("Search + visible rows", 100) { i in
-        w.query = "needle\(100 + i)"
+        w.query = "needle\(100 + i)!"
         precondition(w.visible.count == 1 && w.error == nil)
       }
       w.query = ""
@@ -117,7 +117,7 @@
           precondition(reply.changed == true)
         }
         begin.wait()
-        w.query = "needle\(100+i)"
+        w.query = "needle\(100+i)!"
         precondition(w.visible.count == 1 && w.error == nil)
       }
       finished.wait()

@@ -11,7 +11,7 @@ build/testLists
 HARU_TEST_DIR=$(mktemp -d /tmp/haru-smoke.XXXXXX)
 export HARU_TEST_DIR
 for product in Notes Tasks Journal; do
-  swiftc -D ${product:u} -module-cache-path build/modules -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruEditor}/*.swift apple/Apps/$product/Model.swift tests/multiprocess/Smoke.swift target/release/libharu_ffi.a -lsqlite3 -o build/smoke$product
+  swiftc -whole-module-optimization -num-threads 4 -D ${product:u} -module-cache-path build/modules -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruEditor}/*.swift apple/Apps/$product/Model.swift tests/multiprocess/Smoke.swift target/release/libharu_ffi.a -lsqlite3 -o build/smoke$product
 done
 build/smokeNotes seed
 build/smokeNotes complete

@@ -8,6 +8,13 @@ import SwiftUI
         == true)
     _ = NSApplication.shared
     checkLinks()
+    let privateIssue = GitHubReference("https://github.com/Example/Project/issues/12")!
+    let authenticated = try privateIssue.request(token: "disposable-test-token")
+    precondition(authenticated.value(forHTTPHeaderField: "Authorization") == "Bearer disposable-test-token")
+    precondition(privateIssue.repository == "example/project")
+    precondition((try? privateIssue.request(token: "invalid\nheader")) == nil)
+    let anonymous = try privateIssue.request(token: nil)
+    precondition(anonymous.value(forHTTPHeaderField: "Authorization") == nil)
     let w = TaskList()
     func check(_ truth: Bool, _ description: String) {
       precondition(truth, description + " " + (w.error ?? ""))
@@ -15,6 +22,7 @@ import SwiftUI
     var plan = ProjectPlan()
     plan.milestones = [Milestone(name: "First proofs", target: Date())]
     plan.stages.insert(Stage(name: "Proofreading", category: "started", color: "purple"), at: 3)
+    plan.rules = [StageRule(stage: plan.stages[3].id, action: "duration", amount: 40)]
     plan.readyOnUnblock = true
     plan.startFocus = true
     plan.deadlineLead = 3
@@ -40,8 +48,10 @@ import SwiftUI
     let dependencyGraph = try Storage.perform(graphRequest, as: GraphSnapshot.self).rows!.first!
     check(dependencyGraph.nodes.count == 2 && dependencyGraph.edges.first?.source == "Tasks/" + root.id.uuidString,
       "Typed dependency graph")
-    try render(HaruGraphView(w: w, projection: .dependencies, focus: waiting.id).padding(),
-      width: 840, height: 500, name: "dependencies")
+    if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
+      try render(HaruGraphView(w: w, projection: .dependencies, focus: waiting.id).padding(),
+        width: 840, height: 500, name: "dependencies")
+    }
     check(w.restructure(root, "checklist"), "Convert")
     let children = w.visible.filter { $0.parentID == root.id.uuidString }
     check(children.count == 2 && w.item(root.id)!.body.contains("[x]"), "Preserve checked items")
@@ -73,6 +83,11 @@ import SwiftUI
     check(w.plan.effort?[p.id] == [5, 7], "Weighted progress")
     check(w.change([w.item(waiting.id)!], "stage", .stage(plan.stages[3])), "Custom stage")
     check(w.item(waiting.id)?.focusStart != nil, "Focus")
+    check(w.item(waiting.id)?.duration == 40, "Apply stage rule")
+    w.reverseChange()
+    check(w.item(waiting.id)?.duration == nil && w.item(waiting.id)?.focusStart == nil, "Undo stage and rule")
+    w.reverseChange(redo: true)
+    check(TaskList().item(waiting.id)?.duration == 40, "Reopen with stage rule result")
     check(w.change([w.item(waiting.id)!], "stage", .stage(Stage.standard[3])), "Done")
     check(
       w.item(waiting.id)?.sessions?.count == 1 && w.plan.progress[p.id] == [4, 5],
@@ -166,6 +181,29 @@ import SwiftUI
     check(
       fresh.template(tree.id, revision: tree.revision, saving: false)
         && fresh.items.count == count + 3, "Instantiate task tree")
+    let a = Todo(title: "Confirm copy", duration: 10, completed: Date(), revision: 1)
+    let b = Todo(title: "Approve artwork", duration: 20, revision: 1)
+    let c = Todo(title: "Prepare files", body: "See [artwork](" + b.referenceText + ")",
+      duration: 15, dependencies: [a.id.uuidString, b.id.uuidString], revision: 1)
+    let d = Todo(title: "Send to printer", body: "Print [files](" + c.referenceText + ")",
+      duration: 5, dependencies: [c.id.uuidString], revision: 1)
+    _ = try TaskAccess.create([a,b,c,d])
+    fresh.reload()
+    graphRequest.focus = d.id.uuidString
+    graphRequest.flow = "vertical"
+    let chain = try Storage.perform(graphRequest, as: GraphSnapshot.self).rows!.first!
+    check(chain.criticalMinutes == 40 && chain.edges.filter(\.blocking).count == 2,
+      "Blocker path stops at completed work")
+    graphRequest.projection = .backlinks
+    graphRequest.focus = c.id.uuidString
+    let network = try Storage.perform(graphRequest, as: GraphSnapshot.self).rows!.first!
+    check(network.nodes.count == 3 && network.edges.count == 2, "Bidirectional task backlinks")
+    if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
+      try render(HaruGraphView(w: fresh, projection: .dependencies, focus: d.id).padding(),
+        width: 1020, height: 520, name: "graph")
+      try render(HaruGraphView(w: fresh, projection: .backlinks, focus: c.id).padding(),
+        width: 980, height: 500, name: "backlinks")
+    }
     print("PASS task workflows, selection rollback, undo, filters, templates and reload")
   }
   static func checkLinks() {

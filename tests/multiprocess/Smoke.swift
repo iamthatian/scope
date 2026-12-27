@@ -582,6 +582,12 @@ import PDFKit
         library.query = "한글"
         let note = library.visible[0]
         let task = try TaskAccess.previews(for: note.ref).rows![0]
+        var graph = try Storage.Request(.notes, "graph")
+        graph.focus = note.id.uuidString
+        let view = try Storage.perform(graph, as: GraphSnapshot.self).rows!.first!
+        precondition(view.edges.first?.source == "Tasks/" + task.id.uuidString)
+        precondition(view.edges.first?.target == "Notes/" + note.id.uuidString)
+        precondition(view.nodes.count == 2 && view.nodes.allSatisfy { $0.title != "Ship build" })
         if mode == "complete" {
           precondition(task.completed == nil)
           try TaskAccess.toggle(task, from: note.ref, day: nil)

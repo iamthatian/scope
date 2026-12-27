@@ -111,6 +111,7 @@ pub enum TaskChangeKind {
     Schedule,
     Dependencies,
     Position,
+    ImportBlock,
     BoardRank,
     Rank,
     Cancel,
@@ -207,6 +208,14 @@ impl Spec {
     #[cfg(feature = "schema")]
     pub fn input_schema(self, d: Domain, access: Access) -> Value {
         let mut schema = (self.schema)();
+        if self.action == "graph" {
+            schema["properties"]["depth"]["maximum"] = graph::MAX_DEPTH.into();
+            if d != Domain::Tasks {
+                if let Some(modes) = schema.pointer_mut("/properties/projection/enum").and_then(Value::as_array_mut) {
+                    modes.retain(|mode| mode != "dependencies");
+                }
+            }
+        }
         if let Some(props) = schema
             .pointer_mut("/properties/fields/properties")
             .and_then(Value::as_object_mut)
@@ -364,6 +373,10 @@ commands! {
     ListMarker "listMarker" ALL Read true "Parse a list marker." {line:String}
     Save "save" PRIVATE Internal false "Native document commit" {data:String,media:Option<Media>}
     SaveProperties "saveProperties" PRIVATE Internal false "Native property commit" {data:String,media:Option<Media>}
+    PasteHtml "pasteHtml" PRIVATE Internal false "Convert a native clipboard fragment without fetching resources" {body:String}
+    LocalSchedule "localSchedule" PRIVATE Internal false "Project a committed task catalog at one exact generation" {version:i64,data:String}
+    LoadChanges "loadChanges" PRIVATE Internal false "Refresh a device catalog incrementally" {version:i64}
+    CalendarLinks "calendarLinks" PRIVATE Internal false "Device-local EventKit link review" {command:String,id:Option<String>,name:Option<String>,data:Option<String>,revision:Option<i64>}
     MigrationSnapshot "migrationSnapshot" PRIVATE Internal false "Native migration" {data:String}
     SyncBind "syncBind" PRIVATE Internal false "CloudKit" {account:String}
     SyncPending "syncPending" PRIVATE Internal false "CloudKit" {account:String}

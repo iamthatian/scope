@@ -15,6 +15,7 @@ struct GraphSnapshot: Decodable, Sendable {
   struct Edge: Decodable, Sendable {
     let source, target, kind: String
     let context: String?
+    let blocking: Bool
     let points: [[CGFloat]]
   }
   let nodes: [Node]

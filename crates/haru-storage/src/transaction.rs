@@ -195,18 +195,20 @@ impl Store {
                     tags.retain(|t| !siblings.contains(t.as_str().unwrap_or("")))
                 }
             }
-            if tasks
-                && request["command"] == "stage"
-                && request["value"]["category"] == "started"
-                && row["focusStart"].is_null()
-            {
+            if tasks && request["command"] == "stage" {
                 if let Some(p) = row["collectionID"]
                     .as_str()
                     .filter(|p| p.starts_with("group:"))
                 {
-                    if self.get(p)?["planning"]["startFocus"] == true {
+                    let project = self.get(p)?;
+                    let plan = &project["planning"];
+                    if request["value"]["category"] == "started"
+                        && row["focusStart"].is_null()
+                        && plan["startFocus"] == true
+                    {
                         row["focusStart"] = now.into();
                     }
+                    haru_model::stage_rules::apply(plan, &before, &mut row, now)?;
                 }
             }
             if tasks {
@@ -218,6 +220,10 @@ impl Store {
         if tasks
             && rows.iter().any(|r| r["completed"].is_number())
             && matches!(request["command"].as_str(), Some("toggle" | "stage"))
+            // Without a parent or an unblocking project no other task can
+            // transition. Avoid decoding every task body to find that out.
+            && (rows.iter().any(|r|r["parentID"].is_string())
+                || self.db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id GLOB 'group:*' AND json_extract(data,'$.planning.readyOnUnblock')=1)",[],|r|r.get::<_,bool>(0))?)
         {
             let all = self.rows()?;
             haru_model::workflow::cascade(&all, &mut rows, now, |old, next| {
@@ -309,7 +315,16 @@ impl Store {
     }
     pub fn capture(&mut self, v: &Value) -> Result<Vec<Value>> {
         let original = v["id"].as_str().map(|id| self.get(id)).transpose()?;
-        let (rows, files) = crate::portable::capture(self.domain, original, v)?;
+        let (mut rows, files) = crate::portable::capture(self.domain, original, v)?;
+        if rows.iter().any(|r| r.get("_import").is_some()) {
+            let generation = self.version()?;
+            let mut groups =
+                crate::import_catalog::decorate(self.domain, &mut rows, &self.rows()?)?;
+            let count = groups.len();
+            groups.extend(rows);
+            self.commit_checked(&groups, false, &files, Some(generation))?;
+            return Ok(groups.split_off(count));
+        }
         self.commit_rows(&rows, false, &files)?;
         Ok(rows)
     }

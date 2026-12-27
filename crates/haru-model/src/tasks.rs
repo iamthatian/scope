@@ -52,6 +52,12 @@ pub(crate) fn sequential_heads<'a>(
 // shared, including when a filtered-out or late-arriving parent is absent.
 pub fn plan(request: &Value) -> Result<Value> {
     let rows = request["rows"].as_array().ok_or("Missing tasks")?;
+    plan_rows(request, rows, false)
+}
+
+// The native list can omit default depth and stage. Public clients receive
+// complete maps, including zero depth and ready.
+pub fn plan_rows(request: &Value, rows: &[Value], compact: bool) -> Result<Value> {
     let end = request["dayEnd"]
         .as_f64()
         .ok_or("Missing calendar boundary")?;
@@ -166,7 +172,10 @@ pub fn plan(request: &Value) -> Result<Value> {
             .or_else(|| request["workflows"][""].as_array())
             .map(Vec::as_slice)
             .unwrap_or_default();
-        stages.insert(id, crate::workflow::stage(row, defs));
+        let stage = crate::workflow::stage(row, defs);
+        if !compact || stage != "ready" {
+            stages.insert(id, stage);
+        }
         if row["canceled"].is_number() {
             continue;
         }
@@ -194,39 +203,43 @@ pub fn plan(request: &Value) -> Result<Value> {
     }
     if let Some(rule) = request.get("rule").filter(|rule| !rule.is_null()) {
         visible.retain(|id, (row, _)| {
-            context.matches(rule, row, stages.get(id).copied().unwrap_or(""))
+            context.matches(rule, row, stages.get(id).copied().unwrap_or("ready"))
         });
     }
     let mut by_parent = BTreeMap::<Option<&str>, Vec<&str>>::new();
-    let mut parents = BTreeMap::new();
-    for (&id, (row, _)) in &visible {
-        let parent = row["parentID"].as_str().filter(|p| visible.contains_key(p));
-        parents.insert(id, parent);
-    }
-    // Concurrent, individually legal moves may form a cycle. Resolve only in
-    // the view, retaining the original operations for subsequent edits.
-    let mut visited = HashSet::new();
-    for &id in visible.keys() {
-        let mut path = Vec::new();
-        let mut offsets = BTreeMap::new();
-        let mut cur = Some(id);
-        while let Some(at) = cur {
-            if let Some(&offset) = offsets.get(at) {
-                if let Some(&root) = path[offset..].iter().min() {
-                    parents.insert(root, None);
-                }
-                break;
-            }
-            if !visited.insert(at) {
-                break;
-            }
-            offsets.insert(at, path.len());
-            path.push(at);
-            cur = parents[at];
+    if visible.values().any(|(row, _)| row["parentID"].is_string()) {
+        let mut parents = BTreeMap::new();
+        for (&id, (row, _)) in &visible {
+            let parent = row["parentID"].as_str().filter(|p| visible.contains_key(p));
+            parents.insert(id, parent);
         }
-    }
-    for (id, parent) in parents {
-        by_parent.entry(parent).or_default().push(id)
+        // Concurrent, individually legal moves may form a cycle. Resolve only in
+        // the view, retaining the original operations for subsequent edits.
+        let mut visited = HashSet::new();
+        for &id in visible.keys() {
+            let mut path = Vec::new();
+            let mut offsets = BTreeMap::new();
+            let mut cur = Some(id);
+            while let Some(at) = cur {
+                if let Some(&offset) = offsets.get(at) {
+                    if let Some(&root) = path[offset..].iter().min() {
+                        parents.insert(root, None);
+                    }
+                    break;
+                }
+                if !visited.insert(at) {
+                    break;
+                }
+                offsets.insert(at, path.len());
+                path.push(at);
+                cur = parents[at];
+            }
+        }
+        for (id, parent) in parents {
+            by_parent.entry(parent).or_default().push(id)
+        }
+    } else {
+        by_parent.insert(None, visible.keys().copied().collect());
     }
     for children in by_parent.values_mut() {
         children.sort_by(|a, b| {
@@ -298,7 +311,9 @@ pub fn plan(request: &Value) -> Result<Value> {
             }
         }
         order.push(id);
-        depth.insert(id, n);
+        if n != 0 || !compact {
+            depth.insert(id, n);
+        }
         if let Some(children) = by_parent.remove(&Some(id)) {
             stack.extend(children.into_iter().rev().map(|c| (c, n + 1)))
         }
@@ -527,6 +542,7 @@ pub fn change(row: &mut Value, command: &str, now: f64, value: &Value, rank: usi
             crate::recurrence::toggle(row, now, command == "skip")?;
             row["status"] = Value::Null;
         }
+        "importBlock" => crate::calendar::apply(row, value)?,
         "schedule" if value.is_number() || value.is_null() => {
             row["planned"] = value.clone();
             row["someday"] = json!(false);

@@ -202,20 +202,36 @@ enum Scope: String, CaseIterable {
     super.init()
     recordsChanged()
   }
+  override func recordReplaced(_ old: Todo, with new: Todo) {
+    // Body-only changes cannot affect the schedule. Reminders carry their
+    // revision, so refresh those even when just the title changed.
+    var previous = old
+    previous.revision = new.revision
+    previous.body = new.body
+    previous.title = new.title
+    if filter.sort != "modified" { previous.modified = new.modified }
+    if previous != new || new.reminder != nil || new.placeAlert != nil || endOfDay <= Date() {
+      recordsChanged()
+    }
+  }
   override func recordsChanged() {
     guard let end = Calendar.current.dateInterval(of: .day, for: Date())?.end else { return }
     do {
       plan = try Storage.schedule(
         items, scope: group.isEmpty ? scope.rawValue : "Project", until: end,
         sequential: catalog.groups(.project).filter { $0.sequential == true }.map(\.id),
-        filter: filter, workflows: workflows, deadlineEnds: deadlineEnds(end))
+        filter: filter, workflows: workflows, deadlineEnds: deadlineEnds(end), generation: loadingGeneration)
       endOfDay = end
       let dates = Dictionary(
         uniqueKeysWithValues: plan.reminders.compactMap { key, date in
           UUID(uuidString: key).map { ($0, date) }
         })
-      let revisions = Dictionary(
-        uniqueKeysWithValues: items.map { ($0.id.uuidString, $0.revision) })
+      let keys = Set(plan.reminders.keys).union(plan.places.keys)
+      let revisions = keys.isEmpty ? [:] : Dictionary(
+        uniqueKeysWithValues: items.compactMap { row -> (String, Int)? in
+          let key = row.id.uuidString
+          return keys.contains(key) ? (key, row.revision) : nil
+        })
       guard Storage.benchmarkRoot == nil else { return }
       reminders.reconcile(dates, places: plan.places, revisions: revisions) { [weak self] in
         self?.error = $0

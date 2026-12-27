@@ -825,6 +825,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "haru-api",
+ "html5ever",
  "serde_json",
  "unicode-normalization",
  "unicode-segmentation",

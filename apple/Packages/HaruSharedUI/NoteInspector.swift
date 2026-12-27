@@ -25,6 +25,7 @@
     @ObservedObject var w: Notebook
     let row: Note
     @Environment(\.dismiss) private var dismiss
+    @GraphState private var graph = false
     @StateObject private var draft: MetadataDraft
     init(w: Notebook, row: Note) {
       self.w = w
@@ -70,7 +71,9 @@
           }
           if !draft.related.incoming.isEmpty || !draft.related.outgoing.isEmpty {
             Section("Local graph") {
-              NoteGraph(w: w, center: row, links: draft.related, open: save)
+              Button("Explore connections", systemImage: "point.3.connected.trianglepath.dotted") {
+                graph = true
+              }
             }
           }
           related("Unlinked mentions", draft.related.mentions)
@@ -86,6 +89,9 @@
       #if os(macOS)
         .frame(width: 460, height: 540)
       #endif
+      .sheet(isPresented: $graph) {
+        GraphSheet(w: w, focus: row.id, projection: .backlinks)
+      }
       .onAppear {
         do {
           var req = try Storage.Request(.notes, "related")
@@ -117,47 +123,4 @@
     }
   }
 
-  private struct NoteGraph: View {
-    let w: Notebook
-    let center: Note
-    let links: NoteRelations
-    let open: (Note?) -> Void
-    var body: some View {
-      let nodes = Set(links.incoming + links.outgoing).compactMap { w.item($0) }.sorted {
-        $0.name < $1.name
-      }
-      let height = CGFloat(max(120, 44 * nodes.count))
-      return HStack(spacing: 0) {
-        Text(center.name).lineLimit(3).frame(maxWidth: .infinity)
-        Canvas { context, size in
-          for (i, note) in nodes.enumerated() {
-            let start = CGPoint(x: 1, y: size.height / 2)
-            let end = CGPoint(
-              x: size.width - 1, y: (CGFloat(i) + 0.5) * size.height / CGFloat(nodes.count))
-            var path = Path()
-            path.move(to: start)
-            path.addLine(to: end)
-            func arrow(_ at: CGPoint, _ direction: CGFloat) {
-              let slope = atan2(end.y - start.y, end.x - start.x)
-              for angle in [slope - 0.5, slope + 0.5] {
-                path.move(to: at)
-                path.addLine(
-                  to: CGPoint(
-                    x: at.x + direction * 8 * cos(angle), y: at.y + direction * 8 * sin(angle)))
-              }
-            }
-            if links.incoming.contains(note.id) { arrow(start, 1) }
-            if links.outgoing.contains(note.id) { arrow(end, -1) }
-            context.stroke(path, with: .color(.secondary), lineWidth: 1.3)
-          }
-        }.frame(width: 70)
-        VStack(spacing: 0) {
-          ForEach(nodes) { note in
-            Button(note.name) { open(note) }.lineLimit(1).frame(
-              maxWidth: .infinity, maxHeight: .infinity)
-          }
-        }
-      }.frame(height: height)
-    }
-  }
 #endif

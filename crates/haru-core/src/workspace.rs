@@ -50,6 +50,8 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
             let graph = haru_model::graph::snapshot(store.domain(), &store.rows()?, q, incoming)?;
             Ok(json!({"rows":[graph],"version":version}))
         }
+        Command::LocalSchedule(q) => store.local_schedule(q.version, &serde_json::from_str(&q.data)?),
+        Command::CalendarLinks(_) => store.calendar_links(v),
         Command::LibraryStatus(_) => Ok(json!({"dataStatus":store.library_status()?})),
         Command::Recognized(_) => Ok(json!({"name":store.recognized(field(v,"name")?)?})),
         Command::Recognize(_) => {
@@ -100,9 +102,14 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
         ),
         Command::Filter(_) => Ok(json!({"rows":store.filtered(&v["filter"])?})),
         Command::Search(_) => Ok(json!({"rows":store.search(field(v,"data")?)?})),
-        Command::Load(_) | Command::Previews(_) => {
+        Command::Load(_) | Command::LoadChanges(_) | Command::Previews(_) => {
             if v["version"].as_i64() == Some(version) {
                 return Ok(json!({}));
+            }
+            if let Command::LoadChanges(q)=command {
+                if let Some(rows)=store.changed_items(q.version,version)? {
+                    return Ok(json!({"rows":rows,"version":version,"changed":true}));
+                }
             }
             let (mut rows, groups) =
                 haru_model::organization::catalog(store.domain(), store.rows()?);
@@ -315,6 +322,7 @@ pub(crate) fn pure(command: &Command, v: &Value) -> Option<Result<Value>> {
             q.backward.unwrap_or(false),
         )),
         Command::Statistics(q) => Ok(writing::statistics(&q.body)),
+        Command::PasteHtml(q) => haru_model::clipboard::markdown(&q.body).map(Value::String),
         Command::EditText(_) => editor::command(v),
         Command::Decorations(q) => Ok(editor::decorations(&q.body)),
         Command::CaptureTitles(q) => Ok(json!(tasks::capture_titles(&q.body))),

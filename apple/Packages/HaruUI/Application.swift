@@ -179,7 +179,18 @@ struct Application: App {
     Settings {
       PrivacyGate {
         LibrarySettings(library: delegate.workspace) {
-          Button(cloudEnabled ? "Sync now" : "Enable iCloud sync…") { delegate.enableOrSync() }
+          VStack(alignment: .leading, spacing: 8) {
+            Button(cloudEnabled ? "Sync now" : "Enable iCloud sync…") { delegate.enableOrSync() }
+            if cloudEnabled {
+              Text("This library stays linked to the Apple Account it first synced with. If you change Apple Accounts, sync pauses. Switch back to the original account and choose Sync now to resume.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            } else {
+              Text("Each Haru app syncs its own library with the Apple Account currently signed in on this device.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+          }
         }
       }.frame(width: 480, height: 540).haruTheme(appearance)
     }
