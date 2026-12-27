@@ -95,6 +95,27 @@ def check_bundle(app, unsigned, distribution):
         found[suffix] = ext
         for key in ("CFBundleVersion", "CFBundleShortVersionString"):
             require(meta[key] == info[key], f"Extension {key} mismatch")
+    companions = list((app / "Watch").glob("*.app"))
+    has_watch = phone and domain == "Tasks"
+    require(len(companions) == int(has_watch), f"Unexpected companion count for {bundle}")
+    if has_watch:
+        watch = companions[0]
+        info = read(watch / "Info.plist")
+        require(info.get("WKApplication") and info.get("WKCompanionAppBundleIdentifier") == bundle
+                and info["CFBundleIdentifier"] == bundle + ".watchkitapp", "Companion identity mismatch")
+        for key in ("CFBundleVersion", "CFBundleShortVersionString"):
+            require(info[key] == meta[key], f"Companion {key} mismatch")
+        require((watch / "Assets.car").is_file() and
+                info.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon", {}).get("CFBundleIconName") == "AppIcon",
+                "Companion app icon missing")
+        require(all(v for k, v in info.items() if k.endswith("UsageDescription")), "Empty companion purpose string")
+        if not unsigned:
+            ent = signed(watch)
+            require(ent.get("application-identifier") == "NY5862KS94." + bundle + ".watchkitapp"
+                    and not any(ent.get(key) for key in (GROUPS, CLOUD, SERVICES)),
+                    "Unexpected companion entitlements")
+            if distribution:
+                require(not ent.get("get-task-allow"), "Companion permits debugging")
     if not unsigned:
         capabilities(domain, phone, signed(app), signed(found[".capture"]), distribution)
         check_widget(phone, signed(found[".widget"]), distribution)
@@ -121,9 +142,12 @@ def collect(directory):
             (name, (host,)), = read(folder / "DistributionSummary.plist").items()
             key = "application-identifier" if phone else "com.apple.application-identifier"
             embedded = host["embeddedBinaries"]
-            require(len(embedded) == 2, f"Missing extensions for {scheme}")
+            targets = {"widget", "capture"}
+            if phone and domain == "Tasks":
+                targets.add("watchkitapp")
+            require(len(embedded) == len(targets), f"Unexpected embedded target count for {scheme}")
             embedded = {row["entitlements"][key].split(".")[-1]: row for row in embedded}
-            require(set(embedded) == {"widget", "capture"}, "Unexpected embedded targets")
+            require(set(embedded) == targets, "Unexpected embedded targets")
             extension = embedded["capture"]
             widget = embedded["widget"]
             check_widget(phone, widget["entitlements"], True)
@@ -131,7 +155,8 @@ def collect(directory):
             require(name == "Haru " + domain + suffix, f"Unexpected package for {scheme}")
             bundle = "dev.ianpark.haru-" + domain.lower()
             require(props["CFBundleIdentifier"] == bundle, "Archive identity mismatch")
-            for row, identifier in ((host, bundle), (extension, bundle + ".capture"), (widget, bundle + ".widget")):
+            identities = [(host, bundle)] + [(row, bundle + "." + name) for name, row in embedded.items()]
+            for row, identifier in identities:
                 key = "application-identifier" if phone else "com.apple.application-identifier"
                 require(row["certificate"]["type"] == "Apple Distribution"
                         and row["team"]["id"] == props["Team"]

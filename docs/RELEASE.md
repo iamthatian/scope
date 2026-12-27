@@ -2,6 +2,19 @@
 
 Run from the checkout on an Apple Silicon Mac with Xcode, the iOS Simulator runtime, Python 3, Node and Rust stable. Run `rustup target add aarch64-apple-ios aarch64-apple-ios-sim` and `cargo fetch --locked` once. The build scripts use locked dependencies offline. Use a separate checkout for simultaneous builds that change Cargo targets or SDK environments.
 
+## Pinned candidate verification
+
+Start in a clean checkout. Run `scripts/check.sh` before building in Xcode. Avoid running other Cargo or Swift builds in the same directory during verification because the app and command-line tools share generated files. Run `scripts/check-public-imports.sh` for the opt-in sample archive checks. Use `scripts/bench.sh` with idle hardware for Mac timings.
+
+Choose **Verify Candidate** on **My Mac** in the workspace. This builds the three Mac test apps and runs the physical pair, a fresh simulator and six local distribution exports. The phone needs to be connected, trusted and unlocked. The workflow installs signed development builds over the three iPhone apps without uninstalling them. The tests select isolated libraries. Live sync runs only in UUID-scoped private development zones. The distribution stage uses Xcode automatic provisioning and exports to disk. It never requests schema deployment or upload. Results are in `build/release/exports.log`. A populated public sample cache enables the simulator media checks.
+
+Check the following results against the same revision.
+
+- `build/release/candidate.log` records the Git revision and status of each stage. Inspect failures even if Xcode reports a successful build.
+- `build/paired/<run-id>/run.log` records each transfer, return edit, relaunch and fixture cleanup. The run ID comes from `build/paired/latest`. Each phone editor writes its own report. Check for `SKIP`, `UNCONFIRMED` and `OVER TARGET` separately. The phone does not request notification permission during these tests. `scripts/check-reminders.sh` verifies the Tasks adapter with native triggers and a simulated delivery service.
+- `build/release/acceptance.log` covers the disposable simulator. Marked-text and accessibility-tree checks cannot establish what a real keyboard or VoiceOver user experiences.
+- `build/release/selected-archives` points to the last successful local archive set. Verify its path against this run before using it. The distribution ZIP contains a SHA-256 manifest. A local export does not certify App Store acceptance.
+
 ## Repeatable checks
 
 For the opt-in public import check, run `scripts/check-public-imports.sh` with GitHub CLI available. The runner verifies the pinned data blobs in `tests/platform/public-imports.tsv`, imports into temporary stores, then reopens each store and compares it with its source. It never loads vault plugins. Keep third-party content out of the repository.

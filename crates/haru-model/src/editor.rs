@@ -281,6 +281,9 @@ pub fn command(v: &Value) -> Result<Value> {
         loc.checked_add(v["length"].as_u64().unwrap_or(0) as usize)
             .ok_or("Invalid range")?,
     )?;
+    if matches!(cmd, "linkBlock" | "findBlock") {
+        return block(v, s, a, b, cmd == "linkBlock");
+    }
     if matches!(
         cmd,
         "listDelete"
@@ -552,4 +555,83 @@ fn inline_style_survives_utf16_roundtrip() {
         bold(styled["body"].as_str().unwrap(), 3),
         json!({"body":"a한🌱b","location":1,"length":3})
     );
+}
+
+// A Markdown block marker lives in the replicated text. Cutting a paragraph
+// moves its reference with it. Never guess between duplicate markers.
+fn block(v: &Value, s: &str, a: usize, b: usize, create: bool) -> Result<Value> {
+    fn valid(id: &str) -> bool {
+        id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
+    }
+    let requested = field(v, "label")?;
+    if !valid(requested) {
+        return Err("Invalid block identifier".into());
+    }
+    let mut fence = Fence::default();
+    let mut current = None;
+    let mut position = 0;
+    let mut anchors = std::collections::HashMap::new();
+    for raw in s.split('\n') {
+        let end = position + raw.len();
+        let line = raw.trim_end();
+        if !fence.code(line) && !line.is_empty() {
+            let marker = line.rsplit_once(" ^haru-").filter(|(_, id)| valid(id));
+            if let Some((content, id)) = marker {
+                let loc = (!content.trim().is_empty()).then_some((position, content.len()));
+                anchors
+                    .entry(id.to_ascii_lowercase())
+                    .and_modify(|x| *x = None)
+                    .or_insert(loc);
+            }
+            if create && (position..=end).contains(&a) && b <= end && cells(line).is_none() {
+                current = Some((position + line.len(), marker.map(|(_, id)| id)));
+            }
+        }
+        position = end + 1;
+    }
+    if create {
+        let (at, existing) = current.ok_or("Place the caret in one text paragraph")?;
+        let id = existing.unwrap_or(requested).to_ascii_lowercase();
+        let mut body = s.to_owned();
+        if existing.is_none() && !anchors.contains_key(&id) {
+            body.insert_str(at, &format!(" ^haru-{id}"));
+        } else if existing.is_none() || !matches!(anchors.get(&id), Some(Some(_))) {
+            return Err("Duplicate or empty block".into());
+        }
+        return Ok(
+            json!({"body":body,"anchor":id,"location":size(&s[..a]),"length":size(&s[a..b])}),
+        );
+    }
+    let (start, len) = anchors
+        .get(&requested.to_ascii_lowercase())
+        .copied()
+        .flatten()
+        .ok_or("The linked paragraph is missing or duplicated")?;
+    Ok(json!({"body":s,"location":size(&s[..start]),"length":size(&s[start..start+len])}))
+}
+
+#[test]
+fn stable_block_moves_and_rejects_ambiguous_or_invalid_targets() {
+    let id = "b55c2882c3c94ecc909af9cd54f33677";
+    let run = |text: &str, cmd: &str, caret: usize, len: usize| {
+        command(&json!({"body":text,"command":cmd,"location":caret,"length":len,"label":id}))
+    };
+    let first = run("🌱\n한글  \ntail", "linkBlock", 3, 2).unwrap();
+    assert_eq!(first["body"], format!("🌱\n한글 ^haru-{id}  \ntail"));
+    assert_eq!(
+        run(first["body"].as_str().unwrap(), "linkBlock", 3, 2).unwrap(),
+        first
+    );
+    let renamed = format!("other\n새 🌱 ^haru-{id}");
+    let target = run(&renamed, "findBlock", 0, 0).unwrap();
+    assert_eq!(target["location"], 6);
+    assert_eq!(target["length"], 4);
+    assert!(run(&format!("{renamed}\n{renamed}"), "findBlock", 0, 0).is_err());
+    assert!(run(&format!("```\n{renamed}\n```"), "findBlock", 0, 0).is_err());
+    assert!(run("deleted", "findBlock", 0, 0).is_err());
+    for text in ["", " ", "| x | y |", "```code"] {
+        assert!(run(text, "linkBlock", 0, 0).is_err());
+    }
+    assert!(run("a\nb", "linkBlock", 0, 3).is_err());
+    assert!(run("🌱", "linkBlock", 1, 0).is_err());
 }

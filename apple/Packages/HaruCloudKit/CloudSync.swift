@@ -123,6 +123,7 @@ actor CloudSync: CKSyncEngineDelegate {
       try await engine.fetchChanges(.init(scope: .zoneIDs([DomainTransport.zone])))
       if self.engine === engine { await report(nil) }
     } catch {
+      guard self.engine === engine else { return }
       if let pending = error as? LibraryProtection.PendingSyncKey {
         await pauseForKey(pending)
       } else if (error as? CKError)?.code == .notAuthenticated {
@@ -147,6 +148,8 @@ actor CloudSync: CKSyncEngineDelegate {
     let active = engine
     engine = nil
     secure = nil
+    transport = nil
+    container = nil
     Task { await active?.cancelOperations() }
     keyAttempts += 1
     if keyAttempts <= 5 {

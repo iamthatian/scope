@@ -128,6 +128,17 @@ struct WritingView: NSViewRepresentable {
       view.enclosingScrollView?.contentView.bounds.origin ?? .zero
     )
   }
+  func revealBlock(_ library: AppModel, _ row: Row) {
+    guard library.blockVisit?.record == row.id else { return }
+    reading = false
+    DispatchQueue.main.async { [weak view] in
+      guard let view, !view.hasMarkedText(),
+        let range = library.requestedBlock(row.id, in: view.string) else { return }
+      view.jumpToHeading(range.location)
+      view.setSelectedRange(range)
+      view.scrollRangeToVisible(range)
+    }
+  }
   func restore(_ library: AppModel, _ row: Row) {
     library.readPosition[row.id] = { [weak view] in
       guard let view, !view.hasMarkedText() else { return nil }
@@ -139,6 +150,7 @@ struct WritingView: NSViewRepresentable {
         view.window?.firstResponder === view
       )
     }
+    if library.blockVisit?.record == row.id { revealBlock(library, row); return }
     let traveling = library.restoring == row.id
     if traveling {
       library.restoring = nil
@@ -206,6 +218,17 @@ struct WritingView: NSViewRepresentable {
         pasteboard.clearContents()
         pasteboard.setString(
           "\(library.kind.scheme)://\(library.kind.singular)/\(row.id)", forType: .string)
+      }, copyBlock: { [view] in
+        guard row.revision > 0, !row.trashed, !view.hasMarkedText(),
+          view.performEdit("linkBlock", label: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+            copied: { anchor in
+              let board = NSPasteboard.general
+              board.clearContents()
+              board.setString(row.referenceText + "#" + anchor, forType: .string)
+            }) else {
+          library.error = "Place the caret in one saved text paragraph and finish composing."
+          return
+        }
       }, paragraph: view.setParagraph, list: view.prefixLine, wrap: view.wrapSelection,
       fold: view.toggleFold, unfold: view.unfold, jump: view.jumpToHeading, find: view.showReplace,
       insert: { [view] in if !view.performEdit($0) { NSSound.beep() } },
@@ -278,7 +301,8 @@ struct WritingView: NSViewRepresentable {
         ) * 25
       )
       .onAppear { owner.restore(w, row) }
-      .onChange(of: w.visitNumber) { if w.restoring == row.id { owner.restore(w, row) } }
+      .onChange(of: w.blockVisit) { owner.revealBlock(w, row) }
+        .onChange(of: w.visitNumber) { if w.restoring == row.id { owner.restore(w, row) } }
       .onDisappear { owner.remember(w, row) }
     }
   }
@@ -424,6 +448,7 @@ struct WritingView: NSViewRepresentable {
       }.disabled(row.trashed)
         .onChange(of: titleFocused) { if titleFocused { onFocus?() } }
         .onChange(of: owner.focused) { if owner.focused { onFocus?() } }
+        .onChange(of: w.blockVisit) { owner.revealBlock(w, row) }
         .onChange(of: w.visitNumber) { if w.restoring == row.id { owner.restore(w, row) } }
         .onDisappear { owner.remember(w, row) }
         .onAppear {

@@ -100,7 +100,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       $0.kind == "code" && pos >= $0.start && pos <= NSMaxRange($0.range)
     }
   }
-  @discardableResult func performEdit(_ action: String, target: String? = nil, label: String? = nil)
+  @discardableResult func performEdit(_ action: String, target: String? = nil, label: String? = nil, copied: ((String) -> Void)? = nil)
     -> Bool
   {
     guard isEditable, !hasMarkedText(), selectedRanges.count == 1,
@@ -109,6 +109,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     else { return false }
     if result.body != string { apply(result.body, caret: result.location) }
     guard string == result.body else { return false }
+    if let anchor = result.anchor { copied?(anchor) }
     setSelectedRange(result.selection)
     scrollRangeToVisible(result.selection)
     window?.makeFirstResponder(self)

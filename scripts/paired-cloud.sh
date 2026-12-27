@@ -79,6 +79,28 @@ phone_phase() {
   echo "FAIL timed out on $product $phase"
   return 1
 }
+phone_editor() {
+  local product=$1 bundle="dev.ianpark.haru-${1:l}" pid
+  local result="$logs/$product-editor.txt" log="$logs/$product-editor.log"
+  echo "iPhone $product editor"
+  DEVICECTL_CHILD_HARU_UX_BENCH=1 DEVICECTL_CHILD_HARU_DEVICE_RUN=$HARU_LIVE_ID \
+    xcrun devicectl device process launch --device "$id" --timeout 25 --terminate-existing \
+      --json-output "$log.json" "$bundle" >"$log" 2>&1 || { tail -5 "$log"; return 1; }
+  pid=$(python3 -c 'import sys,json;print(json.load(open(sys.argv[1]))["result"]["process"]["processIdentifier"])' "$log.json") || return 1
+  [[ "$pid" == <-> ]] || return 1
+  for attempt in {1..45}; do
+    sleep 2
+    if xcrun devicectl device copy from --device "$id" --timeout 10 \
+        --domain-type appDataContainer --domain-identifier "$bundle" \
+        --source "Library/Caches/haru-ux-$HARU_LIVE_ID.txt" --destination "$result" >>"$log" 2>&1; then
+      cat "$result"
+      echo
+      break
+    fi
+  done
+  xcrun devicectl device process terminate --device "$id" --pid "$pid" --timeout 12 >>"$log" 2>&1 || return 1
+  [[ -f "$result" ]] && grep -q '^PASS mounted editor' "$result" && ! grep -q '^FAIL' "$result"
+}
 pending=()
 phones=()
 cleanup() {
@@ -108,6 +130,9 @@ for p in $products; do
 done
 trap - EXIT
 cleanup || result=1
+for p in $products; do
+  if ! phone_editor "$p"; then echo "FAIL $p physical editor"; result=1; fi
+done
 date
 if [[ "$result" == 0 ]]; then echo 'PASS paired suite and cleanup'; else echo 'FAIL paired suite'; fi
 exit "$result"

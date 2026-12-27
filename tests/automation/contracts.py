@@ -124,6 +124,10 @@ def exercise(root, protocol, catalog, signed_specs=None):
             kind={"notes": "folder", "tasks": "project", "journal": "journal"}[app],
         )["row"]["id"]
         assert run("input", body="메모 !high", surface="body")["title"] == "메모 !high"
+        today = "2026-12-27"
+        activity = dict(day=today, tracking="habit", name="Read")
+        tracked = run("tracking", today=today, rows=[activity])
+        assert tracked["habits"][0]["done"] and tracked["habits"][0]["streak"] == 1
         tag = run("group", name="daily", kind="tag")["row"]["id"]
         data = {"body": "한글 Hello", "fields": {"collectionID": key, "tagIDs": [tag]}}
         if app != "journal":
@@ -192,6 +196,12 @@ def exercise(root, protocol, catalog, signed_specs=None):
         run("occurrence", body="abc", query="b")
         run("statistics", body="abc")
         run("editText", command="heading", body="abc", location=0)
+        anchor = uuid.uuid4().hex
+        linked = run("editText", command="linkBlock", body="한🌱", location=0, label=anchor)
+        assert linked["anchor"] == anchor
+        moved = "abc\n" + linked["body"]
+        block = run("editText", command="findBlock", body=moved, location=0, label=anchor)
+        assert (block["location"], block["length"]) == (4, 3)
         run("decorations", body="**abc**")
         run("outline", body="# Heading")
         run("shiftList", body="- abc\n- xyz", line=1, inward=True)
@@ -211,13 +221,6 @@ def exercise(root, protocol, catalog, signed_specs=None):
             run("review", dayStart=0, dayEnd=2000000000)
             run("calendarBlock", **target(), dayStart=500, minutes=30)
             run("captureTitles", body="- one\n- two")
-            spoken = run("spokenTasks", body="Call. Read.")
-            assert (spoken["result"] if client else spoken) == ["Call", "Read"]
-            phases = run("focusPhases", start=0, minutes=25)
-            assert (phases["result"] if client else phases)[7]["end"] == 7800
-            csv = "Title,List Name,Status\nReview,Imported,1"
-            assert run("tickTick", body=csv, zone="UTC")["rows"][0]["closed"]
-            assert run("importTickTick", body=csv, parseZone="UTC")["name"] == "1"
             capture = dict(body="Review ~Work #daily !높음 내일 오후 3시", zone="Asia/Seoul")
             preview = run("capturePreview", **capture)
             assert preview["title"] == "Review", preview
@@ -225,6 +228,15 @@ def exercise(root, protocol, catalog, signed_specs=None):
             assert created["title"] == "Review" and created["collectionID"] == key
             assert created["tagIDs"] == [tag] and created["priority"] == 3
             assert created["planned"] == preview["fields"]["planned"]
+            spoken = run("spokenTasks", body="전화. Clean.")
+            assert (spoken["result"] if client else spoken) == ["전화", "Clean"]
+            phases = run("focusPhases", start=0, minutes=25)
+            if client:
+                phases = phases["result"]
+            assert len(phases) == 8 and phases[7]["end"] == 7800
+            csv = "Title,List Name,Status\nReview,Personal,1"
+            assert run("tickTick", zone="UTC", body=csv)["rows"][0]["closed"]
+            assert run("importTickTick", body=csv, parseZone="UTC")["name"] == "1"
             localized = run("capturePreview", body="Review cada lunes a las 15:30 recuérdame 10 minutos antes", locale="es-ES", zone="Europe/Madrid")
             assert localized["title"] == "Review", localized
             fields = localized["fields"]
@@ -252,8 +264,6 @@ def exercise(root, protocol, catalog, signed_specs=None):
             run("complete", **target())
             run("complete", fail=True, **target())
             assert item in [r["id"] for r in run("list", view="done")["rows"]]
-        habit = dict(day="2026-12-27", tracking="habit", name="Read")
-        assert run("tracking", rows=[habit], today=habit["day"])["habits"][0]["done"]
         run("capturePlan", body="tomorrow review")
         add = dict(requestID=uid(), body="Quick capture")
         if app == "tasks":

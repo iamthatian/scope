@@ -221,7 +221,8 @@ struct LibraryProtection: Sendable {
   }
   func removeFixtureKeys() throws {
     guard try Self.fixtureKey(domain)?.identifier == identifier else { throw CocoaError(.fileReadNoPermission) }
-    for lookup in [cloudQuery(Data(SHA256.hash(data: cloudBytes))), Self.query(domain, identifier)] {
+    let pins = pinQuery("fixture-" + Live.run)
+    for lookup in [pins, cloudQuery(Data(SHA256.hash(data: cloudBytes))), Self.query(domain, identifier)] {
       let result = SecItemDelete(lookup as CFDictionary)
       guard result == errSecSuccess || result == errSecItemNotFound else {
         throw Failure("Could not remove temporary Keychain item (\(result)).")
@@ -294,9 +295,9 @@ extension LibraryProtection {
   // Never publish rotated keys through the synchronizable Keychain.
   func bootstrap(_ id: Data? = nil) throws -> Data {
     if let id {
-      guard let bytes = try Self.read(cloudQuery(id)), bytes.count == 32,
-            Data(SHA256.hash(data: bytes)) == id else {
-        throw PendingSyncKey()
+      guard let bytes = try Self.read(cloudQuery(id)) else { throw PendingSyncKey() }
+      guard bytes.count == 32, Data(SHA256.hash(data: bytes)) == id else {
+        throw CocoaError(.fileReadCorruptFile)
       }
       return bytes
     }
@@ -307,7 +308,14 @@ extension LibraryProtection {
 
 extension LibraryProtection {
   private func pinQuery(_ account: String) -> [String: Any] {
-    var query = Self.query(domain, Data(SHA256.hash(data: Data(account.utf8) + identifier)))
+    #if HARU_LIVE_TEST
+      let pinAccount = "fixture-" + Live.run
+    #elseif os(iOS) && DEBUG && HARU_APP_GROUPS
+      let pinAccount = Live.active ? "fixture-" + Live.run : account
+    #else
+      let pinAccount = account
+    #endif
+    var query = Self.query(domain, Data(SHA256.hash(data: Data(pinAccount.utf8) + identifier)))
     query[kSecAttrService as String] = "dev.ianpark.haru.pin." + domain.rawValue
     return query
   }

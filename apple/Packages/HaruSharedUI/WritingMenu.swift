@@ -9,6 +9,7 @@ struct WritingMenu: View {
   let manageTemplates: () -> Void
   let applyTemplate: (String) -> Void
   let copyReference: () -> Void
+  let copyBlock: () -> Void
   let paragraph: (String) -> Void
   let list: (String) -> Void
   let wrap: (String) -> Void
@@ -41,6 +42,7 @@ struct WritingMenu: View {
       Menu("Insert") {
         Button("Link…", action: link)
         Button("Copy item link", action: copyReference)
+        Button("Copy paragraph link", action: copyBlock)
         Menu("Table") {
           Button("Insert table") { insert("table") }
           Button("Add row") { insert("row") }
