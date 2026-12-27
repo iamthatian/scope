@@ -139,10 +139,14 @@
         changed = nil
       }
     }
+    @Published var inputCaret: Int?
     @Published var editing = false
     @Published var inserting = false
     func textViewDidChangeSelection(_ textView: UITextView) {
-      if !applying && editing { (textView as? BodyTextView)?.updateMarkers(focused: true) }
+      if !applying && editing {
+        inputCaret = textView.markedTextRange == nil && textView.selectedRange.length == 0 ? textView.selectedRange.location : nil
+        (textView as? BodyTextView)?.updateMarkers(focused: true)
+      }
     }
     func textViewDidBeginEditing(_ textView: UITextView) {
       editing = true
@@ -388,6 +392,14 @@
       }
       if !library.query.isEmpty && !library.filter.titleOnly {
         OccurrenceControls { session.find(library.query, backward: $0) }
+      }
+      if session.editing && !session.source {
+        InputStrip(library: library, row: row, text: row.body, surface: "body", caret: session.inputCaret) { range, replacement in
+          guard let view = session.view, view.markedTextRange == nil, view.text == row.body,
+                Range(range, in: row.body) != nil else { return }
+          view.selectedRange = range
+          view.insertText(replacement)
+        }
       }
       PhoneText(session: session, text: library.binding(row, \.body), attachImage: attachImage) {
         view in

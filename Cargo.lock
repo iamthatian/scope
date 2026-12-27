@@ -796,6 +796,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "haru-api",
+ "haru-input",
  "haru-model",
  "haru-storage",
  "rusqlite",
@@ -812,6 +813,18 @@ dependencies = [
  "serde_json",
  "uniffi",
  "zeroize",
+]
+
+[[package]]
+name = "haru-input"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "haru-api",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

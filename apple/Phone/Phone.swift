@@ -180,6 +180,7 @@ struct PhoneHome: View {
   #endif
   private var itemList: some View {
     List {
+      if searching && !w.query.isEmpty { SearchSuggestions(library: w) }
       if !searching && !w.selecting && w.query.isEmpty {
         CompactHeading(w: w, title: title)
           .onAppear { headingVisible = true }
@@ -229,6 +230,9 @@ struct PhoneHome: View {
           .padding(.horizontal, 12).padding(.vertical, 6)
           .background(Kind.tasks.tint.opacity(0.10), in: .rect(cornerRadius: 14))
           .listRowSeparator(.hidden).listRowBackground(Color.clear)
+          if !w.capture.isEmpty {
+            CaptureSuggestions(w: w).listRowSeparator(.hidden).listRowBackground(Color.clear)
+          }
           if w.scope == .upcoming { CaptureDate(w: w).listRowBackground(Color.clear) }
         }
       #endif

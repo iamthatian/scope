@@ -315,6 +315,65 @@ fn apply(store: &mut Store, g: &Grant, command: &Command, mut v: Value, now: f64
         }
     }
     match command {
+        Command::CapturePreview(_) | Command::CaptureTask(_) => {
+            use haru_api::input::{Candidate, Kind, Surface};
+            let (items, groups) = organization::catalog(g.domain, store.rows()?);
+            let mut candidates: Vec<_> = groups
+                .iter()
+                .filter_map(|group| {
+                    if group["removed"] == true || group["retired"] == true {
+                        return None;
+                    }
+                    let kind = match group["kind"].as_str()? {
+                        "tag" => Kind::Tag,
+                        "project" => Kind::Destination,
+                        _ => return None,
+                    };
+                    Some(Candidate {
+                        kind,
+                        domain: g.domain,
+                        id: group["id"].as_str()?.into(),
+                        name: group["name"].as_str()?.into(),
+                        tags: None,
+                        destination: None,
+                    })
+                })
+                .collect();
+            candidates.extend(
+                items
+                    .iter()
+                    .filter(|r| r["trashed"] != true)
+                    .filter_map(|r| {
+                        Some(Candidate {
+                            kind: Kind::Reference,
+                            domain: g.domain,
+                            id: format!("haru-tasks://task/{}", r["id"].as_str()?),
+                            name: r["title"].as_str()?.into(),
+                            tags: serde_json::from_value(r["tagIDs"].clone()).ok(),
+                            destination: r["collectionID"].as_str().map(String::from),
+                        })
+                    }),
+            );
+            let q = haru_api::Input {
+                body: field(&v, "body")?.into(),
+                zone: Some(field(&v, "zone")?.into()),
+                surface: Surface::Capture,
+                caret: None,
+                marked: None,
+                candidates: Some(candidates),
+                dismissed: serde_json::from_value(v["dismissed"].clone())?,
+            };
+            let plan = haru_input::analyze(g.domain, &q, chrono::Utc::now())?;
+            if matches!(command, Command::CapturePreview(_)) {
+                return Ok(plan);
+            }
+            return edit(
+                store,
+                g,
+                &json!({"title":plan["title"],"fields":plan["fields"],"body":""}),
+                now,
+            );
+        }
         Command::List(_) => return list(store, g, &v),
         Command::DailySummary(_) | Command::AppendDay(_) => {
             let date = day(v["date"].as_str().unwrap_or("today"))?;

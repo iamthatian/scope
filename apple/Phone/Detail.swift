@@ -38,6 +38,9 @@ struct PhoneDetail: View {
                 ))
             }
           #else
+            #if TASKS
+              TitleSuggestions(w: w, row: row)
+            #endif
             HStack {
               #if TASKS
                 Button {

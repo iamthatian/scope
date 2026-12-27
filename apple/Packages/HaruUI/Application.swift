@@ -288,9 +288,12 @@ struct Search: View {
   var body: some View {
     HStack {
       Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 0) {
       TextField("Search " + w.kind.rawValue.lowercased(), text: $w.query).textFieldStyle(.plain)
         .focused($focus)
         .foregroundStyle(.primary)
+      if focus { SearchSuggestions(library: w) }
+      }
       Menu {
         SearchActions(w: w)
         Divider()

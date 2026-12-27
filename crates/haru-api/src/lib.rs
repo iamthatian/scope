@@ -1,5 +1,6 @@
 //! Shared wire contract. Storage paths, keys and authority are never command arguments.
 pub mod graph;
+pub mod input;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -367,6 +368,9 @@ commands! {
     Statistics "statistics" ALL Read true "Count writing statistics." {body:String}
     EditText "editText" ALL Read true "Apply an editor command to supplied text, using UTF-16 offsets." {body:String,command:String,location:u32,length:Option<u32>,label:Option<String>,target:Option<String>}
     Decorations "decorations" ALL Read true "Parse inline markup." {body:String}
+    Input "input" ALL Read true "Preview text with UTF-16 caret and optional candidates. No writes. Zone is an IANA name." {body:String,surface:input::Surface,caret:Option<u32>,marked:Option<bool>,zone:Option<String>,candidates:Option<Vec<input::Candidate>>,dismissed:Option<Vec<u32>>}
+    CapturePreview "capturePreview" T Read false "Resolve a task against local projects and tags without writing. Pass an IANA time zone." {body:String,zone:String,dismissed:Option<Vec<u32>>}
+    CaptureTask "captureTask" T Write false "Capture a single task with recognized metadata. Preview first. Dismiss by UTF-16 start offset." {body:String,zone:String,dismissed:Option<Vec<u32>>}
     CaptureTitles "captureTitles" T Read true "Parse task titles from pasted lines." {body:String}
     Outline "outline" ALL Read true "Build the document outline." {body:String}
     Schedule "schedule" T Read true "Plan supplied tasks using the native scheduling engine." {rows:Vec<Map>,scope:String,day_end:f64,sequential:Option<Vec<String>>,rule:Option<Map>,dates:Option<Map>,workflows:Option<Map>,deadline_ends:Option<Map>,sort:Option<String>,include_closed:Option<bool>}

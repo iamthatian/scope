@@ -144,7 +144,10 @@ enum Scope: String, CaseIterable {
   }
   @Published var review: ReviewView?
   @Published var repeatTask: Todo?
-  @Published var capture = ""
+  @Published var ignoredInput: [Int] = []
+  @Published var capture = "" {
+    didSet { if !capture.hasPrefix(oldValue) { ignoredInput = [] } }
+  }
   @Published var upcomingDate: Date?
   var earliestUpcoming: Date {
     Calendar.current.dateInterval(of: .day, for: Date())?.end ?? Date()
@@ -329,11 +332,16 @@ enum Scope: String, CaseIterable {
       scope == .today
       ? Date()
       : scope == .upcoming ? captureDate : nil
-    let rows = titles.map {
-      Todo(
-        title: $0, planned: planned, waiting: scope == .waiting ? true : nil,
+    let options = inputOptions(references: titles.contains { $0.contains("/blocked:") })
+    let rows = titles.map { title in
+      var task = Todo(
+        title: title, planned: planned, waiting: scope == .waiting ? true : nil,
         someday: scope == .someday ? true : nil, revision: 1,
         collectionID: group.isEmpty ? nil : group, tagIDs: tagFilter.map { [$0] })
+      if !title.contains(where: { $0.isNewline }) {
+        InputPlan.read(title, .tasks, "capture", options, dismissed: ignoredInput)?.apply(to: &task)
+      }
+      return task
     }
     do {
       remember(try TaskAccess.create(rows), action: "capture")

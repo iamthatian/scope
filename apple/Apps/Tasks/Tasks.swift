@@ -131,6 +131,7 @@ struct Product: View {
         if w.selecting {
           BatchBar(w: w)
         } else if w.canCapture {
+          CaptureSuggestions(w: w)
           HStack(spacing: 12) {
             Image(systemName: "plus").foregroundStyle(Kind.tasks.tint).bold()
             TextField("Add a task", text: $w.capture, axis: .vertical).lineLimit(1...3)
@@ -282,9 +283,12 @@ struct TaskLine: View {
         }
         if !w.selecting { TaskProgress(w: w, row: row) }
         if expanded && !row.trashed {
+          VStack(alignment: .leading, spacing: 2) {
           TextField("Task", text: w.binding(row, \.title), axis: .vertical)
             .textFieldStyle(.plain).font(.system(size: 16, weight: .semibold))
             .onSubmit { w.selected = nil }
+          TitleSuggestions(w: w, row: row)
+          }
           Button("Collapse task", systemImage: "chevron.up") { w.selected = nil }
             .labelStyle(.iconOnly).help("Collapse task")
         } else {
