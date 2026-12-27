@@ -73,7 +73,15 @@ enum Storage {
         }
       #endif
       if domain != .journal {
-        index = try? directory("Integration").appending(path: "entities.sqlite").path
+        let cache = try directory("Integration").appending(path: "entities.sqlite").path
+        #if !HARU_CIPHER_TEST && !HARU_LIVE_TEST
+        if !Kind.isTest && Storage.benchmarkRoot == nil && ProcessInfo.processInfo.environment["HARU_TEST_DIR"] == nil {
+          // This derived cache must never block local access to the primary store.
+          do { try LibraryProtection.protectIndex(cache) }
+          catch { return }
+        }
+        #endif
+        index = cache
       }
     }
   }

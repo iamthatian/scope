@@ -1,0 +1,11 @@
+[package]
+name = "haru-crypto"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+aes-gcm = "0.11"
+getrandom = "0.4"
+sha2 = "0.11"
+zeroize = "1"
+serde.workspace = true
+serde_json.workspace = true

@@ -37,12 +37,12 @@ struct LibrarySettings<Record: Entity, Sync: View>: View {
             }
         #endif
       }
-      Section("iCloud") { sync() }
+      Section("iCloud") { sync(); SyncSecurityControls(kind: library.kind) }
       #if JOURNAL
         JournalLockSettings()
       #endif
       ProtectionControls(library:library)
-      BackupControls(state: library.backups)
+      BackupControls(state: library.backups, library: library)
     }.formStyle(.grouped)
   }
 }

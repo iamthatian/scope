@@ -81,9 +81,7 @@ import SwiftUI
       return
     }
     do {
-      let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-      try FileManager.default.createDirectory(
-        at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      let dir = try MediaStaging.make()
       folder = dir
       #if os(iOS)
         let audio = AVAudioSession.sharedInstance()

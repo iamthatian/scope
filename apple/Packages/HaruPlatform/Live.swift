@@ -275,12 +275,15 @@
         try library.file(String(target.dropFirst("haru-file:".count)), for: row.id) == bytes,
         "Asset mismatch")
       if phase == "upload" {
+        guard let key = try LibraryProtection.current(domain) else { throw CocoaError(.fileReadNoPermission) }
+        let security = SecureZone(cloud: cloud, transport: bridge, local: key)
+        let current = try await security.load()
         for packet in before {
           let record = try await db.record(for: DomainTransport.id(packet.name))
           try check(
-            try DomainTransport.packet(record).payload.starts(with: LibraryProtection.cloudMagic),
+            try DomainTransport.packet(record).payload.starts(with: LibraryProtection.v3),
             "Server payload was not encrypted")
-          try check(try bridge.decode(record) == packet, "Server payload mismatch")
+          try check(try security.packet(record, session: current.session) == packet, "Server payload mismatch")
         }
       } else if phase == "receive" {
         try check(row.body.hasSuffix(")") && !row.trashed, "Unexpected starting state")

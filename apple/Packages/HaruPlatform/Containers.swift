@@ -94,3 +94,38 @@ extension Storage {
     return folder
   }
 }
+
+// Quick Look and AVAudioRecorder require filesystem URLs. Keep clear files
+// private and remove only our own abandoned sessions on the next launch.
+enum MediaStaging {
+  static let root = FileManager.default.temporaryDirectory.appending(path: "HaruMedia-v1")
+  static let session = UUID().uuidString
+  static let sweep: Void = {
+    let fm = FileManager.default
+    guard let folders = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+    for folder in folders where UUID(uuidString: folder.lastPathComponent) != nil && folder.lastPathComponent != session {
+      let lock = open(folder.appending(path: "lease").path, O_RDWR | O_NOFOLLOW)
+      guard lock >= 0 else { continue }
+      defer { close(lock) }
+      if flock(lock, LOCK_EX | LOCK_NB) == 0 { try? fm.removeItem(at: folder) }
+    }
+  }()
+  private static let base: Result<URL, Error> = Result {
+    _ = sweep
+    let url = root.appending(path: session)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    // Keep the lock descriptor for the lifetime of this process.
+    let fd = open(url.appending(path: "lease").path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_EXLOCK, 0o600)
+    guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+    return url
+  }
+  static func make() throws -> URL {
+    let url = try base.get().appending(path: UUID().uuidString)
+    var attrs: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+    #if os(iOS)
+    attrs[.protectionKey] = FileProtectionType.complete
+    #endif
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false, attributes: attrs)
+    return url
+  }
+}

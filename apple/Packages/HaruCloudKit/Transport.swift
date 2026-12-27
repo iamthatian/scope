@@ -9,11 +9,12 @@ struct DomainTransport: Sendable {
     static let zone = CKRecordZone.ID(
       zoneName: "HaruTest-" + Live.run, ownerName: CKCurrentUserDefaultName)
   #elseif os(iOS) && DEBUG && HARU_APP_GROUPS
-    static let zone = CKRecordZone.ID(zoneName: Live.active ? "HaruTest-" + Live.run : "HaruData",
+    static let zone = CKRecordZone.ID(zoneName: Live.active ? "HaruTest-" + Live.run : "HaruSecureV3",
       ownerName: CKCurrentUserDefaultName)
   #else
-    static let zone = CKRecordZone.ID(zoneName: "HaruData", ownerName: CKCurrentUserDefaultName)
+    static let zone = CKRecordZone.ID(zoneName: "HaruSecureV3", ownerName: CKCurrentUserDefaultName)
   #endif
+  static var secure: Bool { zone.zoneName == "HaruSecureV3" }
   static let recordType = "UpdateBatch"
   static let inlineLimit = 700_000
 
@@ -37,6 +38,9 @@ struct DomainTransport: Sendable {
   }
   static func id(_ name: String) -> CKRecord.ID { .init(recordName: name, zoneID: zone) }
   func record(_ packet: Storage.Packet) throws -> CKRecord {
+    guard !Self.secure || Kind.isTest || ProcessInfo.processInfo.environment["HARU_TEST_DIR"] != nil else {
+      throw CocoaError(.fileWriteNoPermission)
+    }
     let record = CKRecord(recordType: Self.recordType, recordID: Self.id(packet.name))
     let key = try LibraryProtection.current(domain)
     let bytes = try key?.sealCloud(packet.payload, name: packet.name) ?? packet.payload
@@ -59,7 +63,10 @@ struct DomainTransport: Sendable {
   }
   func decode(_ record: CKRecord) throws -> Storage.Packet {
     let packet = try Self.packet(record)
-    // Earlier immutable batches remain readable during a rolling migration.
+    // The legacy transport is used only by isolated compatibility fixtures.
+    if Self.secure && !Kind.isTest && ProcessInfo.processInfo.environment["HARU_TEST_DIR"] == nil {
+      throw CocoaError(.fileReadNoPermission)
+    }
     guard packet.payload.starts(with: LibraryProtection.magic) || packet.payload.starts(with: LibraryProtection.cloudMagic) else { return packet }
     guard let key = try LibraryProtection.current(domain) else {
       throw LibraryProtection.Failure(
