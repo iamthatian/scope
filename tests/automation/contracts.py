@@ -123,6 +123,7 @@ def exercise(root, protocol, catalog, signed_specs=None):
             name="Work",
             kind={"notes": "folder", "tasks": "project", "journal": "journal"}[app],
         )["row"]["id"]
+        assert run("input", body="메모 !high", surface="body")["title"] == "메모 !high"
         tag = run("group", name="daily", kind="tag")["row"]["id"]
         data = {"body": "한글 Hello", "fields": {"collectionID": key, "tagIDs": [tag]}}
         if app != "journal":
@@ -210,6 +211,13 @@ def exercise(root, protocol, catalog, signed_specs=None):
             run("review", dayStart=0, dayEnd=2000000000)
             run("calendarBlock", **target(), dayStart=500, minutes=30)
             run("captureTitles", body="- one\n- two")
+            capture = dict(body="Review ~Work #daily !높음 내일 오후 3시", zone="Asia/Seoul")
+            preview = run("capturePreview", **capture)
+            assert preview["title"] == "Review", preview
+            created = run("captureTask", **capture)["row"]
+            assert created["title"] == "Review" and created["collectionID"] == key
+            assert created["tagIDs"] == [tag] and created["priority"] == 3
+            assert created["planned"] == preview["fields"]["planned"]
             run("taskChange", targets=[target()], command="priority", value=2)
             run("duplicate", **target())
             run("restructure", **target(), command="copyTree")
@@ -229,6 +237,14 @@ def exercise(root, protocol, catalog, signed_specs=None):
             run("complete", **target())
             run("complete", fail=True, **target())
             assert item in [r["id"] for r in run("list", view="done")["rows"]]
+        run("capturePlan", body="tomorrow review")
+        add = dict(requestID=uid(), body="Quick capture")
+        if app == "tasks":
+            add.update(body="Quick capture !high tomorrow", parseZone="Asia/Seoul")
+        quick = run("quickAdd", **add)
+        assert quick["changed"] and not run("quickAdd", **add)["changed"]
+        if app == "tasks":
+            assert quick["rows"][0]["priority"] == 3
         archive = run("backup")
         assert archive["items"] and archive["media"][file] == blob
         run(

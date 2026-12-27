@@ -35,6 +35,8 @@
     }
     struct Result: Decodable {
       let title, state: String
+      var html_url: String? = nil
+      var status: String { merged == true ? "merged" : resolved ? "completed" : state }
       let merged: Bool?
       let state_reason: String?
       var resolved: Bool {
@@ -57,7 +59,14 @@
       return request
     }
     func check(token: String? = nil) async throws -> Result {
-      let request = try request(token: token)
+      guard let result = try await fetch(token: token, etag: nil).0 else {
+        throw URLError(.badServerResponse)
+      }
+      return result
+    }
+    func fetch(token: String?, etag: String?) async throws -> (Result?, String?) {
+      var request = try request(token: token)
+      request.setValue(etag, forHTTPHeaderField: "If-None-Match")
       let config = URLSessionConfiguration.ephemeral
       #if HARU_ACCEPTANCE && targetEnvironment(simulator)
         config.protocolClasses = [RepositoryFixture.self]
@@ -68,7 +77,22 @@
         configuration: config, delegate: GitHubAccess.NoRedirect(), delegateQueue: nil)
       defer { session.finishTasksAndInvalidate() }
       let (data, response) = try await session.data(for: request)
-      switch (response as? HTTPURLResponse)?.statusCode {
+      try Task.checkCancellation()
+      guard let http = response as? HTTPURLResponse, http.url == endpoint else {
+        throw URLError(.badServerResponse)
+      }
+      if http.statusCode == 429
+        || (http.statusCode == 403
+          && (http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0"
+            || http.value(forHTTPHeaderField: "Retry-After") != nil))
+      {
+        let reset = Double(http.value(forHTTPHeaderField: "X-RateLimit-Reset") ?? "") ?? 0
+        let delay = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 60
+        throw GitHubAccess.Backoff(
+          until: max(Date().addingTimeInterval(max(60, delay)), Date(timeIntervalSince1970: reset)))
+      }
+      switch http.statusCode {
+      case 304 where etag != nil: return (nil, etag)
       case 200: break
       case 401: throw GitHubAccess.Failure("Token invalid or expired. Reconnect GitHub.")
       case 403, 429:
@@ -82,8 +106,14 @@
       default: throw GitHubAccess.Failure("Couldn’t reach GitHub. Try again later.")
       }
       let result = try JSONDecoder().decode(Result.self, from: data)
-      guard !pull || result.merged != nil else { throw URLError(.cannotParseResponse) }
-      return result
+      guard pull == (result.merged != nil), ["open", "closed"].contains(result.state),
+        result.merged != true || result.state == "closed",
+        result.html_url?.lowercased() == url.absoluteString.lowercased()
+      else {
+        throw GitHubAccess.Failure(
+          "Check that the link matches the issue or pull request returned by GitHub.")
+      }
+      return (result, http.value(forHTTPHeaderField: "ETag"))
     }
   }
 
@@ -91,6 +121,9 @@
     @ObservedObject var w: TaskList
     let row: Todo
     @PlanningState var address: String
+    @EnvironmentObject private var watcher: GitHubWatcher
+    @AppStorage("haru.tasks.github.poll") private var polling = false
+    var current: Todo { w.item(row.id) ?? row }
     @PlanningState private var result: GitHubReference.Result?
     @PlanningState private var message: String?
     @PlanningState private var token = ""
@@ -108,7 +141,7 @@
           }
         if let ref = GitHubReference(address) {
           Link(ref.label, destination: ref.url)
-          if row.githubURL != ref.url.absoluteString {
+          if current.githubURL != ref.url.absoluteString {
             Button("Save link") { save(ref.url.absoluteString) }.buttonStyle(.borderedProminent)
           } else {
             Button(busy ? "Checking…" : "Refresh status") { refresh(ref) }
@@ -126,6 +159,7 @@
                 Button("Disconnect repository", role: .destructive) {
                   do {
                     try GitHubAccess.set(nil, for: ref.repository)
+                    watcher.invalidate()
                     connected = false
                     result = nil
                     message = nil
@@ -141,11 +175,38 @@
                   .disabled(busy || token.isEmpty)
               }
             }
+            if current.recurrence == nil {
+              Toggle(
+                "Watch status changes",
+                isOn: Binding(
+                  get: { current.githubWatch == true },
+                  set: { on in
+                    var updated = current
+                    updated.githubWatch = on
+                    w.save(updated)
+                    if on && polling { refresh(ref) }
+                  })
+              ).disabled(busy)
+              if current.githubWatch == true {
+                Toggle("Refresh watched links on this device", isOn: $polling)
+                if let state = current.githubState {
+                  LabeledContent("Recorded status", value: state.capitalized)
+                }
+                if let date = watcher.checked[row.id] {
+                  Text("Checked " + date.formatted(date: .abbreviated, time: .shortened)).font(
+                    .caption)
+                }
+                if let error = watcher.errors[row.id] { Text(error).foregroundStyle(.secondary) }
+                Text(
+                  "Refreshes about every 15 minutes while Tasks is active. Set merge and issue actions in Project overview → Workflow."
+                ).font(.caption).foregroundStyle(.secondary)
+              }
+            }
             if let result {
               Text(result.title).font(.headline)
               Text(result.merged == true ? "Merged" : result.state.capitalized)
-              if result.resolved && row.completed == nil && row.canceled == nil {
-                Button("Complete linked task") { if w.change([row], "toggle") { dismiss() } }
+              if result.resolved && current.completed == nil && current.canceled == nil {
+                Button("Complete linked task") { if w.change([current], "toggle") { dismiss() } }
                   .buttonStyle(.borderedProminent)
               }
             }
@@ -161,6 +222,7 @@
     }
     func refresh(_ ref: GitHubReference, connecting: Bool = false) {
       guard !busy else { return }
+      let snapshot = current
       busy = true
       message = nil
       result = nil
@@ -173,18 +235,25 @@
           let update = try await ref.check(token: credential)
           guard ref == GitHubReference(address), w.item(row.id)?.githubURL == ref.url.absoluteString
           else { return }
-          if connecting { try GitHubAccess.set(input, for: ref.repository) }
+          if connecting {
+            try GitHubAccess.set(input, for: ref.repository)
+            watcher.invalidate()
+          }
+          if snapshot.githubWatch == true { watcher.accept(update.status, for: snapshot, in: w) }
           connected = credential != nil
           result = update
         } catch { if ref == GitHubReference(address) { message = error.localizedDescription } }
       }
     }
     func save(_ value: String?) {
-      guard w.item(row.id)?.revision == row.revision else {
+      guard var updated = w.item(row.id), updated.githubURL == row.githubURL else {
         w.error = "Task changed. Reopen it to edit the link."
         return
       }
-      w.binding(row, \.githubURL).wrappedValue = value
+      updated.githubURL = value
+      updated.githubState = nil
+      updated.githubWatch = nil
+      w.save(updated)
       if !w.hasDrafts { dismiss() }
     }
   }

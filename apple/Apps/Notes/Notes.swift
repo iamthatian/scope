@@ -77,8 +77,10 @@ struct Product: View {
                             .system(size: 15, weight: .semibold)
                           ).lineLimit(1)
                         }
-                        if !row.body.isEmpty {
-                          Text(row.body.passage(matching: w.query)).lineLimit(2)
+                        if let excerpt = w.excerpt(row.id) {
+                          excerpt.lineLimit(2).multilineTextAlignment(.leading).foregroundStyle(.secondary)
+                        } else if let preview = row.listPreview(matching: w.query) {
+                          Text(preview).lineLimit(2)
                             .multilineTextAlignment(.leading)
                             .foregroundStyle(.secondary)
                         }
@@ -100,6 +102,7 @@ struct Product: View {
                       Button("Move down") { w.move(row, 1) }
                     }
                   }
+                  SearchContinuation(library: w)
                 } header: {
                   VStack(alignment: .leading, spacing: 12) {
                     Search(w: w)

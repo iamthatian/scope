@@ -131,9 +131,10 @@ struct Product: View {
         if w.selecting {
           BatchBar(w: w)
         } else if w.canCapture {
+          CaptureSuggestions(w: w)
           HStack(spacing: 12) {
             Image(systemName: "plus").foregroundStyle(Kind.tasks.tint).bold()
-            TextField("Add a task", text: $w.capture, axis: .vertical).lineLimit(1...3)
+            QuickTaskField(w: w).lineLimit(1...3)
               .textFieldStyle(.plain).focused($adding)
               .onSubmit(add)
               .onKeyPress(.return) {
@@ -175,7 +176,7 @@ struct Product: View {
             }.buttonStyle(.plain)
           }.font(.callout)
         }
-        if w.visible.isEmpty {
+        if w.visible.isEmpty && !w.hasMoreSearch && !w.searchLoading {
           VStack(spacing: 13) {
             Image(systemName: w.query.isEmpty ? w.scope.icon : "magnifyingglass").font(
               .system(size: 38, weight: .light)
@@ -201,6 +202,7 @@ struct Product: View {
                     Divider()
                   }
                 }
+                SearchContinuation(library: w)
               }
             }.modifier(ListViewport(w: w, proxy: proxy))
               .focusable().focused($listFocused).focusEffectDisabled()
@@ -282,9 +284,12 @@ struct TaskLine: View {
         }
         if !w.selecting { TaskProgress(w: w, row: row) }
         if expanded && !row.trashed {
+          VStack(alignment: .leading, spacing: 2) {
           TextField("Task", text: w.binding(row, \.title), axis: .vertical)
             .textFieldStyle(.plain).font(.system(size: 16, weight: .semibold))
             .onSubmit { w.selected = nil }
+          TitleSuggestions(w: w, row: row)
+          }
           Button("Collapse task", systemImage: "chevron.up") { w.selected = nil }
             .labelStyle(.iconOnly).help("Collapse task")
         } else {
@@ -323,7 +328,9 @@ struct TaskLine: View {
         }
         if row.trashed { Button("Restore") { w.trash(row) }.foregroundStyle(Kind.tasks.tint) }
       }.buttonStyle(.plain)
-      if !w.filter.titleOnly && Writing.occurrence(w.query, in: row.body) != nil {
+      if let excerpt = w.excerpt(row.id) {
+        excerpt.lineLimit(2).foregroundStyle(.secondary).padding(.leading, 30)
+      } else if !w.filter.titleOnly && Writing.occurrence(w.query, in: row.body) != nil {
         Text(row.body.passage(matching: w.query)).lineLimit(2).foregroundStyle(.secondary).padding(
           .leading, 30)
       }

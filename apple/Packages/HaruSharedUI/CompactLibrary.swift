@@ -55,8 +55,12 @@ struct CompactItem: View {
           if row.favorite == true {
             Image(systemName: "star.fill").foregroundStyle(.tint).accessibilityLabel("Favorite")
           }
-          Text(row.date, format: .dateTime.weekday(.wide).month(.wide).day().year())
-            .font(.system(.headline, design: .serif)).draggable(row.referenceText)
+          if w.history || w.scope == .trash {
+            Text(row.date, format: .dateTime.weekday(.wide).month(.wide).day().year())
+              .font(.system(.headline, design: .serif)).draggable(row.referenceText)
+          } else {
+            Text(row.date, style: .time).font(.headline).draggable(row.referenceText)
+          }
         #else
           if row.pinned {
             Image(systemName: "pin.fill").font(.caption).foregroundStyle(.tint).accessibilityLabel(
@@ -76,8 +80,15 @@ struct CompactItem: View {
           }
         #endif
       }
-      if !row.body.isEmpty {
-        Text(row.body.passage(matching: w.query)).lineLimit(w.kind == .journal ? 4 : 2)
+      #if NOTES
+        let preview = row.listPreview(matching: w.query)
+      #else
+        let preview = row.body.isEmpty ? nil : row.body.passage(matching: w.query)
+      #endif
+      if let excerpt = w.excerpt(row.id) {
+        excerpt.lineLimit(w.kind == .journal ? 4 : 2).font(.subheadline).foregroundStyle(.secondary)
+      } else if let preview {
+        Text(preview).lineLimit(w.kind == .journal ? 4 : 2)
           .font(.system(.subheadline, design: w.kind == .journal ? .serif : .default))
           .foregroundStyle(.secondary).lineSpacing(3)
       }
@@ -87,7 +98,7 @@ struct CompactItem: View {
           #if TASKS
             TaskSummary(row: row, scope: w.scope, sectionDate: w.headingDay(for: row))
           #elseif JOURNAL
-            Text(row.date, style: .time)
+            if w.history || w.scope == .trash { Text(row.date, style: .time) }
           #else
             Text(row.modified, format: .dateTime.month().day())
           #endif

@@ -101,7 +101,7 @@ struct Product: View {
                         entry.referenceText
                       ).font(
                         .headline)
-                      Text(entry.body.isEmpty ? entry.name : entry.body.passage(matching: w.query))
+                      (w.excerpt(entry.id) ?? Text(entry.body.isEmpty ? entry.name : entry.body.passage(matching: w.query)))
                         .foregroundStyle(.secondary)
                         .lineLimit(2).multilineTextAlignment(.leading)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(10).background(
@@ -111,6 +111,7 @@ struct Product: View {
                       in: .rect(cornerRadius: 8))
                   }.buttonStyle(.plain).id(entry.id).referenceTarget(w, entry)
                 }
+                SearchContinuation(library: w)
               }
             }.modifier(ListViewport(w: w, proxy: proxy))
           }

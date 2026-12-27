@@ -56,6 +56,17 @@ def capabilities(domain, phone, ent, extension, distribution=False):
                     "Distribution build permits debugging")
 
 
+def check_widget(phone, ent, distribution=False):
+    require(not any(ent.get(k) for k in (GROUPS, CLOUD, SERVICES)), "Widget has access to private storage")
+    if not phone:
+        require(ent.get("com.apple.security.app-sandbox"), "Widget missing sandbox")
+        require(not any(k.startswith("com.apple.security.temporary-exception.") for k in ent),
+                "Widget has sandbox exceptions")
+    if distribution:
+        require(not ent.get("get-task-allow") and not ent.get("com.apple.security.get-task-allow"),
+                "Distribution widget permits debugging")
+
+
 def signed(app):
     subprocess.run(["codesign", "--verify", "--strict", "--deep", str(app)], check=True)
     return plistlib.loads(subprocess.check_output(["codesign", "-d", "--entitlements", ":-", str(app)]))
@@ -70,15 +81,23 @@ def check_bundle(app, unsigned, distribution):
     bundle = "dev.ianpark.haru-" + domain.lower()
     require(meta["CFBundleIdentifier"] == bundle, "Unexpected host identifier")
     extensions = list((app / sub / "PlugIns").glob("*.appex"))
-    require(len(extensions) == 1, f"Expected one embedded share extension for {bundle}")
-    ext = extensions[0]
-    info = read(ext / sub / "Info.plist")
-    require(info["CFBundleIdentifier"] == bundle + ".capture" and info["HaruDomain"] == domain,
-            "Incorrect extension identity")
-    for key in ("CFBundleVersion", "CFBundleShortVersionString"):
-        require(meta[key] == info[key], f"Extension {key} mismatch")
+    require(len(extensions) == 2, f"Expected share and widget extensions for {bundle}")
+    expected = {".capture": "com.apple.share-services", ".widget": "com.apple.widgetkit-extension"}
+    found = {}
+    for ext in extensions:
+        info = read(ext / sub / "Info.plist")
+        identifier = info["CFBundleIdentifier"]
+        suffix = identifier.removeprefix(bundle)
+        require(identifier == bundle + suffix and suffix in expected and suffix not in found
+                and info["HaruDomain"] == domain, "Incorrect extension identity")
+        require(info["NSExtension"]["NSExtensionPointIdentifier"] == expected[suffix],
+                "Wrong extension type")
+        found[suffix] = ext
+        for key in ("CFBundleVersion", "CFBundleShortVersionString"):
+            require(meta[key] == info[key], f"Extension {key} mismatch")
     if not unsigned:
-        capabilities(domain, phone, signed(app), signed(ext), distribution)
+        capabilities(domain, phone, signed(app), signed(found[".capture"]), distribution)
+        check_widget(phone, signed(found[".widget"]), distribution)
     print("PASS", "unsigned structure" if unsigned else "signed capabilities", app)
 
 
@@ -100,12 +119,19 @@ def collect(directory):
                     and options["manageAppVersionAndBuildNumber"] is False
                     and options["teamID"] == props["Team"] == "NY5862KS94", f"Unexpected export for {scheme}")
             (name, (host,)), = read(folder / "DistributionSummary.plist").items()
-            extension, = host["embeddedBinaries"]
+            key = "application-identifier" if phone else "com.apple.application-identifier"
+            embedded = host["embeddedBinaries"]
+            require(len(embedded) == 2, f"Missing extensions for {scheme}")
+            embedded = {row["entitlements"][key].split(".")[-1]: row for row in embedded}
+            require(set(embedded) == {"widget", "capture"}, "Unexpected embedded targets")
+            extension = embedded["capture"]
+            widget = embedded["widget"]
+            check_widget(phone, widget["entitlements"], True)
             suffix = ".ipa" if phone else ".pkg"
             require(name == "Haru " + domain + suffix, f"Unexpected package for {scheme}")
             bundle = "dev.ianpark.haru-" + domain.lower()
             require(props["CFBundleIdentifier"] == bundle, "Archive identity mismatch")
-            for row, identifier in ((host, bundle), (extension, bundle + ".capture")):
+            for row, identifier in ((host, bundle), (extension, bundle + ".capture"), (widget, bundle + ".widget")):
                 key = "application-identifier" if phone else "com.apple.application-identifier"
                 require(row["certificate"]["type"] == "Apple Distribution"
                         and row["team"]["id"] == props["Team"]
@@ -151,7 +177,8 @@ def main():
             suffix = "Phone" if phone else ""
             capabilities(domain, phone, read(config / (domain + ".entitlements")),
                          read(ROOT / "Share" / (domain + suffix + ".entitlements")))
-    print("PASS six app and six extension entitlement configurations")
+    check_widget(False, read(ROOT / "Widgets" / "Widget.entitlements"))
+    print("PASS app, share extension and widget source capabilities")
     require(options.apps or not (options.unsigned or options.distribution), "Supply built app paths")
     if options.collect:
         require(not options.apps, "Supply only the archive directory")

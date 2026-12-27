@@ -37,6 +37,8 @@ struct SearchFilters<Record: Entity>: View {
           Toggle(
             library.kind == .journal ? "Favorites only" : "Pinned only",
             isOn: $draft.criteria.starred)
+        } footer: {
+          Text("Use quotes for an exact phrase, ㅅㅇ for 서울, or a trailing ~ for a typo, like meetign~.")
         }
         Section(library.kind == .journal ? "Entry date" : "Last modified") {
           date("From", $draft.criteria.start, exclusive: false)

@@ -11,6 +11,7 @@ pub fn validate(project: &Value) -> Result<()> {
         return Err("Expected a project".into());
     }
     crate::stage_rules::validate(plan)?;
+    crate::rules::validate(project)?;
     let mut ids = HashSet::new();
     let mut names = HashSet::new();
     let mut categories = HashSet::new();
@@ -123,6 +124,8 @@ pub fn transition(row: &mut Value, value: &Value, now: f64) -> Result<()> {
 pub fn record(before: &Value, row: &mut Value, now: f64) {
     let mut changes = vec![];
     for key in [
+        "githubState",
+        "pinned",
         "status",
         "completed",
         "canceled",
@@ -239,79 +242,112 @@ pub fn cascade(
         .filter(|v| v["completed"].is_number())
         .filter_map(|v| v["id"].as_str().map(str::to_string))
         .collect();
+    let previous: HashSet<_> = all
+        .iter()
+        .filter(|v| v["completed"].is_number())
+        .filter_map(|v| v["id"].as_str())
+        .collect();
     let mut newly: HashSet<String> = changes
         .iter()
         .filter(|v| v["completed"].is_number())
         .map(|v| v["id"].as_str().unwrap().to_string())
         .collect();
+    newly.retain(|id| !previous.contains(id.as_str()));
     let mut pending: Vec<_> = changes
         .iter()
         .filter(|v| v["completed"].is_number())
         .filter_map(|v| v["parentID"].as_str().map(str::to_string))
         .collect();
-    while let Some(key) = pending.pop() {
-        if changed.contains(&key) {
-            continue;
-        }
-        let Some(parent) = all.iter().find(|v| {
-            v["id"] == key
-                && v["autoFinish"] == true
-                && v["completed"].is_null()
-                && v["canceled"].is_null()
-                && v["trashed"] == false
-        }) else {
-            continue;
-        };
-        if all.iter().any(|v| {
-            v["parentID"] == key
-                && v["trashed"] == false
-                && v["canceled"].is_null()
-                && !done.contains(v["id"].as_str().unwrap_or(""))
-        }) {
-            continue;
-        }
-        let mut next = parent.clone();
-        crate::tasks::change(&mut next, "toggle", now, &Value::Null, 0)?;
-        record(parent, &mut next, now);
-        log(parent, &next)?;
-        if next["completed"].is_number() {
-            newly.insert(key.clone());
-            done.insert(key.clone());
-            if let Some(p) = parent["parentID"].as_str() {
-                pending.push(p.into())
-            }
-        }
-        changed.insert(key);
-        changes.push(next);
-    }
     let dag = crate::graph::Dependencies::new(all);
-    for row in all.iter().filter(|v| {
-        v["trashed"] == false
-            && v["waiting"] != true
-            && v["canceled"].is_null()
-            && v["completed"].is_null()
-    }) {
-        if changed.contains(field(row, "id")?)
-            || !dag.effective(row).any(|d| newly.contains(d))
-            || !dag.effective(row).all(|d| done.contains(d))
-        {
-            continue;
+    loop {
+        while let Some(key) = pending.pop() {
+            if changed.contains(&key) {
+                continue;
+            }
+            let Some(parent) = all.iter().find(|v| {
+                v["id"] == key
+                    && v["autoFinish"] == true
+                    && v["completed"].is_null()
+                    && v["canceled"].is_null()
+                    && v["trashed"] == false
+            }) else {
+                continue;
+            };
+            if all.iter().any(|v| {
+                v["parentID"] == key
+                    && v["trashed"] == false
+                    && v["canceled"].is_null()
+                    && !done.contains(v["id"].as_str().unwrap_or(""))
+            }) {
+                continue;
+            }
+            let mut next = parent.clone();
+            crate::tasks::change(&mut next, "toggle", now, &Value::Null, 0)?;
+            record(parent, &mut next, now);
+            log(parent, &next)?;
+            if next["completed"].is_number() {
+                newly.insert(key.clone());
+                done.insert(key.clone());
+                if let Some(p) = parent["parentID"].as_str() {
+                    pending.push(p.into())
+                }
+            }
+            changed.insert(key);
+            changes.push(next);
         }
-        let Some(p) = all
-            .iter()
-            .find(|p| p["id"] == row["collectionID"] && p["planning"]["readyOnUnblock"] == true)
-        else {
-            continue;
-        };
-        if let Some(stage) = p["planning"]["stages"]
-            .as_array()
-            .and_then(|v| v.iter().find(|s| s["category"] == "ready"))
-        {
+        let count = done.len();
+        for row in all.iter().filter(|v| {
+            v["trashed"] == false
+                && v["waiting"] != true
+                && v["canceled"].is_null()
+                && v["completed"].is_null()
+        }) {
+            if changed.contains(field(row, "id")?)
+                || !dag.effective(row).any(|d| newly.contains(d))
+                || !dag.effective(row).all(|d| done.contains(d))
+            {
+                continue;
+            }
+            let Some(p) = all.iter().find(|p| {
+                p["id"] == row["collectionID"]
+                    && (p["planning"]["readyOnUnblock"] == true
+                        || p["planning"]["automations"].is_array())
+            }) else {
+                continue;
+            };
             let mut next = row.clone();
-            crate::tasks::change(&mut next, "stage", now, stage, 0)?;
+            if p["planning"]["readyOnUnblock"] == true {
+                let stage = p["planning"]["stages"]
+                    .as_array()
+                    .and_then(|v| v.iter().find(|s| s["category"] == "ready"))
+                    .ok_or("Missing Ready stage")?;
+                crate::tasks::change(&mut next, "stage", now, stage, 0)?;
+            }
+            crate::rules::apply(p, row, &mut next, now, Some("unblocked"))?;
+            if next == *row {
+                continue;
+            }
+            next["revision"] = row["revision"]
+                .as_i64()
+                .and_then(|n| n.checked_add(1))
+                .ok_or("Invalid revision")?
+                .into();
+            next["modified"] = now.into();
             record(row, &mut next, now);
             log(row, &next)?;
+            let key = field(row, "id")?.to_string();
+            changed.insert(key.clone());
+            if next["completed"].is_number() {
+                done.insert(key.clone());
+                newly.insert(key);
+                if let Some(id) = row["parentID"].as_str() {
+                    pending.push(id.to_string());
+                }
+            }
             changes.push(next);
+        }
+        if count == done.len() {
+            break;
         }
     }
     Ok(())

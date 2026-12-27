@@ -28,6 +28,8 @@ private struct GraphOptions: Equatable {
   var localOnly = false
   var relation = ""
   var generation = 0
+  var orientation = "auto"
+  var project = ""
 }
 
 struct HaruGraphView: View {
@@ -45,6 +47,11 @@ struct HaruGraphView: View {
   @GraphState private var critical = false
   @GraphState private var target: String?
   @GraphState private var showingList = false
+  @GraphState private var navigator = false
+  @GraphState private var minimap = false
+  @GraphState private var jump = 0
+  @GraphState private var fitted = false
+  @GraphState private var canvasSize = CGSize.zero
   @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
   @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -55,7 +62,21 @@ struct HaruGraphView: View {
   }
 
   private var focusKey: String? { options.focus.map { w.kind.rawValue + "/" + $0 } }
-  private var zoom: CGFloat { min(2, max(0.45, scale * magnification)) }
+  private var baseScale: CGFloat {
+    guard fitted, let graph, canvasSize.width > 0, canvasSize.height > 0 else { return scale }
+    return min(1, canvasSize.width / max(1, graph.width), canvasSize.height / max(1, graph.height))
+  }
+  private var zoom: CGFloat { min(2, max(0.0001, baseScale * magnification)) }
+  private func setZoom(_ value: CGFloat) {
+    scale = min(2, max(0.0001, value))
+    fitted = false
+  }
+  private func locate(_ key: String) {
+    selected = key
+    showingList = false
+    setZoom(1)
+    jump += 1
+  }
   private var layered: Bool { options.projection == .dependencies }
 
   var body: some View {
@@ -97,12 +118,13 @@ struct HaruGraphView: View {
                 highlight: critical
                   ? Dictionary(
                     uniqueKeysWithValues: zip(graph.criticalPath, graph.criticalPath.dropFirst()))
-                  : [:], tint: w.kind.tint
+                  : [:], tint: w.kind.tint, select: locate, minimap: minimap, jump: jump
               ) { node in card(node) }
+              .onGeometryChange(for: CGSize.self) { $0.size } action: { canvasSize = $0 }
               .simultaneousGesture(
                 MagnifyGesture().updating($magnification) { value, state, _ in
                   state = value.magnification
-                }.onEnded { scale = min(2, max(0.45, scale * $0.magnification)) })
+                }.onEnded { setZoom(baseScale * $0.magnification) })
             }
             if let node = graph.nodes.first(where: { $0.key == selected }) {
               inspector(node, graph)
@@ -119,6 +141,11 @@ struct HaruGraphView: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     .onChange(of: voiceOver || typeSize.isAccessibilitySize, initial: true) {
       if voiceOver || typeSize.isAccessibilitySize { showingList = true }
+    }
+    .sheet(isPresented: $navigator) {
+      if !privacy.locked, let graph {
+        GraphNavigator(graph: graph) { node in locate(node.key) }
+      }
     }
     .task(id: options) { await load() }
     .onChange(of: w.items) { options.generation += 1 }
@@ -140,12 +167,16 @@ struct HaruGraphView: View {
       request.focus = options.focus
       request.depth = options.depth
       request.direction = options.direction
-      request.flow = sizeClass == .compact ? "vertical" : "horizontal"
+      request.flow = options.orientation == "auto"
+        ? (sizeClass == .compact ? "vertical" : "horizontal") : options.orientation
       request.hideCompleted = options.hideCompleted
       if options.localOnly { request.domains = [w.kind.rawValue] }
       if !options.relation.isEmpty { request.relations = [options.relation] }
       #if TASKS
-        if options.focus == nil { request.ids = w.visible.map { $0.id.uuidString } }
+        if options.focus == nil {
+          if options.project.isEmpty { request.ids = w.visible.map { $0.id.uuidString } }
+          else { request.projectID = options.project }
+        }
       #endif
       let next = try await GraphReader.shared.read(request)
       guard !Task.isCancelled, !privacy.locked else { return }
@@ -174,14 +205,36 @@ struct HaruGraphView: View {
         Text("Backlinks").font(.headline)
       #endif
       Spacer()
+      Button("Find in graph", systemImage: "magnifyingglass") { navigator = true }
+        .labelStyle(.iconOnly).disabled(graph == nil)
       Menu {
+        if !showingList {
+          Button("Fit graph", systemImage: "arrow.up.left.and.arrow.down.right") { fitted = true }
+          if let selected {
+            Button("Zoom to selection", systemImage: "scope") { locate(selected) }
+          }
+          Toggle("Minimap", isOn: $minimap)
+        }
+        #if TASKS
+        if layered {
+          Picker("Layout", selection: $options.orientation) {
+            Text("Automatic").tag("auto")
+            Text("Left to right").tag("horizontal")
+            Text("Top to bottom").tag("vertical")
+          }
+        }
+        Picker("Project", selection: $options.project) {
+          Text("Current task list").tag("")
+          ForEach(w.catalog.groups(.project)) { project in Text(project.name).tag(project.id) }
+        }.onChange(of: options.project) { options.focus = nil; selected = nil }
+        #endif
         Picker("Direction", selection: $options.direction) {
           Text("Both directions").tag("both")
           Text(layered ? "Prerequisites" : "Incoming").tag("incoming")
           Text(layered ? "Dependents" : "Outgoing").tag("outgoing")
         }
         Picker("Depth", selection: $options.depth) {
-          ForEach([1, 2, 3, 4, 6, 12], id: \.self) { Text("\($0) steps").tag($0) }
+          ForEach(Array(0...12), id: \.self) { Text("\($0) steps").tag($0) }
         }
         if !layered {
           Toggle("Only this app", isOn: $options.localOnly)
@@ -226,10 +279,10 @@ struct HaruGraphView: View {
       }
       Spacer()
       if !showingList {
-        Button("Zoom out", systemImage: "minus.magnifyingglass") { scale = max(0.45, scale / 1.2) }
+        Button("Zoom out", systemImage: "minus.magnifyingglass") { setZoom(zoom / 1.2) }
           .labelStyle(.iconOnly).keyboardShortcut("-")
-        Button("\(Int(zoom*100))%") { scale = 1 }.monospacedDigit().keyboardShortcut("0")
-        Button("Zoom in", systemImage: "plus.magnifyingglass") { scale = min(2, scale * 1.2) }
+        Button(zoom < 0.01 ? "<1%" : "\(Int(zoom*100))%") { setZoom(1) }.monospacedDigit().keyboardShortcut("0")
+        Button("Zoom in", systemImage: "plus.magnifyingglass") { setZoom(zoom * 1.2) }
           .labelStyle(.iconOnly).keyboardShortcut("=")
       }
     }.buttonStyle(.borderless)

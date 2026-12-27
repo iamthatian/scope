@@ -100,7 +100,11 @@ impl TokenSink for Html {
             if tag.kind == StartTag {
                 for attr in tag.attrs {
                     let (name, key) = (tag.name.as_ref(), attr.name.local.as_ref());
-                    if matches!(
+                    if (name, key) == ("en-media", "hash") {
+                        self.0
+                            .borrow_mut()
+                            .push((format!("en-media:{}", attr.value), true));
+                    } else if matches!(
                         (name, key),
                         ("img" | "video" | "audio" | "source" | "embed", "src")
                             | ("object", "data")
@@ -125,6 +129,69 @@ fn html_links(text: &str) -> Vec<(String, bool)> {
     tokenizer.end();
     tokenizer.sink.0.into_inner()
 }
+// Substitute short markers before text conversion so wrapping and HTML escaping
+// cannot damage attachment keys. Never use a source-controlled marker.
+pub(crate) fn render_html(
+    html: &str,
+    mut resolve: impl FnMut(&str, bool) -> Result<Option<String>>,
+) -> Result<String> {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?is)<!--.*?-->|<(?:script|style)\b[^>]*>.*?</(?:script|style)\s*>|<(?:en-media|img|video|audio|source|embed|object|a)\b(?:[^>"']|"[^"]*"|'[^']*')*>"#
+    ).unwrap()
+    });
+    let prefix = uuid::Uuid::new_v4().simple().to_string();
+    let mut marked = String::new();
+    let mut links = Vec::new();
+    let mut last = 0;
+    for tag in TAG.find_iter(html) {
+        let raw = tag.as_str();
+        if raw.starts_with("<!--")
+            || raw
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case("<scr") || s.eq_ignore_ascii_case("<sty"))
+        {
+            continue;
+        }
+        let mut replaced = false;
+        for (target, required) in html_links(raw) {
+            if target.starts_with('#')
+                || target.starts_with("//")
+                || target.starts_with("https:")
+                || target.starts_with("http:")
+            {
+                continue;
+            }
+            if let Some(link) = resolve(&target, required)? {
+                if !replaced {
+                    marked.push_str(&html[last..tag.start()]);
+                    last = tag.end();
+                    replaced = true;
+                }
+                marked.push_str(&format!(" {prefix}{}X ", links.len()));
+                links.push(link);
+            }
+        }
+    }
+    marked.push_str(&html[last..]);
+    let text = html2text::from_read(marked.as_bytes(), 10000)?;
+    let mut out = String::new();
+    let mut parts = text.split(&prefix);
+    out.push_str(parts.next().unwrap_or(""));
+    let mut seen = vec![false; links.len()];
+    for part in parts {
+        let (n, tail) = part.split_once('X').ok_or("Malformed media marker")?;
+        let i = n.parse::<usize>()?;
+        out.push_str(links.get(i).ok_or("Unknown media marker")?);
+        seen[i] = true;
+        out.push_str(tail);
+    }
+    if seen.contains(&false) {
+        return Err("HTML conversion dropped an attachment".into());
+    }
+    Ok(out)
+}
+
 static MARKDOWN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"!?\[\[([^\]|\n]+)(?:\|[^\]\n]*)?\]\]|!?\[[^\]\n]*\]\((<[^>\n]*>|[^)\n]+)\)"#)
         .unwrap()
@@ -243,19 +310,9 @@ impl Resources<'_> {
         let original = row["body"].as_str().ok_or("Missing body")?;
         let mut links = Vec::new();
         let mut text = if row["html"] == true {
-            for (raw, required) in html_links(original) {
-                if raw.starts_with("https:")
-                    || raw.starts_with("http:")
-                    || raw.starts_with("//")
-                    || raw.starts_with('#')
-                {
-                    continue;
-                }
-                if let Some(link) = self.link(base, &[&raw], required, None)? {
-                    links.push(link)
-                }
-            }
-            html2text::from_read(original.as_bytes(), 120)?
+            render_html(original, |raw, required| {
+                self.link(base, &[raw], required, None)
+            })?
         } else {
             let mut out = String::new();
             let mut fence = None;
@@ -302,9 +359,28 @@ impl Resources<'_> {
             }
             out
         };
+        if let Some(paths) = row["sidecars"].as_array() {
+            for path in paths {
+                let encoded = percent_encoding::utf8_percent_encode(
+                    path.as_str().ok_or("Invalid sidecar")?,
+                    percent_encoding::NON_ALPHANUMERIC,
+                )
+                .to_string();
+                if let Some(link) = self.link("", &[&encoded], true, None)? {
+                    links.push(link)
+                }
+            }
+        }
         if let Some(items) = row["resources"].as_array() {
             for item in items {
-                let refs = identifiers(item);
+                let mut refs = identifiers(item);
+                let digest = item["md5"]
+                    .as_str()
+                    .filter(|h| h.len() == 32 && h.bytes().all(|c| c.is_ascii_hexdigit()));
+                if let Some(hash) = digest {
+                    refs.insert(0, hash)
+                }
+                let mut resolved = None;
                 let preferred = [
                     "fileName", "filename", "FileName", "Filename", "name", "Name",
                 ]
@@ -315,13 +391,43 @@ impl Resources<'_> {
                     .find_map(|k| item[*k].as_str())
                 {
                     let key = self.attach(&data.split_ascii_whitespace().collect::<String>())?;
-                    links.push(format!(
+                    resolved = Some(format!(
                         "[{}](haru-file:{key})",
                         safe(preferred.unwrap_or("Attachment"))
                     ));
                 } else if let Some(link) = self.link(base, &refs, true, preferred)? {
-                    links.push(link)
+                    resolved = Some(link)
                 }
+                if let Some(link) = resolved {
+                    if let Some(hash) = digest.filter(|_| !self.plan) {
+                        let key = crate::media::references(&link)
+                            .next()
+                            .ok_or("Invalid media link")?;
+                        let bytes =
+                            haru_replica::decode(self.files[key].as_str().ok_or("Missing media")?)?;
+                        if !format!("{:x}", md5::compute(bytes)).eq_ignore_ascii_case(hash) {
+                            return Err("Day One attachment checksum mismatch".into());
+                        }
+                    }
+                    let mut placed = false;
+                    if let Some(id) = item["identifier"].as_str().filter(|s| !s.is_empty()) {
+                        for prefix in [
+                            "//", "/photo/", "/video/", "/audio/", "/file/", "/pdf/", "/",
+                        ] {
+                            let token = format!("![](dayone-moment:{prefix}{id})");
+                            if text.contains(&token) {
+                                text = text.replace(&token, &link);
+                                placed = true;
+                            }
+                        }
+                    }
+                    if !placed {
+                        links.push(link)
+                    }
+                }
+            }
+            if text.contains("![](dayone-moment:") {
+                return Err("Missing Day One inline media".into());
             }
         }
         for link in links {
@@ -335,6 +441,55 @@ impl Resources<'_> {
         Ok(())
     }
 }
+// The export associates sidecars by local timestamp, without a document ID.
+// Never assign a file to multiple entries just because their dates are close.
+fn assign_sidecars(rows: &mut [Value], index: &Index) -> Result<()> {
+    let mut by_second = HashMap::<String, Vec<usize>>::new();
+    for (i, row) in rows.iter_mut().enumerate() {
+        if let Some(obj) = row.as_object_mut() {
+            obj.remove("sidecars");
+        }
+        if let Some(folder) = row["diarium"].as_str() {
+            let base = row["relative"].as_str().unwrap_or("");
+            let parent = base.rsplit_once('/').map_or("", |(p, _)| p);
+            by_second
+                .entry(folded(format!("{parent}/{folder}").trim_start_matches('/')))
+                .or_default()
+                .push(i);
+        }
+    }
+    if by_second.is_empty() {
+        return Ok(());
+    }
+    let mut assigned = HashMap::<usize, Vec<&str>>::new();
+    for (name, path) in &index.paths {
+        let Some((folder, _)) = name.rsplit_once('/') else {
+            continue;
+        };
+        let Some((second, ms)) = folder.split_at_checked(folder.len().saturating_sub(3)) else {
+            continue;
+        };
+        if ms.len() != 3 || !ms.bytes().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Some(candidates) = by_second.get(second) else {
+            continue;
+        };
+        let [i] = candidates.as_slice() else {
+            return Err("Multiple Diarium entries match the same media folder".into());
+        };
+        assigned
+            .entry(*i)
+            .or_default()
+            .push(path.as_deref().ok_or("Ambiguous Diarium file")?);
+    }
+    for (i, mut paths) in assigned {
+        paths.sort_unstable();
+        rows[i]["sidecars"] = json!(paths);
+    }
+    Ok(())
+}
+
 pub(crate) fn apply(
     domain: Domain,
     rows: &mut [Value],
@@ -348,6 +503,7 @@ pub(crate) fn apply(
             index.add(path.as_str().ok_or("Invalid export path")?)
         }
     }
+    assign_sidecars(rows, &index)?;
     let mut resources = Resources {
         domain,
         index,

@@ -48,6 +48,15 @@ pub(super) fn preview(text: &str, limit: usize) -> String {
 // Never infer edges from matching titles or index fenced examples.
 pub fn references(row: &Value) -> Vec<Reference> {
     let mut result = Vec::new();
+    for id in row["board"].as_object().into_iter().flat_map(|board| board.values())
+        .filter_map(|card| card["note"].as_str()) {
+        result.push(Reference {
+            domain: Domain::Notes,
+            id: id.to_owned(),
+            kind: Relation::References,
+            context: Some("Pinned on whiteboard".to_owned()),
+        });
+    }
     for link in row["links"].as_array().into_iter().flatten() {
         let target = &link["target"];
         if let (Some(domain), Some(id)) = (

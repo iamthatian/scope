@@ -73,6 +73,9 @@ impl Document {
         let mut tags = Vec::new();
         let mut dependencies = Vec::new();
         for (k, v) in map.as_object().ok_or("Invalid Loro fields")? {
+            if let Some(card) = k.strip_prefix("b:") {
+                row["board"][card] = serde_json::from_str(v.as_str().ok_or("Invalid card")?)?;
+            }
             if let Some(dep) = k.strip_prefix("d:") {
                 dependencies.push(dep);
             }
@@ -129,11 +132,21 @@ impl Document {
                 fields.insert(key, true)?;
             }
         }
+        // A position and its card move atomically. Different cards merge independently.
+        if let Some(cards) = row["board"].as_object() {
+            for (id, card) in cards {
+                let key = format!("b:{id}");
+                let encoded = card.to_string();
+                if old[&key] != encoded {
+                    fields.insert(&key, encoded)?;
+                }
+            }
+        }
         // Only touched fields get new operations. This preserves concurrent edits to other fields.
         for (k, value) in row.as_object().ok_or("Invalid entity")? {
             if matches!(
                 k.as_str(),
-                "tagIDs" | "dependencies" | "id" | "revision" | "body"
+                "board" | "tagIDs" | "dependencies" | "id" | "revision" | "body"
             ) {
                 continue;
             }
@@ -144,6 +157,11 @@ impl Document {
             }
         }
         for key in old.as_object().ok_or("Invalid attributes")?.keys() {
+            if let Some(id) = key.strip_prefix("b:") {
+                if row["board"].get(id).is_none() {
+                    fields.delete(key)?;
+                }
+            }
             if (key.starts_with("t:") || key.starts_with("d:")) && !tags.contains(key) {
                 fields.delete(key)?;
             }
@@ -459,4 +477,26 @@ fn repeated_partial_markdown_edits_preserve_source() {
         let projected = doc.project(Domain::Notes, "x", revision).unwrap();
         assert_eq!(projected["body"], value, "edit {revision}");
     }
+}
+
+#[test]
+fn board_merges_independent_moves_and_deletes() -> Result<()> {
+    let mut row = json!({"id":"n","body":"body","board":{
+        "a":{"x":0,"y":0,"text":"one"}, "b":{"x":9,"y":1,"text":"two"}
+    }});
+    let a = Document::restore(None)?;
+    let start = a.edit(Domain::Notes, &row, 1)?;
+    let b = Document::restore(Some(&start.snapshot))?;
+    let mut other = row.clone();
+    row["board"]["a"]["x"] = json!(42);
+    other["board"].as_object_mut().unwrap().remove("b");
+    let left = a.edit(Domain::Notes, &row, 1)?;
+    let right = b.edit(Domain::Notes, &other, 2)?;
+    a.import(&right.snapshot)?;
+    b.import(&left.snapshot)?;
+    let merged = a.project(Domain::Notes, "n", 3)?;
+    assert_eq!(merged, b.project(Domain::Notes, "n", 3)?);
+    assert_eq!(merged["board"], json!({"a":{"x":42,"y":0,"text":"one"}}));
+    assert_eq!(merged["body"], "body");
+    Ok(())
 }

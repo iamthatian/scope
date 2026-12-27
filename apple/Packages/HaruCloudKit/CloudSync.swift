@@ -11,6 +11,9 @@ actor CloudSync: CKSyncEngineDelegate {
   private var container: CKContainer?
   private var starting = false
   private var stopped = false
+  private var keyRetry: Task<Void, Never>?
+  private var keyAttempts = 0
+  var waitingForKey: Bool { keyAttempts > 0 && !stopped }
   private var queue: [String: Storage.Packet] = [:]
 
   init(domain: Kind, report: @escaping @MainActor @Sendable (String?) -> Void) {
@@ -22,6 +25,8 @@ actor CloudSync: CKSyncEngineDelegate {
 
   func start() async {
     guard !starting, !stopped, engine == nil else { return }
+    keyRetry?.cancel()
+    keyRetry = nil
     starting = true
     defer { starting = false }
     do {
@@ -39,6 +44,9 @@ actor CloudSync: CKSyncEngineDelegate {
       #if HARU_LIVE_TEST
       var configuration = base
       configuration.automaticallySync = false
+      #elseif os(iOS) && DEBUG && HARU_APP_GROUPS
+      var configuration = base
+      if Live.active { configuration.automaticallySync = false }
       #else
       let configuration = base
       #endif
@@ -50,7 +58,7 @@ actor CloudSync: CKSyncEngineDelegate {
         ])
       }
       try enqueue()
-      await report(nil)
+      if !waitingForKey { await report(nil) }
     } catch {
       if (error as? CKError)?.code == .notAuthenticated {
         await pauseForAccountChange()
@@ -86,9 +94,11 @@ actor CloudSync: CKSyncEngineDelegate {
     guard !stopped, let engine else { return }
     do {
       try await engine.sendChanges()
+      guard self.engine === engine else { return }
       try await engine.fetchChanges(.init(scope: .zoneIDs([DomainTransport.zone])))
-      if !stopped { await report(nil) }
+      if self.engine === engine { await report(nil) }
     } catch {
+      guard self.engine === engine else { return }
       if (error as? CKError)?.code == .notAuthenticated {
         await pauseForAccountChange()
       } else {
@@ -105,9 +115,37 @@ actor CloudSync: CKSyncEngineDelegate {
     await report(reason)
   }
 
+  // Keychain and CloudKit have independent delivery schedules. Drop the
+  // failed engine before it can publish a cursor past an unreadable packet.
+  // Only a missing key is retryable. Keep authentication failures terminal.
+  private func pauseForKey(_ error: LibraryProtection.PendingSyncKey) async {
+    let active = engine
+    engine = nil
+    queue.removeAll()
+    Task { await active?.cancelOperations() }
+    keyAttempts += 1
+    if keyAttempts <= 5 {
+      let delay = 3 << (keyAttempts - 1)
+      keyRetry = Task { [weak self] in
+        do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+        await self?.retryIfWaiting()
+      }
+    }
+    await report("Sync paused. " + error.localizedDescription)
+  }
+
+  private func retryIfWaiting() async {
+    guard !Task.isCancelled, waitingForKey, engine == nil, !starting else { return }
+    keyRetry = nil
+    await syncNow()
+  }
+
   // An Apple Account change is recoverable. Keep the local library bound to its
   // original account, while allowing a later sign-in to restart the engine.
   private func pauseForAccountChange() async {
+    keyRetry?.cancel()
+    keyRetry = nil
+    keyAttempts = 0
     let active = engine
     engine = nil
     transport = nil
@@ -130,6 +168,7 @@ actor CloudSync: CKSyncEngineDelegate {
     guard !stopped, engine === syncEngine, let transport else { return nil }
     do {
       try await checkAccount()
+      guard engine === syncEngine else { return nil }
       let records = try syncEngine.state.pendingRecordZoneChanges.compactMap {
         change -> CKRecord? in
         guard context.options.scope.contains(change), case .saveRecord(let id) = change,
@@ -139,6 +178,7 @@ actor CloudSync: CKSyncEngineDelegate {
       }
       return records.isEmpty ? nil : CKSyncEngine.RecordZoneChangeBatch(recordsToSave: records)
     } catch {
+      guard engine === syncEngine else { return nil }
       if (error as? CKError)?.code == .notAuthenticated {
         await pauseForAccountChange()
       } else {
@@ -162,6 +202,7 @@ actor CloudSync: CKSyncEngineDelegate {
         try transport.persist(JSONEncoder().encode(state.stateSerialization))
       case .fetchedRecordZoneChanges(let changes):
         try await checkAccount()
+        guard engine === syncEngine else { return }
         var changed = false
         for modification in changes.modifications
         where modification.record.recordID.zoneID == DomainTransport.zone {
@@ -170,6 +211,11 @@ actor CloudSync: CKSyncEngineDelegate {
         }
         if changed {
           notify_post(domain.scheme + ".changed")
+          await report(nil)
+        }
+      case .didFetchChanges:
+        if waitingForKey {
+          keyAttempts = 0
           await report(nil)
         }
       case .sentRecordZoneChanges(let changes):
@@ -189,6 +235,7 @@ actor CloudSync: CKSyncEngineDelegate {
           default: await report(failure.error.localizedDescription)
           }
         }
+        guard engine === syncEngine else { return }
         try transport.acknowledge(saved)
         for name in saved where (queue[name]?.payload.count ?? 0) > DomainTransport.inlineLimit - 96 {
           try? FileManager.default.removeItem(at: transport.assetURL(name))
@@ -206,7 +253,10 @@ actor CloudSync: CKSyncEngineDelegate {
       }
     } catch {
       // Fail closed: never save a cursor after a failed import or account check.
-      if (error as? CKError)?.code == .notAuthenticated {
+      guard engine === syncEngine else { return }
+      if let pending = error as? LibraryProtection.PendingSyncKey {
+        await pauseForKey(pending)
+      } else if (error as? CKError)?.code == .notAuthenticated {
         await pauseForAccountChange()
       } else {
         await halt("Sync paused. " + error.localizedDescription)

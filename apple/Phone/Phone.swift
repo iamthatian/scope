@@ -22,7 +22,27 @@ import UIKit
     _ application: UIApplication,
     didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
   ) -> Bool {
+    #if DEBUG && HARU_APP_GROUPS
+    if Live.active { return true }
+    #endif
     guard Storage.benchmarkRoot == nil else { return true }
+    #if DEBUG && !targetEnvironment(simulator)
+      // Report local storage independently of network or account availability.
+      if let raw = ProcessInfo.processInfo.environment["HARU_INSTALL_PROBE"],
+        let probe = UUID(uuidString: raw)
+      {
+        let report: String
+        do {
+          let request = try Storage.Request(library.kind, "libraryStatus")
+          let stats = try Storage.perform(request, as: String.self).dataStatus ?? "status=missing"
+          report = "\(stats) ready=\(library.ready ? 1 : 0)"
+        } catch {
+          report = "status=failed code=\((error as NSError).code)"
+        }
+        try? Data("\(report) probe=\(probe.uuidString)".utf8).write(
+          to: URL.cachesDirectory.appending(path: "haru-install-status.txt"), options: .atomic)
+      }
+    #endif
     #if TASKS
       UNUserNotificationCenter.current().delegate = self
     #endif
@@ -78,7 +98,15 @@ import UIKit
         if Storage.benchmarkRoot != nil {
           DeviceBenchmark()
         } else {
+          #if HARU_APP_GROUPS
+          if Live.active {
+            PhoneCloudCheck()
+          } else {
+            home
+          }
+          #else
           home
+          #endif
         }
       #else
         home
@@ -98,6 +126,23 @@ import UIKit
       }
   }
 }
+
+#if DEBUG && HARU_APP_GROUPS
+private struct PhoneCloudCheck: View {
+  private typealias ProbeState<Value> = SwiftUI.State<Value>
+  @ProbeState private var status = "Checking encrypted iCloud sync…"
+  @ProbeState private var started = false
+  var body: some View {
+    Text(status).padding().task {
+      guard !started else { return }
+      started = true
+      UIApplication.shared.isIdleTimerDisabled = true
+      defer { UIApplication.shared.isIdleTimerDisabled = false }
+      status = await Live.phone()
+    }
+  }
+}
+#endif
 
 struct PhoneNavigation: View {
   @ObservedObject var w: AppModel
@@ -123,6 +168,7 @@ struct PhoneHome: View {
   @ObservedObject var w: AppModel
   @ObservedObject var session: PhoneSession
   @ViewState private var path = [UUID]()
+  @ViewState private var headingVisible = false
   @ViewState private var searching = false
   @ViewState private var extending = false
   @ViewState private var resumed = false
@@ -134,8 +180,11 @@ struct PhoneHome: View {
   #endif
   private var itemList: some View {
     List {
+      if searching && !w.query.isEmpty { SearchSuggestions(library: w) }
       if !searching && !w.selecting && w.query.isEmpty {
         CompactHeading(w: w, title: title)
+          .onAppear { headingVisible = true }
+          .onDisappear { headingVisible = false }
           .listRowSeparator(.hidden).listRowBackground(Color.clear)
       }
       if w.selecting {
@@ -157,7 +206,7 @@ struct PhoneHome: View {
         if w.canCapture {
           HStack {
             if let project = w.currentProject { ProjectOptions(w: w, group: project) }
-            TextField("Add a task", text: $w.capture, axis: .vertical).lineLimit(1...4)
+            QuickTaskField(w: w).lineLimit(1...4)
               .focused($capturing).submitLabel(.done).onSubmit(add)
               .onKeyPress(.return) {
                 add()
@@ -181,10 +230,13 @@ struct PhoneHome: View {
           .padding(.horizontal, 12).padding(.vertical, 6)
           .background(Kind.tasks.tint.opacity(0.10), in: .rect(cornerRadius: 14))
           .listRowSeparator(.hidden).listRowBackground(Color.clear)
+          if !w.capture.isEmpty {
+            CaptureSuggestions(w: w).listRowSeparator(.hidden).listRowBackground(Color.clear)
+          }
           if w.scope == .upcoming { CaptureDate(w: w).listRowBackground(Color.clear) }
         }
       #endif
-      if w.visible.isEmpty {
+      if w.visible.isEmpty && !w.hasMoreSearch && !w.searchLoading {
         ContentUnavailableView {
           Label(emptyTitle, systemImage: symbol)
         } actions: {
@@ -218,6 +270,7 @@ struct PhoneHome: View {
           item(row).background(PhoneListViewport(library: w, visit: w.visitNumber))
         }
       #endif
+      SearchContinuation(library: w)
     }
   }
   @ViewBuilder private func item(_ row: Row) -> some View {
@@ -365,10 +418,10 @@ struct PhoneHome: View {
         #endif
         .scrollContentBackground(.hidden).background(Paper().ignoresSafeArea())
         .listStyle(.plain).scrollDismissesKeyboard(.interactively)
-        .searchable(text: $w.query, isPresented: $searching, prompt: "Search " + w.kind.rawValue)
+        .searchable(text: $w.searchText, isPresented: $searching, prompt: "Search " + w.kind.rawValue)
         .refreshable { await session.sync() }
         .navigationTitle(
-          searching || w.selecting || !w.query.isEmpty ? title : "Haru " + w.kind.rawValue
+          headingVisible && !searching && !w.selecting && w.query.isEmpty ? "" : title
         )
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: UUID.self) { id in
@@ -441,8 +494,9 @@ struct PhoneHome: View {
         }
       }
     #endif
+    .captureShortcuts(w)
     .sheet(isPresented: $w.exchanging) {
-      TextExchange(w: w, rows: w.visible.filter { !$0.trashed }) { row in path = [row.id] }
+      CaptureComposer(w: w) { row in path = [row.id] }
     }
     .sheet(isPresented: $w.preferences) {
       NavigationStack {
@@ -455,7 +509,7 @@ struct PhoneHome: View {
     }
     .sheet(isPresented: $w.transferring) {
       TextExchange(
-        w: w, transfer: true,
+        w: w, 
         rows: w.visible.filter { !$0.trashed && (!w.selecting || w.selection.contains($0.id)) }
       ) { row in path = [row.id] }
     }
@@ -485,6 +539,7 @@ struct PhoneHome: View {
     #endif
     .onOpenURL { url in
       resumed = true
+      if url.host == "capture", url.scheme == w.kind.scheme { w.exchanging = true; return }
       w.receive(url)
       if let id = w.selected, id != path.last { path.append(id) }
     }
@@ -529,7 +584,10 @@ struct PhoneHome: View {
         ? (w.scope == .all ? "Notes" : w.scope == .trash ? "Trash" : "Archive")
         : w.catalog.label(w.group)
     #else
-      return w.scope == .trash ? "Trash" : w.history ? "Entries" : "Journal"
+      if w.scope == .trash { return "Trash" }
+      if let id = w.journalID { return w.catalog.label(id) }
+      if w.history && w.favoritesOnly { return "Favorites" }
+      return w.history ? "Entries" : "Journal"
     #endif
   }
   var emptyTitle: String {
@@ -541,52 +599,67 @@ struct PhoneHome: View {
       #if TASKS
         return w.emptyTitle
       #else
-        return w.favoritesOnly ? "No favorite entries" : "No entries"
+        return w.history && w.favoritesOnly ? "No favorite entries" : "No entries"
       #endif
     #endif
   }
   var symbol: String {
     w.kind == .tasks ? "checkmark.circle" : w.kind == .notes ? "note.text" : "book"
   }
+  private func destination(_ name: String, selected: Bool, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      if selected { Label(name, systemImage: "checkmark") } else { Text(name) }
+    }.accessibilityAddTraits(selected ? .isSelected : [])
+  }
+
+  #if JOURNAL
+    private func entries(in journal: String? = nil, favorites: Bool = false, trash: Bool = false) {
+      w.history = true
+      w.journalID = journal
+      w.favoritesOnly = favorites
+      w.onThisDay = false
+      w.browse(trash ? .trash : .all)
+    }
+  #endif
+
   @ViewBuilder var filters: some View {
     #if TASKS
-      ForEach(Scope.allCases, id: \.rawValue) { s in Button(s.rawValue) { w.browse(s) } }
-    #elseif NOTES
-      Button("All Notes") { w.browse() }
-      Button("Archive") { w.browse(.archive) }
-      Button("Trash") { w.browse(.trash) }
-    #else
-      Button("Today") {
-        w.journalID = nil
-        w.jump(Date())
+      ForEach(Scope.allCases, id: \.rawValue) { scope in
+        destination(scope.rawValue, selected: w.group.isEmpty && w.area == nil && w.scope == scope) {
+          w.browse(scope)
+        }
       }
-      Button("All Entries") {
-        w.history = true
+    #elseif NOTES
+      destination("All Notes", selected: w.scope == .all && w.group.isEmpty) { w.browse() }
+      destination("Archive", selected: w.scope == .archive) { w.browse(.archive) }
+      destination("Trash", selected: w.scope == .trash) { w.browse(.trash) }
+    #else
+      let allJournals = w.scope == .all && w.journalID == nil
+      destination("Today", selected: allJournals && !w.history && Calendar.current.isDateInToday(w.day)) {
         w.journalID = nil
         w.favoritesOnly = false
-        w.browse()
+        w.onThisDay = false
+        w.jump(Date())
       }
-      Button("Favorites") {
-        w.history = true
-        w.favoritesOnly = true
-        w.browse()
+      destination("All Entries", selected: allJournals && w.history && !w.favoritesOnly && !w.onThisDay) {
+        entries()
       }
-      Button("Trash") {
-        w.history = true
-        w.browse(.trash)
+      destination("Favorites", selected: allJournals && w.history && w.favoritesOnly) {
+        entries(favorites: true)
       }
+      destination("Trash", selected: w.scope == .trash) { entries(trash: true) }
     #endif
     Divider()
     ForEach(w.catalog.groups(w.kind.primary)) { group in
-      Button(w.catalog.label(group.id)) {
-        #if JOURNAL
-          w.journalID = group.id
-          w.history = true
-          w.browse()
-        #else
+      #if JOURNAL
+        destination(w.catalog.label(group.id), selected: w.journalID == group.id && w.scope == .all) {
+          entries(in: group.id)
+        }
+      #else
+        destination(w.catalog.label(group.id), selected: w.group == group.id) {
           w.browse(.all, group: group.id)
-        #endif
-      }
+        }
+      #endif
     }
   }
 }

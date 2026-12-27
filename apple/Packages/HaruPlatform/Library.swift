@@ -1,7 +1,30 @@
 import SwiftUI
 
+// One queue per open library. Cancelled keystrokes waiting behind an active
+// SQLite query never start another query.
+private actor SearchWorker {
+  func run(_ request: Storage.Request) throws -> Storage.Reply<UUID> {
+    try Task.checkCancellation()
+    return try Storage.perform(request, as: UUID.self)
+  }
+}
+
+struct SearchContinuation<Record: Entity>: View {
+  @ObservedObject var library: Library<Record>
+  var body: some View {
+    if library.searchLoading {
+      ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+    } else if library.hasMoreSearch {
+      Button("Show more results") { library.loadMoreSearch() }
+        .frame(maxWidth: .infinity).padding(.vertical, 8)
+    }
+  }
+}
+
 @MainActor class Library<Record: Entity>: ObservableObject {
-  @Published var catalog = Catalog()
+  // Per-window candidate snapshot. No titles or names are written to a shared index.
+  var completionCache: (excluded: UUID?, options: [InputOption])?
+  @Published var catalog = Catalog() { didSet { completionCache = nil } }
   @Published var selection = Set<UUID>()
   @Published var selecting = false
   private var anchor: UUID?
@@ -128,6 +151,7 @@ import SwiftUI
   private var replacement: (Record, Record)?
   @Published var items = [Record]() {
     didSet {
+      completionCache = nil
       if let (old, new) = replacement {
         replacement = nil
         recordReplaced(old, with: new)
@@ -285,21 +309,110 @@ import SwiftUI
     get { filter.text }
     set { filter.text = newValue }
   }
-  private var hits: Set<UUID>?
+  private let searchWorker = SearchWorker()
+  private var pendingSearch: Task<Void, Never>?
+  private var typing = false
+  var searchText: String {
+    get { query }
+    set {
+      typing = true
+      defer { typing = false }
+      query = newValue
+    }
+  }
+  private var hits: [UUID: Int]?
+  func ranked(_ rows: [Record]) -> [Record] {
+    guard !query.isEmpty, filter.sort == nil, let hits else { return rows }
+    return rows.sorted { (hits[$0.id] ?? Int.max) < (hits[$1.id] ?? Int.max) }
+  }
+  private var excerpts = [UUID: SearchExcerpt]()
+  private var searchVersion: Int?
+  private var searchOffset = 0
+  @Published private(set) var searchLoading = false
+  @Published private(set) var hasMoreSearch = false
+
+  func excerpt(_ id: UUID) -> Text? {
+    guard drafts[id] == nil, let hit = excerpts[id],
+      let range = Range(NSRange(location: hit.start, length: hit.length), in: hit.text)
+    else { return nil }
+    var value = AttributedString(hit.text)
+    if let r = Range(range, in: value) {
+      value[r].font = .body.bold()
+      value[r].foregroundColor = .primary
+    }
+    return Text(value)
+  }
+
+  func loadMoreSearch() {
+    guard hasMoreSearch, !searchLoading else { return }
+    fetchPage(first: false)
+  }
+
+  private func fetchPage(first: Bool) {
+    searchLoading = true
+    do {
+      var request = try Storage.Request(kind, "filter")
+      var criteria = filter
+      criteria.pageSize = 50
+      criteria.pageOffset = searchOffset
+      criteria.pageVersion = searchVersion
+      request.filter = criteria
+      pendingSearch = Task { [weak self, searchWorker, request] in
+        do {
+          if first { try await Task.sleep(nanoseconds: 90_000_000) }
+          let reply = try await searchWorker.run(request)
+          try Task.checkCancellation()
+          guard let self else { return }
+          let ids = reply.rows ?? []
+          for id in ids {
+            self.hits?[id] = self.searchOffset
+            self.searchOffset += 1
+          }
+          for (key, excerpt) in reply.snippets ?? [:] {
+            if let id = UUID(uuidString: key) { self.excerpts[id] = excerpt }
+          }
+          self.searchVersion = reply.version
+          self.hasMoreSearch = reply.hasMore == true
+          self.searchLoading = false
+        } catch {
+          guard !Task.isCancelled, let self else { return }
+          self.searchLoading = false
+          self.error = error.localizedDescription
+        }
+      }
+    } catch {
+      searchLoading = false
+      self.error = error.localizedDescription
+    }
+  }
   func refreshSearch() {
+    pendingSearch?.cancel()
+    pendingSearch = nil
+    searchLoading = false
+    hasMoreSearch = false
+    searchVersion = nil
+    searchOffset = 0
+    excerpts.removeAll()
     hits = nil
     guard !query.isEmpty || filter.advanced else { return }
+    if typing && !query.isEmpty {
+      hits = [:]
+      fetchPage(first: true)
+      return
+    }
     do {
       var request = try Storage.Request(kind, "filter")
       request.filter = filter
-      if let ids = try Storage.perform(request, as: UUID.self).rows { hits = Set(ids) }
+      if let ids = try Storage.perform(request, as: UUID.self).rows {
+        hits = Dictionary(ids.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
+      }
     } catch { self.error = error.localizedDescription }
   }
   func matchesText(_ row: Record, fields: @autoclosure () -> [String]) -> Bool {
-    if filter.advanced { return hits?.contains(row.id) == true }
+    if filter.advanced { return hits?[row.id] != nil }
     if query.isEmpty { return true }
     if catalog.label(row.collectionID).localizedStandardContains(query) { return true }
-    if let hits, drafts[row.id] == nil { return hits.contains(row.id) }
+    if let hits, drafts[row.id] == nil { return hits[row.id] != nil }
     return fields().contains { $0.localizedStandardContains(query) }
   }
   @Published var error: String?
@@ -392,7 +505,10 @@ import SwiftUI
     next.modified = Date()
     do {
       next.revision += 1
-      let media = staged[row.id]?.filter { next.body.contains("](haru-file:" + $0.key + ")") }
+      let boardAssets = Set((next as? Note)?.board?.values.compactMap(\.image) ?? [])
+      let media = staged[row.id]?.filter {
+        boardAssets.contains($0.key) || next.body.contains("](haru-file:" + $0.key + ")")
+      }
       let properties = row.revision > 0 && index.map { items[$0].body == next.body } == true
       // A pasted or removed deep link also changes the shared identity index.
       // Ordinary prose edits still avoid a second SQLite writer.
@@ -401,6 +517,8 @@ import SwiftUI
         return prior.links != row.links || prior.trashed != row.trashed
           || (!properties && (prior.body.contains("haru-") || row.body.contains("haru-")))
           || (prior as? Note)?.properties != (row as? Note)?.properties
+          || Set((prior as? Note)?.board?.values.compactMap(\.note) ?? [])
+            != Set((row as? Note)?.board?.values.compactMap(\.note) ?? [])
       } != false
       let token = try Storage.write(
         next, in: kind, media: media, properties: properties, updateLinks: updateLinks
@@ -420,6 +538,9 @@ import SwiftUI
       replacement = (items[index], next)
       items[index] = next
     } else { items.append(next) }
+    if let prior = row as? Todo, let updated = next as? Todo, prior.completed == nil, updated.completed != nil {
+      reload()
+    }
   }
   func retry() { for row in Array(drafts.values) { save(row) } }
   func binding<T>(_ row: Record, _ key: WritableKeyPath<Record, T>) -> Binding<T> {
@@ -446,6 +567,11 @@ import SwiftUI
     var request = try Storage.Request(kind, "exportFiles")
     request.bodies = (items.map(\.body) + groups.map(\.body)).filter {
       $0.contains("haru-file:")
+    }
+    for case let note as Note in items {
+      for key in note.board?.values.compactMap(\.image) ?? [] {
+        request.bodies?.append("](haru-file:" + key + ")")
+      }
     }
     let media = try Storage.perform(request, as: String.self).media
     return try encoder.encode(

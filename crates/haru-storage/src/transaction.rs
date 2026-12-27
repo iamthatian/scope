@@ -65,9 +65,34 @@ impl Store {
     /// Native editors own text undo. Retain just the fields changed by
     /// property controls, using the persisted row as the source of truth.
     pub fn save_properties(&mut self, row: &Value, files: &Value) -> Result<Option<String>> {
+        let generation = self.version()?;
         let before = self.get(haru_model::field(row, "id")?)?;
         let mut enriched = row.clone();
         if self.domain == haru_model::Domain::Tasks && row.get("kind").is_none() {
+            let now = row["modified"].as_f64().unwrap_or_default();
+            if before["githubURL"] != row["githubURL"] {
+                enriched["githubState"] = Value::Null;
+                enriched["githubWatch"] = Value::Null;
+            }
+            if let Some(p) = row["collectionID"]
+                .as_str()
+                .filter(|p| p.starts_with("group:"))
+            {
+                if ["status", "priority", "date", "planned", "completed"]
+                    .iter()
+                    .any(|k| before[*k] != row[*k])
+                {
+                    haru_model::rules::apply(&self.get(p)?, &before, &mut enriched, now, None)?;
+                }
+            }
+            if before["completed"].is_null() && enriched["completed"].is_number() {
+                haru_model::workflow::record(&before, &mut enriched, now);
+                let mut inverse = vec![reversal(&before, &enriched)?];
+                let mut rows = vec![enriched];
+                self.apply_completion(&mut rows, &mut inverse, now)?;
+                self.commit_checked(&rows, false, files, Some(generation))?;
+                return Ok(Some(serde_json::to_string(&inverse)?));
+            }
             haru_model::workflow::record(
                 &before,
                 &mut enriched,
@@ -85,7 +110,11 @@ impl Store {
                 token = Some(serde_json::to_string(&[patch])?);
             }
         }
-        self.save_with_files(row, files)?;
+        if self.domain == haru_model::Domain::Tasks && row.get("kind").is_none() {
+            self.commit_checked(std::slice::from_ref(row), false, files, Some(generation))?;
+        } else {
+            self.save_with_files(row, files)?;
+        }
         Ok(token)
     }
     pub fn save(&mut self, v: &Value) -> Result<()> {
@@ -102,6 +131,21 @@ impl Store {
         }
         self.commit_rows(std::slice::from_ref(v), false, files)
     }
+    fn apply_completion(
+        &self,
+        rows: &mut Vec<Value>,
+        inverse: &mut Vec<Value>,
+        now: f64,
+    ) -> Result<()> {
+        if rows.iter().any(|r|r["parentID"].is_string()) ||
+            self.db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id GLOB 'group:*' AND (json_extract(data,'$.planning.readyOnUnblock')=1 OR json_array_length(data,'$.planning.automations')>0))",[],|r|r.get::<_,bool>(0))? {
+            haru_model::workflow::cascade(&self.rows()?,rows,now,|old,next|{
+                inverse.push(reversal(old,next)?);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
     pub fn change_tasks(&mut self, request: &Value) -> Result<()> {
         self.change_selection(request, true).map(drop)
     }
@@ -111,6 +155,7 @@ impl Store {
             return Err("Expected Tasks".into());
         }
         let generation = self.version()?;
+        let mut completed = false;
         let mut siblings = std::collections::HashSet::new();
         if !tasks && self.domain == haru_model::Domain::Tasks && request["command"] == "tag" {
             let tag = self.get(field(request, "name")?)?;
@@ -140,7 +185,16 @@ impl Store {
                 return Err("Item changed. Try again.".into());
             }
             let before = row.clone();
-            if !tasks && request["command"] == "link" {
+            let mut event = None;
+            if tasks && request["command"] == "githubState" {
+                event = haru_model::rules::observe(&mut row, &request["value"])?;
+                row["revision"] = row["revision"]
+                    .as_i64()
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or("Invalid revision")?
+                    .into();
+                row["modified"] = now.into();
+            } else if !tasks && request["command"] == "link" {
                 let target: Value = serde_json::from_str(field(request, "data")?)?;
                 let domain = haru_model::Domain::parse(field(&target, "domain")?)?;
                 let id = uuid::Uuid::parse_str(field(&target, "id")?)?
@@ -195,7 +249,21 @@ impl Store {
                     tags.retain(|t| !siblings.contains(t.as_str().unwrap_or("")))
                 }
             }
-            if tasks && request["command"] == "stage" {
+            if tasks
+                && matches!(
+                    request["command"].as_str(),
+                    Some(
+                        "stage"
+                            | "toggle"
+                            | "githubState"
+                            | "priority"
+                            | "deadline"
+                            | "schedule"
+                            | "restore"
+                            | "release"
+                    )
+                )
+            {
                 if let Some(p) = row["collectionID"]
                     .as_str()
                     .filter(|p| p.starts_with("group:"))
@@ -208,28 +276,47 @@ impl Store {
                     {
                         row["focusStart"] = now.into();
                     }
-                    haru_model::stage_rules::apply(plan, &before, &mut row, now)?;
+                    if request["command"] == "stage" {
+                        haru_model::stage_rules::apply(plan, &before, &mut row, now)?;
+                    }
+                    if request["command"] == "release"
+                        && before["dependencies"] != row["dependencies"]
+                        && row["waiting"] != true
+                        && plan["automations"].is_array()
+                    {
+                        let all = self.rows()?;
+                        let dag = haru_model::graph::Dependencies::new(&all);
+                        let finished = all
+                            .iter()
+                            .filter(|v| v["completed"].is_number() && v["trashed"] == false)
+                            .filter_map(|v| v["id"].as_str())
+                            .collect::<std::collections::HashSet<_>>();
+                        if dag.effective(&before).any(|id| !finished.contains(id))
+                            && dag.effective(&row).all(|id| finished.contains(id))
+                        {
+                            event = Some("unblocked")
+                        }
+                    }
+                    haru_model::rules::apply(&project, &before, &mut row, now, event)?;
                 }
             }
             if tasks {
+                completed |= before["completed"].is_null() && row["completed"].is_number();
                 haru_model::workflow::record(&before, &mut row, now);
             }
-            inverse.push(reversal(&before, &row)?);
+            let mut undo = reversal(&before, &row)?;
+            // The user can undo the actions. Keep the observed remote state
+            // so a later poll cannot immediately repeat a reverted action.
+            if tasks && request["command"] == "githubState" {
+                if let Some(changes) = undo["values"].as_object_mut() {
+                    changes.remove("githubState");
+                }
+            }
+            inverse.push(undo);
             rows.push(row);
         }
-        if tasks
-            && rows.iter().any(|r| r["completed"].is_number())
-            && matches!(request["command"].as_str(), Some("toggle" | "stage"))
-            // Without a parent or an unblocking project no other task can
-            // transition. Avoid decoding every task body to find that out.
-            && (rows.iter().any(|r|r["parentID"].is_string())
-                || self.db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id GLOB 'group:*' AND json_extract(data,'$.planning.readyOnUnblock')=1)",[],|r|r.get::<_,bool>(0))?)
-        {
-            let all = self.rows()?;
-            haru_model::workflow::cascade(&all, &mut rows, now, |old, next| {
-                inverse.push(reversal(old, next)?);
-                Ok(())
-            })?;
+        if completed {
+            self.apply_completion(&mut rows, &mut inverse, now)?;
         }
         let token = serde_json::to_string(&inverse)?;
         self.commit_checked(&rows, false, &Value::Null, Some(generation))?;
@@ -368,6 +455,12 @@ impl Store {
         media: &Value,
         expected: Option<i64>,
     ) -> Result<()> {
+        self.commit_receipted(rows, importing, media, expected, None)
+    }
+    pub(crate) fn commit_receipted(
+        &mut self, rows:&[Value], importing:bool, media:&Value, expected:Option<i64>,
+        receipt:Option<(&str,&str)>
+    )->Result<()> {
         let table = self.table;
         let tx = self
             .db
@@ -430,6 +523,9 @@ impl Store {
             for row in rows {
                 check_edges(&tx, table, self.domain, row)?;
             }
+        }
+        if let Some((id,digest))=receipt {
+            tx.execute("INSERT INTO capture_receipts VALUES(?,?,?)", params![id,digest,serde_json::to_string(&rows.iter().map(|row| &row["id"]).collect::<Vec<_>>())?])?;
         }
         tx.commit()?;
         Ok(())

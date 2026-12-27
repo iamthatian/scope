@@ -22,6 +22,7 @@ for project in Haru HaruPhone; do
     bundle="$dd/$project/Build/Products/$output/Haru$domain.app/$plugins/$name.appex"
     [[ $(plutil -extract HaruDomain raw "$bundle/$info") == "$domain" ]]
     [[ $(plutil -extract CFBundleIdentifier raw "$bundle/$info") == "dev.ianpark.haru-${domain:l}.capture" ]]
-    echo "PASS $sdk $domain share extension"
+    python3 scripts/check-release.py --unsigned "$dd/$project/Build/Products/$output/Haru$domain.app"
+    echo "PASS $sdk $domain share and widget extensions"
   done
 done

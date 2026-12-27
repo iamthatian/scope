@@ -36,8 +36,12 @@ struct References<R: Entity>: View {
   @ObservedObject var library: Library<R>
   let row: R
   @GraphState private var graph = false
+  @GraphState private var board = false
   var body: some View {
     Menu {
+      #if NOTES
+      Button("Whiteboard", systemImage: "rectangle.on.rectangle.angled") { board = true }
+      #endif
       Button("Show backlinks", systemImage: "point.3.connected.trianglepath.dotted") { graph = true }
       ShareLink(item: row.referenceText) {
         Label("Share item link", systemImage: "square.and.arrow.up")
@@ -62,6 +66,13 @@ struct References<R: Entity>: View {
       )
       .labelStyle(.iconOnly)
     }
+    #if NOTES
+    .sheet(isPresented: $board) {
+      if let owner = library as? Notebook {
+        NoteBoard(w: owner, id: row.id)
+      }
+    }
+    #endif
     .sheet(isPresented: $graph) {
       if let owner = library as? AppModel {
         GraphSheet(w: owner, focus: row.id, projection: .backlinks)

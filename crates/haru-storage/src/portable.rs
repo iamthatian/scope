@@ -55,7 +55,14 @@ pub fn capture(
             }
             text.push_str(&format!("\n\n[Source]({url})"));
         }
-        if text.trim().is_empty() || text.contains('\0') {
+        // A blank body can still represent a valid record in a structured export.
+        let titled = source["title"].as_str().is_some_and(|t| !t.trim().is_empty());
+        let allow_blank = existing.is_none() && match domain {
+            Domain::Notes => source["format"] == "enex" && titled,
+            Domain::Journal => source["journalEntry"] == true && source["date"].is_number(),
+            Domain::Tasks => titled,
+        };
+        if (text.trim().is_empty() && !allow_blank) || text.contains('\0') {
             return Err("Choose nonempty text files".into());
         }
         if let Some(mut current) = existing.take() {
@@ -66,6 +73,7 @@ pub fn capture(
                 return Err("Destination changed".into());
             }
             let old = field(&current, "body")?;
+            let (old, text) = if v["prepend"] == true { (text.as_str(), old) } else { (old, text.as_str()) };
             current["body"] = json!(format!(
                 "{}{}{}",
                 old,

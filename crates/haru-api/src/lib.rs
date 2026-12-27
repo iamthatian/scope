@@ -1,5 +1,6 @@
 //! Shared wire contract. Storage paths, keys and authority are never command arguments.
 pub mod graph;
+pub mod input;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -33,7 +34,7 @@ macro_rules! patch {
 }
 patch! {
     title:String, body:String, collectionID:String, tagIDs:Vec<String>, pinned:bool,
-    archived:bool, aliases:Vec<String>, properties:Vec<Map>, manualRank:u64,
+    archived:bool, aliases:Vec<String>, properties:Vec<Map>, manualRank:u64, board:Map,
     date:DateInput, activities:Vec<String>, mood:String, place:String, favorite:bool,
     planned:DateInput, start:DateInput, priority:u8, duration:u32, parentID:String,
     reminder:DateInput, placeAlert:Map, waiting:bool, someday:bool, todayRank:i64,
@@ -96,6 +97,8 @@ pub struct Target {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum TaskChangeKind {
+    #[serde(rename = "githubState")]
+    GitHubState,
     Stage,
     Priority,
     Deadline,
@@ -176,7 +179,7 @@ impl Fields {
                         matches!(key, "date" | "activities" | "place" | "mood" | "favorite")
                     }
                     Domain::Notes => {
-                        matches!(key, "archived" | "aliases" | "properties" | "manualRank")
+                        matches!(key, "archived" | "aliases" | "properties" | "manualRank" | "board")
                     }
                     Domain::Tasks => matches!(
                         key,
@@ -333,6 +336,9 @@ commands! {
     PreviewVersion "previewVersion" ALL Read false "Preview title and body at a historical version." {id:String,revision:i64,version:i64}
     RestoreVersion "restoreVersion" ALL Destructive false "Restore title and body as a new revision." {id:String,revision:i64,version:i64}
     Markdown "markdown" ALL Read false "Export selected revisions as Markdown pages with media." {targets:Vec<Target>}
+    CaptureDraft "captureDraft" PRIVATE Internal false "Local capture queue" {command:String,name:String,id:Option<String>,revision:Option<i64>,data:Option<String>}
+    CapturePlan "capturePlan" ALL Read true "Suggest a destination locally without changing text" {body:String,zone:Option<String>}
+    QuickAdd "quickAdd" ALL Write false "Create or append once with a stable request UUID and optional source and files. For a single new task pass parseZone (IANA) to interpret the first line." {requestID:String,body:String,parseZone:Option<String>,batch:Option<bool>,prepend:Option<bool>,title:Option<String>,url:Option<String>,id:Option<String>,revision:Option<i64>,media:Option<Media>,priority:Option<u8>,planned:Option<f64>,tagIDs:Option<Vec<String>>,collectionID:Option<String>}
     Capture "capture" ALL Write false "Import text, HTML or third-party sources. data is a JSON array encoded as a string." {data:String,names:Option<Vec<String>>,media:Option<Media>,id:Option<String>,revision:Option<i64>}
     ExportGroups "exportGroups" ALL Read false "Export selected items' organizational ancestors." {names:Vec<String>}
     ExportFiles "exportFiles" ALL Read false "Export files referenced by Markdown bodies." {bodies:Vec<String>}
@@ -365,6 +371,9 @@ commands! {
     Statistics "statistics" ALL Read true "Count writing statistics." {body:String}
     EditText "editText" ALL Read true "Apply an editor command to supplied text, using UTF-16 offsets." {body:String,command:String,location:u32,length:Option<u32>,label:Option<String>,target:Option<String>}
     Decorations "decorations" ALL Read true "Parse inline markup." {body:String}
+    Input "input" ALL Read true "Preview text with UTF-16 caret and optional candidates. No writes. Zone is an IANA name." {body:String,surface:input::Surface,caret:Option<u32>,marked:Option<bool>,zone:Option<String>,candidates:Option<Vec<input::Candidate>>,dismissed:Option<Vec<u32>>}
+    CapturePreview "capturePreview" T Read false "Resolve a task against local projects and tags without writing. Pass an IANA time zone." {body:String,zone:String,dismissed:Option<Vec<u32>>}
+    CaptureTask "captureTask" T Write false "Capture a single task with recognized metadata. Preview first. Dismiss by UTF-16 start offset." {body:String,zone:String,dismissed:Option<Vec<u32>>}
     CaptureTitles "captureTitles" T Read true "Parse task titles from pasted lines." {body:String}
     Outline "outline" ALL Read true "Build the document outline." {body:String}
     Schedule "schedule" T Read true "Plan supplied tasks using the native scheduling engine." {rows:Vec<Map>,scope:String,day_end:f64,sequential:Option<Vec<String>>,rule:Option<Map>,dates:Option<Map>,workflows:Option<Map>,deadline_ends:Option<Map>,sort:Option<String>,include_closed:Option<bool>}

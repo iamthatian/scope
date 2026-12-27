@@ -8,6 +8,9 @@ struct DomainTransport: Sendable {
   #if HARU_LIVE_TEST
     static let zone = CKRecordZone.ID(
       zoneName: "HaruTest-" + Live.run, ownerName: CKCurrentUserDefaultName)
+  #elseif os(iOS) && DEBUG && HARU_APP_GROUPS
+    static let zone = CKRecordZone.ID(zoneName: Live.active ? "HaruTest-" + Live.run : "HaruData",
+      ownerName: CKCurrentUserDefaultName)
   #else
     static let zone = CKRecordZone.ID(zoneName: "HaruData", ownerName: CKCurrentUserDefaultName)
   #endif

@@ -46,16 +46,53 @@ import SwiftUI
     Task { await cloud.wake() }
   }
 
+  private var capturePanel: NSPanel?
+  func presentCapture() {
+    NSApp.activate(ignoringOtherApps:true)
+    guard !Privacy.shared.locked else {
+      NSApp.windows.first(where:{$0.canBecomeMain})?.makeKeyAndOrderFront(nil)
+      return
+    }
+    if workspace.exchanging {return}
+    if let capturePanel {capturePanel.makeKeyAndOrderFront(nil);return}
+    let panel=NSPanel(contentRect:NSRect(x:0,y:0,width:510,height:450),styleMask:[.titled,.fullSizeContentView],backing:.buffered,defer:false)
+    panel.titleVisibility = .hidden
+    panel.titlebarAppearsTransparent = true
+    panel.isFloatingPanel=true
+    panel.isMovableByWindowBackground=true
+    panel.hidesOnDeactivate=false
+    panel.collectionBehavior=[.moveToActiveSpace,.fullScreenAuxiliary]
+    panel.isReleasedWhenClosed=false
+    panel.contentView=NSHostingView(rootView:CaptureComposer(w:workspace,open:{_ in},close:{[weak self] in
+      self?.capturePanel?.close()
+      self?.capturePanel=nil
+    }))
+    capturePanel=panel
+    panel.center()
+    panel.makeKeyAndOrderFront(nil)
+  }
+
   func quickCapture(_ enabled: Bool) {
     let ok = QuickCapture.shared.configure(enabled) { [weak self] in
-      NSApp.activate(ignoringOtherApps: true)
-      NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
-      if !Privacy.shared.locked { self?.workspace.exchanging = true }
+      self?.presentCapture()
     }
     if !ok { workspace.error = "Global shortcut unavailable. Check for a conflicting shortcut." }
     UserDefaults.standard.set(enabled && ok, forKey: "GlobalCapture")
   }
+  @objc func captureSelection(_ pasteboard:NSPasteboard,userData:String?,error:AutoreleasingUnsafeMutablePointer<NSString?>) {
+    guard let text=pasteboard.string(forType:.string),!text.isEmpty,!Privacy.shared.locked else {
+      error.pointee="Unlock Haru and select text first."
+      return
+    }
+    do {
+      let queue=CaptureQueue(kind:Product.kind,name:"editing")
+      _=try queue.save(CaptureDraft(body:text,destination:Product.kind))
+      presentCapture()
+    } catch let failure {error.pointee=failure.localizedDescription as NSString}
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
+    NSApp.servicesProvider = self
     if UserDefaults.standard.bool(forKey: "GlobalCapture") { quickCapture(true) }
     #if TASKS && !HARU_LIVE_TEST
       UNUserNotificationCenter.current().delegate = self
@@ -97,6 +134,7 @@ import SwiftUI
 struct Application: App {
   @AppStorage("HaruAppearance") private var appearance = "system"
   @AppStorage("HaruCloudSync") private var cloudEnabled = false
+  @AppStorage("ShowCaptureMenu") private var showCaptureMenu = false
   @AppStorage("GlobalCapture") private var globalCapture = false
   @ObservedObject private var privacy = Privacy.shared
   @NSApplicationDelegateAdaptor(Delegate.self) var delegate
@@ -117,6 +155,7 @@ struct Application: App {
               Button("New Entry Today") { delegate.workspace.create(today: true) }
               if privacy.enabled { Button("Lock Journal", systemImage: "lock") { privacy.lock() } }
             #endif
+            Toggle("Quick Capture in menu bar",isOn:$showCaptureMenu)
             Toggle(
               "Global capture (⌃⌥⌘" + String(Product.kind.rawValue.prefix(1)) + ")",
               isOn: Binding(get: { globalCapture }, set: { delegate.quickCapture($0) }))
@@ -176,6 +215,10 @@ struct Application: App {
           }
         }
       }
+    MenuBarExtra("Haru " + Product.kind.rawValue, systemImage:Product.kind == .tasks ? "checkmark.circle" : Product.kind == .journal ? "book.closed" : "square.and.pencil", isInserted:$showCaptureMenu) {
+      Button("Capture in Haru " + Product.kind.rawValue) {delegate.presentCapture()}
+      Button("Hide menu bar icon") {showCaptureMenu=false}
+    }
     Settings {
       PrivacyGate {
         LibrarySettings(library: delegate.workspace) {
@@ -239,11 +282,9 @@ struct Root: View {
       .sheet(item: $w.managing) { kind in
         CollectionEditor(kind: kind, catalog: w.catalog, error: w.error, save: w.saveGroup)
       }
-      .sheet(isPresented: $w.exchanging) {
-        TextExchange(
-          w: w,
-          rows: w.visible.filter { !$0.trashed && (!w.selecting || w.selection.contains($0.id)) }
-        ) { row in
+      .captureShortcuts(w)
+    .sheet(isPresented: $w.exchanging) {
+        CaptureComposer(w: w) { row in
           if let url = URL(
             string: w.kind.scheme + "://" + w.kind.singular + "/" + row.id.uuidString)
           {
@@ -253,7 +294,7 @@ struct Root: View {
       }
       .sheet(isPresented: $w.transferring) {
         TextExchange(
-          w: w, transfer: true,
+          w: w, 
           rows: w.visible.filter { !$0.trashed && (!w.selecting || w.selection.contains($0.id)) }
         ) { row in
           if let url = URL(string: row.ref.address) { w.receive(url) }
@@ -271,7 +312,7 @@ struct Root: View {
       .sheet(item: $w.editingSearch) { saved in
         SearchFilters(library: w, record: saved)
       }
-      .onOpenURL { w.receive($0) }
+      .onOpenURL { url in if url.host == "capture", url.scheme == w.kind.scheme { w.exchanging = true } else { w.receive(url) } }
       .onAppear { w.refresh() }
       .onChange(of: w.selected) { w.refresh() }
       .onReceive(
@@ -288,9 +329,12 @@ struct Search: View {
   var body: some View {
     HStack {
       Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-      TextField("Search " + w.kind.rawValue.lowercased(), text: $w.query).textFieldStyle(.plain)
+      VStack(alignment: .leading, spacing: 0) {
+      TextField("Search " + w.kind.rawValue.lowercased(), text: $w.searchText).textFieldStyle(.plain)
         .focused($focus)
         .foregroundStyle(.primary)
+      if focus { SearchSuggestions(library: w) }
+      }
       Menu {
         SearchActions(w: w)
         Divider()

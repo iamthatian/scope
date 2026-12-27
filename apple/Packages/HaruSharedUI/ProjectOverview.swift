@@ -192,6 +192,10 @@
               }
               if !Stage.standard.contains(where: { $0.id == s.id })
                 && !w.items.contains(where: { $0.status == s.id })
+                && plan.rules?.contains(where: { $0.stage == s.id }) != true
+                && plan.automations?.contains(where: { rule in
+                  rule.stage == s.id || rule.actions.contains { $0.destination == s.id }
+                }) != true
               {
                 Button("Remove", role: .destructive) {
                   let id = s.id
@@ -218,8 +222,9 @@
           Text("1, 2, 3, 5, 8, 13").tag(Optional("Fibonacci"))
         }
       }
-      StageRulesEditor(plan: $plan)
-      Section("Automation") {
+      ProjectRules(plan: $plan)
+      if plan.rules?.isEmpty == false { StageRulesEditor(plan: $plan) }
+      Section("Project defaults") {
         Toggle("Start focus when work begins", isOn: $plan.startFocus)
         Toggle("Move unblocked tasks to Ready", isOn: $plan.readyOnUnblock)
         Picker("Show deadlines in Today", selection: $plan.deadlineLead) {
@@ -282,11 +287,8 @@
             }.buttonStyle(.borderless)
           }
         }
-        Button("Add stage rule", systemImage: "plus") {
-          if let first = stages.first { rules.wrappedValue.append(StageRule(stage: first.id)) }
-        }.disabled(stages.isEmpty || rules.wrappedValue.count >= 32)
       } header: {
-        Text("Stage rules")
+        Text("Existing stage rules")
       } footer: {
         Text(
           "Rules run when you move a task into an open stage. Undo reverses the move and the changes together."

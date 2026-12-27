@@ -1,5 +1,6 @@
 mod automation;
 mod calendar;
+mod capture;
 mod cipher;
 mod database;
 mod projection;

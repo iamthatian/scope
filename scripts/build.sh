@@ -50,7 +50,7 @@ PLIST
   if [[ -n "${HARU_TEST_DIR:-}" ]]; then plutil -replace CFBundleName -string "Haru $product ($suffix)" "$app/Info.plist"; plutil -replace CFBundleDisplayName -string "Haru $product ($suffix)" "$app/Info.plist"; plutil -replace HaruTestDirectory -string "$HARU_TEST_DIR" "$app/Info.plist"; fi
   ui=(apple/Packages/{HaruUI,HaruSharedUI}/*.swift)
   ui+=(apple/Packages/HaruEditor/*.swift)
-  swiftc -whole-module-optimization -num-threads 4 -D ${product:u} -module-cache-path build/modules -enable-bare-slash-regex -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit}/*.swift "${ui[@]}" apple/Apps/$product/*.swift target/release/libharu_ffi.a -lsqlite3 -o "$app/MacOS/$name"
+  swiftc -whole-module-optimization -num-threads 4 -D ${product:u} -module-cache-path build/modules -enable-bare-slash-regex -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I apple/Doodle -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit}/*.swift "${ui[@]}" apple/Apps/$product/*.swift target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore -lsqlite3 -o "$app/MacOS/$name"
   codesign --force --sign - "$root/$name.app"
   codesign --verify --deep --strict "$root/$name.app"
 done

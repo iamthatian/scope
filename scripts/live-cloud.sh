@@ -7,6 +7,8 @@ mkdir -p build
 exec >build/live-cloud.log 2>&1
 unset SWIFT_DEBUG_INFORMATION_FORMAT SWIFT_DEBUG_INFORMATION_VERSION
 export HARU_LIVE_ID=$(uuidgen)
+# Public read-only GitHub fixture in the isolated development run only.
+export HARU_VERIFY_WATCHES="${HARU_VERIFY_WATCHES:-1}"
 echo "Run $HARU_LIVE_ID"
 run_phase() {
   local app="$BUILT_PRODUCTS_DIR/Haru$1.app"

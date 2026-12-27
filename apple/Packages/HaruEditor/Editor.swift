@@ -26,7 +26,12 @@ struct WritingView: NSViewRepresentable {
     let size = (journal ? 19 : 16) * CGFloat(scale)
     return (journal ? NSFont(name: "Georgia", size: size) : nil) ?? .systemFont(ofSize: size)
   }
-  func makeCoordinator() -> Coordinator { Coordinator($bodyText) }
+  var inputOwner: EditorOwner?
+  func makeCoordinator() -> Coordinator {
+    let coordinator = Coordinator($bodyText)
+    coordinator.owner = inputOwner
+    return coordinator
+  }
   func makeNSView(context: Context) -> NSScrollView {
     let scroll = NSScrollView()
     scroll.drawsBackground = false
@@ -76,6 +81,7 @@ struct WritingView: NSViewRepresentable {
     }
   }
   final class Coordinator: NSObject, NSTextViewDelegate {
+    weak var owner: EditorOwner?
     var lastQuery = ""
     var showMarkers = false
     var text: Binding<String>
@@ -83,6 +89,9 @@ struct WritingView: NSViewRepresentable {
     func textViewDidChangeSelection(_ notification: Notification) {
       guard let view = notification.object as? ListTextView, view.window?.firstResponder === view
       else { return }
+      let range = view.selectedRange()
+      let location = view.hasMarkedText() || range.length != 0 ? nil : range.location
+      DispatchQueue.main.async { [weak owner] in owner?.inputCaret = location }
       view.updateMarkers(focused: true)
     }
     func textDidChange(_ notification: Notification) {
@@ -96,6 +105,16 @@ struct WritingView: NSViewRepresentable {
 @MainActor final class EditorOwner: ObservableObject {
   @Published var reading = false
   @Published var focused = false
+  @Published var inputCaret: Int?
+  @ViewBuilder func suggestions(_ w: AppModel, _ row: Row) -> some View {
+    if focused && !reading {
+      InputStrip(library: w, row: row, text: row.body, surface: "body", caret: inputCaret) { [weak view] range, replacement in
+        guard let view, !view.hasMarkedText(), view.string == row.body,
+          Range(range, in: row.body) != nil else { return }
+        view.insertText(replacement, replacementRange: range)
+      }
+    }
+  }
   let view = ListTextView(usingTextLayoutManager: true)
   init() {
     view.focusChanged = { [weak self] active in
@@ -217,13 +236,14 @@ struct WritingView: NSViewRepresentable {
     @StateObject private var owner = EditorOwner()
 
     var body: some View {
+      owner.suggestions(w, row)
       ZStack(alignment: .topLeading) {
         if text.isEmpty {
           Text("Add details…").foregroundStyle(.secondary).allowsHitTesting(false)
         }
         HStack(alignment: .top) {
           WritingView(
-            view: owner.view, bodyText: $text, focus: false, query: w.filter.titleOnly ? "" : query)
+            view: owner.view, bodyText: $text, focus: false, query: w.filter.titleOnly ? "" : query, inputOwner: owner)
           if !query.isEmpty && !w.filter.titleOnly {
             OccurrenceControls { owner.view.navigate(query, backward: $0) }
           }
@@ -338,6 +358,7 @@ struct WritingView: NSViewRepresentable {
           }
         }.foregroundStyle(w.kind.tint).buttonStyle(.plain).font(.system(size: 14)).controlSize(
           .regular)
+        owner.suggestions(w, row)
         ZStack(alignment: .topLeading) {
           if row.body.isEmpty && !owner.reading {
             Text(prompt)
@@ -346,7 +367,7 @@ struct WritingView: NSViewRepresentable {
           }
           WritingView(
             view: owner.view, bodyText: w.binding(row, \.body), focus: w.focusBody == row.id,
-            journal: journal, query: w.filter.titleOnly ? "" : w.query
+            journal: journal, query: w.filter.titleOnly ? "" : w.query, inputOwner: owner
           )
           .opacity(owner.reading ? 0 : 1).allowsHitTesting(!owner.reading)
           if owner.reading {

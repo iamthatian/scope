@@ -80,12 +80,22 @@ struct TextCapture: Encodable {
       }
       guard info.isRegularFile == true else { continue }
       let suffix = file.pathExtension.lowercased()
-      if suffix == "json" && kind == .journal {
+      let relative = try relativeName(file)
+      let parent = relative.split(separator: "/").dropLast().map { $0.lowercased() }
+      let journalMedia = kind == .journal && parent.contains {
+        ["media", "resources", "photos", "videos", "audios", "attachments"].contains($0)
+      }
+      // Apple Notes can export text and HTML files as attachments, too.
+      if journalMedia || (kind == .notes && parent.contains("attachments") &&
+        !["md", "markdown"].contains(suffix)) {
+        names.append(relative)
+      } else if suffix == "json" && kind == .journal {
         jsonFiles.append(file)
-      } else if ["md", "markdown", "html", "htm", "txt"].contains(suffix) {
+      } else if ["md", "markdown", "html", "htm", "txt"].contains(suffix)
+        || (kind == .notes && suffix == "enex") {
         files.append(file)
       } else {
-        names.append(try relativeName(file))
+        names.append(relative)
       }
       guard names.count <= 100000, files.count + jsonFiles.count <= 5000 else {
         throw CocoaError(.fileReadTooLarge)
@@ -107,13 +117,27 @@ struct TextCapture: Encodable {
     }
     guard !files.isEmpty else { throw CocoaError(.fileReadUnsupportedScheme) }
     let ordered = files.sorted { $0.path < $1.path }
-    var batch = try read(ordered)
+    let directory = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+    guard directory >= 0 else { throw CocoaError(.fileReadNoPermission) }
+    defer { close(directory) }
+    // Open documents through the same pinned directory as their attachments.
+    var textBudget = 32 * 1024 * 1024
+    var batch = try ordered.map { file in
+      let bytes = try readAsset(try relativeName(file), directory: directory, remaining: &textBudget)
+      guard let body = String(data: bytes, encoding: .utf8) else {
+        throw CocoaError(.fileReadInapplicableStringEncoding)
+      }
+      return Self(title: file.deletingPathExtension().lastPathComponent, body: body,
+                  html: ["htm", "html"].contains(file.pathExtension.lowercased()))
+    }
     let parser = DateFormatter()
     parser.locale = Locale(identifier: "en_US_POSIX")
     parser.dateFormat = "yyyy-MM-dd"
     for index in batch.indices {
       batch[index].relative = try relativeName(ordered[index])
-      if kind == .journal && ordered[index].pathExtension.lowercased() == "json" {
+      if kind == .notes && ordered[index].pathExtension.lowercased() == "enex" {
+        batch[index].format = "enex"
+      } else if kind == .journal && ordered[index].pathExtension.lowercased() == "json" {
         batch[index].format = "journalJSON"
       } else if kind == .journal {
         let key = String(batch[index].title.prefix(10)).replacingOccurrences(of: ".", with: "-")
@@ -140,9 +164,6 @@ struct TextCapture: Encodable {
     if let message = reply.error {
       throw NSError(domain: "Haru", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
-    let directory = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-    guard directory >= 0 else { throw CocoaError(.fileReadNoPermission) }
-    defer { close(directory) }
     var remaining = 64 * 1024 * 1024
     var assets = [String: Data]()
     let available = Set(names)

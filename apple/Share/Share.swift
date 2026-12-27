@@ -37,6 +37,9 @@ private typealias Field<T> = SwiftUI.State<T>
 private struct ShareForm: View {
   let context: NSExtensionContext?
   let domain = Bundle.main.object(forInfoDictionaryKey: "HaruDomain") as? String ?? ""
+  @Field private var captureID = UUID()
+  @Field private var source = ""
+  @Field private var files = [String: Data]()
   @Field private var text = ""
   @Field private var error: String?
   @Field private var loading = true
@@ -44,8 +47,12 @@ private struct ShareForm: View {
     VStack(alignment: .leading, spacing: 12) {
       Text("Haru " + domain).font(.headline)
       TextEditor(text: $text).disabled(loading)
+      if !source.isEmpty { Text(source).font(.caption).lineLimit(1) }
+      if !files.isEmpty {
+        Text(files.keys.sorted().joined(separator: ", ")).font(.caption).lineLimit(2)
+      }
       Text(
-        "Review this local draft in Capture and export before adding it to your library. Drafts are stored as readable text."
+        "Review this encrypted draft in Quick Capture before adding it to your library."
       ).font(.caption)
       if let error { Text(error).foregroundStyle(.red) }
       HStack {
@@ -56,11 +63,12 @@ private struct ShareForm: View {
             guard let inbox = ShareInbox(app: domain) else {
               throw CocoaError(.fileWriteNoPermission)
             }
-            try inbox.enqueue(text)
+            try inbox.enqueue(
+              SharedCapture(text: text, source: source, files: files), id: captureID)
             context?.completeRequest(returningItems: nil)
           } catch { self.error = error.localizedDescription }
         }.disabled(
-          loading || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          loading || (files.isEmpty && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             || text.utf8.count > 1024 * 1024)
       }
     }.padding().task {
@@ -77,17 +85,52 @@ private struct ShareForm: View {
               let value = try await provider.loadItem(forTypeIdentifier: url) as? URL,
               ["https", "http"].contains(value.scheme?.lowercased() ?? "")
             {
-              parts.append(value.absoluteString)
+              if source.isEmpty {
+                source = value.absoluteString
+              } else if source != value.absoluteString {
+                parts.append(value.absoluteString)
+              }
             } else if provider.hasItemConformingToTypeIdentifier(plain),
               let body = try await provider.loadItem(forTypeIdentifier: plain) as? String,
               !parts.contains(body)
             {
               parts.append(body)
+            } else if let type = provider.registeredTypeIdentifiers.compactMap({ UTType($0) })
+              .first(where: {
+                $0.conforms(to: .image) || $0.conforms(to: .pdf) || $0.conforms(to: .audio)
+              })
+            {
+              let limit = 32 * 1024 * 1024 - files.values.reduce(0, { $0 + $1.count })
+              let bytes: Data = try await withCheckedThrowingContinuation { continuation in
+                _ = provider.loadFileRepresentation(forTypeIdentifier: type.identifier) {
+                  file, problem in
+                  do {
+                    if let problem { throw problem }
+                    guard let file else { throw CocoaError(.fileReadUnknown) }
+                    let handle = try FileHandle(forReadingFrom: file)
+                    defer { try? handle.close() }
+                    guard let data = try handle.read(upToCount: limit + 1), !data.isEmpty,
+                      data.count <= limit
+                    else { throw CocoaError(.fileReadTooLarge) }
+                    continuation.resume(returning: data)
+                  } catch { continuation.resume(throwing: error) }
+                }
+              }
+              let name = provider.suggestedName ?? "Attachment"
+              let ext = type.preferredFilenameExtension ?? "data"
+              var label = URL(fileURLWithPath: name).lastPathComponent
+              if !label.lowercased().hasSuffix("." + ext) { label += "." + ext }
+              while files[label] != nil { label = "Copy-" + label }
+              files[label] = bytes
             }
           }
         }
+        if parts.isEmpty && files.isEmpty && !source.isEmpty {
+          parts.append(source)
+          source = ""
+        }
         text = parts.joined(separator: "\n\n")
-        if text.isEmpty { error = "Share text or a web link." }
+        if text.isEmpty && files.isEmpty { error = "Share text, a link, image, PDF or audio." }
         if text.utf8.count > 1024 * 1024 { error = "Shorten the draft to 1 MiB." }
       } catch { self.error = error.localizedDescription }
     }

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 @main enum TestInbox {
@@ -16,6 +17,21 @@ import Foundation
     try FileManager.default.removeItem(at: urls[0])
     let remaining = try queue.pending()
     precondition(remaining == [urls[1]])
+    let secured = ShareInbox(root: root, key: SymmetricKey(size: .bits256))
+    let content = SharedCapture(
+      text: "PRIVATE_DRAFT", source: "https://example.org", files: ["test.png": Data([1, 2, 3])])
+    let id = UUID()
+    try secured.enqueue(content, id: id)
+    try secured.enqueue(content, id: id)
+    let encrypted = try secured.pending().filter { $0.pathExtension == "sealed" }
+    precondition(encrypted.count == 1)
+    let raw = try Data(contentsOf: encrypted[0])
+    precondition(raw.range(of: Data(content.text.utf8)) == nil)
+    let opened = try secured.read(encrypted[0])
+    precondition(opened == content)
+    let wrong = ShareInbox(root: root, key: SymmetricKey(size: .bits256))
+    precondition((try? wrong.read(encrypted[0])) == nil)
+    print("PASS encrypted share retry, attachment, key isolation")
     print("PASS isolated draft queue, bounds and removal")
   }
 }

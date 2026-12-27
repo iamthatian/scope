@@ -6,9 +6,13 @@ use crate::{Domain, Result};
 pub use dependencies::Dependencies;
 pub use haru_api::graph::Relation;
 use haru_api::{graph::*, Graph};
+use petgraph::{
+    graphmap::DiGraphMap,
+    visit::{Bfs, VisitMap, Visitable},
+};
 pub use references::{references, Reference};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 const LIMIT: usize = 500;
 type Edges = BTreeMap<(String, String, Relation), Option<String>>;
@@ -48,35 +52,43 @@ fn neighborhood(
     dag: bool,
 ) -> BTreeMap<String, u8> {
     let mut distances = BTreeMap::new();
+    if roots.is_empty() || depth == 0 || edges.is_empty() {
+        return roots.iter().cloned().map(|k| (k, 0)).collect();
+    }
     // For a DAG, walk upstream and downstream independently. Crossing from
     // parents to siblings would otherwise bring unrelated branches into focus.
     let passes = if dag && direction == Direction::Both {
-        vec![Direction::Incoming, Direction::Outgoing]
+        &[Direction::Incoming, Direction::Outgoing][..]
     } else {
-        vec![direction]
+        std::slice::from_ref(&direction)
     };
-    for pass in passes {
-        let mut adjacent = BTreeMap::<&str, Vec<&str>>::new();
+    for &pass in passes {
+        let mut graph = DiGraphMap::<&str, ()>::new();
         for (a, b, _) in edges.keys() {
             if pass != Direction::Incoming {
-                adjacent.entry(a).or_default().push(b)
+                graph.add_edge(a, b, ());
             }
             if pass != Direction::Outgoing {
-                adjacent.entry(b).or_default().push(a)
+                graph.add_edge(b, a, ());
             }
         }
-        let mut seen = BTreeSet::new();
-        let mut queue: VecDeque<_> = roots.iter().map(|s| (s.as_str(), 0u8)).collect();
-        while let Some((at, n)) = queue.pop_front() {
-            if !seen.insert(at) {
-                continue;
+        let mut bfs = Bfs {
+            stack: Default::default(),
+            discovered: graph.visit_map(),
+        };
+        for root in roots {
+            if bfs.discovered.visit(root.as_str()) {
+                bfs.stack.push_back(root.as_str());
             }
-            let d = distances.entry(at.to_owned()).or_insert(n);
-            *d = (*d).min(n);
-            if n < depth {
-                for next in adjacent.get(at).into_iter().flatten() {
-                    queue.push_back((next, n + 1))
-                }
+        }
+        for level in 0..=depth {
+            if bfs.stack.is_empty() {
+                break;
+            }
+            for _ in 0..bfs.stack.len() {
+                let id = bfs.next(&graph).expect("nonempty BFS frontier");
+                let distance = distances.entry(id.to_owned()).or_insert(level);
+                *distance = (*distance).min(level);
             }
         }
     }
@@ -301,13 +313,18 @@ pub fn snapshot(
     let depth = query
         .depth
         .unwrap_or(if query.focus.is_some() { 2 } else { 1 });
-    let distances = neighborhood(
-        &edges,
-        &roots,
-        depth,
-        query.direction.unwrap_or(Direction::Both),
-        layered,
-    );
+    // Unfiltered snapshots already include every visible node.
+    let distances = if roots.len() == nodes.len() {
+        roots.into_iter().map(|k| (k, 0)).collect()
+    } else {
+        neighborhood(
+            &edges,
+            &roots,
+            depth,
+            query.direction.unwrap_or(Direction::Both),
+            layered,
+        )
+    };
     let mut chosen: Vec<_> = distances.iter().map(|(id, d)| (*d, id)).collect();
     chosen.sort_unstable();
     let truncated = chosen.len() > LIMIT;

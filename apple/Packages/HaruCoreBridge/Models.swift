@@ -78,6 +78,8 @@ struct Todo: Pinnable {
   var effort, position, boardRank: Int?
   var milestone: Bool?
   var milestoneID, duplicateOf, githubURL: String?
+  var githubWatch: Bool?
+  var githubState: String?
   var activity: [TaskEvent]?
   var created: Date? = Date()
   var autoFinish: Bool?
@@ -91,7 +93,19 @@ struct Todo: Pinnable {
   var links: [EntityLink] = []
   var name: String { title.isEmpty ? "Untitled task" : title }
 }
+struct BoardCard: Codable, Equatable, Sendable {
+  var text: String
+  var x, y: CGFloat
+  var note, target: String?
+  var image: String?
+  var ink: [[CGFloat]]?
+  var weight: CGFloat?
+  var pigment: String?
+  var pressure: [CGFloat]?
+}
+
 struct Note: Pinnable, Written {
+  var board: [String: BoardCard]?
   static let domain = Kind.notes
   var id = UUID()
   var title = ""
@@ -109,9 +123,28 @@ struct Note: Pinnable, Written {
   var collectionID: String?
   var tagIDs: [String]?
   var links: [EntityLink] = []
+  private var firstLine: Substring {
+    body.drop(while: { $0.isWhitespace }).prefix(title.isEmpty ? 80 : title.count + 1)
+      .prefix(while: { !$0.isNewline })
+  }
   var name: String {
-    title.isEmpty
-      ? body.split(separator: "\n").first.map { String($0.prefix(80)) } ?? "Untitled note" : title
+    if !title.isEmpty { return title }
+    let line = firstLine
+    return line.isEmpty ? "Untitled note" : String(line)
+  }
+
+  func listPreview(matching query: String) -> String? {
+    let line = firstLine
+    let rest: Substring
+    if title.isEmpty || line == title {
+      rest = body[line.endIndex...]
+    } else {
+      rest = body[...]
+    }
+    let content = rest.drop(while: { $0.isWhitespace })
+    guard !content.isEmpty else { return nil }
+    if query.isEmpty { return String(content.prefix(180)) }
+    return String(String(content).passage(matching: query).prefix(180))
   }
 }
 struct Entry: Written {
@@ -203,6 +236,22 @@ struct Milestone: Codable, Equatable, Identifiable {
   var name = ""
   var target: Date?
 }
+struct ProjectRule: Codable, Equatable, Identifiable {
+    var id = UUID().uuidString
+    var enabled = true
+    var trigger = "githubMerged"
+    var stage: String?
+    var minimumPriority: Int?
+    var actions = [TaskRuleAction()]
+}
+struct TaskRuleAction: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var kind = "complete"
+    var destination: String?
+    var priority: Int?
+    var minutes: Int?
+}
+
 struct StageRule: Codable, Equatable, Identifiable {
   var id = UUID().uuidString
   var stage: String
@@ -211,6 +260,7 @@ struct StageRule: Codable, Equatable, Identifiable {
 }
 struct ProjectPlan: Codable, Equatable {
   var rules: [StageRule]?
+  var automations: [ProjectRule]?
   var summary = ""
   var status = "Active"
   var health = "On track"
@@ -227,7 +277,13 @@ struct ProjectPlan: Codable, Equatable {
   var scale: String?
   var deadlineLead: Int?
 }
+struct SearchExcerpt: Decodable, Sendable {
+  let text: String
+  let start, length: Int
+}
+
 struct SearchFilter: Codable, Equatable {
+  var pageSize, pageOffset, pageVersion: Int?
   var text = ""
   var tag, collection: String?
   var start, end: Date?

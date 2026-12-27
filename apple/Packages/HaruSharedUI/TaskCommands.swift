@@ -77,7 +77,7 @@
   }
   extension View {
     func taskPanels(_ w: TaskList) -> some View {
-      modifier(TaskSheets(w: w))
+      modifier(TaskSheets(w: w)).modifier(GitHubRefresh(w: w))
     }
   }
   private struct TaskSheets: ViewModifier {
@@ -131,8 +131,16 @@
     var body: some View {
       VStack(alignment: .leading, spacing: 8) {
         if let ref = GitHubReference(row.githubURL ?? "") {
-          Button(ref.label, systemImage: "arrow.up.right.square") { w.present(.github, [row]) }
-            .foregroundStyle(Kind.tasks.tint)
+          Button { w.present(.github, [row]) } label: {
+            Label {
+              Text(ref.label)
+              if let state = row.githubState, row.githubWatch == true {
+                Text(state.capitalized).foregroundStyle(.secondary)
+              }
+            } icon: {
+              Image(systemName: ref.pull ? "arrow.triangle.merge" : "circle.dotted")
+            }
+          }.foregroundStyle(Kind.tasks.tint)
         }
         Button("Explore connections", systemImage: "arrow.triangle.branch") { graph = true }
           .foregroundStyle(Kind.tasks.tint)

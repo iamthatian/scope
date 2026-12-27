@@ -64,12 +64,12 @@ enum Scope { case all, archive, trash }
   var groups: [String] { catalog.groups(.folder).map(\.id) }
   var visible: [Note] {
     let byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-    return order.compactMap { byID[$0] }.filter { row in
+    return ranked(order.compactMap { byID[$0] }.filter { row in
       matchesTag(row) && row.trashed == (scope == .trash)
         && (scope == .trash || (row.archived == true) == (scope == .archive))
         && (group.isEmpty || row.collectionID == group)
         && matchesText(row, fields: [row.name, row.body])
-    }
+    })
   }
   override func route() -> () -> Void {
     { [weak self, scope, group, sort, hiddenIndex, wide, splitID] in

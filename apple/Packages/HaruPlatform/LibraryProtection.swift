@@ -17,6 +17,11 @@ struct LibraryProtection: Sendable {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
   }
+  struct PendingSyncKey: LocalizedError {
+    var errorDescription: String? {
+      "Waiting for iCloud Keychain. You can also enter the sending device’s recovery key in Settings."
+    }
+  }
   private func derive(_ purpose: String) -> SymmetricKey {
     HKDF<SHA256>.deriveKey(
       inputKeyMaterial: secret, info: Data("Haru/1/\(domain.rawValue)/\(purpose)".utf8),
@@ -139,14 +144,24 @@ struct LibraryProtection: Sendable {
     return key
   }
 
-  static func current(_ kind: Kind) throws -> Self? {
+  static func current(_ kind: Kind, captureInbox:Bool = false) throws -> Self? {
     #if HARU_LIVE_TEST
       if Live.legacy { return nil }
     #elseif !HARU_CIPHER_TEST
       // Only disposable fixture directories run the plaintext compatibility suite.
       if Kind.isTest || Storage.benchmarkRoot != nil || ProcessInfo.processInfo.environment["HARU_TEST_DIR"] != nil { return nil }
     #endif
-    let url = try marker(kind)
+    let url = try captureInbox ? Storage.directory("Integration").appending(path:"capture-key-v1") : marker(kind)
+    func vault(_ id:Data)->[String:Any] {
+      var q=query(kind,id)
+      if captureInbox {
+        q[kSecAttrService as String]="dev.ianpark.haru.inbox"
+        #if HARU_APP_GROUPS
+        q[kSecAttrAccessGroup as String]="group.haru.integration"
+        #endif
+      }
+      return q
+    }
     return try cache.lock.withLock {
       if let key = cache.local[url] { return key }
       #if HARU_CIPHER_TEST
@@ -157,8 +172,8 @@ struct LibraryProtection: Sendable {
           try data.write(to: url.deletingLastPathComponent().appending(path: id.hex), options: .withoutOverwriting)
         })
       #else
-        let key = try resolve(kind, at: url, load: { try read(query(kind, $0)) },
-          store: { try save($1, query: query(kind, $0)) })
+        let key = try resolve(kind, at: url, load: { try read(vault($0)) },
+          store: { try save($1, query: vault($0)) })
       #endif
       cache.local[url] = key
       return key
@@ -194,6 +209,26 @@ struct LibraryProtection: Sendable {
     query[kSecAttrSynchronizable as String] = true
     return query
   }
+  #if HARU_LIVE_TEST || (os(iOS) && DEBUG && HARU_APP_GROUPS)
+  static func fixtureKey(_ domain: Kind) throws -> Self? {
+    #if os(iOS)
+    guard Live.active else { throw CocoaError(.fileReadNoPermission) }
+    #endif
+    let url = try marker(domain)
+    guard url.pathComponents.contains("HaruLiveTests"), url.pathComponents.contains(Live.run)
+    else { throw CocoaError(.fileReadNoPermission) }
+    return FileManager.default.fileExists(atPath: url.path) ? try current(domain) : nil
+  }
+  func removeFixtureKeys() throws {
+    guard try Self.fixtureKey(domain)?.identifier == identifier else { throw CocoaError(.fileReadNoPermission) }
+    for lookup in [cloudQuery(Data(SHA256.hash(data: cloudBytes))), Self.query(domain, identifier)] {
+      let result = SecItemDelete(lookup as CFDictionary)
+      guard result == errSecSuccess || result == errSecItemNotFound else {
+        throw Failure("Could not remove temporary Keychain item (\(result)).")
+      }
+    }
+  }
+  #endif
   func publish() throws {
     let bytes = cloudBytes
     let id = Data(SHA256.hash(data: bytes))
@@ -230,9 +265,8 @@ struct LibraryProtection: Sendable {
         key = try Self.read(cloudQuery(id))
       #endif
     }
-    guard let key, Data(SHA256.hash(data: key)) == id else {
-      throw Failure("Waiting for iCloud Keychain. You can also enter the sending device’s recovery key in Settings.")
-    }
+    guard let key else { throw PendingSyncKey() }
+    guard Data(SHA256.hash(data: key)) == id else { throw CocoaError(.fileReadCorruptFile) }
     return try Self.open(Data(rest.dropFirst(32)), using: SymmetricKey(data: key), name: name)
   }
 }

@@ -32,6 +32,12 @@ pub(crate) fn references(body: &str) -> impl Iterator<Item = &str> {
         .then_some(id)
     })
 }
+pub fn row_references(row: &Value) -> impl Iterator<Item = &str> {
+    references(row["body"].as_str().unwrap_or("")).chain(
+        row["board"].as_object().into_iter().flat_map(|m| m.values())
+            .filter_map(|card| card["image"].as_str())
+    )
+}
 pub(crate) fn write(
     tx: &Transaction,
     d: Domain,
@@ -44,7 +50,7 @@ pub(crate) fn write(
     }
     let refs = rows
         .iter()
-        .flat_map(|row| references(row["body"].as_str().unwrap_or("")))
+        .flat_map(row_references)
         .collect::<BTreeSet<_>>();
     if let Some(files) = media.as_object() {
         for (id, value) in files {
@@ -114,7 +120,12 @@ impl Store {
     pub fn export_files(&self, bodies: &[Value]) -> Result<Value> {
         let mut files = json!({});
         for body in bodies {
-            for id in references(body.as_str().ok_or("Invalid body")?) {
+            let refs: Vec<_> = if body.is_object() {
+                row_references(body).collect()
+            } else {
+                references(body.as_str().ok_or("Invalid body")?).collect()
+            };
+            for id in refs {
                 if files.get(id).is_none() {
                     files[id] = json!(self.file(id)?)
                 }

@@ -170,6 +170,27 @@ import Foundation
           let legacy = try local.seal(original, purpose: "cloud", name: "prior")
           let legacyClear = try local.openCloud(legacy, name: "prior")
           precondition(legacyClear == original)
+          // Simulate CloudKit winning the race with the sender's Keychain item.
+          let sender = try LibraryProtection.generate(domain)
+          let delayed = try sender.sealCloud(original, name: "delayed")
+          let token = delayed.dropFirst(LibraryProtection.cloudMagic.count).prefix(32)
+            .map { String(format: "%02x", $0) }.joined()
+          let syncFile = exchange.appending(path: token)
+          let published = try Data(contentsOf: syncFile)
+          try FileManager.default.removeItem(at: syncFile)
+          do {
+            _ = try local.openCloud(delayed, name: "delayed")
+            preconditionFailure("Missing sync key must block the packet")
+          } catch is LibraryProtection.PendingSyncKey {}
+          try published.write(to: syncFile, options: .withoutOverwriting)
+          let replayed = try local.openCloud(delayed, name: "delayed")
+          precondition(replayed == original)
+          do {
+            _ = try local.openCloud(delayed, name: "wrong")
+            preconditionFailure("Wrong record name must fail authentication")
+          } catch {
+            precondition(!(error is LibraryProtection.PendingSyncKey))
+          }
           var packet = try local.sealCloud(original, name: "new")
           precondition((try? local.openCloud(packet, name: "other")) == nil)
           packet[packet.count - 1] ^= 1

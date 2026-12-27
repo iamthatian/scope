@@ -2,6 +2,8 @@ use haru_model::{Domain, Result};
 use rusqlite::Connection;
 use serde_json::Value;
 
+pub(crate) const SCHEMA_VERSION: i64 = 10;
+
 pub struct Store {
     pub(crate) task_cache: Option<crate::schedule::Cache>,
     pub(crate) automation: Option<crate::automation::Origin>,
@@ -69,11 +71,13 @@ impl Store {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let owner: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-        if version > 8 || (version != 0 && owner != tag) {
+        if version > SCHEMA_VERSION || (version != 0 && owner != tag) {
             return Err("Incompatible Haru database".into());
         }
         tx.execute_batch("CREATE TABLE IF NOT EXISTS history(entity TEXT NOT NULL,rev INTEGER NOT NULL,at INTEGER NOT NULL,frontier BLOB NOT NULL,PRIMARY KEY(entity,rev)) WITHOUT ROWID")?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS recent_changes(generation INTEGER PRIMARY KEY, entity TEXT NOT NULL)")?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS capture_drafts(id TEXT PRIMARY KEY,queue TEXT NOT NULL,revision INTEGER NOT NULL,preview TEXT NOT NULL,data TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS capture_receipts(id TEXT PRIMARY KEY,digest TEXT NOT NULL,entity TEXT NOT NULL) WITHOUT ROWID;")?;
         if version < 2 {
             tx.execute_batch(&format!("
         CREATE TABLE IF NOT EXISTS {table}(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
@@ -104,6 +108,10 @@ impl Store {
         if version < 8 {
             // Older writers omit place alerts and journal reflection fields.
             tx.execute_batch("PRAGMA user_version=8;")?;
+        }
+        if version < 10 {
+            crate::search::migrate(&tx)?;
+            tx.execute_batch("PRAGMA user_version=10;")?;
         }
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS automation_log(

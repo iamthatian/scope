@@ -5,6 +5,13 @@ enum Storage {
     let domain: String
     let path: String
     let action: String
+    var requestID: UUID?
+    var parseZone: String?
+    var batch, prepend: Bool?
+    var body, title, url, collectionID: String?
+    var tagIDs: [String]?
+    var planned: Date?
+    var priority: Int?
     var projection: GraphProjection?
     var focus, direction, flow: String?
     var depth: Int?
@@ -45,7 +52,14 @@ enum Storage {
       if action.hasPrefix("sync") { account = "synthetic" }
     }
     #endif
-    init(_ domain: Kind, _ action: String) throws {
+    init(_ domain: Kind, _ action: String, captureInbox:Bool = false) throws {
+      if captureInbox {
+        guard action=="captureDraft",domain == .tasks else {throw CocoaError(.fileWriteNoPermission)}
+        self.domain=domain.rawValue
+        self.action=action
+        self.path=try directory("Integration").appending(path:"capture.sqlite").path
+        return
+      }
       self.domain = domain.rawValue
       self.path = try directory(domain.rawValue).appending(
         path: domain.rawValue.lowercased() + ".sqlite"
@@ -68,6 +82,8 @@ enum Storage {
     let payload: Data
   }
   struct Reply<T: Decodable>: Decodable {
+    var snippets: [String: SearchExcerpt]?
+    var hasMore: Bool?
     var names: [String]?
     var dataStatus: String?
     var media: [String: Data]?
@@ -85,7 +101,7 @@ enum Storage {
   static func perform<T: Decodable>(_ request: Request, as type: T.Type) throws -> Reply<T> {
     let input = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
     let response:String
-    if request.action != "migrationSnapshot",let kind=Kind(rawValue:request.domain),let protection=try LibraryProtection.current(kind){
+    if request.action != "migrationSnapshot",let kind=Kind(rawValue:request.domain),let protection=try LibraryProtection.current(kind, captureInbox:request.action == "captureDraft" && request.path.hasSuffix("/capture.sqlite")){
       response=haruProtectedCommand(input:input,key:protection.databaseKey)
     }else{response=haruCommand(input:input)}
     let data=Data(response.utf8)
@@ -273,6 +289,7 @@ struct ItemTarget: Encodable {
   let revision: Int
 }
 enum TaskValue: Encodable {
+  case github(url: String, state: String)
   case block(TaskAccess.CalendarFields)
   case number(Int), stage(Stage)
   case date(Date)
@@ -282,6 +299,7 @@ enum TaskValue: Encodable {
   func encode(to encoder: Encoder) throws {
     var box = encoder.singleValueContainer()
     switch self {
+    case .github(let url, let state): try box.encode(["url": url, "state": state])
     case .block(let event): try box.encode(event)
     case .stage(let s): try box.encode(s)
     case .number(let n): try box.encode(n)

@@ -315,6 +315,26 @@ fn apply(store: &mut Store, g: &Grant, command: &Command, mut v: Value, now: f64
         }
     }
     match command {
+        Command::CapturePreview(_) | Command::CaptureTask(_) => {
+            let (items, groups) = organization::catalog(g.domain, store.rows()?);
+            let plan = haru_input::task(
+                field(&v, "body")?,
+                field(&v, "zone")?,
+                &items,
+                &groups,
+                serde_json::from_value(v["dismissed"].clone())?,
+                chrono::Utc::now(),
+            )?;
+            if matches!(command, Command::CapturePreview(_)) {
+                return Ok(plan);
+            }
+            return edit(
+                store,
+                g,
+                &json!({"title":plan["title"],"fields":plan["fields"],"body":""}),
+                now,
+            );
+        }
         Command::List(_) => return list(store, g, &v),
         Command::DailySummary(_) | Command::AppendDay(_) => {
             let date = day(v["date"].as_str().unwrap_or("today"))?;

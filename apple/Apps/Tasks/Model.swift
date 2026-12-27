@@ -13,6 +13,7 @@ enum Scope: String, CaseIterable {
   case trash = "Trash"
 }
 @MainActor final class TaskList: Library<Todo> {
+  let githubWatcher = GitHubWatcher()
   @Published var scope = Scope.all { didSet { recordsChanged() } }
   @Published var group = "" { didSet { recordsChanged() } }
   @Published var repeatProject: CollectionRecord?
@@ -143,7 +144,14 @@ enum Scope: String, CaseIterable {
   }
   @Published var review: ReviewView?
   @Published var repeatTask: Todo?
-  @Published var capture = ""
+  @Published var captureCaret: Int?
+  @Published var ignoredInput: [Int] = []
+  @Published var capture = "" {
+    didSet {
+      if !capture.hasPrefix(oldValue) { ignoredInput = [] }
+      if capture.isEmpty { captureCaret = nil }
+    }
+  }
   @Published var upcomingDate: Date?
   var earliestUpcoming: Date {
     Calendar.current.dateInterval(of: .day, for: Date())?.end ?? Date()
@@ -232,6 +240,9 @@ enum Scope: String, CaseIterable {
           let key = row.id.uuidString
           return keys.contains(key) ? (key, row.revision) : nil
         })
+      #if HARU_LIVE_TEST || (os(iOS) && DEBUG && HARU_APP_GROUPS)
+      guard ProcessInfo.processInfo.environment["HARU_LIVE_ID"] == nil else { return }
+      #endif
       guard Storage.benchmarkRoot == nil else { return }
       reminders.reconcile(dates, places: plan.places, revisions: revisions) { [weak self] in
         self?.error = $0
@@ -246,7 +257,7 @@ enum Scope: String, CaseIterable {
   func matching(_ plan: Storage.TaskPlan) -> [Todo] {
     let byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
     var hiddenBelow: Int?
-    return plan.order.compactMap { byID[$0] }.filter { row in
+    return ranked(plan.order.compactMap { byID[$0] }.filter { row in
       let depth = plan.depth[row.id.uuidString] ?? 0
       if let hiddenBelow, depth > hiddenBelow { return false }
       hiddenBelow = nil
@@ -260,7 +271,7 @@ enum Scope: String, CaseIterable {
       guard matchesText(row, fields: [row.name, row.body]) else { return false }
       if folded.contains(row.id), query.isEmpty { hiddenBelow = depth }
       return true
-    }
+    })
   }
   override func route() -> () -> Void {
     { [weak self, scope, group, area, folded, highlighted, upcomingDate] in
@@ -325,11 +336,16 @@ enum Scope: String, CaseIterable {
       scope == .today
       ? Date()
       : scope == .upcoming ? captureDate : nil
-    let rows = titles.map {
-      Todo(
-        title: $0, planned: planned, waiting: scope == .waiting ? true : nil,
+    let options = inputOptions(references: titles.contains { $0.contains("/blocked:") })
+    let rows = titles.map { title in
+      var task = Todo(
+        title: title, planned: planned, waiting: scope == .waiting ? true : nil,
         someday: scope == .someday ? true : nil, revision: 1,
         collectionID: group.isEmpty ? nil : group, tagIDs: tagFilter.map { [$0] })
+      if !title.contains(where: { $0.isNewline }) {
+        InputPlan.read(title, .tasks, "capture", options, dismissed: ignoredInput)?.apply(to: &task)
+      }
+      return task
     }
     do {
       remember(try TaskAccess.create(rows), action: "capture")

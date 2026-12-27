@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod filters;
 pub mod graph;
 pub mod stage_rules;
+pub mod rules;
 pub mod workflow;
 pub mod journal;
 pub mod lists;

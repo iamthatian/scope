@@ -11,6 +11,7 @@ path = "../../tests/durability/atomic.rs"
 rusqlite.workspace = true
 
 [dependencies]
+haru-input = {path="../haru-input"}
 haru-api.workspace = true
 uuid.workspace = true
 chrono = "0.4.46"

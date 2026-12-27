@@ -376,6 +376,9 @@ pub fn duplicate(original: &Value, id: &str, now: f64) -> Result<Value> {
         .ok_or("Invalid task")?
         .remove("completed");
     for key in [
+        "githubWatch",
+        "githubState",
+        "githubURL",
         "activity",
         "duplicateOf",
         "status",
@@ -473,7 +476,15 @@ pub fn validate_task(row: &Value) -> Result<()> {
     if !row["created"].is_null() && !row["created"].is_number() {
         return Err("Invalid creation date".into());
     }
-    for key in ["waiting", "someday", "autoFinish"] {
+    if !row["githubState"].is_null()
+        && !matches!(
+            row["githubState"].as_str(),
+            Some("merged" | "completed" | "open" | "closed")
+        )
+    {
+        return Err("Invalid GitHub state".into());
+    }
+    for key in ["waiting", "someday", "autoFinish", "githubWatch"] {
         if !row[key].is_null() && !row[key].is_boolean() {
             return Err(format!("Invalid {key}").into());
         }

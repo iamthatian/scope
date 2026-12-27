@@ -3,6 +3,44 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 
 pub fn validate(row: &Value) -> Result<()> {
+    if let Some(board) = row.get("board").filter(|v| !v.is_null()) {
+        for (key, card) in board.as_object().ok_or("Invalid board")? {
+            let valid_id = |s: &str| !s.is_empty() && s.len() <= 64 &&
+                s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            if !card["image"].is_null() {
+                let digest = field(card, "image")?.strip_prefix("u1-").ok_or("Invalid board image")?;
+                if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) ||
+                    !card["note"].is_null() || !card["ink"].is_null() {
+                    return Err("Invalid board image".into());
+                }
+            }
+            if !card["pressure"].is_null() {
+                let pressure = card["pressure"].as_array().ok_or("Invalid pressure")?;
+                if !card["ink"].as_array().is_some_and(|points| points.len() == pressure.len())
+                    || pressure.iter().any(|v| !v.as_f64().is_some_and(|f| (0.0..=1.0).contains(&f))) {
+                    return Err("Pressure must match stroke samples".into());
+                }
+            }
+            if !card["ink"].is_null() {
+                let points = card["ink"].as_array().ok_or("Invalid stroke")?;
+                if !card["note"].is_null() || !(2..=32768).contains(&points.len())
+                    || !card["weight"].as_f64().is_some_and(|w| (0.5..=32.).contains(&w))
+                    || !matches!(card["pigment"].as_str(), Some("ink" | "blue" | "red" | "green"))
+                    || points.iter().any(|p| !p.as_array().is_some_and(|xy| xy.len() == 2 &&
+                        xy.iter().all(|c| c.as_f64().is_some_and(|v| (0.0..=100000.).contains(&v))))) {
+                    return Err("Invalid whiteboard stroke".into());
+                }
+            }
+            if !valid_id(key) || field(card, "text")?.len() > 65536
+                || ["x", "y"].iter().any(|k| !card[*k].as_f64().is_some_and(|v| (0.0..=100000.0).contains(&v)))
+                || ["note", "target"].iter().any(|k| !card[*k].is_null() &&
+                    !card[*k].as_str().is_some_and(valid_id))
+                || card["target"] == key.as_str()
+            {
+                return Err("Invalid whiteboard card".into());
+            }
+        }
+    }
     if !row["manualRank"].is_null() && row["manualRank"].as_u64().is_none() {
         return Err("Invalid note order".into());
     }
@@ -195,4 +233,15 @@ fn unlinked_mentions() {
     let report = related(&notes[0], notes.as_array().unwrap()).unwrap();
     assert_eq!(report["mentions"], json!(["b", "d"]));
     assert_eq!(report["incoming"], json!(["e"]));
+}
+
+#[test]
+fn board_rejects_invalid_geometry_and_self_links() {
+    let mut row = json!({"board":{"a":{"x":0,"y":1,"text":"","target":"b"}}});
+    assert!(validate(&row).is_ok());
+    row["board"]["a"]["x"] = json!(-1);
+    assert!(validate(&row).is_err());
+    row["board"]["a"]["x"] = json!(1);
+    row["board"]["a"]["target"] = json!("a");
+    assert!(validate(&row).is_err());
 }

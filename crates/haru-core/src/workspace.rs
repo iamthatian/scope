@@ -64,15 +64,9 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
         Command::File(_) => Ok(json!({"payload":store.file(field(v,"name")?)?})),
         Command::Backup(_) => {
             let (items, groups) = haru_model::organization::catalog(store.domain(), store.rows()?);
-            let bodies = items
-                .iter()
-                .chain(&groups)
-                .filter(|r| {
-                    r["body"]
-                        .as_str()
-                        .is_some_and(|s| s.contains("](haru-file:"))
-                })
-                .map(|r| r["body"].clone())
+            let bodies = items.iter().chain(&groups)
+                .flat_map(haru_storage::media::row_references)
+                .map(|id| json!(format!("](haru-file:{id})")))
                 .collect::<Vec<_>>();
             let media = store.export_files(&bodies)?;
             if store.version()? != version {
@@ -89,6 +83,12 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
             Ok(result)
         }
         Command::Markdown(_) => store.markdown(v),
+        Command::CaptureDraft(_) => store.drafts(v),
+        Command::QuickAdd(_) => {
+            let result = store.quick_add(v)?;
+            refresh(store);
+            Ok(result)
+        }
         Command::Capture(_) => {
             let rows = store.capture(v)?;
             refresh(store);
@@ -100,6 +100,7 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
         Command::ExportFiles(_) => Ok(
             json!({"media":store.export_files(v["bodies"].as_array().ok_or("Missing bodies")?)?}),
         ),
+        Command::Filter(_) if v["filter"].get("pageSize").is_some() => store.search_page(&v["filter"]),
         Command::Filter(_) => Ok(json!({"rows":store.filtered(&v["filter"])?})),
         Command::Search(_) => Ok(json!({"rows":store.search(field(v,"data")?)?})),
         Command::Load(_) | Command::LoadChanges(_) | Command::Previews(_) => {
@@ -325,6 +326,9 @@ pub(crate) fn pure(command: &Command, v: &Value) -> Option<Result<Value>> {
         Command::PasteHtml(q) => haru_model::clipboard::markdown(&q.body).map(Value::String),
         Command::EditText(_) => editor::command(v),
         Command::Decorations(q) => Ok(editor::decorations(&q.body)),
+        Command::Input(q) => Domain::parse(field(v,"domain").unwrap_or(""))
+            .and_then(|domain|haru_input::analyze(domain,q,chrono::Utc::now())),
+        Command::CapturePlan(q) => crate::capture::plan(&q.body, q.zone.as_deref().unwrap_or("UTC")),
         Command::CaptureTitles(q) => Ok(json!(tasks::capture_titles(&q.body))),
         Command::Outline(q) => Ok(writing::outline(&q.body)),
         Command::Schedule(_) => tasks::plan(v),

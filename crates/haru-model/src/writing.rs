@@ -117,20 +117,34 @@ fn statistics_excludes_markup() {
     assert_eq!(statistics("한👩‍💻")["characters"], 2);
 }
 
-pub fn normalize(text: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    text.nfc().flat_map(char::to_lowercase).collect()
-}
+pub use haru_search::normalize;
 
 // Match in the same coordinate space as FTS. Expand partial matches (including
 // lowercase expansions) to complete graphemes in the original UTF-16 source.
 pub fn occurrence(body: &str, query: &str, cursor: usize, backward: bool) -> Value {
     use unicode_segmentation::UnicodeSegmentation;
-    let needle = normalize(query);
+    let phrase = haru_search::phrase(query);
+    let needle = normalize(phrase.unwrap_or(query));
     if needle.is_empty() {
         return Value::Null;
     }
     let haystack = normalize(body);
+    if !haystack.contains(&needle) {
+        if phrase.is_some() {
+            return Value::Null;
+        }
+        let hits = haru_search::ranges(body, query);
+        return json!(if backward {
+            hits.iter()
+                .rev()
+                .find(|(start, len)| start + len <= cursor)
+                .or(hits.last())
+        } else {
+            hits.iter()
+                .find(|(start, _)| *start >= cursor)
+                .or(hits.first())
+        });
+    }
     let mut hits = haystack.match_indices(&needle).peekable();
     let mut byte = 0;
     let mut offset = 0;

@@ -1,9 +1,12 @@
 import SwiftUI
+#if canImport(HaruScene)
+  import Metal
+  // A linked renderer can still run without a GPU. Draw the first frame
+  // in Canvas instead of waiting for a failed Metal layer submission.
+  private let needsGraphCanvas = MTLCreateSystemDefaultDevice() == nil
+#endif
 
-private struct GraphOrigin: PreferenceKey {
-  static let defaultValue = CGPoint.zero
-  static func reduce(value: inout CGPoint, nextValue: () -> CGPoint) { value = nextValue() }
-}
+private struct ScrollTarget: Equatable { let key: String?; let jump: Int; let scene: UUID? }
 
 struct GraphViewport<Card: View>: View {
   let graph: GraphSnapshot
@@ -12,13 +15,30 @@ struct GraphViewport<Card: View>: View {
   let zoom: CGFloat
   let highlight: [String: String]
   let tint: Color
+  let select: (String) -> Void
+  var boardMode = false
+  var minimap = false
+  var jump = 0
+  var tool: CanvasTool? = nil
+  var selectionSet: Set<String> = []
+  @StateObject private var cache = CanvasGeometryCache()
   let card: (GraphSnapshot.Node) -> Card
+  #if canImport(HaruScene)
+    @GraphState private var fallback = needsGraphCanvas
+  #endif
+  @Environment(\.displayScale) private var displayScale
   @GraphState private var origin = CGPoint.zero
   @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
   var body: some View {
     GeometryReader { frame in
-      let anchor = selection ?? focus ?? graph.nodes.first?.key
+      #if canImport(HaruScene)
+        let overview = zoom < 0.4 && !voiceOver && !fallback
+      #else
+        let overview = false
+      #endif
+      let geometry = cache.resolve(graph)
+      let anchor = selection ?? focus ?? (boardMode ? nil : graph.nodes.first?.key)
       let size = frame.size
       let width = max(size.width, graph.width * zoom)
       let height = max(size.height, graph.height * zoom)
@@ -26,53 +46,91 @@ struct GraphViewport<Card: View>: View {
         x: (width - graph.width * zoom) / 2, y: (height - graph.height * zoom) / 2)
       let bounds = CGRect(origin: CGPoint(x: -origin.x, y: -origin.y), size: size)
         .insetBy(dx: -220, dy: -150)
+      let offset = CGPoint(x: origin.x + padding.x, y: origin.y + padding.y)
+      let world = CGRect(
+        x: (bounds.minX - padding.x) / zoom, y: (bounds.minY - padding.y) / zoom,
+        width: bounds.width / zoom, height: bounds.height / zoom)
+      let visible = voiceOver ? graph.nodes : geometry.nodes.query(world).map { graph.nodes[$0] }
+      let edges = geometry.edges.query(world).map { graph.edges[$0] }
       ScrollViewReader { reader in
         ScrollView([.horizontal, .vertical]) {
           ZStack(alignment: .topLeading) {
             Color.clear.frame(width: width, height: height)
-            // Retain one scroll anchor even if the focused card is culled.
-            if let center = graph.nodes.first(where: { $0.key == anchor }) {
-              Color.clear.frame(width: 1, height: 1).id("graph-center")
-                .position(
-                  x: padding.x + (center.x + graph.cardWidth / 2) * zoom,
-                  y: padding.y + (center.y + graph.cardHeight / 2) * zoom)
-
-            }
-            ForEach(graph.nodes, id: \.key) { node in
-              let box = CGRect(
-                x: padding.x + node.x * zoom, y: padding.y + node.y * zoom,
-                width: graph.cardWidth * zoom, height: graph.cardHeight * zoom)
-              if voiceOver || bounds.intersects(box) {
+            if overview {
+              Color.clear.frame(width: width, height: height).contentShape(Rectangle())
+                .onTapGesture { point in
+                  let x = (point.x - padding.x) / zoom
+                  let y = (point.y - padding.y) / zoom
+                  if let i = geometry.nodes.query(CGRect(x: x, y: y, width: 0.1, height: 0.1)).last
+                  {
+                    select(graph.nodes[i].key)
+                  }
+                }
+            } else {
+              ForEach(visible, id: \.key) { node in
+                let box = graph.box(node)
                 card(node)
-                  .frame(width: graph.cardWidth, height: graph.cardHeight)
+                  .frame(width: box.width, height: box.height)
                   .scaleEffect(zoom)
-                  .position(x: box.midX, y: box.midY)
+                  .position(x: padding.x + box.midX * zoom, y: padding.y + box.midY * zoom)
               }
             }
           }
-          .background {
-            GeometryReader { content in
-              Color.clear.preference(
-                key: GraphOrigin.self, value: content.frame(in: .named("graph")).origin)
-            }
+          .frame(width: width, height: height, alignment: .topLeading)
+          .id("graph-content")
+          .onGeometryChange(for: CGPoint.self) { proxy in
+            proxy.frame(in: .scrollView).origin
+          } action: {
+            origin = $0
           }
         }
-        .coordinateSpace(name: "graph")
-        .onPreferenceChange(GraphOrigin.self) { origin = $0 }
-        .onChange(of: anchor, initial: true) {
-          if anchor != nil { reader.scrollTo("graph-center", anchor: .center) }
+        .overlay {
+          if let tool {
+            CanvasInput(tool: tool, offset: offset, zoom: zoom, scene: graph, geometry: geometry)
+          }
         }
-        .onChange(of: graph.width) {
-          if focus != nil { reader.scrollTo("graph-center", anchor: .center) }
+        .overlay(alignment: .bottomTrailing) {
+          if minimap && !voiceOver {
+            GraphMinimap(graph: graph,
+              viewport: CGRect(x: -offset.x/zoom, y: -offset.y/zoom,
+                               width: size.width/zoom, height: size.height/zoom),
+              selection: selection) { point in
+                let x = (padding.x + point.x*zoom - size.width/2) / max(1,width-size.width)
+                let y = (padding.y + point.y*zoom - size.height/2) / max(1,height-size.height)
+                reader.scrollTo("graph-content", anchor: UnitPoint(x: min(1,max(0,x)),y: min(1,max(0,y))))
+              }.padding(8)
+          }
         }
-        .onChange(of: graph.height) {
-          if focus != nil { reader.scrollTo("graph-center", anchor: .center) }
+        .onChange(of: ScrollTarget(key: anchor, jump: jump, scene: boardMode ? nil : graph.sceneID), initial: true) {
+          guard let anchor, let index = geometry.byKey[anchor] else { return }
+          let box = graph.box(graph.nodes[index])
+          // Scroll to a fraction of the entire document. A positioned child can
+          // report the entire ZStack as its scroll target on macOS.
+          let x = (padding.x + box.midX * zoom - size.width / 2) / max(1, width - size.width)
+          let y = (padding.y + box.midY * zoom - size.height / 2) / max(1, height - size.height)
+          reader.scrollTo(
+            "graph-content", anchor: UnitPoint(x: min(1, max(0, x)), y: min(1, max(0, y))))
         }
         .background {
           // The canvas is always viewport-sized, even for very long chains.
-          GraphEdgeCanvas(
-            edges: graph.edges, selection: selection, highlight: highlight, tint: tint,
-            origin: CGPoint(x: origin.x + padding.x, y: origin.y + padding.y), zoom: zoom)
+          let canvas = GraphEdgeCanvas(
+            edges: edges, selection: selection,
+            highlight: highlight, tint: tint, origin: offset, zoom: zoom)
+          #if canImport(HaruScene)
+            if fallback {
+              canvas
+            } else {
+              DoodleSurface(
+                graph: graph, visible: visible, edges: edges, selectedKeys: selectionSet,
+                overview: overview, selection: selection,
+                highlight: highlight, tint: tint, origin: offset, zoom: zoom,
+                scale: displayScale
+              ) { fallback = true }
+              .allowsHitTesting(false).accessibilityHidden(true)
+            }
+          #else
+            canvas
+          #endif
         }
       }
     }.background(Paper(sidebar: true)).clipShape(.rect(cornerRadius: 14))

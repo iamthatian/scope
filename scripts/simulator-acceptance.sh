@@ -9,8 +9,18 @@ unset ARCHS CURRENT_ARCH PLATFORM_NAME EFFECTIVE_PLATFORM_NAME CONFIGURATION XCO
 mkdir -p build/release
 exec >build/release/acceptance.log 2>&1
 date
+products=(Tasks Notes Journal)
+if [[ "${HARU_MEDIA_ONLY:-0}" == 1 ]]; then
+  products=(Notes Journal)
+  export HARU_MEDIA_TESTS=1
+fi
+case "${HARU_ACCEPTANCE_PRODUCT:-}" in
+  Tasks|Notes|Journal) products=("$HARU_ACCEPTANCE_PRODUCT") ;;
+  '') ;;
+  *) echo 'Choose Tasks, Notes or Journal'; exit 2 ;;
+esac
 # Build with Xcode so each simulator executable has its Keychain entitlements.
-for product in Tasks Notes Journal; do
+for product in "${products[@]}"; do
   xcodebuild -quiet -project apple/HaruPhone.xcodeproj -scheme "Haru${product}Phone" \
     -destination 'generic/platform=iOS Simulator' -configuration Debug \
     -derivedDataPath "$PWD/build/release/accept-dd" COMPILER_INDEX_STORE_ENABLE=NO \
@@ -25,6 +35,7 @@ items=[r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and ".iOS
 print(max(items,key=lambda r:tuple(map(int,r["version"].split("."))))["identifier"])')
 device=$(xcrun simctl create "Haru acceptance $(uuidgen)" com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$runtime")
 [[ -n "$device" ]]
+echo "Disposable iPhone 17 $device $runtime"
 cleanup() {
   xcrun simctl shutdown "$device" || true
   xcrun simctl delete "$device" || echo "FAIL simulator cleanup $device"
@@ -34,7 +45,7 @@ xcrun simctl bootstatus "$device" -b
 xcrun simctl ui "$device" content_size accessibility-extra-extra-extra-large
 xcrun simctl ui "$device" increase_contrast enabled
 result=0
-for product in Tasks Notes Journal; do
+for product in "${products[@]}"; do
   echo "Testing $product"
   app="dev.ianpark.haru-${product:l}"
   xcrun simctl install "$device" "$PWD/build/release/accept-dd/Build/Products/Debug-iphonesimulator/Haru$product.app"
@@ -51,16 +62,30 @@ dest = Path(sys.argv[1])
 dest.mkdir(exist_ok=True)
 for name in ('pull','issue'):
     src=Path('build/release/github', name+'.json')
-    value=json.loads(src.read_text()) if src.exists() else dict(title='Sample',state='open',merged=False if name=='pull' else None)
+    value=json.loads(src.read_text()) if src.exists() else dict(title='Sample',state='closed' if name=='pull' else 'open',merged=True if name=='pull' else None)
+    value["html_url"]="https://github.com/fixture/sample/"+("pull/2" if name=="pull" else "issues/1")
     (dest/(name+'.json')).write_text(json.dumps(value))
 PYFIX
   fi
-  SIMCTL_CHILD_HARU_DISPOSABLE=1 SIMCTL_CHILD_HARU_UX_BENCH=1 xcrun simctl launch --stdout="$PWD/build/release/$product-output.log" --stderr="$PWD/build/release/$product-error.log" "$device" "$app"
+  if [[ "$product" != Tasks && "${HARU_MEDIA_TESTS:-0}" == 1 ]]; then
+    python3 tests/platform/stage_media.py "$product" "$container/Documents"
+  fi
+  SIMCTL_CHILD_HARU_MEDIA_ONLY="${HARU_MEDIA_ONLY:-0}" SIMCTL_CHILD_HARU_DISPOSABLE=1 SIMCTL_CHILD_HARU_UX_BENCH=1 xcrun simctl launch --stdout="$PWD/build/release/$product-output.log" --stderr="$PWD/build/release/$product-error.log" "$device" "$app"
   for i in {1..60}; do [[ -s "$verdict" ]] && break; sleep 1; done
   if [[ -s "$verdict" ]]; then
+    if [[ "$product" != Tasks && "${HARU_MEDIA_TESTS:-0}" == 1 ]] &&
+      ! grep -q '^PASS pinned media fixtures after reopen' "$verdict"; then
+      result=1
+    fi
     cat "$verdict"
     echo
-    if ! grep -q '^PASS mounted editor' "$verdict" ||
+    if [[ "$product" == Tasks ]] && ! grep -q 'authenticated GitHub watch and rules (fixture)' "$verdict"; then
+      echo "FAIL missing GitHub watch check"
+      result=1
+    fi
+    if [[ "$product" != Tasks && "${HARU_MEDIA_ONLY:-0}" == 1 ]]; then
+      grep -q '^PASS pinned media fixtures after reopen' "$verdict" || result=1
+    elif ! grep -q '^PASS mounted editor' "$verdict" ||
        ! grep -q '^PASS local synchronizable Keychain lookup' "$verdict" ||
        ! grep -q '^Verified 40 imports' "$verdict" ||
        grep -Eq 'FAIL|OVER TARGET' "$verdict"; then

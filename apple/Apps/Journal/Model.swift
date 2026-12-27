@@ -35,7 +35,7 @@ enum Scope { case all, trash }
     focusBody = selected
   }
   var visible: [Entry] {
-    items.filter { row in
+    ranked(items.filter { row in
       matchesTag(row)
         && (!history || scope == .trash || !favoritesOnly || row.favorite == true)
         && (!history || scope == .trash || !onThisDay || isAnniversary(row.date))
@@ -43,7 +43,7 @@ enum Scope { case all, trash }
         && row.trashed == (scope == .trash)
         && (history || scope == .trash || Calendar.current.isDate(row.date, inSameDayAs: day))
         && matchesText(row, fields: [row.name, row.body])
-    }.sorted { a, b in a.date == b.date ? a.modified > b.modified : a.date > b.date }
+    }.sorted { a, b in a.date == b.date ? a.modified > b.modified : a.date > b.date })
   }
   private func isAnniversary(_ date: Date) -> Bool {
     let calendar = Calendar.current

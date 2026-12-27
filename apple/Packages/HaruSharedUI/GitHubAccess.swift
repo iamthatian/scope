@@ -47,6 +47,13 @@
         throw Failure("Couldn’t save GitHub access to Keychain.")
       }
     }
+    struct Backoff: LocalizedError {
+      let until: Date
+      var errorDescription: String? {
+        "GitHub rate limit reached. Retry after "
+          + until.formatted(date: .omitted, time: .shortened) + "."
+      }
+    }
     struct Failure: LocalizedError {
       var errorDescription: String?
       init(_ message: String) { errorDescription = message }

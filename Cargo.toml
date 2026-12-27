@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/haru-api", "crates/haru-cli", "crates/haru-mcp", "crates/haru-model", "crates/haru-storage", "crates/haru-core", "crates/haru-ffi", "crates/haru-replica"]
+members = ["crates/haru-input", "crates/haru-search", "crates/haru-api", "crates/haru-cli", "crates/haru-mcp", "crates/haru-model", "crates/haru-storage", "crates/haru-core", "crates/haru-ffi", "crates/haru-replica"]
 resolver = "2"
 
 [workspace.package]
@@ -7,6 +7,7 @@ version = "0.1.0"
 edition = "2021"
 
 [workspace.dependencies]
+haru-search = { path = "crates/haru-search" }
 haru-replica = { path = "crates/haru-replica" }
 haru-model = { path = "crates/haru-model" }
 haru-storage = { path = "crates/haru-storage" }

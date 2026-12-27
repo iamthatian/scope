@@ -2,10 +2,11 @@
   import SwiftUI
 
   @MainActor enum UXWorkload {
-    static let count = max(250, min(50000, Int(ProcessInfo.processInfo.environment["HARU_BENCH_COUNT"] ?? "") ?? 250))
+    static let count = max(250, min(100000, Int(ProcessInfo.processInfo.environment["HARU_BENCH_COUNT"] ?? "") ?? 250))
     static func seed() throws {
       for i in 0..<count {
-        let body = String(repeating: "하루 👩🏽‍💻 café مرحبا world\n", count: 16) + " needle\(i)!"
+        let sample = i % 10 == 0 ? "책을 읽었습니다 食べました 臺灣電腦 running " : ""
+        let body = sample + String(repeating: "하루 👩🏽‍💻 café مرحبا world\n", count: 16) + " needle\(i)!"
         #if TASKS
           let row = Todo(title: "Task \(i)", body: body, revision: 1)
         #elseif NOTES
@@ -28,6 +29,24 @@
           String(
             format: "%@ p50 %.2f ms p95 %.2f ms %@", label, samples[19], samples[37],
             samples[37] < limit ? "PASS" : "OVER TARGET"))
+      }
+      for term in ["읽다", "食べる", "台湾电脑", "run", "world"] {
+        var request = try Storage.Request(w.kind, "filter")
+        var filter = SearchFilter()
+        filter.text = term
+        filter.pageSize = 50
+        request.filter = filter
+        var times = [Double]()
+        for _ in 0..<20 {
+          let start = CACurrentMediaTime()
+          let reply = try Storage.perform(request, as: UUID.self)
+          times.append((CACurrentMediaTime() - start) * 1000)
+          let expected = min(50, term == "world" ? count : (count + 9) / 10)
+          guard reply.rows?.count == expected, reply.snippets?.count == expected else {
+            throw CocoaError(.fileReadCorruptFile)
+          }
+        }
+        output(String(format: "Search %@, first page with excerpts p95 %.2f ms", term, times.sorted()[18]))
       }
       measure("Search + visible rows", 100) { i in
         w.query = "needle\(100 + i)!"

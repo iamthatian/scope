@@ -1,0 +1,2 @@
+[env]
+LINDERA_WORK_DIR = { value = ".haru-dictionaries", relative = true }

@@ -27,6 +27,15 @@
         guard !started, Storage.benchmarkRoot != nil else { return }
         started = true
         do {
+          #if HARU_ACCEPTANCE && targetEnvironment(simulator) && !TASKS
+            if ProcessInfo.processInfo.environment["HARU_MEDIA_ONLY"] == "1",
+              ProcessInfo.processInfo.environment["HARU_DISPOSABLE"] == "1"
+            {
+              report = try Acceptance.checkMedia(AppModel())
+              Acceptance.finish(report)
+              return
+            }
+          #endif
           try UXWorkload.seed()
           let start = CACurrentMediaTime()
           let w = AppModel()
@@ -100,9 +109,13 @@
         let text = await activeEditor(), let initial = w.item(id)
       else { return finish("FAIL editor focus") }
       text.selectedRange = NSRange(location: 0, length: 0)
-      text.setMarkedText("ㅎ", selectedRange: NSRange(location: 1, length: 0))
-      guard text.markedTextRange != nil, w.item(id)?.revision == initial.revision
-      else { return finish("FAIL marked text isolation") }
+      for syllable in ["ㅎ", "하", "할", "하루"] {
+        text.setMarkedText(
+          syllable, selectedRange: NSRange(location: syllable.utf16.count, length: 0))
+        guard let range = text.markedTextRange, text.text(in: range) == syllable,
+          w.item(id)?.revision == initial.revision
+        else { return finish("FAIL marked text isolation") }
+      }
       text.insertText("하루 👩🏽‍💻 שלום")
       guard let saved = w.item(id), saved.body.hasPrefix("하루 👩🏽‍💻 שלום"),
         AppModel().item(id)?.body == saved.body

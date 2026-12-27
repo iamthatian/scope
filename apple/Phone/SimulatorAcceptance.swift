@@ -1,4 +1,5 @@
 #if HARU_ACCEPTANCE && targetEnvironment(simulator)
+  import CryptoKit
   import EventKit
   import SwiftUI
   import UIKit
@@ -42,6 +43,34 @@
     static func require(_ condition: Bool, _ message: String) throws {
       if !condition { throw Failure(message: message) }
     }
+    #if !TASKS
+      static func checkMedia(_ w: AppModel) throws -> String {
+        let root = URL.documentsDirectory.appending(path: "ImportFixtures")
+        let manifest = root.appending(path: "expected.json")
+        guard FileManager.default.fileExists(atPath: manifest.path) else { return "" }
+        let cases = try JSONDecoder().decode([String: [String]].self, from: Data(contentsOf: manifest))
+        try require(cases.count == 3, "Incomplete media test manifest")
+        for (name, expected) in cases {
+          do {
+            let before = Set(w.items.map(\.id))
+            let batch = try TextCapture.migration(root.appending(path: name), kind: w.kind)
+            _ = try w.captureText(batch)
+            let reopened = AppModel()
+            var hashes: [String] = []
+            for row in reopened.items where !before.contains(row.id) {
+              for key in Writing.spans(row.body).compactMap(\.fileKey) {
+                let bytes = try reopened.file(key, for: row.id)
+                hashes.append(SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+              }
+            }
+            try require(!expected.isEmpty && hashes.sorted() == expected.sorted(), "Imported bytes: " + name)
+          } catch {
+            throw Failure(message: "Media fixture \(name): \(error)")
+          }
+        }
+        return "PASS pinned media fixtures after reopen\n"
+      }
+    #endif
     static func check() async throws -> String {
       try require(
         Storage.benchmarkRoot != nil
@@ -62,7 +91,7 @@
         try recipient.openCloud(packet, name: "fixture") == html, "Synchronizable key lookup")
       try require(
         (try? recipient.openCloud(packet, name: "other")) == nil, "Record identity ignored")
-      let verified = "PASS local synchronizable Keychain lookup\n"
+      var verified = "PASS local synchronizable Keychain lookup\n"
       #if TASKS
         var failures: [String] = []
         do { try await repository() } catch {
@@ -71,8 +100,9 @@
         do { try calendar(w) } catch { failures.append("Calendar " + error.localizedDescription) }
         if !failures.isEmpty { throw Failure(message: failures.joined(separator: " / ")) }
         return verified
-          + "PASS native EventKit and Keychain, GitHub response replay, rich clipboard"
+          + "PASS native EventKit and Keychain, authenticated GitHub watch and rules (fixture), rich clipboard"
       #else
+        verified += try checkMedia(w)
         let bytes = Data([1, 2, 255, 0, 10])
         try bytes.write(to: folder.appending(path: "Photo.jpg"))
         #if NOTES
@@ -142,6 +172,24 @@
         let result = try await issue.check(token: token)
         let pr = try await pull.check(token: token)
         try require(!result.title.isEmpty && pr.merged != nil, "Private response fields")
+        let tasks = TaskList()
+        var plan = ProjectPlan()
+        plan.automations = [
+          ProjectRule(trigger: "githubMerged", actions: [TaskRuleAction(kind: "complete")])
+        ]
+        let group = CollectionRecord(kind: .project, planning: plan, name: "Watch test")
+        try require(tasks.saveGroup(group), "Save project rule")
+        let item = Todo(
+          title: "Watch", githubURL: pull.url.absoluteString, githubWatch: true, revision: 1,
+          collectionID: group.id)
+        _ = try TaskAccess.create([item])
+        tasks.reload()
+        let watcher = GitHubWatcher()
+        await watcher.refresh(tasks)
+        try require(tasks.item(item.id)?.githubState == pr.status, "Observed pull request")
+        try require(
+          (tasks.item(item.id)?.completed != nil) == (pr.merged == true), "Automatic completion")
+        print("PASS authenticated GitHub watch and rules")
         try require((try? await issue.check(token: "expired")) == nil, "Revoked token")
         try GitHubAccess.set(nil, for: key)
         try require(try GitHubAccess.token(key) == nil, "Disconnect repository")

@@ -4,7 +4,7 @@ Haru Tasks, Haru Notes and Haru Journal are independent macOS and iOS apps. Each
 
 ## Build and run
 
-On a new Mac, install Xcode and Rust, then run `cargo fetch --locked`. For daily use, open `apple/Haru.xcworkspace`, select My Mac and build **Dogfood Haru** with ⌘B after quitting older copies. Check `build/cloud/verification.log` and `build/cloud/libraries.log` for PASS. Launch the signed apps from the repository root.
+On a new Mac, install Xcode and Rust, then run `cargo fetch --locked` and `./scripts/search-dictionaries.sh` once with network access. See [multilingual search](docs/architecture/multilingual-search.md) for the dictionary versions and benchmarks. For daily use, open `apple/Haru.xcworkspace`, select My Mac and build **Dogfood Haru** with ⌘B after quitting older copies. Check `build/cloud/verification.log` and `build/cloud/libraries.log` for PASS. Launch the signed apps from the repository root.
 
 ```sh
 open build/cloud/HaruTasks.app
@@ -13,6 +13,10 @@ open build/cloud/HaruJournal.app
 ```
 
 The three independent app schemes depend on HaruRust for Cargo and UniFFI. The **Haru Status** scheme checks the installed dogfood copies without replacing them. See [storage and sync](docs/architecture/SYNC.md) for migration details. The ad hoc builds from `./scripts/build.sh` use the old local files. Avoid editing those after migration.
+
+## Task workflows
+
+[Connect a GitHub issue or pull request and configure project rules](docs/product/TASK_RULES.md) on Mac or iPhone.
 
 ## CLI and MCP
 

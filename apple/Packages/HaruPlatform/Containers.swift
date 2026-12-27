@@ -68,6 +68,13 @@ extension Storage {
         (Bundle.main.object(forInfoDictionaryKey: "HaruTestDirectory") as? String)
         ?? ProcessInfo.processInfo.environment["HARU_TEST_DIR"]
       let folder: URL
+      #if os(iOS) && DEBUG && HARU_APP_GROUPS
+      if Live.active {
+        let isolated = Live.local.appending(path: domain)
+        try manager.createDirectory(at: isolated, withIntermediateDirectories: true)
+        return isolated
+      }
+      #endif
       if let test {
         folder = URL(fileURLWithPath: test).appending(path: domain)
       } else {

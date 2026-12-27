@@ -5,9 +5,9 @@ ARCHS = $(NATIVE_ARCH_ACTUAL)
 SWIFT_VERSION = 5.0
 SWIFT_OBJC_BRIDGING_HEADER = $(SRCROOT)/Packages/HaruCoreBridge/Core.h
 HARU_ROOT = $(SRCROOT)/..
-SWIFT_INCLUDE_PATHS = "$(HARU_ROOT)/build/bindings"
+SWIFT_INCLUDE_PATHS = "$(HARU_ROOT)/apple/Doodle" "$(HARU_ROOT)/build/bindings"
 OTHER_SWIFT_FLAGS = $(inherited) -enable-bare-slash-regex -Xcc "-fmodule-map-file=$(HARU_ROOT)/build/bindings/haru_ffiFFI.modulemap"
-OTHER_LDFLAGS = $(inherited) "$(HARU_ROOT)/target/release/libharu_ffi.a" -lsqlite3
+OTHER_LDFLAGS = "$(HARU_ROOT)/build/doodle/$(PLATFORM_NAME)/libHaruScene.a" -framework Metal -framework QuartzCore $(inherited) "$(HARU_ROOT)/target/release/libharu_ffi.a" -lsqlite3
 INFOPLIST_FILE = Config/Info.plist
 PRODUCT_NAME = $(TARGET_NAME)
 PRODUCT_BUNDLE_IDENTIFIER = dev.ianpark.$(HARU_SCHEME)

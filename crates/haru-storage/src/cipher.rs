@@ -48,7 +48,7 @@ fn migrate(path: &Path, key: &str, domain: Domain) -> Result<()> {
         Domain::Notes => 102,
         Domain::Journal => 103,
     };
-    if tag != expected || !(1..=8).contains(&version) {
+    if tag != expected || !(1..=crate::database::SCHEMA_VERSION).contains(&version) {
         return Err("Cannot encrypt an incompatible library".into());
     }
     // Switching away from WAL checkpoints committed frames and fails if another
@@ -183,6 +183,7 @@ mod tests {
                 encrypted.library_status()?
             );
             assert_eq!(encrypted.search("private_ocr")?, vec!["test"]);
+            assert_eq!(encrypted.search("privtae~")?, vec!["test"]);
             assert_eq!(
                 encrypted.file(&asset)?,
                 haru_replica::encode(b"secret_asset")

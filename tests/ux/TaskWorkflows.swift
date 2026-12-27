@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 @main struct TaskWorkflows {
-  @MainActor static func main() throws {
+  @MainActor static func main() async throws {
     precondition(
       ProcessInfo.processInfo.environment["HARU_TEST_DIR"]?.hasPrefix("/tmp/haru-workflows.")
         == true)
@@ -10,7 +10,8 @@ import SwiftUI
     checkLinks()
     let privateIssue = GitHubReference("https://github.com/Example/Project/issues/12")!
     let authenticated = try privateIssue.request(token: "disposable-test-token")
-    precondition(authenticated.value(forHTTPHeaderField: "Authorization") == "Bearer disposable-test-token")
+    precondition(
+      authenticated.value(forHTTPHeaderField: "Authorization") == "Bearer disposable-test-token")
     precondition(privateIssue.repository == "example/project")
     precondition((try? privateIssue.request(token: "invalid\nheader")) == nil)
     let anonymous = try privateIssue.request(token: nil)
@@ -46,10 +47,13 @@ import SwiftUI
     graphRequest.projection = .dependencies
     graphRequest.focus = waiting.id.uuidString
     let dependencyGraph = try Storage.perform(graphRequest, as: GraphSnapshot.self).rows!.first!
-    check(dependencyGraph.nodes.count == 2 && dependencyGraph.edges.first?.source == "Tasks/" + root.id.uuidString,
+    check(
+      dependencyGraph.nodes.count == 2
+        && dependencyGraph.edges.first?.source == "Tasks/" + root.id.uuidString,
       "Typed dependency graph")
     if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
-      try render(HaruGraphView(w: w, projection: .dependencies, focus: waiting.id).padding(),
+      try render(
+        HaruGraphView(w: w, projection: .dependencies, focus: waiting.id).padding(),
         width: 840, height: 500, name: "dependencies")
     }
     check(w.restructure(root, "checklist"), "Convert")
@@ -85,7 +89,9 @@ import SwiftUI
     check(w.item(waiting.id)?.focusStart != nil, "Focus")
     check(w.item(waiting.id)?.duration == 40, "Apply stage rule")
     w.reverseChange()
-    check(w.item(waiting.id)?.duration == nil && w.item(waiting.id)?.focusStart == nil, "Undo stage and rule")
+    check(
+      w.item(waiting.id)?.duration == nil && w.item(waiting.id)?.focusStart == nil,
+      "Undo stage and rule")
     w.reverseChange(redo: true)
     check(TaskList().item(waiting.id)?.duration == 40, "Reopen with stage rule result")
     check(w.change([w.item(waiting.id)!], "stage", .stage(Stage.standard[3])), "Done")
@@ -183,29 +189,104 @@ import SwiftUI
         && fresh.items.count == count + 3, "Instantiate task tree")
     let a = Todo(title: "Confirm copy", duration: 10, completed: Date(), revision: 1)
     let b = Todo(title: "Approve artwork", duration: 20, revision: 1)
-    let c = Todo(title: "Prepare files", body: "See [artwork](" + b.referenceText + ")",
+    let c = Todo(
+      title: "Prepare files", body: "See [artwork](" + b.referenceText + ")",
       duration: 15, dependencies: [a.id.uuidString, b.id.uuidString], revision: 1)
-    let d = Todo(title: "Send to printer", body: "Print [files](" + c.referenceText + ")",
-      duration: 5, dependencies: [c.id.uuidString], revision: 1)
-    _ = try TaskAccess.create([a,b,c,d])
+    let d = Todo(
+      title: "Send to printer", body: "Print [files](" + c.referenceText + ")",
+      duration: 5, dependencies: [a.id.uuidString, c.id.uuidString], revision: 1)
+    _ = try TaskAccess.create([a, b, c, d])
     fresh.reload()
     graphRequest.focus = d.id.uuidString
     graphRequest.flow = "vertical"
     let chain = try Storage.perform(graphRequest, as: GraphSnapshot.self).rows!.first!
-    check(chain.criticalMinutes == 40 && chain.edges.filter(\.blocking).count == 2,
+    check(
+      chain.criticalMinutes == 40 && chain.edges.filter(\.blocking).count == 2,
       "Blocker path stops at completed work")
+    graphRequest.flow = "horizontal"
+    let desktop = try Storage.perform(graphRequest, as: GraphSnapshot.self).rows!.first!
+    check(desktop.order == chain.order && desktop.criticalPath == chain.criticalPath,
+          "Changing flow preserves the execution plan")
+    for (g, vertical) in [(chain, true), (desktop, false)] {
+      let cards = Dictionary(uniqueKeysWithValues: g.nodes.map { ($0.key, $0) })
+      check(g.edges.count == 4 && g.edges.contains { $0.points.count > 3 },
+            "The bridge preserves long dependency routes")
+      for edge in g.edges {
+        let source = cards[edge.source]!
+        let target = cards[edge.target]!
+        check(vertical ? source.y + g.cardHeight < target.y : source.x + g.cardWidth < target.x,
+              "Prerequisites precede dependent cards")
+        check(edge.points.count >= 2 && edge.points.allSatisfy {
+          $0.count == 2 && (0...g.width).contains($0[0]) && (0...g.height).contains($0[1])
+        }, "Every waypoint fits the native viewport")
+      }
+    }
     graphRequest.projection = .backlinks
     graphRequest.focus = c.id.uuidString
     let network = try Storage.perform(graphRequest, as: GraphSnapshot.self).rows!.first!
     check(network.nodes.count == 3 && network.edges.count == 2, "Bidirectional task backlinks")
     if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
-      try render(HaruGraphView(w: fresh, projection: .dependencies, focus: d.id).padding(),
+      try render(
+        HaruGraphView(w: fresh, projection: .dependencies, focus: d.id).padding(),
         width: 1020, height: 520, name: "graph")
-      try render(HaruGraphView(w: fresh, projection: .backlinks, focus: c.id).padding(),
+      try render(
+        HaruGraphView(w: fresh, projection: .backlinks, focus: c.id).padding(),
         width: 980, height: 500, name: "backlinks")
     }
+    try await automationTests(fresh)
     print("PASS task workflows, selection rollback, undo, filters, templates and reload")
   }
+  @MainActor static func automationTests(_ w: TaskList) async throws {
+    var plan = ProjectPlan()
+    plan.automations = [
+      ProjectRule(trigger: "githubMerged", actions: [TaskRuleAction(kind: "complete")]),
+      ProjectRule(
+        trigger: "unblocked",
+        actions: [TaskRuleAction(kind: "pin"), TaskRuleAction(kind: "priority", priority: 3)]),
+      ProjectRule(
+        trigger: "priority", minimumPriority: 3, actions: [TaskRuleAction(kind: "focus")]),
+      ProjectRule(trigger: "deadline", actions: [TaskRuleAction(kind: "pin")]),
+    ]
+    let group = CollectionRecord(kind: .project, planning: plan, name: "Release rules")
+    precondition(w.saveGroup(group))
+    let link = "https://github.com/example/project/pull/24"
+    let pr = Todo(
+      title: "Merge", githubURL: link, githubWatch: true, revision: 1, collectionID: group.id)
+    let next = Todo(
+      title: "Publish", dependencies: [pr.id.uuidString], revision: 1, collectionID: group.id)
+    _ = try TaskAccess.create([pr, next])
+    w.reload()
+    let watcher = GitHubWatcher()
+    let merged = GitHubReference.Result(
+      title: "Ready", state: "closed", merged: true, state_reason: nil)
+    await watcher.refresh(w) { ref, _ in
+      precondition(ref.url.absoluteString == link)
+      return (merged, "test-etag")
+    }
+    precondition(
+      w.item(pr.id)?.completed != nil && w.item(pr.id)?.githubState == "merged",
+      w.error ?? watcher.errors[pr.id] ?? "No merge")
+    precondition(
+      w.item(next.id)?.pinned == true && w.item(next.id)?.priority == 3
+        && w.item(next.id)?.focusStart == nil)
+    w.reverseChange()
+    precondition(w.item(pr.id)?.completed == nil && w.item(next.id)?.pinned == false)
+    precondition(w.item(pr.id)?.githubState == "merged")
+    let revision = w.item(pr.id)!.revision
+    let another = GitHubWatcher()
+    await another.refresh(w) { _, _ in (merged, "test-etag") }
+    precondition(w.item(pr.id)?.revision == revision && w.item(pr.id)?.completed == nil)
+    let old = w.item(pr.id)!
+    w.binding(old, \.githubURL).wrappedValue = "https://github.com/example/project/pull/25"
+    precondition(!watcher.accept("merged", for: old, in: w))
+    precondition(w.item(pr.id)?.githubWatch == nil && w.item(pr.id)?.githubState == nil)
+    w.binding(w.item(next.id)!, \.date).wrappedValue = Date()
+    precondition(w.item(next.id)?.pinned == true)
+    precondition(w.change([w.item(next.id)!], "priority", .number(3)))
+    precondition(w.item(next.id)?.focusStart != nil)
+    print("PASS GitHub polling, action cascade, undo, replay, stale response and edited properties")
+  }
+
   static func checkLinks() {
     let pull = GitHubReference("https://github.com/example/project/pull/16?query=hidden#comment")
     precondition(

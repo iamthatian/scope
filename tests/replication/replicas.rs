@@ -358,7 +358,7 @@ fn upgrade_v2_preserves_history_and_indexes_existing_text() {
         pending(&mut original)
     };
     let db = Connection::open(p).unwrap();
-    db.execute_batch("DROP TABLE search_text; DROP TABLE search_ids; PRAGMA user_version=2;")
+    db.execute_batch("DROP TABLE search_vocab; DROP TABLE search_terms; DROP TABLE search_text; DROP TABLE search_ids; PRAGMA user_version=2;")
         .unwrap();
     drop(db);
     let mut upgraded = open(p, Domain::Notes);
@@ -512,7 +512,7 @@ fn v5_upgrade_keeps_outbound_history() {
     let batch = pending(&mut db);
     drop(db);
     let conn = Connection::open(&path).unwrap();
-    conn.execute_batch("PRAGMA user_version=5;").unwrap();
+    conn.execute_batch("DROP TABLE search_vocab; DROP TABLE search_terms; PRAGMA user_version=5;").unwrap();
     drop(conn);
     let mut upgraded = open(path.to_str().unwrap(), Domain::Tasks);
     assert_eq!(pending(&mut upgraded), batch);
@@ -522,7 +522,7 @@ fn v5_upgrade_keeps_outbound_history() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        8
+        10
     );
     drop(conn);
     std::fs::remove_file(path).unwrap();

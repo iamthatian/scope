@@ -11,6 +11,27 @@ import PDFKit
     let mode = CommandLine.arguments[1]
     let library = AppModel()
     precondition(library.ready)
+    #if TASKS
+      if mode == "intelligentInput" {
+        let tag = InputOption(kind: "tag", id: "dev", name: "개발", domain: .tasks)
+        let completion = InputPlan.read("📝 #ㄱㅂ", .tasks, "capture", [tag])
+        precondition(completion?.matches.first?.id == "dev" && completion?.start == 3)
+        library.create("Report !1 내일 오후 3시 for 45min remind me 10min before")
+        let reopened = AppModel()
+        guard let task = reopened.items.first(where: { $0.title == "Report" }),
+          let planned = task.planned, let reminder = task.reminder else {
+          fatalError(library.error ?? "Missing task details")
+        }
+        precondition(task.priority == 3 && task.duration == 45)
+        precondition(Calendar.current.isDateInTomorrow(planned))
+        precondition(planned.timeIntervalSince(reminder) == 600)
+        library.ignoredInput = [5]
+        library.create("Read tomorrow !low")
+        precondition(AppModel().items.contains { $0.title == "Read tomorrow" && $0.priority == 1 })
+        print("PASS native task capture, dismissal, Korean completion and persisted metadata")
+        return
+      }
+    #endif
     if mode == "migrateText" {
       let folder = URL(fileURLWithPath:root).appendingPathComponent("Input",isDirectory:true)
       try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
@@ -103,6 +124,14 @@ import PDFKit
       precondition(library.selected == prompt.id && AppModel().items.count == savedCount)
       library.selected = next.id
       #elseif NOTES
+      precondition(Note(body: "Morning walk").listPreview(matching: "") == nil)
+      precondition(Note(body: "\n산책\r\n\n공원").listPreview(matching: "") == "공원")
+      precondition(Note(title: "Plan", body: "Plan\nLunch").listPreview(matching: "") == "Lunch")
+      precondition(Note(title: "Plan", body: "Plan ahead").listPreview(matching: "") == "Plan ahead")
+      let longLine = Note(body: String(repeating: "🌳", count: 80) + "trail")
+      precondition(longLine.listPreview(matching: "") == "trail")
+      let search = Note(body: "Heading\n" + String(repeating: "x", count: 220) + "공원")
+      precondition(search.listPreview(matching: "공원")?.contains("공원") == true)
       for i in 0..<3 {
         library.create()
         precondition(library.focusBody == library.selected && AppModel().items.count == i)
