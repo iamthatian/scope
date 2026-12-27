@@ -32,6 +32,27 @@ import PDFKit
         return
       }
     #endif
+    if mode == "paragraph" {
+      _ = NSApplication.shared
+      let row = try library.captureText([TextCapture(body: "Title\n한글 🌱")])
+      let anchor = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+      let edit = Writing.edit("linkBlock", text: row.body,
+        selection: NSRange(location: row.body.utf16.count, length: 0), label: anchor)!
+      precondition(edit.anchor == anchor)
+      let moved = "Above\n" + edit.body
+      library.binding(row, \.body).wrappedValue = moved
+      let other = AppModel()
+      let link = URL(string: row.referenceText + "#" + anchor)!
+      let reopened = other.resolve(link)!
+      precondition(reopened.id == row.id && reopened.body == moved)
+      let selection = other.requestedBlock(row.id, in: reopened.body)!
+      precondition((moved as NSString).substring(with: selection).hasSuffix("한글 🌱"))
+      precondition(other.requestedBlock(row.id, in: reopened.body) == nil)
+      other.binding(reopened, \.body).wrappedValue = moved + "\n" + moved
+      precondition(AppModel().resolve(link) == nil)
+      print("PASS", library.kind, "paragraph navigation after reopen, move and duplication")
+      return
+    }
     if mode == "migrateText" {
       let folder = URL(fileURLWithPath:root).appendingPathComponent("Input",isDirectory:true)
       try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
@@ -72,7 +93,11 @@ import PDFKit
       try "<p>Apple</p>".write(to:folder.appendingPathComponent("B.html"),atomically:true,encoding:.utf8)
       _=try library.captureText(TextCapture.migration(folder,kind:.notes))
       let imported=AppModel()
-      precondition(imported.items.count==3)
+      // The same ENEX was selected once on its own and again in the folder.
+      precondition(imported.items.count == 4)
+      precondition(imported.items.filter { $0.body == note.body }.count == 2)
+      precondition(imported.items.filter { $0.body.hasPrefix("Apple") }.count == 1)
+      precondition(imported.items.filter { $0.body.hasPrefix("# Vault") }.count == 1)
       let vault=imported.items.first{Writing.spans($0.body).contains{$0.fileKey != nil}}!
       let original=try imported.file(Writing.spans(vault.body).compactMap(\.fileKey).first!,for:vault.id)
       precondition(original==mediaBytes)

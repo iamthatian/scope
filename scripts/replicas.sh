@@ -5,7 +5,7 @@ cd "${0:A:h:h}"
 for mode in plain encrypted; do
 flags=()
 if [[ "$mode" == encrypted ]]; then flags=(-D HARU_CIPHER_TEST); fi
-swiftc "${flags[@]}" -module-cache-path build/modules -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit}/*.swift tests/replication/Devices.swift target/release/libharu_ffi.a -lsqlite3 -o build/testDevices
+swiftc -whole-module-optimization -num-threads 3 -D NOTES -I apple/Doodle -enable-bare-slash-regex "${flags[@]}" -module-cache-path build/modules -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Apps/Notes/Model.swift apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit,HaruSharedUI,HaruEditor}/*.swift tests/replication/Devices.swift target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore -lsqlite3 -o build/testDevices
 root=$(mktemp -d /tmp/haru-devices.XXXXXX)
 run_peer() { HARU_TEST_DIR="$root/$1" build/testDevices "$2"; }
 source scripts/replica-phases.sh

@@ -5,6 +5,9 @@ cd "$root"
 cargo test --workspace --locked --offline
 ./scripts/build.sh
 ./scripts/check-task-workflows.sh
+./scripts/check-reminders.sh
+./scripts/check-journal-tracking.sh
+./scripts/check-capture.sh
 ./scripts/replicas.sh
 ./scripts/check-security.sh
 swiftc -module-cache-path build/modules -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/HaruCoreBridge/Writing.swift apple/Packages/HaruSharedUI/EditorStyle.swift apple/Packages/HaruEditor/{ListTextView,Formatting}.swift tests/editor/Lists.swift target/release/libharu_ffi.a -lsqlite3 -o build/testLists
@@ -33,6 +36,7 @@ if grep -a -q PRIVATE_JOURNAL_BODY Tasks/* Notes/* Integration/*; then exit 1; f
 echo "PASS domain isolation, outbox and backlink rebuild"
 cd "$root"
 for product in Notes Tasks Journal; do
+  HARU_TEST_DIR="$HARU_TEST_DIR/paragraph-$product" build/smoke$product paragraph
   HARU_TEST_DIR="$HARU_TEST_DIR/import-$product" build/smoke$product migrateText
   HARU_TEST_DIR="$HARU_TEST_DIR/ux" build/smoke$product ux
   build/smoke$product editor
