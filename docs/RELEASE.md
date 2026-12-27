@@ -6,7 +6,7 @@ Run from the checkout on an Apple Silicon Mac with Xcode, the iOS Simulator runt
 
 Start in a clean checkout. Run `scripts/check.sh` before building in Xcode. Avoid running other Cargo or Swift builds in the same directory during verification because the app and command-line tools share generated files. Run `scripts/check-public-imports.sh` for the opt-in sample archive checks. Use `scripts/bench.sh` with idle hardware for Mac timings.
 
-Choose **Verify Candidate** on **My Mac** in the workspace. This builds the three Mac test apps and runs the physical pair, a fresh simulator and six local distribution exports. The phone needs to be connected, trusted and unlocked. The workflow installs signed development builds over the three iPhone apps without uninstalling them. The tests select isolated libraries. Live sync runs only in UUID-scoped private development zones. Archive exports stay local and the workflow never requests schema deployment or upload.
+Choose **Verify Candidate** on **My Mac** in the workspace. This builds the three Mac test apps and runs the physical pair, a fresh simulator and six local distribution exports. The phone needs to be connected, trusted and unlocked. The workflow installs signed development builds over the three iPhone apps without uninstalling them. The tests select isolated libraries. Live sync runs only in UUID-scoped private development zones. The distribution stage uses Xcode automatic provisioning and exports to disk. It never requests schema deployment or upload. Results are in `build/release/exports.log`. A populated public sample cache enables the simulator media checks.
 
 Check the following results against the same revision.
 

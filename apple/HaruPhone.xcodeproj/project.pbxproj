@@ -21,6 +21,7 @@
 /* End PBXAggregateTarget section */
 
 /* Begin PBXBuildFile section */
+		BE0000000000000000000013 = {isa = PBXBuildFile; fileRef = BE0000000000000000000014; };
 		AC0000000000000000000019 /* Share/Share.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000000000000000000000 /* Share/Share.swift */; };
 		AC000000000000000000001A /* Packages/HaruPlatform/ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000000000000000000001 /* Packages/HaruPlatform/ShareInbox.swift */; };
 		AC000000000000000000001B /* HaruNotesCaptureShare.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AC0000000000000000000015 /* HaruNotesCaptureShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -163,6 +164,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		BE0000000000000000000014 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Watch/Assets.xcassets; sourceTree = SOURCE_ROOT; };
 		AC0000000000000000000000 /* Share/Share.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Share/Share.swift; sourceTree = SOURCE_ROOT; };
 		AC0000000000000000000001 /* Packages/HaruPlatform/ShareInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Packages/HaruPlatform/ShareInbox.swift; sourceTree = SOURCE_ROOT; };
 		AC0000000000000000000015 /* HaruNotesCaptureShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruNotesCaptureShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -231,6 +233,7 @@
 			isa = PBXGroup;
 			children = (
 				BE0000000000000000000001,
+				BE0000000000000000000014,
 				AC0000000000000000000000 /* Share/Share.swift */,
 				AD0000000000000000000000 /* Widgets/CaptureWidget.swift */,
 				F0000000000000000000001E /* Phone */,
@@ -444,7 +447,7 @@
 			productReference = F00000000000000000000130 /* HaruJournal.app */;
 			productType = "com.apple.product-type.application";
 		};
-		BE0000000000000000000007 = {isa = PBXNativeTarget; buildConfigurationList = BE0000000000000000000008; buildPhases = (BE0000000000000000000005, ); buildRules = (); dependencies = (); name = HaruWatch; productName = HaruWatch; productReference = BE0000000000000000000002; productType = "com.apple.product-type.application"; };
+		BE0000000000000000000007 = {isa = PBXNativeTarget; buildConfigurationList = BE0000000000000000000008; buildPhases = (BE0000000000000000000005, BE0000000000000000000015, ); buildRules = (); dependencies = (); name = HaruWatch; productName = HaruWatch; productReference = BE0000000000000000000002; productType = "com.apple.product-type.application"; };
 
 /* End PBXNativeTarget section */
 
@@ -496,6 +499,7 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		BE0000000000000000000015 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (BE0000000000000000000013, ); runOnlyForDeploymentPostprocessing = 0; };
 		F0000000000000000000006F /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -1058,9 +1062,9 @@
 			};
 			name = Release;
 		};
-		BE0000000000000000000009 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 3; DEVELOPMENT_TEAM = NY5862KS94; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = "Haru Tasks"; INFOPLIST_KEY_WKCompanionAppBundleIdentifier = "dev.ianpark.haru-tasks"; INFOPLIST_KEY_WKApplication = YES; MARKETING_VERSION = 0.2; PRODUCT_BUNDLE_IDENTIFIER = "dev.ianpark.haru-tasks.watchkitapp"; PRODUCT_NAME = HaruWatch; SDKROOT = watchos; SKIP_INSTALL = YES; SUPPORTED_PLATFORMS = "watchos watchsimulator"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 4; WATCHOS_DEPLOYMENT_TARGET = 10.0; }; name = Debug; };
+		BE0000000000000000000009 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 3; DEVELOPMENT_TEAM = NY5862KS94; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = Watch/Info.plist; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; MARKETING_VERSION = 0.2; PRODUCT_BUNDLE_IDENTIFIER = "dev.ianpark.haru-tasks.watchkitapp"; PRODUCT_NAME = HaruWatch; SDKROOT = watchos; SKIP_INSTALL = YES; SUPPORTED_PLATFORMS = "watchos watchsimulator"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 4; WATCHOS_DEPLOYMENT_TARGET = 10.0; }; name = Debug; };
 
-		BE0000000000000000000010 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 3; DEVELOPMENT_TEAM = NY5862KS94; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = "Haru Tasks"; INFOPLIST_KEY_WKCompanionAppBundleIdentifier = "dev.ianpark.haru-tasks"; INFOPLIST_KEY_WKApplication = YES; MARKETING_VERSION = 0.2; PRODUCT_BUNDLE_IDENTIFIER = "dev.ianpark.haru-tasks.watchkitapp"; PRODUCT_NAME = HaruWatch; SDKROOT = watchos; SKIP_INSTALL = YES; SUPPORTED_PLATFORMS = "watchos watchsimulator"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 4; WATCHOS_DEPLOYMENT_TARGET = 10.0; }; name = Release; };
+		BE0000000000000000000010 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 3; DEVELOPMENT_TEAM = NY5862KS94; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = Watch/Info.plist; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; MARKETING_VERSION = 0.2; PRODUCT_BUNDLE_IDENTIFIER = "dev.ianpark.haru-tasks.watchkitapp"; PRODUCT_NAME = HaruWatch; SDKROOT = watchos; SKIP_INSTALL = YES; SUPPORTED_PLATFORMS = "watchos watchsimulator"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 4; WATCHOS_DEPLOYMENT_TARGET = 10.0; }; name = Release; };
 
 /* End XCBuildConfiguration section */
 
