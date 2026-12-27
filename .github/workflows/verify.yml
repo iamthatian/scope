@@ -1,0 +1,49 @@
+name: Haru verification
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  core:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fetch --locked
+      - run: ./scripts/search-dictionaries.sh
+      - run: cargo clippy --workspace --locked --offline --all-targets -- -D warnings
+      - run: ./scripts/check.sh
+      - run: ./scripts/check-automation.sh
+      - run: node tests/platform/clip.mjs
+      - run: python3 scripts/check-release.py
+      - run: python3 tests/platform/release.py
+  apple:
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - run: cargo fetch --locked
+      - run: ./scripts/search-dictionaries.sh
+      - run: ./scripts/check-phone-link.sh
+      - run: ./scripts/check-share.sh
+      - run: ./scripts/simulator-replica.sh
+      - run: ./scripts/simulator-acceptance.sh || { tail -80 build/release/acceptance.log; exit 1; }
+      - run: ./scripts/archive.sh --unsigned
+  benchmark:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fetch --locked
+      - run: ./scripts/search-dictionaries.sh
+      - run: HARU_SEARCH_ROWS=100000 cargo test --locked --offline --release -p haru-storage search_latency -- --ignored --nocapture
+      - run: HARU_BENCH_COUNT=2500 ./scripts/bench.sh | tee benchmark.log
+        shell: bash
+      - run: '! grep -q "OVER TARGET" benchmark.log'

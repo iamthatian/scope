@@ -1,0 +1,19 @@
+BIZ next business day|next working day|다음 영업일|다음 근무일|翌営業日|次の営業日|下一个工作日|下一個工作日|próximo día hábil|próximo dia útil|prochain jour ouvré|nächster werktag|nächsten werktag|prossimo giorno lavorativo|volgende werkdag|следующий рабочий день|يوم العمل التالي|अगला कार्य दिवस|ngày làm việc tiếp theo|วันทำการถัดไป|sonraki iş günü|hari kerja berikutnya
+BD business day|business days|working days|영업일|営業日|工作日内|días hábiles|dias úteis|jours ouvrés|werktage|giorni lavorativi|werkdagen later|рабочих дней|أيام عمل|कार्य दिवस|ngày làm việc|วันทำการ|iş günü|hari kerja
+HOL next holiday|next public holiday|다음 공휴일|次の祝日|下一个节假日|próximo festivo|próximo feriado|prochain jour férié|nächster feiertag|prossimo giorno festivo|volgende feestdag|следующий праздник|العطلة القادمة|अगली छुट्टी|ngày lễ tiếp theo|วันหยุดถัดไป|sonraki resmi tatil|hari libur berikutnya
+EOM end of the month|end of this month|month end|end of month|이번 달 말|이번달 말|월말|月末|今月末|月底|本月底|fin de mes|fim do mês|fin du mois|monatsende|fine mese|einde van de maand|конец месяца|نهاية الشهر|महीने का अंत|cuối tháng|สิ้นเดือน|ay sonu|akhir bulan
+LBIZ last business day of the month|last working day of the month|이번 달 마지막 영업일|月末最終営業日|本月最后一个工作日|último día hábil del mes|último dia útil do mês|dernier jour ouvré du mois|letzter arbeitstag des monats|ultimo giorno lavorativo del mese|laatste werkdag van de maand|последний рабочий день месяца|آخر يوم عمل في الشهر|महीने का आखिरी कार्य दिवस|ngày làm việc cuối tháng|วันทำการสุดท้ายของเดือน|ayın son iş günü|hari kerja terakhir bulan ini
+XMAS christmas|christmas day|크리스마스|성탄절|クリスマス|圣诞节|聖誕節|navidad|natal|noël|weihnachten|natale|kerstmis|рождество|عيد الميلاد|क्रिसमस|giáng sinh|วันคริสต์มาส|noel|natal hari
+KNEW 설날|구정|seollal
+KMID 추석|chuseok
+CNEW 春节|春節|chinese new year|lunar new year
+CMID 中秋节|中秋節|mid-autumn festival
+EID عيد الفطر|eid al-fitr|idul fitri|ramazan bayramı
+IN30 in half an hour|in a half hour|반 시간 후|반시간 후|半時間後|半小时后|半小時後|en media hora|daqui a meia hora|dans une demi-heure|in einer halben stunde|tra mezz'ora|over een half uur|через полчаса|بعد نصف ساعة|आधे घंटे बाद|nửa tiếng nữa|อีกครึ่งชั่วโมง|yarım saat sonra|setengah jam lagi
+IN15 in a quarter of an hour|in a quarter hour|en un cuarto de hora|dans un quart d'heure|in einer viertelstunde|tra un quarto d'ora|over een kwartier|بعد ربع ساعة|อีกหนึ่งในสี่ชั่วโมง|çeyrek saat sonra|seperempat jam lagi
+AFTERLUNCH after lunch|점심 후|점심 먹고|昼食後|午饭后|después de comer|depois do almoço|après le déjeuner|nach dem mittagessen|dopo pranzo|na de lunch|после обеда|بعد الغداء|दोपहर के खाने के बाद|sau bữa trưa|หลังอาหารกลางวัน|öğle yemeğinden sonra|setelah makan siang
+EOD end of day|end of the day|eod|업무 종료|퇴근 전|終業時|下班前|fin del día|fim do dia|fin de journée|feierabend|fine giornata|einde van de dag|конец рабочего дня|نهاية اليوم|दिन के अंत में|cuối ngày|สิ้นวัน|gün sonu|akhir hari
+ASK remind me to|please remind me to|can you remind me to|could you remind me to|rappelle-moi de|ricordami di|erinnere mich daran|lembre-me de|напомни мне про|tolong ingatkan saya untuk
+HALFPAST half past
+PAST15 quarter past|a quarter past
+TO15 quarter to|a quarter to

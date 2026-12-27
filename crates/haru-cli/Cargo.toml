@@ -1,0 +1,17 @@
+[package]
+name = "haru-cli"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "haru"
+path = "src/main.rs"
+
+[dependencies]
+haru-api = { workspace = true, features = ["schema"] }
+haru-core.workspace = true
+haru-model.workspace = true
+haru-mcp = { path = "../haru-mcp" }
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+tokio.workspace = true

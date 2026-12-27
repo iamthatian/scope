@@ -1,0 +1,5 @@
+holidays==0.111
+hijridate==2.7.0
+convertdate==2.5.1
+korean-lunar-calendar==0.4.0
+lunardate==0.3.1

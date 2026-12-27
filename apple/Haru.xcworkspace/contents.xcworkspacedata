@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Workspace version="1.0">
+  <FileRef location="group:Haru.xcodeproj"/>
+  <FileRef location="group:HaruPhone.xcodeproj"/>
+  <FileRef location="group:../Cargo.toml"/>
+  <FileRef location="group:../crates"/>
+  <FileRef location="group:../scripts"/>
+  <FileRef location="group:../tests"/>
+  <FileRef location="group:../docs"/>
+</Workspace>

@@ -1,0 +1,26 @@
+CALdangi 음력|한국 음력|korean lunar
+CALchinese lunar|lunar calendar|旧暦|农历|農曆|阴历|陰曆|calendario lunar|calendário lunar|calendrier lunaire|mondkalender|calendario lunare|maankalender|лунный календарь|التقويم القمري|चंद्र कैलेंडर|âm lịch|จันทรคติ|ay takvimi|kalender lunar
+CALhijri hijri|hijrah|히즈리|이슬람력|ヒジュラ暦|伊斯兰历|回历|回曆|hégira|hégire|hidjri|islamischer kalender|egira|islamitische kalender|хиджра|هجري|الهجري|التقويم الهجري|हिजरी|hồi lịch|ฮิจเราะห์|hicri|hijriah
+CALcivil islamic civil|tabular hijri|هجري مدني
+CALbuddhist buddhist|buddhist era|불기|仏暦|佛历|佛曆|budista|bouddhiste|buddhistisch|buddista|boeddhistisch|буддийский|بوذي|बौद्ध|phật lịch|พ.ศ.|พ.ศ|พุทธศักราช|budist|buddha
+CALpersian persian calendar|solar hijri|هجري شمسي|شمسی
+CALhebrew hebrew calendar|hebrew|히브리력|التقويم العبري
+CALindian saka|śaka|शक|शक संवत|भारतीय राष्ट्रीय पंचांग
+CALroc 民國|民国|roc year
+CALreiwa 令和|reiwa
+CALheisei 平成|heisei
+CALshowa 昭和|shōwa|showa
+LEAP leap month|윤달|윤|閏|闰
+1 元
+H1 muharram|محرم
+H2 safar|صفر
+H3 rabi al-awwal|ربيع الأول
+H4 rabi al-thani|ربيع الآخر
+H5 jumada al-awwal|جمادى الأولى
+H6 jumada al-thani|جمادى الآخرة
+H7 rajab|رجب
+H8 shaban|شعبان
+H9 ramadan|رمضان|ramazan|라마단
+H10 shawwal|شوال
+H11 dhu al-qidah|ذو القعدة|ذي القعدة
+H12 dhu al-hijjah|ذو الحجة|ذي الحجة

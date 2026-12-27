@@ -1,0 +1,17 @@
+# Common written amounts. These become numeric only inside temporal grammar.
+1 one|한|하나|一|uno|una|un|um|uma|une|ein|eine|einen|einer|een|один|одна|одну|واحد|एक|một|หนึ่ง|bir|satu
+2 two|두|둘|二|两|兩|dos|dois|duas|deux|zwei|due|twee|два|две|اثنين|दो|hai|สอง|iki|dua
+3 three|세|셋|三|tres|três|trois|drei|tre|drie|три|ثلاث|ثلاثة|तीन|ba|สาม|üç|tiga
+4 four|네|四|cuatro|quatro|quatre|vier|quattro|четыре|أربع|चार|bốn|สี่|dört|empat
+5 five|다섯|五|cinco|cinq|fünf|cinque|vijf|пять|خمس|पाँच|năm|ห้า|beş|lima
+6 six|여섯|六|seis|sechs|sei|zes|шесть|ست|छह|sáu|หก|altı|enam
+7 seven|일곱|七|siete|sete|sept|sieben|sette|zeven|семь|سبع|सात|bảy|เจ็ด|yedi|tujuh
+8 eight|여덟|八|ocho|oito|huit|acht|otto|восемь|ثماني|आठ|tám|แปด|sekiz|delapan
+9 nine|아홉|九|nueve|nove|neuf|neun|negen|девять|تسع|नौ|chín|เก้า|dokuz|sembilan
+10 ten|열|十|diez|dez|dix|zehn|dieci|tien|десять|عشر|दस|mười|สิบ|on|sepuluh
+11 eleven|열한|十一|once|onze|elf|undici|одиннадцать|ग्यारह|สิบเอ็ด|on bir|sebelas
+12 twelve|열두|十二|doce|doze|douze|zwölf|dodici|twaalf|двенадцать|बारह|สิบสอง|on iki|dua belas
+15 fifteen|十五|quince|quinze|fünfzehn|quindici|vijftien|пятнадцать|पंद्रह|สิบห้า|on beş|lima belas
+20 twenty|二十|veinte|vinte|vingt|zwanzig|venti|twintig|двадцать|बीस|ยี่สิบ|yirmi|dua puluh
+30 thirty|三十|treinta|trinta|trente|dreißig|trenta|dertig|тридцать|तीस|สามสิบ|otuz|tiga puluh
+45 forty-five|四十五|cuarenta y cinco|quarenta e cinco|quarante-cinq|fünfundvierzig|quarantacinque|vijfenveertig|сорок пять|पैंतालीस|สี่สิบห้า|kırk beş|empat puluh lima

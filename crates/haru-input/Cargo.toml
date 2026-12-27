@@ -1,0 +1,13 @@
+[package]
+name = "haru-input"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+haru-calendar = { path = "../haru-calendar" }
+haru-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono = "0.4"
+chrono-tz = "0.9"
+unicode-normalization = "0.1"

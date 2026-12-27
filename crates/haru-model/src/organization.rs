@@ -1,0 +1,375 @@
+//! Collection documents share the owning domain's durability and sync boundary.
+use crate::{field, Domain, Result};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+pub fn primary(domain: Domain) -> &'static str {
+    match domain {
+        Domain::Tasks => "project",
+        Domain::Notes => "folder",
+        Domain::Journal => "journal",
+    }
+}
+
+pub fn check(domain: Domain, row: &Value) -> Result<()> {
+    let id = field(row, "id")?;
+    for (key, owner) in [("archived", Domain::Notes), ("favorite", Domain::Journal)] {
+        if !row[key].is_null()
+            && (domain != owner || !row[key].is_boolean() || row.get("kind").is_some())
+        {
+            return Err(format!("Invalid {key}").into());
+        }
+    }
+    let kind = row.get("kind").map(|_| field(row, "kind")).transpose()?;
+    if !row["removed"].is_null()
+        && (!(kind == Some("search")
+            || (kind == Some("template")
+                && domain == Domain::Tasks
+                && row["blueprint"].is_string()))
+            || !row["removed"].is_boolean())
+    {
+        return Err("Invalid search deletion".into());
+    }
+    if domain == Domain::Tasks && kind == Some("project") {
+        crate::recurrence::check(row)?;
+        crate::workflow::validate(row)?;
+    }
+    for key in [
+        "sequential",
+        "milestone",
+        "section",
+        "status",
+        "effort",
+        "position",
+        "boardRank",
+    ] {
+        if row[key].is_null() {
+            continue;
+        }
+        let ok = match key {
+            "sequential" => kind == Some("project") && row[key].is_boolean(),
+            "milestone" => kind.is_none() && row[key].is_boolean(),
+            "section" | "status" => kind.is_none() && row[key].is_string(),
+            "effort" => kind.is_none() && row[key].as_u64().is_some_and(|v| (1..=13).contains(&v)),
+            _ => kind.is_none() && row[key].as_u64().is_some(),
+        };
+        if domain != Domain::Tasks || !ok {
+            return Err(format!("Invalid {key}").into());
+        }
+    }
+    for k in ["exclusiveChildren", "retired", "mergedInto"] {
+        if !row[k].is_null()
+            && (domain != Domain::Tasks
+                || kind != Some("tag")
+                || if k == "mergedInto" {
+                    !row[k].is_string()
+                } else {
+                    !row[k].is_boolean()
+                })
+        {
+            return Err("Invalid tag options".into());
+        }
+    }
+    if kind == Some("search") {
+        crate::filters::validate(domain, &row["filter"])?
+    } else if !row["filter"].is_null() {
+        return Err("Unexpected saved search criteria".into());
+    }
+    if let Some(k) = kind {
+        if !(k == primary(domain)
+            || k == "tag"
+            || k == "template"
+            || k == "search"
+            || (domain == Domain::Tasks && k == "area"))
+        {
+            return Err("Collection does not belong to this app".into());
+        }
+        if !(id.starts_with("group:") || id.starts_with("legacy:") && k == primary(domain))
+            || field(row, "name")?.trim().is_empty()
+            || (k != "template" && !field(row, "body")?.is_empty())
+        {
+            return Err("Invalid collection".into());
+        }
+    } else if id.starts_with("group:") || id.starts_with("legacy:") {
+        return Err("Reserved collection identity".into());
+    }
+    for key in ["parentID", "collectionID"] {
+        if !row[key].is_null() {
+            let target = field(row, key)?;
+            if target.is_empty()
+                || target == id
+                || (key == "collectionID" && kind.is_some())
+                || (key == "parentID" && kind.is_none() && domain != Domain::Tasks)
+            {
+                return Err("Invalid parent or collection".into());
+            }
+        }
+    }
+    if let Some(tags) = row.get("tagIDs") {
+        let mut seen = HashSet::new();
+        for tag in tags.as_array().ok_or("Invalid tags")? {
+            let tag = tag.as_str().ok_or("Invalid tag")?;
+            if !tag.starts_with("group:") || !seen.insert(tag) || kind.is_some() {
+                return Err("Invalid or duplicate tag".into());
+            }
+        }
+    }
+    for key in [
+        "planned",
+        "start",
+        "duration",
+        "priority",
+        "completed",
+        "date",
+    ] {
+        if row[key].is_null() {
+            continue;
+        }
+        let valid = match key {
+            "date" => domain != Domain::Notes && row[key].is_number(),
+            "duration" => row[key]
+                .as_u64()
+                .is_some_and(|n| n > 0 && n <= i32::MAX as u64),
+            "priority" => row[key].as_u64().is_some_and(|n| n <= 3),
+            _ => row[key].is_number(),
+        };
+        if !valid || kind.is_some() || (key != "date" && domain != Domain::Tasks) {
+            return Err(format!("Invalid {key}").into());
+        }
+    }
+    Ok(())
+}
+
+pub fn parent_kind(row: &Value) -> Result<Option<&'static str>> {
+    match row["kind"].as_str() {
+        Some("project") => Ok(Some("area")),
+        Some("tag") => Ok(Some("tag")),
+        Some("folder") => Ok(Some("folder")),
+        None => Ok(None),
+        _ => Err("This collection cannot have a parent".into()),
+    }
+}
+
+// Old name-only groups get identical identities on independently upgraded replicas.
+// The first rename or move materializes the virtual row as a Loro document.
+pub fn catalog(domain: Domain, input: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+    let mut groups = BTreeMap::new();
+    let mut rows = vec![];
+    let key = primary(domain);
+    for mut r in input {
+        if r.get("kind").is_some() {
+            groups.insert(r["id"].as_str().unwrap().to_owned(), r);
+            continue;
+        }
+        if r["collectionID"].is_null() {
+            if let Some(name) = r[key].as_str().filter(|s| !s.is_empty()) {
+                r["collectionID"] = json!(format!("legacy:{name}"));
+            }
+        }
+        if let Some(id) = r["collectionID"].as_str() {
+            if let Some(name) = id.strip_prefix("legacy:") {
+                groups.entry(id.to_owned()).or_insert_with(
+                    || json!({"id":id,"kind":key,"name":name,"revision":0,"body":""}),
+                );
+            }
+        }
+        rows.push(r);
+    }
+    (rows, groups.into_values().collect())
+}
+
+// Reads also tolerate missing parents and cycles introduced by concurrent moves.
+// Cut the same edge on every replica without writing repairs back into Loro.
+pub fn paths(rows: &[Value]) -> BTreeMap<String, String> {
+    let mut tree = BTreeMap::new();
+    for row in rows {
+        if let (Some(id), Some(name)) = (row["id"].as_str(), row["name"].as_str()) {
+            tree.insert(id, (name, row["parentID"].as_str()));
+        }
+    }
+    let mut result = BTreeMap::new();
+    for &id in tree.keys() {
+        if result.contains_key(id) {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut seen = BTreeMap::new();
+        let mut next = Some(id);
+        let mut base = String::new();
+        while let Some(at) = next {
+            if let Some(path) = result.get(at) {
+                base = String::clone(path);
+                break;
+            }
+            if let Some(&start) = seen.get(at) {
+                let root = chain[start..].iter().min().unwrap();
+                chain.truncate(chain.iter().position(|v| v == root).unwrap() + 1);
+                break;
+            }
+            let Some((_, parent)) = tree.get(at) else {
+                break;
+            };
+            seen.insert(at, chain.len());
+            chain.push(at);
+            next = *parent;
+        }
+        for at in chain.into_iter().rev() {
+            if !base.is_empty() {
+                base.push_str(" / ")
+            }
+            base.push_str(tree[at].0);
+            result.insert(at.to_owned(), base.clone());
+        }
+    }
+    result
+}
+
+// Date boundaries come from the platform calendar, including short/long DST days.
+// A deferred task stays out of Today unless its deadline is already pressing.
+pub fn schedule(row: &Value, end: f64) -> Option<f64> {
+    let planned = row["planned"].as_f64();
+    let start = row["start"].as_f64();
+    let deadline = row["date"].as_f64();
+    let action = match (planned, start) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => planned.or(start.filter(|t| *t >= end)),
+    };
+    match (action, deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => action.or(deadline),
+    }
+}
+#[test]
+fn independent_dates() {
+    assert_eq!(
+        schedule(&json!({"start":10,"planned":1,"date":20}), 5.),
+        Some(10.)
+    );
+    assert_eq!(
+        schedule(&json!({"start":10,"planned":12,"date":4}), 5.),
+        Some(4.)
+    );
+    assert_eq!(schedule(&json!({"start":1}), 5.), None);
+    assert_eq!(schedule(&json!({"planned":2,"date":10}), 5.), Some(2.));
+}
+
+pub fn apply(domain: Domain, row: &mut Value, v: &Value, now: f64, rank: usize) -> Result<()> {
+    if row.get("kind").is_some() || (row["trashed"] != false && v["command"] != "restore") {
+        return Err("Item is unavailable".into());
+    }
+    match field(v, "command")? {
+        "trash" | "restore" => row["trashed"] = json!(v["command"] == "trash"),
+        "link" => {
+            if row["links"].is_null() {
+                row["links"] = json!([]);
+            }
+            let links = row["links"].as_array_mut().ok_or("Invalid links")?;
+            if links.iter().any(|l| l["target"] == v["data"]["target"]) {
+                return Err("Already linked".into());
+            }
+            links.push(v["data"].clone());
+        }
+        "unlink" => {
+            let id = field(v, "name")?;
+            let links = row["links"].as_array_mut().ok_or("Invalid links")?;
+            let index = links
+                .iter()
+                .position(|l| l["id"] == id && l["relation"] == "related")
+                .ok_or("Link unavailable")?;
+            links.remove(index);
+        }
+        "move" => {
+            if domain == Domain::Tasks && row["collectionID"] != v["name"] {
+                row["milestoneID"] = Value::Null;
+                row["status"] = Value::Null;
+            }
+            row["collectionID"] = v["name"].clone();
+            if domain != Domain::Journal {
+                row[primary(domain)] = json!("")
+            }
+        }
+        "tag" | "untag" => {
+            let mut tags: BTreeSet<String> = row["tagIDs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let tag = field(v, "name")?;
+            if v["command"] == "tag" {
+                tags.insert(tag.to_owned());
+            } else {
+                tags.remove(tag);
+            }
+            row["tagIDs"] = json!(tags);
+        }
+        "reflect" if domain == Domain::Journal => crate::journal::reflect(row, field(v, "data")?)?,
+        "archive" | "unarchive" if domain == Domain::Notes => {
+            row["archived"] = json!(v["command"] == "archive")
+        }
+        "manual" if domain == Domain::Notes => row["manualRank"] = json!(rank),
+        "metadata" if domain == Domain::Notes => {
+            let data: Value = serde_json::from_str(field(v, "data")?)?;
+            row["aliases"] = data["aliases"].clone();
+            row["properties"] = data["properties"].clone();
+        }
+        _ => return Err("Unsupported organization command".into()),
+    }
+    if v["command"] != "manual" {
+        row["modified"] = json!(now)
+    }
+    row["revision"] = json!(row["revision"]
+        .as_i64()
+        .and_then(|n| n.checked_add(1))
+        .ok_or("Invalid revision")?);
+    Ok(())
+}
+
+// Selected exports include only the organizational ancestors needed to restore
+// these items. Never leak unrelated journal names, saved searches or templates.
+pub fn export_groups(domain: Domain, input: Vec<Value>, ids: &Value) -> Result<Vec<Value>> {
+    let (items, groups) = catalog(domain, input);
+    let selected: HashSet<_> = ids
+        .as_array()
+        .ok_or("Missing selection")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut stack = vec![];
+    for item in &items {
+        if selected.contains(field(item, "id")?) {
+            stack.extend(item["collectionID"].as_str());
+            stack.extend(
+                item["tagIDs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            );
+        }
+    }
+    let by_id: BTreeMap<_, _> = groups
+        .iter()
+        .map(|g| (g["id"].as_str().unwrap_or_default(), g))
+        .collect();
+    let mut result = vec![];
+    let mut seen = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(group) = by_id.get(id) else {
+            return Err("Missing collection".into());
+        };
+        if !matches!(
+            group["kind"].as_str(),
+            Some("area" | "tag" | "folder" | "journal" | "project")
+        ) {
+            return Err("Invalid collection".into());
+        }
+        stack.extend(group["parentID"].as_str());
+        result.push((*group).clone());
+    }
+    Ok(result)
+}

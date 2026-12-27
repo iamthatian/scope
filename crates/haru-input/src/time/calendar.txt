@@ -1,0 +1,68 @@
+# Rows use Monday-first weekdays, January-first months and | between aliases.
+# Preserve accents. Short month names are only usable alongside a numeric day.
+@week monday tuesday wednesday thursday friday saturday sunday
+@week mon tue|tues wed thu|thur|thurs fri sat sun
+@week 월요일 화요일 수요일 목요일 금요일 토요일 일요일
+@week 月曜日 火曜日 水曜日 木曜日 金曜日 土曜日 日曜日
+@week 月曜 火曜 水曜 木曜 金曜 土曜 日曜
+@week 星期一|周一|週一|礼拜一 星期二|周二|週二|礼拜二 星期三|周三|週三|礼拜三 星期四|周四|週四|礼拜四 星期五|周五|週五|礼拜五 星期六|周六|週六|礼拜六 星期日|星期天|周日|周天|週日|礼拜天
+@week lunes martes miércoles|miercoles jueves viernes sábado|sabado domingo
+@week segunda-feira|segunda terça-feira|terça|terca-feira quarta-feira|quarta quinta-feira|quinta sexta-feira|sexta sábado domingo
+@week lundi mardi mercredi jeudi vendredi samedi dimanche
+@week montag dienstag mittwoch donnerstag freitag samstag|sonnabend sonntag
+@week lunedì|lunedi martedì|martedi mercoledì|mercoledi giovedì|giovedi venerdì|venerdi sabato domenica
+@week maandag dinsdag woensdag donderdag vrijdag zaterdag zondag
+@week понедельник|понедельникам вторник|вторникам среда|среду|средам четверг|четвергам пятница|пятницу|пятницам суббота|субботу|субботам воскресенье|воскресеньям
+@week الاثنين|الإثنين|اثنين الثلاثاء|ثلاثاء الأربعاء|الاربعاء الخميس الجمعة السبت الأحد|الاحد
+@week सोमवार मंगलवार बुधवार गुरुवार|बृहस्पतिवार शुक्रवार शनिवार रविवार
+@week thứ_hai|thứ_2 thứ_ba|thứ_3 thứ_tư|thứ_4 thứ_năm|thứ_5 thứ_sáu|thứ_6 thứ_bảy|thứ_7 chủ_nhật
+@week วันจันทร์|จันทร์ วันอังคาร|อังคาร วันพุธ|พุธ วันพฤหัสบดี|พฤหัสบดี|วันพฤหัส วันศุกร์|ศุกร์ วันเสาร์|เสาร์ วันอาทิตย์
+@week pazartesi salı çarşamba perşembe cuma cumartesi pazar
+@week senin selasa rabu kamis jumat|jum'at sabtu minggu
+@month january|jan february|feb march|mar april|apr may june|jun july|jul august|aug september|sep|sept october|oct november|nov december|dec
+@month enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre
+@month janeiro fevereiro março abril maio junho julho agosto setembro outubro novembro dezembro
+@month janvier février|fevrier mars avril mai juin juillet août|aout septembre octobre novembre décembre|decembre
+@month januar februar märz|maerz april mai juni juli august september oktober november dezember
+@month gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre
+@month januari februari maart april mei juni juli augustus september oktober november december
+@month январь|января февраль|февраля март|марта апрель|апреля май|мая июнь|июня июль|июля август|августа сентябрь|сентября октябрь|октября ноябрь|ноября декабрь|декабря
+@month يناير فبراير مارس أبريل|ابريل مايو يونيو يوليو أغسطس|اغسطس سبتمبر أكتوبر|اكتوبر نوفمبر ديسمبر
+@month जनवरी फरवरी|फ़रवरी मार्च अप्रैल मई जून जुलाई अगस्त सितंबर|सितम्बर अक्टूबर नवंबर दिसंबर
+@month มกราคม กุมภาพันธ์ มีนาคม เมษายน พฤษภาคม มิถุนายน กรกฎาคม สิงหาคม กันยายน ตุลาคม พฤศจิกายน ธันวาคม
+@month ocak şubat mart nisan mayıs haziran temmuz ağustos eylül ekim kasım aralık
+@month januari februari maret april mei juni juli agustus september oktober november desember
+D0 today|오늘|今日|きょう|今天|今日|hoy|hoje|aujourd'hui|heute|oggi|vandaag|сегодня|اليوم|आज|hôm nay|วันนี้|bugün|hari ini
+D1 tomorrow|내일|明日|あした|明天|mañana|amanhã|amanha|demain|morgen|domani|завтра|غدا|غدًا|غداً|غد|कल|ngày mai|พรุ่งนี้|yarın|besok
+D2 day after tomorrow|the day after tomorrow|모레|明後日|あさって|后天|後天|pasado mañana|depois de amanhã|après-demain|apres-demain|übermorgen|dopodomani|overmorgen|послезавтра|بعد غد|غدًا بعد غد|परसों|ngày kia|ngày mốt|มะรืนนี้|öbür gün|lusa
+D-1 yesterday|어제|昨日|昨天|ayer|ontem|hier|gestern|ieri|gisteren|вчера|أمس|امس|hôm qua|เมื่อวาน|dün|kemarin
+NEXT next|다음|próximo|próxima|proximo|proxima|prochain|prochaine|nächsten|nächster|nächste|prossimo|prossima|volgende|следующий|следующую|следующее|القادم|القادمة|अगले|अगला|tuần sau|tới|หน้า|gelecek|önümüzdeki|depan
+NEXTW next week|다음주에|la semaine prochaine|nächste woche|la próxima semana|próxima semana|prossima settimana|volgende week|на следующей неделе|الأسبوع القادم|अगले सप्ताह|สัปดาห์หน้า|gelecek hafta|minggu depan
+NEXTM next month|다음 달|다음달|来月|下个月|下個月|el próximo mes|próximo mês|le mois prochain|nächsten monat|mese prossimo|volgende maand|в следующем месяце|الشهر القادم|अगले महीने|tháng sau|เดือนหน้า|gelecek ay|bulan depan
+DAY day|days|일|날|日|天|日間|día|días|dia|dias|jour|jours|tag|tage|tagen|giorno|giorni|dag|dagen|день|дня|дней|يوم|أيام|ايام|दिन|ngày|วัน|gün|hari
+WEEK week|weeks|주|주일|週間|週|周|星期|个星期|semana|semanas|semaine|semaines|woche|wochen|settimana|settimane|weken|неделя|неделю|недели|недель|أسبوع|أسابيع|सप्ताह|हफ्ते|tuần|สัปดาห์|อาทิตย์|hafta|pekan
+MONTH month|months|개월|달|か月|ヶ月|个月|個月|mes|meses|mês|mois|monat|monate|monaten|mese|mesi|maand|maanden|месяц|месяца|месяцев|شهر|أشهر|महीने|महीना|tháng|เดือน|ay|bulan
+YEAR year|years|년|年|año|años|ano|anos|an|ans|année|années|jahr|jahre|jahren|anno|anni|jaar|jaren|год|года|лет|سنة|سنوات|वर्ष|साल|năm|ปี|yıl|sene|tahun
+IN in|after|within|dentro de|em|daqui a|dans|tra|fra|over|через|بعد|อีก
+LATER from now|후|뒤|후에|뒤에|後|后|later|बाद|में|के बाद|sau|nữa|sonra|lagi
+BY by|due|due by|hasta|para el|até|até às|avant le|d'ici|pour le|bis|entro|voor|до|بحلول|قبل نهاية|trước|ภายใน
+DUE 까지|まで|までに|前截止|截止|तक|tarihine kadar|kadar|paling lambat
+ON on|el|le|am|il|na|no|op|в|во|في|يوم|วัน|ngày|pada
+JOIN and|및|그리고|과|와|と|和|及|、|y|e|et|und|en|и|و|और|và|และ|ve|dan
+OF of|the|de|del|du|des|di|da|do|della|der|van|من|của
+월 월|月
+号 号|號
+ON にて|于|於|को|vào|pada hari
+DUE 截止日期
+IN بعد مرور|dalam|sau khi
+NEXT 来週の|次の|na próxima|el próximo|nächste woche am|в следующий|в следующую|الأسبوع المقبل
+NEXTW tuần tới
+W0 понедельника
+W1 вторника
+W2 среды
+W3 четверга
+W4 пятницы
+W5 субботы
+W6 воскресенья
+DUE gününe kadar
+NEXTW 来周|下星期|다음주|다음 주|来週|下周|下週
