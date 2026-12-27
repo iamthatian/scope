@@ -1,0 +1,19 @@
+[package]
+name = "haru-storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+haru-model.workspace = true
+rusqlite = { workspace = true, features = ["backup","bundled-sqlcipher"] }
+serde_json.workspace = true
+haru-replica.workspace = true
+html2text = "0.15.5"
+roxmltree = "0.21.3"
+chrono = { version = "0.4.46", default-features = false, features = ["std"] }
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+html5ever = "0.35"
+percent-encoding = "2"
+unicode-normalization = "0.1"
+regex = "1"

@@ -1,0 +1,214 @@
+//! Text exchange creates ordinary documents, including in cloud-bound libraries.
+//! An archive restore has different identity and synchronization rules.
+use crate::{media, Store};
+use haru_model::{field, Domain, Result};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+fn clean(value: &str) -> String {
+    value
+        .chars()
+        .take(48)
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn capture(
+    domain: Domain,
+    mut existing: Option<Value>,
+    v: &Value,
+) -> Result<(Vec<Value>, Value)> {
+    let now = v["now"].as_f64().ok_or("Missing time")?;
+    let sources: Vec<Value> = serde_json::from_str(field(v, "data")?)?;
+    let mut files = Value::Null;
+    let mut sources = crate::imports::expand(domain, sources, &mut files)?;
+    crate::import_media::apply(domain, &mut sources, v, &mut files, false)?;
+    if sources.is_empty() || (existing.is_some() && sources.len() != 1) {
+        return Err("Choose one item to append".into());
+    }
+    let mut rows = vec![];
+    for source in sources {
+        let text = field(&source, "body")?
+            .trim_start_matches('\u{feff}')
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let mut text = if source["html"] == true {
+            html2text::from_read(text.as_bytes(), 120)?
+        } else {
+            text
+        };
+        if let Some(url) = source["source"]
+            .as_str()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            if !haru_model::writing::link(url)
+                || !url.starts_with("https://") && !url.starts_with("http://")
+            {
+                return Err("Enter a valid source URL".into());
+            }
+            text.push_str(&format!("\n\n[Source]({url})"));
+        }
+        if text.trim().is_empty() || text.contains('\0') {
+            return Err("Choose nonempty text files".into());
+        }
+        if let Some(mut current) = existing.take() {
+            if current["revision"] != v["revision"]
+                || current["trashed"] != false
+                || current.get("kind").is_some()
+            {
+                return Err("Destination changed".into());
+            }
+            let old = field(&current, "body")?;
+            current["body"] = json!(format!(
+                "{}{}{}",
+                old,
+                if old.is_empty() || old.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                },
+                text
+            ));
+            current["revision"] = json!(current["revision"]
+                .as_i64()
+                .and_then(|n| n.checked_add(1))
+                .ok_or("Invalid revision")?);
+            current["modified"] = json!(now);
+            rows.push(current);
+            continue;
+        }
+        let id = field(&source, "id")?;
+        if id.is_empty() || clean(id) != id {
+            return Err("Invalid capture identity".into());
+        }
+        let title = field(&source, "title")?.trim();
+        let mut row =
+            json!({"id":id,"body":text,"revision":1,"modified":now,"links":[],"trashed":false});
+        match domain {
+            Domain::Journal => {
+                row["date"] = json!(source["date"].as_f64().unwrap_or(now));
+                if source["favorite"] == true {
+                    row["favorite"] = json!(true);
+                }
+            }
+            Domain::Tasks | Domain::Notes => {
+                row["pinned"] = json!(false);
+                row["title"] = json!(title);
+                if domain == Domain::Tasks {
+                    row["project"] = json!("");
+                    if title.is_empty() {
+                        let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
+                        if first.trim().is_empty() {
+                            return Err("Start with a task title".into());
+                        }
+                        row["title"] = json!(first);
+                        row["body"] = json!(rest);
+                    }
+                } else {
+                    row["folder"] = json!("");
+                }
+            }
+        }
+        if domain != Domain::Tasks
+            && (source["relative"].is_string() || source["importTags"].is_array())
+        {
+            row["_import"] = json!({"relative":source["relative"],"tags":source["importTags"]});
+        }
+        if domain == Domain::Journal {
+            if let Some(place) = source["importPlace"].as_str().map(str::trim).filter(|s| {
+                !s.is_empty() && s.chars().count() <= 128 && !s.chars().any(char::is_control)
+            }) {
+                row["place"] = json!(place);
+            }
+        }
+        rows.push(row)
+    }
+    Ok((rows, files))
+}
+impl Store {
+    pub fn markdown(&self, v: &Value) -> Result<Value> {
+        let version = self.version()?;
+        let mut paths = BTreeMap::new();
+        let mut rows = vec![];
+        for target in v["targets"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or("Choose records to export")?
+        {
+            let id = field(target, "id")?;
+            let row = self.get(id)?;
+            if row["revision"] != target["revision"]
+                || row.get("kind").is_some()
+                || row["trashed"] != false
+            {
+                return Err("Selection changed. Try again.".into());
+            }
+            let title = clean(row["title"].as_str().unwrap_or(self.domain().name()));
+            let name = format!("{:04}-{}-{}.md", rows.len() + 1, title, clean(id));
+            paths.insert(id, name);
+            rows.push(row);
+        }
+        let mut documents = vec![];
+        let mut files = BTreeMap::new();
+        for row in &rows {
+            let raw = field(row, "body")?;
+            let mut body = raw.to_string();
+            for key in media::references(raw) {
+                let token = format!("](haru-file:{key})");
+                let ext = raw
+                    .split_once(&token)
+                    .and_then(|(before, _)| before.rsplit_once('['))
+                    .and_then(|(_, name)| name.rsplit_once('.'))
+                    .map(|(_, ext)| ext)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 12
+                            && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+                    .unwrap_or("bin");
+                let path = format!("{key}.{ext}");
+                if !files.contains_key(&path) {
+                    files.insert(path.clone(), self.file(key)?);
+                }
+                body = body.replace(&token, &format!("](media/{path})"));
+            }
+            if self.domain() == Domain::Notes {
+                for part in raw.split("](haru-notes://note/").skip(1) {
+                    if let Some((id, _)) = part.split_once(')') {
+                        if let Some(path) = paths.get(id) {
+                            body = body.replace(
+                                &format!("](haru-notes://note/{id})"),
+                                &format!("]({path})"),
+                            )
+                        }
+                    }
+                }
+            }
+            let title = row["title"].as_str().unwrap_or_default();
+            let heading = match self.domain() {
+                Domain::Tasks => format!(
+                    "- [{}] {title}\n\n",
+                    if row["completed"].is_number() {
+                        "x"
+                    } else {
+                        " "
+                    }
+                ),
+                Domain::Notes if !title.is_empty() => format!("# {title}\n\n"),
+                _ => String::new(),
+            };
+            documents.push(json!({"name":paths[field(row,"id")?],"text":format!("{heading}{body}"),"date":row["date"]}));
+        }
+        if version != self.version()? {
+            return Err("Library changed during export".into());
+        }
+        Ok(json!({"rows":documents,"media":files}))
+    }
+}
