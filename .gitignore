@@ -1,0 +1,9 @@
+build/
+/target/
+.DS_Store
+.local-recovery/
+xcuserdata/
+DerivedData/
+
+/apple/com.apple.DeveloperTools/
+/generated_images/
