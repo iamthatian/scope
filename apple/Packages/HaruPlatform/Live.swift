@@ -25,6 +25,7 @@
       .uuidString
     static let local = URL.applicationSupportDirectory.appending(path: "HaruLiveTests/" + run)
     static let bytes = Data(repeating: 51, count: DomainTransport.inlineLimit + 113)
+    static let block = run.replacingOccurrences(of: "-", with: "").lowercased()
     static let body = "Synthetic 한글 " + run
     // A board-only attachment must survive independently of body-file references.
     static let boardImage = Data(base64Encoded:
@@ -97,7 +98,10 @@
           try check(old.ready && old.items.isEmpty, "Fixture was not empty")
           var row = seed
           let url = try old.stageFile(bytes, for: row.id)
-          row.body = body + "\n[file.bin](" + url + ")"
+          guard let linked = Writing.edit("linkBlock", text: body, selection: NSRange(location: 0, length: 0),
+                                          label: block), linked.anchor == block
+          else { throw CocoaError(.fileWriteUnknown) }
+          row.body = linked.body + "\n[file.bin](" + url + ")"
           if var note = row as? Note {
             let file = try old.stageFile(boardImage, for: row.id)
             note.board = board(String(file.dropFirst("haru-file:".count)), returned: false)
@@ -230,6 +234,10 @@
       try check(library.items.count == 1, "Expected one replicated item")
       var row = library.items[0]
       try check(row.body.hasPrefix(body), "Unexpected content")
+      let resolved = Writing.edit("findBlock", text: row.body,
+                                  selection: NSRange(location: 0, length: 0), label: block)
+      try check(resolved?.location == 0 && resolved?.length == body.utf16.count,
+                "Paragraph link lost after replication")
       #if TASKS && os(macOS)
         if ProcessInfo.processInfo.environment["HARU_VERIFY_WATCHES"] == "1" {
           let tasks = TaskList()

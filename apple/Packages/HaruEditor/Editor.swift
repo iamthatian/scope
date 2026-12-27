@@ -224,7 +224,7 @@ struct WritingView: NSViewRepresentable {
             copied: { anchor in
               let board = NSPasteboard.general
               board.clearContents()
-              board.setString(row.ref.address + "#" + anchor, forType: .string)
+              board.setString(row.referenceText + "#" + anchor, forType: .string)
             }) else {
           library.error = "Place the caret in one saved text paragraph and finish composing."
           return

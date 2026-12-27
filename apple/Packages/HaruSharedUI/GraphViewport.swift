@@ -20,6 +20,7 @@ struct GraphViewport<Card: View>: View {
   var minimap = false
   var jump = 0
   var tool: CanvasTool? = nil
+  var motion: BoardMotion? = nil
   var selectionSet: Set<String> = []
   @StateObject private var cache = CanvasGeometryCache()
   let card: (GraphSnapshot.Node) -> Card
@@ -50,8 +51,7 @@ struct GraphViewport<Card: View>: View {
       let world = CGRect(
         x: (bounds.minX - padding.x) / zoom, y: (bounds.minY - padding.y) / zoom,
         width: bounds.width / zoom, height: bounds.height / zoom)
-      let visible = voiceOver ? graph.nodes : geometry.nodes.query(world).map { graph.nodes[$0] }
-      let edges = geometry.edges.query(world).map { graph.edges[$0] }
+      let (visible, edges) = geometry.visible(graph, in: world, motion: motion, all: voiceOver)
       ScrollViewReader { reader in
         ScrollView([.horizontal, .vertical]) {
           ZStack(alignment: .topLeading) {

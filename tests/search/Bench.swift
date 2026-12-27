@@ -1,5 +1,28 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#else
 import UIKit
+#endif
+
+@_silgen_name("haru_notes_check") @MainActor func notesCheck() async -> String
+@_silgen_name("haru_tasks_check") @MainActor func tasksCheck() async -> String
+@_silgen_name("haru_journal_check") @MainActor func journalCheck() async -> String
+
+#if os(macOS)
+@main enum MacChecks {
+  @MainActor static func main() async {
+    _ = NSApplication.shared
+    var failed = false
+    for check in [notesCheck, tasksCheck, journalCheck] {
+      let line = await check()
+      print("HARU_SEARCH", line)
+      failed = failed || !line.hasPrefix("PASS")
+    }
+    if failed { exit(1) }
+  }
+}
+#else
 
 @_silgen_name("haru_search_bench")
 private func runSearch(_ report: @convention(c) (UnsafePointer<CChar>) -> Void)
@@ -27,6 +50,11 @@ struct SearchBench: App {
         guard !report.started else { return }
         report.started = true
         UIApplication.shared.isIdleTimerDisabled = true
+        for check in [notesCheck, tasksCheck, journalCheck] {
+          let line = await check()
+          print("HARU_SEARCH", line)
+          report.lines.append(line)
+        }
         await Task.detached(priority: .userInitiated) {
           runSearch { bytes in
             let result = String(cString: bytes)
@@ -41,3 +69,4 @@ struct SearchBench: App {
     }
   }
 }
+#endif

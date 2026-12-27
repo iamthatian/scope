@@ -3,7 +3,9 @@ import Foundation
 extension Storage {
   // Only the dedicated Debug launch schemes select a disposable library.
   static let benchmarkRoot: URL? = {
-    #if os(iOS) && DEBUG
+    #if HARU_SEARCH_E2E && HARU_CIPHER_TEST
+    return URL.temporaryDirectory.appending(path: "haru-devices." + UUID().uuidString)
+    #elseif os(iOS) && DEBUG
     if ProcessInfo.processInfo.environment["HARU_UX_BENCH"] == "1" {
       // Rust caches SQLite connections on worker threads until process exit.
       // Reclaim only the previous benchmark process's disposable files.

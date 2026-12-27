@@ -49,6 +49,7 @@ final class CanvasGeometry {
   let nodes: CanvasIndex
   let edges: CanvasIndex
   let byKey: [String: Int]
+  private var incident = [String: [Int]]()
   init(_ scene: GraphSnapshot) {
     nodes = CanvasIndex(scene.nodes.map(scene.box))
     byKey = Dictionary(uniqueKeysWithValues: scene.nodes.enumerated().map { ($1.key, $0) })
@@ -60,6 +61,56 @@ final class CanvasGeometry {
         }
         return rect.isNull ? .zero : rect.insetBy(dx: -18, dy: -18)
       })
+    for (i,edge) in scene.edges.enumerated() {
+      incident[edge.source, default: []].append(i)
+      incident[edge.target, default: []].append(i)
+    }
+  }
+
+  // The committed R-trees remain valid while a drag is in progress. Include
+  // moving objects even if they entered the viewport from outside the query.
+  func visible(_ graph: GraphSnapshot, in rect: CGRect, motion: BoardMotion?, all: Bool = false)
+    -> ([GraphSnapshot.Node], [GraphSnapshot.Edge]) {
+    let keys = all ? Array(graph.nodes.indices) : nodes.query(rect)
+    let lines = edges.query(rect)
+    guard let motion else { return (keys.map { graph.nodes[$0] }, lines.map { graph.edges[$0] }) }
+    var objectIDs = Set(keys)
+    var edgeIDs = Set(lines)
+    for key in motion.keys {
+      if let id = byKey[key] { objectIDs.insert(id) }
+      edgeIDs.formUnion(incident[key] ?? [])
+    }
+    let objects = objectIDs.sorted().map { motion.apply(graph.nodes[$0]) }
+    let links = edgeIDs.sorted().map { id -> GraphSnapshot.Edge in
+      let edge = graph.edges[id]
+      guard motion.keys.contains(edge.source) || motion.keys.contains(edge.target),
+            let a = byKey[edge.source], let b = byKey[edge.target] else { return edge }
+      let start = motion.apply(graph.nodes[a]), end = motion.apply(graph.nodes[b])
+      return .init(source: edge.source, target: edge.target, kind: edge.kind,
+        context: edge.context, blocking: edge.blocking,
+        points: BoardMotion.route(start.x,start.y,end.x,end.y))
+    }
+    return (objects, links)
+  }
+}
+
+struct BoardMotion {
+  let keys: Set<String>
+  let dx, dy: CGFloat
+
+  func apply(_ node: GraphSnapshot.Node) -> GraphSnapshot.Node {
+    guard keys.contains(node.key) else { return node }
+    var copy = node
+    copy.x += dx
+    copy.y += dy
+    return copy
+  }
+
+  static func route(_ x: CGFloat, _ y: CGFloat, _ toX: CGFloat, _ toY: CGFloat) -> [[CGFloat]] {
+    let dx = toX - x, dy = toY - y
+    let distance = max(abs(dx)/110,abs(dy)/77)
+    guard distance > 2 else { return [] }
+    return [[x+110+dx/distance,y+77+dy/distance],[toX+110-dx/distance,toY+77-dy/distance]]
   }
 }
 

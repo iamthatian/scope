@@ -19,3 +19,14 @@ export function markdown({title, text, source}) {
   const file = Array.from(name.replace(/[^\p{L}\p{N} _-]/gu, "_")).slice(0,50).join("") + ".md";
   return {file, body};
 }
+
+export function taskURL({title, text, source}) {
+  const page = new URL(source);
+  if (!title.trim() || !["https:", "http:"].includes(page.protocol) || page.username || page.password)
+    throw Error("Choose a title and an HTTP or HTTPS page without credentials.");
+  // Foundation URLComponents treats '+' as a literal plus.
+  const params = new URLSearchParams({title:title.trim(), text:text.trim(), source:page.href});
+  const url = "haru-tasks://clip?" + params.toString().replaceAll("+", "%20");
+  if (url.length > 32768) throw Error("Choose a shorter selection or save Markdown instead.");
+  return url;
+}

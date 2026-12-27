@@ -244,11 +244,23 @@ import SwiftUI
     let active = TaskList().item(timer.id)!
     let phases = try FocusPhase.plan(active)
     check(phases.count == 8 && phases[0].work && !phases[1].work, "Restore work and break intervals")
+    if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
+      try render(TaskReview(w: app, mode: .focus), width: 700, height: 590, name: "focus")
+      try render(TaskReview(w: app, mode: .matrix), width: 700, height: 590, name: "matrix")
+    }
     check(app.change([active], "stop"), "Stop Pomodoro")
     check(TaskList().item(timer.id)?.pomodoro == nil, "Timer cleared")
     let raw = try JSONEncoder().encode(["action":"tickTick","zone":"UTC","body":"Title,List Name,Status,Priority\nReview,Work,0,5"])
     let preview = try JSONDecoder().decode(TickTickImport.Preview.self, from: Data(haruCommand(input: String(decoding: raw, as: UTF8.self)).utf8))
     check(preview.rows.first?.priority == 3, "Decode TickTick preview")
+    var migration = try Storage.Request(.tasks, "importTickTick")
+    migration.body = "Title,List Name,Status,Priority\nReview,Work,0,5"
+    migration.parseZone = "UTC"
+    migration.now = Date()
+    _ = try Storage.perform(migration, as: String.self)
+    let migrated = TaskList()
+    check(migrated.items.contains { $0.title == "Review" && $0.priority == 3 && $0.collectionID != nil },
+          "Reload imported TickTick project")
     app.receive(URL(string: "haru-tasks://clip?title=Read&source=https%3A%2F%2Fexample.org&text=First")!)
     let queue = CaptureQueue(kind: .tasks, name: "editing")
     let clip = try queue.read(queue.list().first!)

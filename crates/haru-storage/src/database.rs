@@ -5,6 +5,7 @@ use serde_json::Value;
 pub(crate) const SCHEMA_VERSION: i64 = 10;
 
 pub struct Store {
+    pub(crate) ranked: std::cell::RefCell<Option<crate::search::Ranking>>,
     pub(crate) task_cache: Option<crate::schedule::Cache>,
     pub(crate) automation: Option<crate::automation::Origin>,
     pub(crate) key_id: Option<String>,
@@ -120,6 +121,7 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(Self {
+            ranked: Default::default(),
             task_cache: None,
             key_id: None,
             automation: None,

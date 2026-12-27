@@ -32,7 +32,22 @@ pub fn parse(input: &str, zone: &str) -> Result<Value> {
         .flexible(true)
         .from_reader(input.as_bytes());
     let mut records = reader.records();
-    let header = records.by_ref().take(16).collect_header()?;
+    let header = records
+        .by_ref()
+        .take(16)
+        .find_map(|record| match record {
+            Err(e) => Some(Err(e)),
+            Ok(r)
+                if ["Title", "List Name", "Status"]
+                    .iter()
+                    .all(|k| r.iter().any(|s| s.trim() == *k)) =>
+            {
+                Some(Ok(r))
+            }
+            _ => None,
+        })
+        .transpose()?
+        .ok_or("Expected TickTick CSV headers")?;
     let columns = header.iter().map(str::trim).collect::<Vec<_>>();
     let mut rows = vec![];
     let mut ids = HashMap::new();
@@ -88,12 +103,12 @@ pub fn parse(input: &str, zone: &str) -> Result<Value> {
             _ => None,
         };
         let completed = matches!(get("Status"), "1" | "2");
-        let planned=date(get("Start Date"),tz)?;
-        let due=date(get("Due Date"),tz)?;
-        let base=planned.or(due);
-        let repeat=base.and_then(|t|repeat(get("Repeat"),t,tz));
-        let reminder=base.and_then(|t|alert(get("Reminder"),t));
-        let section=(!get("Column Name").is_empty()).then(||get("Column Name"));
+        let planned = date(get("Start Date"), tz)?;
+        let due = date(get("Due Date"), tz)?;
+        let base = planned.or(due);
+        let repeat = base.and_then(|t| repeat(get("Repeat"), t, tz));
+        let reminder = base.and_then(|t| alert(get("Reminder"), t));
+        let section = (!get("Column Name").is_empty()).then(|| get("Column Name"));
         rows.push(json!({"folder":get("Folder Name"),"list":get("List Name"),"tags":get("Tags"),"section":section,"created":date(get("Created Time"),tz)?,"recurrence":repeat,"reminder":reminder,"title":get("Title"),"body":body.trim(),"priority":priority,"planned":planned,"date":due,"completed":date(get("Completed Time"),tz)?,"closed":completed,"parent":get("parentId")}));
     }
     for row in &mut rows {
@@ -107,21 +122,6 @@ pub fn parse(input: &str, zone: &str) -> Result<Value> {
     }
     Ok(json!({"rows":rows,"skipped":skipped}))
 }
-trait Header: Iterator<Item = csv::Result<csv::StringRecord>> + Sized {
-    fn collect_header(self) -> Result<csv::StringRecord> {
-        for line in self {
-            let r = line?;
-            if ["Title", "List Name", "Status"]
-                .iter()
-                .all(|k| r.iter().any(|s| s.trim() == *k))
-            {
-                return Ok(r);
-            }
-        }
-        Err("Expected TickTick CSV headers".into())
-    }
-}
-impl<I: Iterator<Item = csv::Result<csv::StringRecord>>> Header for I {}
 #[test]
 fn backup() {
     let s="Version:7\nTitle,List Name,Status,Content,taskId,parentId,Due Date,Priority\n하루,Home,0,\"one, two\nthree\",a,,2001-01-01,5\nChild,Home,1,,b,a,,0";
@@ -132,34 +132,66 @@ fn backup() {
     assert!(parse("Title\nx", "UTC").is_err());
 }
 
-fn alert(input:&str,base:i64)->Option<i64>{
- let s=input.strip_prefix("TRIGGER:").unwrap_or(input);
- if s=="PT0S" || s=="PT0M"{return Some(base)}
- let rest=s.strip_prefix("-P")?;
- let (amount,factor)=if let Some(d)=rest.strip_suffix('D'){(d,86400)}
- else if let Some(h)=rest.strip_prefix('T')?.strip_suffix('H'){(h,3600)}
- else{(rest.strip_prefix('T')?.strip_suffix('M')?,60)};
- let seconds=amount.parse::<i64>().ok()?.checked_mul(factor)?;
- (0..=31536000).contains(&seconds).then_some(base-seconds)
+fn alert(input: &str, base: i64) -> Option<i64> {
+    let s = input.strip_prefix("TRIGGER:").unwrap_or(input);
+    if s == "PT0S" || s == "PT0M" {
+        return Some(base);
+    }
+    let rest = s.strip_prefix("-P")?;
+    let (amount, factor) = if let Some(d) = rest.strip_suffix('D') {
+        (d, 86400)
+    } else if let Some(h) = rest.strip_prefix('T')?.strip_suffix('H') {
+        (h, 3600)
+    } else {
+        (rest.strip_prefix('T')?.strip_suffix('M')?, 60)
+    };
+    let seconds = amount.parse::<i64>().ok()?.checked_mul(factor)?;
+    (0..=31536000).contains(&seconds).then_some(base - seconds)
 }
-fn repeat(input:&str,at:i64,tz:Tz)->Option<Value>{
- let mut unit=None;
- let mut days=0;
- let mut interval=1;
- let mut count=None;
- for part in input.strip_prefix("RRULE:").unwrap_or(input).split(';'){
-  let (key,v)=part.split_once('=')?;
-  match key{
-   "FREQ"=>unit=Some(match v{"DAILY"=>"day","WEEKLY"=>"week","MONTHLY"=>"month","YEARLY"=>"year",_=>return None}),
-   "INTERVAL"=>interval=v.parse::<u32>().ok()?,
-   "COUNT"=>count=Some(v.parse::<u32>().ok()?),
-   "BYDAY"=>for d in v.split(','){days|=1<<["MO","TU","WE","TH","FR","SA","SU"].iter().position(|&s|s==d)?;},
-   "WKST" if v=="MO"=>(),
-   _=>return None
-  }
- }
- let mut unit=unit?;
- if days!=0{if unit!="week" || interval!=1{return None}unit="weekdays";}else{days=1}
- if !(1..=999).contains(&interval)||count.is_some_and(|n| !(1..=99999).contains(&n)){return None}
- Some(json!({"anchor":at,"cursor":at,"unit":unit,"interval":interval,"after":false,"reset":true,"index":0,"days":days,"zone":tz.name(),"limit":count}))
+fn repeat(input: &str, at: i64, tz: Tz) -> Option<Value> {
+    let mut unit = None;
+    let mut days = 0;
+    let mut interval = 1;
+    let mut count = None;
+    for part in input.strip_prefix("RRULE:").unwrap_or(input).split(';') {
+        let (key, v) = part.split_once('=')?;
+        match key {
+            "FREQ" => {
+                unit = Some(match v {
+                    "DAILY" => "day",
+                    "WEEKLY" => "week",
+                    "MONTHLY" => "month",
+                    "YEARLY" => "year",
+                    _ => return None,
+                })
+            }
+            "INTERVAL" => interval = v.parse::<u32>().ok()?,
+            "COUNT" => count = Some(v.parse::<u32>().ok()?),
+            "BYDAY" => {
+                for d in v.split(',') {
+                    days |= 1
+                        << ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+                            .iter()
+                            .position(|&s| s == d)?;
+                }
+            }
+            "WKST" if v == "MO" => (),
+            _ => return None,
+        }
+    }
+    let mut unit = unit?;
+    if days != 0 {
+        if unit != "week" || interval != 1 {
+            return None;
+        }
+        unit = "weekdays";
+    } else {
+        days = 1
+    }
+    if !(1..=999).contains(&interval) || count.is_some_and(|n| !(1..=99999).contains(&n)) {
+        return None;
+    }
+    Some(
+        json!({"anchor":at,"cursor":at,"unit":unit,"interval":interval,"after":false,"reset":true,"index":0,"days":days,"zone":tz.name(),"limit":count}),
+    )
 }

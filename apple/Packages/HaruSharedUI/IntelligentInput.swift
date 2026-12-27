@@ -36,6 +36,7 @@ struct InputPlan: Decodable, Sendable {
     struct Request: Encodable {
       let action = "input"
       let zone = TimeZone.current.identifier
+      let locale = Locale.current.identifier
       let body: String
       let domain: Kind
       let surface: String

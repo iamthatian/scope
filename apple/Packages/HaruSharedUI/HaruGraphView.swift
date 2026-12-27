@@ -47,6 +47,7 @@ struct HaruGraphView: View {
   @GraphState private var critical = false
   @GraphState private var target: String?
   @GraphState private var showingList = false
+  @GraphState private var requiring: String?
   @GraphState private var navigator = false
   @GraphState private var minimap = false
   @GraphState private var jump = 0
@@ -144,7 +145,22 @@ struct HaruGraphView: View {
     }
     .sheet(isPresented: $navigator) {
       if !privacy.locked, let graph {
-        GraphNavigator(graph: graph) { node in locate(node.key) }
+        #if TASKS
+          if let requiring, let target = graph.nodes.first(where: { $0.key == requiring }) {
+            GraphNavigator(graph: graph, title: "Choose prerequisite", accepts: { candidate in
+              candidate.key != requiring && candidate.domain == .tasks && candidate.revision != nil
+                && candidate.ref != nil && !graph.edges.contains {
+                  $0.kind == "blocks" && $0.source == candidate.key && $0.target == requiring
+                }
+            }) { source in
+              _ = change(target, "require", source.id)
+            }
+          } else {
+            GraphNavigator(graph: graph) { node in locate(node.key) }
+          }
+        #else
+          GraphNavigator(graph: graph) { node in locate(node.key) }
+        #endif
       }
     }
     .task(id: options) { await load() }
@@ -205,7 +221,7 @@ struct HaruGraphView: View {
         Text("Backlinks").font(.headline)
       #endif
       Spacer()
-      Button("Find in graph", systemImage: "magnifyingglass") { navigator = true }
+      Button("Find in graph", systemImage: "magnifyingglass") { requiring = nil; navigator = true }
         .labelStyle(.iconOnly).disabled(graph == nil)
       Menu {
         if !showingList {
@@ -410,6 +426,12 @@ struct HaruGraphView: View {
       if node.domain == .tasks && node.revision != nil && node.ref != nil
         && node.state != "canceled"
       {
+        if layered {
+          Button("Add prerequisite", systemImage: "link.badge.plus") {
+            requiring = node.key
+            navigator = true
+          }
+        }
         Button(node.state == "completed" ? "Reopen" : "Complete") { _ = change(node, "toggle") }
       }
       if node.state == "project" {

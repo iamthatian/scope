@@ -22,3 +22,6 @@ serde_json.workspace = true
 [[test]]
 name = "replicas"
 path = "../../tests/replication/replicas.rs"
+
+[features]
+search-bench = ["haru-storage/search-bench"]

@@ -33,7 +33,8 @@
     }
     private var last: Plan?
     func reconcile(
-      _ dates: [UUID: [Date]], phases: [UUID: [FocusPhase]] = [:], places: [String: PlaceAlert], revisions: [String: Int],
+      _ dates: [UUID: [Date]], phases: [UUID: [FocusPhase]] = [:], places: [String: PlaceAlert],
+      revisions: [String: Int],
       report: @escaping (String) -> Void
     ) {
       guard Bundle.main.bundleIdentifier != nil,
@@ -49,7 +50,8 @@
       #endif
       let keys = Set(dates.keys.map(\.uuidString)).union(regions.keys)
       let plan = Plan(
-        dates: dates, phases: phases, places: regions, revisions: revisions.filter { keys.contains($0.key) })
+        dates: dates, phases: phases, places: regions,
+        revisions: revisions.filter { keys.contains($0.key) })
       guard plan != last else { return }
       last = plan
       pending?.cancel()
@@ -85,6 +87,7 @@
               add(key, "place.", UNLocationNotificationTrigger(region: region, repeats: true))
             }
           #endif
+          let placeCount = requests.count
           let now = Date()
           let upcoming = dates.flatMap { id, times in
             times.filter { $0 > now }.map { (id, $0) }
@@ -95,15 +98,29 @@
               id.uuidString, "\(date.timeIntervalSinceReferenceDate.bitPattern).",
               UNCalendarNotificationTrigger(dateMatching: components, repeats: false))
           }
-          for (id, phase) in phases.flatMap({ id, list in list.map { (id, $0) } }).sorted(by: { $0.1.end < $1.1.end }) where phase.end > now {
+          for (id, phase) in phases.flatMap({ id, list in list.map { (id, $0) } }).sorted(by: {
+            $0.1.end < $1.1.end
+          }) where phase.end > now {
             let content = UNMutableNotificationContent()
             content.title = "Haru Focus"
-            content.body = phase.work ? "Time for a break." : phase.round == 4 ? "Four rounds complete." : "Time to focus."
+            content.body =
+              phase.work
+              ? "Time for a break." : phase.round == 4 ? "Four rounds complete." : "Time to focus."
             content.sound = .default
             content.userInfo = ["task": id.uuidString]
             let components = Calendar.current.dateComponents(in: TimeZone.current, from: phase.end)
-            requests.append(UNNotificationRequest(identifier: prefix + "phase." + id.uuidString + "." + String(phase.round) + String(phase.work), content: content, trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false)))
+            requests.append(
+              UNNotificationRequest(
+                identifier: prefix + "phase." + id.uuidString + "." + String(phase.round)
+                  + String(phase.work), content: content,
+                trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false)))
           }
+          // Keep region monitoring first, then reserve remaining slots in fire order.
+          let timed = requests.dropFirst(placeCount).map { request in
+            let date = (request.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate()
+            return (date ?? Date.distantFuture, request)
+          }.sorted { $0.0 < $1.0 }
+          requests = Array(requests.prefix(placeCount)) + timed.map(\.1)
           let ids = Set(requests.prefix(64).map(\.identifier))
           center.removePendingNotificationRequests(
             withIdentifiers: existing.filter { !ids.contains($0) })

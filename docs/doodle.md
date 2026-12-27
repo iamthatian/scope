@@ -39,4 +39,27 @@ The benchmark pans a 360 × 420 point viewport at 25% zoom. The whiteboard conta
 
 Update intervals measure the time between successful surface updates, including scheduling. They do not count distinct display refreshes. Surface time includes buffer and drawable waits. GPU timing samples the latest completed Metal command buffer and can lag the current submission. The Mac had concurrent development workloads. With layer display sync enabled, earlier runs measured 23.9–28.6 board updates/s. SwiftUI now paces Mac updates with layer display sync disabled. Frame pacing remains variable, and potential tearing needs visual assessment. No sustained frame-rate guarantee follows from these runs.
 
-The graph query cap is unchanged. Board previews still rebuild geometry during object moves. Stroke input uses sampled positions and fixed widths, with no Pencil pressure or tilt. The renderer uses screen-space native previews for active ink. Benchmark results do not establish a 60 or 120 FPS editing target.
+## Indexed drag and pressure measurements, 2026-12-27
+
+The updated runner requests 60 Hz with the same display area, warmup and sample counts. It exercises normalized synthetic pressure from zero through maximum, clamping, missing samples and invalid force ranges before rendering. Native ink and Doodle use the same per-segment width function. Pencil input uses coalesced UIKit samples. Finger and mouse strokes keep their selected width. Physical stylus behavior and tilt were not measured.
+
+At 100% the board moves two cards and a stroke, with updated connector endpoints and native SwiftUI detail tiles. The DAG cycles selection over the Rust-generated layout. This exercises the production R-tree, drag projection and Doodle submission code with simplified native cards. It excludes the photo picker, thumbnail decoding, real pointer delivery, typing, Rust relayout and database saves. BoardMotion reuses the committed index, includes moved IDs and their incident edges and keeps the original draw order. Only committing the drag invalidates the scene.
+
+| Device | Workload | Updates/s | Interval p50/p95 ms | Surface p95 ms | GPU p95 ms |
+|---|---|---:|---:|---:|---:|
+| M5 Pro 1 | Board 25% | 57.2 | 16.648 / 31.930 | 15.607 | 0.805 |
+| M5 Pro 1 | DAG 25% | 57.9 | 9.566 / 36.171 | 30.410 | 0.129 |
+| M5 Pro 1 | Board drag 100% | 51.2 | 14.379 / 44.345 | 16.353 | 0.331 |
+| M5 Pro 1 | DAG select 100% | 50.7 | 7.484 / 44.697 | 39.775 | 0.082 |
+| M5 Pro 2 | Board 25% | 51.9 | 16.641 / 44.171 | 38.355 | 0.242 |
+| M5 Pro 2 | DAG 25% | 57.8 | 16.658 / 32.894 | 17.940 | 0.539 |
+| M5 Pro 2 | Board drag 100% | 54.2 | 15.570 / 39.489 | 17.076 | 0.279 |
+| M5 Pro 2 | DAG select 100% | 49.5 | 16.647 / 47.130 | 40.467 | 0.101 |
+| iPhone 17 | Board 25% | 60.0 | 16.694 / 17.381 | 15.998 | 1.074 |
+| iPhone 17 | DAG 25% | 60.0 | 16.626 / 17.587 | 2.267 | 0.658 |
+| iPhone 17 | Board drag 100% | 60.0 | 16.645 / 17.539 | 1.198 | 0.199 |
+| iPhone 17 | DAG select 100% | 60.0 | 16.670 / 16.963 | 14.833 | 0.207 |
+
+The Mac now submits on a serial worker and retains only the latest pending frame. Its interval measures completion callbacks. Surface time sums preparation and submission including waits, excluding dispatch time. The iPhone submits inline. The Mac had concurrent builds with one-minute load averages above 300. Neither these runs nor the earlier uncapped measurements isolate the effect of the queue. The Mac missed the 16.7 ms budget repeatedly.
+
+The paired development test in HaruPlatform/Live.swift exercises a small board with a text card, a connected image and pressure-sensitive ink. Its independent timing sample covers 24 revision-checked saves after one warmup, with a final unmeasured restoration. It does not measure network round-trip latency.

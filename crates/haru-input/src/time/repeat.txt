@@ -1,0 +1,18 @@
+EVERY every|each|매|매번|毎|每|cada|tous les|toutes les|chaque|jeden|jede|jeder|jedes|alle|ogni|elke|iedere|каждый|каждую|каждое|каждые|по|كل|हर|mỗi|hàng|ทุก|her|setiap|tiap
+DAILY daily|every day|매일|날마다|毎日|每天|每日|todos los días|diariamente|todos os dias|tous les jours|quotidiennement|täglich|ogni giorno|quotidianamente|dagelijks|ежедневно|каждый день|يوميًا|يوميا|كل يوم|रोज़|रोज|प्रतिदिन|hằng ngày|hàng ngày|ทุกวัน|günlük|her gün|setiap hari|harian
+WEEKLY weekly|every week|매주|毎週|每周|每週|每星期|cada semana|semanalmente|toda semana|chaque semaine|hebdomadaire|wöchentlich|ogni settimana|settimanalmente|wekelijks|еженедельно|каждую неделю|أسبوعيًا|أسبوعيا|كل أسبوع|साप्ताहिक|हर सप्ताह|hàng tuần|mỗi tuần|ทุกสัปดาห์|haftalık|her hafta|setiap minggu|mingguan
+BIWEEKLY every other week|every two weeks|fortnightly|격주|隔週|每两周|每兩週|cada dos semanas|a cada duas semanas|toutes les deux semaines|alle zwei wochen|ogni due settimane|om de twee weken|раз в две недели|كل أسبوعين|हर दो सप्ताह|mỗi hai tuần|ทุกสองสัปดาห์|iki haftada bir|dua minggu sekali
+MONTHLY monthly|every month|of every month|매월|매달|毎月|每月|cada mes|mensualmente|mensalmente|todo mês|chaque mois|mensuellement|monatlich|jeden monat|ogni mese|mensilmente|maandelijks|ежемесячно|каждый месяц|شهريًا|شهريا|كل شهر|मासिक|हर महीने|hàng tháng|mỗi tháng|ทุกเดือน|her ay|aylık|setiap bulan|bulanan
+YEARLY yearly|annually|every year|매년|해마다|毎年|每年|cada año|anualmente|todo ano|chaque année|annuellement|jährlich|ogni anno|annualmente|jaarlijks|ежегодно|каждый год|سنويًا|سنويا|كل سنة|वार्षिक|हर साल|hàng năm|mỗi năm|ทุกปี|her yıl|yıllık|setiap tahun|tahunan
+WORK every weekday|weekdays|평일마다|평일|매주 평일|平日|毎平日|每个工作日|工作日|de lunes a viernes|días laborables|dias úteis|les jours ouvrés|werktags|giorni feriali|werkdagen|по будням|أيام العمل|हर कार्यदिवस|các ngày trong tuần|ทุกวันทำงาน|hafta içi|hari kerja
+WEEKEND every weekend|weekends|주말마다|매주 주말|毎週末|每个周末|每週末|cada fin de semana|fins de semana|tous les week-ends|am wochenende|ogni fine settimana|elk weekend|по выходным|كل عطلة نهاية أسبوع|हर सप्ताहांत|mỗi cuối tuần|ทุกสุดสัปดาห์|hafta sonu|setiap akhir pekan
+LAST last|the last|마지막|最終|最後の|最后一个|最後一個|último|última|dernier|dernière|letzten|letzter|ultimo|ultima|laatste|последний|последнюю|آخر|अंतिम|cuối cùng|สุดท้าย|son|terakhir
+UNTIL until|through|종료|終了|截至|hasta el|até o dia|jusqu'au|bis zum|fino al|tot|вплоть до|حتى|đến|จนถึง|sampai
+TIMES times|occurrences|회|번|回|次|veces|vezes|fois|mal|volte|keer|раз|مرات|बार|lần|ครั้ง|kez|kali
+EVERY a cada|toda|todo|todas as|todos os|tous|كل يوم من أيام|毎週の
+OTHER other
+MONTHLY jeden monat am|tous les mois|todos los meses|todos os meses|每个月|每個月
+COUNT for|por|pendant|für|per|共|총
+ON am|の|的|los|les|den
+EACH_SUFFIX 마다|ごと|ごとに
+COUNT durante

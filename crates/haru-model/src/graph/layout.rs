@@ -259,6 +259,25 @@ impl Shape {
             if path.len() < 2 || path.iter().any(|[x, y]| !x.is_finite() || !y.is_finite()) {
                 return Err("Invalid edge route");
             }
+            // Dagre intersects rays with the entire rectangle. A steep
+            // first or last segment can then cut through a sibling in
+            // the same rank. Keep the waypoints and attach inside the
+            // straight part of the facing card edge, clear of its corners.
+            let last = path.len() - 1;
+            for (i, (x, y)) in [(0, origins[a]), (last, origins[b])] {
+                let [px, py] = path[i];
+                path[i] = if self.vertical {
+                    [
+                        px.clamp(x + 12., x + self.w - 12.),
+                        if i == 0 { y + self.h } else { y },
+                    ]
+                } else {
+                    [
+                        if i == 0 { x + self.w } else { x },
+                        py.clamp(y + 12., y + self.h - 12.),
+                    ]
+                };
+            }
             paths.push(path);
         }
         Ok(Geometry {

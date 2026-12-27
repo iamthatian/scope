@@ -14,7 +14,7 @@ struct GraphSnapshot: Decodable, Sendable {
     let key, id, title, state: String
     let domain: Kind
     let revision: Int?
-    let x, y: CGFloat
+    var x, y: CGFloat
     var objectWidth, objectHeight, weight: CGFloat?
     var ink: [[CGFloat]]?
     var pigment: String?

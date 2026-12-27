@@ -6,6 +6,8 @@ struct GraphNavigator: View {
     case all = "All", order = "Order", ready = "Ready", critical = "Critical"
   }
   let graph: GraphSnapshot
+  var title = "Find in graph"
+  var accepts: (GraphSnapshot.Node) -> Bool = { _ in true }
   let select: (GraphSnapshot.Node) -> Void
   @GraphState private var query = ""
   @GraphState private var scope = Scope.all
@@ -21,8 +23,8 @@ struct GraphNavigator: View {
     }
     let lookup = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.key, $0) })
     return keys.compactMap { lookup[$0] }.filter {
-      query.isEmpty || $0.title.localizedStandardContains(query) ||
-      $0.state.localizedStandardContains(query) || $0.id.localizedStandardContains(query)
+      accepts($0) && (query.isEmpty || $0.title.localizedStandardContains(query) ||
+      $0.state.localizedStandardContains(query) || $0.id.localizedStandardContains(query))
     }
   }
 
@@ -58,7 +60,7 @@ struct GraphNavigator: View {
         }
         .overlay { if nodes.isEmpty { ContentUnavailableView("No matches", systemImage: "magnifyingglass") } }
       }
-      .navigationTitle("Find in graph")
+      .navigationTitle(title)
       .searchable(text: $query, prompt: "Title, status or ID")
       .toolbar { Button("Close") { dismiss() } }
     }

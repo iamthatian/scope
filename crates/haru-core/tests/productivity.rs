@@ -77,3 +77,28 @@ fn journal_metadata_replicates() {
     sync(&mut a, &mut b);
     assert_eq!(b.get(ID).unwrap()["tracking"], "habit");
 }
+#[test]
+fn import_is_atomic_and_replay_safe() {
+    let mut a = replica(Domain::Tasks);
+    let mut b = replica(Domain::Tasks);
+    let csv="Version:7\nTitle,Status,Folder Name,List Name,Tags,taskId,parentId,Start Date,Reminder,Repeat\nChild,0,Product,Haru,\"a,b\",c,p,,,\nParent,0,Product,Haru,b,p,,2026-12-27T10:00:00+0900,TRIGGER:-PT10M,RRULE:FREQ=DAILY;COUNT=5";
+    let mut q = json!({"action":"importTickTick","body":csv,"parseZone":"Asia/Seoul","now":1.0});
+    assert_eq!(run(&mut a, &q).unwrap()["name"], "2");
+    assert!(run(&mut a, &q).is_err());
+    let v = a.version().unwrap();
+    q["body"] = json!(csv.replace("p,,2026", "p,c,2026"));
+    assert!(run(&mut a, &q).is_err());
+    assert_eq!(a.version().unwrap(), v);
+    sync(&mut a, &mut b);
+    let rows = b.rows().unwrap();
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    let parent = rows.iter().find(|r| r["title"] == "Parent").unwrap();
+    let child = rows.iter().find(|r| r["title"] == "Child").unwrap();
+    assert_eq!(child["parentID"], parent["id"]);
+    assert_eq!(child["tagIDs"].as_array().unwrap().len(), 2);
+    assert_eq!(parent["recurrence"]["limit"], 5);
+    assert_eq!(
+        parent["planned"].as_i64().unwrap() - parent["reminder"].as_i64().unwrap(),
+        600
+    );
+}

@@ -7,6 +7,7 @@ enum Storage {
     let action: String
     var requestID: UUID?
     var parseZone: String?
+    var locale: String?
     var batch, prepend: Bool?
     var body, title, url, collectionID: String?
     var tagIDs: [String]?

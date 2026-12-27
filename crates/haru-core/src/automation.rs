@@ -320,6 +320,7 @@ fn apply(store: &mut Store, g: &Grant, command: &Command, mut v: Value, now: f64
             let plan = haru_input::task(
                 field(&v, "body")?,
                 field(&v, "zone")?,
+                v["locale"].as_str(),
                 &items,
                 &groups,
                 serde_json::from_value(v["dismissed"].clone())?,

@@ -4,7 +4,7 @@ struct CapturePlan: Decodable {
   let suggestion: Kind
   static func preview(_ text: String) throws -> Self? {
     let input = try JSONEncoder().encode([
-      "action": "capturePlan", "body": text, "zone": TimeZone.current.identifier,
+      "action": "capturePlan", "locale": Locale.current.identifier, "body": text, "zone": TimeZone.current.identifier,
     ])
     let reply = haruCommand(input: String(decoding: input, as: UTF8.self))
     return try JSONDecoder().decode(Storage.Reply<Self>.self, from: Data(reply.utf8)).rows?.first
@@ -54,6 +54,7 @@ struct CaptureDraft: Codable, Equatable, Identifiable {
     if !files.isEmpty { request.media = files }
     if kind == .tasks && append == nil && parse && batch != true && title.isEmpty {
       request.parseZone = TimeZone.current.identifier
+      request.locale = Locale.current.identifier
     }
     guard let row = try Storage.perform(request, as: T.self).rows?.first else {
       throw CocoaError(.fileWriteUnknown)

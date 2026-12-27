@@ -1,12 +1,21 @@
 #if DEBUG
   import SwiftUI
   import UIKit
+  import UserNotifications
 
   // Launched only with a disposable store by the Benchmark schemes.
   struct DeviceBenchmark: View {
     @ViewState private var report = "Preparing synthetic library…"
     @ViewState private var started = false
     @ViewState private var exercise: AppModel?
+    private func receipt(_ result: String) {
+      guard Storage.benchmarkRoot != nil,
+        let run = UUID(uuidString: ProcessInfo.processInfo.environment["HARU_DEVICE_RUN"] ?? "")
+      else { return }
+      let url = URL.cachesDirectory.appending(path: "haru-ux-" + run.uuidString + ".txt")
+      try? Data(result.utf8).write(to: url, options: .atomic)
+    }
+
     var body: some View {
       Group {
         if let exercise {
@@ -15,6 +24,7 @@
             #if HARU_ACCEPTANCE && targetEnvironment(simulator)
               Acceptance.finish(report)
             #endif
+            receipt(report)
             print(report)
             self.exercise = nil
           }
@@ -60,6 +70,7 @@
           #if HARU_ACCEPTANCE && targetEnvironment(simulator)
             Acceptance.finish("FAIL " + report)
           #endif
+          receipt("FAIL " + report)
           print(report)
         }
       }
@@ -108,6 +119,9 @@
       guard Storage.benchmarkRoot != nil, let id = w.selected,
         let text = await activeEditor(), let initial = w.item(id)
       else { return finish("FAIL editor focus") }
+      guard text.isEditable, text.accessibilityLabel == "Body", text.isSelectable,
+        text.bounds.height > 0, text.effectiveUserInterfaceLayoutDirection == .rightToLeft
+      else { return finish("FAIL accessible RTL body editor") }
       text.selectedRange = NSRange(location: 0, length: 0)
       for syllable in ["ㅎ", "하", "할", "하루"] {
         text.setMarkedText(
@@ -142,7 +156,45 @@
       guard let result = AppModel().item(id), !result.trashed, result.links == saved.links,
         result.body == saved.body, w.error == nil
       else { return finish("FAIL undo") }
-      finish("PASS mounted editor, marked text, selection, link and undo")
+      var proof = "PASS mounted editor, marked text, selection, link and undo"
+      proof += "\nVoiceOver running: \(UIAccessibility.isVoiceOverRunning)"
+      #if TASKS && !targetEnvironment(simulator)
+        if let id = UUID(uuidString: ProcessInfo.processInfo.environment["HARU_DEVICE_RUN"] ?? "") {
+          proof += "\n" + (await reminder(id))
+        }
+      #endif
+      finish(proof)
     }
+
+    #if TASKS && !targetEnvironment(simulator)
+    private func reminder(_ run: UUID) async -> String {
+      let center = UNUserNotificationCenter.current()
+      let settings = await center.notificationSettings()
+      guard [.authorized, .provisional].contains(settings.authorizationStatus) else {
+        return "SKIP reminder delivery (permission unavailable)"
+      }
+      let key = "haru-check-" + run.uuidString
+      defer {
+        center.removePendingNotificationRequests(withIdentifiers: [key])
+        center.removeDeliveredNotifications(withIdentifiers: [key])
+      }
+      let content = UNMutableNotificationContent()
+      content.title = "Haru Tasks reminder check"
+      do {
+        try await center.add(UNNotificationRequest(identifier: key, content: content,
+          trigger: UNTimeIntervalNotificationTrigger(timeInterval: 3, repeats: false)))
+        guard await center.pendingNotificationRequests().contains(where: { $0.identifier == key })
+        else { return "FAIL scheduling reminder" }
+        for _ in 0..<10 {
+          try await Task.sleep(for: .seconds(1))
+          if await center.deliveredNotifications().contains(where: { $0.request.identifier == key }) {
+            return "PASS scheduled and delivered reminder"
+          }
+        }
+        return "UNCONFIRMED reminder delivery after scheduling"
+      } catch { return "FAIL reminder: " + error.localizedDescription }
+    }
+    #endif
+
   }
 #endif

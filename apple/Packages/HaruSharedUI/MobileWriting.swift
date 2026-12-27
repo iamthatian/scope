@@ -322,7 +322,7 @@
           Button("Copy paragraph link", systemImage: "link") {
             guard row.revision > 0, !row.trashed,
               session.edit("linkBlock", label: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
-                copied: { UIPasteboard.general.string = row.ref.address + "#" + $0 }) else {
+                copied: { UIPasteboard.general.string = row.referenceText + "#" + $0 }) else {
               library.error = "Place the caret in one saved text paragraph and finish composing."
               return
             }

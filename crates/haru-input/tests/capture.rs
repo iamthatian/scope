@@ -40,7 +40,7 @@ fn safe_prose() {
         "literal \\#개발 \\!1",
         "Read `#개발 !high tomorrow`",
         "Review\n```\n!1 tomorrow\n```",
-        "Draft #unknown at 3pm",
+        "Draft #unknown at 25pm",
     ] {
         let p = plan(Tasks, json!({"body":body}));
         assert_eq!(p["title"], body);
@@ -242,11 +242,8 @@ fn local_clock_duration_and_reminder_are_distinct() {
 #[test]
 fn duration_false_positives() {
     for body in [
-        "읽기 45분 후",
         "Read 45 minutes ago",
-        "Read in 45 minutes",
         "회의 10분 전 알림",
-        "출발 3시 45분",
         "Run 45 m",
         "Read 0분",
         "Read 1441분",

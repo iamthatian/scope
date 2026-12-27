@@ -91,6 +91,9 @@
     @GraphState private var scale: CGFloat = 1
     @GestureState private var magnification: CGFloat = 1
     @GestureState private var move: (String, CGSize)?
+    @GraphState private var showMap = false
+    @GraphState private var findCard = false
+    @GraphState private var jump = 0
     @GraphState private var connecting: String?
     @GraphState private var conflict = false
 
@@ -115,6 +118,19 @@
         }
         .padding().navigationTitle("Whiteboard")
         .toolbar { Button("Done") { dismiss() } }
+        .sheet(isPresented: $findCard) {
+          if !privacy.locked, let cached {
+            GraphNavigator(graph: cached, title: "Find on board") { node in
+              mode = .pan
+              multiselect = false
+              connecting = nil
+              group = []
+              selected = node.key
+              scale = 1
+              jump += 1
+            }
+          }
+        }
         .sheet(item: $draft) { value in
           BoardEditor(value: value) { text in
             guard cards[value.id] == value.original else { return false }
@@ -132,7 +148,7 @@
         .alert("The board changed. Try again.", isPresented: $conflict) {}
       }
       .onChange(of: w.items, initial: true) {
-        cached = scene(preview: false)
+        cached = scene()
         group.formIntersection(cards.keys)
         if let key = selected, cards[key] == nil { selected = nil }
       }
@@ -236,7 +252,12 @@
         }
         Spacer()
         Button("Zoom out", systemImage: "minus.magnifyingglass") { scale = max(0.25, scale / 1.25) }
-        Button("\(Int(zoom * 100))%") { scale = 1 }.monospacedDigit()
+        Menu {
+          Button("Actual size") { scale = 1 }
+          Button("Find on board", systemImage: "magnifyingglass") { findCard = true }
+          Toggle("Minimap", isOn: $showMap)
+          Button("Zoom to selection") { scale = 1; jump += 1 }.disabled(selected == nil)
+        } label: { Text("\(Int(zoom * 100))%").monospacedDigit() }
         Button("Zoom in", systemImage: "plus.magnifyingglass") { scale = min(2, scale * 1.25) }
       }.labelStyle(.iconOnly).buttonStyle(.borderless)
     }
@@ -332,7 +353,7 @@
     private var board: some View {
       let needsRefresh =
         selected.map { key in cached?.nodes.contains(where: { $0.key == key }) != true } ?? false
-      let snapshot = move == nil && !needsRefresh ? (cached ?? scene()) : scene()
+      let snapshot = !needsRefresh ? (cached ?? scene()) : scene()
       return VStack {
         GraphViewport(
           graph: snapshot, selection: selected, focus: nil, zoom: zoom,
@@ -341,7 +362,8 @@
             choose($0)
             scale = 1
           },
-          boardMode: true, tool: input, selectionSet: group
+          boardMode: true, minimap: showMap, jump: jump, tool: input,
+          motion: move.map { motion(cards, $0.0, $0.1) }, selectionSet: group
         ) { node in
           tile(node)
         }
@@ -408,7 +430,13 @@
         guard var row = w.item(id), !privacy.locked, !row.trashed, let values = row.board else {
           return
         }
-        row.board = translated(values, key, event.translation)
+        let shift = motion(values, key, event.translation)
+        var moved = values
+        for k in shift.keys {
+          moved[k]?.x += shift.dx
+          moved[k]?.y += shift.dy
+        }
+        row.board = moved
         w.save(row)
       }
     }
@@ -474,11 +502,10 @@
       }
     }
 
-    private func translated(_ values: [String: BoardCard], _ key: String, _ delta: CGSize)
-      -> [String: BoardCard]
+    private func motion(_ values: [String: BoardCard], _ key: String, _ delta: CGSize)
+      -> BoardMotion
     {
       let keys = group.contains(key) ? group : [key]
-      var result = values
       var dx = delta.width / zoom
       var dy = delta.height / zoom
       for k in keys {
@@ -486,11 +513,7 @@
         dx = min(100000 - c.x, max(-c.x, dx))
         dy = min(100000 - c.y, max(-c.y, dy))
       }
-      for k in keys {
-        result[k]?.x += dx
-        result[k]?.y += dy
-      }
-      return result
+      return BoardMotion(keys: keys, dx: dx, dy: dy)
     }
 
     private func remove(_ keys: Set<String>) {
@@ -533,9 +556,8 @@
       w.save(row)
     }
 
-    private func scene(preview: Bool = true) -> GraphSnapshot {
-      var values = cards
-      if preview, let (key, delta) = move { values = translated(values, key, delta) }
+    private func scene() -> GraphSnapshot {
+      let values = cards
       var nodes = [GraphSnapshot.Node]()
       var edges = [GraphSnapshot.Edge]()
       var width: CGFloat = 1600
@@ -570,14 +592,7 @@
         width = max(width, card.x + 820)
         height = max(height, card.y + 754)
         guard let target = card.target, let end = values[target] else { continue }
-        let dx = end.x - card.x
-        let dy = end.y - card.y
-        let distance = max(abs(dx) / 110, abs(dy) / 77)
-        guard distance > 2 else { continue }
-        let points = [
-          [card.x + 110 + dx / distance, card.y + 77 + dy / distance],
-          [end.x + 110 - dx / distance, end.y + 77 - dy / distance],
-        ]
+        let points = BoardMotion.route(card.x,card.y,end.x,end.y)
         edges.append(
           .init(
             source: key, target: target, kind: "related", context: nil,

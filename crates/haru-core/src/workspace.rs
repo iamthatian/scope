@@ -333,7 +333,7 @@ pub(crate) fn pure(command: &Command, v: &Value) -> Option<Result<Value>> {
         Command::Decorations(q) => Ok(editor::decorations(&q.body)),
         Command::Input(q) => Domain::parse(field(v,"domain").unwrap_or(""))
             .and_then(|domain|haru_input::analyze(domain,q,chrono::Utc::now())),
-        Command::CapturePlan(q) => crate::capture::plan(&q.body, q.zone.as_deref().unwrap_or("UTC")),
+        Command::CapturePlan(q) => crate::capture::plan(&q.body, q.zone.as_deref().unwrap_or("UTC"), q.locale.as_deref()),
         Command::SpokenTasks(q) => Ok(json!(haru_model::productivity::extract(&q.body))),
         Command::FocusPhases(q) => haru_model::productivity::phases(q.start,q.minutes.into()).map(Value::Array),
         Command::Tracking(q) => haru_model::productivity::tracking(v["rows"].as_array()?.as_slice(),&q.today),

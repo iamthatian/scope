@@ -21,9 +21,25 @@
     private typealias SurfaceBase = UIView
   #endif
 
+  // The queue owns all submissions. An outstanding job retains the surface
+  // (and Doodle retains its layer) even when SwiftUI removes the view.
+  private final class Renderer: @unchecked Sendable {
+    let handle: OpaquePointer
+    let queue = DispatchQueue(label: "Haru.Doodle", qos: .userInteractive)
+    init?(_ layer: CAMetalLayer) {
+      guard let scene = haru_scene_create(Unmanaged.passUnretained(layer).toOpaque()) else { return nil }
+      handle = scene
+    }
+    deinit { haru_scene_destroy(handle) }
+  }
+
   private final class MetalCanvas: SurfaceBase {
     private let metal = CAMetalLayer()
-    private var scene: OpaquePointer?
+    private var scene: Renderer?
+    #if os(macOS)
+      private var submitting = false
+      private var pending = false
+    #endif
     private var boxes = [HaruBox]()
     private var segments = [HaruSegment]()
     private var previous: DoodleSurface?
@@ -32,13 +48,11 @@
     private var failed = false
     private var colors = (HaruColor(), HaruColor())
 
-    deinit { haru_scene_destroy(scene) }
+
 
     func update(_ input: DoodleSurface, environment: EnvironmentValues) {
       guard !failed else { return }
-      #if SCENE_BENCH
-        let started = CACurrentMediaTime()
-      #endif
+      let started = CACurrentMediaTime()
       if scene == nil {
         metal.isOpaque = false
         #if os(macOS)
@@ -48,14 +62,14 @@
           isOpaque = false
           layer.addSublayer(metal)
         #endif
-        scene = haru_scene_create(Unmanaged.passUnretained(metal).toOpaque())
+        scene = Renderer(metal)
       }
       // Coordinates stay in world space. Only rebuild buffers when the visible
       // objects change, including pans between equal-sized sets.
       let changed = previous?.id != input.id || previous?.overview != input.overview
         || previous?.selection != input.selection
       let cardsChanged = changed || (input.overview &&
-        previous?.visible.elementsEqual(input.visible, by: { $0.key == $1.key }) != true)
+        previous?.visible.elementsEqual(input.visible, by: { $0.key == $1.key && $0.x == $1.x && $0.y == $1.y }) != true)
       if cardsChanged || previous?.highlight != input.highlight
         || previous?.edges != input.edges || scheme != environment.colorScheme {
         scheme = environment.colorScheme
@@ -114,14 +128,7 @@
         HaruColor(input.tint, in: environment),
         HaruColor(.secondary.opacity(input.selection == nil ? 0.6 : 0.32), in: environment)
       )
-      render()
-      #if SCENE_BENCH
-        if let scene, !failed, lastSize != .zero {
-          SceneSamples.shared.record(
-            id: input.id, cpu: CACurrentMediaTime() - started,
-            gpu: haru_scene_gpu_ns(scene), count: 1)
-        }
-      #endif
+      render(preparation: CACurrentMediaTime() - started)
     }
 
     #if os(macOS)
@@ -136,26 +143,61 @@
       }
     #endif
 
-    private func render() {
+    private func render(preparation: Double = 0) {
       guard !failed, let input = previous, bounds.width > 0, bounds.height > 0 else { return }
+      guard let scene else { fail(input); return }
+      #if os(macOS)
+        // Never queue a backlog of stale camera positions behind nextDrawable.
+        if submitting { pending = true; pendingPreparation = preparation; return }
+        submitting = true
+      #endif
       lastSize = bounds.size
       if metal.frame != bounds || metal.contentsScale != input.scale {
         CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      metal.frame = bounds
-      metal.contentsScale = input.scale
+        CATransaction.setDisableActions(true)
+        metal.frame = bounds
+        metal.contentsScale = input.scale
         CATransaction.commit()
       }
-      guard let scene,
-        haru_scene_draw(
-          scene, bounds.width, bounds.height, input.scale,
-          Float(input.origin.x), Float(input.origin.y), Float(input.zoom), colors.0, colors.1,
+      let size = lastSize, origin = input.origin, zoom = input.zoom, scale = input.scale
+      let id = input.id
+      let draw: @Sendable () -> Bool = { [segments, boxes, colors] in
+        haru_scene_draw(scene.handle, size.width, size.height, scale,
+          Float(origin.x), Float(origin.y), Float(zoom), colors.0, colors.1,
           segments, segments.count, boxes, boxes.count)
-      else {
-        failed = true
-        DispatchQueue.main.async { input.fallback() }
-        return
       }
+      #if os(macOS)
+        scene.queue.async { [weak self] in
+          let start = CACurrentMediaTime()
+          let ok = draw()
+          let elapsed = CACurrentMediaTime() - start
+          DispatchQueue.main.async { [weak self] in
+            guard let self, let latest = self.previous else { return }
+            self.submitting = false
+            guard ok else { self.fail(latest); return }
+            #if SCENE_BENCH
+              SceneSamples.shared.record(id: id, cpu: preparation + elapsed,
+                gpu: haru_scene_gpu_ns(scene.handle), count: 1)
+            #endif
+            if self.pending {
+              self.pending = false
+              self.render(preparation: self.pendingPreparation)
+            }
+          }
+        }
+      #else
+        let start = CACurrentMediaTime()
+        guard draw() else { fail(input); return }
+        #if SCENE_BENCH
+          SceneSamples.shared.record(id: id, cpu: preparation + CACurrentMediaTime() - start,
+            gpu: haru_scene_gpu_ns(scene.handle), count: 1)
+        #endif
+      #endif
+    }
+    private var pendingPreparation = 0.0
+    private func fail(_ input: DoodleSurface) {
+      failed = true
+      DispatchQueue.main.async { input.fallback() }
     }
   }
 

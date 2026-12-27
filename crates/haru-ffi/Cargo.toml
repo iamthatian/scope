@@ -7,6 +7,7 @@ edition.workspace = true
 crate-type = ["staticlib", "cdylib"]
 
 [features]
+search-bench = ["haru-core/search-bench"]
 bindgen = ["uniffi/cli"]
 
 [[bin]]

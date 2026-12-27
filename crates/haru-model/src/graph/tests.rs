@@ -207,7 +207,14 @@ fn dagre_routes_follow_card_boundaries_in_both_orientations() {
             } else {
                 a.x + g.card_width < b.x
             });
-            for (n, [x, y]) in [(a, edge.points[0]), (b, *edge.points.last().unwrap())] {
+            let start = edge.points[0];
+            let end = *edge.points.last().unwrap();
+            if vertical {
+                assert_eq!((start[1], end[1]), (a.y + g.card_height, b.y));
+            } else {
+                assert_eq!((start[0], end[0]), (a.x + g.card_width, b.x));
+            }
+            for (n, [x, y]) in [(a, start), (b, end)] {
                 let dx = ((x - n.x) / g.card_width - 0.5).abs();
                 let dy = ((y - n.y) / g.card_height - 0.5).abs();
                 assert!((dx.max(dy) - 0.5).abs() < 1e-6, "{edge:?}");
@@ -297,9 +304,9 @@ fn pinned_notes_join_the_backlink_graph_and_unpin_removes_edge() {
     let query = json!({"projection":"backlinks","focus":"b","direction":"incoming"});
     let g = run(Domain::Notes, &rows, query.clone());
     assert_eq!(g.edges.len(), 1);
-    assert_eq!(g.edges[0].source,"Notes/a");
-    assert_eq!(g.edges[0].target,"Notes/b");
-    assert_eq!(g.edges[0].context.as_deref(),Some("Pinned on whiteboard"));
+    assert_eq!(g.edges[0].source, "Notes/a");
+    assert_eq!(g.edges[0].target, "Notes/b");
+    assert_eq!(g.edges[0].context.as_deref(), Some("Pinned on whiteboard"));
     rows[0]["board"] = json!({});
     assert!(run(Domain::Notes, &rows, query).edges.is_empty());
 }

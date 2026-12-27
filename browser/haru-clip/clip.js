@@ -1,4 +1,4 @@
-import {article, markdown} from "./article.mjs";
+import {article, markdown, taskURL} from "./article.mjs";
 const field = id => document.getElementById(id);
 const api = globalThis.browser ?? globalThis.chrome;
 try {
@@ -23,15 +23,7 @@ field("save").onclick = () => {
   } catch (error) {field("message").textContent = error.message;}
 };
 field("task").onclick = () => {
-  const params = new URLSearchParams({
-    title: field("title").value.trim(),
-    source: field("source").value.trim(),
-    text: field("text").value.trim()
-  });
-  const url = "haru-tasks://clip?" + params;
-  if (!params.get("title") || !/^https?:\/\//i.test(params.get("source")) || url.length > 32768) {
-    field("message").textContent = "Use a title, a web link and a short selection. Save longer articles as Markdown.";
-    return;
-  }
-  location.href = url;
+  try {
+    location.href = taskURL({title:field("title").value, text:field("text").value, source:field("source").value});
+  } catch (error) { field("message").textContent = error.message; }
 };

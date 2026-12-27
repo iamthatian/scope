@@ -337,8 +337,8 @@ commands! {
     RestoreVersion "restoreVersion" ALL Destructive false "Restore title and body as a new revision." {id:String,revision:i64,version:i64}
     Markdown "markdown" ALL Read false "Export selected revisions as Markdown pages with media." {targets:Vec<Target>}
     CaptureDraft "captureDraft" PRIVATE Internal false "Local capture queue" {command:String,name:String,id:Option<String>,revision:Option<i64>,data:Option<String>}
-    CapturePlan "capturePlan" ALL Read true "Suggest a destination locally without changing text" {body:String,zone:Option<String>}
-    QuickAdd "quickAdd" ALL Write false "Create or append once with a stable request UUID and optional source and files. For a single new task pass parseZone (IANA) to interpret the first line." {requestID:String,body:String,parseZone:Option<String>,batch:Option<bool>,prepend:Option<bool>,title:Option<String>,url:Option<String>,id:Option<String>,revision:Option<i64>,media:Option<Media>,priority:Option<u8>,planned:Option<f64>,tagIDs:Option<Vec<String>>,collectionID:Option<String>}
+    CapturePlan "capturePlan" ALL Read true "Suggest a destination locally without changing text" {locale:Option<String>,body:String,zone:Option<String>}
+    QuickAdd "quickAdd" ALL Write false "Create or append once with a stable request UUID and optional source and files. For a single new task pass parseZone (IANA) to interpret the first line." {locale:Option<String>,requestID:String,body:String,parseZone:Option<String>,batch:Option<bool>,prepend:Option<bool>,title:Option<String>,url:Option<String>,id:Option<String>,revision:Option<i64>,media:Option<Media>,priority:Option<u8>,planned:Option<f64>,tagIDs:Option<Vec<String>>,collectionID:Option<String>}
     Capture "capture" ALL Write false "Import text, HTML or third-party sources. data is a JSON array encoded as a string." {data:String,names:Option<Vec<String>>,media:Option<Media>,id:Option<String>,revision:Option<i64>}
     ExportGroups "exportGroups" ALL Read false "Export selected items' organizational ancestors." {names:Vec<String>}
     ExportFiles "exportFiles" ALL Read false "Export files referenced by Markdown bodies." {bodies:Vec<String>}
@@ -371,9 +371,9 @@ commands! {
     Statistics "statistics" ALL Read true "Count writing statistics." {body:String}
     EditText "editText" ALL Read true "Apply an editor command to supplied text, using UTF-16 offsets." {body:String,command:String,location:u32,length:Option<u32>,label:Option<String>,target:Option<String>}
     Decorations "decorations" ALL Read true "Parse inline markup." {body:String}
-    Input "input" ALL Read true "Preview text with UTF-16 caret and optional candidates. No writes. Zone is an IANA name." {body:String,surface:input::Surface,caret:Option<u32>,marked:Option<bool>,zone:Option<String>,candidates:Option<Vec<input::Candidate>>,dismissed:Option<Vec<u32>>}
-    CapturePreview "capturePreview" T Read false "Resolve a task against local projects and tags without writing. Pass an IANA time zone." {body:String,zone:String,dismissed:Option<Vec<u32>>}
-    CaptureTask "captureTask" T Write false "Capture a single task with recognized metadata. Preview first. Dismiss by UTF-16 start offset." {body:String,zone:String,dismissed:Option<Vec<u32>>}
+    Input "input" ALL Read true "Preview text with UTF-16 caret and optional candidates. No writes. Zone is an IANA name." {locale:Option<String>,body:String,surface:input::Surface,caret:Option<u32>,marked:Option<bool>,zone:Option<String>,candidates:Option<Vec<input::Candidate>>,dismissed:Option<Vec<u32>>}
+    CapturePreview "capturePreview" T Read false "Resolve a task against local projects and tags without writing. Pass an IANA time zone." {locale:Option<String>,body:String,zone:String,dismissed:Option<Vec<u32>>}
+    CaptureTask "captureTask" T Write false "Capture a single task with recognized metadata. Preview first. Dismiss by UTF-16 start offset." {locale:Option<String>,body:String,zone:String,dismissed:Option<Vec<u32>>}
     SpokenTasks "spokenTasks" T Read true "Split spoken actions for review." {body:String}
     FocusPhases "focusPhases" T Read true "Plan four focus intervals and breaks." {start:f64,minutes:u32}
     Tracking "tracking" ALL Read true "Review supplied check-ins and milestones on a local calendar day." {rows:Vec<Map>,today:String}

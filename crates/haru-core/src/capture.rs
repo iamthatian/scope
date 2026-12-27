@@ -2,9 +2,9 @@ use haru_model::Result;
 use serde_json::{json, Value};
 
 /// Ranking only. Never send the original text to another domain or mutate it.
-pub fn plan(body: &str, zone: &str) -> Result<Value> {
+pub fn plan(body: &str, zone: &str, locale: Option<&str>) -> Result<Value> {
     let line = body.lines().next().unwrap_or("").trim();
-    let parsed = haru_input::task(line, zone, &[], &[], None, chrono::Utc::now())?;
+    let parsed = haru_input::task(line, zone, locale, &[], &[], None, chrono::Utc::now())?;
     let action = parsed["spans"]
         .as_array()
         .is_some_and(|spans| !spans.is_empty())

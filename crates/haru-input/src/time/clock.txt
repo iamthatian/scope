@@ -1,0 +1,17 @@
+AT at|@time|에|에요|に|a las|a la|às|à|aos|um|alle ore|ore|om|الساعة|في الساعة|lúc|vào lúc|เวลา|saat|pukul|jam
+AM 오전|午前|上午|早上|a.m.|a.m|de la mañana|da manhã|du matin|vormittags|di mattina|'s ochtends|утра|صباحًا|صباحا|ص|सुबह|sáng|ตอนเช้า|sabah|pagi
+PM 오후|午後|下午|晚上|p.m.|p.m|pm|de la tarde|de la noche|da tarde|da noite|de l'après-midi|du soir|nachmittags|abends|di sera|del pomeriggio|'s middags|'s avonds|вечера|дня|مساءً|مساء|م|शाम|दोपहर|chiều|tối|ตอนเย็น|บ่าย|öğleden sonra|akşam|sore|malam|siang
+NOON noon|midday|정오|낮 12시|正午|中午|mediodía|meio-dia|midi|mittag|mezzogiorno|middag|полдень|الظهر|दोपहर बारह बजे|buổi trưa|trưa|เที่ยง|öğlen|tengah hari
+MIDNIGHT midnight|자정|深夜零時|午夜|medianoche|meia-noite|minuit|mitternacht|mezzanotte|middernacht|полночь|منتصف الليل|मध्यरात्रि|nửa đêm|เที่ยงคืน|gece yarısı|tengah malam
+MORNING morning|this morning|아침|朝|早晨|pela manhã|matin|am morgen|mattina|ochtend|утром|الصباح|buổi sáng|เช้า|ตอนเช้า
+EVENING evening|tonight|저녁|오늘밤|今夜|今晚|esta noche|hoje à noite|soir|ce soir|abend|heute abend|sera|vanavond|вечером|المساء|रात|buổi tối|คืนนี้|bu akşam|malam ini
+CLOCK 시|時|時に|点|點|นาฬิกา|น.|น|baje|बजे|giờ|uhr|uur
+HALF 반|半|半に|ครึ่ง
+REMIND remind me|remind|reminder|alert|알림|알려줘|알려 줘|미리 알림|通知|リマインド|知らせて|提醒我|提醒|recuérdame|recordarme|recordatorio|avísame|lembre-me|me lembre|lembrete|avisar|rappelle-moi|rappel|me rappeler|erinnere mich|erinnerung|benachrichtige mich|ricordami|promemoria|herinner me|herinnering|напомни мне|напомни|напомнить|напоминание|ذكرني|ذكّرني|تذكير|मुझे याद दिलाना|याद दिलाना|याद दिलाओ|रिमाइंडर|nhắc tôi|nhắc|เตือนฉัน|แจ้งเตือน|เตือน|hatırlat|hatırlatıcı|ingatkan saya|ingatkan|pengingat
+BEFORE before|early|beforehand|in advance|전|전에|前|前に|提前|之前|antes|antes de|avant|à l'avance|vorher|davor|prima|van tevoren|eerder|заранее|до начала|قبل|पहले|पहले से|trước|ก่อน|ล่วงหน้า|önce|önceden|sebelumnya|sebelum
+LEAD за|vor|قبل بـ|قبل ب|trước khi|提前
+POST に|에|에요|बजे|ko|को|น.|นาฬิกา|uhr
+AT a|alle|às|de la|وقت|giờ lúc
+AM a.m.|صباحاً|午前中
+PM مساءً|مساءً|مساءا|مساءً
+동안 동안

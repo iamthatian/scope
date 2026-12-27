@@ -142,18 +142,10 @@ private struct Detail: View {
     let y = detail ? first.y - 20 : 18
     let origin = CGPoint(x:-x,y:-y)
     let rect = CGRect(x:x/z,y:y/z,width:360/z,height:420/z).insetBy(dx:-220/z,dy:-150/z)
-    let nodes = indices[i].nodes.query(rect).map { scene.nodes[$0] }
-    let edges = indices[i].edges.query(rect).map { scene.edges[$0] }
-    let key = detail ? nodes[Int(t*4)%max(1,nodes.count)].key : nil
-    let shift = detail && i == 0 ? CGFloat(40*sin(t*3)) : 0
-    let moved = Set(["c0","c50","s0"])
-    let lines = edges.map { e in
-      guard shift != 0 && moved.contains(e.source) else { return e }
-      var points = e.points
-      points[0][0] += shift
-      return GraphSnapshot.Edge(source:e.source,target:e.target,kind:e.kind,context:e.context,
-                                blocking:e.blocking,points:points)
-    }
+    let moved: Set<String> = ["c0","c50","s0"]
+    let motion = detail && i == 0 ? BoardMotion(keys:moved,dx:40*sin(t*3),dy:0) : nil
+    let (nodes,lines) = indices[i].visible(scene,in:rect,motion:motion)
+    let key = detail && !nodes.isEmpty ? nodes[Int(t*4)%nodes.count].key : nil
     return ZStack(alignment:.topLeading) {
       DoodleSurface(graph:scene,visible:nodes,edges:lines,selectedKeys:[],overview:!detail,
         selection:key,highlight:[:],tint:i == 0 ? .blue : .green,origin:origin,zoom:z,
@@ -164,7 +156,7 @@ private struct Detail: View {
           let moving = moved.contains(node.key)
           Detail(node:node,active:moving || node.key == key)
             .frame(width:box.width,height:box.height)
-            .position(x:box.midX-x+(moving ? shift : 0),y:box.midY-y)
+            .position(x:box.midX-x,y:box.midY-y)
         }
       }
     }

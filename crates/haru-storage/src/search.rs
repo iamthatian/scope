@@ -4,6 +4,15 @@ use haru_model::writing::normalize;
 use haru_model::Result;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::Value;
+// Keep one ranked window per connection. No document text or excerpts are
+// retained. A write through this handle or any other handle invalidates it.
+pub(crate) struct Ranking {
+    changes: (u64, i64),
+    filter: Value,
+    ids: Vec<String>,
+    offset: u64,
+}
+
 pub(crate) fn build(tx: &Transaction, table: &str) -> Result<()> {
     tx.execute_batch("CREATE TABLE search_ids(n INTEGER PRIMARY KEY,id TEXT UNIQUE NOT NULL); CREATE VIRTUAL TABLE search_text USING fts5(title,body,tokenize='trigram case_sensitive 1');")?;
     let mut q = tx.prepare(&format!("SELECT data FROM {table}"))?;
@@ -173,7 +182,7 @@ impl Store {
         {
             return Err("Search changed. Refresh your results.".into());
         }
-        let mut ids = self.select_matches(filter, Some((size + 1, offset)))?;
+        let mut ids = self.ranked_window(filter, size + 1, offset)?;
         let more = ids.len() > size as usize;
         ids.truncate(size as usize);
         let query = filter["text"].as_str().unwrap_or_default();
@@ -214,6 +223,51 @@ impl Store {
         Ok(serde_json::json!({"rows":ids,"version":version,"hasMore":more,"snippets":snippets}))
     }
 
+    fn ranked_window(&self, filter: &Value, size: u64, offset: u64) -> Result<Vec<String>> {
+        let mut criteria = filter.clone();
+        let fields = criteria.as_object_mut().ok_or("Invalid filter")?;
+        for key in ["pageOffset", "pageSize", "pageVersion"] {
+            fields.remove(key);
+        }
+        let stamp = || -> Result<(u64, i64)> {
+            Ok((
+                self.db.total_changes(),
+                self.db
+                    .query_row("PRAGMA data_version", [], |row| row.get(0))?,
+            ))
+        };
+        let changes = stamp()?;
+        const WINDOW: u64 = 1024;
+        if let Some(cache) = self.ranked.borrow().as_ref() {
+            if cache.changes == changes && cache.filter == criteria && offset >= cache.offset {
+                let start = (offset - cache.offset) as usize;
+                if start.saturating_add(size as usize) <= cache.ids.len()
+                    || cache.ids.len() < WINDOW as usize
+                {
+                    return Ok(cache
+                        .ids
+                        .iter()
+                        .skip(start)
+                        .take(size as usize)
+                        .cloned()
+                        .collect());
+                }
+            }
+        }
+        let ids = self.select_matches(&criteria, Some((WINDOW, offset)))?;
+        if stamp()? != changes {
+            return Err("Search changed. Refresh your results.".into());
+        }
+        let page = ids.iter().take(size as usize).cloned().collect();
+        *self.ranked.borrow_mut() = Some(Ranking {
+            changes,
+            filter: criteria,
+            ids,
+            offset,
+        });
+        Ok(page)
+    }
+
     fn select_matches(&self, filter: &Value, page: Option<(u64, u64)>) -> Result<Vec<String>> {
         use haru_model::Domain;
         haru_model::filters::validate(self.domain, filter)?;
@@ -223,14 +277,13 @@ impl Store {
         let title_only = filter["titleOnly"] == true;
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         let mut sources = Vec::new();
-        let mut streams = Vec::new();
+
         if query.is_empty() {
             sources.push("SELECT n,0 FROM search_ids");
         } else {
             if query.chars().count() >= 3 && !query.contains('\0') {
                 let scope = if title_only { "title : " } else { "" };
                 args.push(format!(r#"{scope}"{}""#, query.replace('"', r#""""#)).into());
-                streams.push("SELECT rowid AS n FROM search_text WHERE search_text MATCH ?");
                 sources.push("SELECT rowid, -1 + rank FROM search_text WHERE search_text MATCH ? AND rank MATCH 'bm25(6.0,1.0)'");
             } else if phrase.is_some() || !haru_search::short_cjk(&query) {
                 args.push(query.clone().into());
@@ -254,7 +307,6 @@ impl Store {
                     }
                     .into(),
                 );
-                streams.push("SELECT rowid AS n FROM search_terms WHERE search_terms MATCH ?");
                 sources.push("SELECT rowid,rank FROM search_terms WHERE search_terms MATCH ? AND rank MATCH 'bm25(6.0,1.0)'");
             }
         }
@@ -307,27 +359,6 @@ impl Store {
             args.push(format!("$.{}", haru_model::organization::primary(self.domain)).into());
             args.push(id.to_owned().into());
         }
-        // A merge of rowid-ordered FTS streams can stop at the page boundary.
-        // Above 2048 unique candidates, avoid computing BM25 for the whole corpus.
-        if let Some((size, offset)) = page.filter(|_| {
-            conditions.len() == 1 && sources.len() == streams.len() && !streams.is_empty()
-        }) {
-            let sql = format!("{} ORDER BY n DESC", streams.join(" UNION "));
-            let broad = self.db.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM ({sql} LIMIT 1 OFFSET 2048))"),
-                rusqlite::params_from_iter(&args),
-                |r| r.get::<_, bool>(0),
-            )?;
-            if broad {
-                args.push((size as i64).into());
-                args.push((offset as i64).into());
-                let mut stmt=self.db.prepare(&format!("WITH windowed AS MATERIALIZED ({sql} LIMIT ? OFFSET ?) SELECT d.id FROM windowed w JOIN search_ids d ON d.n=w.n ORDER BY w.n DESC"))?;
-                let rows = stmt
-                    .query_map(rusqlite::params_from_iter(args), |r| r.get(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                return Ok(rows);
-            }
-        }
         let join = if conditions.len() > 1 {
             format!("JOIN {} e ON e.id=d.id", self.table)
         } else {
@@ -345,12 +376,26 @@ impl Store {
         } else {
             ""
         };
+        // Every source emits at most one score per rowid. A row beyond K
+        // within its best source already has K distinct rows ahead of it
+        // globally. Prune before joining IDs, but never before SQL filters.
+        let candidates = match page {
+            Some((size, offset)) if conditions.len() == 1 => {
+                let k = offset.saturating_add(size).min(i64::MAX as u64);
+                sources
+                    .iter()
+                    .map(|source| format!("SELECT * FROM ({source} ORDER BY 2,1 LIMIT {k})"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ")
+            }
+            _ => sources.join(" UNION ALL "),
+        };
         let mut statement = self.db.prepare(&format!(
             "WITH candidates(n,score) AS ({})
              SELECT d.id FROM candidates c JOIN search_ids d ON d.n=c.n
              {text_join} {join}
              WHERE {} GROUP BY d.n ORDER BY min(c.score),d.n {limit}",
-            sources.join(" UNION ALL "),
+            candidates,
             conditions.join(" AND ")
         ))?;
         let ids = statement
@@ -447,55 +492,82 @@ fn benchmark(mut output: impl FnMut(String)) -> Result<()> {
     use haru_model::Domain;
     use serde_json::json;
     use std::time::Instant;
-    let mut store = Store::open(":memory:", Domain::Notes)?;
-    let count: usize = std::env::var("HARU_SEARCH_ROWS")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(100_000);
-    let started = Instant::now();
-    let tx = store.db.transaction()?;
-    for i in 0..count {
-        let topic = if i % 100 == 0 {
-            "서울 대학교 Café 카페 カタカナ"
-        } else {
-            "부산 기록 東京 archive"
-        };
-        let row = json!({"id":i.to_string(),"title":format!("Note {i}"),"body":format!("{topic} meeting {i}")});
-        tx.prepare_cached("INSERT INTO notes(id,revision,data) VALUES(?,1,?)")?
-            .execute(params![i.to_string(), row.to_string()])?;
-        update(&tx, &row)?;
-    }
-    tx.commit()?;
-    let bytes: i64 = store.db.query_row(
-        "SELECT page_count*page_size FROM pragma_page_count,pragma_page_size",
-        [],
-        |r| r.get(0),
-    )?;
-    output(format!(
-        "{count} rows, {bytes} SQLite bytes, build {:?}",
-        started.elapsed()
-    ));
-    for q in ["서울", "ㅅㅇㄷ", "cafe", "かた", "meeting"] {
-        let size = store.search(q)?.len();
-        assert_eq!(
-            size,
-            if q == "meeting" {
+    for domain in [Domain::Notes, Domain::Tasks, Domain::Journal] {
+        let path = std::env::temp_dir().join(format!("haru-search-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path)?;
+        let file = path.join("library.sqlite");
+        let file = file.to_str().ok_or("Invalid benchmark directory")?;
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        let mut store = Store::open_encrypted(file, domain, &key)?;
+        let table = store.table;
+        output(format!("{} SQLCipher", domain.name()));
+        let count: usize = std::env::var("HARU_SEARCH_ROWS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(100_000);
+        let started = Instant::now();
+        let tx = store.db.transaction()?;
+        let insert = format!("INSERT INTO {table}(id,revision,data) VALUES(?,1,?)");
+        for i in 0..count {
+            let topic = if i % 100 == 0 {
+                "서울 대학교 Café 카페 カタカナ"
+            } else {
+                "부산 기록 東京 archive"
+            };
+            let row = json!({"id":i.to_string(),"title":if domain==Domain::Journal {String::new()}else{format!("Item {i}")},"body":format!("{topic} meeting {i}")});
+            tx.prepare_cached(&insert)?
+                .execute(params![i.to_string(), row.to_string()])?;
+            update(&tx, &row)?;
+        }
+        tx.commit()?;
+        let bytes: i64 = store.db.query_row(
+            "SELECT page_count*page_size FROM pragma_page_count,pragma_page_size",
+            [],
+            |r| r.get(0),
+        )?;
+        output(format!(
+            "{count} rows, {bytes} SQLite bytes, build {:?}",
+            started.elapsed()
+        ));
+        drop(store);
+        use std::io::Read;
+        let mut header = [0; 16];
+        std::fs::File::open(file)?.read_exact(&mut header)?;
+        assert_ne!(&header, b"SQLite format 3\0");
+        let store = Store::open_encrypted(file, domain, &key)?;
+        assert!(store.accepts_key(Some(&key)));
+        for q in ["서울", "ㅅㅇㄷ", "cafe", "かた", "meeting"] {
+            let size = if q == "meeting" {
                 count
             } else {
                 count.div_ceil(100)
+            };
+            let mut times = Vec::new();
+            let filter = json!({"text":q,"pageSize":50});
+            let cold = Instant::now();
+            let first = store.search_page(&filter)?;
+            let cold = cold.elapsed();
+            assert_eq!(first["hasMore"], size > 50);
+            for _ in 0..20 {
+                let start = Instant::now();
+                let page = store.search_page(&filter)?;
+                assert_eq!(page["rows"].as_array().unwrap().len(), size.min(50));
+                assert_eq!(page["snippets"].as_object().unwrap().len(), size.min(50));
+                times.push(start.elapsed());
             }
-        );
-        let mut times = Vec::new();
-        let filter = json!({"text":q,"pageSize":50});
-        for _ in 0..20 {
-            let start = Instant::now();
-            let page = store.search_page(&filter)?;
-            assert_eq!(page["rows"].as_array().unwrap().len(), size.min(50));
-            assert_eq!(page["snippets"].as_object().unwrap().len(), size.min(50));
-            times.push(start.elapsed());
+            times.sort();
+            output(format!(
+                "{q} hits={size} page=50 first={cold:?} warm_p95={:?}",
+                times[18]
+            ));
+            let expected = store.search(q)?;
+            assert_eq!(expected.len(), size);
+            assert_eq!(first["rows"], json!(&expected[..size.min(50)]));
         }
-        times.sort();
-        output(format!("{q} hits={size} page=50 p95={:?}", times[18]));
+        drop(store);
+        std::fs::remove_dir_all(path)?;
     }
     Ok(())
 }
@@ -566,8 +638,25 @@ mod advanced_search {
         )?;
         tx.commit()?;
         let q = json!({"text":"meeting"});
-        assert_eq!(store.select_matches(&q, Some((2, 0)))?, ["2100", "2099"]);
-        assert_eq!(store.select_matches(&q, Some((50, 2098)))?, ["2", "1"]);
+
+        assert_eq!(store.ranked_window(&q, 2, 0)?, ["1", "2"]);
+        let tx = store.db.transaction()?;
+        update(
+            &tx,
+            &json!({"id":"2057","title":"meeting","body":"meeting"}),
+        )?;
+        tx.commit()?;
+        let reference = store.filtered(&q)?;
+        assert_eq!(reference[0], "2057");
+        let mut actual = Vec::new();
+        for offset in (0..2100).step_by(50) {
+            actual.extend(store.ranked_window(&q, 50, offset as u64)?)
+        }
+        assert_eq!(actual, reference);
+        assert_eq!(
+            store.ranked_window(&json!({"text":"meeting","titleOnly":true}), 50, 0)?,
+            ["2057"]
+        );
         Ok(())
     }
 

@@ -414,6 +414,7 @@ pub fn analyze(
             &words,
             now,
             q.zone.as_deref().unwrap_or("UTC"),
+            q.locale.as_deref(),
             search,
             &mut fields,
             &mut edits,
@@ -483,6 +484,7 @@ pub fn analyze(
 pub fn task(
     body: &str,
     zone: &str,
+    locale: Option<&str>,
     items: &[Value],
     groups: &[Value],
     dismissed: Option<Vec<u32>>,
@@ -531,6 +533,7 @@ pub fn task(
     let q = Input {
         body: body.into(),
         zone: Some(zone.into()),
+        locale: locale.map(str::to_owned),
         surface: Surface::Capture,
         caret: None,
         marked: None,

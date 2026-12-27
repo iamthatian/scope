@@ -16,7 +16,9 @@ struct WatchTask: Identifiable, Codable {
     WCSession.default.delegate = self
     WCSession.default.activate()
   }
-  nonisolated func session(_ session: WCSession, activationDidCompleteWith state: WCSessionActivationState, error: Error?) {
+  nonisolated func session(
+    _ session: WCSession, activationDidCompleteWith state: WCSessionActivationState, error: Error?
+  ) {
     Task { @MainActor in self.send() }
   }
   nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
@@ -30,25 +32,31 @@ struct WatchTask: Identifiable, Codable {
       return
     }
     busy = true
-    var message: [String:Any] = ["action":action]
-    if let row { message["id"] = row.id.uuidString; message["revision"] = row.revision }
+    var message: [String: Any] = ["action": action]
+    if let row {
+      message["id"] = row.id.uuidString
+      message["revision"] = row.revision
+    }
     if action == "add" { message["title"] = text }
-    WCSession.default.sendMessage(message, replyHandler: { reply in
-      let issue = reply["error"] as? String
-      let data = reply["rows"] as? Data ?? Data()
-      Task { @MainActor in
-        self.busy = false
-        self.rows = (try? JSONDecoder().decode([WatchTask].self, from: data)) ?? []
-        self.error = issue
-        if issue == nil && action == "add" { self.text = "" }
-      }
-    }, errorHandler: { _ in
-      Task { @MainActor in
-        self.busy = false
-        self.rows = []
-        self.error = "Connection lost. Refresh before retrying."
-      }
-    })
+    WCSession.default.sendMessage(
+      message,
+      replyHandler: { reply in
+        let issue = reply["error"] as? String
+        let data = reply["rows"] as? Data ?? Data()
+        Task { @MainActor in
+          self.busy = false
+          self.rows = (try? JSONDecoder().decode([WatchTask].self, from: data)) ?? []
+          self.error = issue
+          if issue == nil && action == "add" { self.text = "" }
+        }
+      },
+      errorHandler: { _ in
+        Task { @MainActor in
+          self.busy = false
+          self.rows = []
+          self.error = "Connection lost. Refresh before retrying."
+        }
+      })
   }
 }
 @main struct HaruWatch: App {
@@ -64,8 +72,10 @@ struct WatchTask: Identifiable, Codable {
           Button("Refresh") { phone.send() }
           Section("Open tasks") {
             ForEach(phone.rows) { row in
-              Button { phone.send("complete",row:row) } label: {
-                Label(row.title, systemImage:"circle")
+              Button {
+                phone.send("complete", row: row)
+              } label: {
+                Label(row.title, systemImage: "circle")
               }
             }
           }

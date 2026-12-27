@@ -131,7 +131,7 @@ impl Store {
                 0,
             )
             .ok_or("Invalid capture time")?;
-            let plan = haru_input::task(first, zone, &items, &groups, None, instant)?;
+            let plan = haru_input::task(first, zone, v["locale"].as_str(), &items, &groups, None, instant)?;
             if field(&plan, "title")?.is_empty() {
                 return Err("Add a task title or keep the original text".into());
             }

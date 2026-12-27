@@ -1,252 +1,379 @@
-use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveTime, TimeZone, Utc};
+//! Interpret localized tokens in the caller's wall clock. Calendar changes use
+//! calendar arithmetic; minute offsets are elapsed time, including across DST.
+mod clock;
+mod date;
+mod lexer;
+mod repeat;
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
+use clock::{clock, default_time};
+use date::date;
+use lexer::Token;
+use repeat::{repeat, Rule};
 use serde_json::{json, Value};
 
-fn weekday(s: &str) -> Option<u32> {
-    [
-        "monday",
-        "tuesday",
-        "wednesday",
-        "thursday",
-        "friday",
-        "saturday",
-        "sunday",
-        "월요일",
-        "화요일",
-        "수요일",
-        "목요일",
-        "금요일",
-        "토요일",
-        "일요일",
-    ]
-    .iter()
-    .position(|x| *x == s)
-    .map(|i| (i % 7) as u32)
+type Edit = (usize, usize, &'static str);
+const APPLE_EPOCH: i64 = 978307200;
+
+#[derive(Default)]
+struct When {
+    day: Option<NaiveDate>,
+    time: Option<NaiveTime>,
 }
-fn clock(s: &str) -> Option<NaiveTime> {
-    let (h, pm) = s
-        .strip_suffix("am")
-        .map(|v| (v, false))
-        .or_else(|| s.strip_suffix("pm").map(|v| (v, true)))?;
-    let (h, m) = h.split_once(':').unwrap_or((h, "0"));
-    let hour = h.parse::<u32>().ok()?;
-    if !(1..=12).contains(&hour) {
+impl When {
+    fn resolve(&self, today: NaiveDate, now: NaiveTime) -> Option<(NaiveDate, NaiveTime)> {
+        if let Some(day) = self.day {
+            return Some((day, self.time.unwrap_or_default()));
+        }
+        let time = self.time?;
+        Some((
+            if time <= now {
+                today.succ_opt()?
+            } else {
+                today
+            },
+            time,
+        ))
+    }
+}
+
+#[derive(Default)]
+struct Plan {
+    planned: When,
+    deadline: When,
+    alarm: When,
+    offset: Option<(i64, Edit)>,
+    relative: Option<DateTime<Utc>>,
+    alarm_instant: Option<DateTime<Utc>>,
+    rule: Option<Rule>,
+    limit: Option<u32>,
+    until: Option<NaiveDate>,
+    duration: Option<u32>,
+    edits: Vec<Edit>,
+}
+
+fn quantity(w: &[&str]) -> Option<(i64, usize)> {
+    if let [n, "DAY", ..] = w {
+        let days = n.parse::<i64>().ok().filter(|v| (1..=365).contains(v))?;
+        return Some((days * 1440, 2));
+    }
+    crate::duration::amount(w).map(|(m, n)| (m.into(), n))
+}
+
+fn offset(w: &[&str]) -> Option<(i64, usize)> {
+    let mut i = usize::from(w.first() == Some(&"REMIND"));
+    let before =
+        matches!(w.get(i), Some(&("BEFORE" | "LEAD"))) || (i == 1 && w.get(i) == Some(&"BY"));
+    i += usize::from(before);
+    let (m, n) = quantity(&w[i..])?;
+    i += n;
+    let suffix = matches!(w.get(i), Some(&("BEFORE" | "LEAD")));
+    i += usize::from(suffix);
+    if !(before || suffix) {
         return None;
     }
-    NaiveTime::from_hms_opt(hour % 12 + 12 * u32::from(pm), m.parse().ok()?, 0)
+    if w.get(i) == Some(&"REMIND") {
+        i += 1
+    }
+    Some((m, i))
 }
-fn date(w: &[&str], today: NaiveDate) -> Option<(NaiveDate, usize)> {
-    let (days, count) = match w {
-        ["today" | "오늘", ..] => (0, 1),
-        ["tomorrow" | "내일", ..] => (1, 1),
-        ["모레", ..] => (2, 1),
-        ["day", "after", "tomorrow", ..] => (2, 3),
-        ["in", n, "days", ..] => (n.parse().ok()?, 3),
-        [n, "후", ..] if n.ends_with('일') => (n.strip_suffix('일')?.parse().ok()?, 2),
-        _ => {
-            let (next, i) = match w {
-                ["next", ..] => (true, 1),
-                ["다음", "주", ..] => (true, 2),
-                _ => (false, 0),
-            };
-            let day = weekday(w.get(i)?)?;
-            let offset = day + 7 - today.weekday().num_days_from_monday();
-            ((if next { offset } else { offset % 7 }) as u64, i + 1)
-        }
-    };
-    Some((today.checked_add_days(Days::new(days))?, count))
+
+fn relative(w: &[&str]) -> Option<(i64, usize, bool)> {
+    let remind = w.first() == Some(&"REMIND");
+    let start = usize::from(remind);
+    let prefix = usize::from(matches!(w.get(start), Some(&("IN" | "LATER"))));
+    let (m, n) = crate::duration::amount(&w[start + prefix..])?;
+    let mut count = start + prefix + n;
+    if w.get(count) == Some(&"LATER") {
+        count += 1
+    } else if prefix == 0 {
+        return None;
+    }
+    let suffix = w.get(count) == Some(&"REMIND");
+    Some((m.into(), count + usize::from(suffix), remind || suffix))
 }
-fn last(day: u32, today: NaiveDate) -> Option<NaiveDate> {
-    let first = today.with_day(1)?;
-    for n in 1..=2 {
-        let end = first.checked_add_months(Months::new(n))?.pred_opt()?;
-        let result = end.checked_sub_days(Days::new(
-            ((end.weekday().num_days_from_monday() + 7 - day) % 7).into(),
-        ))?;
-        if result >= today {
-            return Some(result);
+
+fn absolute_alarm(w: &[&str], today: NaiveDate, locale: Option<&str>) -> Option<(When, usize)> {
+    let prefix = w.first() == Some(&"REMIND");
+    let mut n = usize::from(prefix);
+    let mut alarm = When::default();
+    if let Some((d, k)) = date(&w[n..], today, locale) {
+        alarm.day = Some(d);
+        n += k
+    }
+    if let Some((t, k)) = clock(&w[n..]) {
+        alarm.time = Some(t);
+        n += k
+    }
+    if alarm.time.is_none() && alarm.day.is_none() {
+        return None;
+    }
+    if w.get(n) == Some(&"REMIND") && w.len() == n + 1 {
+        n += 1
+    } else if !prefix {
+        return None;
+    }
+    Some((alarm, n))
+}
+
+impl Plan {
+    fn scan(
+        &mut self,
+        tokens: &[Token],
+        now: DateTime<Utc>,
+        today: NaiveDate,
+        locale: Option<&str>,
+        search: bool,
+    ) {
+        let values: Vec<_> = tokens.iter().map(|v| v.text.as_str()).collect();
+        let mut due = false;
+        let mut i = 0;
+        while i < values.len() {
+            let w = &values[i..];
+            let edit = |n: usize, k| tokens[i].edit(&tokens[i + n - 1], k);
+            if !search {
+                if let Some((m, n)) = offset(w) {
+                    self.offset = Some((m, edit(n, "reminder")));
+                    i += n;
+                    continue;
+                }
+                if let Some((m, n, alarm)) = relative(w) {
+                    let instant = now.checked_add_signed(chrono::Duration::minutes(m));
+                    if alarm {
+                        self.alarm_instant = instant
+                    } else {
+                        self.relative = instant
+                    }
+                    self.edits
+                        .push(edit(n, if alarm { "reminder" } else { "planned" }));
+                    i += n;
+                    continue;
+                }
+                if let Some((alarm, n)) = absolute_alarm(w, today, locale) {
+                    self.alarm = alarm;
+                    self.edits.push(edit(n, "reminder"));
+                    i += n;
+                    continue;
+                }
+                if let Some((rule, n)) = repeat(w) {
+                    self.rule = Some(rule);
+                    self.edits.push(edit(n, "recurrence"));
+                    i += n;
+                    due = false;
+                    continue;
+                }
+                if self.rule.is_some() {
+                    let first = usize::from(w[0] == "COUNT");
+                    if w.get(first + 1) == Some(&"TIMES") {
+                        if let Some(limit) = w[first]
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|n| (1..100000).contains(n))
+                        {
+                            self.limit = Some(limit);
+                            self.edits.push(edit(first + 2, "limit"));
+                            i += first + 2;
+                            continue;
+                        }
+                    }
+                    if matches!(w[0], "UNTIL" | "BY") {
+                        if let Some((d, n)) = date(&w[1..], today, locale) {
+                            self.until = d.succ_opt();
+                            self.edits.push(edit(n + 1, "until"));
+                            i += n + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let prefix = usize::from(matches!(w[0], "BY" | "ON" | "UNTIL" | "DUE"));
+            if let Some((d, n)) = date(&w[prefix..], today, locale) {
+                let mut count = prefix + n;
+                let suffix = w.get(count) == Some(&"DUE");
+                count += usize::from(suffix);
+                due = matches!(w[0], "BY" | "UNTIL" | "DUE") || suffix;
+                if search {
+                    self.planned.day = Some(d)
+                } else if due {
+                    self.deadline.day = Some(d)
+                } else {
+                    self.planned.day = Some(d)
+                }
+                self.edits.push(edit(
+                    count,
+                    if search {
+                        "start"
+                    } else if due {
+                        "date"
+                    } else {
+                        "planned"
+                    },
+                ));
+                i += count;
+                continue;
+            }
+            if search {
+                if w.starts_with(&["with", "files"]) {
+                    self.edits.push(edit(2, "filesOnly"));
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue;
+            }
+            let by = usize::from(w[0] == "BY");
+            if let Some((t, n)) = clock(&w[by..]) {
+                let mut count = n + by;
+                let suffix = w.get(count) == Some(&"DUE");
+                count += usize::from(suffix);
+                if suffix && !due && self.planned.day.is_some() && self.rule.is_none() {
+                    self.deadline.day = self.planned.day.take();
+                    if let Some(last) = self.edits.last_mut().filter(|e| e.2 == "planned") {
+                        last.2 = "date"
+                    }
+                }
+                if by > 0 || suffix {
+                    due = true
+                }
+                if due {
+                    self.deadline.time = Some(t)
+                } else {
+                    self.planned.time = Some(t)
+                }
+                self.edits.push(edit(count, "time"));
+                i += count;
+                continue;
+            }
+            if let Some(t) = default_time(w[0]) {
+                let when = if due {
+                    &mut self.deadline
+                } else {
+                    &mut self.planned
+                };
+                if when.day.is_some() || self.rule.is_some() {
+                    when.time = Some(t);
+                    self.edits.push(edit(1, "time"));
+                    i += 1;
+                    continue;
+                }
+            }
+            let skip = usize::from(w[0] == "COUNT");
+            if let Some((m, n)) = crate::duration::amount(&w[skip..]) {
+                let count = skip + n + usize::from(w.get(skip + n) == Some(&"동안"));
+                if !matches!(w.get(count), Some(&("ago" | "BEFORE" | "LATER"))) {
+                    self.duration = Some(m);
+                    self.edits.push(edit(count, "duration"));
+                    i += count;
+                    continue;
+                }
+            }
+            i += 1
         }
     }
-    None
 }
-type Edit = (usize, usize, &'static str);
+
 pub fn parse(
     s: &str,
     words: &[(usize, usize)],
     now: DateTime<Utc>,
     zone: &str,
+    locale: Option<&str>,
     search: bool,
     fields: &mut Value,
     edits: &mut Vec<Edit>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tz: Tz = zone.parse()?;
-    let today = now.with_timezone(&tz).date_naive();
+    let local = now.with_timezone(&tz);
+    let today = local.date_naive();
     let stamp = |d: NaiveDate, t: NaiveTime| {
         tz.from_local_datetime(&d.and_time(t))
             .earliest()
-            .map(|v| v.timestamp() - 978307200)
+            .map(|dt| dt.timestamp() - APPLE_EPOCH)
             .ok_or("Nonexistent local time")
     };
-    let tokens: Vec<_> = words.iter().map(|&(a, b)| s[a..b].to_lowercase()).collect();
-    let vals: Vec<_> = tokens.iter().map(String::as_str).collect();
-    let mut planned = None;
-    let mut rule = None;
-    let mut time = None;
-    let mut reminder = None;
-    let mut i = 0;
-    while i < words.len() {
-        let end = (i + 9).min(words.len());
-        let contiguous = words[i..end]
-            .windows(2)
-            .take_while(|pair| {
-                s[pair[0].1..pair[1].0]
-                    .chars()
-                    .all(|c| matches!(c, ' ' | '\t'))
-            })
-            .count()
-            + 1;
-        let w = &vals[i..i + contiguous];
-        let edit = |count: usize, k| (words[i].0, words[i + count - 1].1, k);
-        let by = w[0] == "by";
-        if let Some((d, n)) = date(&w[usize::from(by)..], today) {
-            let korean = w.get(n) == Some(&"까지");
-            let count = n + usize::from(by || korean);
-            if search {
-                fields["start"] = json!(stamp(d, NaiveTime::MIN)?);
-                fields["end"] = json!(stamp(d.succ_opt().ok_or("Date overflow")?, NaiveTime::MIN)?);
-                edits.push(edit(count, "start"))
-            } else if by || korean {
-                fields["date"] = json!(stamp(d, NaiveTime::MIN)?);
-                edits.push(edit(count, "date"))
-            } else {
-                planned = Some(d);
-                edits.push(edit(count, "planned"))
-            }
-            i += count;
-            continue;
-        }
-        if search {
-            if let ["with", "files", ..] = w {
-                fields["filesOnly"] = json!(true);
-                edits.push(edit(2, "filesOnly"));
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        let repeat = match w {
-            ["every", unit @ ("day" | "week" | "month" | "year"), ..] => {
-                Some((planned.unwrap_or(today), 2, *unit, 1))
-            }
-            ["every", count, unit @ ("days" | "weeks" | "months" | "years"), ..] => count
-                .parse::<u32>()
-                .ok()
-                .filter(|n| (1..=999).contains(n))
-                .map(|n| (planned.unwrap_or(today), 3, unit.trim_end_matches('s'), n)),
-            ["매일", ..] => Some((planned.unwrap_or(today), 1, "day", 1)),
-            ["매년", ..] => Some((planned.unwrap_or(today), 1, "year", 1)),
-            ["매달", ..] => Some((planned.unwrap_or(today), 1, "month", 1)),
-            ["every", "weekday", ..] | ["평일마다", ..] => {
-                let d = planned.unwrap_or(today);
-                let next = (0..3)
-                    .filter_map(|n| d.checked_add_days(Days::new(n)))
-                    .find(|day| day.weekday().num_days_from_monday() < 5);
-                next.map(|day| (day, if w[0] == "every" { 2 } else { 1 }, "weekdays", 1))
-            }
-            ["every", "other", "week", ..] => Some((today, 3, "week", 2)),
-            ["격주", ..] => Some((today, 1, "week", 2)),
-            ["every" | "매주", day, ..] if weekday(day).is_some() => {
-                date(&w[1..], today).map(|(d, _)| (d, 2, "week", 1))
-            }
-            ["last", day, "of", "every", "month", ..] | ["매월", "마지막", day, ..] => {
-                weekday(day)
-                    .and_then(|day| last(day, today))
-                    .map(|d| (d, if w[0] == "last" { 5 } else { 3 }, "lastWeekday", 1))
-            }
-            ["매주", ..] => Some((planned.unwrap_or(today), 1, "week", 1)),
-            ["매월", ..] => Some((planned.unwrap_or(today), 1, "month", 1)),
-            _ => None,
-        };
-        if let Some((d, n, unit, interval)) = repeat {
-            planned = Some(d);
-            rule = Some((unit, interval));
-            edits.push(edit(n, "recurrence"));
-            i += n;
-            continue;
-        }
-        let at = match w {
-            ["at", h, ..] => clock(h).or_else(|| NaiveTime::parse_from_str(h, "%H:%M").ok()).map(|t| (t, 2)),
-            ["오전" | "오후", h, ..] => {
-                let (hour, rest) = h.split_once('시').unwrap_or(("", ""));
-                let suffix = if w[0] == "오전" { "am" } else { "pm" };
-                let separate = rest.is_empty()
-                    && w.get(2).is_some_and(|v| v.ends_with('분'))
-                    && !matches!(w.get(3), Some(&("동안" | "전" | "후" | "전에" | "뒤")));
-                let minutes = if separate { w[2] } else { rest };
-                let min = if minutes.is_empty() {
-                    "0"
-                } else {
-                    minutes.strip_suffix('분').unwrap_or("")
-                };
-                clock(&format!("{hour}:{min}{suffix}")).map(|t| (t, 2 + usize::from(separate)))
-            }
-            _ => None,
-        };
-        if let Some((t, n)) = at {
-            time = Some((t, edit(n, "time")));
-            i += n;
-            continue;
-        }
-        // Leave unresolved relative times and clock fragments intact.
-        if i > 0
-            && (matches!(vals[i - 1], "in" | "after" | "before" | "within" | "every")
-                || vals[i - 1]
-                    .strip_suffix('시')
-                    .is_some_and(|h| h.parse::<u8>().is_ok())
-                    && w[0].ends_with('분')
-                    && !matches!(w.get(1), Some(&("전" | "전에" | "동안"))))
-        {
-            i += 1;
-            continue;
-        }
-        if let Some((m, n, alarm)) = crate::duration::parse(w) {
-            let m = i64::from(m);
-            if alarm {
-                reminder = Some((m, edit(n, "reminder")))
-            } else {
-                fields["duration"] = json!(m);
-                edits.push(edit(n, "duration"))
-            }
-            i += n;
-            continue;
-        }
-        i += 1
+    let mut plan = Plan::default();
+    // No phrase may bridge a dismissed token, code span or newline.
+    for run in words.chunk_by(|a, b| {
+        s[a.1..b.0]
+            .chars()
+            .all(|c| matches!(c, ' ' | '\t' | '\u{a0}' | '\u{202f}'))
+    }) {
+        let tokens = lexer::tokens(s, run);
+        plan.scan(&tokens, now, today, locale, search)
     }
-    if let Some(day) = planned {
-        let t = if let Some((t, e)) = time {
-            edits.push(e);
-            t
-        } else {
-            NaiveTime::MIN
-        };
-        let at = stamp(day, t)?;
-        fields["planned"] = json!(at);
-        if let Some((unit, interval)) = rule {
-            let mask = if unit == "weekdays" {
-                31
+    if search {
+        if let Some(d) = plan.planned.day {
+            fields["start"] = json!(stamp(d, NaiveTime::MIN)?);
+            fields["end"] = json!(stamp(d.succ_opt().ok_or("Date overflow")?, NaiveTime::MIN)?)
+        }
+        if plan.edits.iter().any(|e| e.2 == "filesOnly") {
+            fields["filesOnly"] = json!(true)
+        }
+    } else {
+        if let Some(m) = plan.duration {
+            fields["duration"] = json!(m)
+        }
+        if let Some(rule) = plan.rule {
+            let mut start = plan.planned.day.unwrap_or(today);
+            if plan.planned.day.is_none() && plan.planned.time.is_some_and(|t| t <= local.time()) {
+                start = start.succ_opt().ok_or("Date overflow")?;
+            }
+            let first = rule.first(start).ok_or("Invalid recurrence anchor")?;
+            plan.planned.day = Some(first);
+            let at = stamp(first, plan.planned.time.unwrap_or_default())?;
+            let days = if rule.mask == 0 {
+                1 << first.weekday().num_days_from_monday()
             } else {
-                1 << day.weekday().num_days_from_monday()
+                rule.mask
             };
-            fields["recurrence"] = json!({"unit":unit,"interval":interval,"zone":zone,"anchor":at,"cursor":at,"after":false,"reset":true,"index":0,"days":mask})
+            let mut value = json!({"unit":rule.unit,"interval":rule.interval,"zone":zone,"anchor":at,"cursor":at,"after":false,"reset":true,"index":0,"days":days});
+            if let Some(limit) = plan.limit {
+                value["limit"] = json!(limit)
+            }
+            if let Some(until) = plan.until {
+                if until <= first {
+                    return Err("Recurrence ends before its first occurrence".into());
+                }
+                value["until"] = json!(stamp(until, NaiveTime::MIN)?)
+            }
+            fields["recurrence"] = value
+        }
+        if let Some((day, time)) = plan.planned.resolve(today, local.time()) {
+            fields["planned"] = json!(stamp(day, time)?);
+        } else if let Some(at) = plan.relative {
+            fields["planned"] = json!(at.timestamp() - APPLE_EPOCH)
+        }
+        if let Some((day, time)) = plan.deadline.resolve(today, local.time()) {
+            fields["date"] = json!(stamp(day, time)?)
+        }
+        if let Some((minutes, edit)) = plan.offset {
+            if let Some(at) = fields["planned"]
+                .as_i64()
+                .or_else(|| fields["date"].as_i64())
+            {
+                fields["reminder"] = json!(at - minutes * 60);
+                plan.edits.push(edit)
+            }
+        } else if let Some(at) = plan.alarm_instant {
+            fields["reminder"] = json!(at.timestamp() - APPLE_EPOCH)
+        } else {
+            if plan.alarm.time.is_some() && plan.alarm.day.is_none() {
+                plan.alarm.day = plan.planned.day.or(plan.deadline.day)
+            }
+            if let Some((day, time)) = plan.alarm.resolve(today, local.time()) {
+                fields["reminder"] = json!(stamp(day, time)?)
+            }
         }
     }
-    if let Some((m, e)) = reminder {
-        if let Some(at) = fields["planned"]
-            .as_i64()
-            .or_else(|| fields["date"].as_i64())
-        {
-            fields["reminder"] = json!(at - m * 60);
+    // Several semantic components may share one compact written word. Dismiss
+    // them as a unit; never emit overlapping UTF-16 ranges to TextKit.
+    plan.edits.sort_unstable();
+    let base = edits.len();
+    for e in plan.edits {
+        if edits.len() > base && edits.last().unwrap().1 > e.0 {
+            let prior = edits.last_mut().unwrap();
+            prior.1 = prior.1.max(e.1)
+        } else {
             edits.push(e)
         }
     }
