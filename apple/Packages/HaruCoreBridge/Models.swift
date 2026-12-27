@@ -70,6 +70,8 @@ struct Todo: Pinnable {
   var focusStart: Date?
   var sessions: [WorkSession]?
   var reminder, canceled: Date?
+  var alertMinutes: [Int]?
+  var snoozedUntil: Date?
   var placeAlert: PlaceAlert?
   var dependencies: [String]?
   var waiting, someday: Bool?

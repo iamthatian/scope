@@ -353,7 +353,9 @@ struct TaskLine: View {
                 ScheduleFields(
                   start: w.binding(row, \.start), planned: w.binding(row, \.planned),
                   deadline: w.binding(row, \.date), duration: w.binding(row, \.duration),
-                  priority: w.binding(row, \.priority), reminder: w.binding(row, \.reminder))
+                  priority: w.binding(row, \.priority), reminder: w.binding(row, \.reminder),
+                  alertMinutes: w.binding(row, \.alertMinutes),
+                  snoozedUntil: w.binding(row, \.snoozedUntil))
               }
             TaskProperties(w: w, row: row)
             Menu("More") {

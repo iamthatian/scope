@@ -39,10 +39,12 @@ import SwiftUI
     let waiting = Todo(
       title: "Send files to the print shop", dependencies: [root.id.uuidString], status: "backlog",
       revision: 1, collectionID: p.id)
-    let extra = Todo(title: "Buy envelopes", duration: 10, revision: 1, collectionID: p.id)
+    let alert = Date(timeIntervalSinceReferenceDate: 999999999)
+    let extra = Todo(title: "Buy envelopes", duration: 10, reminder: alert, alertMinutes: [5, 60], revision: 1, collectionID: p.id)
     _ = try TaskAccess.create([root, waiting, extra])
     w.reload()
     check(w.visible.count == 3 && w.plan.blocked.contains(waiting.id), "Load tasks")
+    check(w.plan.alerts[extra.id.uuidString] == [alert.addingTimeInterval(-3600), alert.addingTimeInterval(-300), alert], "Persisted alerts")
     var graphRequest = try Storage.Request(.tasks, "graph")
     graphRequest.projection = .dependencies
     graphRequest.focus = waiting.id.uuidString

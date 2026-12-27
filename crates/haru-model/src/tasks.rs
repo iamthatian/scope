@@ -80,6 +80,7 @@ pub fn plan_rows(request: &Value, rows: &[Value], compact: bool) -> Result<Value
     let first = sequential_heads(rows, &sequential)?;
     let dag = crate::graph::Dependencies::new(rows);
     let mut blocked = Vec::new();
+    let mut alerts = BTreeMap::new();
     let mut reminders = BTreeMap::new();
     let mut places = BTreeMap::new();
     for row in rows {
@@ -94,6 +95,21 @@ pub fn plan_rows(request: &Value, rows: &[Value], compact: bool) -> Result<Value
             .is_some_and(|(_, current)| *current != id);
         let waiting =
             deferred || row["waiting"] == true || dag.effective(row).any(|d| !finished.contains(d));
+        if !trash && !done && !canceled {
+            let mut dates = Vec::new();
+            if let Some(at) = row["reminder"].as_f64() {
+                dates.push(at);
+                for minutes in alert_minutes(row)? {
+                    dates.push(at - 60. * minutes as f64);
+                }
+            }
+            if let Some(at) = row["snoozedUntil"].as_f64() { dates.push(at); }
+            if !dates.is_empty() {
+                dates.sort_by(f64::total_cmp);
+                dates.dedup();
+                alerts.insert(id, dates);
+            }
+        }
         if !trash && !done && !canceled && row["reminder"].is_number() {
             reminders.insert(id, &row["reminder"]);
         }
@@ -319,7 +335,7 @@ pub fn plan_rows(request: &Value, rows: &[Value], compact: bool) -> Result<Value
         }
     }
     Ok(
-        json!({"dependencyConflicts":dag.conflicts,"requestedStages":requested,"stages":stages,"reverse":reverse,"children":context.children,"milestones":milestones,"effort":effort,"order":order,"upcoming":upcoming,"depth":depth,"progress":counts,"blocked":blocked,"reminders":reminders,"places":places}),
+        json!({"dependencyConflicts":dag.conflicts,"requestedStages":requested,"stages":stages,"reverse":reverse,"children":context.children,"milestones":milestones,"effort":effort,"order":order,"upcoming":upcoming,"depth":depth,"progress":counts,"blocked":blocked,"alerts":alerts,"reminders":reminders,"places":places}),
     )
 }
 
@@ -376,6 +392,7 @@ pub fn duplicate(original: &Value, id: &str, now: f64) -> Result<Value> {
         .ok_or("Invalid task")?
         .remove("completed");
     for key in [
+        "snoozedUntil",
         "githubWatch",
         "githubState",
         "githubURL",
@@ -463,7 +480,8 @@ pub fn validate_task(row: &Value) -> Result<()> {
         return Err("Invalid timer".into());
     }
 
-    for key in ["reminder", "canceled", "todayRank"] {
+    alert_minutes(row)?;
+    for key in ["reminder", "snoozedUntil", "canceled", "todayRank"] {
         if !row[key].is_null() && !row[key].is_number() {
             return Err(format!("Invalid {key}").into());
         }
@@ -508,6 +526,9 @@ pub fn change(row: &mut Value, command: &str, now: f64, value: &Value, rank: usi
     if row["trashed"] != false || row.get("kind").is_some() {
         return Err("Task unavailable".into());
     }
+    if matches!(command, "cancel" | "trash" | "toggle" | "skip") {
+        row.as_object_mut().ok_or("Invalid task")?.remove("snoozedUntil");
+    }
     if matches!(command, "stop" | "toggle" | "cancel" | "trash" | "skip") {
         if let Some(start) = row["focusStart"].as_f64() {
             if row["sessions"].is_null() {
@@ -547,7 +568,10 @@ pub fn change(row: &mut Value, command: &str, now: f64, value: &Value, rank: usi
         }
         "stop" => {}
         "snooze" if row["completed"].is_null() && row["canceled"].is_null() => {
-            row["reminder"] = json!(now + 600.);
+            let minutes = if value.is_null() { 10 } else {
+                value.as_u64().filter(|v| (1..=10080).contains(v)).ok_or("Invalid snooze duration")?
+            };
+            row["snoozedUntil"] = json!(now + minutes as f64 * 60.);
         }
         "toggle" | "skip" if row["canceled"].is_null() => {
             crate::recurrence::toggle(row, now, command == "skip")?;
@@ -617,13 +641,35 @@ fn alert_eligibility() {
     let mut t = json!({"id":"a","trashed":false,"revision":1,"placeAlert":{"latitude":37.5,"longitude":127.,"leaving":false,"radius":200}});
     validate_task(&t).unwrap();
     change(&mut t, "snooze", 4., &Value::Null, 0).unwrap();
-    assert_eq!(t["reminder"], 604.);
+    assert_eq!(t["snoozedUntil"], 604.);
+    t["reminder"] = json!(3600.);
+    t["alertMinutes"] = json!([5,30]);
+    change(&mut t, "snooze", 4., &json!(30), 0).unwrap();
+    assert!(change(&mut t, "snooze", 4., &json!(0), 0).is_err());
     let query = |r: &Value| plan(&json!({"scope":"All","dayEnd":900,"rows":[r]})).unwrap();
+    assert_eq!(query(&t)["alerts"]["a"], json!([1800.,1804.,3300.,3600.]));
+    for invalid in [json!([5,5]),json!([-1]),json!("oops")] {
+        let mut bad=t.clone();
+        bad["alertMinutes"]=invalid;
+        assert!(validate_task(&bad).is_err());
+    }
     assert_eq!(query(&t)["places"]["a"], t["placeAlert"]);
     assert!(duplicate(&t, "b", 3.).unwrap()["placeAlert"].is_null());
     change(&mut t, "toggle", 5., &Value::Null, 0).unwrap();
+    assert_eq!(query(&t)["alerts"],json!({}));
     assert_eq!(query(&t)["places"], json!({}));
     assert!(change(&mut t, "snooze", 6., &Value::Null, 0).is_err());
     t["placeAlert"]["latitude"] = json!(91);
     assert!(validate_task(&t).is_err());
+}
+
+fn alert_minutes(row: &Value) -> Result<Vec<u64>> {
+    if row["alertMinutes"].is_null() {return Ok(vec![]);}
+    let mut result = vec![];
+    for n in row["alertMinutes"].as_array().ok_or("Invalid alerts")? {
+        let m=n.as_u64().filter(|v| (1..=10080).contains(v)).ok_or("Invalid alert offset")?;
+        if result.len() >= 8 || result.contains(&m) {return Err("Too many or duplicate alerts".into());}
+        result.push(m);
+    }
+    Ok(result)
 }

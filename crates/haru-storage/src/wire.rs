@@ -97,7 +97,7 @@ pub fn check(domain: Domain, v: &Value) -> Result<()> {
             shape(
                 v,
                 "milestoneID? duplicateOf?",
-                "completed? reminder? canceled?",
+                "completed? reminder? snoozedUntil? canceled?",
                 "autoFinish?",
                 "todayRank?",
             )?;

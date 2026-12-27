@@ -29,7 +29,7 @@ impl Cache {
                         | "trashed"
                         | "collectionID"
                         | "parentID"
-                        | "reminder"
+                        | "reminder" | "alertMinutes" | "snoozedUntil"
                         | "canceled"
                         | "placeAlert"
                         | "dependencies"

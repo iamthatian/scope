@@ -189,7 +189,7 @@ impl Fields {
                             | "priority"
                             | "duration"
                             | "parentID"
-                            | "reminder"
+                            | "reminder" | "alertMinutes"
                             | "placeAlert"
                             | "waiting"
                             | "someday"
