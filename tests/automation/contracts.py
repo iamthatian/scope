@@ -228,8 +228,11 @@ def exercise(root, protocol, catalog, signed_specs=None):
             assert created["title"] == "Review" and created["collectionID"] == key
             assert created["tagIDs"] == [tag] and created["priority"] == 3
             assert created["planned"] == preview["fields"]["planned"]
-            assert run("spokenTasks", body="전화. Clean.") == ["전화", "Clean"]
+            spoken = run("spokenTasks", body="전화. Clean.")
+            assert (spoken["result"] if client else spoken) == ["전화", "Clean"]
             phases = run("focusPhases", start=0, minutes=25)
+            if client:
+                phases = phases["result"]
             assert len(phases) == 8 and phases[7]["end"] == 7800
             csv = "Title,List Name,Status\nReview,Personal,1"
             assert run("tickTick", zone="UTC", body=csv)["rows"][0]["closed"]
