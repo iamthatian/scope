@@ -1,0 +1,4 @@
+module HaruScene {
+  header "Scene.h"
+  export *
+}

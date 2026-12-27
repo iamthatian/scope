@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Clip for Haru</title>
+<style>
+:root {color-scheme:light dark;font:14px system-ui}
+body {width:340px;padding:8px;display:grid;gap:10px}
+textarea,input,button{font:inherit;padding:6px}textarea{resize:vertical}small{opacity:.8}
+</style>
+<strong>Clip for Haru</strong>
+<input aria-label="Title" id="title">
+<textarea aria-label="Selected text or article" id="text" rows="10"></textarea>
+<input aria-label="Source URL" id="source">
+<button id="save" disabled>Save Markdown</button>
+<small id="message" role="status">Open the saved file in Haru under Capture and export → Choose files.</small>
+<script type="module" src="clip.js"></script>
+</html>

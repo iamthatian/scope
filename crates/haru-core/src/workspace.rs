@@ -1,0 +1,339 @@
+use haru_api::Command;
+use haru_model::{field, permitted, Domain, Result};
+use haru_storage::Store;
+use serde_json::{json, Value};
+use std::{cell::RefCell, collections::HashMap};
+pub(crate) fn creation_inverse(rows: &[Value]) -> Result<String> {
+    let inverse: Vec<_> = rows.iter().map(|row| json!({
+        "id":row["id"],"revision":row["revision"],"base":0,"values":{"trashed":{"prior":true}}
+    })).collect();
+    Ok(serde_json::to_string(&inverse)?)
+}
+
+pub fn run(store: &mut Store, v: &Value) -> Result<Value> {
+    let command = decode_native(v)?;
+    dispatch(store, &command, v)
+}
+
+fn decode_native(v: &Value) -> Result<Command> {
+    let mut arguments = v.clone();
+    let obj = arguments.as_object_mut().ok_or("Invalid request")?;
+    // These values are supplied by the native host, never tool arguments.
+    for key in ["domain", "path", "index", "now"] {
+        obj.remove(key);
+    }
+    Ok(serde_json::from_value(arguments)?)
+}
+
+pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Result<Value> {
+    let action = command.action();
+    if action.starts_with("sync") {
+        return store.sync(v);
+    }
+    let version = store.version()?;
+    let index = v["index"].as_str();
+    let refresh = |store: &Store| {
+        if let Some(path) = index {
+            let _ = store.index(path, None);
+        }
+    };
+    match command {
+        Command::Graph(q) => {
+            let incoming = if q.projection == Some(haru_api::graph::Projection::Dependencies) {
+                Vec::new()
+            } else {
+                index
+                    .map(|path| store.incoming(path))
+                    .transpose()?
+                    .unwrap_or_default()
+            };
+            let graph = haru_model::graph::snapshot(store.domain(), &store.rows()?, q, incoming)?;
+            Ok(json!({"rows":[graph],"version":version}))
+        }
+        Command::LocalSchedule(q) => store.local_schedule(q.version, &serde_json::from_str(&q.data)?),
+        Command::CalendarLinks(_) => store.calendar_links(v),
+        Command::LibraryStatus(_) => Ok(json!({"dataStatus":store.library_status()?})),
+        Command::Recognized(_) => Ok(json!({"name":store.recognized(field(v,"name")?)?})),
+        Command::Recognize(_) => {
+            store.recognize(field(v, "name")?, field(v, "data")?)?;
+            Ok(json!({}))
+        }
+        Command::FileKey(_) => Ok(
+            json!({"name":haru_storage::media::file_key(store.domain(),&haru_storage::media::decode_input(field(v,"payload")?)?)?}),
+        ),
+        Command::File(_) => Ok(json!({"payload":store.file(field(v,"name")?)?})),
+        Command::Backup(_) => {
+            let (items, groups) = haru_model::organization::catalog(store.domain(), store.rows()?);
+            let bodies = items.iter().chain(&groups)
+                .flat_map(haru_storage::media::row_references)
+                .map(|id| json!(format!("](haru-file:{id})")))
+                .collect::<Vec<_>>();
+            let media = store.export_files(&bodies)?;
+            if store.version()? != version {
+                return Err("Library changed during backup. Try again.".into());
+            }
+            Ok(json!({"rows":items,"groups":groups,"media":media}))
+        }
+        Command::Versions(_) => store.versions(v),
+        Command::PreviewVersion(_) | Command::RestoreVersion(_) => {
+            let result = store.version_content(v, action == "restoreVersion")?;
+            if action == "restoreVersion" {
+                refresh(store);
+            }
+            Ok(result)
+        }
+        Command::Markdown(_) => store.markdown(v),
+        Command::CaptureDraft(_) => store.drafts(v),
+        Command::QuickAdd(_) => {
+            let result = store.quick_add(v)?;
+            refresh(store);
+            Ok(result)
+        }
+        Command::Capture(_) => {
+            let rows = store.capture(v)?;
+            refresh(store);
+            Ok(json!({"rows":rows}))
+        }
+        Command::ExportGroups(_) => Ok(
+            json!({"groups":haru_model::organization::export_groups(store.domain(),store.rows()?,&v["names"])?}),
+        ),
+        Command::ExportFiles(_) => Ok(
+            json!({"media":store.export_files(v["bodies"].as_array().ok_or("Missing bodies")?)?}),
+        ),
+        Command::Filter(_) => Ok(json!({"rows":store.filtered(&v["filter"])?})),
+        Command::Search(_) => Ok(json!({"rows":store.search(field(v,"data")?)?})),
+        Command::Load(_) | Command::LoadChanges(_) | Command::Previews(_) => {
+            if v["version"].as_i64() == Some(version) {
+                return Ok(json!({}));
+            }
+            if let Command::LoadChanges(q)=command {
+                if let Some(rows)=store.changed_items(q.version,version)? {
+                    return Ok(json!({"rows":rows,"version":version,"changed":true}));
+                }
+            }
+            let (mut rows, groups) =
+                haru_model::organization::catalog(store.domain(), store.rows()?);
+            if action == "previews" {
+                if store.domain() != Domain::Tasks {
+                    return Err("Task previews only".into());
+                }
+                rows = rows
+                    .iter()
+                    .filter_map(|r| {
+                        let at=haru_model::historical_completion(r,v);
+                        if at.is_none()&&!permitted(r,v){return None}
+                        Some(json!({
+                            "id": r["id"],
+                            "title": r["title"],
+                            "completed": at.map(Value::from).unwrap_or_else(||r["completed"].clone()),
+                            "historical":at.is_some(),
+                            "canceled":r["canceled"].is_number(),
+                            "revision": r["revision"],
+                            "trashed": r["trashed"]
+                        }))
+                    })
+                    .collect();
+            } else if v.get("version").is_none() {
+                if let Some(path) = index {
+                    let _ = store.index(path, None);
+                }
+            }
+            if action == "previews" {
+                return Ok(json!({"rows":rows,"version":version}));
+            }
+            let paths = haru_model::organization::paths(&groups);
+            Ok(json!({"rows":rows,"groups":groups,"paths":paths,"version":version}))
+        }
+        Command::JournalReview(_) if store.domain() == Domain::Journal => {
+            Ok(json!({"rows":[haru_model::journal::review(&store.rows()?,v)?]}))
+        }
+        Command::Review(_) if store.domain() == Domain::Tasks => {
+            Ok(json!({"rows":[haru_model::review::review(&store.rows()?,v)?]}))
+        }
+        Command::CalendarBlock(_) if store.domain() == Domain::Tasks => {
+            let row = store.get(field(v, "id")?)?;
+            Ok(json!({"rows":[haru_model::calendar::block(&row,v)?]}))
+        }
+        Command::Restructure(_) => {
+            let name = store.restructure(v)?;
+            refresh(store);
+            Ok(json!({"name":name}))
+        }
+        Command::Project(_) => {
+            store.project(v)?;
+            refresh(store);
+            Ok(json!({}))
+        }
+        Command::Organize(_) => {
+            let token = store.change_selection(v, false)?;
+            if matches!(
+                v["command"].as_str(),
+                Some("link" | "unlink" | "trash" | "restore")
+            ) {
+                if let Some(path) = index {
+                    let _ = store.index(path, None);
+                }
+            }
+            Ok(json!({"name":token}))
+        }
+        Command::ReverseSelection(_) => {
+            let now = v["now"].as_f64().ok_or("Missing time")?;
+            let stack: Vec<String> =
+                serde_json::from_value(v.get("names").cloned().unwrap_or(json!([])))?;
+            let (token, remaining) = store.reverse_stack(field(v, "data")?, now, stack)?;
+            refresh(store);
+            Ok(json!({"name":token,"names":remaining}))
+        }
+        Command::Extract(_) => {
+            store.extract(v)?;
+            refresh(store);
+            Ok(json!({}))
+        }
+        Command::Related(_) if store.domain() == Domain::Notes => {
+            let row = store.get(field(v, "id")?)?;
+            Ok(json!({"rows":[haru_model::notes::related(&row,&store.rows()?)?]}))
+        }
+        Command::TaskChange(_) => {
+            let token = store.change_selection(v, true)?;
+            if matches!(v["command"].as_str(), Some("trash" | "restore")) {
+                refresh(store);
+            }
+            Ok(json!({"name":token}))
+        }
+        Command::CreateTasks(_) => {
+            let rows: Vec<Value> = serde_json::from_str(field(v, "data")?)?;
+            let token = creation_inverse(&rows)?;
+            store.create_tasks(&rows)?;
+            if rows
+                .iter()
+                .any(|r| !haru_model::graph::references(r).is_empty())
+            {
+                refresh(store);
+            }
+            Ok(json!({"name":token}))
+        }
+        Command::Duplicate(_) if store.domain() == Domain::Tasks => {
+            let original = store.get(field(v, "id")?)?;
+            if original["revision"] != v["revision"] {
+                return Err("Task changed. Try again.".into());
+            }
+            let copy = haru_model::tasks::duplicate(
+                &original,
+                field(v, "data")?,
+                v["now"].as_f64().ok_or("Missing timestamp")?,
+            )?;
+            let token = creation_inverse(std::slice::from_ref(&copy))?;
+            store.save(&copy)?;
+            if let Some(path) = index {
+                let _ = store.index(path, Some(&copy));
+            }
+            Ok(json!({"name":token}))
+        }
+        Command::ImportArchive(_) => {
+            let archive: Value = serde_json::from_str(field(v, "data")?)?;
+            store.import_archive(&archive)?;
+            refresh(store);
+            Ok(json!({}))
+        }
+        Command::Save(_) | Command::SaveProperties(_) => {
+            let row: Value = serde_json::from_str(field(v, "data")?)?;
+            let token = if action == "saveProperties" {
+                store.save_properties(&row, &v["media"])?
+            } else {
+                store.save_with_files(&row, &v["media"])?;
+                None
+            };
+            if let Some(path) = index {
+                let _ = store.index(path, Some(&row));
+            }
+            if token.is_some() && store.domain() == Domain::Tasks {
+                return Ok(json!({"name":token,"rows":[store.get(field(&row,"id")?)?]}));
+            }
+            Ok(json!({"name": token}))
+        }
+        Command::Toggle(_) if store.domain() == Domain::Tasks => {
+            let row = store.get(field(v, "id")?)?;
+            if !permitted(&row, v)
+                || haru_model::historical_completion(&row, v).is_some()
+                || row["trashed"] != false
+                || row["revision"] != v["revision"]
+            {
+                return Err("Task changed. Try again.".into());
+            }
+            let now = v["now"].as_f64().ok_or("Missing timestamp")?;
+            store.change_tasks(&json!({"now":now,"targets":[{"id":row["id"],"revision":row["revision"]}],"command":"toggle"}))?;
+            Ok(json!({}))
+        }
+        _ => Err("Unknown operation".into()),
+    }
+}
+thread_local! {static STORES:RefCell<HashMap<String,Store>>=RefCell::new(HashMap::new());}
+pub fn request(input: &str) -> Result<Value> {
+    request_with_key(input, None)
+}
+pub fn request_with_key(input: &str, key: Option<&[u8]>) -> Result<Value> {
+    let v: Value = serde_json::from_str(input)?;
+    let command = decode_native(&v)?;
+    if let Some(reply) = pure(&command, &v) {
+        return reply;
+    }
+    let domain = Domain::parse(field(&v, "domain")?)?;
+    let path = field(&v, "path")?;
+    if matches!(command, Command::MigrationSnapshot(_)) {
+        haru_storage::migration::snapshot(
+            domain,
+            std::path::Path::new(field(&v, "data")?),
+            std::path::Path::new(path),
+        )?;
+        return Ok(json!({}));
+    }
+    STORES.with(|slot| {
+        let mut stores = slot.borrow_mut();
+        if !stores.contains_key(path) {
+            let store = match key {
+                Some(bytes) => Store::open_encrypted(path, domain, bytes)?,
+                None => Store::open(path, domain)?,
+            };
+            stores.insert(path.to_string(), store);
+        }
+        let store = stores.get_mut(path).ok_or("Store unavailable")?;
+        if !store.accepts_key(key) {
+            return Err("Library protection changed. Quit all Haru apps and reopen.".into());
+        }
+        if store.domain() != domain {
+            return Err("Wrong database owner".into());
+        }
+        dispatch(store, &command, &v)
+    })
+}
+
+pub(crate) fn pure(command: &Command, v: &Value) -> Option<Result<Value>> {
+    use haru_model::{editor, lists, tasks, writing};
+    Some(match command {
+        Command::MigrationPlan(_) => Domain::parse(v["domain"].as_str().unwrap_or_default())
+            .and_then(|domain| haru_storage::plan_import(domain, v)),
+        Command::Fold(q) => Ok(writing::fold(&q.body, q.caret as usize)),
+        Command::NoteOrder(_) => haru_model::notes::order(v),
+        Command::Sections(q) => Ok(writing::sections(&q.body)),
+        Command::Occurrence(q) => Ok(writing::occurrence(
+            &q.body,
+            &q.query,
+            q.cursor.unwrap_or(0) as usize,
+            q.backward.unwrap_or(false),
+        )),
+        Command::Statistics(q) => Ok(writing::statistics(&q.body)),
+        Command::PasteHtml(q) => haru_model::clipboard::markdown(&q.body).map(Value::String),
+        Command::EditText(_) => editor::command(v),
+        Command::Decorations(q) => Ok(editor::decorations(&q.body)),
+        Command::Input(q) => Domain::parse(field(v,"domain").unwrap_or(""))
+            .and_then(|domain|haru_input::analyze(domain,q,chrono::Utc::now())),
+        Command::CapturePlan(q) => crate::capture::plan(&q.body, q.zone.as_deref().unwrap_or("UTC")),
+        Command::CaptureTitles(q) => Ok(json!(tasks::capture_titles(&q.body))),
+        Command::Outline(q) => Ok(writing::outline(&q.body)),
+        Command::Schedule(_) => tasks::plan(v),
+        Command::ShiftList(q) => Ok(json!(lists::shift(&q.body, q.line as usize, q.inward))),
+        Command::NormalizeLists(q) => Ok(json!(lists::normalize(&q.before, &q.body))),
+        Command::ListMarker(q) => Ok(lists::marker(&q.line)),
+        _ => return None,
+    })
+}

@@ -1,0 +1,150 @@
+import SwiftUI
+#if canImport(HaruScene)
+import HaruScene
+#endif
+
+// The arrays and R-tree have identical lifetimes. Indices are in draw order.
+final class CanvasIndex {
+  private let rects: [CGRect]
+  #if canImport(HaruScene)
+  private let tree: OpaquePointer?
+  deinit { haru_index_destroy(tree) }
+  #endif
+  init(_ rects: [CGRect]) {
+    self.rects = rects
+    #if canImport(HaruScene)
+    let entries = rects.map { HaruBounds(x: $0.minX, y: $0.minY, right: $0.maxX, bottom: $0.maxY) }
+    tree = haru_index_create(entries, entries.count)
+    #endif
+  }
+  func query(_ rect: CGRect) -> [Int] {
+    #if canImport(HaruScene)
+    if let tree {
+      let bounds = HaruBounds(x: rect.minX, y: rect.minY, right: rect.maxX, bottom: rect.maxY)
+      var indices = [UInt32](repeating: 0, count: min(128, rects.count))
+      let count = haru_index_query(tree, bounds, &indices, indices.count)
+      if count > indices.count {
+        indices = [UInt32](repeating: 0, count: count)
+        haru_index_query(tree, bounds, &indices, count)
+      }
+      return indices.prefix(count).map(Int.init).sorted()
+    }
+    #endif
+    return rects.indices.filter { rects[$0].intersects(rect) }
+  }
+}
+
+extension GraphSnapshot {
+  func box(_ node: Node) -> CGRect {
+    CGRect(x: node.x, y: node.y, width: node.objectWidth ?? cardWidth,
+           height: node.objectHeight ?? cardHeight)
+  }
+}
+
+final class CanvasGeometry {
+  let nodes: CanvasIndex
+  let edges: CanvasIndex
+  let byKey: [String: Int]
+  init(_ scene: GraphSnapshot) {
+    nodes = CanvasIndex(scene.nodes.map(scene.box))
+    byKey = Dictionary(uniqueKeysWithValues: scene.nodes.enumerated().map { ($1.key, $0) })
+    edges = CanvasIndex(scene.edges.map { edge in
+      var rect = CGRect.null
+      for p in edge.points where p.count == 2 {
+        rect = rect.union(CGRect(x: p[0], y: p[1], width: 0.01, height: 0.01))
+      }
+      return rect.isNull ? .zero : rect.insetBy(dx: -18, dy: -18)
+    })
+  }
+}
+
+final class CanvasGeometryCache: ObservableObject {
+  private var cached: (UUID, CanvasGeometry)?
+  func resolve(_ scene: GraphSnapshot) -> CanvasGeometry {
+    if let cached, cached.0 == scene.sceneID { return cached.1 }
+    let value = CanvasGeometry(scene)
+    cached = (scene.sceneID, value)
+    return value
+  }
+}
+
+struct CanvasTool {
+  enum Mode { case ink, marquee, erase }
+  let mode: Mode
+  let color: Color
+  let weight: CGFloat
+  let finish: ([CGPoint], Set<String>) -> Void
+}
+
+struct CanvasInput: View {
+  let tool: CanvasTool
+  let offset: CGPoint
+  let zoom: CGFloat
+  let scene: GraphSnapshot
+  let geometry: CanvasGeometry
+  @GraphState private var points: [CGPoint] = []
+  @GestureState private var drawing = false
+
+  var body: some View {
+    Canvas { context, _ in
+      guard let first = points.first, let last = points.last else { return }
+      if tool.mode == .marquee {
+        let path = Path(CGRect(x: first.x, y: first.y, width: last.x-first.x,
+                               height: last.y-first.y).standardized)
+        context.fill(path, with: .color(.accentColor.opacity(0.1)))
+        context.stroke(path, with: .color(.accentColor), style: StrokeStyle(dash: [4,3]))
+      } else {
+        var path = Path()
+        path.addLines(points)
+        context.stroke(path, with: .color(tool.mode == .erase ? .red.opacity(0.4) : tool.color),
+                       style: StrokeStyle(lineWidth: tool.mode == .erase ? 20 : tool.weight * zoom,
+                                          lineCap: .round, lineJoin: .round))
+      }
+    }
+    .contentShape(Rectangle())
+    .gesture(DragGesture(minimumDistance: 0).updating($drawing) { _, value, _ in value = true }
+      .onChanged { event in
+        if let last = points.last, hypot(event.location.x-last.x,event.location.y-last.y) < 0.7 { return }
+        if points.count < 32767 { points.append(event.location) }
+      }.onEnded { event in
+        let world = (points + [event.location]).map {
+          CGPoint(x: min(100000, max(0, ($0.x-offset.x)/zoom)),
+                  y: min(100000, max(0, ($0.y-offset.y)/zoom)))
+        }
+        points = []
+        guard let first = world.first, let last = world.last else { return }
+        var hits = Set<String>()
+        if tool.mode == .marquee {
+          let rect = CGRect(x: first.x, y: first.y, width: last.x-first.x,
+                            height: last.y-first.y).standardized.insetBy(dx: -0.5, dy: -0.5)
+          hits = Set(geometry.nodes.query(rect).map { scene.nodes[$0].key })
+        } else if tool.mode == .erase {
+          let radius = 10 / zoom
+          for point in world {
+            let rect = CGRect(origin: point, size: .zero).insetBy(dx: -radius,dy: -radius)
+            for i in geometry.nodes.query(rect) {
+              let node = scene.nodes[i]
+              if let path = node.stroke, !hits.contains(node.key) {
+                let local = CGPoint(x: point.x-node.x, y: point.y-node.y)
+                if path.strokedPath(StrokeStyle(lineWidth: radius*2 + (node.weight ?? 3),
+                                                  lineCap: .round, lineJoin: .round)).contains(local) {
+                  hits.insert(node.key)
+                }
+              }
+            }
+          }
+        }
+        tool.finish(world, hits)
+      })
+    .onChange(of: drawing) { if !drawing { points = [] } }
+  }
+}
+
+extension GraphSnapshot.Node {
+  var stroke: Path? {
+    guard let ink else { return nil }
+    var path = Path()
+    path.addLines(ink.map { CGPoint(x: $0[0], y: $0[1]) })
+    return path
+  }
+}

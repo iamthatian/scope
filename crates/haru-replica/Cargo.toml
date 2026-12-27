@@ -1,0 +1,11 @@
+[package]
+name = "haru-replica"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+loro = "1.21.3"
+haru-model.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+base64 = "0.22"
