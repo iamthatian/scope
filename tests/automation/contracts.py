@@ -124,6 +124,10 @@ def exercise(root, protocol, catalog, signed_specs=None):
             kind={"notes": "folder", "tasks": "project", "journal": "journal"}[app],
         )["row"]["id"]
         assert run("input", body="메모 !high", surface="body")["title"] == "메모 !high"
+        today = "2026-12-27"
+        activity = dict(day=today, tracking="habit", name="Read")
+        tracked = run("tracking", today=today, rows=[activity])
+        assert tracked["habits"][0]["done"] and tracked["habits"][0]["streak"] == 1
         tag = run("group", name="daily", kind="tag")["row"]["id"]
         data = {"body": "한글 Hello", "fields": {"collectionID": key, "tagIDs": [tag]}}
         if app != "journal":
@@ -192,6 +196,12 @@ def exercise(root, protocol, catalog, signed_specs=None):
         run("occurrence", body="abc", query="b")
         run("statistics", body="abc")
         run("editText", command="heading", body="abc", location=0)
+        anchor = uuid.uuid4().hex
+        linked = run("editText", command="linkBlock", body="한🌱", location=0, label=anchor)
+        assert linked["anchor"] == anchor
+        moved = "abc\n" + linked["body"]
+        block = run("editText", command="findBlock", body=moved, location=0, label=anchor)
+        assert (block["location"], block["length"]) == (4, 3)
         run("decorations", body="**abc**")
         run("outline", body="# Heading")
         run("shiftList", body="- abc\n- xyz", line=1, inward=True)
@@ -218,6 +228,12 @@ def exercise(root, protocol, catalog, signed_specs=None):
             assert created["title"] == "Review" and created["collectionID"] == key
             assert created["tagIDs"] == [tag] and created["priority"] == 3
             assert created["planned"] == preview["fields"]["planned"]
+            assert run("spokenTasks", body="전화. Clean.") == ["전화", "Clean"]
+            phases = run("focusPhases", start=0, minutes=25)
+            assert len(phases) == 8 and phases[7]["end"] == 7800
+            csv = "Title,List Name,Status\nReview,Personal,1"
+            assert run("tickTick", zone="UTC", body=csv)["rows"][0]["closed"]
+            assert run("importTickTick", body=csv, parseZone="UTC")["name"] == "1"
             run("taskChange", targets=[target()], command="priority", value=2)
             run("duplicate", **target())
             run("restructure", **target(), command="copyTree")
