@@ -15,6 +15,14 @@ fn label(value: &str) -> Result<&str> {
     Ok(s)
 }
 pub fn validate(row: &Value) -> Result<()> {
+    if !row["tracking"].is_null()
+        && !matches!(
+            row["tracking"].as_str(),
+            Some("annual" | "countdown" | "habit")
+        )
+    {
+        return Err("Invalid tracker".into());
+    }
     for key in ["mood", "place"] {
         if !row[key].is_null() {
             label(field(row, key)?)?;

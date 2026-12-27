@@ -1,4 +1,4 @@
-import {article, markdown} from "./article.mjs";
+import {article, markdown, taskURL} from "./article.mjs";
 const field = id => document.getElementById(id);
 const api = globalThis.browser ?? globalThis.chrome;
 try {
@@ -7,6 +7,7 @@ try {
   for (const key of ["title","text","source"]) field(key).value = data.result[key];
   if (!data.result.text) field("message").textContent = "Select text on the page, then reopen the clipper.";
   field("save").disabled = false;
+  field("task").disabled = false;
 } catch {
   field("message").textContent = "This page cannot be clipped. Try an ordinary web article.";
 }
@@ -20,4 +21,9 @@ field("save").onclick = () => {
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     field("message").textContent = "In Haru, use Capture and export → Choose files to import the clip.";
   } catch (error) {field("message").textContent = error.message;}
+};
+field("task").onclick = () => {
+  try {
+    location.href = taskURL({title:field("title").value, text:field("text").value, source:field("source").value});
+  } catch (error) { field("message").textContent = error.message; }
 };

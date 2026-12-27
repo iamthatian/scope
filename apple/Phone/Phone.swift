@@ -504,6 +504,9 @@ struct PhoneHome: View {
       }
     #endif
     .captureShortcuts(w)
+    #if TASKS
+      .onAppear { WatchCompanion.shared.start(w) }
+    #endif
     .sheet(isPresented: $w.exchanging) {
       CaptureComposer(w: w) { row in path = [row.id] }
     }

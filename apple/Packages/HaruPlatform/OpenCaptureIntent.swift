@@ -12,3 +12,14 @@ struct OpenCaptureIntent: AppIntent {
     return .result()
   }
 }
+
+#if os(iOS)
+import ActivityKit
+struct HaruFocusAttributes: ActivityAttributes {
+  struct ContentState: Codable, Hashable {
+    let boundaries: [Date]
+  }
+  let taskID: UUID
+  let started: Date
+}
+#endif

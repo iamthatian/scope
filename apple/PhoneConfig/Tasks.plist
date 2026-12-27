@@ -2,7 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>NSCameraUsageDescription</key>
+	<key>NSSupportsLiveActivities</key><true/>
+    <key>NSCameraUsageDescription</key>
     <string>Scan a document to attach it as a PDF to the item you are editing.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>Transcribe a recording on this device when you choose Transcribe.</string>
 <key>NSMicrophoneUsageDescription</key>

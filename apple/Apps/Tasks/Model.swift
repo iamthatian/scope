@@ -194,7 +194,7 @@ enum Scope: String, CaseIterable {
         error = "This task changed since the reminder. Open it to review."
         return
       }
-      if action == "complete" { toggle(task) } else { change([task], "snooze") }
+      if action == "complete" { toggle(task) } else { change([task], "snooze", .number(TaskReminders.snoozeMinutes)) }
       return
     }
     guard let url = URL(string: "haru-tasks://task/" + id.uuidString) else { return }
@@ -205,6 +205,25 @@ enum Scope: String, CaseIterable {
   @Published var area: String?
   private(set) var plan = Storage.TaskPlan()
   private let reminders = TaskReminders()
+  private var finishTimer: Task<Void, Never>?
+  private func scheduleTimerEnd(_ plans: [UUID: [FocusPhase]]) {
+    finishTimer?.cancel()
+    guard !hasDrafts, let first = plans.compactMap({ pair -> (UUID, Date, Date)? in
+      guard let start = pair.value.first?.start, let end = pair.value.last?.end else { return nil }
+      return (pair.key, start, end)
+    }).min(by: { $0.2 < $1.2 }) else { return }
+    finishTimer = Task { [weak self] in
+      do {
+        while first.2 > Date() {
+          try await Task.sleep(for: .seconds(min(3600, max(0, first.2.timeIntervalSinceNow))))
+        }
+        try Task.checkCancellation()
+        guard let self, !self.hasDrafts, let row = self.item(first.0),
+          row.focusStart == first.1, row.pomodoro != nil else { return }
+        self.change([row], "stop")
+      } catch { return }
+    }
+  }
   private var endOfDay = Date.distantPast
   override init() {
     super.init()
@@ -218,7 +237,7 @@ enum Scope: String, CaseIterable {
     previous.body = new.body
     previous.title = new.title
     if filter.sort != "modified" { previous.modified = new.modified }
-    if previous != new || new.reminder != nil || new.placeAlert != nil || endOfDay <= Date() {
+    if previous != new || new.reminder != nil || new.snoozedUntil != nil || new.placeAlert != nil || endOfDay <= Date() {
       recordsChanged()
     }
   }
@@ -231,10 +250,10 @@ enum Scope: String, CaseIterable {
         filter: filter, workflows: workflows, deadlineEnds: deadlineEnds(end), generation: loadingGeneration)
       endOfDay = end
       let dates = Dictionary(
-        uniqueKeysWithValues: plan.reminders.compactMap { key, date in
+        uniqueKeysWithValues: plan.alerts.compactMap { key, date in
           UUID(uuidString: key).map { ($0, date) }
         })
-      let keys = Set(plan.reminders.keys).union(plan.places.keys)
+      let keys = Set(plan.alerts.keys).union(plan.places.keys)
       let revisions = keys.isEmpty ? [:] : Dictionary(
         uniqueKeysWithValues: items.compactMap { row -> (String, Int)? in
           let key = row.id.uuidString
@@ -244,7 +263,15 @@ enum Scope: String, CaseIterable {
       guard ProcessInfo.processInfo.environment["HARU_LIVE_ID"] == nil else { return }
       #endif
       guard Storage.benchmarkRoot == nil else { return }
-      reminders.reconcile(dates, places: plan.places, revisions: revisions) { [weak self] in
+      var phases = [UUID: [FocusPhase]]()
+      for row in items where !row.trashed && row.focusStart != nil && row.pomodoro != nil && row.completed == nil && row.canceled == nil {
+        phases[row.id] = try FocusPhase.plan(row)
+      }
+      #if os(iOS)
+        FocusActivity.sync(phases)
+      #endif
+      scheduleTimerEnd(phases)
+      reminders.reconcile(dates, phases: phases, places: plan.places, revisions: revisions) { [weak self] in
         self?.error = $0
       }
     } catch { self.error = error.localizedDescription }
@@ -295,6 +322,23 @@ enum Scope: String, CaseIterable {
     selected = nil
   }
   func receive(_ url: URL) {
+    if url.scheme == "haru-tasks", url.host == "today" { browse(.today); return }
+    if url.scheme == "haru-tasks", url.host == "focus" { review = .focus; return }
+    if url.scheme == "haru-tasks", url.host == "clip" {
+      guard !Privacy.shared.locked, url.absoluteString.utf8.count <= 32768,
+        let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+        let title = params.first(where: { $0.name == "title" })?.value, !title.isEmpty,
+        let source = params.first(where: { $0.name == "source" })?.value,
+        let link = URL(string: source), ["https","http"].contains(link.scheme), link.host != nil, link.user == nil, link.password == nil
+      else { error = "Unlock Tasks and share a valid web link."; return }
+      let text = params.first(where: { $0.name == "text" })?.value ?? ""
+      do {
+        _ = try CaptureQueue(kind: .tasks, name: "editing").save(
+          CaptureDraft(body: title + "\n" + text, url: source, destination: .tasks))
+        exchanging = true
+      } catch { self.error = error.localizedDescription }
+      return
+    }
     guard let row = resolve(url) else { return }
     checkpoint()
     filter = SearchFilter()
@@ -336,10 +380,14 @@ enum Scope: String, CaseIterable {
       scope == .today
       ? Date()
       : scope == .upcoming ? captureDate : nil
+    let defaults = UserDefaults.standard
+    let priority = defaults.integer(forKey: "taskDefaultPriority")
+    let duration = defaults.integer(forKey: "taskDefaultDuration")
     let options = inputOptions(references: titles.contains { $0.contains("/blocked:") })
     let rows = titles.map { title in
       var task = Todo(
-        title: title, planned: planned, waiting: scope == .waiting ? true : nil,
+        title: title, planned: planned, duration: duration > 0 ? duration : nil,
+        priority: (1...3).contains(priority) ? priority : nil, waiting: scope == .waiting ? true : nil,
         someday: scope == .someday ? true : nil, revision: 1,
         collectionID: group.isEmpty ? nil : group, tagIDs: tagFilter.map { [$0] })
       if !title.contains(where: { $0.isNewline }) {

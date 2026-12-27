@@ -214,6 +214,23 @@
         revision: task.revision, event: fields)
       _ = try Storage.perform(req, as: String.self)
     }
+    func resize(_ item: Appointment, task: Todo, minutes: Int) {
+      guard let store, let id = item.task, id == task.id,
+        let event = store.event(withIdentifier: item.identifier),
+        event.startDate == item.start, event.endDate == item.end, event.title == item.title,
+        event.calendar.allowsContentModifications, snapshot(event, for: id) != nil,
+        (1...1440).contains(minutes) else {
+          error = "This block changed or cannot be edited. Refresh and try again."
+          return
+        }
+      do {
+        let block = try TaskAccess.calendarBlock(task, start: item.start, minutes: minutes)
+        event.endDate = block.end
+        try store.save(event, span: .thisEvent, commit: true)
+        error = nil
+        refresh()
+      } catch { event.reset(); self.error = error.localizedDescription }
+    }
     func adopt(_ item: Appointment, task: Todo) {
       guard let store, EKEventStore.authorizationStatus(for: .event) == .fullAccess,
         let event = store.event(withIdentifier: item.identifier),

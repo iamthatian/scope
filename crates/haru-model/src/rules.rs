@@ -75,7 +75,7 @@ pub fn validate(project: &Value) -> Result<()> {
                     stage(project, field(action, "destination")?)?;
                 }
                 "priority" if action["priority"].as_u64().is_some_and(|v| v <= 3) => (),
-                "duration"
+                "duration" | "remindAfter"
                     if action["minutes"]
                         .as_u64()
                         .is_some_and(|v| (1..=1440).contains(&v)) =>
@@ -157,6 +157,10 @@ pub fn apply(
                         action["priority"].clone()
                     }
                 }
+                "remindAfter" if !terminal => {
+                    row["reminder"] =
+                        json!(now + action["minutes"].as_f64().ok_or("Invalid minutes")? * 60.)
+                }
                 "duration" => row["duration"] = action["minutes"].clone(),
                 "wait" if !terminal => row["waiting"] = json!(true),
                 "resume" => row["waiting"] = json!(false),
@@ -213,12 +217,13 @@ mod tests {
     fn estimate_and_waiting_are_validated_and_applied_together() {
         let mut p = json!({"planning":{"stages":[],"automations":[
             {"id":"r","enabled":true,"trigger":"priority","actions":[
-                {"id":"a","kind":"duration","minutes":40},{"id":"b","kind":"wait"}]}
+                {"id":"a","kind":"duration","minutes":40},{"id":"b","kind":"wait"},{"id":"c","kind":"remindAfter","minutes":5}]}
         ]}});
         let before = json!({"revision":1,"priority":1});
         let mut row = json!({"revision":2,"priority":3});
         apply(&p, &before, &mut row, 123., None).unwrap();
         assert_eq!(row["duration"], 40);
+        assert_eq!(row["reminder"], 423.);
         assert_eq!(row["waiting"], true);
         let effects = &mut p["planning"]["automations"][0]["actions"];
         effects[0]["minutes"] = json!(0);

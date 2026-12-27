@@ -26,15 +26,21 @@
       init(fixture: UUID) { prefix = "haru.probe." + fixture.uuidString + "." }
       func settled() async { await pending?.value }
     #endif
+    static var snoozeMinutes: Int {
+      let minutes = UserDefaults.standard.integer(forKey: "taskSnoozeMinutes")
+      return (1...10080).contains(minutes) ? minutes : 10
+    }
     private var pending: Task<Void, Never>?
     private struct Plan: Equatable {
-      let dates: [UUID: Date]
+      let dates: [UUID: [Date]]
+      let phases: [UUID: [FocusPhase]]
       let places: [String: PlaceAlert]
       let revisions: [String: Int]
     }
     private var last: Plan?
     func reconcile(
-      _ dates: [UUID: Date], places: [String: PlaceAlert], revisions: [String: Int],
+      _ dates: [UUID: [Date]], phases: [UUID: [FocusPhase]] = [:], places: [String: PlaceAlert],
+      revisions: [String: Int],
       report: @escaping (String) -> Void
     ) {
       guard Bundle.main.bundleIdentifier != nil,
@@ -50,7 +56,8 @@
       #endif
       let keys = Set(dates.keys.map(\.uuidString)).union(regions.keys)
       let plan = Plan(
-        dates: dates, places: regions, revisions: revisions.filter { keys.contains($0.key) })
+        dates: dates, phases: phases, places: regions,
+        revisions: revisions.filter { keys.contains($0.key) })
       guard plan != last else { return }
       last = plan
       // Wait for any in-flight system add to finish before taking the next snapshot.
@@ -74,8 +81,8 @@
             guard let key = info["task"] as? String, info["revision"] as? Int == revisions[key]
             else { return true }
             if notification.request.identifier.hasPrefix(prefix + "place.") { return regions[key] == nil }
-            guard let id = UUID(uuidString: key), let date = dates[id] else { return true }
-            return date.timeIntervalSince(notification.date) > 1
+            guard let id = UUID(uuidString: key), let times = dates[id] else { return true }
+            return !times.contains { notification.request.identifier == prefix + "\($0.timeIntervalSinceReferenceDate.bitPattern)." + key && $0.timeIntervalSince(notification.date) <= 1 }
           }
           if !stale.isEmpty {
             center.removeDeliveredNotifications(withIdentifiers: stale.map { $0.request.identifier })
@@ -103,10 +110,14 @@
               add(key, "place.", UNLocationNotificationTrigger(region: region, repeats: true))
             }
           #endif
+          let placeCount = requests.count
           var calendar = Calendar(identifier: .gregorian)
           calendar.timeZone = TimeZone(secondsFromGMT: 0)!
           let now = Date()
-          for (id, date) in dates.filter({ $0.value > now }).sorted(by: { ($0.value, $0.key.uuidString) < ($1.value, $1.key.uuidString) }) {
+          let upcoming = dates.flatMap { id, times in
+            times.filter { $0 > now }.map { (id, $0) }
+          }.sorted { ($0.1, $0.0.uuidString) < ($1.1, $1.0.uuidString) }
+          for (id, date) in upcoming {
             // Schedule an absolute instant, including during DST folds. UN triggers
             // have second precision. Rounding down can make a near-term date past.
             let instant = Date(timeIntervalSince1970: ceil(date.timeIntervalSince1970))
@@ -114,9 +125,32 @@
             components.calendar = calendar
             components.timeZone = calendar.timeZone
             add(
-              id.uuidString, "",
+              id.uuidString, "\(date.timeIntervalSinceReferenceDate.bitPattern).",
               UNCalendarNotificationTrigger(dateMatching: components, repeats: false))
           }
+          for (id, phase) in phases.flatMap({ id, list in list.map { (id, $0) } }).sorted(by: {
+            $0.1.end < $1.1.end
+          }) where phase.end > now {
+            let content = UNMutableNotificationContent()
+            content.title = "Haru Focus"
+            content.body =
+              phase.work
+              ? "Time for a break." : phase.round == 4 ? "Four rounds complete." : "Time to focus."
+            content.sound = .default
+            content.userInfo = ["task": id.uuidString]
+            let components = Calendar.current.dateComponents(in: TimeZone.current, from: phase.end)
+            requests.append(
+              UNNotificationRequest(
+                identifier: prefix + "phase." + id.uuidString + "." + String(phase.round)
+                  + String(phase.work), content: content,
+                trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: false)))
+          }
+          // Keep region monitoring first, then reserve remaining slots in fire order.
+          let timed = requests.dropFirst(placeCount).map { request in
+            let date = (request.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate()
+            return (date ?? Date.distantFuture, request)
+          }.sorted { $0.0 < $1.0 }
+          requests = Array(requests.prefix(placeCount)) + timed.map(\.1)
           let desired = Dictionary(uniqueKeysWithValues: requests.prefix(64).map { ($0.identifier, $0) })
           let unchanged = Set(existing.compactMap { old -> String? in
             guard let new = desired[old.identifier], old.trigger is UNCalendarNotificationTrigger,
@@ -135,7 +169,7 @@
                 UNNotificationAction(
                   identifier: "complete", title: "Complete", options: .authenticationRequired),
                 UNNotificationAction(
-                  identifier: "snooze", title: "Snooze 10 minutes", options: .authenticationRequired
+                  identifier: "snooze", title: "Snooze", options: .authenticationRequired
                 ),
                 UNNotificationAction(
                   identifier: "reschedule", title: "Reschedule", options: .foreground),

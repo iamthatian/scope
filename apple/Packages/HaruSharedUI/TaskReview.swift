@@ -3,6 +3,9 @@
   import Charts
 
   enum ReviewView: String, CaseIterable, Identifiable {
+    case matrix = "Eisenhower matrix"
+    case focus = "Focus"
+    case migrate = "Import TickTick"
     case timeline = "Timeline"
     case board = "Board"
     case review = "Weekly review"
@@ -25,6 +28,9 @@
       NavigationStack {
         Group {
           switch mode {
+          case .matrix: PriorityMatrix(w: w, open: open)
+          case .focus: FocusSessions(w: w)
+          case .migrate: TickTickImport(w: w)
           case .review: week
           case .timeline:
             VStack {
@@ -52,7 +58,7 @@
       #endif
     }
     func load() {
-      guard mode != .board, mode != .dependencies else { return }
+      guard mode == .review || mode == .timeline else { return }
       do {
         state.result = try TaskAccess.report(day: state.date, visible: w.visible.map(\.id))
       } catch { w.error = error.localizedDescription }
@@ -77,6 +83,9 @@
           "\(state.result.count) completions · "
             + Duration.seconds(state.result.focus).formatted(.time(pattern: .hourMinuteSecond))
             + " focused")
+        LabeledContent("Focus sessions", value: String(state.result.sessionCount))
+        LabeledContent("Longest focus interval", value: Duration.seconds(state.result.longest).formatted(.time(pattern: .hourMinuteSecond)))
+        LabeledContent("Skipped occurrences", value: String(state.result.skips))
         if let info = state.result.insights?[""] { TaskInsights(info: info) }
         Section("Completed") { ForEach(state.result.done, id: \.self) { row($0) } }
         Section("Planned or due") { ForEach(state.result.planned, id: \.self) { row($0) } }

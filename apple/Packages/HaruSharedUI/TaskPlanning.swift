@@ -218,6 +218,13 @@
         if row.focusStart != nil {
           Button("Stop focus timer") { w.change([row], "stop") }
         } else {
+          Menu("Start Pomodoro") {
+            ForEach([15, 25, 45, 60], id: \.self) { minutes in
+              Button("\(minutes) min × 4") {
+                if w.change([row], "focus", .number(minutes)) { w.review = .focus }
+              }
+            }
+          }
           Button("Start focus timer") { w.change([row], "focus") }
         }
         Button("Repeat…") { w.repeatTask = row }

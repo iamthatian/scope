@@ -39,10 +39,12 @@ import SwiftUI
     let waiting = Todo(
       title: "Send files to the print shop", dependencies: [root.id.uuidString], status: "backlog",
       revision: 1, collectionID: p.id)
-    let extra = Todo(title: "Buy envelopes", duration: 10, revision: 1, collectionID: p.id)
+    let alert = Date(timeIntervalSinceReferenceDate: 999999999)
+    let extra = Todo(title: "Buy envelopes", duration: 10, reminder: alert, alertMinutes: [5, 60], revision: 1, collectionID: p.id)
     _ = try TaskAccess.create([root, waiting, extra])
     w.reload()
     check(w.visible.count == 3 && w.plan.blocked.contains(waiting.id), "Load tasks")
+    check(w.plan.alerts[extra.id.uuidString] == [alert.addingTimeInterval(-3600), alert.addingTimeInterval(-300), alert], "Persisted alerts")
     var graphRequest = try Storage.Request(.tasks, "graph")
     graphRequest.projection = .dependencies
     graphRequest.focus = waiting.id.uuidString
@@ -234,6 +236,36 @@ import SwiftUI
         width: 980, height: 500, name: "backlinks")
     }
     try await automationTests(fresh)
+    let timer = Todo(title: "Pomodoro", date: Date(), priority: 3, revision: 1)
+    _ = try TaskAccess.create([timer])
+    let app = TaskList()
+    check(app.plan.matrix.first?.contains(timer.id) == true, "Important and urgent task")
+    check(app.change([timer], "focus", .number(25)), "Begin Pomodoro")
+    let active = TaskList().item(timer.id)!
+    let phases = try FocusPhase.plan(active)
+    check(phases.count == 8 && phases[0].work && !phases[1].work, "Restore work and break intervals")
+    if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
+      try render(TaskReview(w: app, mode: .focus), width: 700, height: 590, name: "focus")
+      try render(TaskReview(w: app, mode: .matrix), width: 700, height: 590, name: "matrix")
+    }
+    check(app.change([active], "stop"), "Stop Pomodoro")
+    check(TaskList().item(timer.id)?.pomodoro == nil, "Timer cleared")
+    let raw = try JSONEncoder().encode(["action":"tickTick","zone":"UTC","body":"Title,List Name,Status,Priority\nReview,Work,0,5"])
+    let preview = try JSONDecoder().decode(TickTickImport.Preview.self, from: Data(haruCommand(input: String(decoding: raw, as: UTF8.self)).utf8))
+    check(preview.rows.first?.priority == 3, "Decode TickTick preview")
+    var migration = try Storage.Request(.tasks, "importTickTick")
+    migration.body = "Title,List Name,Status,Priority\nReview,Work,0,5"
+    migration.parseZone = "UTC"
+    migration.now = Date()
+    _ = try Storage.perform(migration, as: String.self)
+    let migrated = TaskList()
+    check(migrated.items.contains { $0.title == "Review" && $0.priority == 3 && $0.collectionID != nil },
+          "Reload imported TickTick project")
+    app.receive(URL(string: "haru-tasks://clip?title=Read&source=https%3A%2F%2Fexample.org&text=First")!)
+    let queue = CaptureQueue(kind: .tasks, name: "editing")
+    let clip = try queue.read(queue.list().first!)
+    check(clip.body == "Read\nFirst" && clip.url == "https://example.org", "Browser review draft")
+    print("PASS priority matrix, focus restore, TickTick preview and browser draft")
     print("PASS task workflows, selection rollback, undo, filters, templates and reload")
   }
   @MainActor static func automationTests(_ w: TaskList) async throws {

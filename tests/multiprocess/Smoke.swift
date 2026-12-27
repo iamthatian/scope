@@ -374,7 +374,7 @@ import PDFKit
         #elseif TASKS
           library.handleReminder("snooze", key: appended.id.uuidString, revision: recorded.revision)
           let after = library.item(appended.id)!
-          precondition(after.reminder!.timeIntervalSinceNow > 580)
+          precondition(after.snoozedUntil!.timeIntervalSinceNow > 580)
           library.handleReminder("complete", key: after.id.uuidString, revision: appended.revision)
           precondition(library.item(after.id)?.completed == nil)
           library.handleReminder("complete", key: after.id.uuidString, revision: after.revision)

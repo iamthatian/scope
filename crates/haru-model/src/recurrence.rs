@@ -332,6 +332,7 @@ pub fn advance_project(project: &mut Value, members: &mut [Value], now: f64) -> 
                 .as_array_mut()
                 .ok_or("Invalid history")?
                 .push(event);
+            task.as_object_mut().ok_or("Invalid task")?.remove("snoozedUntil");
             task["completed"] = Value::Null;
             if task["planned"].is_null() {
                 task["planned"] = json!(cursor)
