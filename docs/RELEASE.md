@@ -9,8 +9,10 @@ Run from the checkout on an Apple Silicon Mac with Xcode, the iOS Simulator runt
 | `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | Rust diagnostics |
 | `scripts/check.sh` | Workspace tests, native app builds, plain and encrypted replica retries, Mac editor, isolation, restore, exports and privacy |
 | `scripts/check-automation.sh` and `node tests/platform/clip.mjs` | CLI, MCP, Swift owner bridge, browser capture |
+| `python3 tests/platform/release.py` | Simulated distribution files, certificate and entitlement failures, tampered package rejection, preservation of the last verified ZIP |
 | `scripts/check-phone-link.sh` and `scripts/check-share.sh` | Device and simulator links, embedded extension bundle IDs |
 | `scripts/simulator-replica.sh` or build **Simulator Replicas** on My Mac | Mac and a newly created iOS simulator exchange encrypted records, edit offline, reopen and verify text, media, retries, privacy and account fences. Xcode writes `build/simulator-replica.log`. The script disposes of its own simulator. |
+| `scripts/simulator-acceptance.sh` or build **Simulator Acceptance** on My Mac | Builds all three Debug apps using Xcode, creates a new iPhone 17 simulator, runs the checks below, then removes only that simulator. Check `build/release/acceptance.log` for `PASS simulator acceptance`. |
 | **Benchmark Notes**, **Benchmark Tasks**, **Benchmark Journal** | Run each on an iOS simulator. Wait for 40 imports and the mounted editor verdict. These schemes use a temporary library. |
 | `HARU_BENCH_COUNT=2500 scripts/bench.sh` | Optimized offscreen Mac benchmarks. Check every p95 line against the budget. |
 | **Verify Haru** on My Mac | Signed development builds, entitlements, Vision and Keychain. Check the current run of `build/cloud/verification.log`. |
@@ -18,13 +20,27 @@ Run from the checkout on an Apple Silicon Mac with Xcode, the iOS Simulator runt
 
 The simulator replica fixture uses real Rust/Loro stores and CloudKit record conversion with a test key exchange. The live Mac test uses Apple's private development database. Validate actual iCloud Keychain propagation separately using a signed-in test account on two devices. Keep personal libraries out of test runs.
 
-## TestFlight preparation
+## Isolated simulator coverage
 
-1. Run `python3 scripts/check-release.py`. Each extension may only access its own capture inbox. Journal's database stays private. Check the migration exception in each Mac entitlement file before submission.
-2. Run `scripts/archive.sh --unsigned` for a structural dry run. On the signing Mac, run `scripts/archive.sh` for local signed Release archives. Each run uses a new directory under `build/archives`. The scripts never submit a build or request changes to the developer account.
-3. In Xcode Organizer, verify each selected build number and distribution team. Check the host and capture extension use the same version. Validate signing and the provisioning profiles for both. Run `python3 scripts/check-release.py --distribution` with the paths to the signed distribution app bundles after export. Development-signed archives are expected to fail this distribution check.
-4. In CloudKit Console, review the development-to-production diff separately for `iCloud.dev.ianpark.haru-notes`, `iCloud.dev.ianpark.haru-tasks` and `iCloud.dev.ianpark.haru-journal`. Verify the private zone record type `UpdateBatch` and the optional fields `payload` (Bytes) and `asset` (Asset). Confirm pending writes are acknowledged after retries and large assets reopen. Keep development fixture zones out of production.
-5. Obtain release approval before deploying a schema or uploading a build. After distribution, use disposable records on a test account. Test offline concurrent edits, airplane-mode restart, missing and restored keys, account changes, deletion, links and media on both platforms. Verify there are no Journal bodies in Notes, Tasks or the shared index.
+Each run exercises 250 synthetic records and 40 imports per app. The runner fails when a p95 budget is exceeded. UIKit mounts the editor at the largest Dynamic Type size with RTL layout and increased contrast, commits mixed-script marked text, revisits an emoji selection, links another record and verifies undo. Each app tests a synchronizable Keychain lookup between two independent library keys on the same simulator. The simulator has no signed-in iCloud account.
+
+Tasks uses a disposable EventKit calendar for duplicate detection, task and event edits, conflict resolution, deadline preservation, undo and unlink. The GitHub transport replays local responses with a synthetic token and exercises Keychain storage, authentication errors and removal. Notes and Journal import local fixtures for ENEX, Obsidian, Apple Notes, Apple Journal, Day One and Diarium. Keep the separate interactive checks for real keyboards, VoiceOver, private repository access and vendor-export fidelity.
+
+## Local signing and distribution
+
+Use the shared schemes in `apple/Haru.xcworkspace` with **My Mac** as the destination. Use Product → Build. These schemes use post-actions. Check the log timestamp and final PASS line even if Xcode shows a successful build.
+
+1. Run `python3 scripts/check-release.py`. Each extension may only access its own capture inbox. Journal's database stays private. Mac migration access is limited to a read-only exception for each app's own legacy directory.
+2. Run `scripts/archive.sh --unsigned` for a structural dry run. **Local Release** or `scripts/archive.sh` creates six signed Release archives under a new `build/archives/run.*` directory. Look for `PASS six signed archives` in `build/release/signing.log` when building from Xcode. The selected directory is written to `build/release/selected-archives` only after a successful signed run. Check this selection before exporting.
+3. **Distribution Export** runs `scripts/distribution-export.sh` for the selected archives. Xcode may create or refresh signing certificates and provisioning profiles with automatic signing. The export destination is always disk. Version management and symbol uploads are disabled. The script rechecks the archives, verifies installer signatures, extracts each package and checks signed app and extension entitlements. It verifies production push, production CloudKit, the distribution team, identifiers and matching host and extension versions. Check `build/release/exports.log` for `PASS six local distribution packages`. To use only existing signing materials, `scripts/archive.sh --local-export` runs archive and export without provisioning updates.
+4. The run directory contains `Haru-distribution.zip` with three Mac App Store packages, three iOS App Store packages and `SHA256SUMS`. To rebuild the ZIP from verified packages, run `python3 scripts/check-release.py --collect "$(cat build/release/selected-archives)"`. It refuses changed packages. Use development builds for direct installation.
+
+## Deferred production steps
+
+Local exports do not validate the App Store Connect listing, deploy a schema or submit to TestFlight. Keep those operations separate from local signing.
+
+1. Before any future deployment, review the CloudKit diff for each of `iCloud.dev.ianpark.haru-notes`, `iCloud.dev.ianpark.haru-tasks` and `iCloud.dev.ianpark.haru-journal`. Verify the private zone type `UpdateBatch` and optional fields `payload` (Bytes) and `asset` (Asset). Review public database grants and indexes independently. Keep development fixture zones out of production.
+2. Obtain release approval before deploying a schema or uploading a build. Check build numbers against App Store Connect and include the Mac migration justification for review. After distribution, use disposable records on a test account to test offline concurrent edits, airplane-mode restart, missing and restored keys, account changes, deletion, links and media on both platforms. Confirm pending writes are acknowledged after retries, large assets reopen and Journal bodies stay out of Notes, Tasks and the shared index.
 
 ## Interactive acceptance
 

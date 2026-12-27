@@ -59,6 +59,9 @@
     func check(token: String? = nil) async throws -> Result {
       let request = try request(token: token)
       let config = URLSessionConfiguration.ephemeral
+      #if HARU_ACCEPTANCE && targetEnvironment(simulator)
+        config.protocolClasses = [RepositoryFixture.self]
+      #endif
       config.httpShouldSetCookies = false
       config.urlCredentialStorage = nil
       let session = URLSession(

@@ -20,6 +20,7 @@ jobs:
       - run: ./scripts/check-automation.sh
       - run: node tests/platform/clip.mjs
       - run: python3 scripts/check-release.py
+      - run: python3 tests/platform/release.py
   apple:
     runs-on: macos-26
     timeout-minutes: 75
@@ -30,6 +31,7 @@ jobs:
       - run: ./scripts/check-phone-link.sh
       - run: ./scripts/check-share.sh
       - run: ./scripts/simulator-replica.sh
+      - run: ./scripts/simulator-acceptance.sh || { tail -80 build/release/acceptance.log; exit 1; }
       - run: ./scripts/archive.sh --unsigned
   benchmark:
     if: github.event_name == 'workflow_dispatch'

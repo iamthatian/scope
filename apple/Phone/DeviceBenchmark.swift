@@ -12,6 +12,9 @@
         if let exercise {
           DeviceEditorCheck(w: exercise) { status in
             report += "\n\n" + status
+            #if HARU_ACCEPTANCE && targetEnvironment(simulator)
+              Acceptance.finish(report)
+            #endif
             print(report)
             self.exercise = nil
           }
@@ -39,9 +42,15 @@
           #else
             w.create()
           #endif
+          #if HARU_ACCEPTANCE && targetEnvironment(simulator)
+            report += "\n" + (try await Acceptance.check())
+          #endif
           exercise = w
         } catch {
           report = error.localizedDescription
+          #if HARU_ACCEPTANCE && targetEnvironment(simulator)
+            Acceptance.finish("FAIL " + report)
+          #endif
           print(report)
         }
       }
@@ -55,7 +64,11 @@
       NavigationStack {
         if let id = w.selected { PhoneDetail(w: w, id: id) { w.selected = $0 }.id(id) }
       }
-      .dynamicTypeSize(.accessibility2)
+      #if HARU_ACCEPTANCE
+        .dynamicTypeSize(.accessibility5)
+      #else
+        .dynamicTypeSize(.accessibility2)
+      #endif
       .environment(\.layoutDirection, .rightToLeft)
       .task { await verify() }
     }
