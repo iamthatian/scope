@@ -1,0 +1,24 @@
+[package]
+name = "haru-core"
+version.workspace = true
+edition.workspace = true
+
+[[test]]
+name = "durability"
+path = "../../tests/durability/atomic.rs"
+
+[dev-dependencies]
+rusqlite.workspace = true
+
+[dependencies]
+haru-input = {path="../haru-input"}
+haru-api.workspace = true
+uuid.workspace = true
+chrono = "0.4.46"
+haru-model.workspace = true
+haru-storage.workspace = true
+serde_json.workspace = true
+
+[[test]]
+name = "replicas"
+path = "../../tests/replication/replicas.rs"

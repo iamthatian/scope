@@ -1,0 +1,23 @@
+SDKROOT = macosx
+MACOSX_DEPLOYMENT_TARGET = 26.0
+// The Rust static library is built for the local Mac.
+ARCHS = $(NATIVE_ARCH_ACTUAL)
+SWIFT_VERSION = 5.0
+SWIFT_OBJC_BRIDGING_HEADER = $(SRCROOT)/Packages/HaruCoreBridge/Core.h
+HARU_ROOT = $(SRCROOT)/..
+SWIFT_INCLUDE_PATHS = "$(HARU_ROOT)/apple/Doodle" "$(HARU_ROOT)/build/bindings"
+OTHER_SWIFT_FLAGS = $(inherited) -enable-bare-slash-regex -Xcc "-fmodule-map-file=$(HARU_ROOT)/build/bindings/haru_ffiFFI.modulemap"
+OTHER_LDFLAGS = "$(HARU_ROOT)/build/doodle/$(PLATFORM_NAME)/libHaruScene.a" -framework Metal -framework QuartzCore $(inherited) "$(HARU_ROOT)/target/release/libharu_ffi.a" -lsqlite3
+INFOPLIST_FILE = Config/Info.plist
+PRODUCT_NAME = $(TARGET_NAME)
+PRODUCT_BUNDLE_IDENTIFIER = dev.ianpark.$(HARU_SCHEME)
+DEVELOPMENT_TEAM = NY5862KS94
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_ENTITLEMENTS = Config/$(HARU_DOMAIN).entitlements
+ENABLE_HARDENED_RUNTIME = YES
+ENABLE_USER_SCRIPT_SANDBOXING = NO
+MARKETING_VERSION = 0.2
+CURRENT_PROJECT_VERSION = 2
+ALWAYS_SEARCH_USER_PATHS = NO
+REGISTER_APP_GROUPS = YES
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = HARU_APP_GROUPS

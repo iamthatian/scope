@@ -1,0 +1,248 @@
+use super::*;
+use serde_json::json;
+fn run(domain: Domain, rows: &[Value], q: Value) -> Snapshot {
+    snapshot(domain, rows, &serde_json::from_value(q).unwrap(), vec![]).unwrap()
+}
+
+#[test]
+fn directional_focus_and_critical_path() {
+    let mut rows = vec![
+        json!({"id":"a","duration":10,"completed":1}),
+        json!({"id":"b","duration":5,"dependencies":["a"]}),
+        json!({"id":"c","duration":20,"dependencies":["a"]}),
+        json!({"id":"d","duration":15,"dependencies":["c","b","a"]}),
+    ];
+    let full = run(Domain::Tasks, &rows, json!({}));
+    assert_eq!(full.critical_minutes, Some(45));
+    assert_eq!(full.critical_path, ["Tasks/a", "Tasks/c", "Tasks/d"]);
+    assert_eq!(full.ready, ["Tasks/b", "Tasks/c"]);
+    rows.reverse();
+    assert_eq!(
+        serde_json::to_value(&full).unwrap(),
+        serde_json::to_value(run(Domain::Tasks, &rows, json!({}))).unwrap()
+    );
+    let view = run(
+        Domain::Tasks,
+        &rows,
+        json!({"focus":"b","flow":"vertical","depth":4}),
+    );
+    assert_eq!(view.order, ["Tasks/a", "Tasks/b", "Tasks/d"]);
+    assert!(view.nodes[0].y < view.nodes[1].y);
+    let incoming = run(
+        Domain::Tasks,
+        &rows,
+        json!({"focus":"d","direction":"incoming","hideCompleted":true,"depth":1}),
+    );
+    assert_eq!(incoming.order, ["Tasks/b", "Tasks/c", "Tasks/d"]);
+    assert_eq!(incoming.edges.len(), 2);
+    rows[0]["duration"] = Value::Null;
+    assert!(run(Domain::Tasks, &rows, json!({}))
+        .critical_minutes
+        .is_none());
+}
+
+#[test]
+fn cyclic_references_and_private_targets() {
+    let rows = vec![
+        json!({"id":"a","body":"See [design](haru-notes://note/b#top)\n~~~\nharu-notes://note/c\n~~~","links":[{"target":{"domain":"Journal","id":"secret"}}]}),
+        json!({"id":"b","properties":[{"kind":"reference","value":"A","name":"Original"}]}),
+        json!({"id":"c"}),
+    ];
+    let g = run(Domain::Notes, &rows, json!({"focus":"a"}));
+    assert_eq!(g.nodes.len(), 2);
+    assert_eq!(g.edges.len(), 2);
+    assert!(g.conflicts.is_empty());
+    assert_eq!(g.edges[0].context.as_deref(), Some("See design"));
+    assert_eq!(g.nodes[0].title, "See design");
+    assert!(!serde_json::to_string(&g).unwrap().contains("secret"));
+    let g = run(
+        Domain::Notes,
+        &rows,
+        json!({"focus":"a","relations":["related"]}),
+    );
+    assert!(g.edges.is_empty());
+}
+
+#[test]
+fn large_graph_is_bounded_and_non_overlapping() {
+    let rows: Vec<_> = (0..1000)
+        .map(|i| {
+            let prerequisites = if i == 0 {
+                vec![]
+            } else {
+                vec![format!("{:04}", i - 1)]
+            };
+            // A chain of dependencies and a separate, cyclic reference network.
+            let body = if i == 0 {
+                "haru-tasks://task/0001"
+            } else {
+                "[Source](haru-tasks://task/0000)"
+            };
+            json!({"id":format!("{i:04}"),"dependencies":prerequisites,"body":body})
+        })
+        .collect();
+    for projection in ["dependencies", "backlinks"] {
+        let now = std::time::Instant::now();
+        let g = run(Domain::Tasks, &rows, json!({"projection":projection}));
+        eprintln!(
+            "{projection} 1k rows, {} visible in {:?}",
+            g.nodes.len(),
+            now.elapsed()
+        );
+        assert_eq!(g.nodes.len(), LIMIT);
+        assert!(g.truncated);
+        assert!(g.edges.len() >= LIMIT - 1);
+        assert!(g.critical_minutes.is_none());
+        for edge in &g.edges {
+            assert!(edge.points.len() >= 2);
+            assert!(edge
+                .points
+                .iter()
+                .all(|[x, y]| *x >= 0. && *y >= 0. && *x <= g.width && *y <= g.height));
+        }
+        for (i, n) in g.nodes.iter().enumerate() {
+            assert!(
+                n.x >= 0.
+                    && n.y >= 0.
+                    && n.x + g.card_width <= g.width
+                    && n.y + g.card_height <= g.height
+            );
+            for other in &g.nodes[..i] {
+                assert!(
+                    (n.x - other.x).abs() >= g.card_width || (n.y - other.y).abs() >= g.card_height
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn blockers_and_all_projection_are_distinct() {
+    let rows = vec![
+        json!({"id":"p","kind":"project","name":"Ship","planning":{"stages":[{"id":"proof","category":"started"}]}}),
+        json!({"id":"a","collectionID":"p","body":"haru-tasks://task/c","status":"proof"}),
+        json!({"id":"b","collectionID":"p","dependencies":["a"]}),
+        json!({"id":"c","collectionID":"p","dependencies":["b","d"],"parentID":"a"}),
+        json!({"id":"d","completed":2}),
+    ];
+    let graph = run(
+        Domain::Tasks,
+        &rows,
+        json!({"focus":"c","projection":"dependencies"}),
+    );
+    assert_eq!(graph.edges.iter().filter(|e| e.blocking).count(), 2);
+    assert_eq!(graph.nodes[0].state, NodeState::InProgress);
+    let links = run(
+        Domain::Tasks,
+        &rows,
+        json!({"projectID":"p","projection":"all"}),
+    );
+    assert!(links.edges.iter().any(|e| e.kind == Relation::References));
+    assert!(links
+        .edges
+        .iter()
+        .any(|e| e.kind == Relation::ParentOf && e.source == "Tasks/p"));
+    assert!(links.order.is_empty());
+    assert!(links.conflicts.is_empty());
+}
+
+#[test]
+fn lexical_back_edges_are_stable_across_overlapping_cycles() {
+    let mut rows = vec![
+        json!({"id":"a","dependencies":["d","a","c"]}),
+        json!({"id":"b","dependencies":["c","a","a"]}),
+        json!({"id":"c","dependencies":["b","a"]}),
+        json!({"id":"d","dependencies":["b","c"]}),
+    ];
+    for _ in 0..2 {
+        let graph = Dependencies::new(&rows);
+        assert_eq!(
+            graph.conflicts,
+            BTreeMap::from([
+                ("a", BTreeSet::from(["a", "c", "d"])),
+                ("b", BTreeSet::from(["c"])),
+            ])
+        );
+        rows.reverse();
+        for row in &mut rows {
+            row["dependencies"].as_array_mut().unwrap().reverse();
+        }
+    }
+}
+
+#[test]
+fn cycle_resolution_precedes_the_render_limit() {
+    let rows: Vec<_> = (0..10_000)
+        .map(|i| {
+            json!({
+                "id":format!("{i:05}"), "dependencies":[format!("{:05}", (i+9999)%10000)]
+            })
+        })
+        .collect();
+    assert_eq!(
+        Dependencies::new(&rows).conflicts,
+        BTreeMap::from([("00000", BTreeSet::from(["09999"]))])
+    );
+}
+
+#[test]
+fn dagre_routes_follow_card_boundaries_in_both_orientations() {
+    let mut rows = vec![
+        json!({"id":"_root"}),
+        json!({"id":"b","dependencies":["_root"]}),
+        json!({"id":"c","dependencies":["_root"]}),
+        json!({"id":"d","dependencies":["_root","b","c"]}),
+        json!({"id":"isolated"}),
+    ];
+    for vertical in [false, true] {
+        let q = json!({"flow":if vertical {"vertical"} else {"horizontal"}});
+        let g = run(Domain::Tasks, &rows, q.clone());
+        assert!(g.edges.iter().any(|edge| edge.points.len() > 3));
+        let nodes: BTreeMap<_, _> = g.nodes.iter().map(|n| (&n.key, n)).collect();
+        for edge in &g.edges {
+            let a = nodes[&edge.source];
+            let b = nodes[&edge.target];
+            assert!(if vertical {
+                a.y + g.card_height < b.y
+            } else {
+                a.x + g.card_width < b.x
+            });
+            for (n, [x, y]) in [(a, edge.points[0]), (b, *edge.points.last().unwrap())] {
+                let dx = ((x - n.x) / g.card_width - 0.5).abs();
+                let dy = ((y - n.y) / g.card_height - 0.5).abs();
+                assert!((dx.max(dy) - 0.5).abs() < 1e-6, "{edge:?}");
+            }
+        }
+        rows[0]["title"] = json!("New title");
+        rows[0]["completed"] = json!(1);
+        let changed = run(Domain::Tasks, &rows, q);
+        assert_eq!(changed.nodes[0].title, "New title");
+        assert_eq!(changed.nodes[0].state, NodeState::Completed);
+        for (a, b) in g.nodes.iter().zip(&changed.nodes) {
+            assert_eq!((a.x, a.y), (b.x, b.y));
+        }
+    }
+    rows[1]["dependencies"] = json!(["c"]);
+    let changed = run(Domain::Tasks, &rows, json!({"flow":"vertical"}));
+    assert!(changed.nodes[2].y < changed.nodes[1].y);
+}
+
+#[test]
+fn dense_route_expansion_can_be_narrowed_without_losing_dependencies() {
+    let rows: Vec<_> = (0..40)
+        .map(|i| {
+            let dependencies: Vec<_> = (0..i).map(|j| j.to_string()).collect();
+            json!({"id":i.to_string(),"dependencies":dependencies})
+        })
+        .collect();
+    let all = serde_json::from_value(json!({})).unwrap();
+    let err = snapshot(Domain::Tasks, &rows, &all, vec![]).unwrap_err();
+    assert!(err.to_string().contains("Focus on a task"));
+    let focused = run(
+        Domain::Tasks,
+        &rows,
+        json!({"focus":"3","direction":"incoming"}),
+    );
+    assert_eq!(focused.edges.len(), 6);
+    assert!(focused.conflicts.is_empty());
+}
