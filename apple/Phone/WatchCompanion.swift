@@ -33,7 +33,7 @@ final class WatchCompanion: NSObject, WCSessionDelegate {
         case "add":
           guard let title = message["title"] as? String, !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
             title.utf8.count <= 4096 else { replyHandler(["error":"Enter a short task."]); return }
-          _ = try CaptureDraft(body:title,destination:.tasks,parse:true).commit(.tasks,catalog:w.catalog,as:Todo.self)
+          _ = try CaptureDraft(body:title,destination:.tasks,parse:true).commit(.tasks, as: Todo.self)
           w.reload()
         case "list": break
         default: replyHandler(["error":"Unsupported request."]); return

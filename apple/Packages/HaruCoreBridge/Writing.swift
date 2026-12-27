@@ -27,6 +27,7 @@ enum Writing {
     var range: NSRange { NSRange(location: start, length: length) }
   }
   struct Edit: Decodable {
+    let anchor: String?
     let body: String
     let location, length: Int
     var selection: NSRange { NSRange(location: location, length: length) }

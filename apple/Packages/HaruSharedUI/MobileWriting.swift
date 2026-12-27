@@ -175,7 +175,7 @@
       }
       return true
     }
-    @discardableResult func edit(_ command: String, target: String? = nil, label: String? = nil)
+    @discardableResult func edit(_ command: String, target: String? = nil, label: String? = nil, copied: ((String) -> Void)? = nil)
       -> Bool
     {
       guard let view, view.markedTextRange == nil, !applying, view.text == binding?.wrappedValue
@@ -203,6 +203,8 @@
         if replacement.isEmpty { view.deleteBackward() } else { view.insertText(replacement) }
         binding?.wrappedValue = view.text
       }
+      guard view.text == result.body else { return false }
+      if let anchor = result.anchor { copied?(anchor) }
       (view as? BodyTextView)?.style(source: source)
       view.selectedRange = result.selection
       view.scrollRangeToVisible(result.selection)
@@ -291,6 +293,13 @@
         }
       } catch { library.error = error.localizedDescription }
     }
+    private func revealBlock(_ view: UITextView) {
+      guard view.markedTextRange == nil,
+        let range = library.requestedBlock(row.id, in: view.text) else { return }
+      session.jump(range.location)
+      view.selectedRange = range
+      view.scrollRangeToVisible(range)
+    }
     private var format: some View {
       Menu {
         Section("Style") {
@@ -310,6 +319,14 @@
           Button("Outdent", systemImage: "decrease.indent") { session.edit("outdent") }
         }
         Menu("Insert", systemImage: "plus") {
+          Button("Copy paragraph link", systemImage: "link") {
+            guard row.revision > 0, !row.trashed,
+              session.edit("linkBlock", label: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+                copied: { UIPasteboard.general.string = row.ref.address + "#" + $0 }) else {
+              library.error = "Place the caret in one saved text paragraph and finish composing."
+              return
+            }
+          }
           ForEach(["table", "row", "column", "divider", "code", "footnote", "formula"], id: \.self)
           { command in
             Button(command.capitalized) { session.edit(command) }
@@ -410,6 +427,7 @@
             (view.text.hashValue, view.selectedRange, view.contentOffset), view.isFirstResponder
           )
         }
+        if library.blockVisit?.record == row.id { revealBlock(view); return }
         let traveling = library.restoring == row.id
         if traveling { library.restoring = nil }
         if library.focusBody == row.id {
@@ -438,6 +456,9 @@
         library.readingPositions[row.id] = (
           view.text.hashValue, view.selectedRange, view.contentOffset
         )
+      }
+      .onChange(of: library.blockVisit) {
+        if let view = session.view, view.window != nil { revealBlock(view) }
       }
       .onChange(of: library.visitNumber) {
         guard library.restoring == row.id, let view = session.view, view.markedTextRange == nil

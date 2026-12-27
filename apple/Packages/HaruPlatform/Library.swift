@@ -595,6 +595,22 @@ struct SearchContinuation<Record: Entity>: View {
     notify_post(kind.scheme + ".changed")
     reload()
   }
+  struct BlockVisit: Equatable {
+    let record: UUID
+    let anchor: String
+    let nonce = UUID()
+  }
+  @Published var blockVisit: BlockVisit?
+  func requestedBlock(_ id: UUID, in text: String) -> NSRange? {
+    guard let visit = blockVisit, visit.record == id else { return nil }
+    blockVisit = nil
+    guard let edit = Writing.edit("findBlock", text: text,
+      selection: NSRange(location: 0, length: 0), label: visit.anchor) else {
+      error = "This paragraph was removed or its link is duplicated."
+      return nil
+    }
+    return edit.selection
+  }
   func resolve(_ url: URL) -> Record? {
     guard url.scheme == kind.scheme, url.host == kind.singular,
       let id = UUID(uuidString: url.lastPathComponent)
@@ -603,6 +619,16 @@ struct SearchContinuation<Record: Entity>: View {
     guard let row = item(id) else {
       error = "This item is unavailable."
       return nil
+    }
+    blockVisit = nil
+    if let anchor = url.fragment {
+      guard !row.trashed, url.pathComponents.count == 2, url.query == nil,
+        Writing.edit("findBlock", text: row.body, selection: NSRange(location: 0, length: 0),
+          label: anchor) != nil else {
+        error = "This paragraph was removed or its link is duplicated."
+        return nil
+      }
+      blockVisit = BlockVisit(record: id, anchor: anchor)
     }
     #if os(macOS)
       NSApp.activate(ignoringOtherApps: true)
