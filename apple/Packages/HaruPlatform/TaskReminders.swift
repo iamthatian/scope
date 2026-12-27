@@ -20,6 +20,12 @@
   }
 
   @MainActor final class TaskReminders {
+    private let prefix: String
+    init() { prefix = "haru.task." }
+    #if HARU_LIVE_TEST || (os(iOS) && DEBUG && HARU_APP_GROUPS)
+      init(fixture: UUID) { prefix = "haru.probe." + fixture.uuidString + "." }
+      func settled() async { await pending?.value }
+    #endif
     private var pending: Task<Void, Never>?
     private struct Plan: Equatable {
       let dates: [UUID: Date]
@@ -47,16 +53,33 @@
         dates: dates, places: regions, revisions: revisions.filter { keys.contains($0.key) })
       guard plan != last else { return }
       last = plan
-      pending?.cancel()
+      // Wait for any in-flight system add to finish before taking the next snapshot.
+      let previous = pending
+      previous?.cancel()
+      let prefix = self.prefix
       pending = Task { [weak self] in
         do {
-          try await Task.sleep(for: .milliseconds(250))
+          await previous?.value
+          try Task.checkCancellation()
           let center = UNUserNotificationCenter.current()
-          let prefix = "haru.task."
-          let existing = await center.pendingNotificationRequests().map(\.identifier).filter {
-            $0.hasPrefix(prefix)
+          let existing = await center.pendingNotificationRequests().filter {
+            $0.identifier.hasPrefix(prefix)
+          }
+          let delivered = await center.deliveredNotifications().filter {
+            $0.request.identifier.hasPrefix(prefix)
           }
           try Task.checkCancellation()
+          let stale = delivered.filter { notification in
+            let info = notification.request.content.userInfo
+            guard let key = info["task"] as? String, info["revision"] as? Int == revisions[key]
+            else { return true }
+            if notification.request.identifier.hasPrefix(prefix + "place.") { return regions[key] == nil }
+            guard let id = UUID(uuidString: key), let date = dates[id] else { return true }
+            return date.timeIntervalSince(notification.date) > 1
+          }
+          if !stale.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: stale.map { $0.request.identifier })
+          }
           var requests = [UNNotificationRequest]()
           func add(_ key: String, _ suffix: String, _ trigger: UNNotificationTrigger) {
             let content = UNMutableNotificationContent()
@@ -80,16 +103,30 @@
               add(key, "place.", UNLocationNotificationTrigger(region: region, repeats: true))
             }
           #endif
+          var calendar = Calendar(identifier: .gregorian)
+          calendar.timeZone = TimeZone(secondsFromGMT: 0)!
           let now = Date()
-          for (id, date) in dates.filter({ $0.value > now }).sorted(by: { $0.value < $1.value }) {
-            let components = Calendar.current.dateComponents(in: TimeZone.current, from: date)
+          for (id, date) in dates.filter({ $0.value > now }).sorted(by: { ($0.value, $0.key.uuidString) < ($1.value, $1.key.uuidString) }) {
+            // Schedule an absolute instant, including during DST folds. UN triggers
+            // have second precision. Rounding down can make a near-term date past.
+            let instant = Date(timeIntervalSince1970: ceil(date.timeIntervalSince1970))
+            var components = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: instant)
+            components.calendar = calendar
+            components.timeZone = calendar.timeZone
             add(
               id.uuidString, "",
               UNCalendarNotificationTrigger(dateMatching: components, repeats: false))
           }
-          let ids = Set(requests.prefix(64).map(\.identifier))
+          let desired = Dictionary(uniqueKeysWithValues: requests.prefix(64).map { ($0.identifier, $0) })
+          let unchanged = Set(existing.compactMap { old -> String? in
+            guard let new = desired[old.identifier], old.trigger is UNCalendarNotificationTrigger,
+              old.trigger?.isEqual(new.trigger) == true,
+              old.content.userInfo["revision"] as? Int == new.content.userInfo["revision"] as? Int
+            else { return nil }
+            return old.identifier
+          })
           center.removePendingNotificationRequests(
-            withIdentifiers: existing.filter { !ids.contains($0) })
+            withIdentifiers: existing.map(\.identifier).filter { !unchanged.contains($0) })
           guard !requests.isEmpty else { return }
           center.setNotificationCategories([
             UNNotificationCategory(
@@ -109,14 +146,18 @@
             report("Allow notifications for Haru Tasks to receive reminders.")
             return
           }
-          for request in requests.prefix(64) {
+          for request in requests.prefix(64) where !unchanged.contains(request.identifier) {
             try Task.checkCancellation()
+            if let trigger = request.trigger as? UNCalendarNotificationTrigger, trigger.nextTriggerDate() == nil {
+              continue
+            }
             try await center.add(request)
           }
           if regions.count > 20 || requests.count > 64 {
             report("This device can schedule 64 reminders, including up to 20 places.")
           }
         } catch is CancellationError {} catch {
+          guard !Task.isCancelled else { return }
           self?.last = nil
           report(error.localizedDescription)
         }

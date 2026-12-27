@@ -415,7 +415,7 @@ struct Organize: View {
   extension Delegate: UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(
       _ center: UNUserNotificationCenter, willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions { [.banner, .sound] }
+    ) async -> UNNotificationPresentationOptions { [.banner, .list, .sound] }
     nonisolated func userNotificationCenter(
       _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
     ) async {

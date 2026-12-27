@@ -38,18 +38,22 @@ fn keyed(path: &Path, key: &str) -> Result<Connection> {
     db.execute_batch("PRAGMA temp_store=MEMORY;")?;
     Ok(db)
 }
-fn migrate(path: &Path, key: &str, domain: Domain) -> Result<()> {
+fn migrate(path: &Path, key: &str, domain: Option<Domain>) -> Result<()> {
     let db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
     let tag: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let expected = match domain {
-        Domain::Tasks => 101,
-        Domain::Notes => 102,
-        Domain::Journal => 103,
-    };
-    if tag != expected || !(1..=crate::database::SCHEMA_VERSION).contains(&version) {
-        return Err("Cannot encrypt an incompatible library".into());
+    if let Some(domain) = domain {
+        let expected = match domain {
+            Domain::Tasks => 101,
+            Domain::Notes => 102,
+            Domain::Journal => 103,
+        };
+        if tag != expected || !(1..=crate::database::SCHEMA_VERSION).contains(&version) {
+            return Err("Cannot encrypt an incompatible library".into());
+        }
+    } else if tag != 0 || version != 0 || !db.table_exists(None, "backlinks")? {
+        return Err("Unexpected integration cache".into());
     }
     // Switching away from WAL checkpoints committed frames and fails if another
     // app has the library open. Keep exclusive ownership through replacement.
@@ -112,6 +116,26 @@ fn migrate(path: &Path, key: &str, domain: Domain) -> Result<()> {
     }
     result
 }
+pub(crate) fn protected_cache(path: &str, secret: &[u8]) -> Result<Connection> {
+    let file = Path::new(path);
+    let key = raw_key(secret)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(file.with_extension("encryption.lock"))?;
+    lock.lock()?;
+    match keyed(file, &key) {
+        Ok(db) => Ok(db),
+        Err(_) => {
+            migrate(file, &key, None)?;
+            keyed(file, &key)
+        }
+    }
+}
+
 impl Store {
     pub fn open_encrypted(path: &str, domain: Domain, bytes: &[u8]) -> Result<Self> {
         let key = raw_key(bytes)?;
@@ -138,7 +162,7 @@ impl Store {
                     return Err(error);
                 }
                 drop(plain);
-                migrate(file, &key, domain)?;
+                migrate(file, &key, Some(domain))?;
                 keyed(file, &key)?
             }
         };

@@ -451,7 +451,7 @@ struct SearchContinuation<Record: Entity>: View {
   private var drafts = [UUID: Record]()
   var hasDrafts: Bool { !drafts.isEmpty }
 
-  init() { reload() }
+  init() { _ = MediaStaging.sweep; reload() }
   func reload() {
     do {
       let incremental = version != nil && drafts.isEmpty && !catalog.records.contains { $0.id.hasPrefix("legacy:") }

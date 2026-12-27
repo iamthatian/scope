@@ -679,7 +679,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
   extension PhoneSession: UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(
       _ center: UNUserNotificationCenter, willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions { [.banner, .sound] }
+    ) async -> UNNotificationPresentationOptions { [.banner, .list, .sound] }
     nonisolated func userNotificationCenter(
       _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
     ) async {

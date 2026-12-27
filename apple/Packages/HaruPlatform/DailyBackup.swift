@@ -38,12 +38,19 @@ enum DailyBackup {
   static func protect(_ directory: URL, key: LibraryProtection) throws {
     for url in try list(directory) {
       let data = try Data(contentsOf: url)
+      if data.starts(with: LibraryProtection.v3) {
+        _ = try key.envelope(false, data, purpose: "snapshot", name: url.lastPathComponent)
+        continue
+      }
       if data.starts(with: LibraryProtection.magic) {
         _ = try key.open(data, purpose: "backup", name: url.lastPathComponent)
         continue
       }
-      let sealed = try key.seal(data, purpose: "backup", name: url.lastPathComponent)
-      guard try key.open(sealed, purpose: "backup", name: url.lastPathComponent) == data else {
+      guard (try? JSONSerialization.jsonObject(with: data)) != nil else {
+        throw CocoaError(.fileReadCorruptFile)
+      }
+      let sealed = try key.envelope(true, data, purpose: "snapshot", name: url.lastPathComponent)
+      guard try key.envelope(false, sealed, purpose: "snapshot", name: url.lastPathComponent) == data else {
         throw CocoaError(.fileWriteUnknown)
       }
       try sealed.write(to: url, options: .atomic)
@@ -51,9 +58,13 @@ enum DailyBackup {
   }
   static func readable(_ url: URL, kind: Kind) throws -> Data {
     let data = try Data(contentsOf: url)
-    guard data.starts(with: LibraryProtection.magic) else { return data }
+    guard data.starts(with: LibraryProtection.magic) || data.starts(with: LibraryProtection.v3)
+      else { throw CocoaError(.fileReadCorruptFile) }
     guard let key = try LibraryProtection.current(kind) else {
       throw CocoaError(.fileReadNoPermission)
+    }
+    if data.starts(with: LibraryProtection.v3) {
+      return try key.envelope(false, data, purpose: "snapshot", name: url.lastPathComponent)
     }
     return try key.open(data, purpose: "backup", name: url.lastPathComponent)
   }
@@ -78,8 +89,8 @@ enum DailyBackup {
     let bytes = try encoder.encode(archive)
     try Task.checkCancellation()
     let stored =
-      try LibraryProtection.current(T.domain)?.seal(
-        bytes, purpose: "backup", name: file.lastPathComponent) ?? bytes
+      try LibraryProtection.current(T.domain)?.envelope(
+        true, bytes, purpose: "snapshot", name: file.lastPathComponent) ?? bytes
     try stored.write(to: file, options: .atomic)
     let committed = try list(folder)
     for old in committed.dropFirst(7) { try FileManager.default.removeItem(at: old) }

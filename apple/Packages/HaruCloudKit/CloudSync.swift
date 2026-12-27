@@ -9,12 +9,15 @@ actor CloudSync: CKSyncEngineDelegate {
   private var engine: CKSyncEngine?
   private var transport: DomainTransport?
   private var container: CKContainer?
-  private var starting = false
-  private var stopped = false
+  private var secure: SecureZone?
+  private var uploading = false
+  private var repeatUpload = false
+  private static let cursorPrefix = Data("HARU-CURSOR-3".utf8)
   private var keyRetry: Task<Void, Never>?
   private var keyAttempts = 0
   var waitingForKey: Bool { keyAttempts > 0 && !stopped }
-  private var queue: [String: Storage.Packet] = [:]
+  private var starting = false
+  private var stopped = false
 
   init(domain: Kind, report: @escaping @MainActor @Sendable (String?) -> Void) {
     self.domain = domain
@@ -34,7 +37,22 @@ actor CloudSync: CKSyncEngineDelegate {
       guard try await cloud.accountStatus() == .available else { throw CKError(.notAuthenticated) }
       let owner = try await cloud.userRecordID().recordName
       let bridge = DomainTransport(domain: domain, account: owner)
-      let state = try bridge.bind().map {
+      var encoded = try bridge.bind()
+      guard let key = try LibraryProtection.current(domain) else {
+        throw CocoaError(.fileReadNoPermission)
+      }
+      let zone = SecureZone(cloud: cloud, transport: bridge, local: key)
+      let first = try await zone.load(create: true, write: false)
+      if DomainTransport.secure && first.session.manifest.policy.phase == 0
+        && first.session.manifest.policy.epoch == 1 && first.session.manifest.policy.writer == 3
+      {
+        try await zone.importLegacy()
+      }
+      secure = zone
+      encoded = encoded.flatMap {
+        $0.starts(with: Self.cursorPrefix) ? Data($0.dropFirst(Self.cursorPrefix.count)) : nil
+      }
+      let state = try encoded.map {
         try JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: $0)
       }
       container = cloud
@@ -42,25 +60,22 @@ actor CloudSync: CKSyncEngineDelegate {
       let base = CKSyncEngine.Configuration(
         database: cloud.privateCloudDatabase, stateSerialization: state, delegate: self)
       #if HARU_LIVE_TEST
-      var configuration = base
-      configuration.automaticallySync = false
+        var configuration = base
+        configuration.automaticallySync = false
       #elseif os(iOS) && DEBUG && HARU_APP_GROUPS
-      var configuration = base
-      if Live.active { configuration.automaticallySync = false }
+        var configuration = base
+        if Live.active { configuration.automaticallySync = false }
       #else
-      let configuration = base
+        let configuration = base
       #endif
       let active = CKSyncEngine(configuration)
       engine = active
-      if state == nil {
-        active.state.add(pendingDatabaseChanges: [
-          .saveZone(CKRecordZone(zoneID: DomainTransport.zone))
-        ])
-      }
-      try enqueue()
+      try await flush()
       if !waitingForKey { await report(nil) }
     } catch {
-      if (error as? CKError)?.code == .notAuthenticated {
+      if let pending = error as? LibraryProtection.PendingSyncKey {
+        await pauseForKey(pending)
+      } else if (error as? CKError)?.code == .notAuthenticated {
         await pauseForAccountChange()
       } else {
         await report(error.localizedDescription)
@@ -68,38 +83,49 @@ actor CloudSync: CKSyncEngineDelegate {
     }
   }
 
-  // CKSyncEngine state is a scheduling hint. The Rust outbox is authoritative.
-  private func enqueue() throws {
-    guard !stopped, let engine, let transport else { return }
-    let batch = try transport.pending()
-    queue = Dictionary(uniqueKeysWithValues: batch.map { ($0.name, $0) })
-    let scheduled = engine.state.pendingRecordZoneChanges
-    let desired = batch.map {
-      CKSyncEngine.PendingRecordZoneChange.saveRecord(DomainTransport.id($0.name))
+  // CKSyncEngine handles push and fetch. CloudKit writes go through the
+  // atomic manifest transaction. The durable Rust outbox owns retries.
+  private func flush() async throws {
+    guard let secure else { throw CKError(.notAuthenticated) }
+    if uploading {
+      repeatUpload = true
+      return
     }
-    let missing = desired.filter { !scheduled.contains($0) }
-    if !missing.isEmpty { engine.state.add(pendingRecordZoneChanges: missing) }
-    let stale = scheduled.filter { !desired.contains($0) }
-    if !stale.isEmpty { engine.state.remove(pendingRecordZoneChanges: stale) }
+    uploading = true
+    defer { uploading = false }
+    repeat {
+      repeatUpload = false
+      let batch = try secure.transport.pending()
+      if !batch.isEmpty { repeatUpload = true }
+      for packet in batch {
+        try Task.checkCancellation()
+        guard !stopped, engine != nil else { throw CancellationError() }
+        try await secure.upload(packet)
+        try await checkAccount()
+        try secure.transport.acknowledge([packet.name])
+      }
+    } while repeatUpload
   }
   func wake() async {
     if engine == nil {
       await start()
       return
     }
-    do { try enqueue() } catch { await report(error.localizedDescription) }
+    do { try await flush() } catch { await report(error.localizedDescription) }
   }
   func syncNow() async {
-    await wake()
+    if stopped && engine == nil { stopped = false }
+    if engine == nil { await start() }
     guard !stopped, let engine else { return }
     do {
-      try await engine.sendChanges()
+      try await flush()
       guard self.engine === engine else { return }
       try await engine.fetchChanges(.init(scope: .zoneIDs([DomainTransport.zone])))
       if self.engine === engine { await report(nil) }
     } catch {
-      guard self.engine === engine else { return }
-      if (error as? CKError)?.code == .notAuthenticated {
+      if let pending = error as? LibraryProtection.PendingSyncKey {
+        await pauseForKey(pending)
+      } else if (error as? CKError)?.code == .notAuthenticated {
         await pauseForAccountChange()
       } else {
         await report(error.localizedDescription)
@@ -110,7 +136,6 @@ actor CloudSync: CKSyncEngineDelegate {
     stopped = true
     let active = engine
     engine = nil
-    queue.removeAll()
     Task { await active?.cancelOperations() }
     await report(reason)
   }
@@ -121,7 +146,7 @@ actor CloudSync: CKSyncEngineDelegate {
   private func pauseForKey(_ error: LibraryProtection.PendingSyncKey) async {
     let active = engine
     engine = nil
-    queue.removeAll()
+    secure = nil
     Task { await active?.cancelOperations() }
     keyAttempts += 1
     if keyAttempts <= 5 {
@@ -148,9 +173,9 @@ actor CloudSync: CKSyncEngineDelegate {
     keyAttempts = 0
     let active = engine
     engine = nil
+    secure = nil
     transport = nil
     container = nil
-    queue.removeAll()
     Task { await active?.cancelOperations() }
     await report(
       "Sync paused because the Apple Account changed. Switch back to the account this library used to sync, then choose Sync Now."
@@ -165,31 +190,11 @@ actor CloudSync: CKSyncEngineDelegate {
   func nextRecordZoneChangeBatch(
     _ context: CKSyncEngine.SendChangesContext, syncEngine: CKSyncEngine
   ) async -> CKSyncEngine.RecordZoneChangeBatch? {
-    guard !stopped, engine === syncEngine, let transport else { return nil }
-    do {
-      try await checkAccount()
-      guard engine === syncEngine else { return nil }
-      let records = try syncEngine.state.pendingRecordZoneChanges.compactMap {
-        change -> CKRecord? in
-        guard context.options.scope.contains(change), case .saveRecord(let id) = change,
-          let packet = queue[id.recordName]
-        else { return nil }
-        return try transport.record(packet)
-      }
-      return records.isEmpty ? nil : CKSyncEngine.RecordZoneChangeBatch(recordsToSave: records)
-    } catch {
-      guard engine === syncEngine else { return nil }
-      if (error as? CKError)?.code == .notAuthenticated {
-        await pauseForAccountChange()
-      } else {
-        await report(error.localizedDescription)
-      }
-      return nil
-    }
+    nil
   }
 
   func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
-    guard !stopped, engine === syncEngine, let transport else { return }
+    guard !stopped, engine === syncEngine, let transport, let secure else { return }
     do {
       switch event {
       case .accountChange(let change):
@@ -199,14 +204,16 @@ actor CloudSync: CKSyncEngineDelegate {
         await pauseForAccountChange()
       case .stateUpdate(let state):
         // Every preceding fetched packet is durable before this cursor can advance.
-        try transport.persist(JSONEncoder().encode(state.stateSerialization))
+        try transport.persist(Self.cursorPrefix + JSONEncoder().encode(state.stateSerialization))
       case .fetchedRecordZoneChanges(let changes):
         try await checkAccount()
-        guard engine === syncEngine else { return }
+        let snapshot = try await secure.load(write: false)
+        guard !stopped, engine === syncEngine else { return }
         var changed = false
         for modification in changes.modifications
         where modification.record.recordID.zoneID == DomainTransport.zone {
-          let packet = try transport.decode(modification.record)
+          if modification.record.recordID == secure.controlID { continue }
+          let packet = try secure.packet(modification.record, session: snapshot.session)
           if try transport.receive(packet) { changed = true }
         }
         if changed {
@@ -214,37 +221,7 @@ actor CloudSync: CKSyncEngineDelegate {
           await report(nil)
         }
       case .didFetchChanges:
-        if waitingForKey {
-          keyAttempts = 0
-          await report(nil)
-        }
-      case .sentRecordZoneChanges(let changes):
-        var saved = changes.savedRecords.map { $0.recordID.recordName }
-        for failure in changes.failedRecordSaves {
-          switch failure.error.code {
-          case .serverRecordChanged:
-            guard let server = failure.error.serverRecord,
-              let original = queue[server.recordID.recordName],
-              try transport.decode(server) == original
-            else { throw failure.error }
-            saved.append(server.recordID.recordName)
-          case .zoneNotFound:
-            syncEngine.state.add(pendingDatabaseChanges: [
-              .saveZone(CKRecordZone(zoneID: DomainTransport.zone))
-            ])
-          default: await report(failure.error.localizedDescription)
-          }
-        }
-        guard engine === syncEngine else { return }
-        try transport.acknowledge(saved)
-        for name in saved where (queue[name]?.payload.count ?? 0) > DomainTransport.inlineLimit - 96 {
-          try? FileManager.default.removeItem(at: transport.assetURL(name))
-        }
-        try enqueue()
-      case .sentDatabaseChanges(let changes):
-        if let failure = changes.failedZoneSaves.first {
-          await report(failure.error.localizedDescription)
-        }
+        if waitingForKey { keyAttempts = 0; await report(nil) }
       case .fetchedDatabaseChanges(let changes):
         if changes.deletions.contains(where: { $0.zoneID == DomainTransport.zone }) {
           await halt("The iCloud zone was removed. Local data is intact. Sync paused.")
@@ -252,8 +229,8 @@ actor CloudSync: CKSyncEngineDelegate {
       default: break
       }
     } catch {
-      // Fail closed: never save a cursor after a failed import or account check.
       guard engine === syncEngine else { return }
+      // Fail closed: never save a cursor after a failed import or account check.
       if let pending = error as? LibraryProtection.PendingSyncKey {
         await pauseForKey(pending)
       } else if (error as? CKError)?.code == .notAuthenticated {
@@ -266,17 +243,17 @@ actor CloudSync: CKSyncEngineDelegate {
 }
 
 #if os(macOS)
-extension CloudSync {
-  nonisolated static func provisioned(_ kind: Kind) -> Bool {
-    guard !Kind.isTest, ProcessInfo.processInfo.environment["HARU_TEST_DIR"] == nil,
-      let task = SecTaskCreateFromSelf(nil),
-      let ids = SecTaskCopyValueForEntitlement(
-        task, "com.apple.developer.icloud-container-identifiers" as CFString, nil) as? [String],
-      let services = SecTaskCopyValueForEntitlement(
-        task, "com.apple.developer.icloud-services" as CFString, nil) as? [String]
-    else { return false }
-    return services.contains("CloudKit")
-      && ids.contains("iCloud.dev.ianpark.haru-" + kind.rawValue.lowercased())
+  extension CloudSync {
+    nonisolated static func provisioned(_ kind: Kind) -> Bool {
+      guard !Kind.isTest, ProcessInfo.processInfo.environment["HARU_TEST_DIR"] == nil,
+        let task = SecTaskCreateFromSelf(nil),
+        let ids = SecTaskCopyValueForEntitlement(
+          task, "com.apple.developer.icloud-container-identifiers" as CFString, nil) as? [String],
+        let services = SecTaskCopyValueForEntitlement(
+          task, "com.apple.developer.icloud-services" as CFString, nil) as? [String]
+      else { return false }
+      return services.contains("CloudKit")
+        && ids.contains("iCloud.dev.ianpark.haru-" + kind.rawValue.lowercased())
+    }
   }
-}
 #endif
