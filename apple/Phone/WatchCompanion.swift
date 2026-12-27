@@ -49,7 +49,7 @@
               return
             }
             _ = try CaptureDraft(body: title, destination: .tasks, parse: true).commit(
-              .tasks, catalog: w.catalog, as: Todo.self)
+              .tasks, as: Todo.self)
             w.reload()
           case "list": break
           default:

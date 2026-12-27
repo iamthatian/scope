@@ -211,6 +211,13 @@ def exercise(root, protocol, catalog, signed_specs=None):
             run("review", dayStart=0, dayEnd=2000000000)
             run("calendarBlock", **target(), dayStart=500, minutes=30)
             run("captureTitles", body="- one\n- two")
+            spoken = run("spokenTasks", body="Call. Read.")
+            assert (spoken["result"] if client else spoken) == ["Call", "Read"]
+            phases = run("focusPhases", start=0, minutes=25)
+            assert (phases["result"] if client else phases)[7]["end"] == 7800
+            csv = "Title,List Name,Status\nReview,Imported,1"
+            assert run("tickTick", body=csv, zone="UTC")["rows"][0]["closed"]
+            assert run("importTickTick", body=csv, parseZone="UTC")["name"] == "1"
             capture = dict(body="Review ~Work #daily !높음 내일 오후 3시", zone="Asia/Seoul")
             preview = run("capturePreview", **capture)
             assert preview["title"] == "Review", preview
@@ -245,6 +252,8 @@ def exercise(root, protocol, catalog, signed_specs=None):
             run("complete", **target())
             run("complete", fail=True, **target())
             assert item in [r["id"] for r in run("list", view="done")["rows"]]
+        habit = dict(day="2026-12-27", tracking="habit", name="Read")
+        assert run("tracking", rows=[habit], today=habit["day"])["habits"][0]["done"]
         run("capturePlan", body="tomorrow review")
         add = dict(requestID=uid(), body="Quick capture")
         if app == "tasks":

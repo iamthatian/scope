@@ -8,7 +8,7 @@ cargo test --offline --locked -p haru-core --test quick_capture
 swiftc -whole-module-optimization -num-threads 2 -module-cache-path build/modules -parse-as-library -D NOTES \
   -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I apple/Doodle -I build/bindings \
   -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift \
-  apple/Packages/{HaruCoreBridge,HaruPlatform,HaruSharedUI,HaruEditor}/*.swift \
+  apple/Packages/{HaruCoreBridge,HaruPlatform,HaruSharedUI,HaruEditor,HaruCloudKit}/*.swift \
   apple/Apps/Notes/Model.swift tests/platform/CaptureBridge.swift target/release/libharu_ffi.a \
   build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore -lsqlite3 -o "$HARU_TEST_DIR/check"
 "$HARU_TEST_DIR/check"

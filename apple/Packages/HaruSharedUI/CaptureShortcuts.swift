@@ -71,7 +71,7 @@ struct AddHaruTask: AppIntent {
   @MainActor func perform() throws -> some IntentResult {
     guard !Privacy.shared.locked else { throw IntentIssue.unlock }
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw IntentIssue.invalid }
-    _ = try CaptureDraft(body:text, destination:.tasks, parse:true).commit(.tasks,catalog:Catalog(),as:Todo.self)
+    _ = try CaptureDraft(body:text, destination:.tasks, parse:true).commit(.tasks, as: Todo.self)
     return .result()
   }
 }

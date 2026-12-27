@@ -2,14 +2,6 @@ import SwiftUI
 
 private typealias CaptureState<Value> = SwiftUI.State<Value>
 
-struct InputOption: Codable, Sendable {
-  let kind, id, name: String
-  let domain: Kind
-  var tags: [String]?
-  var destination: String?
-  var insert: String?
-}
-
 struct InputPlan: Decodable, Sendable {
   struct Fields: Decodable, Sendable {
     var collectionID: String?

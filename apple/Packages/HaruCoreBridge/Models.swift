@@ -14,6 +14,14 @@ enum Kind: String, Codable, CaseIterable {
 
 }
 
+struct InputOption: Codable, Sendable {
+  let kind, id, name: String
+  let domain: Kind
+  var tags: [String]?
+  var destination: String?
+  var insert: String?
+}
+
 struct EntityRef: Codable, Equatable, Hashable {
   let domain: Kind
   let id: UUID
