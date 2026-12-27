@@ -1,0 +1,62 @@
+# Interaction checks for Notes, Tasks and Journal
+
+## Using the controls
+
+- On Mac, use Command-N for capture, Command-F for library search, Option-Command-F for editor find and replace, and Command-G or Shift-Command-G for matches. Option-Command-Up and Down move between items. Command-[ and Command-] revisit previous scopes, filters and items. Visits retain the selection anchor, selected rows, search focus and scroll position. Restoring the text range requires unchanged editor content. The iPhone actions menu exposes the same navigation commands and hardware shortcuts.
+- On Mac, Command-click adds an individual item and Shift-click extends a selection. On iPhone, open More actions, choose Select, then touch and hold the last item for **Select through here**. Tasks includes bulk planning. Tag and move actions apply to the selected rows.
+- Use native text undo for typing. Option-Command-Z undoes a library action and Shift-Option-Command-Z redoes it. The iPhone actions menu also exposes Undo and Redo. Up to 100 changes are kept in memory, including tag and folder changes, pinning, favorites, task capture, completion, duplication, scheduling, trash, restore and linking. If another edit changes a participant, the reversal fails as a unit. The reversal itself syncs as an ordinary edit.
+- Drag a saved item onto a row or its Related items menu. Haru stores the app and item ID, without copying text or attachments. The menu opens a linked item or removes the relationship. Task drops on planning targets still schedule or move the task.
+- Journal starts on today's entry. On an empty day, the launch draft only becomes a stored entry after an edit. Day review can include completed tasks and Apple Calendar events. Those previews stay out of the journal text.
+- Click or tap an image to expand it. The context menu offers widths and shows original EXIF capture time when available. Preview size is local to the view. The original file stays intact. A sender or photo provider can omit metadata.
+
+## Automated verification
+
+| Command | Coverage |
+| --- | --- |
+| `./scripts/check.sh` | Rust tests, Mac app builds, local replica convergence and recovery, AppKit editing, shared model workflows, attachment round trips and domain isolation |
+| `./scripts/check-phone-link.sh` | Device and simulator builds linked with their matching Rust libraries |
+| `./scripts/bench.sh` | Optimized Mac workload and ten fresh processes per app |
+| `./scripts/bench-ios.sh --build-only` | Compile the same workload for the Apple Silicon simulator |
+| `./scripts/bench-ios.sh` | Run with one booted simulator, or supply its UDID as the argument |
+
+Use synthetic stores only. The runners set HARU_TEST_DIR to a unique temporary directory and remove it on exit. Each app receives 250 multilingual items. Search changes the query each iteration and checks the visible result. Opening selects a warm model row and lays out native editor text. Save includes the synchronous local write. Tasks also measures completion and capture with reload. The runners report median and nearest-rank p95 over 40 samples. Compare search and open against 100 ms and synchronous edits against a 16.67 ms budget at 60 Hz. Measure again at the intended display refresh rate before claiming frame-rate performance.
+
+Mac launch timing starts before starting the process. It records the first local list and first offscreen SwiftUI layout separately. OS caches can remain warm. The simulator reports model and first-list timing inside the process. Neither measurement establishes time to a visible, interactive window. Use an actual device for launch, render hitches, keyboard latency and CloudKit delivery.
+
+The shared workload also starts one background import per search from a separate SQLite replica. Each run validates 40 unique Loro updates and checks that the expected search results remain available. This tests local contention. Network latency and the CloudKit scheduler are outside the measurement.
+
+In Xcode choose **Benchmark Notes**, **Benchmark Tasks** or **Benchmark Journal** on a physical device. Each scheme runs a Debug build with a separate temporary store, suppresses CloudKit and reminder reconciliation, and prints the results in the debug console. The next benchmark process cleans up the previous store after SQLite connections have closed. Run the ordinary scheme to return to normal storage. The benchmark app uses the normal bundle ID.
+
+## Manual acceptance checks still needed on hardware
+
+1. Start each signed app offline. Type immediately, switch apps during a Korean composition, complete the word, then undo and redo. Test right-to-left selection around emoji. Repeat during a sync from another device.
+2. Find a match below the fold. Navigate to another document and back. Check the caret, text selection, focus, scroll position and search controls with a hardware keyboard.
+3. Paste formatted text, a multiline task list and an image. Drag a reference between apps. Open a photo in Quick Look and compare the exported original. Test a photo with and without EXIF.
+4. On Tasks, reorder Today, postpone multiple tasks and verify deadlines. Exercise complete, snooze and reschedule from a delivered notification. Test undo after a remote change.
+5. Open Journal on an empty day and leave without typing. Confirm no blank entry syncs. Write twice, backdate one entry, review the day, and confirm calendar events are absent from the export.
+6. Repeat capture, selection, search, attachment preview and recovery with VoiceOver, large text, reduced motion and light and dark appearance. Check split view and phone landscape for clipped controls.
+
+## Recorded runs on 2026-12-27
+
+All figures are milliseconds. Each search-during-import row covers 40 imports. The Mac builds were optimized. The iPhone 17 running iOS 27.2.1 used Debug schemes through Xcode. These runs used synthetic local libraries and were collected while other changes were underway. Compare each row with its budget rather than comparing platforms.
+
+| Platform and product | Search p95 | Open and layout p95 | Save p95 | Search during import p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Mac Notes | 4.82 | 1.65 | 3.08 | 5.15 |
+| Mac Tasks | 4.74 | 1.02 | 2.99 | 4.78 |
+| Mac Journal | 6.60 | 2.32 | 2.26 | 9.92 |
+| iPhone Notes | 2.78 | 6.67 | 2.13 | 2.88 |
+| iPhone Tasks | 2.82 | 7.73 | 2.82 | 3.33 |
+| iPhone Journal | 3.03 | 6.60 | 0.60 | 3.03 |
+
+Tasks capture and completion including reload measured 6.17 and 6.53 ms at p95 on Mac, and 3.99 and 3.99 ms on iPhone.
+
+| Product | Mac first list median | Mac first layout median | Mac first layout max | iPhone model and first list |
+| --- | ---: | ---: | ---: | ---: |
+| Notes | 23.49 | 219.96 | 283.56 | 7.37 |
+| Tasks | 29.66 | 238.92 | 258.49 | 7.06 |
+| Journal | 29.80 | 283.22 | 352.74 | 6.42 |
+
+Earlier runs under concurrent builds included a 1084.78 ms Tasks layout and a 36.32 ms Notes save p95. The Mac results above were recorded after avoiding redundant backlink writes for unchanged links and title preparation for date sorting. Load differed across runs. The iPhone results predate that optimization. The Mac layout was offscreen. The iPhone model time starts inside an already running process after seeding. Neither proves cold launch to a usable window.
+
+All three physical-device editor checks passed in separate runs. They mounted PhoneDetail at accessibility size 2 with right-to-left layout, set Korean marked text, verified the committed text after reopening the library, revisited an emoji selection, then linked and trashed an item and reversed both operations. The test calls the drop handler directly. Tasks and Journal used a fixed source snapshot with its matching linked Rust library. This test does not exercise the physical drag gesture, a real input-method keyboard, VoiceOver speech or live CloudKit delivery.

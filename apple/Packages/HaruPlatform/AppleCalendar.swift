@@ -1,0 +1,168 @@
+#if TASKS || JOURNAL
+  import SwiftUI
+  import EventKit
+
+  @MainActor final class AppleCalendar: ObservableObject {
+    enum Span: String, CaseIterable {
+      case day = "Day"
+      case week = "Week"
+      case month = "Month"
+      var component: Calendar.Component {
+        switch self {
+        case .day: .day
+        case .week: .weekOfYear
+        case .month: .month
+        }
+      }
+    }
+    struct Draft: Identifiable {
+      let task: Todo
+      var id: UUID { task.id }
+      var start: Date
+      var minutes: Int
+      var destination: String
+    }
+    struct Appointment: Identifiable {
+      let id: String
+      let title, calendar: String
+      let start, end: Date
+      let allDay: Bool
+      let task: UUID?
+    }
+    private var generation = 0
+    private var store: EKEventStore?
+    @Published var visible = false
+    @Published var connected = false
+    @Published var date = Date() { didSet { refresh() } }
+    @Published var span = Span.day { didSet { refresh() } }
+    @Published var draft: Draft?
+    @Published var error: String?
+    @Published private(set) var events: [Appointment] = []
+    @Published private(set) var calendars: [EKCalendar] = []
+    var interval: DateInterval? { Calendar.current.dateInterval(of: span.component, for: date) }
+    var days: [Date] {
+      guard let interval else { return [] }
+      return (0..<32).compactMap {
+        Calendar.current.date(byAdding: .day, value: $0, to: interval.start)
+      }.filter { $0 < interval.end }
+    }
+    // Command-line sessions may only reuse permission granted in the app.
+    func connectAuthorized() throws {
+      guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
+        throw CocoaError(.fileReadNoPermission)
+      }
+      store = EKEventStore()
+      connected = true
+      refresh()
+    }
+    var defaultDestination: String? { store?.defaultCalendarForNewEvents?.calendarIdentifier }
+    func connect() async {
+      generation += 1
+      let request = generation
+      let source = store ?? EKEventStore()
+      do {
+        let granted = try await source.requestFullAccessToEvents()
+        guard generation == request else { return }
+        guard granted else {
+          error = "Allow full calendar access in Privacy & Security to show events."
+          return
+        }
+        store = source
+        connected = true
+        error = nil
+        refresh()
+      } catch { self.error = error.localizedDescription }
+    }
+    func disconnect() {
+      generation += 1
+      connected = false
+      events = []
+      calendars = []
+      draft = nil
+      store = nil
+      error = nil
+    }
+    func refresh() {
+      guard let store, let interval else { return }
+      guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
+        disconnect()
+        return
+      }
+      calendars = store.calendars(for: .event).filter { $0.allowsContentModifications }
+      let predicate = store.predicateForEvents(
+        withStart: interval.start, end: interval.end, calendars: nil)
+      events = store.events(matching: predicate).filter { $0.status != .canceled }.enumerated().map
+      { i, event in
+        let url = event.url
+        let task =
+          url?.scheme == "haru-tasks" && url?.host == "task"
+          ? UUID(uuidString: url?.lastPathComponent ?? "") : nil
+        return Appointment(
+          id: "\(event.calendarItemIdentifier)-\(i)", title: event.title ?? "Event",
+          calendar: event.calendar.title, start: event.startDate, end: event.endDate,
+          allDay: event.isAllDay, task: task)
+      }.sorted { $0.start < $1.start }
+    }
+    #if TASKS
+    func prepare(_ task: Todo, day: Date) {
+      guard let store else {
+        visible = true
+        error = "Connect Apple Calendar first, then choose the task."
+        return
+      }
+      guard let calendar = store.defaultCalendarForNewEvents ?? calendars.first else {
+        error = "No writable calendar is available."
+        return
+      }
+      let morning = Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: day) ?? day
+      let now = Date()
+      let start =
+        Calendar.current.isDateInToday(day) && morning < now
+        ? Date(
+          timeIntervalSinceReferenceDate: (now.timeIntervalSinceReferenceDate / 900).rounded(.up)
+            * 900) : morning
+      do {
+        let proposed = try TaskAccess.calendarBlock(
+          task, start: start, minutes: task.duration.map { min($0, 1440) })
+        error = nil
+        draft = Draft(
+          task: task, start: start, minutes: Int(proposed.end.timeIntervalSince(start) / 60),
+          destination: calendar.calendarIdentifier)
+      } catch { self.error = error.localizedDescription }
+    }
+    func save(_ draft: Draft) {
+      guard let store, EKEventStore.authorizationStatus(for: .event) == .fullAccess,
+        let calendar = store.calendar(withIdentifier: draft.destination),
+        calendar.allowsContentModifications
+      else {
+        error = "Choose a writable calendar."
+        return
+      }
+      do {
+        let block = try TaskAccess.calendarBlock(
+          draft.task, start: draft.start, minutes: draft.minutes)
+        let predicate = store.predicateForEvents(
+          withStart: block.start, end: block.end, calendars: [calendar])
+        guard
+          !store.events(matching: predicate).contains(where: {
+            $0.url == block.url && abs($0.startDate.timeIntervalSince(block.start)) < 1
+          })
+        else {
+          error = "This task already has a block at that time."
+          return
+        }
+        let event = EKEvent(eventStore: store)
+        event.calendar = calendar
+        event.title = block.title
+        event.startDate = block.start
+        event.endDate = block.end
+        event.url = block.url
+        try store.save(event, span: .thisEvent, commit: true)
+        self.draft = nil
+        error = nil
+        date = block.start
+      } catch { self.error = error.localizedDescription }
+    }
+    #endif
+  }
+#endif

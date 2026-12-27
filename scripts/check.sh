@@ -1,0 +1,48 @@
+#!/bin/zsh
+set -eu
+root="${0:A:h:h}"
+cd "$root"
+cargo test --workspace --locked --offline
+./scripts/build.sh
+./scripts/check-task-workflows.sh
+./scripts/replicas.sh
+swiftc -module-cache-path build/modules -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/HaruCoreBridge/Writing.swift apple/Packages/HaruSharedUI/EditorStyle.swift apple/Packages/HaruEditor/{ListTextView,Formatting}.swift tests/editor/Lists.swift target/release/libharu_ffi.a -lsqlite3 -o build/testLists
+build/testLists
+HARU_TEST_DIR=$(mktemp -d /tmp/haru-smoke.XXXXXX)
+export HARU_TEST_DIR
+for product in Notes Tasks Journal; do
+  swiftc -D ${product:u} -module-cache-path build/modules -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruEditor}/*.swift apple/Apps/$product/Model.swift tests/multiprocess/Smoke.swift target/release/libharu_ffi.a -lsqlite3 -o build/smoke$product
+done
+build/smokeNotes seed
+build/smokeNotes complete
+cd "$HARU_TEST_DIR"
+[[ ! -e Journal && ! -e haru.sqlite ]]
+[[ $(sqlite3 Tasks/tasks.sqlite 'select revision from pending') == 2 ]]
+[[ $(sqlite3 Integration/entities.sqlite 'select count(*) from backlinks') == 1 ]]
+sqlite3 Integration/entities.sqlite 'delete from backlinks'
+cd "$root"
+build/smokeTasks verify
+build/smokeJournal write
+build/smokeJournal reopen
+build/smokeNotes reopen
+cd "$HARU_TEST_DIR"
+[[ $(sqlite3 Integration/entities.sqlite 'select count(*) from backlinks') == 1 ]]
+if grep -a -q PRIVATE_JOURNAL_BODY Tasks/* Notes/* Integration/*; then exit 1; fi
+echo "PASS domain isolation, outbox and backlink rebuild"
+cd "$root"
+for product in Notes Tasks Journal; do
+  HARU_TEST_DIR="$HARU_TEST_DIR/import-$product" build/smoke$product migrateText
+  HARU_TEST_DIR="$HARU_TEST_DIR/ux" build/smoke$product ux
+  build/smoke$product editor
+  build/smoke$product editorReopen
+  build/smoke$product organize
+  build/smoke$product organized
+  build/smoke$product export "$HARU_TEST_DIR/$product.json"
+  HARU_TEST_DIR="$HARU_TEST_DIR/restore" build/smoke$product import "$HARU_TEST_DIR/$product.json"
+done
+swiftc -module-cache-path build/modules -parse-as-library apple/Packages/HaruPlatform/TextRecognition.swift tests/platform/Recognition.swift -o build/testRecognition
+build/testRecognition --pdf-only
+swiftc -D JOURNAL -module-cache-path build/modules -parse-as-library apple/Packages/HaruPlatform/PrivateText.swift apple/Packages/HaruSharedUI/Privacy.swift tests/platform/PrivacyTests.swift -o build/testPrivacy
+build/testPrivacy
+swiftc -module-cache-path build/modules -parse-as-library apple/Packages/HaruPlatform/ShareInbox.swift tests/platform/Inbox.swift -o build/testInbox
+build/testInbox

@@ -1,0 +1,79 @@
+import CloudKit
+import Foundation
+
+/// CloudKit only sees an opaque, content-addressed Rust payload.
+struct DomainTransport: Sendable {
+  let domain: Kind
+  let account: String
+  #if HARU_LIVE_TEST
+    static let zone = CKRecordZone.ID(
+      zoneName: "HaruTest-" + Live.run, ownerName: CKCurrentUserDefaultName)
+  #else
+    static let zone = CKRecordZone.ID(zoneName: "HaruData", ownerName: CKCurrentUserDefaultName)
+  #endif
+  static let recordType = "UpdateBatch"
+  static let inlineLimit = 700_000
+
+  private func send(_ action: String, _ configure: (inout Storage.Request) -> Void = { _ in })
+    throws -> Storage.Reply<String>
+  {
+    var request = try Storage.Request(domain, action)
+    request.account = account
+    configure(&request)
+    return try Storage.perform(request, as: String.self)
+  }
+  func bind() throws -> Data? { try send("syncBind").state }
+  func persist(_ state: Data) throws { _ = try send("syncState") { $0.state = state } }
+  func pending() throws -> [Storage.Packet] { try send("syncPending").records ?? [] }
+  func acknowledge(_ names: [String]) throws { _ = try send("syncAck") { $0.names = names } }
+  func receive(_ packet: Storage.Packet) throws -> Bool {
+    try send("syncImport") {
+      $0.name = packet.name
+      $0.payload = packet.payload
+    }.changed == true
+  }
+  static func id(_ name: String) -> CKRecord.ID { .init(recordName: name, zoneID: zone) }
+  func record(_ packet: Storage.Packet) throws -> CKRecord {
+    let record = CKRecord(recordType: Self.recordType, recordID: Self.id(packet.name))
+    let key = try LibraryProtection.current(domain)
+    let bytes = try key?.sealCloud(packet.payload, name: packet.name) ?? packet.payload
+    if bytes.count <= Self.inlineLimit {
+      record["payload"] = bytes as NSData
+    } else {
+      let url = try assetURL(packet.name)
+      try bytes.write(to: url, options: .atomic)
+      record["asset"] = CKAsset(fileURL: url)
+    }
+    return record
+  }
+  func assetURL(_ name: String) throws -> URL {
+    guard name.hasPrefix("u1-"), name.count == 67, name.dropFirst(3).allSatisfy({ $0.isHexDigit })
+    else { throw CocoaError(.fileReadCorruptFile) }
+    let directory = try Storage.directory(domain.rawValue).appending(path: "SyncStaging")
+    try FileManager.default.createDirectory(
+      at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    return directory.appending(path: name)
+  }
+  func decode(_ record: CKRecord) throws -> Storage.Packet {
+    let packet = try Self.packet(record)
+    // Earlier immutable batches remain readable during a rolling migration.
+    guard packet.payload.starts(with: LibraryProtection.magic) || packet.payload.starts(with: LibraryProtection.cloudMagic) else { return packet }
+    guard let key = try LibraryProtection.current(domain) else {
+      throw LibraryProtection.Failure(
+        "Enter the " + domain.rawValue + " recovery key and restart to sync.")
+    }
+    return try Storage.Packet(
+      name: packet.name, payload: key.openCloud(packet.payload, name: packet.name))
+  }
+  static func packet(_ record: CKRecord) throws -> Storage.Packet {
+    guard record.recordType == recordType, record.recordID.zoneID == zone else {
+      throw CocoaError(.fileReadCorruptFile)
+    }
+    let name = record.recordID.recordName
+    if let data = record["payload"] as? Data { return .init(name: name, payload: data) }
+    if let url = (record["asset"] as? CKAsset)?.fileURL {
+      return .init(name: name, payload: try Data(contentsOf: url))
+    }
+    throw CocoaError(.fileReadCorruptFile)
+  }
+}

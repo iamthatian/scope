@@ -1,0 +1,122 @@
+#if DEBUG
+  import SwiftUI
+  import UIKit
+
+  // Launched only with a disposable store by the Benchmark schemes.
+  struct DeviceBenchmark: View {
+    @ViewState private var report = "Preparing synthetic library…"
+    @ViewState private var started = false
+    @ViewState private var exercise: AppModel?
+    var body: some View {
+      Group {
+        if let exercise {
+          DeviceEditorCheck(w: exercise) { status in
+            report += "\n\n" + status
+            print(report)
+            self.exercise = nil
+          }
+        } else {
+          ScrollView {
+            Text(report).font(.body.monospacedDigit()).padding().textSelection(.enabled)
+          }
+        }
+      }.task {
+        guard !started, Storage.benchmarkRoot != nil else { return }
+        started = true
+        do {
+          try UXWorkload.seed()
+          let start = CACurrentMediaTime()
+          let w = AppModel()
+          precondition(w.ready && w.visible.count == UXWorkload.count)
+          let ready = 1000 * (CACurrentMediaTime() - start)
+          report = w.kind.rawValue + String(format: " • first local list %.2f ms", ready)
+          try UXWorkload.run(w) { line in report += "\n\n" + line }
+          report += "\n\nVerified 40 imports"
+          #if TASKS
+            w.browse()
+            w.selected = w.visible.first?.id
+            w.focusBody = w.selected
+          #else
+            w.create()
+          #endif
+          exercise = w
+        } catch {
+          report = error.localizedDescription
+          print(report)
+        }
+      }
+    }
+  }
+
+  private struct DeviceEditorCheck: View {
+    @ObservedObject var w: AppModel
+    let finish: (String) -> Void
+    var body: some View {
+      NavigationStack {
+        if let id = w.selected { PhoneDetail(w: w, id: id) { w.selected = $0 }.id(id) }
+      }
+      .dynamicTypeSize(.accessibility2)
+      .environment(\.layoutDirection, .rightToLeft)
+      .task { await verify() }
+    }
+
+    private func editor(in view: UIView) -> UITextView? {
+      if let text = view as? UITextView, text.accessibilityLabel == "Body" { return text }
+      for subview in view.subviews {
+        if let text = editor(in: subview) { return text }
+      }
+      return nil
+    }
+
+    private func activeEditor() async -> UITextView? {
+      for _ in 0..<100 {
+        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+          let window = scene.windows.first(where: \.isKeyWindow),
+          let view = editor(in: window), view.isFirstResponder, view.bounds.width > 0
+        {
+          return view
+        }
+        if Task.isCancelled { return nil }
+        try? await Task.sleep(for: .milliseconds(30))
+      }
+      return nil
+    }
+
+    private func verify() async {
+      guard Storage.benchmarkRoot != nil, let id = w.selected,
+        let text = await activeEditor(), let initial = w.item(id)
+      else { return finish("FAIL editor focus") }
+      text.selectedRange = NSRange(location: 0, length: 0)
+      text.setMarkedText("ㅎ", selectedRange: NSRange(location: 1, length: 0))
+      guard text.markedTextRange != nil, w.item(id)?.revision == initial.revision
+      else { return finish("FAIL marked text isolation") }
+      text.insertText("하루 👩🏽‍💻 שלום")
+      guard let saved = w.item(id), saved.body.hasPrefix("하루 👩🏽‍💻 שלום"),
+        AppModel().item(id)?.body == saved.body
+      else { return finish("FAIL composition commit") }
+      let selection = (text.text as NSString).range(of: "👩🏽‍💻")
+      text.selectedRange = selection
+      guard let other = w.visible.first(where: { $0.id != id }) else { return finish("FAIL peer") }
+      w.selected = other.id
+      for _ in 0..<100 {
+        if text.window == nil && w.readPosition[other.id]?() != nil { break }
+        try? await Task.sleep(for: .milliseconds(25))
+      }
+      guard text.window == nil else { return finish("FAIL editor replacement") }
+      w.travel(back: true, in: w.visible)
+      guard w.selected == id, let restored = await activeEditor(),
+        restored.selectedRange == selection
+      else { return finish("FAIL returning to selection") }
+      restored.resignFirstResponder()
+      guard w.linkDropped([other.referenceText], to: saved) else { return finish("FAIL drop") }
+      w.trash(w.item(id)!)
+      guard w.item(id)?.trashed == true else { return finish("FAIL trash") }
+      w.reverseChange()
+      w.reverseChange()
+      guard let result = AppModel().item(id), !result.trashed, result.links == saved.links,
+        result.body == saved.body, w.error == nil
+      else { return finish("FAIL undo") }
+      finish("PASS mounted editor, marked text, selection, link and undo")
+    }
+  }
+#endif
