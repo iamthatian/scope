@@ -665,8 +665,15 @@ extension Formatting {
     _ storage: NSMutableAttributedString,
     base: EditorFont,
     changed: NSRange? = nil,
-    containerWidth: CGFloat = 680
+    containerWidth: CGFloat = 680,
+    tokenProvider: ((_ language: String, _ source: String, _ range: NSRange) -> [HaruCodeHighlightCache.Token]?)? = nil
   ) {
+    let trace = HaruEditorTrace.begin("Formatting.paint")
+    var affectedCharacters: UInt64 = 0
+    defer {
+      HaruEditorTrace.count("Formatting.paint.characters", affectedCharacters)
+      trace.end()
+    }
     // Styling depends on the semantic attributes, adjacent block transitions, and
     // the checkbox at each line start. Expand incremental ranges to include
     // neighboring lines and any contiguous table block.
@@ -726,6 +733,7 @@ extension Formatting {
     } else {
       all = NSRange(location: 0, length: text.length)
     }
+    affectedCharacters = UInt64(all.length)
 
     storage.beginEditing()
     defer { storage.endEditing() }
@@ -1118,7 +1126,12 @@ extension Formatting {
       // Apply Tree-sitter semantic foreground colors (never modifying font, geometry, or RichRuns).
       let language = (storage.attribute(RichRun.key("fence"), at: blockStart, effectiveRange: nil) as? String) ?? ""
       let source = text.substring(with: blockRange)
-      let tokens = HaruCodeHighlightCache.tokens(language: language, source: source)
+      let tokens: [HaruCodeHighlightCache.Token]
+      if let tokenProvider {
+        tokens = tokenProvider(language, source, blockRange) ?? []
+      } else {
+        tokens = HaruCodeHighlightCache.tokens(language: language, source: source)
+      }
       for token in tokens {
         let tokenRange = NSRange(location: blockStart + token.start, length: token.length)
         guard NSMaxRange(tokenRange) <= blockEnd, let color = HaruSyntaxTheme.color(for: token.kind) else { continue }

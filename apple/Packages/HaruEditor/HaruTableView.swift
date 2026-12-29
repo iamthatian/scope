@@ -70,7 +70,11 @@ final class HaruTableLayout {
     let key = CellCacheKey(
       markdown: cell.markdown, isHeader: isHeader,
       alignment: alignment, fontSizeHalf: Int((baseFont.pointSize * 2).rounded()))
-    if let hit = cellWidthCache[key] { return hit }
+    if let hit = cellWidthCache[key] {
+      HaruEditorTrace.count("table.width.cacheHits")
+      return hit
+    }
+    HaruEditorTrace.count("table.width.cacheMisses")
     let width = attributedString(
       for: cell, isHeader: isHeader, alignment: alignment, baseFont: baseFont
     ).size().width
@@ -152,6 +156,8 @@ final class HaruTableLayout {
     availableWidth: CGFloat,
     baseFont: NSFont
   ) {
+    let trace = HaruEditorTrace.begin("HaruTableLayout.compute")
+    defer { trace.end() }
     let width = max(180, floor(availableWidth))
     let cols = table.columnCount
     // Prune any out-of-range manual widths if column count shrank externally.
@@ -163,8 +169,10 @@ final class HaruTableLayout {
       abs(cachedFontSize - baseFont.pointSize) < 0.1,
       cachedManualWidths == manualWidths
     {
+      HaruEditorTrace.count("table.compute.cacheHits")
       return
     }
+    HaruEditorTrace.count("table.compute.cacheMisses")
     cachedTable = table
     cachedAvailableWidth = width
     cachedFontSize = baseFont.pointSize
@@ -286,11 +294,14 @@ final class HaruTableLayout {
           fontSizeHalf: Int((baseFont.pointSize * 2).rounded()),
           widthHalf: Int((contentW * 2).rounded()))
         let cellH: CGFloat
+        HaruEditorTrace.count("table.height.measuredCells")
         if singleW <= contentW && !cellText.contains("\n") {
           cellH = ceil(attr.size().height)
         } else if let cached = cellHeightCache[heightKey] {
+          HaruEditorTrace.count("table.height.cacheHits")
           cellH = cached
         } else {
+          HaruEditorTrace.count("table.height.cacheMisses")
           let rect = attr.boundingRect(
             with: NSSize(width: contentW, height: .greatestFiniteMagnitude),
             options: measureOptions,
@@ -435,6 +446,7 @@ final class HaruTableAttachmentViewProvider: NSTextAttachmentViewProvider {
   }
 
   override func loadView() {
+    HaruEditorTrace.count("attachment.loadView")
     guard let attachment = textAttachment as? HaruTableAttachment else {
       super.loadView()
       return
@@ -691,6 +703,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
 
   private enum HoverRegion: Equatable {
     case cells
+    case topBar
     case rightEdge
     case bottomEdge
   }
@@ -756,13 +769,9 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     gridView.onColumnReset = { [weak self] col in
       self?.handleColumnReset(col: col)
     }
-    gridView.onHoverChanged = { [weak self] inside in
+    gridView.onHoverChanged = { [weak self] windowLocation in
       guard let self, self.attachment.isEditable else { return }
-      if inside {
-        self.interaction.hoveredRegion = .cells
-      } else if self.interaction.hoveredRegion == .cells {
-        self.interaction.hoveredRegion = nil
-      }
+      self.updateHoverRegion(at: self.convert(windowLocation, from: nil))
     }
 
     configurePerimeterControls()
@@ -852,7 +861,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     let visibleRight = min(viewportW, tableW)
     // Top bar: strictly above header row (y: 0..<topRailHeight)
     tableCaption.frame = NSRect(x: 2, y: 3, width: 64, height: 15)
-    menuButton.frame = NSRect(x: max(68, visibleRight - 24), y: 2, width: 24, height: 17)
+    menuButton.frame = NSRect(x: max(68, visibleRight - 26), y: 2, width: 26, height: 18)
     // Right rail: strictly outside right border of table
     addColButton.frame = NSRect(
       x: visibleRight + HaruTableLayout.rightRailGap,
@@ -966,15 +975,21 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   }
 
   private func updateHoverRegion(with event: NSEvent) {
+    updateHoverRegion(at: convert(event.locationInWindow, from: nil))
+  }
+
+  private func updateHoverRegion(at point: NSPoint) {
     guard attachment.isEditable else {
       interaction.hoveredRegion = nil
       return
     }
-    let point = convert(event.locationInWindow, from: nil)
     guard bounds.contains(point) else {
       interaction.hoveredRegion = nil
       return
     }
+    let topY: CGFloat = HaruTableLayout.topRailHeight
+    let menuHit = menuButton.frame.insetBy(dx: -8, dy: -4)
+    let topBand = NSRect(x: 0, y: 0, width: bounds.width, height: topY)
     let rightHit = addColButton.frame.insetBy(dx: -6, dy: 0)
     let bottomHit = addRowButton.frame.insetBy(dx: 0, dy: -6)
     let next: HoverRegion?
@@ -982,6 +997,8 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       next = .rightEdge
     } else if bottomHit.contains(point) {
       next = .bottomEdge
+    } else if menuHit.contains(point) || topBand.contains(point) {
+      next = .topBar
     } else if scrollView.frame.contains(point) {
       next = .cells
     } else {
@@ -1131,9 +1148,8 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     commitCellIfNeeded()
     isEditingCell = false
     cellEditor.isHidden = true
-    if cellSelection == nil {
-      activeCell = nil
-    }
+    // Retain the active cell while the pointer interacts with table controls.
+    // Explicit exits (Escape, Cmd+Return, leaving the table) clear it.
     refreshLayout()
   }
 
@@ -1494,7 +1510,7 @@ private final class HaruTableGridCanvas: NSView {
   var onColumnResize: ((Int, CGFloat, Bool) -> Void)?
   var onColumnReset: ((Int) -> Void)?
 
-  var onHoverChanged: ((Bool) -> Void)?
+  var onHoverChanged: ((NSPoint) -> Void)?
   private var hoveredCell: HaruTableCellPos?
   private var hoveredDivider: Int?
   private var draggingDivider: Int?
@@ -1529,11 +1545,11 @@ private final class HaruTableGridCanvas: NSView {
 
   override func mouseEntered(with event: NSEvent) {
     super.mouseEntered(with: event)
-    onHoverChanged?(true)
+    onHoverChanged?(event.locationInWindow)
   }
 
   override func mouseMoved(with event: NSEvent) {
-    onHoverChanged?(true)
+    onHoverChanged?(event.locationInWindow)
     let local = convert(event.locationInWindow, from: nil)
     let nextDivider = attachment.isEditable ? attachment.layout.hitTestColumnDivider(at: local) : nil
     let nextCell = nextDivider == nil ? attachment.layout.hitTestCell(at: local) : nil
@@ -1555,7 +1571,7 @@ private final class HaruTableGridCanvas: NSView {
 
   override func mouseExited(with event: NSEvent) {
     super.mouseExited(with: event)
-    onHoverChanged?(false)
+    onHoverChanged?(event.locationInWindow)
     if hoveredDivider != nil {
       hoveredDivider = nil
       NSCursor.arrow.set()

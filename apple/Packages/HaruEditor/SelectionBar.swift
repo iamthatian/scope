@@ -289,7 +289,10 @@ final class WritingScrollView: NSScrollView {
     layoutSearchOverlay()
   }
 
-  func dismissPalette() {
+  func dismissPalette(reason: String = "unspecified") {
+    if palette != nil || pending != nil {
+      HaruEditorTrace.count("palette.dismissed.\(reason)")
+    }
     pending?.cancel()
     pending = nil
     presentedRange = nil
@@ -303,7 +306,7 @@ final class WritingScrollView: NSScrollView {
   }
 
   override func viewWillMove(toWindow newWindow: NSWindow?) {
-    dismissPalette()
+    dismissPalette(reason: "windowChange")
     super.viewWillMove(toWindow: newWindow)
   }
 
@@ -332,10 +335,10 @@ final class WritingScrollView: NSScrollView {
     guard let editor = documentView as? ListTextView, let window,
       (window.firstResponder === editor || isPerformingToolbarAction),
       editor.selectedRange().length > 0 else {
-      dismissPalette()
+      dismissPalette(reason: "unfocused")
       return
     }
-    if presentedRange != editor.selectedRange() { dismissPalette() }
+    if presentedRange != editor.selectedRange() { dismissPalette(reason: "selectionChanged") }
     guard pending == nil else { return }
     // Only the initial appearance is debounced while selecting. Once the panel
     // exists, formatting changes update its model instead of recreating it.
@@ -357,12 +360,12 @@ final class WritingScrollView: NSScrollView {
       !(storage.string as NSString).substring(with: editor.selectedRange())
         .trimmingCharacters(in: CharacterSet(charactersIn: "\u{fffc}\n\r")).isEmpty
     else {
-      dismissPalette()
+      dismissPalette(reason: "invalidSelection")
       return
     }
     let range = editor.selectedRange()
     guard !isHiddenOrHasHiddenAncestor else {
-      dismissPalette()
+      dismissPalette(reason: "hidden")
       return
     }
     func lineRect(_ selection: NSRange) -> NSRect {
@@ -375,7 +378,7 @@ final class WritingScrollView: NSScrollView {
     let visible = contentView.frame.intersection(visibleRect).insetBy(dx: 4, dy: 0)
     let available = convert(window.contentLayoutRect, from: nil).insetBy(dx: 4, dy: 4)
     guard selection.intersects(visible), visible.width > 0 else {
-      dismissPalette()
+      dismissPalette(reason: "offscreen")
       return
     }
 
@@ -387,7 +390,7 @@ final class WritingScrollView: NSScrollView {
     let fitsAbove = above >= available.minY && selection.minY >= visible.minY
     let fitsBelow = below + height <= available.maxY && selection.maxY <= visible.maxY
     guard fitsAbove || fitsBelow else {
-      dismissPalette()
+      dismissPalette(reason: "noFit")
       return
     }
     let useAbove = fitsAbove

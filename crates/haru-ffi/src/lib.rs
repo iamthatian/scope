@@ -272,9 +272,8 @@ pub fn haru_spans(body: String) -> Vec<HaruSpan> {
         .collect()
 }
 
-#[uniffi::export]
-pub fn haru_highlight_code(language: String, source: String) -> Vec<HaruSpan> {
-    haru_model::highlight::highlight_utf16(&language, &source)
+fn highlight_spans(spans: Vec<(usize, usize, &'static str)>) -> Vec<HaruSpan> {
+    spans
         .into_iter()
         .map(|(start, length, kind)| HaruSpan {
             kind: kind.into(),
@@ -285,6 +284,40 @@ pub fn haru_highlight_code(language: String, source: String) -> Vec<HaruSpan> {
             target: None,
         })
         .collect()
+}
+
+#[uniffi::export]
+pub fn haru_highlight_code(language: String, source: String) -> Vec<HaruSpan> {
+    highlight_spans(haru_model::highlight::highlight_utf16(&language, &source))
+}
+
+static HIGHLIGHT_SESSIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, haru_model::highlight::CodeHighlightSession>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Parses a code block with an incremental Tree-sitter session identified by
+/// `session_id`. Reusing the id across edits reuses the previous syntax tree.
+#[uniffi::export]
+pub fn haru_highlight_session_parse(
+    session_id: String,
+    language: String,
+    source: String,
+) -> Vec<HaruSpan> {
+    let mut sessions = HIGHLIGHT_SESSIONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if sessions.len() >= 64 && !sessions.contains_key(&session_id) {
+        sessions.clear();
+    }
+    let session = sessions.entry(session_id).or_default();
+    highlight_spans(session.highlight(&language, &source))
+}
+
+#[uniffi::export]
+pub fn haru_highlight_session_close(session_id: String) {
+    if let Ok(mut sessions) = HIGHLIGHT_SESSIONS.lock() {
+        sessions.remove(&session_id);
+    }
 }
 
 #[derive(uniffi::Record)]

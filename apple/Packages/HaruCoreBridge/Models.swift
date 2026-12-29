@@ -1,4 +1,81 @@
 import Foundation
+import os
+
+/// Signposts and lightweight counters shared by the editor pipeline.
+/// Signposts correlate with Instruments (Points of Interest / Time Profiler);
+/// counters make the benchmark runner and regression assertions reproducible.
+final class HaruEditorStats: @unchecked Sendable {
+  static let shared = HaruEditorStats()
+
+  struct Snapshot: Codable, Equatable, Sendable {
+    let counters: [String: UInt64]
+    let durationsNanoseconds: [String: UInt64]
+  }
+
+  private let lock = NSLock()
+  private var counters: [String: UInt64] = [:]
+  private var durations: [String: UInt64] = [:]
+  private init() {}
+
+  func add(_ name: String, count: UInt64) {
+    guard count != 0 else { return }
+    lock.lock()
+    defer { lock.unlock() }
+    counters[name, default: 0] &+= count
+  }
+
+  func addDuration(_ name: String, nanoseconds: UInt64) {
+    lock.lock()
+    defer { lock.unlock() }
+    durations[name, default: 0] &+= nanoseconds
+  }
+
+  func snapshot() -> Snapshot {
+    lock.lock()
+    defer { lock.unlock() }
+    return Snapshot(counters: counters, durationsNanoseconds: durations)
+  }
+
+  func reset() {
+    lock.lock()
+    defer { lock.unlock() }
+    counters.removeAll(keepingCapacity: true)
+    durations.removeAll(keepingCapacity: true)
+  }
+}
+
+enum HaruEditorTrace {
+  static let signposter = OSSignposter(subsystem: "Haru", category: "Editor")
+
+  struct Interval {
+    let name: StaticString
+    let state: OSSignpostIntervalState
+    let start: UInt64
+
+    func end() {
+      let nanos = DispatchTime.now().uptimeNanoseconds &- start
+      HaruEditorTrace.signposter.endInterval(name, state)
+      HaruEditorStats.shared.addDuration(String(describing: name), nanoseconds: nanos)
+    }
+  }
+
+  static func begin(_ name: StaticString) -> Interval {
+    let state = signposter.beginInterval(name, id: signposter.makeSignpostID())
+    return Interval(
+      name: name, state: state, start: DispatchTime.now().uptimeNanoseconds)
+  }
+
+  @discardableResult
+  static func measure<T>(_ name: StaticString, _ body: () throws -> T) rethrows -> T {
+    let interval = begin(name)
+    defer { interval.end() }
+    return try body()
+  }
+
+  static func count(_ name: String, _ amount: UInt64 = 1) {
+    HaruEditorStats.shared.add(name, count: amount)
+  }
+}
 
 enum Kind: String, Codable, CaseIterable {
   case tasks = "Tasks"
@@ -1272,9 +1349,15 @@ struct RichDocument: Equatable {
   }
 
   static func runs(in storage: NSAttributedString) -> [RichRun] {
+    let trace = HaruEditorTrace.begin("RichDocument.runs")
+    defer { trace.end() }
+    HaruEditorTrace.count("RichDocument.runs.calls")
     var result: [RichRun] = []
     let all = NSRange(location: 0, length: storage.length)
-    for kind in ["bold", "code", "definition", "fence", "footnote", "heading", "headingAttrs", "highlight", "html", "image", "italic", "math", "payload", "quote", "rule", "strike", "tableHeader", "tableRow", "term", "title", "underline", "url", "wiki"] {
+    let kinds = ["bold", "code", "definition", "fence", "footnote", "heading", "headingAttrs", "highlight", "html", "image", "italic", "math", "payload", "quote", "rule", "strike", "tableHeader", "tableRow", "term", "title", "underline", "url", "wiki"]
+    HaruEditorTrace.count(
+      "RichDocument.runs.characterPasses", UInt64(storage.length) &* UInt64(kinds.count))
+    for kind in kinds {
       storage.enumerateAttribute(RichRun.key(kind), in: all) { value, range, _ in
         if let value = value as? String {
           result.append(RichRun(kind: kind, start: range.location, length: range.length, value: value))

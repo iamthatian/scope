@@ -82,7 +82,10 @@ extension ListTextView {
       return
     }
 
+    let layoutTrace = HaruEditorTrace.begin("ensureLayout")
+    HaruEditorTrace.count("ensureLayout.calls")
     layoutManager.ensureLayout(for: textRange)
+    layoutTrace.end()
     var matchRect = CGRect.null
     layoutManager.enumerateTextSegments(
       in: textRange,

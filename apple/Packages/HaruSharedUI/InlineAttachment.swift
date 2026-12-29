@@ -64,6 +64,7 @@ final class HaruAttachmentViewProvider: NSTextAttachmentViewProvider {
   }
 
   override func loadView() {
+    HaruEditorTrace.count("attachment.loadView")
     guard let embed = textAttachment as? HaruEmbedAttachment else {
       super.loadView()
       return

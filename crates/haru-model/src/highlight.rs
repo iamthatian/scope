@@ -1,7 +1,7 @@
 //! Use grammar-specific captures for source styling
 //! and always leave the original fenced source and offsets intact.
 use std::{ops::Range, sync::OnceLock};
-use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{InputEdit, Language, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
 
 struct Grammar {
     language: Language,
@@ -153,6 +153,58 @@ fn highlight_diff(source: &str, range: Range<usize>, out: &mut Vec<(Range<usize>
     }
 }
 
+fn collect(
+    grammar: &Grammar,
+    tree: &Tree,
+    source: &str,
+    offset_base: usize,
+    out: &mut Vec<(Range<usize>, &'static str)>,
+) {
+    let mut cursor = QueryCursor::new();
+    let mut captures = cursor.captures(&grammar.query, tree.root_node(), source.as_bytes());
+    while let Some((m, i)) = captures.next() {
+        let cap = m.captures[*i];
+        let name = grammar.query.capture_names()[cap.index as usize];
+        let kind = match name.split('.').next().unwrap_or_default() {
+            "keyword" | "boolean" | "conditional" | "repeat" | "include" | "exception" => "keyword",
+            "string" | "character" => "codeString",
+            "comment" => "codeComment",
+            "number" | "float" => "codeNumber",
+            "constant" => {
+                let node_kind = cap.node.kind();
+                if node_kind.contains("integer")
+                    || node_kind.contains("float")
+                    || node_kind.contains("number")
+                {
+                    "codeNumber"
+                } else {
+                    "codeConstant"
+                }
+            }
+            "function" | "method" => "codeFunction",
+            "type" | "constructor" | "tag" => "codeType",
+            "property" | "attribute" => "codeProperty",
+            "operator" => "codeOperator",
+            _ => continue,
+        };
+        let node_range = cap.node.byte_range();
+        if node_range.is_empty() {
+            continue;
+        }
+        let start_byte = offset_base + node_range.start;
+        if out.last().is_none_or(|prev| prev.0.end <= start_byte) {
+            let mut start = start_byte;
+            for line in source[node_range].split_inclusive('\n') {
+                let end = start + line.trim_end_matches(['\r', '\n']).len();
+                if start < end {
+                    out.push((start..end, kind));
+                }
+                start += line.len();
+            }
+        }
+    }
+}
+
 pub(crate) fn tokens(
     text: &str,
     info: &str,
@@ -188,59 +240,13 @@ pub(crate) fn tokens(
     let Some(tree) = parser.parse(source, None) else {
         return;
     };
-    let mut cursor = QueryCursor::new();
-    let mut captures = cursor.captures(&grammar.query, tree.root_node(), source.as_bytes());
-    while let Some((m, i)) = captures.next() {
-        let cap = m.captures[*i];
-        let name = grammar.query.capture_names()[cap.index as usize];
-        let kind = match name.split('.').next().unwrap_or_default() {
-            "keyword" | "boolean" | "conditional" | "repeat" | "include" | "exception" => "keyword",
-            "string" | "character" => "codeString",
-            "comment" => "codeComment",
-            "number" | "float" => "codeNumber",
-            "constant" => {
-                let node_kind = cap.node.kind();
-                if node_kind.contains("integer")
-                    || node_kind.contains("float")
-                    || node_kind.contains("number")
-                {
-                    "codeNumber"
-                } else {
-                    "codeConstant"
-                }
-            }
-            "function" | "method" => "codeFunction",
-            "type" | "constructor" | "tag" => "codeType",
-            "property" | "attribute" => "codeProperty",
-            "operator" => "codeOperator",
-            _ => continue,
-        };
-        let r = cap.node.byte_range();
-        if r.is_empty() {
-            continue;
-        }
-        let r = range.start + r.start..range.start + r.end;
-        if out.last().is_none_or(|prev| prev.0.end <= r.start) {
-            let mut start = r.start;
-            for line in text[r].split_inclusive('\n') {
-                let end = start + line.trim_end_matches(['\r', '\n']).len();
-                if start < end {
-                    out.push((start..end, kind));
-                }
-                start += line.len();
-            }
-        }
-    }
+    collect(&grammar, &tree, source, range.start, out);
 }
 
-/// Highlights a single code block and returns block-local UTF-16 `(start, length, kind)` spans.
-/// Unsupported or empty languages return an empty vec so plain text / pseudocode stays neutral.
-pub fn highlight_utf16(language: &str, source: &str) -> Vec<(usize, usize, &'static str)> {
-    if source.is_empty() || source.len() > 128 * 1024 {
-        return vec![];
-    }
-    let mut byte_spans = vec![];
-    tokens(source, language, 0..source.len(), &mut byte_spans);
+fn to_utf16(
+    source: &str,
+    byte_spans: Vec<(Range<usize>, &'static str)>,
+) -> Vec<(usize, usize, &'static str)> {
     if byte_spans.is_empty() {
         return vec![];
     }
@@ -259,6 +265,209 @@ pub fn highlight_utf16(language: &str, source: &str) -> Vec<(usize, usize, &'sta
             (end > start).then_some((start, end - start, kind))
         })
         .collect()
+}
+
+/// Highlights a single code block and returns block-local UTF-16 `(start, length, kind)` spans.
+/// Unsupported or empty languages return an empty vec so plain text / pseudocode stays neutral.
+pub fn highlight_utf16(language: &str, source: &str) -> Vec<(usize, usize, &'static str)> {
+    if source.is_empty() || source.len() > 128 * 1024 {
+        return vec![];
+    }
+    let mut byte_spans = vec![];
+    tokens(source, language, 0..source.len(), &mut byte_spans);
+    to_utf16(source, byte_spans)
+}
+
+fn point_at(text: &str, byte: usize) -> Point {
+    let mut point = Point { row: 0, column: 0 };
+    for (i, ch) in text.char_indices() {
+        if i >= byte {
+            break;
+        }
+        if ch == '\n' {
+            point.row += 1;
+            point.column = 0;
+        } else {
+            point.column += ch.len_utf8();
+        }
+    }
+    point
+}
+
+fn text_edit(old: &str, new: &str) -> Option<InputEdit> {
+    if old == new {
+        return None;
+    }
+    let mut prefix = 0usize;
+    let mut old_chars = old.char_indices();
+    let mut new_chars = new.char_indices();
+    loop {
+        match (old_chars.next(), new_chars.next()) {
+            (Some((i, a)), Some((_, b))) if a == b => prefix = i + a.len_utf8(),
+            _ => break,
+        }
+    }
+    let mut suffix = 0usize;
+    let mut old_tail = old[prefix..].chars().rev();
+    let mut new_tail = new[prefix..].chars().rev();
+    loop {
+        match (old_tail.next(), new_tail.next()) {
+            (Some(a), Some(b)) if a == b => suffix += a.len_utf8(),
+            _ => break,
+        }
+    }
+    let old_end = old.len().saturating_sub(suffix);
+    let new_end = new.len().saturating_sub(suffix);
+    Some(InputEdit {
+        start_byte: prefix,
+        old_end_byte: old_end,
+        new_end_byte: new_end,
+        start_position: point_at(old, prefix),
+        old_end_position: point_at(old, old_end),
+        new_end_position: point_at(new, new_end),
+    })
+}
+
+/// Reusable Tree-sitter state for one editable code block. Consecutive edits are
+/// parsed incrementally through `Tree::edit` + reparse instead of a fresh parse.
+pub struct CodeHighlightSession {
+    language: String,
+    parser: Option<Parser>,
+    tree: Option<Tree>,
+    source: String,
+}
+
+impl Default for CodeHighlightSession {
+    fn default() -> Self {
+        Self {
+            language: String::new(),
+            parser: None,
+            tree: None,
+            source: String::new(),
+        }
+    }
+}
+
+impl CodeHighlightSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        self.language.clear();
+        self.parser = None;
+        self.tree = None;
+        self.source.clear();
+    }
+
+    /// Returns block-local UTF-16 spans for `source`, reusing the previous tree
+    /// with an explicit byte/point edit when the language is unchanged.
+    pub fn highlight(&mut self, language: &str, source: &str) -> Vec<(usize, usize, &'static str)> {
+        if source.len() > 128 * 1024 {
+            self.reset();
+            return vec![];
+        }
+        let normalized = language
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let detected: Option<String> = if normalized == "auto" {
+            detect_language(source).map(str::to_owned)
+        } else {
+            Some(normalized)
+        };
+        let Some(effective) = detected else {
+            self.reset();
+            return vec![];
+        };
+        if source.is_empty() {
+            self.reset();
+            return vec![];
+        }
+        if matches!(effective.as_str(), "diff" | "patch") {
+            self.reset();
+            let mut spans = vec![];
+            highlight_diff(source, 0..source.len(), &mut spans);
+            return to_utf16(source, spans);
+        }
+        let Some(grammar) = grammar(&effective) else {
+            self.reset();
+            return vec![];
+        };
+        let language_changed = self.language != effective || self.parser.is_none();
+        if language_changed {
+            let mut parser = Parser::new();
+            if parser.set_language(&grammar.language).is_err() {
+                self.reset();
+                return vec![];
+            }
+            self.parser = Some(parser);
+            self.tree = None;
+            self.language = effective;
+        }
+        let old_tree = if language_changed {
+            None
+        } else {
+            if let Some(tree) = self.tree.as_mut() {
+                if let Some(edit) = text_edit(&self.source, source) {
+                    tree.edit(&edit);
+                }
+            }
+            self.tree.take()
+        };
+        let Some(parser) = self.parser.as_mut() else {
+            self.reset();
+            return vec![];
+        };
+        let Some(tree) = parser.parse(source, old_tree.as_ref()) else {
+            self.reset();
+            return vec![];
+        };
+        let mut byte_spans = vec![];
+        collect(&grammar, &tree, source, 0, &mut byte_spans);
+        self.source = source.to_owned();
+        self.tree = Some(tree);
+        to_utf16(source, byte_spans)
+    }
+}
+
+#[test]
+fn incremental_session_matches_stateless_across_unicode_edits() {
+    use crate::highlight::CodeHighlightSession;
+    let mut session = CodeHighlightSession::new();
+    let mut source = String::from("let value = 42\nfunc demo() { print(\"안녕\") }");
+    let first = session.highlight("swift", &source);
+    assert_eq!(first, highlight_utf16("swift", &source));
+    let edits = [
+        "let value = 43\nfunc demo() { print(\"안녕\") }",
+        "let value = 43\nfunc demo() {\n  // 🌱 주석\n  print(\"안녕\")\n}",
+        "let value = 43\nfunc demo() {\n  print(\"안녕\")\n}",
+        "let value = 43\nfunc demo() { print(\"hello\") }",
+        "let value = 43\nlet extra = \"👩🏽‍💻\"\nfunc demo() { print(\"hello\") }",
+        "let value = 43",
+        "let value = 43\nfunc demo() { print(\"hello\") }",
+    ];
+    for next in edits {
+        source = next.to_string();
+        let incremental = session.highlight("swift", &source);
+        let baseline = highlight_utf16("swift", &source);
+        assert_eq!(incremental, baseline, "mismatch for {source:?}");
+    }
+}
+
+#[test]
+fn incremental_session_resets_on_language_change_and_auto_detect() {
+    use crate::highlight::CodeHighlightSession;
+    let mut session = CodeHighlightSession::new();
+    let swift = session.highlight("swift", "func demo() { let x = 1 }");
+    assert!(!swift.is_empty());
+    let rust = session.highlight("rust", "fn demo() { let x = 1 }");
+    assert_eq!(rust, highlight_utf16("rust", "fn demo() { let x = 1 }"));
+    let auto = session.highlight("auto", "fn main() -> i32 { 1 }");
+    assert_eq!(auto, highlight_utf16("rust", "fn main() -> i32 { 1 }"));
+    let diff = session.highlight("diff", "+added\n-removed");
+    assert_eq!(diff, highlight_utf16("diff", "+added\n-removed"));
 }
 
 #[test]

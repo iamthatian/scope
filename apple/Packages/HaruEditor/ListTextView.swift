@@ -15,8 +15,77 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    if window == nil { renders.cancel() }
-    else if richEditing { refreshFormatting() }
+    if window == nil {
+      renders.cancel()
+      stopObservingExternalViewport()
+    } else {
+      observeExternalViewport()
+      if richEditing { refreshFormatting() }
+    }
+  }
+
+  // MARK: - Effective viewport for fits-content editors
+
+  private var externalViewportObservers: [NSObjectProtocol] = []
+  private var externalVisibleRect: NSRect?
+  private weak var externalViewportClip: NSClipView?
+
+  private func stopObservingExternalViewport() {
+    let center = NotificationCenter.default
+    for observer in externalViewportObservers { center.removeObserver(observer) }
+    externalViewportObservers.removeAll(keepingCapacity: true)
+    externalViewportClip = nil
+    externalVisibleRect = nil
+  }
+
+  private func observeExternalViewport() {
+    stopObservingExternalViewport()
+    guard let scroll = HaruDocumentScrollCoordinator.parentDocumentScrollView(for: self) else {
+      return
+    }
+    let clip = scroll.contentView
+    clip.postsBoundsChangedNotifications = true
+    externalViewportClip = clip
+    let center = NotificationCenter.default
+    let update: @MainActor () -> Void = { [weak self] in
+      self?.updateExternalVisibleRect()
+    }
+    externalViewportObservers.append(
+      center.addObserver(
+        forName: NSView.boundsDidChangeNotification, object: clip, queue: .main
+      ) { _ in MainActor.assumeIsolated { update() } })
+    externalViewportObservers.append(
+      center.addObserver(
+        forName: NSView.frameDidChangeNotification, object: scroll, queue: .main
+      ) { _ in MainActor.assumeIsolated { update() } })
+    updateExternalVisibleRect()
+  }
+
+  private func updateExternalVisibleRect() {
+    guard let clip = externalViewportClip, clip.window === window else { return }
+    let rect = clip.convert(clip.bounds, to: self)
+    setExternalVisibleRect(rect)
+  }
+
+  private func setExternalVisibleRect(_ rect: NSRect?) {
+    let normalized = rect.map { $0.standardized } ?? .null
+    guard normalized != externalVisibleRect else { return }
+    externalVisibleRect = normalized
+    needsDisplay = true
+    // Let TextKit 2 materialize only fragments intersecting the effective
+    // viewport controlled by the outer document scroll view.
+    textLayoutManager?.textViewportLayoutController.layoutViewport()
+    HaruEditorTrace.count("viewport.updates")
+  }
+
+  override var visibleRect: NSRect {
+    let base = super.visibleRect
+    guard let external = externalVisibleRect, !external.isNull else { return base }
+    // Hidden or windowless hosts report an empty super visible rect. Fall back
+    // to the view bounds so the effective viewport still clips external layout.
+    let reference = base.isEmpty ? bounds : base
+    let clipped = reference.intersection(external)
+    return clipped.isNull || clipped.isEmpty ? NSRect.zero : clipped
   }
 
   override func setFrameSize(_ newSize: NSSize) {
@@ -35,8 +104,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         tableAttachment.hostView?.needsLayout = true
       }
     }
-    guard hasTables, let layout = textLayoutManager, let manager = layout.textContentManager else { return }
-    layout.invalidateLayout(for: manager.documentRange)
+    guard hasTables else { return }
+    // TextKit handles container-width invalidation for wrapping text. Only the
+    // table views need an explicit layout pass when the viewport width changes.
+    bumpLayoutRevision()
     onMediaLayout?()
   }
 
@@ -421,7 +492,12 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   private func refreshFolds() {
     guard let layout = textLayoutManager, let manager = layout.textContentManager else { return }
     manager.performEditingTransaction { layout.invalidateLayout(for: manager.documentRange) }
+    let trace = HaruEditorTrace.begin("ensureLayout")
+    HaruEditorTrace.count("ensureLayout.calls")
+    HaruEditorTrace.count(
+      "ensureLayout.requestedCharacters", UInt64(textStorage?.length ?? 0))
     layout.ensureLayout(for: manager.documentRange)
+    trace.end()
     needsDisplay = true
   }
 
@@ -529,18 +605,27 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   /// Installs or updates native `HaruTableAttachment` views for every collapsed table
   /// (`\u{fffc}` carrying `tableHeader` + `payload`) in `textStorage`.
-  func syncTables() {
+  func syncTables(in scope: NSRange? = nil) {
     guard richEditing, let storage = textStorage, !hasMarkedText() else { return }
+    let trace = HaruEditorTrace.begin("syncTables")
+    defer { trace.end() }
     let base = baseFont ?? font ?? HaruDocumentTypography.bodyFont()
     let ns = storage.string as NSString
     let full = NSRange(location: 0, length: storage.length)
+    let scanRange: NSRange
+    if let scope, scope.location >= 0, scope.length > 0, NSMaxRange(scope) <= storage.length {
+      scanRange = scope
+    } else {
+      scanRange = full
+    }
     let headerKey = RichRun.key("tableHeader")
     let payloadKey = RichRun.key("payload")
     var changedAttachment = false
 
     var changedRanges: [NSRange] = []
+    var inspected = 0
     storage.beginEditing()
-    storage.enumerateAttribute(payloadKey, in: full) { value, range, _ in
+    storage.enumerateAttribute(payloadKey, in: scanRange) { value, range, _ in
       guard let payload = value as? String,
         range.length == 1,
         range.location < ns.length,
@@ -548,6 +633,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         storage.attribute(headerKey, at: range.location, effectiveRange: nil) != nil,
         let table = HaruTableBlock.fromPayload(payload)
       else { return }
+      inspected += 1
 
       if let existing = storage.attribute(.attachment, at: range.location, effectiveRange: nil) as? HaruTableAttachment {
         let editableChanged = existing.isEditable != isEditable
@@ -571,8 +657,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       changedRanges.append(range)
     }
     storage.endEditing()
+    HaruEditorTrace.count("syncTables.inspected", UInt64(inspected))
 
     if changedAttachment {
+      HaruEditorTrace.count("syncTables.mutated", UInt64(changedRanges.count))
       for range in changedRanges { invalidateLayout(for: range) }
       bumpLayoutRevision()
       onMediaLayout?()
@@ -952,8 +1040,23 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     bumpLayoutRevision()
     if richEditing {
       let width = bounds.width > 64 ? bounds.width : 680
-      Formatting.paint(storage, base: baseFont, changed: range, containerWidth: width)
-      syncTables()
+      let storageID = ObjectIdentifier(storage)
+      Formatting.paint(
+        storage, base: baseFont, changed: range, containerWidth: width,
+        tokenProvider: { [weak self, weak storage] language, source, blockRange in
+          guard let self, let storage, self.textStorage === storage else { return [] }
+          return HaruCodeHighlightCache.requestTokens(
+            language: language, source: source, storage: storageID,
+            slot: blockRange.location
+          ) { [weak self, weak storage] in
+            guard let self, let storage, self.textStorage === storage,
+              NSMaxRange(blockRange) <= storage.length,
+              (storage.string as NSString).substring(with: blockRange) == source
+            else { return }
+            self.refreshFormatting(blockRange)
+          }
+        })
+      syncTables(in: range)
       sanitizeTypingAttributes()
       needsDisplay = true
       InlineObjects.install(storage, session: renders, visible: { [weak self] i in
@@ -1468,6 +1571,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   private func blockBounds(for range: NSRange, ensureLayout: Bool = true) -> NSRect? {
+    let trace = HaruEditorTrace.begin("blockBounds")
+    defer { trace.end() }
+    HaruEditorTrace.count("blockBounds.calls")
+    if ensureLayout { HaruEditorTrace.count("blockBounds.forcedLayouts") }
     guard range.length > 0,
       let layout = textLayoutManager, let manager = layout.textContentManager,
       let startLoc = manager.location(manager.documentRange.location, offsetBy: range.location),
@@ -1561,12 +1668,16 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   private func updateCodeBlockHover(at point: NSPoint) {
+    let trace = HaruEditorTrace.begin("updateCodeBlockHover")
+    defer { trace.end() }
+    HaruEditorTrace.count("updateCodeBlockHover.events")
     guard richEditing, !sourceMode, let storage = textStorage, storage.length > 0 else {
       hideCodeBlockOverlay()
       return
     }
     // Hit-test the visible fragment first; mouse movement never scans the document.
     let probe = min(max(0, characterIndexForInsertion(at: point)), storage.length - 1)
+    HaruEditorTrace.count("updateCodeBlockHover.blocksScanned")
     guard (storage.attribute(Formatting.codeBlockLine, at: probe, effectiveRange: nil) as? Bool) == true
     else {
       hideCodeBlockOverlay()
@@ -1801,6 +1912,12 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   override func drawBackground(in rect: NSRect) {
+    let trace = HaruEditorTrace.begin("drawBackground")
+    var paintedBlockTotal: UInt64 = 0
+    defer {
+      HaruEditorTrace.count("drawBackground.paintedBlocks", paintedBlockTotal)
+      trace.end()
+    }
     super.drawBackground(in: rect)
     defer { drawSearchHighlights(in: rect) }
     guard !sourceMode, let storage = textStorage, storage.length > 0,
@@ -1838,6 +1955,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       _ = storage.attribute(
         Formatting.codeBlockLine, at: range.location, longestEffectiveRange: &block, in: full)
       guard paintedBlocks.insert(block.location).inserted else { return }
+      paintedBlockTotal += 1
       let visiblePart = NSIntersectionRange(block, visibleRange)
       guard visiblePart.length > 0,
         let baseBox = codeBlockCardRect(for: visiblePart, storage: storage),
@@ -1904,6 +2022,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       _ = storage.attribute(
         Formatting.quoteBlockLine, at: range.location, longestEffectiveRange: &block, in: full)
       guard paintedQuotes.insert(block.location).inserted else { return }
+      paintedBlockTotal += 1
       let visiblePart = NSIntersectionRange(block, visibleRange)
       guard visiblePart.length > 0 else { return }
       guard var box = blockBounds(for: visiblePart, ensureLayout: false) else { return }
@@ -1932,6 +2051,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       _ = storage.attribute(
         Formatting.calloutKind, at: range.location, longestEffectiveRange: &block, in: full)
       guard paintedCallouts.insert(block.location).inserted else { return }
+      paintedBlockTotal += 1
       let visiblePart = NSIntersectionRange(block, visibleRange)
       guard visiblePart.length > 0,
         var box = blockBounds(for: visiblePart, ensureLayout: false)
@@ -1980,6 +2100,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       _ = storage.attribute(
         Formatting.tableColumnStops, at: range.location, longestEffectiveRange: &tableRange, in: full)
       guard paintedTables.insert(tableRange.location).inserted else { return }
+      paintedBlockTotal += 1
       var rowInfos: [(rect: NSRect, isHeader: Bool)] = []
       var pos = ns.lineRange(for: NSRange(location: max(tableRange.location, visibleRange.location), length: 0)).location
       let limit = min(NSMaxRange(tableRange), NSMaxRange(visibleRange))
@@ -2115,6 +2236,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       scaleHalf: Int(((window?.backingScaleFactor ?? 2) * 2).rounded())
     )
     if let hit = iconCache[key] { return hit }
+    HaruEditorTrace.count("draw.iconAllocations")
     guard let baseImg = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
       .withSymbolConfiguration(.init(pointSize: pointSize, weight: .medium))
     else { return nil }
@@ -2134,6 +2256,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   override func draw(_ dirtyRect: NSRect) {
+    let trace = HaruEditorTrace.begin("draw")
+    defer { trace.end() }
     super.draw(dirtyRect)
     if !sourceMode, string.isEmpty, let placeholder, !placeholder.isEmpty {
       drawPlaceholder(placeholder)
@@ -2161,7 +2285,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   override func mouseDown(with event: NSEvent) {
-    (enclosingScrollView as? WritingScrollView)?.dismissPalette()
+    (enclosingScrollView as? WritingScrollView)?.dismissPalette(reason: "editorClick")
     let point = convert(event.locationInWindow, from: nil)
     if !sourceMode, let storage = textStorage, storage.length > 0 {
       if let window, let layout = textLayoutManager, let manager = layout.textContentManager {

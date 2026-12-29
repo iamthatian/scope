@@ -91,3 +91,17 @@ The Mac run used `HARU_BENCH_COUNT=2500 scripts/bench.sh` with an isolated copy 
 Tasks completion and capture including reload reached 6.03 and 5.55 ms on Mac, and 5.21 and 3.90 ms in the simulator. A generation-checked projection in Rust avoids re-encoding the whole task catalog on each change. It falls back to the full schedule input when the loaded generation has changed.
 
 The three simulator runs mounted the editor, checked Korean marked text isolation, committed mixed-script input, restored an emoji selection after navigation, linked another item and undid changes. The fixture uses UIKit calls. Physical keyboard composition, actual VoiceOver navigation, cloud propagation and cold launch timing require independent checks. Synthetic editor benchmarks use temporary stores without Keychain-backed encryption.
+
+## Editor benchmark and profiling
+
+The editor benchmark lives in `tests/editor/Benchmark.swift` and runs through `./scripts/bench-editor.sh`. It builds a release binary with the shared Haru packages and reports JSON plus a human summary for the editor corpus: 10 KB plain prose, 100 KB mixed Markdown, 500 KB and 1 MB long documents, a 2,000-line code block, a 500×8 table and 50 inline media embeds.
+
+```sh
+./scripts/bench-editor.sh --quick --output build/benchmarks/editor-quick.json
+./scripts/bench-editor.sh --output build/benchmarks/editor.json
+./scripts/bench-editor.sh --profile "Time Profiler" --output build/benchmarks/editor-profile.json
+```
+
+The scenarios cover steady and rapid scrolling, pointer movement, typing at EOF, formatting selections, editor width changes, manual table column resizing, fits-content outer-scroll viewport propagation and incremental syntax highlighting. Structural assertions guard viewport-only drawing (`blockBounds.forcedLayouts == 0` and no `ensureLayout` during scrolling), bounded painted blocks per frame, table measurement reuse and fits-content viewport clipping. `--strict` additionally fails when steady-scroll p95 drawing exceeds 2 ms.
+
+Signposts use subsystem `Haru`, category `Editor`, and cover `WritingView.sizeThatFits`, `ensureLayout`, `drawBackground`, `draw`, `blockBounds`, `updateCodeBlockHover`, `Formatting.paint`, `RichDocument.runs`, `syncTables`, `HaruTableLayout.compute`, `haruHighlightCode`, attachment `loadView` and palette dismissal reasons. `--profile` writes an Instruments trace to `build/benchmarks/editor.trace`; the default Time Profiler trace was verified from the command line, while Allocations and Animation Hitches are best recorded from a visible app window or Instruments GUI session. Pair those traces with the printed `HaruEditorStats` counters and intervals to compare changes. Signpost intervals and counters are not included in app user-visible storage or exported Markdown.

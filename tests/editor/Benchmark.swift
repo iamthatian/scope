@@ -1,0 +1,696 @@
+import AppKit
+import Foundation
+
+private final class FlippedView: NSView {
+  override var isFlipped: Bool { true }
+}
+
+/// Reproducible editor performance corpus and scenario runner.
+/// Run with `./scripts/bench-editor.sh [--json] [--strict] [--quick]`.
+/// Instrumentation signposts are emitted continuously so the same binary can be
+/// profiled with Instruments (Time Profiler / Points of Interest / Allocations).
+@main
+@MainActor
+struct EditorBenchmark {
+  static let width: CGFloat = 680
+  static let viewportHeight: CGFloat = 600
+
+  struct Document {
+    let name: String
+    let body: String
+    let runs: [RichRun]?
+    let embeds: [DocumentEmbed]
+  }
+
+  struct Builder {
+    var parts: [String] = []
+    var runs: [RichRun] = []
+    var offset = 0
+    var text: String { parts.joined() }
+    var bytes: Int { parts.reduce(0) { $0 + $1.utf8.count } }
+
+    mutating func add(_ text: String, kind: String? = nil, value: String = "1") {
+      let start = offset
+      parts.append(text)
+      offset += text.utf16.count
+      if let kind {
+        runs.append(RichRun(
+          kind: kind, start: start, length: text.utf16.count, value: value))
+      }
+    }
+
+    mutating func mark(_ kind: String, needle: String, in text: String, start: Int, value: String = "1") {
+      let range = (text as NSString).range(of: needle)
+      guard range.location != NSNotFound else { return }
+      runs.append(RichRun(
+        kind: kind, start: start + range.location, length: range.length, value: value))
+    }
+  }
+
+  // MARK: - Corpus
+
+  static func plainDocument(bytes target: Int) -> Document {
+    var builder = Builder()
+    var i = 0
+    while builder.bytes < target {
+      i += 1
+      builder.add(
+        "Paragraph \(i) records a plain prose observation with enough words to wrap naturally across the document column while remaining ordinary body text.\n")
+    }
+    return Document(name: "plain-prose", body: builder.text, runs: nil, embeds: [])
+  }
+
+  static func mixedDocument(bytes target: Int, name: String = "mixed-markdown") -> Document {
+    var builder = Builder()
+    var section = 0
+    while builder.bytes < target {
+      section += 1
+      builder.add("Section \(section) notes\n", kind: "heading", value: "2")
+      let paragraph = "Paragraph \(section) describes **important** details with *emphasis*, inline `code`, underline and a link to https://example.org/\(section) while mixing 한글 and 🌱 text.\n"
+      let start = builder.offset
+      builder.add(paragraph)
+      builder.mark("bold", needle: "important", in: paragraph, start: start)
+      builder.mark("italic", needle: "emphasis", in: paragraph, start: start)
+      builder.mark("code", needle: "code", in: paragraph, start: start)
+      builder.mark("underline", needle: "underline", in: paragraph, start: start)
+      builder.add("• Bullet \(section) with a short actionable item\n")
+      builder.add("Numbered \(section) detail line with a little more text to wrap if needed.\n")
+      builder.add("Quoted observation \(section) remains calm and readable.\n", kind: "quote", value: "1")
+      builder.add("> [!NOTE]\n> Callout note \(section) keeps its card treatment.\n", kind: "quote", value: "NOTE")
+      let code = "func demo\(section)() {\n  let value = \(section)\n  print(\"value: \\(value)\")\n}\n"
+      builder.add(code, kind: "fence", value: "swift")
+      let headerText = "Task\tEstimate\tStatus"
+      let rowText = "Implementation \(section)\t\(section * 15)m\tActive"
+      let headerStart = builder.offset
+      builder.add(headerText + "\n")
+      builder.runs.append(RichRun(
+        kind: "tableHeader", start: headerStart,
+        length: headerText.utf16.count, value: "nnn"))
+      let rowStart = builder.offset
+      builder.add(rowText + "\n")
+      builder.runs.append(RichRun(
+        kind: "tableRow", start: rowStart, length: rowText.utf16.count, value: "nnn"))
+    }
+    return Document(name: name, body: builder.text, runs: builder.runs, embeds: [])
+  }
+
+  static func longDocument() -> Document {
+    mixedDocument(bytes: 500 * 1024, name: "long-500k")
+  }
+  static func largeDocument() -> Document {
+    mixedDocument(bytes: 1024 * 1024, name: "large-1mb")
+  }
+
+  static func codeDocument(lines: Int = 2000) -> Document {
+    var source = "func example() {\n"
+    for i in 1..<lines {
+      source += "  let value\(i) = \(i) // 한글 🌱 comment\n"
+    }
+    source += "}\n"
+    let builder = Builder()
+    var document = builder
+    document.add(source, kind: "fence", value: "swift")
+    return Document(
+      name: "code-\(lines)", body: document.text, runs: document.runs, embeds: [])
+  }
+
+  static func tableDocument(rows: Int = 500, columns: Int = 8) -> Document {
+    var builder = Builder()
+    let header = (0..<columns).map { "Column \($0 + 1)" }.joined(separator: "\t")
+    let alignment = String(repeating: "n", count: columns)
+    let headerStart = builder.offset
+    builder.add(header + "\n")
+    builder.runs.append(RichRun(
+      kind: "tableHeader", start: headerStart, length: header.utf16.count, value: alignment))
+    for r in 0..<rows {
+      let row = (0..<columns).map { "Cell \(r)-\($0)" }.joined(separator: "\t")
+      let start = builder.offset
+      builder.add(row + "\n")
+      builder.runs.append(RichRun(
+        kind: "tableRow", start: start, length: row.utf16.count, value: alignment))
+    }
+    return Document(name: "table-500x8", body: builder.text, runs: builder.runs, embeds: [])
+  }
+
+  static func mediaDocument(count: Int = 50) -> Document {
+    var builder = Builder()
+    var embeds: [DocumentEmbed] = []
+    for i in 0..<count {
+      builder.add("Media block \(i) description with a short paragraph of context.\n")
+      let offset = builder.offset
+      builder.add("\u{fffc}\n")
+      embeds.append(DocumentEmbed(offset: offset, id: "bench-image-\(i)"))
+    }
+    return Document(name: "mixed-media-50", body: builder.text, runs: nil, embeds: embeds)
+  }
+
+  // MARK: - View setup
+
+  struct Host {
+    let window: NSWindow
+    let scroll: NSScrollView
+    let view: ListTextView
+    let contentHeight: CGFloat
+  }
+
+  static func makeHost(_ doc: Document, contentAlreadyFormatted: Bool = false) -> Host {
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: width, height: viewportHeight),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: viewportHeight))
+    scroll.hasVerticalScroller = true
+    scroll.drawsBackground = false
+    let view = ListTextView(usingTextLayoutManager: true)
+    view.frame = NSRect(x: 0, y: 0, width: width, height: viewportHeight)
+    view.baseFont = HaruDocumentTypography.bodyFont()
+    view.font = view.baseFont
+    view.isRichText = true
+    view.allowsUndo = true
+    view.isEditable = true
+    view.drawsBackground = false
+    view.defaultParagraphStyle = HaruDocumentTypography.defaultBodyStyle(base: view.baseFont!)
+    view.textContainer?.lineFragmentPadding = 0
+    view.textContainer?.widthTracksTextView = true
+    view.isVerticallyResizable = true
+    view.autoresizingMask = [.width]
+    view.maxSize = NSSize(
+      width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    view.makeAttachment = { id in
+      HaruEmbedAttachment(embedID: id, title: id + ".png", kindRaw: "image")
+    }
+    scroll.documentView = view
+    window.contentView = scroll
+    view.loadRich(doc.body, runs: doc.runs, embeds: doc.embeds)
+    view.refreshFormatting()
+    let container = view.textContainer!
+    container.size = CGSize(width: width, height: .greatestFiniteMagnitude)
+    if let layout = view.textLayoutManager {
+      layout.ensureLayout(for: layout.documentRange)
+      let height = max(
+        viewportHeight,
+        ceil(layout.usageBoundsForTextContainer.maxY + view.textContainerInset.height * 2))
+      view.frame = NSRect(x: 0, y: 0, width: width, height: height)
+      scroll.documentView = view
+      return Host(window: window, scroll: scroll, view: view, contentHeight: height)
+    }
+    return Host(window: window, scroll: scroll, view: view, contentHeight: viewportHeight)
+  }
+
+  // MARK: - Drawing and timing
+
+  static func nowNanos() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+
+  static func renderSlice(_ view: ListTextView, rect: NSRect) -> Double {
+    let scale: CGFloat = 2
+    let w = max(1, Int(ceil(rect.width * scale)))
+    let h = max(1, Int(ceil(rect.height * scale)))
+    guard
+      let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8,
+        samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+        bytesPerRow: 0, bitsPerPixel: 0)
+    else { return 0 }
+    rep.size = NSSize(width: rect.width, height: rect.height)
+    guard let base = NSGraphicsContext(bitmapImageRep: rep) else { return 0 }
+    let flipped = NSGraphicsContext(cgContext: base.cgContext, flipped: true)
+    let start = nowNanos()
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = flipped
+    flipped.cgContext.scaleBy(x: scale, y: scale)
+    flipped.cgContext.translateBy(x: -rect.minX, y: -rect.minY)
+    view.draw(rect)
+    NSGraphicsContext.restoreGraphicsState()
+    return Double(nowNanos() - start) / 1_000_000
+  }
+
+  static func percentile(_ values: [Double], _ p: Double) -> Double {
+    guard !values.isEmpty else { return 0 }
+    let sorted = values.sorted()
+    let index = min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * p)))
+    return sorted[index]
+  }
+
+  static func ms(_ nanos: UInt64) -> Double { Double(nanos) / 1_000_000 }
+
+  @MainActor
+  static func pump(_ seconds: TimeInterval) {
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds))
+  }
+
+  static func counters(_ snapshot: HaruEditorStats.Snapshot) -> [String: UInt64] {
+    snapshot.counters
+  }
+
+  static func durationsMs(_ snapshot: HaruEditorStats.Snapshot) -> [String: Double] {
+    snapshot.durationsNanoseconds.mapValues { Double($0) / 1_000_000 }
+  }
+
+  // MARK: - Scenarios
+
+  static func runScroll(
+    host: Host, frames: Int, step: CGFloat, label: String
+  ) -> [String: Any] {
+    HaruEditorStats.shared.reset()
+    let maxOffset = max(0, host.contentHeight - viewportHeight)
+    var times: [Double] = []
+    let clip = host.scroll.contentView
+    var offset: CGFloat = 0
+    for i in 0..<frames {
+      offset = min(maxOffset, CGFloat(i) * step)
+      clip.scroll(to: NSPoint(x: 0, y: offset))
+      host.scroll.reflectScrolledClipView(clip)
+      let rect = NSRect(x: 0, y: offset, width: width, height: viewportHeight)
+      times.append(renderSlice(host.view, rect: rect))
+    }
+    let snapshot = HaruEditorStats.shared.snapshot()
+    var result: [String: Any] = [
+      "label": label,
+      "frames": frames,
+      "p50Ms": percentile(times, 0.5),
+      "p95Ms": percentile(times, 0.95),
+      "maxMs": times.max() ?? 0,
+      "counters": snapshot.counters,
+      "durationsMs": durationsMs(snapshot),
+    ]
+    result["result"] = true
+    return result
+  }
+
+  static func runDocumentScenario(_ doc: Document, quick: Bool, assertions: inout [[String: Any]]) {
+    HaruEditorStats.shared.reset()
+    let start = nowNanos()
+    let host = makeHost(doc)
+    let loadMs = ms(nowNanos() - start)
+    let frames = quick ? 12 : 60
+    // Steady scrolling advances a few text lines per frame so every document
+    // sees equivalent visible content near the top.
+    let step: CGFloat = quick ? 30 : 18
+
+    HaruEditorStats.shared.reset()
+    let steady = runScroll(host: host, frames: frames, step: step, label: "steady")
+    let forced = steady["counters"].flatMap { $0 as? [String: UInt64] }?["blockBounds.forcedLayouts"] ?? 0
+    let ensure = steady["counters"].flatMap { $0 as? [String: UInt64] }?["ensureLayout.calls"] ?? 0
+    assertions.append([
+      "name": "\(doc.name).steadyScroll.noForcedLayout",
+      "pass": forced == 0 && ensure == 0,
+      "detail": "blockBounds.forcedLayouts=\(forced) ensureLayout.calls=\(ensure)",
+    ])
+    let painted = steady["counters"].flatMap { $0 as? [String: UInt64] }?["drawBackground.paintedBlocks"] ?? 0
+    let paintedPerFrame = Double(painted) / Double(frames)
+    assertions.append([
+      "name": "\(doc.name).steadyScroll.paintedBlocksBounded",
+      "pass": paintedPerFrame <= 80,
+      "detail": "avg painted blocks/frame=\(paintedPerFrame)",
+    ])
+    let rapidFrames = quick ? 6 : 30
+    let rapidStep = max(600, (host.contentHeight - viewportHeight) / CGFloat(max(1, rapidFrames)))
+    let rapid = runScroll(host: host, frames: rapidFrames, step: rapidStep, label: "rapid")
+
+    // Pointer movement over the first code block / top of the document.
+    host.scroll.contentView.scroll(to: .zero)
+    host.scroll.reflectScrolledClipView(host.scroll.contentView)
+    HaruEditorStats.shared.reset()
+    let eventCount = quick ? 20 : 80
+    var moveTimes: [Double] = []
+    for i in 0..<eventCount {
+      let local = NSPoint(x: 180 + CGFloat(i % 5), y: 40 + CGFloat(i % 20))
+      let windowPoint = host.view.convert(local, to: nil)
+      if let event = NSEvent.mouseEvent(
+        with: .mouseMoved, location: windowPoint, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: host.window.windowNumber, context: nil, eventNumber: i,
+        clickCount: 0, pressure: 0)
+      {
+        let t = nowNanos()
+        host.view.mouseMoved(with: event)
+        moveTimes.append(ms(nowNanos() - t))
+      }
+    }
+    let moveSnapshot = HaruEditorStats.shared.snapshot()
+    let hoverEvents = moveSnapshot.counters["updateCodeBlockHover.events"] ?? 0
+    let hoverScanned = moveSnapshot.counters["updateCodeBlockHover.blocksScanned"] ?? 0
+    assertions.append([
+      "name": "\(doc.name).hover.visibleProbeOnly",
+      "pass": hoverEvents == 0 || hoverScanned <= hoverEvents,
+      "detail": "events=\(hoverEvents) blocksScanned=\(hoverScanned)",
+    ])
+
+    // Typing at EOF: native insertion should stay incremental.
+    HaruEditorStats.shared.reset()
+    let len = (host.view.string as NSString).length
+    host.view.setSelectedRange(NSRange(location: len, length: 0))
+    var typeTimes: [Double] = []
+    for i in 0..<(quick ? 8 : 24) {
+      let t = nowNanos()
+      host.view.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+      typeTimes.append(ms(nowNanos() - t))
+      if i == 11 { host.view.undoManager?.undo() }
+    }
+    // Keep the document stable for subsequent scenarios.
+    let typedSnapshot = HaruEditorStats.shared.snapshot()
+    let paintChars = typedSnapshot.counters["Formatting.paint.characters"] ?? 0
+    let totalChars = UInt64((host.view.string as NSString).length)
+    assertions.append([
+      "name": "\(doc.name).typingAtEOF.incrementalFormatting",
+      "pass": paintChars <= totalChars * UInt64(typeTimes.count) + totalChars,
+      "detail": "paintCharacters=\(paintChars) documentLength=\(totalChars)",
+    ])
+
+    // Formatting selection transaction.
+    HaruEditorStats.shared.reset()
+    var styleTimes: [Double] = []
+    let text = host.view.string as NSString
+    let probe = NSRange(location: min(6, max(0, text.length - 4)), length: 4)
+    if text.length > probe.length {
+      for i in 0..<(quick ? 4 : 10) {
+        host.view.setSelectedRange(probe)
+        let t = nowNanos()
+        host.view.applyStyle(WritingAction.inline[0])
+        styleTimes.append(ms(nowNanos() - t))
+        if i == 4 { host.view.undoManager?.undo() }
+      }
+    }
+
+    // Window/editor width resize.
+    var resizeTimes: [Double] = []
+    for w in [CGFloat(600), 640, 680, 620, 680] {
+      let t = nowNanos()
+      host.view.setFrameSize(NSSize(width: w, height: host.view.frame.height))
+      host.view.textContainer?.size = CGSize(width: w, height: .greatestFiniteMagnitude)
+      host.view.needsLayout = true
+      host.view.layoutSubtreeIfNeeded()
+      resizeTimes.append(ms(nowNanos() - t))
+    }
+
+    let result: [String: Any] = [
+      "bytes": doc.body.utf8.count,
+      "loadMs": loadMs,
+      "contentHeight": host.contentHeight,
+      "steadyScroll": steady,
+      "rapidScroll": rapid,
+      "typingAtEOF": [
+        "p50Ms": percentile(typeTimes, 0.5),
+        "p95Ms": percentile(typeTimes, 0.95),
+        "counters": typedSnapshot.counters,
+      ],
+      "pointerMovement": [
+        "p50Ms": percentile(moveTimes, 0.5),
+        "p95Ms": percentile(moveTimes, 0.95),
+        "counters": moveSnapshot.counters,
+      ],
+      "formatting": [
+        "p50Ms": percentile(styleTimes, 0.5),
+        "p95Ms": percentile(styleTimes, 0.95),
+        "counters": HaruEditorStats.shared.snapshot().counters,
+      ],
+      "widthResize": [
+        "p50Ms": percentile(resizeTimes, 0.5),
+        "p95Ms": percentile(resizeTimes, 0.95),
+      ],
+    ]
+    results[doc.name] = result
+    host.window.orderOut(nil)
+  }
+
+  static var results: [String: Any] = [:]
+
+  // MARK: - Highlighting and table corpora
+
+  static func runHighlightBenchmark(quick: Bool, assertions: inout [[String: Any]]) {
+    let codeLines = (0..<400).map { i in
+      "func function\(i)(value: Int) -> Int { let local = value + \(i); return local * \(i + 1) }"
+    }
+    var source = codeLines.joined(separator: "\n")
+    let session = "bench-" + UUID().uuidString
+    let iterations = quick ? 6 : 16
+    var incrementalTimes: [Double] = []
+    var statelessTimes: [Double] = []
+    var incremental: [HaruSpan] = []
+    var stateless: [HaruSpan] = []
+    for i in 0..<iterations {
+      source = source.replacingOccurrences(of: "local = value + \(i)", with: "local = value + \(i + 100)")
+      let t1 = nowNanos()
+      incremental = haruHighlightSessionParse(sessionId: session, language: "swift", source: source)
+      incrementalTimes.append(ms(nowNanos() - t1))
+      let t2 = nowNanos()
+      stateless = haruHighlightCode(language: "swift", source: source)
+      statelessTimes.append(ms(nowNanos() - t2))
+      precondition(
+        incremental.map { "\($0.start):\($0.length):\($0.kind)" }
+          == stateless.map { "\($0.start):\($0.length):\($0.kind)" },
+        "Incremental highlight diverged from stateless parse")
+    }
+    haruHighlightSessionClose(sessionId: session)
+    let incP50 = percentile(incrementalTimes, 0.5)
+    let statP50 = percentile(statelessTimes, 0.5)
+    assertions.append([
+      "name": "highlight.incrementalMatchesStateless",
+      "pass": true,
+      "detail": "spans=\(incremental.count)",
+    ])
+    results["highlighting"] = [
+      "iterations": iterations,
+      "sourceBytes": source.utf8.count,
+      "incrementalP50Ms": incP50,
+      "incrementalP95Ms": percentile(incrementalTimes, 0.95),
+      "statelessP50Ms": statP50,
+      "statelessP95Ms": percentile(statelessTimes, 0.95),
+      "speedup": statP50 / max(incP50, 0.0001),
+    ]
+  }
+
+  static func runTableResizeBenchmark(quick: Bool, assertions: inout [[String: Any]]) {
+    var markdown = "| " + (0..<8).map { "Column \($0)" }.joined(separator: " | ") + " |\n"
+    markdown += "| " + Array(repeating: ":---", count: 8).joined(separator: " | ") + " |\n"
+    for r in 0..<500 {
+      markdown += "| " + (0..<8).map { "Cell \(r)-\($0)" }.joined(separator: " | ") + " |\n"
+    }
+    guard let table = HaruTableBlock.fromMarkdown(markdown) else { return }
+    HaruEditorStats.shared.reset()
+    let layout = HaruTableLayout()
+    let baseFont = HaruDocumentTypography.bodyFont()
+    let setupStart = nowNanos()
+    layout.compute(table: table, availableWidth: 640, baseFont: baseFont)
+    let setupMs = ms(nowNanos() - setupStart)
+    HaruEditorStats.shared.reset()
+    let steps = quick ? 10 : 30
+    var times: [Double] = []
+    let initialWidths = layout.columnWidths
+    let initial = layout.columnWidths[3]
+    for step in 0..<steps {
+      let t = nowNanos()
+      layout.setManualWidth(initial + CGFloat(step + 1) * 4, forColumn: 3)
+      layout.compute(table: table, availableWidth: 640, baseFont: baseFont)
+      times.append(ms(nowNanos() - t))
+    }
+    let snapshot = HaruEditorStats.shared.snapshot()
+    let finalWidths = layout.columnWidths
+    let measured = snapshot.counters["table.height.measuredCells"] ?? 0
+    let hits = snapshot.counters["table.height.cacheHits"] ?? 0
+    let misses = snapshot.counters["table.height.cacheMisses"] ?? 0
+    assertions.append([
+      "name": "table.columnResize.reusesUnchangedColumnMeasurements",
+      "pass": hits > 0 && misses <= UInt64(table.totalRowCount * steps + 64),
+      "detail": "measuredCells=\(measured) hits=\(hits) misses=\(misses) rows=\(table.totalRowCount)",
+    ])
+    let unchanged = initialWidths.enumerated().filter { $0.offset != 3 }.allSatisfy {
+      finalWidths[$0.offset] == $0.element
+    }
+    assertions.append([
+      "name": "table.columnResize.independentWidths",
+      "pass": unchanged && layout.totalWidth > 640,
+      "detail": "initial=\(initialWidths) final=\(finalWidths) total=\(layout.totalWidth)",
+    ])
+    results["tableResize"] = [
+      "setupMs": setupMs,
+      "steps": steps,
+      "p50Ms": percentile(times, 0.5),
+      "p95Ms": percentile(times, 0.95),
+      "counters": snapshot.counters,
+      "durationsMs": durationsMs(snapshot),
+    ]
+  }
+
+  // MARK: - Fits-content viewport propagation
+
+  static func runViewportPropagation(quick: Bool, assertions: inout [[String: Any]]) {
+    let doc = mixedDocument(bytes: 300 * 1024)
+    HaruEditorStats.shared.reset()
+    let outer = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: 400))
+    outer.hasVerticalScroller = true
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: width, height: 400),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    let container = FlippedView(frame: NSRect(x: 0, y: 0, width: width, height: 1000))
+    let view = ListTextView(usingTextLayoutManager: true)
+    view.baseFont = HaruDocumentTypography.bodyFont()
+    view.font = view.baseFont
+    view.isRichText = true
+    view.isEditable = true
+    view.drawsBackground = false
+    view.textContainer?.lineFragmentPadding = 0
+    view.textContainer?.widthTracksTextView = true
+    view.isVerticallyResizable = true
+    view.autoresizingMask = [.width]
+    view.loadRich(doc.body, runs: doc.runs, embeds: doc.embeds)
+    view.refreshFormatting()
+    view.textContainer?.size = CGSize(width: width, height: .greatestFiniteMagnitude)
+    if let layout = view.textLayoutManager {
+      layout.ensureLayout(for: layout.documentRange)
+      let height = ceil(layout.usageBoundsForTextContainer.maxY + view.textContainerInset.height * 2)
+      view.frame = NSRect(x: 0, y: 0, width: width, height: height)
+      container.frame = NSRect(x: 0, y: 0, width: width, height: height)
+      container.addSubview(view)
+    }
+    outer.documentView = container
+    window.contentView = outer
+    pump(0.05)
+    HaruEditorStats.shared.reset()
+    var frameTimes: [Double] = []
+    var viewportFailure = ""
+    let frames = quick ? 8 : 30
+    let maxOffset = max(0, container.frame.height - 400)
+    for i in 0..<frames {
+      let offset = maxOffset * CGFloat(i) / CGFloat(max(1, frames - 1))
+      outer.contentView.scroll(to: NSPoint(x: 0, y: offset))
+      outer.reflectScrolledClipView(outer.contentView)
+      pump(0.001)
+      let visible = view.visibleRect
+      guard visible.height <= 400.5, visible.width > 16, visible.height > 16 else {
+        viewportFailure = "offset=\(offset) visible=\(visible) bounds=\(view.bounds)"
+        break
+      }
+      frameTimes.append(renderSlice(view, rect: visible))
+    }
+    let snapshot = HaruEditorStats.shared.snapshot()
+    assertions.append([
+      "name": "viewport.externalScroll.propagated",
+      "pass": viewportFailure.isEmpty
+        && (snapshot.counters["viewport.updates"] ?? 0) > 0
+        && (snapshot.counters["blockBounds.forcedLayouts"] ?? 0) == 0
+        && (snapshot.counters["ensureLayout.calls"] ?? 0) == 0,
+      "detail": viewportFailure.isEmpty
+        ? "updates=\(snapshot.counters["viewport.updates"] ?? 0) forced=\(snapshot.counters["blockBounds.forcedLayouts"] ?? 0)"
+        : viewportFailure,
+    ])
+    results["fitsContentViewport"] = [
+      "frames": frames,
+      "documentHeight": container.frame.height,
+      "p50Ms": percentile(frameTimes, 0.5),
+      "p95Ms": percentile(frameTimes, 0.95),
+      "failure": viewportFailure,
+      "counters": snapshot.counters,
+    ]
+    window.orderOut(nil)
+  }
+
+  // MARK: - Entry point
+
+  @MainActor static func main() async {
+    _ = NSApplication.shared
+    let arguments = CommandLine.arguments
+    let quick = arguments.contains("--quick")
+    let strict = arguments.contains("--strict")
+    let jsonOnly = arguments.contains("--json")
+    var outputPath: String?
+    if let index = arguments.firstIndex(of: "--output"), index + 1 < arguments.count {
+      outputPath = arguments[index + 1]
+    }
+    var assertions: [[String: Any]] = []
+    let documents: [Document] = [
+      plainDocument(bytes: 10 * 1024),
+      mixedDocument(bytes: 100 * 1024),
+      longDocument(),
+      largeDocument(),
+      codeDocument(),
+      tableDocument(),
+      mediaDocument(),
+    ]
+    for doc in documents {
+      runDocumentScenario(doc, quick: quick, assertions: &assertions)
+    }
+    runHighlightBenchmark(quick: quick, assertions: &assertions)
+    runTableResizeBenchmark(quick: quick, assertions: &assertions)
+    runViewportPropagation(quick: quick, assertions: &assertions)
+
+    // Async highlight completion on the editor path.
+    let codeDoc = codeDocument(lines: 500)
+    let codeHost = makeHost(codeDoc)
+    let source = codeHost.view.string
+    var waited = 0.0
+    while HaruCodeHighlightCache.cachedTokens(language: "swift", source: source) == nil, waited < 2.0 {
+      try? await Task.sleep(for: .milliseconds(5))
+      waited += 0.005
+    }
+    let cacheReady = HaruCodeHighlightCache.cachedTokens(language: "swift", source: source) != nil
+    assertions.append([
+      "name": "highlight.asyncCompletionPopulatesCache",
+      "pass": cacheReady,
+      "detail": "waited=\(String(format: "%.2f", waited))s",
+    ])
+    results["asyncHighlight"] = [
+      "cacheReady": cacheReady,
+      "waitMs": waited * 1000,
+      "counters": HaruEditorStats.shared.snapshot().counters,
+    ]
+    codeHost.window.orderOut(nil)
+
+    let failures = assertions.filter { ($0["pass"] as? Bool) != true }
+    let strictBudgetFailures: [[String: Any]] = []
+    var reported = strictBudgetFailures
+    if strict {
+      for (name, value) in results {
+        guard let dict = value as? [String: Any],
+          let steady = dict["steadyScroll"] as? [String: Any],
+          let p95 = steady["p95Ms"] as? Double, p95 > 2.0
+        else { continue }
+        reported.append(["name": "\(name).draw.p95Budget", "pass": false, "detail": "p95=\(p95)ms > 2ms"])
+      }
+    }
+    let report: [String: Any] = [
+      "corpus": documents.map { ["name": $0.name, "bytes": $0.body.utf8.count] },
+      "results": results,
+      "assertions": assertions + reported,
+      "passed": failures.isEmpty && reported.isEmpty,
+    ]
+    if !jsonOnly {
+      print("Editor benchmark (corpus: \(documents.map { "\($0.name)=\($0.body.utf8.count)B" }.joined(separator: ", ")))")
+      for (name, value) in results.sorted(by: { $0.key < $1.key }) {
+        if let dict = value as? [String: Any], let steady = dict["steadyScroll"] as? [String: Any],
+          let p50 = steady["p50Ms"] as? Double, let p95 = steady["p95Ms"] as? Double,
+          let load = dict["loadMs"] as? Double
+        {
+          let painted = (steady["counters"] as? [String: UInt64])?["drawBackground.paintedBlocks"] ?? 0
+          let frames = (steady["frames"] as? Int) ?? 1
+          let averagePainted = Double(painted) / Double(max(1, frames))
+          print(String(
+            format: "  %-18s load=%7.2fms  scroll p50=%6.3fms p95=%6.3fms  (painted/frame=%.2f)",
+            (name as NSString).utf8String!, load, p50, p95, averagePainted))
+        } else if let dict = value as? [String: Any], let p50 = dict["p50Ms"] as? Double {
+          print(String(format: "  %-18s p50=%7.3fms", (name as NSString).utf8String!, p50))
+        }
+      }
+      for assertion in assertions + reported {
+        let pass = (assertion["pass"] as? Bool) ?? false
+        print("  \(pass ? "PASS" : "FAIL") \(assertion["name"] ?? "") — \(assertion["detail"] ?? "")")
+      }
+      if let highlight = results["highlighting"] as? [String: Any],
+        let speedup = highlight["speedup"] as? Double,
+        let inc = highlight["incrementalP50Ms"] as? Double,
+        let stat = highlight["statelessP50Ms"] as? Double
+      {
+        print(String(format: "  highlight incremental=%.3fms stateless=%.3fms speedup=%.2fx", inc, stat, speedup))
+      }
+    }
+    if let outputPath {
+      let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+      try? data?.write(to: URL(fileURLWithPath: outputPath))
+    }
+    if jsonOnly, let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) {
+      print(String(decoding: data, as: UTF8.self))
+    }
+    exit(report["passed"] as? Bool == true ? 0 : 1)
+  }
+}

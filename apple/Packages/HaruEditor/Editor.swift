@@ -137,6 +137,10 @@ struct WritingView: NSViewRepresentable {
       let container = view.textContainer, let layout = view.textLayoutManager
     else { return nil }
 
+    let trace = HaruEditorTrace.begin("WritingView.sizeThatFits")
+    defer { trace.end() }
+    HaruEditorTrace.count("sizeThatFits.calls")
+
     // Pure scrolling, hover and selection must not force a full-document measurement.
     let backingScale = nsView.window?.backingScaleFactor ?? 2
     let key = Coordinator.MeasurementKey(
@@ -146,14 +150,21 @@ struct WritingView: NSViewRepresentable {
       fontHalfPoints: Int((writingFont.pointSize * 2).rounded())
     )
     if let cached = context.coordinator.measuredHeights[key] {
+      HaruEditorTrace.count("sizeThatFits.cacheHits")
       return CGSize(width: width, height: cached)
     }
+    HaruEditorTrace.count("sizeThatFits.cacheMisses")
     let inset = view.textContainerInset
     let lineWidth = max(1, width - 2 * inset.width)
     if abs(container.size.width - lineWidth) > 0.5 {
       container.size = CGSize(width: lineWidth, height: .greatestFiniteMagnitude)
     }
+    let layoutTrace = HaruEditorTrace.begin("ensureLayout")
+    HaruEditorTrace.count("ensureLayout.calls")
+    HaruEditorTrace.count(
+      "ensureLayout.requestedCharacters", UInt64(view.textStorage?.length ?? 0))
     layout.ensureLayout(for: layout.documentRange)
+    layoutTrace.end()
     let height = max(28, ceil(layout.usageBoundsForTextContainer.maxY + 2 * inset.height))
     if context.coordinator.measuredHeights.count > 64 {
       context.coordinator.measuredHeights.removeAll(keepingCapacity: true)

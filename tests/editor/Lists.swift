@@ -644,6 +644,158 @@ struct Lists {
       let calloutAttr = calloutDoc.attributed()
       Formatting.paint(calloutAttr, base: HaruDocumentTypography.bodyFont())
       precondition(calloutAttr.attribute(Formatting.calloutKind, at: 0, effectiveRange: nil) as? String == "NOTE")
+
+      // Incremental Tree-sitter sessions through the FFI match stateless highlighting
+      // across edits, including UTF-16 offsets for emoji and Hangul source.
+      let sessionID = "editor-regression-\(UUID().uuidString)"
+      let baseSource = "let value = 42\nfunc demo() { print(\"한글 🌱\") }"
+      HaruCodeHighlightCache.clear()
+      let firstSpans = haruHighlightSessionParse(
+        sessionId: sessionID, language: "swift", source: baseSource)
+      let editedSource = "let value = 43\nfunc demo() {\n  // 한글 🌱\n  print(\"hello\")\n}"
+      let sessionSpans = haruHighlightSessionParse(
+        sessionId: sessionID, language: "swift", source: editedSource)
+      let statelessSpans = haruHighlightCode(language: "swift", source: editedSource)
+      precondition(!firstSpans.isEmpty && !sessionSpans.isEmpty)
+      precondition(
+        sessionSpans.map { "\($0.start):\($0.length):\($0.kind)" }
+          == statelessSpans.map { "\($0.start):\($0.length):\($0.kind)" },
+        "Incremental highlight diverged from stateless output")
+      haruHighlightSessionClose(sessionId: sessionID)
+      _ = HaruCodeHighlightCache.tokens(language: "swift", source: baseSource)
+      precondition(
+        HaruCodeHighlightCache.cachedTokens(language: "swift", source: baseSource) != nil)
+      HaruCodeHighlightCache.clear()
+
+      // Empty body paragraphs share body line metrics so the caret never changes
+      // height because a paragraph happens to contain zero characters.
+      let metricDoc = RichDocument(body: "Alpha\n\nBeta", runs: nil, embeds: []).attributed()
+      Formatting.paint(metricDoc, base: HaruDocumentTypography.bodyFont())
+      let metricText = metricDoc.string as NSString
+      let emptyLoc = metricText.range(of: "\n\n").location + 1
+      let bodyStyle = metricDoc.attribute(
+        .paragraphStyle, at: metricText.range(of: "Alpha").location, effectiveRange: nil
+      ) as! NSParagraphStyle
+      let emptyStyle = metricDoc.attribute(.paragraphStyle, at: emptyLoc, effectiveRange: nil)
+        as! NSParagraphStyle
+      precondition(
+        emptyStyle.minimumLineHeight == bodyStyle.minimumLineHeight,
+        "Empty body line height \(emptyStyle.minimumLineHeight) != body \(bodyStyle.minimumLineHeight)")
+      precondition(emptyStyle.maximumLineHeight == 0)
+      precondition(emptyStyle.lineHeightMultiple == bodyStyle.lineHeightMultiple)
+
+      // Placeholder is punctuation-free visual chrome: never stored as content.
+      let placeholderView = ListTextView(usingTextLayoutManager: true)
+      placeholderView.baseFont = HaruDocumentTypography.bodyFont()
+      placeholderView.loadRich("", runs: [], embeds: [])
+      placeholderView.placeholder = "Add details…"
+      placeholderView.refreshFormatting()
+      precondition(placeholderView.string.isEmpty && placeholderView.textStorage?.length == 0)
+
+      // Return inside a code block always inserts a code newline, including on
+      // empty lines. The inserted paragraph keeps code geometry and membership.
+      let codeView = ListTextView(usingTextLayoutManager: true)
+      codeView.baseFont = HaruDocumentTypography.bodyFont()
+      codeView.loadRich("", runs: [], embeds: [])
+      let codeSource = "let a = 1\nlet b = 2"
+      let codeRuns = [RichRun(
+        kind: "fence", start: 0, length: codeSource.utf16.count, value: "swift")]
+      codeView.loadRich(codeSource, runs: codeRuns, embeds: [])
+      codeView.setSelectedRange(NSRange(location: ("let a = 1" as NSString).length, length: 0))
+      codeView.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      precondition(
+        codeView.string == "let a = 1\n\nlet b = 2",
+        "Return escaped or mangled code block: \(codeView.string.debugDescription)")
+      let insertedAttrs = codeView.textStorage!.attributes(at: 9, effectiveRange: nil)
+      precondition(insertedAttrs[RichRun.key("fence")] as? String == "swift")
+      let insertedStyle = insertedAttrs[.paragraphStyle] as? NSParagraphStyle
+      precondition((insertedStyle?.firstLineHeadIndent ?? 0) >= 48)
+      let codeNewlineFont = insertedAttrs[.font] as? NSFont
+      precondition(codeNewlineFont?.fontDescriptor.symbolicTraits.contains(.monoSpace) == true)
+
+      // Entering a new code block by typing an opening fence establishes the
+      // full code typing context, so the first glyph uses code typography.
+      let fenceView = ListTextView(usingTextLayoutManager: true)
+      fenceView.baseFont = HaruDocumentTypography.bodyFont()
+      fenceView.loadRich("", runs: [], embeds: [])
+      for ch in "```swift" {
+        fenceView.insertText(String(ch), replacementRange: NSRange(location: NSNotFound, length: 0))
+      }
+      fenceView.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      precondition(fenceView.string.isEmpty, "Opening fence remained in content: \(fenceView.string.debugDescription)")
+      precondition(fenceView.typingAttributes[RichRun.key("fence")] as? String == "swift")
+      fenceView.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+      precondition(fenceView.string == "x")
+      let firstCharAttrs = fenceView.textStorage!.attributes(at: 0, effectiveRange: nil)
+      precondition(firstCharAttrs[RichRun.key("fence")] as? String == "swift")
+      let firstFont = firstCharAttrs[.font] as? NSFont
+      precondition(firstFont?.fontDescriptor.symbolicTraits.contains(.monoSpace) == true)
+      let firstStyle = firstCharAttrs[.paragraphStyle] as? NSParagraphStyle
+      precondition((firstStyle?.firstLineHeadIndent ?? 0) >= 48)
+
+      // Manual column resizing adjusts only the targeted column and allows
+      // content width to exceed the viewport instead of squeezing siblings.
+      let resizeLayout = HaruTableLayout()
+      resizeLayout.compute(table: parsed3, availableWidth: 588, baseFont: HaruDocumentTypography.bodyFont())
+      let initialWidths = resizeLayout.columnWidths
+      resizeLayout.setManualWidth(initialWidths[0] + 140, forColumn: 0)
+      resizeLayout.compute(table: parsed3, availableWidth: 588, baseFont: HaruDocumentTypography.bodyFont())
+      precondition(resizeLayout.columnWidths[0] == initialWidths[0] + 140)
+      precondition(resizeLayout.columnWidths[1] == initialWidths[1], "Resize squeezed column 2")
+      precondition(resizeLayout.columnWidths[2] == initialWidths[2], "Resize squeezed column 3")
+      precondition(
+        resizeLayout.totalWidth == resizeLayout.columnWidths.reduce(0, +),
+        "Content width diverged from resolved column widths")
+    }
+
+    // Table top-right menu must stay visible and hittable while moving from
+    // the grid into the top rail, and when hovering the top rail directly.
+    do {
+      guard let tableBlock = HaruTableBlock.fromMarkdown("| A | B |\n| :--- | :--- |\n| 1 | 2 |\n| 3 | 4 |") else {
+        preconditionFailure("Could not parse table fixture")
+      }
+      let attachment = HaruTableAttachment(
+        table: tableBlock, baseFont: HaruDocumentTypography.bodyFont())
+      let table = HaruTableView(attachment: attachment)
+      let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 600, height: 280), styleMask: [.titled],
+        backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      let container = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 280))
+      table.frame = NSRect(x: 0, y: 0, width: 600, height: 280)
+      container.addSubview(table)
+      window.contentView = container
+      table.needsLayout = true
+      table.layoutSubtreeIfNeeded()
+
+      guard let scroll = table.subviews.compactMap({ $0 as? NSScrollView }).first,
+        let grid = scroll.documentView
+      else { preconditionFailure("Table grid missing") }
+      func event(_ point: NSPoint, number: Int) -> NSEvent {
+        let windowPoint = table.convert(point, to: nil)
+        return NSEvent.mouseEvent(
+          with: .mouseMoved, location: windowPoint, modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime,
+          windowNumber: window.windowNumber, context: nil, eventNumber: number,
+          clickCount: 1, pressure: 0)!
+      }
+      guard let menuButton = table.subviews.compactMap({ $0 as? NSButton }).first(where: {
+        $0.frame.minY < HaruTableLayout.topRailHeight && $0.frame.maxX > 500
+      }) else { preconditionFailure("Table menu button missing") }
+      precondition(menuButton.isHidden, "Table controls should start hidden")
+
+      let cellPoint = NSPoint(x: 120, y: HaruTableLayout.topRailHeight + 24)
+      grid.mouseMoved(with: event(cellPoint, number: 1))
+      precondition(!menuButton.isHidden, "Menu button did not reveal on table cells")
+
+      let buttonCenter = NSPoint(x: menuButton.frame.midX, y: menuButton.frame.midY)
+      grid.mouseExited(with: event(buttonCenter, number: 2))
+      precondition(!menuButton.isHidden, "Menu button hid when moving into the top rail")
+      let hitPoint = table.convert(buttonCenter, to: table.superview)
+      let hit = table.hitTest(hitPoint)
+      precondition(hit is NSButton, "Top-right table menu is not hittable: \(String(describing: hit))")
+      precondition(menuButton.target === table && menuButton.action != nil, "Menu action missing")
+      window.orderOut(nil)
     }
 
     print("PASS AppKit list shortcuts, IME composition, bidi selection, native embeds and commands")

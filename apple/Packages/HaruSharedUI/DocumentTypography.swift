@@ -443,34 +443,134 @@
 
 /// Bounded in-memory cache for Tree-sitter block highlights so scrolling, resizing,
 /// theme changes, and unrelated paragraph edits never re-run Tree-sitter.
+/// Synchronous reads serve already-parsed blocks; misses on the editor path are
+/// parsed asynchronously through incremental Tree-sitter sessions.
 @MainActor enum HaruCodeHighlightCache {
-  struct Token: Equatable {
+  struct Token: Equatable, Sendable {
     let start: Int
     let length: Int
     let kind: String
   }
 
-  private struct Key: Hashable {
+  private struct Key: Hashable, Sendable {
     let language: String
     let source: String
   }
 
+  private struct SessionKey: Hashable {
+    let storage: ObjectIdentifier
+    let slot: Int
+  }
+
   private static var cache: [Key: [Token]] = [:]
   private static let maxEntries = 256
+  private static var sessions: [SessionKey: String] = [:]
+  private static var inFlight: [Key: [@MainActor () -> Void]] = [:]
+  private static var generation: UInt64 = 0
 
+  private static func normalized(_ language: String) -> String {
+    language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  }
+
+  static func cachedTokens(language: String, source: String) -> [Token]? {
+    let lang = normalized(language)
+    guard !lang.isEmpty, !source.isEmpty else { return [] }
+    return cache[Key(language: lang, source: source)]
+  }
+
+  /// Synchronous cache-or-parse path used by non-editor callers and tests.
   static func tokens(language: String, source: String) -> [Token] {
-    let lang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let lang = normalized(language)
     guard !lang.isEmpty, !source.isEmpty else { return [] }
     let key = Key(language: lang, source: source)
-    if let hit = cache[key] { return hit }
+    if let hit = cache[key] {
+      HaruEditorTrace.count("highlight.cacheHits")
+      return hit
+    }
+    HaruEditorTrace.count("highlight.cacheMisses")
+    HaruEditorTrace.count("highlight.sourceBytes", UInt64(source.utf8.count))
+    let trace = HaruEditorTrace.begin("haruHighlightCode")
     let spans = haruHighlightCode(language: lang, source: source)
+    trace.end()
     let result = spans.map { Token(start: Int($0.start), length: Int($0.length), kind: $0.kind) }
-    if cache.count >= maxEntries { cache.removeAll(keepingCapacity: true) }
-    cache[key] = result
+    store(key: key, tokens: result)
     return result
   }
 
+  private static func store(key: Key, tokens: [Token]) {
+    if cache.count >= maxEntries, cache[key] == nil {
+      cache.removeAll(keepingCapacity: true)
+    }
+    cache[key] = tokens
+  }
+
+  /// Returns cached tokens immediately, or schedules an incremental background
+  /// parse and invokes `completion` on the main actor once the block is ready.
+  static func requestTokens(
+    language: String,
+    source: String,
+    storage: ObjectIdentifier,
+    slot: Int,
+    completion: @escaping @MainActor () -> Void
+  ) -> [Token]? {
+    let lang = normalized(language)
+    guard !lang.isEmpty, !source.isEmpty else { return [] }
+    let key = Key(language: lang, source: source)
+    if let hit = cache[key] { return hit }
+    // Small blocks parse cheaper than a task hop and keep immediate feedback
+    // while typing; large blocks move to an incremental background session.
+    if source.utf8.count <= 4096 {
+      return tokens(language: language, source: source)
+    }
+    if inFlight[key] != nil {
+      inFlight[key]?.append(completion)
+      return nil
+    }
+    inFlight[key] = [completion]
+    let sessionKey = SessionKey(storage: storage, slot: slot)
+    let sessionID: String
+    if let existing = sessions[sessionKey] {
+      sessionID = existing
+    } else {
+      if sessions.count >= 128 {
+        for id in sessions.values { haruHighlightSessionClose(sessionId: id) }
+        sessions.removeAll(keepingCapacity: true)
+      }
+      let id = UUID().uuidString
+      sessions[sessionKey] = id
+      sessionID = id
+    }
+    generation &+= 1
+    let requestGeneration = generation
+    HaruEditorTrace.count("highlight.asyncRequests")
+    HaruEditorTrace.count("highlight.sourceBytes", UInt64(source.utf8.count))
+    Task.detached(priority: .userInitiated) {
+      let trace = HaruEditorTrace.begin("haruHighlightCode")
+      let spans = haruHighlightSessionParse(
+        sessionId: sessionID, language: lang, source: source)
+      trace.end()
+      let tokens = spans.map { Token(start: Int($0.start), length: Int($0.length), kind: $0.kind) }
+      await MainActor.run {
+        HaruCodeHighlightCache.finish(
+          key: key, tokens: tokens, generation: requestGeneration)
+      }
+    }
+    return nil
+  }
+
+  private static func finish(key: Key, tokens: [Token], generation requestGeneration: UInt64) {
+    // A newer request for the same block may have superseded this one; the cache
+    // remains content-addressed, so only completions for the current generation run.
+    store(key: key, tokens: tokens)
+    guard requestGeneration == generation || inFlight[key] != nil else { return }
+    let completions = inFlight.removeValue(forKey: key) ?? []
+    for completion in completions { completion() }
+  }
+
   static func clear() {
+    for id in sessions.values { haruHighlightSessionClose(sessionId: id) }
+    sessions.removeAll(keepingCapacity: false)
+    inFlight.removeAll(keepingCapacity: false)
     cache.removeAll(keepingCapacity: false)
   }
 }
