@@ -113,8 +113,8 @@ final class PriorityMatrix: NSScrollView {
           if i.isMultiple(of: 2) { w.composer.setDeadline(.now) }
         }
         create.frame = CGRect(x: cellWidth - pad - 32, y: pad, width: 32, height: 32)
-        create.toolTip = "Add to " + headings[i]
-        create.setAccessibilityLabel(create.toolTip)
+        create.haruTip = HaruTooltipContent(title: "Add to " + headings[i])
+        create.setAccessibilityLabel("Add to " + headings[i])
         group.addSubview(create)
       }
       let rule = NSTextField(wrappingLabelWithString: compact ? compactRules[i] : rules[i])
@@ -186,7 +186,6 @@ final class PriorityMatrix: NSScrollView {
     }
     label.wantsLayer = true
     label.layerContentsRedrawPolicy = .onSetNeedsDisplay
-    label.toolTip = task.name
     label.setAccessibilityElement(true)
     label.setAccessibilityRole(.button)
     label.setAccessibilityLabel(task.name)
@@ -220,15 +219,17 @@ final class PriorityMatrix: NSScrollView {
     toggle.image = toggle.image?.withSymbolConfiguration(.init(pointSize: 16, weight: .regular))
     toggle.contentTintColor = boardColor(HaruColors.secondaryTone(opacity: 0.65))
     toggle.frame = CGRect(x: inset - 2, y: round(firstLineMidY - 11), width: 22, height: 22)
-    toggle.toolTip = "Complete " + task.name
-    toggle.setAccessibilityLabel(toggle.toolTip)
+    toggle.setAccessibilityLabel("Complete " + task.name)
     row.addSubview(toggle)
+    row.taskTitle = task.name
+    row.label = label
+    row.toggle = toggle
     if !compact {
       let menu = BoardButton("", symbol: "ellipsis", click: label.menuAction)
       menu.frame = CGRect(x: width - inset - 28, y: round(firstLineMidY - 14), width: 28, height: 28)
-      menu.toolTip = "Move or edit " + task.name
-      menu.setAccessibilityLabel(menu.toolTip)
+      menu.setAccessibilityLabel("Move or edit " + task.name)
       row.addSubview(menu)
+      row.actionButton = menu
     }
     label.dragEntry = .init(view: label, direct: true, isEnabled: { true },
       payload: { [weak self] in self?.dragRows(task).map(\.referenceText).joined(separator: "\n") ?? "" },
@@ -294,9 +295,17 @@ final class PriorityMatrix: NSScrollView {
   private final class MatrixRow: NSView, HoverTarget {
     override var isFlipped: Bool { true }
     private var hovered = false
+    private let tipID = UUID()
+    var taskTitle = ""
+    weak var label: MatrixLabel?
+    weak var toggle: BoardButton?
+    weak var actionButton: BoardButton?
 
     override func viewWillMove(toWindow next: NSWindow?) {
-      if let window, window !== next { WindowPointerRouter.detach(self, from: window) }
+      if let window, window !== next {
+        WindowPointerRouter.detach(self, from: window)
+        haruInvalidateTooltip(id: tipID)
+      }
       super.viewWillMove(toWindow: next)
     }
 
@@ -314,12 +323,32 @@ final class PriorityMatrix: NSScrollView {
     }
 
     func movePointer(to point: CGPoint) {
-      guard !hovered else { return }
-      hovered = true
-      needsDisplay = true
+      if !hovered {
+        hovered = true
+        needsDisplay = true
+      }
+      let local = convert(point, from: nil)
+      var rect = CGRect.zero
+      var title = ""
+      if let toggle, toggle.frame.contains(local) {
+        rect = toggle.frame
+        title = "Complete " + taskTitle
+      } else if let actionButton, actionButton.frame.contains(local) {
+        rect = actionButton.frame
+        title = "Move or edit " + taskTitle
+      } else if let label, label.frame.contains(local) {
+        rect = label.frame
+        title = taskTitle
+      }
+      guard !title.isEmpty else {
+        haruExitTooltip(id: tipID)
+        return
+      }
+      _ = haruRequestTooltip(id: tipID, content: HaruTooltipContent(title: title), in: rect)
     }
 
     func clearHover() {
+      haruExitTooltip(id: tipID)
       guard hovered else { return }
       hovered = false
       needsDisplay = true

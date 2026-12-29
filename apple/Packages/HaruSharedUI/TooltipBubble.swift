@@ -75,43 +75,43 @@ struct TooltipBubble: View {
     let hasDescription = !(trimmedDescription?.isEmpty ?? true)
     let isRich = !item.details.isEmpty || hasDescription
 
-    VStack(alignment: .leading, spacing: 5) {
-      HStack(alignment: .firstTextBaseline, spacing: 8) {
-        if !item.title.isEmpty {
-          Text(item.title)
-            .font(TooltipStyle.titleFont)
-            .foregroundStyle(HaruColors.textPrimary)
-            .lineLimit(3)
+    TooltipBubbleLayout(maxWidth: TooltipStyle.maxWidth) {
+      VStack(alignment: .leading, spacing: 5) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+          if !item.title.isEmpty {
+            Text(item.title)
+              .font(TooltipStyle.titleFont)
+              .foregroundStyle(HaruColors.textPrimary)
+              .lineLimit(3)
+              .multilineTextAlignment(.leading)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+
+          if let shortcut = item.shortcut, !shortcut.isEmpty {
+            HaruShortcutLabel(shortcut, compact: true)
+              .fixedSize()
+          }
+        }
+
+        if !item.details.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            ForEach(item.details) { detail in
+              detailRow(detail)
+            }
+          }
+        } else if let description = trimmedDescription, !description.isEmpty {
+          Text(description)
+            .font(TooltipStyle.descriptionFont)
+            .foregroundStyle(HaruColors.textSecondary)
+            .lineLimit(6)
+            .lineSpacing(1.5)
             .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
         }
-
-        if let shortcut = item.shortcut, !shortcut.isEmpty {
-          HaruShortcutLabel(shortcut, compact: true)
-            .fixedSize()
-        }
       }
-
-      if !item.details.isEmpty {
-        VStack(alignment: .leading, spacing: 6) {
-          ForEach(item.details) { detail in
-            detailRow(detail)
-          }
-        }
-      } else if let description = trimmedDescription, !description.isEmpty {
-        Text(description)
-          .font(TooltipStyle.descriptionFont)
-          .foregroundStyle(HaruColors.textSecondary)
-          .lineLimit(6)
-          .lineSpacing(1.5)
-          .multilineTextAlignment(.leading)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+      .padding(.horizontal, isRich ? TooltipStyle.richHorizontalPadding : TooltipStyle.horizontalPadding)
+      .padding(.vertical, isRich ? TooltipStyle.richVerticalPadding : TooltipStyle.verticalPadding)
     }
-    .padding(.horizontal, isRich ? TooltipStyle.richHorizontalPadding : TooltipStyle.horizontalPadding)
-    .padding(.vertical, isRich ? TooltipStyle.richVerticalPadding : TooltipStyle.verticalPadding)
-    .frame(maxWidth: TooltipStyle.maxWidth, alignment: .leading)
-    .fixedSize(horizontal: false, vertical: true)
     .background(
       RoundedRectangle(cornerRadius: TooltipStyle.cornerRadius, style: .continuous)
         .fill(TooltipStyle.surfaceBackground)
@@ -153,5 +153,34 @@ struct TooltipBubble: View {
           .lineLimit(3)
       }
     }
+  }
+}
+
+
+/// Sizes the bubble to its natural content width up to `maxWidth`, then re-measures
+/// with that width so long copy wraps without ever expanding to the container width.
+private struct TooltipBubbleLayout: Layout {
+  let maxWidth: CGFloat
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    guard let content = subviews.first else { return .zero }
+    let cap = min(maxWidth, proposal.width ?? maxWidth)
+    let ideal = content.sizeThatFits(ProposedViewSize(width: nil, height: nil))
+    let width = min(cap, ceil(ideal.width))
+    let fitted = content.sizeThatFits(ProposedViewSize(width: width, height: proposal.height))
+    return CGSize(width: min(cap, ceil(fitted.width)), height: ceil(fitted.height))
+  }
+
+  func placeSubviews(
+    in bounds: CGRect,
+    proposal: ProposedViewSize,
+    subviews: Subviews,
+    cache: inout ()
+  ) {
+    subviews.first?.place(
+      at: CGPoint(x: bounds.minX, y: bounds.minY),
+      anchor: .topLeading,
+      proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+    )
   }
 }

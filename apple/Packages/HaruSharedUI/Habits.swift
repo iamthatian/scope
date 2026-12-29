@@ -226,6 +226,7 @@ struct HabitGoalControl: View {
   var creating = false
   var onCommit: (() -> Void)?
   @SwiftUI.State private var open = false
+  @SwiftUI.State private var popoverID = UUID().uuidString
 
   var body: some View {
     Button {
@@ -238,7 +239,7 @@ struct HabitGoalControl: View {
     }
     .buttonStyle(.plain)
     .onChange(of: open) { if !open { onCommit?() } }
-    .popover(isPresented: $open) {
+    .haruAnchoredPopover(id: "habit-goal-\(popoverID)", isPresented: $open) {
       VStack(alignment: .leading, spacing: 14) {
         if creating {
           HaruDatePicker(label: "Start date", date: HabitGoal.localDate(goal.from)) {
@@ -282,7 +283,7 @@ struct HabitGoalControl: View {
           ], allowNesting: true) { goal.unit = $0 }
         }
         Button("Done") { open = false }.frame(maxWidth: .infinity, alignment: .trailing)
-      }.padding().frame(minWidth: 280).presentationCompactAdaptation(.popover)
+      }.padding().frame(width: 280)
     }
   }
 }

@@ -132,7 +132,15 @@ struct HaruGraphView: View {
               ProgressView()
             }
             Color.clear.frame(width: 1, height: 1)
-              .popover(item: $menu) { item in actions(item).haruTooltipHost() }
+              .haruAnchoredPopover(
+                id: "graph-menu-\(menu?.key ?? "")",
+                isPresented: Binding(
+                  get: { menu != nil },
+                  set: { if !$0 { menu = nil } }
+                )
+              ) {
+                if let item = menu { actions(item) }
+              }
               .position(menu?.point ?? .zero)
           }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -222,7 +230,7 @@ struct HaruGraphView: View {
         Image(systemName: "slider.horizontal.3")
       }
       .haruTooltip("Graph options")
-      .popover(isPresented: $settings) { preferences.haruTooltipHost() }
+      .haruAnchoredPopover(id: "graph-preferences", isPresented: $settings) { preferences }
     }.buttonStyle(.plain)
   }
 

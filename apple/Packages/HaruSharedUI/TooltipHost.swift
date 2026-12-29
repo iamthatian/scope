@@ -227,6 +227,25 @@ extension View {
     return entries[ObjectIdentifier(window)]?.coordinator
   }
 
+  static func anchorRect(
+    for localRect: CGRect, in view: NSView, targetWindow: NSWindow
+  ) -> CGRect? {
+    guard let sourceWindow = view.window else { return nil }
+    let screen = sourceWindow.convertToScreen(view.convert(localRect, to: nil))
+    if let entry = entries[ObjectIdentifier(targetWindow)], let overlay = entry.overlay,
+      overlay.window === targetWindow
+    {
+      let inOverlay = overlay.convert(targetWindow.convertFromScreen(screen), from: nil)
+      return inOverlay.offsetBy(dx: entry.container.minX, dy: entry.container.minY)
+    }
+    guard let root = targetWindow.contentView else { return nil }
+    var rect = root.convert(targetWindow.convertFromScreen(screen), from: nil)
+    if !root.isFlipped {
+      rect.origin.y = root.bounds.maxY - rect.maxY
+    }
+    return rect
+  }
+
   static func anchorRect(for localRect: CGRect, in view: NSView) -> CGRect? {
     guard let window = view.window else { return nil }
     if let entry = entries[ObjectIdentifier(window)], let overlay = entry.overlay, overlay.window === window {
@@ -276,6 +295,54 @@ extension NSView {
 
   @MainActor func haruDismissTooltips(reason: TooltipDismissReason = .competingPresentation) {
     HaruWindowTooltips.coordinator(for: window)?.dismiss(reason: reason)
+  }
+}
+
+/// Borderless AppKit button that routes hover tooltips through Haru's window coordinator
+/// instead of installing a native `toolTip` help tag.
+@MainActor class HaruTooltipNSButton: NSButton {
+  var haruTip: HaruTooltipContent? {
+    didSet {
+      if inside {
+        if let haruTip { _ = haruRequestTooltip(id: tipID, content: haruTip, in: bounds) }
+        else { haruExitTooltip(id: tipID) }
+      }
+    }
+  }
+  private let tipID = UUID()
+  private var inside = false
+  private var tracking: NSTrackingArea?
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    isBordered = false
+  }
+  required init?(coder: NSCoder) { nil }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let tracking { removeTrackingArea(tracking) }
+    let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited],
+      owner: self, userInfo: nil)
+    addTrackingArea(area)
+    tracking = area
+  }
+  override func mouseEntered(with event: NSEvent) {
+    inside = true
+    super.mouseEntered(with: event)
+    if let haruTip { _ = haruRequestTooltip(id: tipID, content: haruTip, in: bounds) }
+  }
+  override func mouseExited(with event: NSEvent) {
+    inside = false
+    super.mouseExited(with: event)
+    haruExitTooltip(id: tipID)
+  }
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if window != nil, newWindow == nil {
+      inside = false
+      haruInvalidateTooltip(id: tipID)
+    }
+    super.viewWillMove(toWindow: newWindow)
   }
 }
 
@@ -342,8 +409,6 @@ private struct MacTooltipOverlay: NSViewRepresentable {
     let content = TooltipBubble(content: request.content)
       .environment(\.haruCommandRegistry, context.environment.haruCommandRegistry)
       .environment(\.colorScheme, colorScheme)
-      .frame(maxWidth: maxWidth)
-      .fixedSize(horizontal: false, vertical: true)
       .padding(Overlay.margin)
     view.place(
       AnyView(content),
@@ -358,6 +423,10 @@ private struct MacTooltipOverlay: NSViewRepresentable {
   final class Overlay: NSView {
     static let margin = TooltipStyle.shadowRadius * 2
     private var bubble: NSHostingView<AnyView>?
+    /// `sizingOptions = []` keeps the rendered host manually positioned, but
+    /// leaves `NSHostingView.fittingSize` at zero. A controller answers
+    /// `sizeThatFits(in:)` for the proposed width instead.
+    private var sizer: NSHostingController<AnyView>?
     private var area: NSTrackingArea?
     private weak var coordinator: TooltipCoordinator?
     override var isFlipped: Bool { true }
@@ -384,12 +453,18 @@ private struct MacTooltipOverlay: NSViewRepresentable {
       }
       host.appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
       let pad = Self.margin
-      host.frame = CGRect(origin: .zero, size: CGSize(width: maxWidth + 2 * pad, height: 1000))
-      host.layoutSubtreeIfNeeded()
-      let size = host.fittingSize
+      let measure: NSHostingController<AnyView>
+      if let sizer {
+        measure = sizer
+        measure.rootView = content
+      } else {
+        measure = NSHostingController(rootView: content)
+        sizer = measure
+      }
+      let fitted = measure.sizeThatFits(in: CGSize(width: maxWidth + 2 * pad, height: 10_000))
       let tooltipSize = CGSize(
-        width: min(maxWidth, max(1, ceil(size.width - 2 * pad))),
-        height: max(1, ceil(size.height - 2 * pad))
+        width: min(maxWidth, max(1, ceil(fitted.width - 2 * pad))),
+        height: max(1, ceil(fitted.height - 2 * pad))
       )
       let result = TooltipPlacementSolver.resolve(
         anchorRect: request.anchorRect,
@@ -398,7 +473,8 @@ private struct MacTooltipOverlay: NSViewRepresentable {
         preferred: request.content.preferredPlacement
       )
       let rect = result.frame.offsetBy(dx: -container.minX, dy: -container.minY)
-      host.frame = rect.insetBy(dx: -pad, dy: -pad)
+      let hostFrame = rect.insetBy(dx: -pad, dy: -pad)
+      if host.frame != hostFrame { host.frame = hostFrame }
       host.layoutSubtreeIfNeeded()
       if area?.rect != rect {
         if let area { removeTrackingArea(area) }

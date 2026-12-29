@@ -260,10 +260,11 @@ final class TaskWindowContent: NSView {
     settings.configure(w)
     settings.setFrameSize(settings.intrinsicContentSize)
     let controller = NSViewController()
-    controller.view = settings
+    let surface = boardPopoverSurface(settings)
+    controller.view = surface
     let popup = NSPopover()
     popup.contentViewController = controller
-    popup.contentSize = settings.frame.size
+    popup.contentSize = surface.frame.size
     popup.behavior = .transient
     pane.display = popup
     pane.settings = settings

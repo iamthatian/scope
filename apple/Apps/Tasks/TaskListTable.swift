@@ -806,6 +806,7 @@ final class TaskListTable: NSView, NSTextFieldDelegate {
     plus.frame = CGRect(x: 6, y: 4, width: 26, height: 30)
     plus.contentTintColor = .secondaryLabelColor
     plus.setAccessibilityLabel("Add task")
+    plus.haruTip = HaruTooltipContent(title: "Add task")
     add.addSubview(plus)
     field.isBordered = false
     field.drawsBackground = false
@@ -945,7 +946,7 @@ private final class ListAccessory: NSView {
     toggle.setAccessibilityLabel(name)
     toggle.setAccessibilityValue(folded ? "Collapsed" : "Expanded")
     toggle.setAccessibilityHelp(folded ? "Double-click to expand group" : "Double-click to collapse group")
-    toggle.toolTip = name
+    toggle.haruTip = HaruTooltipContent(title: name)
     let list = group.listID.flatMap { w.catalog.activeGroup($0) }
     let text = NSMutableAttributedString()
     func append(_ symbol: String, _ size: CGFloat, _ tint: NSColor) {
@@ -973,7 +974,7 @@ private final class ListAccessory: NSView {
       plus.alphaValue = sectionHovered ? 1 : 0.45
       plus.contentTintColor = .secondaryLabelColor
       plus.setAccessibilityLabel("Add task to " + name)
-      plus.toolTip = "Add task"
+      plus.haruTip = HaruTooltipContent(title: "Add task")
     }
   }
   func habits(_ rows: [HabitProgress]) {

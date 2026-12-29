@@ -49,7 +49,7 @@ def check_metadata(folder):
         subprocess.run(["xcrun", "xcstringstool", "compile", path, "-o", output], check=True)
         entries = json.loads(path.read_text())["strings"]
         if path.stem == "AppShortcuts":
-            assert len(entries) == (4 if path.parent.name == "Tasks" else 2)
+            assert len(entries) == (5 if path.parent.name == "Tasks" else 2)
             for key, entry in entries.items():
                 assert set(entry["localizations"]) == locales, key
                 for translation in entry["localizations"].values():

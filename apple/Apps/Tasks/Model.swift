@@ -1763,27 +1763,20 @@ enum Scope: String, CaseIterable {
 
   func openInSplit(_ navigate: (TaskList) -> Void) {
     let owner = sourceLibrary as? TaskList ?? self
-    if owner.secondPane == nil { owner.toggleSplit(withCalendar: false) }
+    if owner.secondPane == nil { owner.toggleSplit() }
     guard let other = owner.secondPane else { return }
     let destination = self === owner ? other : owner
     navigate(destination)
     owner.secondaryActive = destination === other
   }
 
-  func toggleSplit(withCalendar: Bool = true) {
+  func toggleSplit() {
     if secondPane != nil {
       secondaryActive = false
       paneUpdates = nil
       secondPane = nil
     } else {
       let pane = TaskList(paneOf: self)
-      if withCalendar {
-        if paneLayout == .calendar {
-          pane.browse(.today)
-        } else {
-          pane.openCalendar()
-        }
-      }
       secondPane = pane
       paneUpdates = pane.objectWillChange.sink { [weak self] _ in
         guard let self, self.secondaryActive else { return }

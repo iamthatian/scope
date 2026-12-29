@@ -248,6 +248,7 @@ struct Application: App {
       .background(SettingsWindowChrome())
       .ignoresSafeArea(.container, edges: .top)
       .haruTheme(appearance)
+      .haruTooltipHost()
     }
   }
   @SceneBuilder private var primaryScene: some Scene {
@@ -414,6 +415,7 @@ struct Application: App {
       CaptureMenuActions(showCaptureMenu: $showCaptureMenu) { delegate.presentCapture() }
         .haruDomainTheme(Product.kind)
         .haruTheme(appearance)
+        .haruTooltipHost()
     }
     .menuBarExtraStyle(.window)
     #if !TASKS
@@ -422,6 +424,7 @@ struct Application: App {
     #if NOTES
       WindowGroup("Note", for: UUID.self) { id in
         NoteWindow(w: delegate.workspace, id: id.wrappedValue).haruTheme(appearance)
+          .haruTooltipHost()
       }.defaultSize(width: 660, height: 720)
     #endif
   }

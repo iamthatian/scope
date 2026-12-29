@@ -167,7 +167,8 @@ extension ListTextView {
         self.window?.makeFirstResponder(self)
       }
     )
-    popover.contentViewController = NSHostingController(rootView: picker.haruTooltipHost())
+    popover.contentViewController = NSHostingController(
+      rootView: picker.background(HaruColors.surfacePopover).haruTooltipHost())
     linkPopover = popover
     popover.show(relativeTo: anchor, of: self, preferredEdge: .maxY)
   }
@@ -220,7 +221,8 @@ extension ListTextView {
         self.window?.makeFirstResponder(self)
       }
     )
-    popover.contentViewController = NSHostingController(rootView: picker.haruTooltipHost())
+    popover.contentViewController = NSHostingController(
+      rootView: picker.background(HaruColors.surfacePopover).haruTooltipHost())
     linkPopover = popover
     popover.show(relativeTo: anchor, of: self, preferredEdge: .maxY)
   }
@@ -386,7 +388,19 @@ final class WritingScrollView: NSScrollView {
     panel.hasShadow = true
     panel.isReleasedWhenClosed = false
     panel.hidesOnDeactivate = true
-    panel.contentView = NSHostingView(rootView: bar)
+    let host = NSHostingView(rootView: AnyView(bar))
+    host.sizingOptions = []
+    if tooltipCoordinator != nil {
+      let anchor = HaruTooltipAnchor { [weak host, weak window] rect in
+        guard let host, let window,
+          let converted = HaruWindowTooltips.anchorRect(
+            for: rect, in: host, targetWindow: window)
+        else { return rect }
+        return converted
+      }
+      host.rootView = AnyView(bar.environment(\.haruTooltipAnchor, anchor))
+    }
+    panel.contentView = host
     panel.setFrame(target, display: true)
     presentedRange = range
     palette = panel

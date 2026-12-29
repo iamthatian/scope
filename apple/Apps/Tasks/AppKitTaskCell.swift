@@ -805,15 +805,12 @@ import Combine
     guard let part = parts.first(where: { $0.target == next }), let hint = part.hint,
       !(selecting && next == .title), window != nil else { return }
     let tip = HaruTooltipContent(title: hint, description: part.detail)
-    if !haruRequestTooltip(id: tipID, content: tip, in: frame(part)) {
-      toolTip = tip.nativeHelp
-    }
+    _ = haruRequestTooltip(id: tipID, content: tip, in: frame(part))
   }
 
   private func clearTip() {
     hot = nil
     haruExitTooltip(id: tipID)
-    if toolTip != nil { toolTip = nil }
   }
 
   func clearHover() {

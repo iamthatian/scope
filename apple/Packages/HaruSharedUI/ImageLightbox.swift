@@ -458,7 +458,7 @@ private final class ViewerPanel: NSPanel {
 private struct MediaOverlay<Overlay: View>: NSViewRepresentable {
   let overlay: Overlay
   final class Anchor: NSView {
-    var host: NSHostingView<Overlay>?
+    var host: NSHostingView<AnyView>?
     private var panel: ViewerPanel?
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
@@ -498,12 +498,14 @@ private struct MediaOverlay<Overlay: View>: NSViewRepresentable {
   }
   func makeNSView(context: Context) -> Anchor {
     let anchor = Anchor()
-    let host = NSHostingView(rootView: overlay)
+    let host = NSHostingView(rootView: AnyView(overlay.haruTooltipHost()))
     host.sizingOptions = []
     anchor.host = host
     return anchor
   }
-  func updateNSView(_ view: Anchor, context: Context) { view.host?.rootView = overlay }
+  func updateNSView(_ view: Anchor, context: Context) {
+    view.host?.rootView = AnyView(overlay.haruTooltipHost())
+  }
   static func dismantleNSView(_ view: Anchor, coordinator: ()) {
     view.closeViewer()
     view.host = nil

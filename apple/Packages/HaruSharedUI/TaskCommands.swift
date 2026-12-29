@@ -104,10 +104,18 @@
       content.sheet(item: $w.panel) { p in TaskChooser(w: w, panel: p, tool: p.tool).haruTooltipHost() }
         .overlay(alignment: .topTrailing) {
           Color.clear.frame(width: 1, height: 1)
-            .popover(item: $w.connection, arrowEdge: .bottom) { request in
-              TaskConnectionPicker(w: w, rows: request.rows, tool: request.tool) {
-                w.connection = nil
-              }.haruTooltipHost()
+            .haruAnchoredPopover(
+              id: "task-connection-picker",
+              isPresented: Binding(
+                get: { w.connection != nil },
+                set: { if !$0 { w.connection = nil } }
+              ), edge: .bottom
+            ) {
+              if let request = w.connection {
+                TaskConnectionPicker(w: w, rows: request.rows, tool: request.tool) {
+                  w.connection = nil
+                }
+              }
             }
             .padding(.top, 36).padding(.trailing, 46)
         }

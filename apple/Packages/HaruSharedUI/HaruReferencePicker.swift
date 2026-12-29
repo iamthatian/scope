@@ -96,7 +96,7 @@ struct HaruReferencePicker<ID: Hashable>: View {
       }
     ) {
       popoverBody
-        .frame(minWidth: popoverWidth, idealWidth: popoverWidth)
+        .frame(width: popoverWidth)
     }
   }
 
@@ -156,6 +156,7 @@ struct HaruReferencePicker<ID: Hashable>: View {
             }
           }
           .frame(maxHeight: 280)
+          .fixedSize(horizontal: false, vertical: true)
           .onChange(of: highlightedID) { _, newID in
             if source == .keyboard, let newID { proxy.scrollTo(newID, anchor: .center) }
           }
@@ -371,7 +372,9 @@ struct HaruAutocomplete<ID: Hashable>: View {
         }
       }
       .padding(HaruMetrics.popoverPadding)
-      .frame(minWidth: 240, maxHeight: 240)
+      .frame(width: 240)
+      .frame(maxHeight: 240)
+      .fixedSize(horizontal: false, vertical: true)
     }
   }
 }

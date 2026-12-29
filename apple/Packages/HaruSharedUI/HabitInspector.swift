@@ -6,6 +6,7 @@ struct HabitTimeControl: View {
   @Binding var minute: Int?
   @SwiftUI.State private var open = false
   @SwiftUI.State private var draft = DateComponents()
+  @SwiftUI.State private var popoverID = UUID().uuidString
 
   var body: some View {
     Button {
@@ -18,7 +19,7 @@ struct HabitTimeControl: View {
       } else { Text("None").foregroundStyle(.secondary) }
     }
     .buttonStyle(.plain).accessibilityLabel(title)
-    .popover(isPresented: $open) {
+    .haruAnchoredPopover(id: "habit-time-\(popoverID)", isPresented: $open) {
       VStack(spacing: 12) {
         HaruClockSelectors(draftTime: $draft)
         HStack {
@@ -26,7 +27,7 @@ struct HabitTimeControl: View {
           Spacer()
           Button("Done") { minute = (draft.hour ?? 0) * 60 + (draft.minute ?? 0); open = false }
         }
-      }.padding().fixedSize().presentationCompactAdaptation(.popover)
+      }.padding().fixedSize()
     }
   }
 }

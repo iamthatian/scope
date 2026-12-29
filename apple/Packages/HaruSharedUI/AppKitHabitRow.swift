@@ -182,7 +182,6 @@ final class HabitLine: NSView, NSPopoverDelegate {
     guard let model, let record else { return }
     present(CGRect(origin: point, size: CGSize(width: 1, height: 1))) { binding in
       HaruActionList(close: { binding.wrappedValue = false }) { HabitMenu(w: model, record: record) }
-        .background(HaruColors.surfacePopover).haruTooltipHost()
     }
   }
   private func present<Content: View>(_ rect: CGRect, @ViewBuilder content: (Binding<Bool>) -> Content) {
@@ -191,7 +190,8 @@ final class HabitLine: NSView, NSPopoverDelegate {
     popup.behavior = .transient
     popup.delegate = self
     let binding = Binding<Bool>(get: { true }, set: { [weak popup] visible in if !visible { popup?.close() } })
-    let controller = NSHostingController(rootView: content(binding))
+    let controller = NSHostingController(
+      rootView: content(binding).background(HaruColors.surfacePopover).haruTooltipHost())
     controller.sizingOptions = [.preferredContentSize]
     popup.contentViewController = controller
     popup.contentSize = controller.view.fittingSize

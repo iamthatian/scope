@@ -749,7 +749,7 @@ mod tests {
     }
     #[test]
     fn links_and_code() {
-        let spans = decorations("🌱[사이트](https://example.org)\n~~~\nfn x()\n~~~");
+        let spans = decorations("🌱[사이트](https://example.org)\n~~~rust\nfn x()\n~~~");
         assert_eq!(spans[0]["start"], 2);
         assert_eq!(spans[3]["kind"], "keyword");
         assert!(

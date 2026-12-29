@@ -640,7 +640,7 @@ struct WritingView: NSViewRepresentable {
           for url in urls { owner.attachPickedFile(url, library: w, row: row) }
         }
       }
-      .sheet(isPresented: $owner.drawing) { PencilSheet { owner.view.attach?($0, "Sketch.png") } }
+      .sheet(isPresented: $owner.drawing) { PencilSheet { owner.view.attach?($0, "Sketch.png") }.haruTooltipHost() }
       .sheet(isPresented: $owner.recordingAudio) {
         VStack(alignment: .leading, spacing: 12) {
           VoiceAttachment { data, transcript in

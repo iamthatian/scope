@@ -758,7 +758,7 @@ struct JournalEditorPane: View {
           .buttonStyle(.plain)
           .disabled(row.trashed)
           .haruTooltip(String(localized: "Change entry date and time"))
-          .popover(isPresented: $editingDate, arrowEdge: .bottom) {
+          .haruAnchoredPopover(id: "journal-entry-date-\(row.id)", isPresented: $editingDate, edge: .bottom) {
             HaruDatePickerContent(
               selectedDate: row.date,
               configuration: HaruDatePickerConfiguration(
@@ -773,7 +773,7 @@ struct JournalEditorPane: View {
                 w.binding(row, \.date).wrappedValue = date
                 w.day = date
               }
-            ).haruTooltipHost()
+            )
           }
 
           // Compact independent metadata dropdowns (Mood, Activities, Location)

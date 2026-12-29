@@ -69,7 +69,7 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
     b.textColor = textColor
     b.iconColor = iconColor
     b.chevronColor = chevronColor
-    if b.toolTip != toolTip { b.toolTip = toolTip }
+    b.haruTip = toolTip.map { HaruTooltipContent(title: $0) }
     if b.accessibilityLabel() != label { b.setAccessibilityLabel(label) }
     return b
   }
@@ -112,7 +112,10 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
     if b.isHidden { b.isHidden = false }
     let area = CGRect(x: x, y: pill ? 10 : 9, width: max(1, width), height: pill ? 24 : 26)
     if b.frame != area { b.frame = area }
-    if b.toolTip != label { b.toolTip = label; b.setAccessibilityLabel(label) }
+    if b.haruTip != HaruTooltipContent(title: label) {
+      b.haruTip = HaruTooltipContent(title: label)
+    }
+    if b.accessibilityLabel() != label { b.setAccessibilityLabel(label) }
     if b.title != title { b.title = title }
     if b.identifier?.rawValue != (image ?? "") {
       b.identifier = .init(image ?? "")
@@ -428,13 +431,14 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
   private func show(_ view: NSView, from b: NSView) {
     popup?.close()
     let controller = NSViewController()
-    controller.view = view
+    let surface = boardPopoverSurface(view)
+    controller.view = surface
     let pop = NSPopover()
     popup = pop
     pop.contentViewController = controller
     pop.behavior = .transient
     pop.delegate = self
-    pop.contentSize = view.frame.size
+    pop.contentSize = surface.frame.size
     pop.show(relativeTo: b.bounds, of: b, preferredEdge: .maxY)
   }
   func popoverDidClose(_ notification: Notification) {
@@ -611,6 +615,15 @@ private final class HeaderPillButton: NSButton {
   var textColor: NSColor = .labelColor { didSet { if oldValue != textColor { needsDisplay = true } } }
   var chevronColor: NSColor = .secondaryLabelColor { didSet { if oldValue != chevronColor { needsDisplay = true } } }
   var iconColor: NSColor? { didSet { if oldValue != iconColor { needsDisplay = true } } }
+  var haruTip: HaruTooltipContent? {
+    didSet {
+      if inside {
+        if let haruTip { _ = haruRequestTooltip(id: tipID, content: haruTip, in: bounds) }
+        else { haruExitTooltip(id: tipID) }
+      }
+    }
+  }
+  private let tipID = UUID()
   private var tracking: NSTrackingArea?
   private var inside = false
 
@@ -655,11 +668,21 @@ private final class HeaderPillButton: NSButton {
   override func mouseEntered(with event: NSEvent) {
     inside = true
     if isInteractive { needsDisplay = true }
+    if let haruTip { _ = haruRequestTooltip(id: tipID, content: haruTip, in: bounds) }
   }
 
   override func mouseExited(with event: NSEvent) {
     inside = false
     needsDisplay = true
+    haruExitTooltip(id: tipID)
+  }
+
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if window != nil, newWindow == nil {
+      inside = false
+      haruInvalidateTooltip(id: tipID)
+    }
+    super.viewWillMove(toWindow: newWindow)
   }
 
   static func measureWidth(
@@ -778,13 +801,11 @@ final class ListSettings: NSView {
     }
     func choice(_ tag: Int, _ title: String, _ options: [String], _ current: Int) {
       label(title)
-      let menu = NSPopUpButton(frame: CGRect(x: 90, y: y, width: 208, height: 24))
-      menu.addItems(withTitles: options)
-      menu.selectItem(at: current)
-      menu.setAccessibilityLabel(title)
-      menu.tag = tag
-      menu.target = self
-      menu.action = #selector(selectOption)
+      let menu = HaruBoardPopup(frame: CGRect(x: 90, y: y + 1, width: 208, height: 26))
+      menu.options = options
+      menu.selection = max(0, min(options.count - 1, current))
+      menu.tip = title
+      menu.onChange = { [weak self] index in self?.selectOption(tag, index) }
       addSubview(menu)
       y += 34
     }
@@ -826,9 +847,8 @@ final class ListSettings: NSView {
     frame.size = CGSize(width: 310, height: y + 166)
   }
   required init?(coder: NSCoder) { fatalError() }
-  @objc private func selectOption(_ menu: NSPopUpButton) {
-    let i = menu.indexOfSelectedItem
-    switch menu.tag {
+  private func selectOption(_ tag: Int, _ i: Int) {
+    switch tag {
     case 0: w.includeSublists = i == 0
     case 1: w.setSort(i == 0 ? nil : sorts[i])
     case 3: w.nestSubtasksInList = i == 0
@@ -847,7 +867,7 @@ final class ListSettings: NSView {
 
 private final class FocusPanel: NSView {
   private let w: TaskList
-  private let mode = NSPopUpButton()
+  private let mode = HaruBoardPopup(frame: .zero)
   private let minutes = NSTextField()
   private let display = NSTextField(labelWithString: "")
   private var timer: Timer?
@@ -856,12 +876,12 @@ private final class FocusPanel: NSView {
   init(_ w: TaskList) {
     self.w = w
     super.init(frame: CGRect(x: 0, y: 0, width: 320, height: 410))
-    mode.addItems(withTitles: TaskList.FocusTimerMode.allCases.map(\.title))
+    mode.options = TaskList.FocusTimerMode.allCases.map(\.title)
     let defaults = UserDefaults.standard
-    mode.selectItem(at: TaskList.FocusTimerMode.allCases.firstIndex { $0.rawValue == defaults.string(forKey: "taskFocusMode") } ?? 0)
+    mode.selection = TaskList.FocusTimerMode.allCases.firstIndex { $0.rawValue == defaults.string(forKey: "taskFocusMode") } ?? 0
     mode.frame = CGRect(x: 60, y: 25, width: 200, height: 26)
-    mode.target = self
-    mode.action = #selector(modeChanged)
+    mode.tip = "Timer mode"
+    mode.onChange = { [weak self] _ in self?.modeChanged() }
     minutes.integerValue = max(1, defaults.object(forKey: "taskFocusLength") as? Int ?? 25)
     minutes.frame = CGRect(x: 130, y: 170, width: 60, height: 25)
     minutes.setAccessibilityLabel("Minutes")
@@ -874,7 +894,10 @@ private final class FocusPanel: NSView {
     w.refreshNotificationAuthorization()
   }
   required init?(coder: NSCoder) { fatalError() }
-  private var selected: TaskList.FocusTimerMode { TaskList.FocusTimerMode.allCases[mode.indexOfSelectedItem] }
+  private var selected: TaskList.FocusTimerMode {
+    let modes = TaskList.FocusTimerMode.allCases
+    return modes[max(0, min(modes.count - 1, mode.selection))]
+  }
   private func rebuild() {
     subviews = [display]
     func button(_ name: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ run: @escaping () -> Void) {

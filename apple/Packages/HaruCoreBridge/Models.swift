@@ -1134,6 +1134,9 @@ struct RichDocument: Equatable {
           tableLines.append(nextLine)
           cursor = NSMaxRange(nextLine)
         }
+        // A header row before any body rows stays an editable grid line while
+        // the user is typing the table; only collapse complete tables.
+        guard tableLines.count > 1 else { continue }
         let fullStart = firstLine.location
         let lastLine = tableLines.last!
         let hasTrailingNewline = lastLine.length > 0 && ns.character(at: NSMaxRange(lastLine) - 1) == 10

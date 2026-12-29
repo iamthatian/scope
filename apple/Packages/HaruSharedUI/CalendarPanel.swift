@@ -283,7 +283,7 @@
       }
       .buttonStyle(.plain)
       .haruTooltip(String(localized: "Jump to date"))
-      .popover(isPresented: $showingDatePicker, arrowEdge: .bottom) {
+      .haruAnchoredPopover(id: "calendar-panel-date", isPresented: $showingDatePicker, edge: .bottom) {
         HaruDatePickerContent(
           selectedDate: calendar.date,
           configuration: .calendarNavigation,
@@ -291,7 +291,7 @@
           onSelect: { picked in
             calendar.date = picked
           }
-        ).haruTooltipHost()
+        )
       }
     }
 

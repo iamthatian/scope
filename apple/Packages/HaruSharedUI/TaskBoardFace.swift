@@ -82,6 +82,7 @@ import AppKit
     private var hovered: Trigger?
     private var down: Trigger?
     private var focus: Trigger?
+    private let tipID = UUID()
 
     private func setCardHovered(_ value: Bool) {
       guard cardHovered != value else { return }
@@ -94,6 +95,7 @@ import AppKit
         layer?.contents = nil
         WindowPointerRouter.detach(self, from: window)
         clearHover()
+        haruInvalidateTooltip(id: tipID)
         down = nil
       }
       super.viewWillMove(toWindow: next)
@@ -122,7 +124,7 @@ import AppKit
       setCardHovered(true)
       let next = target(point)
       guard next !== hovered else { return }
-      toolTip = nil
+      haruExitTooltip(id: tipID)
       if hovered != nil { hovered = nil; needsDisplay = true }
       guard let next else { return }
       if next === caption, let created {
@@ -130,12 +132,12 @@ import AppKit
       }
       hovered = next
       needsDisplay = true
-      toolTip = next.tip
+      _ = haruRequestTooltip(id: tipID, content: HaruTooltipContent(title: next.tip), in: next.frame)
     }
 
     func clearHover() {
       setCardHovered(false)
-      toolTip = nil
+      haruExitTooltip(id: tipID)
       if hovered != nil { hovered = nil; needsDisplay = true }
     }
 

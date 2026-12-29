@@ -62,7 +62,10 @@ struct HabitCell: View {
     .disabled(future || progress.record.habit?.paused == true)
     .accessibilityLabel("\(progress.record.name), \(progress.date.formatted(date: .abbreviated, time: .omitted))")
     .accessibilityValue("\(progress.amount), \(progress.summary)")
-    .popover(isPresented: $editing) {
+    .haruAnchoredPopover(
+      id: "habit-amount-\(progress.record.id)-\(progress.date.timeIntervalSinceReferenceDate)",
+      isPresented: $editing
+    ) {
       HabitAmountEditor(w: w, progress: progress, editing: $editing)
     }
   }

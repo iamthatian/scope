@@ -471,21 +471,18 @@ import SwiftUI
     onCheckbox = check
     needsDisplay = true
     let hint = check ? checkLabel : (library?.kind == .journal ? String(localized: "Open entry") : row.name)
-    if !haruRequestTooltip(
+    _ = haruRequestTooltip(
       id: tipID,
       content: HaruTooltipContent(title: hint),
       in: check ? checkbox : bodyRect,
       coordinator: environment.haruTooltipCoordinator
-    ) {
-      toolTip = hint
-    }
+    )
   }
 
   func clearHover() {
     if hovered {
       hovered = false
       haruExitTooltip(id: tipID, coordinator: environment.haruTooltipCoordinator)
-      if toolTip != nil { toolTip = nil }
       needsDisplay = true
     }
   }

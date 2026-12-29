@@ -752,7 +752,7 @@
       .haruContextMenu(enabled: planned != nil) {
         HaruButton("Clear schedule", role: .destructive) { coordinator.setPlanned(nil) }
       }
-      .popover(isPresented: $showSchedulePopover, arrowEdge: .bottom) {
+      .haruAnchoredPopover(id: "composer-schedule", isPresented: $showSchedulePopover, edge: .bottom) {
         ComposerSchedulePopover(
           planned: coordinator.effectivePlanned,
           hasTime: coordinator.effectiveHasTime,
@@ -764,7 +764,7 @@
             coordinator.setPlanned(nil)
             showSchedulePopover = false
           }
-        ).haruTooltipHost()
+        )
       }
     }
 
@@ -791,7 +791,7 @@
       .haruContextMenu {
         HaruButton("Reset to default") { coordinator.setStatus(nil, defaultStageID: defaultStageID) }
       }
-      .popover(isPresented: $showStatusPopover, arrowEdge: .bottom) {
+      .haruAnchoredPopover(id: "composer-status", isPresented: $showStatusPopover, edge: .bottom) {
         ComposerStatusPopover(
           stages: availableStages,
           selectedID: coordinator.effectiveStatusID ?? defaultStageID,
@@ -799,7 +799,7 @@
         ) { picked in
           coordinator.setStatus(picked, defaultStageID: defaultStageID)
           showStatusPopover = false
-        }.haruTooltipHost()
+        }
       }
     }
 
@@ -828,11 +828,11 @@
       .haruContextMenu {
         HaruButton("Clear priority", role: .destructive) { coordinator.setPriority(nil) }
       }
-      .popover(isPresented: $showPriorityPopover, arrowEdge: .bottom) {
+      .haruAnchoredPopover(id: "composer-priority", isPresented: $showPriorityPopover, edge: .bottom) {
         ComposerPriorityPopover(selected: coordinator.effectivePriority) { picked in
           coordinator.setPriority(picked)
           showPriorityPopover = false
-        }.haruTooltipHost()
+        }
       }
     }
 
@@ -853,7 +853,7 @@
       .buttonStyle(.plain)
       .haruTooltip(String(localized: "Edit labels"))
       .accessibilityLabel("Labels: \(assignedTags.map(\.name).joined(separator: ", "))")
-      .popover(isPresented: $showTagPopover, arrowEdge: .bottom) {
+      .haruAnchoredPopover(id: "composer-tags", isPresented: $showTagPopover, edge: .bottom) {
         TagPickerPopover(
           catalog: w.catalog,
           selectedIDs: Set(coordinator.effectiveTagIDs),
@@ -864,7 +864,7 @@
               coordinator.toggleTag(created.id)
             }
           }
-        ).haruTooltipHost()
+        )
       }
     }
 
@@ -890,7 +890,7 @@
       .haruContextMenu {
         HaruButton("Clear deadline", role: .destructive) { coordinator.setDeadline(nil) }
       }
-      .popover(isPresented: $showDeadlinePopover, arrowEdge: .bottom) {
+      .haruAnchoredPopover(id: "composer-deadline", isPresented: $showDeadlinePopover, edge: .bottom) {
         ComposerDeadlinePopover(
           deadline: coordinator.effectiveDeadline,
           onSelect: { date in
@@ -901,7 +901,7 @@
             coordinator.setDeadline(nil)
             showDeadlinePopover = false
           }
-        ).haruTooltipHost()
+        )
       }
     }
 
@@ -927,7 +927,7 @@
       .haruContextMenu {
         HaruButton("Clear recurrence", role: .destructive) { coordinator.setRecurrence(nil) }
       }
-      .popover(isPresented: $showRecurrencePopover, arrowEdge: .bottom) {
+      .haruAnchoredPopover(id: "composer-recurrence", isPresented: $showRecurrencePopover, edge: .bottom) {
         ComposerRecurrencePopover(
           current: coordinator.effectiveRecurrence,
           anchor: coordinator.effectivePlanned ?? Date(),
@@ -939,7 +939,7 @@
             coordinator.setRecurrence(nil)
             showRecurrencePopover = false
           }
-        ).haruTooltipHost()
+        )
       }
     }
 
@@ -966,7 +966,7 @@
       .haruContextMenu {
         HaruButton("Clear parent task", role: .destructive) { coordinator.setParent(nil) }
       }
-      .popover(isPresented: $showParentPopover, arrowEdge: .bottom) {
+      .haruAnchoredPopover(id: "composer-parent", isPresented: $showParentPopover, edge: .bottom) {
         ComposerParentPopover(
           w: w,
           projectID: coordinator.effectiveProjectID,
@@ -974,7 +974,7 @@
         ) { picked in
           coordinator.setParent(picked)
           showParentPopover = false
-        }.haruTooltipHost()
+        }
       }
     }
 
@@ -999,11 +999,11 @@
       .haruContextMenu {
         HaruButton("Clear estimate", role: .destructive) { coordinator.setDuration(nil) }
       }
-      .popover(isPresented: $showDurationPopover, arrowEdge: .bottom) {
+      .haruAnchoredPopover(id: "composer-duration", isPresented: $showDurationPopover, edge: .bottom) {
         ComposerDurationPopover(selected: coordinator.effectiveDuration) { picked in
           coordinator.setDuration(picked)
           showDurationPopover = false
-        }.haruTooltipHost()
+        }
       }
     }
 
@@ -1029,7 +1029,7 @@
       .haruContextMenu {
         HaruButton("Clear reminder", role: .destructive) { coordinator.setReminder(nil) }
       }
-      .popover(isPresented: $showReminderPopover, arrowEdge: .bottom) {
+      .haruAnchoredPopover(id: "composer-reminder", isPresented: $showReminderPopover, edge: .bottom) {
         ComposerReminderPopover(
           reminder: coordinator.effectiveReminder,
           onSelect: { date in
@@ -1040,7 +1040,7 @@
             coordinator.setReminder(nil)
             showReminderPopover = false
           }
-        ).haruTooltipHost()
+        )
       }
     }
 
@@ -1097,11 +1097,12 @@
       .haruTooltip(String(localized: "Add property"))
       .accessibilityLabel("Add property")
       // Popover anchors for properties not yet visible as chips
-      .popover(
+      .haruAnchoredPopover(
+        id: "composer-status-extra",
         isPresented: Binding(
           get: { showStatusPopover && activeStage == nil },
           set: { if !$0 { showStatusPopover = false } }
-        ), arrowEdge: .bottom
+        ), edge: .bottom
       ) {
         ComposerStatusPopover(
           stages: availableStages,
@@ -1110,24 +1111,26 @@
         ) { picked in
           coordinator.setStatus(picked, defaultStageID: defaultStageID)
           showStatusPopover = false
-        }.haruTooltipHost()
+        }
       }
-      .popover(
+      .haruAnchoredPopover(
+        id: "composer-priority-extra",
         isPresented: Binding(
           get: { showPriorityPopover && coordinator.effectivePriority == nil },
           set: { if !$0 { showPriorityPopover = false } }
-        ), arrowEdge: .bottom
+        ), edge: .bottom
       ) {
         ComposerPriorityPopover(selected: coordinator.effectivePriority) { picked in
           coordinator.setPriority(picked)
           showPriorityPopover = false
-        }.haruTooltipHost()
+        }
       }
-      .popover(
+      .haruAnchoredPopover(
+        id: "composer-tags-extra",
         isPresented: Binding(
           get: { showTagPopover && assignedTags.isEmpty },
           set: { if !$0 { showTagPopover = false } }
-        ), arrowEdge: .bottom
+        ), edge: .bottom
       ) {
         TagPickerPopover(
           catalog: w.catalog,
@@ -1139,13 +1142,14 @@
               coordinator.toggleTag(created.id)
             }
           }
-        ).haruTooltipHost()
+        )
       }
-      .popover(
+      .haruAnchoredPopover(
+        id: "composer-deadline-extra",
         isPresented: Binding(
           get: { showDeadlinePopover && coordinator.effectiveDeadline == nil },
           set: { if !$0 { showDeadlinePopover = false } }
-        ), arrowEdge: .bottom
+        ), edge: .bottom
       ) {
         ComposerDeadlinePopover(
           deadline: coordinator.effectiveDeadline,
@@ -1157,13 +1161,14 @@
             coordinator.setDeadline(nil)
             showDeadlinePopover = false
           }
-        ).haruTooltipHost()
+        )
       }
-      .popover(
+      .haruAnchoredPopover(
+        id: "composer-recurrence-extra",
         isPresented: Binding(
           get: { showRecurrencePopover && coordinator.effectiveRecurrence == nil },
           set: { if !$0 { showRecurrencePopover = false } }
-        ), arrowEdge: .bottom
+        ), edge: .bottom
       ) {
         ComposerRecurrencePopover(
           current: coordinator.effectiveRecurrence,
@@ -1176,13 +1181,14 @@
             coordinator.setRecurrence(nil)
             showRecurrencePopover = false
           }
-        ).haruTooltipHost()
+        )
       }
-      .popover(
+      .haruAnchoredPopover(
+        id: "composer-parent-extra",
         isPresented: Binding(
           get: { showParentPopover && activeParent == nil },
           set: { if !$0 { showParentPopover = false } }
-        ), arrowEdge: .bottom
+        ), edge: .bottom
       ) {
         ComposerParentPopover(
           w: w,
@@ -1191,24 +1197,26 @@
         ) { picked in
           coordinator.setParent(picked)
           showParentPopover = false
-        }.haruTooltipHost()
+        }
       }
-      .popover(
+      .haruAnchoredPopover(
+        id: "composer-duration-extra",
         isPresented: Binding(
           get: { showDurationPopover && coordinator.effectiveDuration == nil },
           set: { if !$0 { showDurationPopover = false } }
-        ), arrowEdge: .bottom
+        ), edge: .bottom
       ) {
         ComposerDurationPopover(selected: coordinator.effectiveDuration) { picked in
           coordinator.setDuration(picked)
           showDurationPopover = false
-        }.haruTooltipHost()
+        }
       }
-      .popover(
+      .haruAnchoredPopover(
+        id: "composer-reminder-extra",
         isPresented: Binding(
           get: { showReminderPopover && coordinator.effectiveReminder == nil },
           set: { if !$0 { showReminderPopover = false } }
-        ), arrowEdge: .bottom
+        ), edge: .bottom
       ) {
         ComposerReminderPopover(
           reminder: coordinator.effectiveReminder,
@@ -1220,7 +1228,7 @@
             coordinator.setReminder(nil)
             showReminderPopover = false
           }
-        ).haruTooltipHost()
+        )
       }
     }
 
@@ -1659,6 +1667,7 @@
           }
         }
         .frame(maxHeight: 220)
+        .fixedSize(horizontal: false, vertical: true)
       }
       .padding(10)
       .frame(width: 260)

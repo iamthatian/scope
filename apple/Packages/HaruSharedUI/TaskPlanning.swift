@@ -309,7 +309,7 @@
           FloatingActionButtonLabel(title: "Labels", systemImage: "tag")
         }
         .haruTooltip(String(localized: "Add or remove labels"))
-        .popover(isPresented: $showTagPicker, arrowEdge: .top) {
+        .haruAnchoredPopover(id: "task-planning-tags", isPresented: $showTagPicker, edge: .top) {
           let sharedTagIDs = Set(
             w.catalog.groups(.tag).map(\.id).filter { id in
               !rows.isEmpty && rows.allSatisfy { $0.tagIDs?.contains(id) == true }
@@ -328,7 +328,7 @@
                 w.organize(rows, "tag", name: created.id)
               }
             }
-          ).haruTooltipHost()
+          )
         }
       } overflowActions: {
         Text("Workflow stage").font(.caption)

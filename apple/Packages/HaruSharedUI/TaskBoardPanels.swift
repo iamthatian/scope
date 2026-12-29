@@ -1,5 +1,6 @@
 #if TASKS && os(macOS)
 import AppKit
+import SwiftUI
 
 final class BoardFlipped: NSView {
   override var isFlipped: Bool { true }
@@ -7,6 +8,15 @@ final class BoardFlipped: NSView {
 
 final class BoardButton: NSButton {
   var click: () -> Void = {}
+  var haruTip: HaruTooltipContent? {
+    didSet {
+      if inside {
+        if let haruTip { _ = haruRequestTooltip(id: tipID, content: haruTip, in: bounds) }
+        else { haruExitTooltip(id: tipID) }
+      }
+    }
+  }
+  private let tipID = UUID()
   private var tracking: NSTrackingArea?
   private var inside = false
   init(_ title: String, symbol: String? = nil, click: @escaping () -> Void) {
@@ -35,8 +45,23 @@ final class BoardButton: NSButton {
     tracking = region
     addTrackingArea(region)
   }
-  override func mouseEntered(with event: NSEvent) { inside = true; needsDisplay = true }
-  override func mouseExited(with event: NSEvent) { inside = false; needsDisplay = true }
+  override func mouseEntered(with event: NSEvent) {
+    inside = true
+    needsDisplay = true
+    if let haruTip { _ = haruRequestTooltip(id: tipID, content: haruTip, in: bounds) }
+  }
+  override func mouseExited(with event: NSEvent) {
+    inside = false
+    needsDisplay = true
+    haruExitTooltip(id: tipID)
+  }
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if window != nil, newWindow == nil {
+      inside = false
+      haruInvalidateTooltip(id: tipID)
+    }
+    super.viewWillMove(toWindow: newWindow)
+  }
   override func draw(_ dirtyRect: NSRect) {
     if inside || window?.firstResponder === self {
       NSColor.labelColor.withAlphaComponent(0.08).setFill()
@@ -46,12 +71,344 @@ final class BoardButton: NSButton {
   }
 }
 
-@MainActor final class BoardPanel: NSObject, NSPopoverDelegate, NSSearchFieldDelegate {
+final class BoardPanelSurface: NSView {
+  override var isFlipped: Bool { true }
+  override var wantsUpdateLayer: Bool { true }
+  override func updateLayer() {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      layer?.backgroundColor = NSColor(HaruColors.surfacePopover).cgColor
+    }
+  }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+  }
+}
+
+/// Wraps an AppKit settings panel in Haru's popover surface for native popovers.
+@MainActor func boardPopoverSurface(_ view: NSView) -> BoardPanelSurface {
+  let surface = BoardPanelSurface(frame: view.frame)
+  surface.wantsLayer = true
+  surface.layerContentsRedrawPolicy = .onSetNeedsDisplay
+  surface.needsDisplay = true
+  view.frame = surface.bounds
+  view.autoresizingMask = [.width, .height]
+  surface.addSubview(view)
+  return surface
+}
+
+private final class BoardMenuItem: NSButton {
+  var click: () -> Void = {}
+  private let symbolImage: NSImage?
+  private let showsSubmenuArrow: Bool
+  private var tracking: NSTrackingArea?
+  private var inside = false
+
+  init(_ title: String, symbol: String? = nil, submenu: Bool = false, click: @escaping () -> Void) {
+    self.click = click
+    showsSubmenuArrow = submenu
+    symbolImage = symbol.flatMap {
+      NSImage(systemSymbolName: $0, accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 12.5, weight: .medium))
+    }
+    super.init(frame: .zero)
+    self.title = title
+    setAccessibilityLabel(title)
+    isBordered = false
+    setButtonType(.momentaryChange)
+    font = .systemFont(ofSize: 13)
+    target = self
+    action = #selector(activate)
+  }
+  required init?(coder: NSCoder) { fatalError("Programmatic Board menu row") }
+  @objc private func activate() { click() }
+  override var isFlipped: Bool { true }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let tracking { removeTrackingArea(tracking) }
+    let region = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+      owner: self, userInfo: nil)
+    tracking = region
+    addTrackingArea(region)
+  }
+  override func mouseEntered(with event: NSEvent) { inside = true; needsDisplay = true }
+  override func mouseExited(with event: NSEvent) { inside = false; needsDisplay = true }
+  override func draw(_ dirtyRect: NSRect) {
+    if inside || window?.firstResponder === self {
+      NSColor(HaruColors.surfaceHover).setFill()
+      NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+    }
+    let enabled = isEnabled
+    var x: CGFloat = 9
+    if let symbolImage {
+      let size = symbolImage.size
+      symbolImage.draw(
+        in: CGRect(x: x + (16 - size.width) / 2, y: (bounds.height - size.height) / 2,
+          width: size.width, height: size.height),
+        from: .zero, operation: .sourceOver, fraction: enabled ? 0.82 : 0.35,
+        respectFlipped: true, hints: nil)
+      x += 22
+    }
+    let arrowSpace: CGFloat = showsSubmenuArrow ? 18 : 0
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineBreakMode = .byTruncatingTail
+    paragraph.alignment = .left
+    let attrs: [NSAttributedString.Key: Any] = [
+      .font: font ?? NSFont.systemFont(ofSize: 13),
+      .foregroundColor: enabled ? NSColor.labelColor : NSColor.labelColor.withAlphaComponent(0.42),
+      .paragraphStyle: paragraph,
+    ]
+    let textHeight = ceil((title as NSString).size(withAttributes: attrs).height)
+    let textRect = CGRect(x: x, y: round((bounds.height - textHeight) / 2),
+      width: max(0, bounds.width - x - 9 - arrowSpace), height: textHeight)
+    (title as NSString).draw(with: textRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+      attributes: attrs)
+    if showsSubmenuArrow,
+      let arrow = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold)) {
+      let size = arrow.size
+      arrow.draw(
+        in: CGRect(x: bounds.width - 9 - size.width, y: (bounds.height - size.height) / 2,
+          width: size.width, height: size.height),
+        from: .zero, operation: .sourceOver, fraction: enabled ? 0.55 : 0.25,
+        respectFlipped: true, hints: nil)
+    }
+  }
+}
+
+/// Search field styled like SwiftUI `HaruSearchField` inside AppKit menus.
+final class BoardSearchField: NSView, NSTextFieldDelegate {
+  let field = NSTextField()
+  private let icon = NSImageView()
+  var placeholder: String? {
+    didSet {
+      field.placeholderString = placeholder
+      field.setAccessibilityLabel(placeholder ?? "")
+    }
+  }
+  var onChange: ((String) -> Void)?
+  var onSubmit: (() -> Void)?
+  private var focused = false
+
+  override var isFlipped: Bool { true }
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    icon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
+      .withSymbolConfiguration(.init(pointSize: 12.5, weight: .medium))
+    icon.contentTintColor = .tertiaryLabelColor
+    addSubview(icon)
+    field.isBordered = false
+    field.drawsBackground = false
+    field.focusRingType = .none
+    field.font = .systemFont(ofSize: 13)
+    field.textColor = .labelColor
+    field.delegate = self
+    field.target = self
+    field.action = #selector(submit)
+    addSubview(field)
+  }
+  required init?(coder: NSCoder) { fatalError("Programmatic board search") }
+
+  func focus() { window?.makeFirstResponder(field) }
+  override func layout() {
+    super.layout()
+    icon.frame = CGRect(x: 8, y: round((bounds.height - 14) / 2), width: 14, height: 14)
+    field.frame = CGRect(x: 28, y: round((bounds.height - 18) / 2), width: max(0, bounds.width - 36), height: 18)
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
+    NSColor(HaruColors.surfaceInput).setFill()
+    path.fill()
+    NSColor(focused ? HaruColors.focusRing(accent: Kind.tasks.tint) : HaruColors.borderSubtle).setStroke()
+    path.lineWidth = focused ? 1.25 : 1
+    path.stroke()
+  }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+  }
+  override func mouseDown(with event: NSEvent) { focus() }
+
+  func controlTextDidChange(_ obj: Notification) {
+    onChange?(field.stringValue)
+  }
+  func controlTextDidBeginEditing(_ obj: Notification) {
+    focused = true
+    needsDisplay = true
+  }
+  func controlTextDidEndEditing(_ obj: Notification) {
+    focused = false
+    needsDisplay = true
+  }
+  func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+    guard !textView.hasMarkedText() else { return false }
+    if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+      field.stringValue = ""
+      onChange?("")
+      window?.makeFirstResponder(nil)
+      return true
+    }
+    if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+      submit()
+      return true
+    }
+    return false
+  }
+  @objc private func submit() { onSubmit?() }
+}
+
+/// Haru-styled dropdown used inside AppKit settings panels. Opening it shows the
+/// same themed action panel as task property editors instead of a native `NSPopUpButton`.
+final class HaruBoardPopup: NSView {
+  var options: [String] = [] {
+    didSet { needsDisplay = true; setAccessibilityValue(accessibilitySelected) }
+  }
+  var selection = 0 {
+    didSet { needsDisplay = true; setAccessibilityValue(accessibilitySelected) }
+  }
+  var onChange: ((Int) -> Void)?
+  var tip: String? {
+    didSet { setAccessibilityLabel(tip ?? "") }
+  }
+  private var panel: BoardPanel?
+  private var tracking: NSTrackingArea?
+  private var hovered = false
+  private var accessibilitySelected: String {
+    options.indices.contains(selection) ? options[selection] : ""
+  }
+
+  override var isFlipped: Bool { true }
+  override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 26) }
+  override var acceptsFirstResponder: Bool { true }
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    setAccessibilityElement(true)
+    setAccessibilityRole(.popUpButton)
+  }
+  required init?(coder: NSCoder) { fatalError("Programmatic Haru popup") }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let tracking { removeTrackingArea(tracking) }
+    let region = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited],
+      owner: self, userInfo: nil)
+    tracking = region
+    addTrackingArea(region)
+  }
+  override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+  override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+  }
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if window != nil, newWindow == nil {
+      panel?.close()
+      panel = nil
+    }
+    super.viewWillMove(toWindow: newWindow)
+  }
+  override func becomeFirstResponder() -> Bool {
+    needsDisplay = true
+    return true
+  }
+  override func resignFirstResponder() -> Bool {
+    needsDisplay = true
+    return true
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
+    NSColor(hovered || panel != nil ? HaruColors.surfaceHover : HaruColors.surfaceInput).setFill()
+    path.fill()
+    NSColor(window?.firstResponder === self ? HaruColors.focusRing(accent: Kind.tasks.tint) : HaruColors.borderSubtle)
+      .setStroke()
+    path.lineWidth = hovered || panel != nil ? 1 : 0.75
+    path.stroke()
+
+    let chevronSize: CGFloat = 10
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineBreakMode = .byTruncatingTail
+    paragraph.alignment = .left
+    let attrs: [NSAttributedString.Key: Any] = [
+      .font: NSFont.systemFont(ofSize: 13),
+      .foregroundColor: NSColor.labelColor,
+      .paragraphStyle: paragraph,
+    ]
+    let value = accessibilitySelected
+    let height = ceil((value as NSString).size(withAttributes: attrs).height)
+    (value as NSString).draw(
+      with: CGRect(x: 9, y: round((bounds.height - height) / 2),
+        width: max(0, bounds.width - 9 - chevronSize - 16), height: height),
+      options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attrs)
+    if let raw = NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: nil),
+      let chevron = raw.withSymbolConfiguration(
+        NSImage.SymbolConfiguration(pointSize: chevronSize, weight: .semibold)
+          .applying(.init(paletteColors: [NSColor.secondaryLabelColor]))
+          .applying(.preferringMonochrome())) {
+      let size = chevron.size
+      chevron.draw(
+        in: CGRect(x: bounds.width - 9 - size.width, y: round((bounds.height - size.height) / 2),
+          width: size.width, height: size.height),
+        from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+  }
+
+  override func mouseDown(with event: NSEvent) { openPanel() }
+  override func accessibilityPerformPress() -> Bool { openPanel(); return true }
+  override func keyDown(with event: NSEvent) {
+    switch event.keyCode {
+    case 36, 49: openPanel()
+    case 125 where selection + 1 < options.count: choose(selection + 1)
+    case 126 where selection > 0: choose(selection - 1)
+    default: super.keyDown(with: event)
+    }
+  }
+  private func openPanel() {
+    if let panel {
+      panel.close()
+      self.panel = nil
+      return
+    }
+    guard window != nil, !options.isEmpty else { return }
+    let font = NSFont.systemFont(ofSize: 13)
+    let widest = options.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+    let panelWidth = min(320, max(bounds.width, ceil(widest) + 56))
+    let actions = options.enumerated().map { index, title in
+      BoardAction(title, index == selection ? "checkmark" : nil) { [weak self] in
+        self?.choose(index)
+      }
+    }
+    let host = BoardPanel(actions: actions, width: panelWidth)
+    panel = host
+    host.closed = { [weak self, weak host] in
+      if self?.panel === host { self?.panel = nil; self?.needsDisplay = true }
+    }
+    needsDisplay = true
+    host.show(from: self, rect: bounds)
+  }
+  private func choose(_ index: Int) {
+    guard options.indices.contains(index) else { return }
+    if index != selection {
+      selection = index
+      onChange?(index)
+    }
+    panel?.close()
+    panel = nil
+    needsDisplay = true
+  }
+}
+
+@MainActor final class BoardPanel: NSObject, NSPopoverDelegate {
   private let popup = NSPopover()
-  private let root = BoardFlipped()
+  private let root = BoardPanelSurface()
   private let list = NSScrollView()
   private let document = BoardFlipped()
-  private let search = NSSearchField()
+  private let search = BoardSearchField()
+  private var dateController: NSHostingController<AnyView>?
   private var actions: [BoardAction] = []
   private var history = [[BoardAction]]()
   private var dateSelected: ((Date?) -> Void)?
@@ -60,14 +417,28 @@ final class BoardButton: NSButton {
   var create: ((String) -> Void)?
   var closed: (() -> Void)?
 
+  private let inset: CGFloat = 5
+  private let rowHeight: CGFloat = 26
+  private let rowGap: CGFloat = 1
+
   init(actions: [BoardAction], width: CGFloat, search placeholder: String? = nil) {
     self.actions = actions
     self.width = width
     super.init()
+    root.wantsLayer = true
+    root.layerContentsRedrawPolicy = .onSetNeedsDisplay
+    root.needsDisplay = true
     if let placeholder {
-      search.placeholderString = placeholder
-      search.delegate = self
-      search.frame = CGRect(x: 8, y: 8, width: width - 16, height: 24)
+      search.placeholder = placeholder
+      search.onChange = { [weak self] _ in self?.rebuild() }
+      search.onSubmit = { [weak self] in
+        guard let self else { return }
+        let query = self.search.field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if self.actions.count == 1, !query.isEmpty {
+          self.close()
+          self.actions[0].run()
+        }
+      }
       root.addSubview(search)
     }
     list.drawsBackground = false
@@ -82,69 +453,44 @@ final class BoardButton: NSButton {
   init(date: Date?, apply: @escaping (Date?) -> Void) {
     dateSelected = apply
     super.init()
-    let picker = NSDatePicker()
-    picker.datePickerStyle = .clockAndCalendar
-    picker.datePickerElements = .yearMonthDay
-    picker.dateValue = date ?? .now
-    picker.drawsBackground = false
-    picker.sizeToFit()
-    width = max(266, picker.frame.width + 20)
-    picker.frame.origin = CGPoint(x: (width - picker.frame.width) / 2, y: 74)
-    picker.target = self
-    picker.action = #selector(selectDate)
-    root.addSubview(picker)
-    search.placeholderString = "Type a date…"
-    search.frame = CGRect(x: 10, y: 10, width: width - 20, height: 24)
-    search.target = self
-    search.action = #selector(parseDate)
-    search.sendsWholeSearchString = true
-    root.addSubview(search)
-    let presets = HaruDatePreset.standardTaskPresets
-    let step = (width - 20) / CGFloat(presets.count)
-    for (i, preset) in presets.enumerated() {
-      let button = BoardButton(preset.title) { [weak self] in
-        if let date = preset.resolve(.now, .current) { self?.finish(date) }
-      }
-      button.alignment = .center
-      button.frame = CGRect(x: 10 + CGFloat(i) * step, y: 40, width: step, height: 26)
-      root.addSubview(button)
-    }
-    var bottom = picker.frame.maxY + 8
-    if date != nil {
-      let clear = BoardButton("Clear date", symbol: "xmark.circle") { [weak self] in self?.finish(nil) }
-      clear.frame = CGRect(x: 10, y: bottom, width: width - 20, height: 26)
-      root.addSubview(clear)
-      bottom += 28
-    }
-    root.frame.size = CGSize(width: width, height: bottom + 6)
+    root.wantsLayer = true
+    root.layerContentsRedrawPolicy = .onSetNeedsDisplay
+    root.needsDisplay = true
+    width = HaruCalendarMetrics.popoverWidth
+    let picker = HaruDatePickerContent(
+      selectedDate: date,
+      configuration: HaruDatePickerConfiguration(
+        allowsClearing: date != nil,
+        allowsTime: false,
+        allowsNaturalLanguage: true,
+        presets: HaruDatePreset.standardTaskPresets,
+        dismissOnSelect: true
+      ),
+      onClear: date != nil ? { [weak self] in self?.finish(nil) } : nil,
+      onDismiss: { [weak self] in self?.close() },
+      onSelect: { [weak self] picked in self?.finish(picked) }
+    )
+    .background(HaruColors.surfacePopover)
+    .tint(Kind.tasks.tint)
+    .haruTooltipHost()
+    let controller = NSHostingController(rootView: AnyView(picker))
+    controller.sizingOptions = [.preferredContentSize]
+    dateController = controller
   }
 
-  @objc private func selectDate(_ sender: NSDatePicker) { finish(sender.dateValue) }
-  @objc private func parseDate() {
-    let text = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty else { return }
-    guard let result = HaruDateInputParser.parseDetailed(text, reference: .now, calendar: .current) else {
-      search.textColor = .systemRed
-      NSSound.beep()
-      return
-    }
-    finish(result.date)
-  }
   private func finish(_ date: Date?) {
     let apply = dateSelected
     close()
     apply?(date.map { Calendar.current.startOfDay(for: $0) })
   }
 
-  func controlTextDidChange(_ obj: Notification) { rebuild() }
   private func rebuild() {
     document.subviews.forEach { $0.removeFromSuperview() }
-    let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    var items = actions.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }
+    let query = search.superview == nil ? "" : search.field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    var items = query.isEmpty ? actions : actions.filter { $0.title.localizedCaseInsensitiveContains(query) }
     if let create, !query.isEmpty && !items.contains(where: { $0.title.caseInsensitiveCompare(query) == .orderedSame }) {
       items.append(BoardAction("Create “\(query)”", "plus") { create(query) })
     }
-    let start: CGFloat = search.superview == nil ? 6 : 38
     if !history.isEmpty {
       items.insert(BoardAction("Back", "chevron.left") { [weak self] in
         guard let self, let previous = self.history.popLast() else { return }
@@ -152,14 +498,20 @@ final class BoardButton: NSButton {
         self.rebuild()
       }, at: 0)
     }
-    let height = CGFloat(max(1, items.count)) * 28
-    let visible = min(height, 440)
-    root.frame.size = CGSize(width: width, height: start + visible + 6)
-    list.frame = CGRect(x: 6, y: start, width: width - 12, height: visible)
-    document.frame = CGRect(x: 0, y: 0, width: width - 12, height: height)
+    let pitch = rowHeight + rowGap
+    let contentHeight = CGFloat(max(1, items.count)) * pitch - rowGap
+    let visible = min(contentHeight, 436)
+    let searchHeight: CGFloat = search.superview == nil ? 0 : 26 + 6
+    let listY = inset + searchHeight
+    root.frame.size = CGSize(width: width, height: listY + visible + inset)
+    if search.superview != nil {
+      search.frame = CGRect(x: inset + 1, y: inset, width: width - 2 * (inset + 1), height: 26)
+    }
+    list.frame = CGRect(x: inset, y: listY, width: width - 2 * inset, height: visible)
+    document.frame = CGRect(x: 0, y: 0, width: width - 2 * inset, height: contentHeight)
     for (index, item) in items.enumerated() {
       let back = index == 0 && !history.isEmpty
-      let button = BoardButton(item.title, symbol: item.symbol) { [weak self] in
+      let button = BoardMenuItem(item.title, symbol: item.symbol, submenu: !item.children.isEmpty) { [weak self] in
         guard let self else { return }
         if back { item.run(); return }
         if !item.children.isEmpty {
@@ -176,12 +528,7 @@ final class BoardButton: NSButton {
         }
       }
       button.isEnabled = item.enabled
-      button.frame = CGRect(x: 4, y: CGFloat(index) * 28, width: width - 20, height: 26)
-      if !item.children.isEmpty {
-        let arrow = NSImageView(image: NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)!)
-        arrow.frame = CGRect(x: width - 40, y: 6, width: 12, height: 14)
-        button.addSubview(arrow)
-      }
+      button.frame = CGRect(x: 0, y: CGFloat(index) * pitch, width: document.frame.width, height: rowHeight)
       document.addSubview(button)
     }
     list.contentView.scroll(to: .zero)
@@ -190,14 +537,24 @@ final class BoardButton: NSButton {
 
   func show(from view: NSView, rect: CGRect) {
     guard view.window != nil else { return }
-    let controller = NSViewController()
-    controller.view = root
-    popup.contentViewController = controller
-    popup.contentSize = root.frame.size
+    if let dateController {
+      dateController.view.appearance = view.effectiveAppearance
+      popup.contentViewController = dateController
+      popup.contentSize = dateController.sizeThatFits(
+        in: CGSize(width: HaruCalendarMetrics.popoverWidth, height: 10_000))
+    } else {
+      let controller = NSViewController()
+      controller.view = root
+      popup.contentViewController = controller
+      popup.contentSize = root.frame.size
+    }
     popup.delegate = self
     popup.behavior = .transient
+    popup.animates = false
     popup.show(relativeTo: rect, of: view, preferredEdge: .maxY)
-    if search.superview != nil { root.window?.makeFirstResponder(search) }
+    if search.superview != nil {
+      root.window?.makeFirstResponder(search.field)
+    }
   }
   func popoverDidClose(_ notification: Notification) { close() }
   func close() {

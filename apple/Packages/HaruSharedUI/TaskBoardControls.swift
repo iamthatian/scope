@@ -114,7 +114,7 @@ struct BoardHidden {
       document.frame.size = CGSize(width: scroll.frame.width, height: CGFloat(model.columns.count) * 45)
       for (i, c) in model.columns.enumerated() {
         let item = BoardButton(c.title + "   " + String(model.counts[c.id] ?? 0), symbol: c.stage?.symbol) { model.show(c.id) }
-        item.toolTip = "Show column"
+        item.haruTip = HaruTooltipContent(title: "Show column")
         item.frame = CGRect(x: 0, y: CGFloat(i) * 45, width: document.frame.width, height: 36)
         item.wantsLayer = true
         item.layer?.cornerRadius = 8
@@ -232,8 +232,8 @@ final class BoardSettings: NSView {
   private weak var model: TaskList?
   private let modes = ["Status", "Section", "Priority", "Project", "Tag", "Milestone"]
   private let lanes = ["None", "Priority", "Project"]
-  private let grouping = NSPopUpButton()
-  private let lane = NSPopUpButton()
+  private let grouping = HaruBoardPopup(frame: .zero)
+  private let lane = HaruBoardPopup(frame: .zero)
   private let hiddenColumns = NSSwitch()
   private var checks: [NSButton] = []
   override var isFlipped: Bool { true }
@@ -248,16 +248,23 @@ final class BoardSettings: NSView {
       text.frame = NSRect(x: 12, y: y, width: 220, height: 18)
       addSubview(text)
     }
-    grouping.addItems(withTitles: modes.map { Kind.tasks.groupingDisplayName($0) })
-    lane.addItems(withTitles: lanes)
+    grouping.options = modes.map { Kind.tasks.groupingDisplayName($0) }
+    lane.options = lanes
+    grouping.tip = String(localized: "Columns")
+    grouping.onChange = { [weak self] index in
+      guard let self, self.modes.indices.contains(index) else { return }
+      self.model?.boardGrouping = self.modes[index]
+    }
+    lane.tip = String(localized: "Group cards")
+    lane.onChange = { [weak self] index in
+      guard let self, self.lanes.indices.contains(index) else { return }
+      self.model?.boardLanes = self.lanes[index]
+    }
     for (i, control) in [grouping, lane].enumerated() {
       let title = i == 0 ? "Columns" : "Group cards"
       let y = CGFloat(12 + i * 34)
       label(title, y + 4)
-      control.setAccessibilityLabel(title)
-      control.frame = NSRect(x: 98, y: y, width: 200, height: 24)
-      control.target = self
-      control.action = #selector(change)
+      control.frame = NSRect(x: 98, y: y, width: 200, height: 26)
       addSubview(control)
     }
     for y in [80, 119] {
@@ -286,8 +293,8 @@ final class BoardSettings: NSView {
 
   func configure(_ w: TaskList) {
     model = w
-    grouping.selectItem(at: modes.firstIndex(of: w.boardGrouping) ?? -1)
-    lane.selectItem(at: lanes.firstIndex(of: w.boardLanes) ?? -1)
+    grouping.selection = modes.firstIndex(of: w.boardGrouping) ?? 0
+    lane.selection = lanes.firstIndex(of: w.boardLanes) ?? 0
     hiddenColumns.state = w.boardHidden ? .on : .off
     for button in checks {
       button.state = w.boardProperties.contains(TaskPropertyKey.allCases[button.tag]) ? .on : .off
@@ -296,9 +303,7 @@ final class BoardSettings: NSView {
 
   @objc private func change(_ sender: NSControl) {
     guard let w = model else { return }
-    if sender === grouping { w.boardGrouping = modes[grouping.indexOfSelectedItem] }
-    else if sender === lane { w.boardLanes = lanes[lane.indexOfSelectedItem] }
-    else if sender === hiddenColumns { w.boardHidden = hiddenColumns.state == .on }
+    if sender === hiddenColumns { w.boardHidden = hiddenColumns.state == .on }
     else if let button = sender as? NSButton {
       let key = TaskPropertyKey.allCases[button.tag]
       if button.state == .on { w.boardProperties.insert(key) } else { w.boardProperties.remove(key) }

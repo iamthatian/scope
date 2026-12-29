@@ -39,6 +39,7 @@ struct DataSettings<Record: Entity, Sync: View>: View {
     }
     .onAppear(perform: checkKey)
     .sheet(item: $detail, onDismiss: checkKey) { page in
+      Group {
       switch page {
       case .account:
         SettingsSheet(title: "iCloud Sync") {
@@ -73,6 +74,8 @@ struct DataSettings<Record: Entity, Sync: View>: View {
           library.selected = row.id
         }.haruTooltipHost()
       }
+      }
+      .haruTooltipHost()
     }
   }
 

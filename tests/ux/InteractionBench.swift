@@ -381,7 +381,8 @@ import SwiftUI
             let desktop = window.contentView as! TaskWindowContent
             let toolbar = desktop.subviews.compactMap { $0 as? TaskToolbar }.first!
             func visibleButton(_ name: String) -> NSButton {
-              toolbar.subviews.compactMap { $0 as? NSButton }.first { !$0.isHidden && $0.toolTip == name }!
+              toolbar.subviews.compactMap { $0 as? NSButton }
+                .first { !$0.isHidden && $0.accessibilityLabel() == name }!
             }
             if check == "surfaceActions" {
               func controls() -> [NSButton] {
@@ -439,7 +440,8 @@ import SwiftUI
             for offset in [0.0, 0.6, 0.97, 0.0] {
               viewport.scroll(to: CGPoint(x: 0, y: offset * (document.bounds.height - viewport.bounds.height)))
               pump(0.12)
-              let controls = views(document).compactMap { $0 as? NSButton }.filter { $0.toolTip?.hasPrefix("Complete Task ") == true }
+              let controls = views(document).compactMap { $0 as? NSButton }
+                .filter { $0.accessibilityLabel()?.hasPrefix("Complete ") == true }
               print("scroll", offset, viewport.bounds, controls.count); fflush(stdout)
               precondition(!controls.isEmpty && controls.count < 100)
               let button = controls.first { $0.visibleRect.contains($0.bounds) && !$0.bounds.isEmpty }!
@@ -540,7 +542,8 @@ import SwiftUI
             strip.reflectScrolledClipView(strip.contentView)
             pump(0.2)
             guard let drawer = views(strip).compactMap({ $0 as? BoardHidden.Drawer }).first else { fatalError("Missing drawer") }
-            views(drawer).compactMap { $0 as? BoardButton }.first { $0.toolTip == "Show column" }!.performClick(nil)
+            views(drawer).compactMap { $0 as? BoardButton }
+              .first { $0.haruTip?.title == "Show column" }!.performClick(nil)
             pump(0.2)
             precondition(!w.hiddenBoardColumnIDs.contains(task.section ?? ""))
             print("PASS native settings, composer, grouped lanes, hide and restore")

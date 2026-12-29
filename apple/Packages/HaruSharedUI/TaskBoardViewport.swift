@@ -521,6 +521,9 @@ private final class BoardDocument: NSView {
 
   private final class Control: NSButton {
     private var symbol: NSImage?
+    private let tipID = UUID()
+    private var tip: HaruTooltipContent?
+    private var tracking: NSTrackingArea?
     init(_ name: String, target: AnyObject, action: Selector) {
       super.init(frame: .zero)
       wantsLayer = true
@@ -536,7 +539,26 @@ private final class BoardDocument: NSView {
     func configure(_ title: String, _ env: BoardStyle) {
       isEnabled = env.isEnabled
       setAccessibilityLabel(title)
-      toolTip = title
+      tip = HaruTooltipContent(title: title)
+    }
+    override func updateTrackingAreas() {
+      super.updateTrackingAreas()
+      if let tracking { removeTrackingArea(tracking) }
+      let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited],
+        owner: self, userInfo: nil)
+      addTrackingArea(area)
+      tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) {
+      guard isEnabled, let tip else { return }
+      _ = haruRequestTooltip(id: tipID, content: tip, in: bounds)
+    }
+    override func mouseExited(with event: NSEvent) {
+      haruExitTooltip(id: tipID)
+    }
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+      if window != nil, newWindow == nil { haruInvalidateTooltip(id: tipID) }
+      super.viewWillMove(toWindow: newWindow)
     }
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() { updateTaskBacking { paint() } }

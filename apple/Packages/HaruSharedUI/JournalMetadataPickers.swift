@@ -365,6 +365,7 @@
           }
         }
         .frame(maxHeight: 220)
+        .fixedSize(horizontal: false, vertical: true)
 
         let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty
@@ -925,6 +926,7 @@
           }
         }
         .frame(maxHeight: 220)
+        .fixedSize(horizontal: false, vertical: true)
 
         Divider()
 

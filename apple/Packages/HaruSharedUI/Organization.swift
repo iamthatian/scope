@@ -488,6 +488,7 @@ struct OrganizationMenu: View {
   @Binding var tags: [String]?
   @Binding var managing: GroupKind?
   @SwiftUI.State private var open = false
+  @SwiftUI.State private var popoverID = UUID().uuidString
 
   private var tagList: [CollectionRecord] { catalog.groups(.tag) }
   private var primaryList: [CollectionRecord] { catalog.groups(kind.primary) }
@@ -522,7 +523,7 @@ struct OrganizationMenu: View {
     }
     .buttonStyle(.plain)
     .haruTooltip(summaryLabel)
-    .popover(isPresented: $open, arrowEdge: .bottom) {
+    .haruAnchoredPopover(id: "organize-\(kind.rawValue)-\(popoverID)", isPresented: $open, edge: .bottom) {
       VStack(alignment: .leading, spacing: 14) {
         // Primary destination (Project / Folder / Journal)
         VStack(alignment: .leading, spacing: 6) {
@@ -544,6 +545,7 @@ struct OrganizationMenu: View {
             }
           }
           .frame(maxHeight: 150)
+          .fixedSize(horizontal: false, vertical: true)
         }
 
         Divider()
@@ -596,7 +598,7 @@ struct OrganizationMenu: View {
         }
       }
       .padding(14)
-      .frame(width: 280).haruTooltipHost()
+      .frame(width: 280)
     }
   }
 

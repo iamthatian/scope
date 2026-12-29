@@ -1200,8 +1200,23 @@ extension Formatting {
       return (selection, part)
     }
     if action.command == "table" {
-      let part = NSMutableAttributedString(string: "\n")
-      part.append(HaruTableBlock.empty(columns: 3, bodyRows: 2).attributedPayload())
+      let text = storage.string as NSString
+      let columns = 3
+      let alignment = String(repeating: "n", count: columns)
+      let cells = Array(repeating: "", count: columns).joined(separator: "\t")
+      let part = NSMutableAttributedString()
+      let atLineStart = selection.location == 0
+        || (selection.location <= text.length && text.character(at: selection.location - 1) == 10)
+      if !atLineStart { part.append(NSAttributedString(string: "\n")) }
+      let header = NSMutableAttributedString(string: cells)
+      header.addAttribute(RichRun.key("tableHeader"), value: alignment,
+        range: NSRange(location: 0, length: header.length))
+      part.append(header)
+      part.append(NSAttributedString(string: "\n"))
+      let row = NSMutableAttributedString(string: cells)
+      row.addAttribute(RichRun.key("tableRow"), value: alignment,
+        range: NSRange(location: 0, length: row.length))
+      part.append(row)
       part.append(NSAttributedString(string: "\n"))
       return (selection, part)
     }

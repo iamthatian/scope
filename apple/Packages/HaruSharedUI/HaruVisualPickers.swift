@@ -116,6 +116,7 @@ struct HaruColorPicker: View {
         }
       }
       .padding(HaruMetrics.popoverPadding + 6)
+      .frame(width: 232)
     }
   }
 }
@@ -272,6 +273,7 @@ struct HaruIconPicker: View {
             }
           }
           .frame(maxHeight: 200)
+          .fixedSize(horizontal: false, vertical: true)
         }
 
         if let onRemove, selectedID != nil {

@@ -581,8 +581,8 @@
                   }
                   .buttonStyle(.plain)
                   .haruTooltip(section)
-                  .popover(isPresented: $showSectionEditor, arrowEdge: .leading) {
-                    sectionPopover.haruTooltipHost()
+                  .haruAnchoredPopover(id: "task-section-\(row.id)", isPresented: $showSectionEditor, edge: .leading) {
+                    sectionPopover
                   }
                 }
               }
@@ -849,8 +849,8 @@
                 .frame(width: 236)
               }
             }
-            .popover(isPresented: $showSectionEditor, arrowEdge: .leading) {
-              sectionPopover.haruTooltipHost()
+            .haruAnchoredPopover(id: "task-section-primary-\(row.id)", isPresented: $showSectionEditor, edge: .leading) {
+              sectionPopover
             }
             #if os(iOS)
               if row.placeAlert == nil {
@@ -1925,7 +1925,7 @@
           }
           .buttonStyle(.plain)
           .haruTooltip(String(localized: "Adjust focus duration"))
-          .popover(isPresented: $editingDuration, arrowEdge: .bottom) {
+          .haruAnchoredPopover(id: "task-focus-duration", isPresented: $editingDuration, edge: .bottom) {
             VStack(alignment: .leading, spacing: 10) {
               HaruNumberField(
                 title: "Focus duration", value: Double(length), range: 1...120,
@@ -1943,7 +1943,7 @@
                 }
               }
             }
-            .padding(12).haruTooltipHost()
+            .padding(12)
           }
         }
 

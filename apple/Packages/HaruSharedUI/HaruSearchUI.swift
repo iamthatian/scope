@@ -544,7 +544,7 @@ import SwiftUI
     let textField = HaruSearchNSTextField()
     private let iconView = NSImageView()
     private let countLabel = NSTextField(labelWithString: "")
-    private let closeButton = NSButton()
+    private let closeButton = HaruTooltipNSButton(frame: .zero)
     private var isFieldFocused = false
     var accentColor: NSColor = .controlAccentColor {
       didSet { updateBorder() }
@@ -595,7 +595,7 @@ import SwiftUI
       closeButton.contentTintColor = .tertiaryLabelColor
       closeButton.target = self
       closeButton.action = #selector(handleClose)
-      closeButton.toolTip = "Close Find"
+      closeButton.haruTip = HaruTooltipContent(title: String(localized: "Close Find"))
       closeButton.setAccessibilityLabel("Close Find")
       addSubview(closeButton)
 

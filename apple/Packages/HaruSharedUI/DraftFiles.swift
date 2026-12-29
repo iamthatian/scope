@@ -151,7 +151,7 @@ struct DraftWritingView: View {
         }
       } catch { w.error = error.localizedDescription }
     }
-    .sheet(isPresented: $owner.drawing) { PencilSheet { owner.view.attach?($0, "Sketch.png") } }
+    .sheet(isPresented: $owner.drawing) { PencilSheet { owner.view.attach?($0, "Sketch.png") }.haruTooltipHost() }
     .attachmentPresenter(owner.presenter, library: w, rowID: editor.stagingID)
   }
 }

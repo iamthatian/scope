@@ -28,6 +28,16 @@
     "%@" : {
 
     },
+    "%@ – %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ – %2$@"
+          }
+        }
+      }
+    },
     "%@ · %lldm" : {
       "localizations" : {
         "en" : {
@@ -3861,9 +3871,6 @@
     "Edit section" : {
 
     },
-    "Edit task title" : {
-
-    },
     "Edit…" : {
 
     },
@@ -4767,6 +4774,9 @@
     "Indent" : {
 
     },
+    "Independent session" : {
+
+    },
     "Indexed text" : {
 
     },
@@ -5045,6 +5055,9 @@
 
     },
     "Mark as" : {
+
+    },
+    "Mark task as waiting" : {
 
     },
     "Markdown" : {
@@ -5533,6 +5546,9 @@
 
     },
     "No property changes recorded." : {
+
+    },
+    "No recorded focus sessions" : {
 
     },
     "No results" : {
@@ -7704,6 +7720,9 @@
     "Session history" : {
 
     },
+    "Sessions" : {
+
+    },
     "Set alternate passphrase" : {
 
     },
@@ -9476,6 +9495,9 @@
 
     },
     "Voice Memo" : {
+
+    },
+    "Waiting" : {
 
     },
     "Warning" : {

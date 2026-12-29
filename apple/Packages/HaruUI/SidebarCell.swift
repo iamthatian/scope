@@ -323,11 +323,9 @@ import SwiftUI
       tip = HaruTooltipContent.command(.newTask, titleOverride: text).resolved(using: commands)
     }
     #endif
-    if haruRequestTooltip(id: tipID, content: tip, in: control.frame, coordinator: environment.haruTooltipCoordinator) {
-      return
-    }
+    _ = haruRequestTooltip(id: tipID, content: tip, in: control.frame,
+      coordinator: environment.haruTooltipCoordinator)
     #endif
-    toolTip = text
   }
   private func hideTip() {
     guard hint != nil else { return }
@@ -335,7 +333,6 @@ import SwiftUI
     haruExitTooltip(id: tipID, coordinator: environment.haruTooltipCoordinator)
     #endif
     hint = nil
-    if toolTip != nil { toolTip = nil }
   }
   private func clearHover() {
     hideTip()

@@ -265,6 +265,7 @@ struct HaruSelectionList<ID: Hashable, Footer: View>: View {
             }
           }
           .frame(maxHeight: maxHeight)
+          .fixedSize(horizontal: false, vertical: true)
           .onChange(of: state.highlightedID) { _, newID in
             if state.source == .keyboard, let newID {
               proxy.scrollTo(newID, anchor: .center)
@@ -374,7 +375,7 @@ struct HaruSelect<ID: Hashable>: View {
         },
         onDismiss: { isPresented = false }
       )
-      .frame(minWidth: popoverWidth, idealWidth: popoverWidth)
+      .frame(width: popoverWidth)
     }
   }
 }
@@ -493,7 +494,7 @@ struct HaruMultiSelect<ID: Hashable>: View {
           .padding(.top, 2)
         }
       }
-      .frame(minWidth: popoverWidth, idealWidth: popoverWidth)
+      .frame(width: popoverWidth)
     }
   }
 }

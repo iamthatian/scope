@@ -503,6 +503,8 @@ final class HaruTableAttachmentViewProvider: NSTextAttachmentViewProvider {
 private final class HaruTableRailButton: NSButton {
   private var hovering = false
   private var area: NSTrackingArea?
+  private let tipID = UUID()
+  var haruTip: HaruTooltipContent?
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -531,12 +533,22 @@ private final class HaruTableRailButton: NSButton {
     super.mouseEntered(with: event)
     hovering = true
     updateChrome()
+    if let haruTip { _ = haruRequestTooltip(id: tipID, content: haruTip, in: bounds) }
   }
 
   override func mouseExited(with event: NSEvent) {
     super.mouseExited(with: event)
     hovering = false
     updateChrome()
+    haruExitTooltip(id: tipID)
+  }
+
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if window != nil, newWindow == nil {
+      hovering = false
+      haruInvalidateTooltip(id: tipID)
+    }
+    super.viewWillMove(toWindow: newWindow)
   }
 
   func updateChrome() {
@@ -745,7 +757,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     func styleRail(_ btn: HaruTableRailButton, symbol: String, tooltip: String, action: Selector) {
       btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)?
         .withSymbolConfiguration(.init(pointSize: 10.5, weight: .medium))
-      btn.toolTip = tooltip
+      btn.haruTip = HaruTooltipContent(title: tooltip)
       btn.target = self
       btn.action = action
       btn.isHidden = true

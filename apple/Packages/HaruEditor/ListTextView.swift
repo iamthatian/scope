@@ -274,17 +274,18 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     let ns = storage.string as NSString
 
     // If caret is at the start of an empty line (or after a newline right after a block),
-    // start with clean body attributes unless explicitly inside an active code block line.
+    // inherit code attributes only when the line just ended or the empty line itself
+    // belongs to a fenced code block. After a closing fence is replaced with a plain
+    // newline the attribute is gone, so the next line returns to body attributes.
     let lineRange = ns.lineRange(for: NSRange(location: min(loc, max(0, storage.length - 1)), length: 0))
     let lineContentLen = lineRange.length > 0 && ns.character(at: NSMaxRange(lineRange) - 1) == 10
       ? lineRange.length - 1 : lineRange.length
     let onTrailingNewline = loc == storage.length && loc > 0 && ns.character(at: loc - 1) == 10
 
     if onTrailingNewline || (lineContentLen == 0 && sel.length == 0) {
-      // Only stay in fence if the empty line itself explicitly carries `fence`.
-      if !onTrailingNewline, loc < storage.length,
-        let lang = storage.attribute(RichRun.key("fence"), at: loc, effectiveRange: nil) as? String,
-        storage.attribute(RichRun.key("payload"), at: loc, effectiveRange: nil) == nil
+      let probe = onTrailingNewline ? max(0, loc - 1) : min(loc, storage.length - 1)
+      if let lang = storage.attribute(RichRun.key("fence"), at: probe, effectiveRange: nil) as? String,
+        storage.attribute(RichRun.key("payload"), at: probe, effectiveRange: nil) == nil
       {
         var codeTyping = clean
         codeTyping[RichRun.key("fence")] = lang

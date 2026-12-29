@@ -10,8 +10,8 @@ struct FocusControl: View {
     .buttonStyle(.plain)
     .accessibilityLabel("Focus")
     .haruTooltip("Focus")
-    .popover(isPresented: $w.focusPresented) {
-      TaskFocusView(w: w).frame(width: 320, height: 410).haruTooltipHost()
+    .haruAnchoredPopover(id: "task-focus-panel", isPresented: $w.focusPresented) {
+      TaskFocusView(w: w).frame(width: 320, height: 410)
     }
   }
 }

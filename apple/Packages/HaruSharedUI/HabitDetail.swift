@@ -93,10 +93,10 @@ struct HabitPhonePage: View {
           HabitInspector(w: w, record: record).navigationTitle("Properties")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { w.habitPropertiesPresented = false } }
-        }.presentationDetents([.medium, .large]).haruPresentationScope()
+        }.presentationDetents([.medium, .large]).haruPresentationScope().haruTooltipHost()
       }
+    }
   }
-}
 #endif
 
 struct HabitDetail: View {

@@ -38,7 +38,7 @@ final class PaletteResultCell: NSView {
     contrast = environment.colorSchemeContrast == .increased
     rtl = environment.layoutDirection == .rightToLeft
     tips = environment.haruTooltipCoordinator
-    toolTip = tips == nil ? item?.tooltip.nativeHelp : nil
+    toolTip = nil
     region.isHidden = item == nil
     setAccessibilityElement(item != nil || heading != nil)
     setAccessibilityRole(item == nil ? .staticText : .button)
@@ -56,13 +56,14 @@ final class PaletteResultCell: NSView {
     if window !== newWindow { cancelTip(); pressed = nil }
     super.viewWillMove(toWindow: newWindow)
   }
-  private func cancelTip() { tips?.invalidateTrigger(id: token) }
+  private func cancelTip() { haruInvalidateTooltip(id: token, coordinator: tips) }
   private func pointer(_ inside: Bool) {
-    guard inside, let item, let root = window?.contentView else { tips?.pointerExited(id: token); return }
+    guard inside, let item else {
+      haruExitTooltip(id: token, coordinator: tips)
+      return
+    }
     hover?(item.id)
-    var rect = convert(targetRect, to: root)
-    if !root.isFlipped { rect.origin.y = root.bounds.maxY - rect.maxY }
-    tips?.request(id: token, content: item.tooltip, anchorRect: rect)
+    _ = haruRequestTooltip(id: token, content: item.tooltip, in: targetRect, coordinator: tips)
   }
   override func mouseDown(with event: NSEvent) {
     pressed = targetRect.contains(convert(event.locationInWindow, from: nil)) ? item?.id : nil

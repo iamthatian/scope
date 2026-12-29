@@ -11,7 +11,7 @@ src=${1:-apple}
   echo 'struct DragSessionCoordinator { static let shared = Self(); let proposal = Proposal.none }'
   cat tests/ux/InteractionStability.swift
   echo 'extension TableFixture {'
-  sed -n '/^    private struct Anchor {/,/^    private func moveSingleRow(/{ /private func moveSingleRow(/!p; }' "$src/Apps/Tasks/TaskListTable.swift"
+  sed -n '/^    private struct Anchor {/,/^    private func insertTasks(/{ /private func insertTasks(/!p; }' "$src/Apps/Tasks/TaskListTable.swift"
   echo '}'
 } > "$work/Fixture.swift"
 flags=(-O -parse-as-library)
