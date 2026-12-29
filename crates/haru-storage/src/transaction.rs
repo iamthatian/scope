@@ -339,9 +339,14 @@ impl Store {
         if !tasks && matches!(request["command"].as_str(), Some("trackHabit" | "resumeTask")) {
             return self.switch_tracking(request, generation);
         }
+        let detach_children = tasks && request["command"] == "trashDetachingChildren";
         let complete_all = tasks && request["command"] == "completeAll";
         let mut normalized;
-        let request = if complete_all {
+        let request = if detach_children {
+            normalized = request.clone();
+            normalized["command"] = "trash".into();
+            &normalized
+        } else if complete_all {
             normalized = request.clone();
             normalized["command"] = if request["value"]["category"] == "done" {
                 "stage"
@@ -554,6 +559,35 @@ impl Store {
             }
             inverse.push(undo);
             rows.push(row);
+        }
+        if detach_children {
+            let target_ids: std::collections::HashSet<String> = rows
+                .iter()
+                .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                .collect();
+            for existing in self.rows()? {
+                if existing.get("kind").is_some()
+                    || existing["trashed"] == true
+                    || existing["parentID"]
+                        .as_str()
+                        .is_none_or(|p| !target_ids.contains(p))
+                    || rows.iter().any(|r| r["id"] == existing["id"])
+                {
+                    continue;
+                }
+                let mut detached = existing.clone();
+                detached["parentID"] = Value::Null;
+                haru_model::workflow::record(&existing, &mut detached, now);
+                let rev = detached["revision"]
+                    .as_i64()
+                    .ok_or("Invalid revision")?
+                    .checked_add(1)
+                    .ok_or("Invalid revision")?;
+                detached["modified"] = now.into();
+                detached["revision"] = rev.into();
+                inverse.push(reversal(&existing, &detached)?);
+                rows.push(detached);
+            }
         }
         if complete_all {
             self.complete_steps(&rows.clone(), &mut rows, &mut inverse, now)?;
@@ -2067,5 +2101,75 @@ mod task_move_tests {
         assert_eq!(store.get("p").unwrap()["parentID"], json!("dest"));
         // Child stays under p rather than being flattened into dest.
         assert_eq!(store.get("c").unwrap()["parentID"], json!("p"));
+    }
+
+    #[test]
+    fn trash_detaching_children_is_one_transaction_and_undo() {
+        let mut store = temp_store("trash_detach");
+        seed_task(&mut store, "parent", "Parent", None, 0);
+        seed_task(&mut store, "child", "Child", Some("parent"), 0);
+        seed_task(&mut store, "grandchild", "Grandchild", Some("child"), 0);
+        seed_task(&mut store, "other", "Other", None, 1);
+
+        let token = store
+            .change_selection(
+                &json!({
+                    "command": "trashDetachingChildren",
+                    "now": 200.0,
+                    "targets": [{"id": "parent", "revision": 1}]
+                }),
+                true,
+            )
+            .unwrap();
+        let parent = store.get("parent").unwrap();
+        let child = store.get("child").unwrap();
+        assert_eq!(parent["trashed"], true);
+        assert_eq!(parent["deletedAt"], json!(200.0));
+        assert!(child["parentID"].is_null());
+        assert_eq!(child["revision"], json!(2));
+        assert_eq!(store.get("grandchild").unwrap()["parentID"], json!("child"));
+        assert_eq!(store.get("other").unwrap()["revision"], json!(1));
+
+        let (_redo, _) = store.reverse_stack(&token, 210.0, vec![]).unwrap();
+        assert_eq!(store.get("parent").unwrap()["trashed"], false);
+        assert_eq!(store.get("child").unwrap()["parentID"], json!("parent"));
+    }
+
+    #[test]
+    fn pin_and_subscription_batches_share_one_undo() {
+        let mut store = temp_store("batch_flags");
+        for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+            seed_task(&mut store, id, id, None, i as u64);
+        }
+        let targets = |store: &Store| {
+            json!(["a", "b", "c"].map(|id| json!({"id": id, "revision": store.get(id).unwrap()["revision"]})))
+        };
+
+        let pin = store
+            .change_selection(
+                &json!({"command": "pin", "now": 200.0, "targets": targets(&store)}),
+                true,
+            )
+            .unwrap();
+        assert!(["a", "b", "c"].iter().all(|id| store.get(id).unwrap()["pinned"] == true));
+        let (_redo, _) = store.reverse_stack(&pin, 210.0, vec![]).unwrap();
+        assert!(["a", "b", "c"].iter().all(|id| store.get(id).unwrap()["pinned"] == false));
+
+        let unsubscribe = store
+            .change_selection(
+                &json!({"command": "unsubscribe", "now": 220.0, "targets": targets(&store)}),
+                true,
+            )
+            .unwrap();
+        assert!(["a", "b", "c"].iter().all(|id| store.get(id).unwrap()["subscribed"] == false));
+        store.reverse_stack(&unsubscribe, 230.0, vec![]).unwrap();
+        assert!(["a", "b", "c"].iter().all(|id| store.get(id).unwrap()["subscribed"].is_null()));
+        store
+            .change_selection(
+                &json!({"command": "subscribe", "now": 240.0, "targets": targets(&store)}),
+                true,
+            )
+            .unwrap();
+        assert!(["a", "b", "c"].iter().all(|id| store.get(id).unwrap()["subscribed"].is_null()));
     }
 }

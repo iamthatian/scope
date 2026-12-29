@@ -181,7 +181,7 @@ extension Storage {
     let completed: Date?
     let pinned, trashed: Bool
     let collectionID, parentID: String?
-    let reminder, canceled: Date?
+    let reminder, canceled, deletedAt: Date?
     let alertMinutes: [Int]?
     let snoozedUntil: Date?
     let placeAlert:PlaceAlert?
@@ -231,7 +231,7 @@ extension Storage {
             id: $0.id, planned: $0.planned, start: $0.start, date: $0.date,
             completed: $0.completed, pinned: $0.pinned, trashed: $0.trashed,
             collectionID: $0.collectionID, parentID: $0.parentID, reminder: $0.reminder,
-            canceled: $0.canceled, alertMinutes: $0.alertMinutes, snoozedUntil: $0.snoozedUntil, placeAlert:$0.placeAlert, dependencies: $0.dependencies, waiting: $0.waiting,
+            canceled: $0.canceled, deletedAt: $0.deletedAt, alertMinutes: $0.alertMinutes, snoozedUntil: $0.snoozedUntil, placeAlert:$0.placeAlert, dependencies: $0.dependencies, waiting: $0.waiting,
             someday: $0.someday, subscribed: $0.subscribed, todayRank: $0.todayRank, listRank: $0.listRank, position: $0.position,status:$0.status,milestoneID:$0.milestoneID,tagIDs:$0.tagIDs,priority:$0.priority,duration:$0.duration,effort:$0.effort,recurrence:$0.recurrence,modified:$0.modified)
         }
       let encoder = JSONEncoder()

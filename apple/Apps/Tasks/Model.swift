@@ -175,21 +175,12 @@ enum Scope: String, CaseIterable {
   }
 
   private func unfinishedSubtasks(of rows: [Todo]) -> Set<UUID> {
-    let roots = Set(rows.filter { $0.completed == nil }.map { $0.id.uuidString })
+    let roots = Set(rows.filter { $0.completed == nil }.map(\.id))
     guard !roots.isEmpty else { return [] }
-    let children = Dictionary(grouping: items.filter {
-      !$0.trashed && $0.canceled == nil && $0.parentID != nil
-    }, by: { $0.parentID ?? "" })
-    var pending = Array(roots)
-    var seen = roots
-    var unfinished = Set<UUID>()
-    while let parent = pending.popLast() {
-      for child in children[parent] ?? [] where seen.insert(child.id.uuidString).inserted {
-        if child.completed == nil { unfinished.insert(child.id) }
-        pending.append(child.id.uuidString)
-      }
-    }
-    return unfinished
+    return Set(
+      descendants(of: Array(roots), include: { $0.canceled == nil })
+        .lazy.filter { $0.completed == nil }.map(\.id)
+    )
   }
 
   func confirmCompletion(_ rows: [Todo], resolve: @escaping ([Todo], Bool) -> Void) -> Bool {
@@ -226,22 +217,9 @@ enum Scope: String, CaseIterable {
   }
 
   private func activeDescendants(of rows: [Todo]) -> [Todo] {
-    let roots = Set(rows.filter { !$0.trashed }.map { $0.id.uuidString })
+    let roots = rows.filter { !$0.trashed }.map(\.id)
     guard !roots.isEmpty else { return [] }
-    let children = Dictionary(
-      grouping: items.filter { !$0.trashed && $0.parentID != nil },
-      by: { $0.parentID ?? "" }
-    )
-    var pending = Array(roots)
-    var seen = roots
-    var result: [Todo] = []
-    while let parent = pending.popLast() {
-      for child in children[parent] ?? [] where seen.insert(child.id.uuidString).inserted {
-        result.append(child)
-        pending.append(child.id.uuidString)
-      }
-    }
-    return result
+    return descendants(of: roots)
   }
 
   private func confirmTrashWithSubtasks(
@@ -1591,6 +1569,7 @@ enum Scope: String, CaseIterable {
   private(set) var plan = Storage.TaskPlan() { didSet { invalidateRows() } }
   private var sectionCache: (calendar: Calendar, day: Date, sections: [TaskSection])?
   private(set) var rowsRevision: UInt64 = 0
+  private var hierarchyCache: (revision: UInt64, children: [String: [Todo]])?
   var boardWork: BoardWork?
   var boardCache: (grouping: String, hidden: Bool, filter: SearchFilter, value: BoardProjection)?
   private var matrixCache: (day: Date, rows: [[Todo]])?
@@ -1700,6 +1679,7 @@ enum Scope: String, CaseIterable {
   override func invalidateRows() {
     connectionLookup = nil
     preparedOrder = nil
+    hierarchyCache = nil
     rowsRevision &+= 1
     if projectCache?.revision != catalogRevision { projectCache = nil }
     if propertyRecords?.revision != libraryRevision { propertyRecords = nil }
@@ -1914,18 +1894,36 @@ enum Scope: String, CaseIterable {
   }
 
   func descendantIDs(of roots: [UUID]) -> [UUID] {
+    descendants(of: roots).map(\.id)
+  }
+
+  private var childrenByParent: [String: [Todo]] {
+    let revision = rowsRevision
+    if let hierarchyCache, hierarchyCache.revision == revision {
+      return hierarchyCache.children
+    }
+    var children = [String: [Todo]]()
+    for row in items where !row.trashed {
+      if let parent = row.parentID {
+        children[parent, default: []].append(row)
+      }
+    }
+    hierarchyCache = (revision, children)
+    return children
+  }
+
+  private func descendants(
+    of roots: [UUID], include: (Todo) -> Bool = { _ in true }
+  ) -> [Todo] {
     guard !roots.isEmpty else { return [] }
-    let byParent = Dictionary(
-      grouping: items.filter { !$0.trashed && $0.parentID != nil },
-      by: { $0.parentID ?? "" }
-    )
-    var result = [UUID]()
+    let children = childrenByParent
     var seen = Set(roots)
     var stack = roots.map(\.uuidString)
-    while let parentKey = stack.popLast() {
-      guard let children = byParent[parentKey] else { continue }
-      for child in children where seen.insert(child.id).inserted {
-        result.append(child.id)
+    var result = [Todo]()
+    while let parent = stack.popLast() {
+      guard let next = children[parent] else { continue }
+      for child in next where include(child) && seen.insert(child.id).inserted {
+        result.append(child)
         stack.append(child.id.uuidString)
       }
     }
@@ -2778,20 +2776,12 @@ enum Scope: String, CaseIterable {
             self.selected = nil
           }
         }
-      } else {
-        let rootStrings = Set(current.map { $0.id.uuidString })
-        let directChildren = self.items.filter { !$0.trashed && $0.parentID.map(rootStrings.contains) == true }
-        if !directChildren.isEmpty {
-          _ = self.change(directChildren, "parent", nil, confirmed: true)
-        }
-        let refreshed = current.compactMap { self.item($0.id) }.filter { !$0.trashed }
-        if !refreshed.isEmpty, self.change(refreshed, "trash", confirmed: true) {
-          if let sel = self.selected, rootIDs.contains(sel) { self.selected = nil }
-        }
+      } else if self.change(current, "trashDetachingChildren", confirmed: true) {
+        if let sel = self.selected, rootIDs.contains(sel) { self.selected = nil }
       }
     }) { return false }
     func didChange() {
-      if command == "trash" {
+      if command == "trash" || command == "trashDetachingChildren" {
         let message = rows.count == 1 ? "Task moved to Trash" : "\(rows.count) tasks moved to Trash"
         showTrashNotice(message)
       }
@@ -3029,20 +3019,14 @@ enum Scope: String, CaseIterable {
     copyToPasteboard(rows.map { $0.id.uuidString }.joined(separator: "\n"))
   }
   func togglePinned(_ rows: [Todo]) {
+    guard !rows.isEmpty else { return }
     let targetValue = !rows.allSatisfy(\.pinned)
-    for row in rows {
-      guard var updated = item(row.id) else { continue }
-      updated.pinned = targetValue
-      save(updated)
-    }
+    change(rows, targetValue ? "pin" : "unpin")
   }
   func toggleSubscribed(_ rows: [Todo]) {
+    guard !rows.isEmpty else { return }
     let targetValue = !rows.allSatisfy(\.isSubscribed)
-    for row in rows {
-      guard var updated = item(row.id) else { continue }
-      updated.subscribed = targetValue ? nil : false
-      save(updated)
-    }
+    change(rows, targetValue ? "subscribe" : "unsubscribe")
   }
   @discardableResult func addComment(_ rawBody: String, to row: Todo, files: [String: Data] = [:], media: DraftMedia? = nil) -> Bool {
     let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)

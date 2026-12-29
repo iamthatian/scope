@@ -1139,6 +1139,40 @@ import SwiftUI
     }, "Inline subtask persisted under parent")
     w.inlineSubtaskParentID = nil
 
+    // Batch flags share the task command transaction; trashing a parent
+    // detaches direct children in the same commit and undo entry.
+    let batchParent = Todo(title: "Batch Parent", revision: 1)
+    let batchChild = Todo(title: "Batch Child", parentID: batchParent.id.uuidString, revision: 1)
+    let batchGrandchild = Todo(title: "Batch Grandchild", parentID: batchChild.id.uuidString, revision: 1)
+    _ = try! TaskAccess.create([batchParent, batchChild, batchGrandchild])
+    w.reload()
+    func currentBatchRows() -> [Todo] {
+      [batchParent, batchChild].compactMap { w.item($0.id) }
+    }
+    w.togglePinned(currentBatchRows())
+    precondition(w.item(batchParent.id)?.pinned == true && w.item(batchChild.id)?.pinned == true,
+      "Favorite applies one batch to every selected task")
+    w.togglePinned(currentBatchRows())
+    precondition(w.item(batchParent.id)?.pinned == false && w.item(batchChild.id)?.pinned == false,
+      "Favorites toggle off in one batch")
+    w.toggleSubscribed(currentBatchRows())
+    precondition(w.item(batchParent.id)?.isSubscribed == false && w.item(batchChild.id)?.isSubscribed == false,
+      "Subscription changes for the whole batch")
+    w.toggleSubscribed(currentBatchRows())
+    precondition(w.item(batchParent.id)?.isSubscribed == true && w.item(batchChild.id)?.isSubscribed == true,
+      "Subscription restores for the whole batch")
+    precondition(w.descendantIDs(of: [batchParent.id]) == [batchChild.id, batchGrandchild.id],
+      "Hierarchy traversal uses one shared child index")
+    precondition(w.change([w.item(batchParent.id)!], "trashDetachingChildren", confirmed: true),
+      "Parent trash with children commits")
+    precondition(w.item(batchParent.id)?.trashed == true && w.item(batchChild.id)?.parentID == nil
+      && w.item(batchGrandchild.id)?.parentID == batchChild.id.uuidString,
+      "Trashing parent detaches direct children and keeps grandchildren attached")
+    w.reverseChange()
+    precondition(w.item(batchParent.id)?.trashed == false
+      && w.item(batchChild.id)?.parentID == batchParent.id.uuidString,
+      "One undo restores parent and detached child")
+
     print("PASS subtask hierarchy metrics, guides, selection, keyboard, flat views, inline creation, and drop alignment")
   }
 

@@ -350,6 +350,35 @@ fn habit_conversion_preserves_task_and_checks_revisions() {
 }
 
 #[test]
+fn cached_schedule_matches_full_row_schedule_for_muted_tasks() {
+    let mut db = Store::open(":memory:", Domain::Tasks).unwrap();
+    db.create_tasks(&[
+        json!({"id":ID,"revision":1,"modified":0,"body":"","title":"Muted","project":"",
+            "trashed":false,"pinned":false,"reminder":300,"alertMinutes":[5],
+            "snoozedUntil":320,"subscribed":false,
+            "placeAlert":{"latitude":37.5,"longitude":127.0,"leaving":false,"radius":200}}),
+        json!({"id":"old","revision":1,"modified":100,"body":"","title":"Old","project":"",
+            "trashed":true,"deletedAt":50}),
+        json!({"id":"new","revision":1,"modified":10,"body":"","title":"New","project":"",
+            "trashed":true,"deletedAt":90}),
+    ])
+    .unwrap();
+    let generation = db.version().unwrap();
+    for query in [
+        json!({"scope":"All","dayEnd":800}),
+        json!({"scope":"Trash","dayEnd":800}),
+    ] {
+        let cached = db.local_schedule(generation, &query).unwrap();
+        let mut full = query.clone();
+        full["rows"] = json!(db.rows().unwrap());
+        let direct = haru_model::tasks::plan(&full).unwrap();
+        for key in ["order", "alerts", "reminders", "places", "matrix"] {
+            assert_eq!(cached["rows"][0][key], direct[key], "{key} diverged");
+        }
+    }
+}
+
+#[test]
 fn board_worker_reads_only_the_requested_library_generation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tasks.sqlite");

@@ -138,9 +138,14 @@ pub enum TaskChangeKind {
     Cancel,
     Restore,
     Trash,
+    TrashDetachingChildren,
     Project,
     Repeat,
     Move,
+    Pin,
+    Unpin,
+    Subscribe,
+    Unsubscribe,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -485,7 +490,7 @@ impl Command {
                 ..
             })
             | Self::TaskChange(TaskChange {
-                command: TaskChangeKind::Trash,
+                command: TaskChangeKind::Trash | TaskChangeKind::TrashDetachingChildren,
                 ..
             }) => Access::Destructive,
             _ => self.spec().access,

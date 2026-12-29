@@ -225,7 +225,10 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
         }
         Command::TaskChange(_) => {
             let token = store.change_selection(v, true)?;
-            if matches!(v["command"].as_str(), Some("trash" | "restore")) {
+            if matches!(
+                v["command"].as_str(),
+                Some("trash" | "trashDetachingChildren" | "restore")
+            ) {
                 refresh(store);
             }
             Ok(json!({"name":token}))
