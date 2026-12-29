@@ -18,9 +18,22 @@ import AppKit
     // The card is the drag anchor. Keep the original slot even during a reorder preview.
     MacDragController.shared.register(.init(view: view, direct: true, isEnabled: { true },
       payload: { task.referenceText },
-      nativePreview: { boardPreview(task) },
-      onBegin: { DragSessionCoordinator.shared.beginTaskDrag(ids: [task.id]) },
+      nativePreview: { [weak view] in
+        guard let view else { return boardPreview(task) }
+        return cardPreview(view, task: task)
+      },
+      sourceView: { [weak view] in view },
+      onBegin: { DragSessionCoordinator.shared.beginTaskDrag(ids: [task.id], sourceKind: .boardCard) },
       onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) }), for: view)
+  }
+
+  private func cardPreview(_ view: Face, task: Todo) -> NSImage {
+    NativeDragPreview.snapshot(
+      of: view,
+      padding: 10,
+      cornerRadius: 10,
+      surface: boardColor(HaruColors.surfaceBase).withAlphaComponent(0.95)
+    ) ?? boardPreview(task)
   }
 
   // A single flipped view draws the card. The same frames feed drawing,
@@ -231,7 +244,7 @@ import AppKit
         captionImage?.draw(in: rect)
       }
       for b in buttons where dirtyRect.intersects(b.frame) {
-        if b === buttons[1], identifierLabel != nil || parentLabel != nil || badges != nil {
+        if b === buttons[hasPriority ? 2 : 1], identifierLabel != nil || parentLabel != nil || badges != nil {
           let x = titleFrame.minX
           func line(_ text: NSAttributedString?, _ y: CGFloat) {
             text?.draw(with: CGRect(x: x, y: y, width: titleFrame.width, height: 13),
@@ -256,6 +269,7 @@ import AppKit
     override var isFlipped: Bool { true }
     private var buttons: [Trigger] = []
     private var trash = false
+    private var hasPriority = false
     private var rtl = false
     private var identifierLabel: NSAttributedString?
     private var parentLabel: NSAttributedString?
@@ -324,17 +338,38 @@ import AppKit
       let closed = row.completed != nil || row.canceled != nil
       rtl = environment.rtl
       trash = row.trashed
+      hasPriority = !trash && fields.properties.contains(.priority)
       identifierLabel = fields.identifier
       parentLabel = fields.parent
       badges = fields.badges
+      if hasPriority {
+        let glyph = fields.priorityGlyph
+        let priority = trigger("Priority: \(glyph.title)", glyph.title, action: {})
+        priority.setAccessibilityLabel("Priority: \(glyph.title)")
+        priority.symbol = TaskGlyphImages.priority(glyph, size: 14, scale: scale)
+        priority.fraction = environment.isEnabled ? 1 : 0.35
+        priority.enabled = environment.isEnabled
+        priority.key = TaskLinePriority.priority
+        priority.active = face.editing == TaskLinePriority.priority
+        priority.desiredWidth = 24
+        priority.activate = { [weak priority, edit = face.edit] in
+          if let priority { edit(.priority, priority.frame) }
+        }
+      }
       let check = trigger(closed ? "Reopen" : "Complete", action: face.toggle)
       check.setAccessibilityLabel((closed ? String(localized: "Reopen ") : String(localized: "Complete ")) + row.name)
-      check.symbol = image(row.canceled != nil ? "xmark.circle" : closed ? "checkmark.circle.fill" : "circle",
-        size: 16, tint: closed ? boardColor(Kind.tasks.tint) : .secondaryLabelColor)
+      let lifecycle = fields.lifecycleGlyph
+      let lifecycleTint: NSColor = switch lifecycle {
+      case .completed: boardColor(Kind.tasks.tint)
+      case .canceled: .secondaryLabelColor
+      case .checkbox: .secondaryLabelColor
+      case .workflow(let stage): boardColor(stage.tint)
+      }
+      check.symbol = image(lifecycle.symbol, size: 16, tint: lifecycleTint)
       check.enabled = !trash && environment.isEnabled
       let title = trigger(row.name, action: face.open)
       title.setAccessibilityValue([identifierLabel?.string, parentLabel?.string, badges?.string].compactMap { $0 }.joined(separator: ", "))
-      check.fraction = closed ? 1 : NSColor.secondaryLabelColor.alphaComponent
+      check.fraction = closed || lifecycle.isWorkflow ? 1 : NSColor.secondaryLabelColor.alphaComponent
       var attrs: [NSAttributedString.Key: Any] = [.font: Self.heading,
         .foregroundColor: closed || row.title.isEmpty ? NSColor.secondaryLabelColor : NSColor.labelColor]
       if closed {
@@ -415,21 +450,26 @@ import AppKit
     func measure(_ width: CGFloat) -> CGSize {
       if let measured, measured.width == width { return measured }
       frames.removeAll(keepingCapacity: true)
-      let check = max(18, buttons[0].symbol?.alignmentRect.width ?? 0)
-      let titleX = trash ? 11 : 11 + check + 8
+      let priorityLead: CGFloat = hasPriority ? 24 : 0
+      let checkIndex = hasPriority ? 1 : 0
+      let titleIndex = checkIndex + 1
+      let check = max(18, buttons[checkIndex].symbol?.alignmentRect.width ?? 0)
+      let titleX = trash ? 11 : 11 + priorityLead + check + 8
       let titleWidth = max(0, width - titleX - 11)
-      let size = buttons[1].label?.boundingRect(with: CGSize(width: titleWidth, height: 100),
+      let size = buttons[titleIndex].label?.boundingRect(with: CGSize(width: titleWidth, height: 100),
         options: .usesLineFragmentOrigin).size ?? .zero
       let titleHeight = min(2 * ceil(Self.heading.ascender - Self.heading.descender), roundUp(size.height))
       let extra = CGFloat([identifierLabel, parentLabel, badges].compactMap { $0 }.count) * 19
       titleFrame = CGRect(x: rtl ? 11 : titleX, y: identifierLabel == nil ? 11 : 30,
         width: titleWidth, height: titleHeight)
-      frames.append(trash ? .zero : CGRect(x: 11, y: 11, width: check, height: check))
-      frames.append(CGRect(x: titleX, y: 11, width: titleWidth, height: titleHeight + extra))
+      if hasPriority { frames.append(CGRect(x: 11, y: 11, width: 24, height: 24)) }
+      frames.append(trash ? .zero : CGRect(x: 11 + priorityLead, y: 11, width: check, height: check))
+      frames.append(CGRect(x: 11 + priorityLead + (trash ? 0 : check + 8), y: 11,
+        width: titleWidth, height: titleHeight + extra))
       var bottom = 11 + max(trash ? 0 : check, titleHeight + extra)
       var x: CGFloat = 11
       var y = bottom + 8
-      for b in buttons.dropFirst(2) {
+      for b in buttons.dropFirst(titleIndex + 1) {
         if x > 11 && x + b.desiredWidth > width - 11 { x = 11; y += 29 }
         frames.append(CGRect(x: x, y: y, width: b.desiredWidth, height: 24))
         x += b.desiredWidth + 4
@@ -438,7 +478,7 @@ import AppKit
       if hasDate { bottom += 8 + 13 }
       // TaskInlineProperties occupies an empty flow when every property
       // is off, retaining the stack spacing before the creation date.
-      if !trash && buttons.count == 2 { bottom += 8 }
+      if !trash && buttons.count == titleIndex + 1 { bottom += 8 }
       if rtl {
         for i in frames.indices { frames[i].origin.x = width - frames[i].maxX }
       }

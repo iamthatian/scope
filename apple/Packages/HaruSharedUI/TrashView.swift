@@ -1,52 +1,5 @@
 import SwiftUI
 
-/// Transient bottom banner shown immediately after moving an item or collection to Trash.
-struct TrashToast<Record: Entity>: View {
-  @ObservedObject var library: Library<Record>
-
-  var body: some View {
-    if let message = library.trashNotice {
-      HStack(spacing: 10) {
-        Image(systemName: "trash")
-          .font(.callout)
-          .foregroundStyle(.secondary)
-        Text(message)
-          .font(.callout.weight(.medium))
-          .foregroundStyle(.primary)
-          .lineLimit(1)
-        if library.actionName == "trash" && !library.redoing {
-          HaruButton("Undo") {
-            library.undoTrashNotice()
-          }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
-        }
-        Button {
-          library.dismissTrashNotice()
-        } label: {
-          Image(systemName: "xmark")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .frame(width: 20, height: 20)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .haruTooltip(String(localized: "Dismiss"))
-        .accessibilityLabel("Dismiss")
-      }
-      .padding(.horizontal, 14)
-      .padding(.vertical, 9)
-      .background(.regularMaterial, in: .rect(cornerRadius: 11))
-      .overlay(
-        RoundedRectangle(cornerRadius: 11)
-          .stroke(HaruColors.primaryTone(opacity: 0.1), lineWidth: 0.75)
-      )
-      .shadow(color: HaruColors.blackOverlay(opacity: 0.12), radius: 10, y: 4)
-      .transition(.move(edge: .bottom).combined(with: .opacity))
-    }
-  }
-}
-
 private enum TrashEntry<Record: Entity>: Identifiable {
   case container(CollectionRecord, itemCount: Int)
   case item(Record)

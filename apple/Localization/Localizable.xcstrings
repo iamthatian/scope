@@ -76,6 +76,26 @@
         }
       }
     },
+    "%@, %lld of %lld subtasks complete" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@, %2$lld of %3$lld subtasks complete"
+          }
+        }
+      }
+    },
+    "%@, %lld of %lld subtasks complete, %@. %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@, %2$lld of %3$lld subtasks complete, %4$@. %5$@"
+          }
+        }
+      }
+    },
     "%lld" : {
 
     },
@@ -935,16 +955,6 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "%1$lld of %2$lld done"
-          }
-        }
-      }
-    },
-    "%lld of %lld subtasks complete" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "%1$lld of %2$lld subtasks complete"
           }
         }
       }
@@ -3080,7 +3090,7 @@
     "Collapse subtasks" : {
 
     },
-    "Collapse subtasks of %@" : {
+    "collapsed" : {
 
     },
     "Collapsed" : {
@@ -3856,6 +3866,9 @@
     "Edit labels" : {
 
     },
+    "Edit link" : {
+
+    },
     "Edit list appearance" : {
 
     },
@@ -4015,10 +4028,10 @@
     "Expand subtasks" : {
 
     },
-    "Expand subtasks of %@" : {
+    "Expand video" : {
 
     },
-    "Expand video" : {
+    "expanded" : {
 
     },
     "Expanded" : {
@@ -4899,6 +4912,9 @@
       }
     },
     "Key saved on this device" : {
+
+    },
+    "Label" : {
 
     },
     "Labels" : {
@@ -5915,6 +5931,9 @@
     "Open in Split View" : {
 
     },
+    "Open link" : {
+
+    },
     "Open note" : {
 
     },
@@ -6055,6 +6074,9 @@
     "Open Settings" : {
 
     },
+    "Open task" : {
+
+    },
     "Open tasks" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6175,9 +6197,6 @@
       }
     },
     "Open Tasks to refresh" : {
-
-    },
-    "Open to view nested subtasks" : {
 
     },
     "Open video" : {
@@ -8209,6 +8228,9 @@
     "Sort notes" : {
 
     },
+    "Source list" : {
+
+    },
     "Source URL" : {
 
     },
@@ -8381,6 +8403,9 @@
 
     },
     "Status" : {
+
+    },
+    "Status text" : {
 
     },
     "Status: %@" : {
@@ -9432,6 +9457,9 @@
 
     },
     "Update habit" : {
+
+    },
+    "URL" : {
 
     },
     "Use \"%@\"" : {

@@ -9,6 +9,42 @@ actor DropWriter {
   func perform<T>(_ work: @Sendable () throws -> T) rethrows -> T { try work() }
 }
 
+// Value snapshot for one durable document write. Persisted off the main
+// executor while the in-memory model reflects the optimistic revision.
+private struct LibraryDocumentJob<Record: Entity>: @unchecked Sendable {
+  let id: UUID
+  let revision: Int
+  let row: Record
+  let prior: Record?
+  let stagedMedia: [String: Data]?
+  let hasDraft: Bool
+  let recordsActivity: Bool
+}
+
+private enum LibraryDocumentOutcome<Record: Entity>: @unchecked Sendable {
+  case success(job: LibraryDocumentJob<Record>, token: String?, saved: Record?)
+  case failure(job: LibraryDocumentJob<Record>, message: String)
+}
+
+private final class LibraryDocumentOutcomes<Record: Entity>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var values: [LibraryDocumentOutcome<Record>] = []
+
+  func append(_ value: LibraryDocumentOutcome<Record>) {
+    lock.lock()
+    values.append(value)
+    lock.unlock()
+  }
+
+  func drain() -> [LibraryDocumentOutcome<Record>] {
+    lock.lock()
+    defer { lock.unlock() }
+    let result = values
+    values.removeAll(keepingCapacity: true)
+    return result
+  }
+}
+
 // Bound concurrent preview reads without blocking interactive search.
 private actor PreviewReader {
   func read(_ request: Storage.Request) throws -> Data {
@@ -287,40 +323,7 @@ struct SearchContinuation<Record: Entity>: View {
     #endif
   }
   let feedback: FeedbackCenter
-  @Published var trashNotice: String?
-  private var trashNoticeTask: Task<Void, Never>?
   private var retentionChecked = false
-
-  func showTrashNotice(_ message: String) {
-    trashNoticeTask?.cancel()
-    trashNotice = message
-    trashNoticeTask = Task { [weak self] in
-      try? await Task.sleep(for: .seconds(6))
-      guard !Task.isCancelled else { return }
-      self?.trashNotice = nil
-    }
-  }
-
-  func dismissTrashNotice() {
-    trashNoticeTask?.cancel()
-    trashNotice = nil
-  }
-
-  func undoTrashNotice() {
-    dismissTrashNotice()
-    reverseChange()
-  }
-
-  private func trashNoticeText(for count: Int, containerLabel: String? = nil) -> String {
-    if let containerLabel {
-      return "\(containerLabel) moved to Trash"
-    }
-    if count == 1 {
-      return "\(kind.singular.capitalized) moved to Trash"
-    }
-    let plural = kind == .journal ? "entries" : "\(kind.singular)s"
-    return "\(count) \(plural) moved to Trash"
-  }
 
   @discardableResult func organize(
     _ rows: [Record], _ command: String, name: String? = nil, data: String? = nil
@@ -333,7 +336,7 @@ struct SearchContinuation<Record: Entity>: View {
       let request = try Storage.Request(kind, .organize(targets: JSONEncoder().encode(rows.map { ItemTarget(id: $0.id, revision: $0.revision) }), command: command, name: name, data: data), now: Date())
       let token = try Storage.perform(request, as: Record.self).name
       if command != "purge" {
-        remember(token, action: command)
+        remember(token, action: command, affectedIDs: Set(rows.map(\.id)))
       }
       notify_post(kind.scheme + ".changed")
       reload()
@@ -349,7 +352,7 @@ struct SearchContinuation<Record: Entity>: View {
     guard !rows.isEmpty else { return false }
     let domain = kind
     let targets = rows.map { ItemTarget(id: $0.id, revision: $0.revision) }
-    return submitDrop(action: command, write: {
+    return submitDrop(action: command, affectedIDs: Set(rows.map(\.id)), write: {
       let request = try Storage.Request(domain, .organize(targets: JSONEncoder().encode(targets),
         command: command, name: name, data: nil), now: Date())
       let token = try Storage.perform(request, as: Record.self).name
@@ -361,6 +364,7 @@ struct SearchContinuation<Record: Entity>: View {
   }
 
   private func didOrganize(_ rows: [Record], _ command: String, _ name: String?) {
+    let receipt = topUndoReceipt
     if command == "trash" {
       let plural = kind == .journal ? "entries" : "\(kind.singular)s"
       feedback.post(
@@ -368,7 +372,10 @@ struct SearchContinuation<Record: Entity>: View {
           count: rows.count,
           singular: kind.singular,
           plural: plural,
-          undo: { [weak self] in self?.reverseChange() }
+          undo: { [weak self] in
+            if let receipt { self?.undo(receipt: receipt) }
+          },
+          receipt: receipt
         ))
     } else if command == "move", rows.count > 1 {
       let plural = kind == .journal ? "entries" : "\(kind.singular)s"
@@ -379,7 +386,10 @@ struct SearchContinuation<Record: Entity>: View {
           singular: kind.singular,
           plural: plural,
           destination: destination,
-          undo: { [weak self] in self?.reverseChange() }
+          undo: { [weak self] in
+            if let receipt { self?.undo(receipt: receipt) }
+          },
+          receipt: receipt
         ))
     }
     if matchesRemovingOrganizeCommand(command) {
@@ -409,13 +419,16 @@ struct SearchContinuation<Record: Entity>: View {
           data: disposition == "subtree" ? nil : disposition),
         now: Date())
       let token = try Storage.perform(request, as: Record.self).name
-      remember(token, action: "trash")
+      let receipt = remember(token, action: "trash")
       notify_post(kind.scheme + ".changed")
       reload()
       feedback.post(
         .collectionTrashed(
           label: record.kind.label,
-          undo: { [weak self] in self?.reverseChange() }
+          undo: { [weak self] in
+            if let receipt { self?.undo(receipt: receipt) }
+          },
+          receipt: receipt
         ))
       error = nil
       return true
@@ -1078,22 +1091,50 @@ struct SearchContinuation<Record: Entity>: View {
   }
 
   private struct Action {
+    let id: UUID
     var token: String
     let label: String
+    let affectedIDs: Set<UUID>
   }
   private var undoActions = [Action]()
   private var redoActions = [Action]()
   @Published private(set) var actionName: String?
   @Published private(set) var redoName: String?
   var redoing: Bool { redoName != nil }
-  func remember(_ token: String?, action: String) {
-    if let sourceLibrary { return sourceLibrary.remember(token, action: action) }
-    guard let token else { return }
-    undoActions.append(Action(token: token, label: action))
+
+  var topUndoReceipt: UndoReceipt? {
+    if let sourceLibrary { return sourceLibrary.topUndoReceipt }
+    guard let last = undoActions.last else { return nil }
+    return UndoReceipt(operationID: last.id, affectedIDs: last.affectedIDs, action: last.label)
+  }
+
+  func canUndo(_ receipt: UndoReceipt) -> Bool {
+    if let sourceLibrary { return sourceLibrary.canUndo(receipt) }
+    return !hasDrafts && undoActions.last?.id == receipt.operationID
+  }
+
+  @discardableResult
+  func undo(receipt: UndoReceipt) -> Bool {
+    if let sourceLibrary { return sourceLibrary.undo(receipt: receipt) }
+    guard canUndo(receipt) else { return false }
+    reverseChange()
+    return true
+  }
+
+  @discardableResult
+  func remember(_ token: String?, action: String, affectedIDs: Set<UUID> = []) -> UndoReceipt? {
+    if let sourceLibrary {
+      return sourceLibrary.remember(token, action: action, affectedIDs: affectedIDs)
+    }
+    guard let token else { return nil }
+    let id = UUID()
+    undoActions.append(Action(id: id, token: token, label: action, affectedIDs: affectedIDs))
     if undoActions.count > 100 { undoActions.removeFirst() }
     redoActions.removeAll()
     actionName = action
     redoName = nil
+    feedback.invalidateUndo(unlessTopOperationID: id)
+    return UndoReceipt(operationID: id, affectedIDs: affectedIDs, action: action)
   }
   private var writingDrop = false
   private var undoAfterDrop = false
@@ -1101,7 +1142,7 @@ struct SearchContinuation<Record: Entity>: View {
   // Keep the optimistic projection out of storedItems. An unrelated edit or
   // CloudKit refresh can then safely win while a revision-checked write runs.
   @discardableResult
-  func submitDrop(action: String, preview: () -> Void = {},
+  func submitDrop(action: String, affectedIDs: Set<UUID> = [], preview: () -> Void = {},
     write: @escaping @Sendable () throws -> String?,
     finish: @escaping @MainActor (Bool) -> Void = { _ in }) -> Bool {
     let owner = sourceLibrary ?? self
@@ -1125,7 +1166,7 @@ struct SearchContinuation<Record: Entity>: View {
           }
           return (token, changes)
         }
-        owner.remember(token, action: action)
+        owner.remember(token, action: action, affectedIDs: affectedIDs)
         owner.error = nil
         if let changes, owner.version == version, !owner.hasDrafts {
           owner.applyReload(changes)
@@ -1158,11 +1199,12 @@ struct SearchContinuation<Record: Entity>: View {
       guard let token = reply.name, let remaining = reply.names, remaining.count == source.count
       else { throw CocoaError(.fileReadCorruptFile) }
       for i in source.indices { source[i].token = remaining[i] }
-      let inverse = Action(token: token, label: action.label)
+      let inverse = Action(id: UUID(), token: token, label: action.label, affectedIDs: action.affectedIDs)
       if redo { redoActions = source; undoActions.append(inverse) }
       else { undoActions = source; redoActions.append(inverse) }
       actionName = undoActions.last?.label
       redoName = redoActions.last?.label
+      feedback.invalidateUndo(unlessTopOperationID: undoActions.last?.id)
       notify_post(kind.scheme + ".changed")
       error = nil
       reload()
@@ -1294,9 +1336,9 @@ struct SearchContinuation<Record: Entity>: View {
         if hasDrafts {
           retryAction = { [weak self] in self?.retry() }
         }
-        feedback.post(.rawSystemError(message, retry: retryAction))
+        feedback.post(.rawSystemError(id: "library.error", message, retry: retryAction))
       } else {
-        feedback.clearError()
+        feedback.clearOperation(id: "library.error")
       }
     }
   }
@@ -1559,6 +1601,7 @@ struct SearchContinuation<Record: Entity>: View {
   }
   func updateBodyAndEmbeds(_ body: String, embeds: [DocumentEmbed], for id: UUID, runs: [RichRun]? = nil) {
     guard var current = item(id), !current.trashed else { return }
+    let fallback = current
     let normalized = embeds.isEmpty ? nil : embeds
     let oldEmbedIDs = Set((current.embeds ?? []).map(\.id))
     let newEmbedIDs = Set(embeds.map(\.id))
@@ -1591,7 +1634,9 @@ struct SearchContinuation<Record: Entity>: View {
     if attachmentsChanged {
       current.attachments = map.isEmpty ? nil : map
     }
-    save(current)
+    if !scheduleDocumentSave(current, fallback: fallback) {
+      save(current)
+    }
   }
   private let previewReader = PreviewReader()
   func previewBytes(_ key: String, for id: UUID) async throws -> Data {
@@ -1634,6 +1679,7 @@ struct SearchContinuation<Record: Entity>: View {
 
   func reload() {
     if let sourceLibrary { return sourceLibrary.reload() }
+    flushDocumentWrites()
     do {
       let operation: HaruOperation
       if let version = incrementalVersion { operation = .loadChanges(version: Int64(version)) }
@@ -1700,6 +1746,7 @@ struct SearchContinuation<Record: Entity>: View {
   func save(_ row: Record) {
     if let sourceLibrary { return sourceLibrary.save(row) }
     guard ready else { return }
+    flushDocumentWrites()
     // A date, folder or favorite on an unwritten page belongs to the draft.
     if blankPage?.id == row.id, row.revision == 0, row.body.isEmpty,
       (row as? Note)?.title.isEmpty != false {
@@ -1711,34 +1758,12 @@ struct SearchContinuation<Record: Entity>: View {
       error = "Item changed. Please try again."
       return
     }
-    var next = row
-    if next.revision == 0 { next.importLegacyBody() }
-    next.modified = Date()
+    let prepared = prepareSave(row, at: index)
+    var next = prepared.next
     do {
-      next.revision += 1
-      let boardAssets = Set((next as? Note)?.board?.values.compactMap(\.image) ?? [])
-      let attachmentAssets = Set(next.attachments?.values.map(\.key) ?? [])
-      let media = staged[row.id]?.filter {
-        attachmentAssets.contains($0.key) || boardAssets.contains($0.key)
-          || next.richRuns?.map(\.value).contains("haru-file:" + $0.key) == true
-          || next.body.contains("](haru-file:" + $0.key + ")")
-      }
-      let properties =
-        row.revision > 0
-        && index.map { items[$0].body == next.body && items[$0].embeds == next.embeds && items[$0].richRuns == next.richRuns } == true
-      // A pasted or removed deep link also changes the shared identity index.
-      // Ordinary prose edits still avoid a second SQLite writer.
-      let updateLinks = drafts[row.id] != nil || index.map { i in
-        let prior = items[i]
-        return prior.links != row.links || prior.trashed != row.trashed
-          || prior.richRuns?.filter { ["url","wiki","image"].contains($0.kind) } != row.richRuns?.filter { ["url","wiki","image"].contains($0.kind) }
-          || (!properties && (prior.body.contains("haru-") || row.body.contains("haru-")))
-          || (prior as? Note)?.properties != (row as? Note)?.properties
-          || Set((prior as? Note)?.board?.values.compactMap(\.note) ?? [])
-            != Set((row as? Note)?.board?.values.compactMap(\.note) ?? [])
-      } != false
       let token = try Storage.write(
-        next, in: kind, media: media, properties: properties, updateLinks: updateLinks
+        next, in: kind, media: prepared.media, properties: prepared.properties,
+        updateLinks: prepared.updateLinks
       ) { next = $0 }
       if row.revision == 0 && !next.trashed && kind != .tasks {
         HabitActivitySource.shared?.record(kind)
@@ -1762,6 +1787,238 @@ struct SearchContinuation<Record: Entity>: View {
       reload()
     }
   }
+
+  // MARK: - Ordered document write-behind
+
+  private let documentWriteQueue = DispatchQueue(
+    label: "haru.document-write", qos: .userInitiated)
+  private let documentOutcomes = LibraryDocumentOutcomes<Record>()
+  private var activeDocumentJobs: [UUID: Int] = [:]
+  private var activeDocumentRows: [UUID: Record] = [:]
+  private var pendingDocumentJobs: [UUID: LibraryDocumentJob<Record>] = [:]
+  private var documentWriteBases: [UUID: Record] = [:]
+
+  private func prepareSave(
+    _ row: Record, at index: Int?
+  ) -> (next: Record, media: [String: Data]?, properties: Bool, updateLinks: Bool) {
+    var next = row
+    if next.revision == 0 { next.importLegacyBody() }
+    next.modified = Date()
+    next.revision += 1
+    let boardAssets = Set((next as? Note)?.board?.values.compactMap(\.image) ?? [])
+    let attachmentAssets = Set(next.attachments?.values.map(\.key) ?? [])
+    let media = staged[row.id]?.filter {
+      attachmentAssets.contains($0.key) || boardAssets.contains($0.key)
+        || next.richRuns?.map(\.value).contains("haru-file:" + $0.key) == true
+        || next.body.contains("](haru-file:" + $0.key + ")")
+    }
+    let properties =
+      row.revision > 0
+      && index.map {
+        items[$0].body == next.body && items[$0].embeds == next.embeds
+          && items[$0].richRuns == next.richRuns
+      } == true
+    // A pasted or removed deep link also changes the shared identity index.
+    // Ordinary prose edits still avoid a second SQLite writer.
+    let updateLinks = drafts[row.id] != nil || index.map { i in
+      let prior = items[i]
+      return prior.links != row.links || prior.trashed != row.trashed
+        || prior.richRuns?.filter { ["url", "wiki", "image"].contains($0.kind) }
+          != row.richRuns?.filter { ["url", "wiki", "image"].contains($0.kind) }
+        || (!properties && (prior.body.contains("haru-") || row.body.contains("haru-")))
+        || (prior as? Note)?.properties != (row as? Note)?.properties
+        || Set((prior as? Note)?.board?.values.compactMap(\.note) ?? [])
+          != Set((row as? Note)?.board?.values.compactMap(\.note) ?? [])
+    } != false
+    return (next, media, properties, updateLinks)
+  }
+
+  @discardableResult
+  private func scheduleDocumentSave(_ row: Record, fallback: Record) -> Bool {
+    guard sourceLibrary == nil, ready else { return false }
+    if blankPage?.id == row.id, row.revision == 0, row.body.isEmpty,
+      (row as? Note)?.title.isEmpty != false {
+      return false
+    }
+    guard let index = items.firstIndex(where: { $0.id == row.id }),
+      items[index].revision == row.revision
+    else { return false }
+    var next = row
+    if next.revision == 0 { next.importLegacyBody() }
+    next.modified = Date()
+    // Storage requires consecutive revisions. Coalesced edits all share the
+    // next durable revision after the in-flight write instead of skipping
+    // revisions with each keystroke.
+    if let active = activeDocumentJobs[row.id] {
+      next.revision = active + 1
+    } else if let pending = pendingDocumentJobs[row.id] {
+      next.revision = pending.revision
+    } else {
+      next.revision = row.revision + 1
+    }
+    let uiPrior = items[index]
+    // Compare against what will actually be in storage before this write:
+    // the active job's row, or the pending job's predecessor. The latest
+    // optimistic item may include edits that have not been persisted yet.
+    let comparisonPrior: Record
+    if let activeRow = activeDocumentRows[row.id] {
+      comparisonPrior = activeRow
+    } else if let pending = pendingDocumentJobs[row.id] {
+      comparisonPrior = pending.prior ?? uiPrior
+    } else {
+      comparisonPrior = uiPrior
+    }
+    let job = LibraryDocumentJob(
+      id: next.id,
+      revision: next.revision,
+      row: next,
+      prior: comparisonPrior,
+      stagedMedia: staged[row.id],
+      hasDraft: drafts[row.id] != nil,
+      recordsActivity: row.revision == 0 && !next.trashed && kind != .tasks)
+    if documentWriteBases[row.id] == nil { documentWriteBases[row.id] = fallback }
+    replacement = (uiPrior, next)
+    items[index] = next
+    HaruEditorTrace.count("library.documentWrites.scheduled")
+    if activeDocumentJobs[row.id] != nil || pendingDocumentJobs[row.id] != nil {
+      // Keep the latest snapshot for a record; the in-flight write completes
+      // in order and then persists this newest state.
+      pendingDocumentJobs[row.id] = job
+    } else {
+      enqueueDocumentJob(job)
+    }
+    return true
+  }
+
+  private func enqueueDocumentJob(_ job: LibraryDocumentJob<Record>) {
+    activeDocumentJobs[job.id] = job.revision
+    activeDocumentRows[job.id] = job.row
+    let outcomes = documentOutcomes
+    let domain = Record.domain
+    HaruEditorTrace.count("library.documentWrites.background")
+    documentWriteQueue.async { [weak self] in
+      // All document comparisons, media collection, JSON encoding and SQLite
+      // work happen off the main actor on immutable snapshots.
+      let next = job.row
+      let boardAssets = Set((next as? Note)?.board?.values.compactMap(\.image) ?? [])
+      let attachmentAssets = Set(next.attachments?.values.map(\.key) ?? [])
+      let media = job.stagedMedia?.filter {
+        attachmentAssets.contains($0.key) || boardAssets.contains($0.key)
+          || next.richRuns?.map(\.value).contains("haru-file:" + $0.key) == true
+          || next.body.contains("](haru-file:" + $0.key + ")")
+      }
+      let properties =
+        job.revision > 1
+        && job.prior.map {
+          $0.body == next.body && $0.embeds == next.embeds && $0.richRuns == next.richRuns
+        } == true
+      let updateLinks = job.hasDraft || job.prior.map { prior in
+        return prior.links != next.links || prior.trashed != next.trashed
+          || prior.richRuns?.filter { ["url", "wiki", "image"].contains($0.kind) }
+            != next.richRuns?.filter { ["url", "wiki", "image"].contains($0.kind) }
+          || (!properties && (prior.body.contains("haru-") || next.body.contains("haru-")))
+          || (prior as? Note)?.properties != (next as? Note)?.properties
+          || Set((prior as? Note)?.board?.values.compactMap(\.note) ?? [])
+            != Set((next as? Note)?.board?.values.compactMap(\.note) ?? [])
+      } != false
+      var saved: Record?
+      do {
+        let token = try Storage.write(
+          next, in: domain, media: media, properties: properties,
+          updateLinks: updateLinks
+        ) { saved = $0 }
+        outcomes.append(.success(job: job, token: token, saved: saved))
+      } catch {
+        outcomes.append(.failure(job: job, message: error.localizedDescription))
+      }
+      DispatchQueue.main.async { [weak self] in self?.drainDocumentOutcomes() }
+    }
+  }
+
+  private func drainDocumentOutcomes() {
+    let outcomes = documentOutcomes.drain()
+    guard !outcomes.isEmpty else { return }
+    for outcome in outcomes {
+      switch outcome {
+      case .success(let job, let token, let saved):
+        HaruEditorTrace.count("library.documentWrites.success")
+        activeDocumentJobs.removeValue(forKey: job.id)
+        let next = pendingDocumentJobs.removeValue(forKey: job.id)
+        if let next {
+          activeDocumentRows[job.id] = next.row
+        } else {
+          activeDocumentRows.removeValue(forKey: job.id)
+        }
+        if let next { enqueueDocumentJob(next) }
+        remember(token, action: "edit details")
+        if job.recordsActivity, kind != .tasks {
+          HabitActivitySource.shared?.record(kind)
+        }
+        let updated = saved ?? job.row
+        if let index = items.firstIndex(where: { $0.id == job.id }),
+          items[index].revision == job.revision
+        {
+          if items[index] != updated {
+            replacement = (items[index], updated)
+            items[index] = updated
+          }
+          if next == nil, pendingDocumentJobs[job.id] == nil {
+            staged[job.id] = nil
+            drafts[job.id] = nil
+            if drafts.isEmpty { error = nil }
+            if blankPage?.id == job.id { blankPage = nil }
+            if let prior = job.row as? Todo, let row = updated as? Todo,
+              prior.completed == nil, row.completed != nil
+            {
+              reload()
+            }
+          }
+        }
+        if next == nil, pendingDocumentJobs[job.id] == nil,
+          activeDocumentJobs[job.id] == nil
+        {
+          documentWriteBases.removeValue(forKey: job.id)
+        } else {
+          documentWriteBases[job.id] = updated
+        }
+        refreshSearch()
+      case .failure(let job, let message):
+        HaruEditorTrace.count("library.documentWrites.failure")
+        activeDocumentJobs.removeValue(forKey: job.id)
+        activeDocumentRows.removeValue(forKey: job.id)
+        let queued = pendingDocumentJobs.removeValue(forKey: job.id)
+        let failed = queued ?? job
+        let base = documentWriteBases.removeValue(forKey: job.id)
+        if let base, let index = items.firstIndex(where: { $0.id == job.id }),
+          items[index].revision >= job.revision
+        {
+          replacement = (items[index], base)
+          items[index] = base
+        }
+        var draft = failed.row
+        draft.revision = (base ?? job.row).revision
+        drafts[job.id] = draft
+        self.error = "Unsaved changes. " + message
+        refreshSearch()
+      }
+    }
+  }
+
+  func flushDocumentWrites() {
+    guard !activeDocumentJobs.isEmpty || !pendingDocumentJobs.isEmpty else { return }
+    while true {
+      documentWriteQueue.sync {}
+      drainDocumentOutcomes()
+      if activeDocumentJobs.isEmpty, !pendingDocumentJobs.isEmpty,
+        let (id, job) = pendingDocumentJobs.first
+      {
+        pendingDocumentJobs.removeValue(forKey: id)
+        enqueueDocumentJob(job)
+      }
+      if activeDocumentJobs.isEmpty, pendingDocumentJobs.isEmpty { break }
+    }
+  }
+
   func retry() { for row in Array(drafts.values) { save(row) } }
   func binding<T>(_ row: Record, _ key: WritableKeyPath<Record, T>) -> Binding<T> {
     Binding(

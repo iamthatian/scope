@@ -20,6 +20,16 @@
   }
 #endif
 
+/// Lightweight value descriptor used to compare attachment metadata without allocating
+/// a new `HaruEmbedAttachment` instance on every sync/projection pass.
+struct HaruEmbedDescriptor: Equatable, Sendable {
+  let embedID: String
+  let mediaKey: String
+  let title: String
+  let transcript: String?
+  let displayFraction: Double
+}
+
 /// Native TextKit 2 inline embed referencing a structured attachment record by ID.
 final class HaruEmbedAttachment: NSTextAttachment {
   static let haruFileType = "public.data"
@@ -27,6 +37,7 @@ final class HaruEmbedAttachment: NSTextAttachment {
     ((HaruEmbedAttachment, AnyObject?, any NSTextLocation, NSTextContainer?) -> NSTextAttachmentViewProvider?)?
   let embedID: String
   var mediaKey: String
+  var cacheScope: String = ""
   var title: String
   var subtitle: String
   var kindRaw: String
@@ -41,6 +52,7 @@ final class HaruEmbedAttachment: NSTextAttachment {
   var aspectRatio: CGFloat?
   var transcript: String?
   var fontSize: CGFloat = 16
+  var isUnavailable = false
   var isSelected = false {
     didSet {
       if oldValue != isSelected { onSelectionChanged?(isSelected) }
@@ -48,6 +60,7 @@ final class HaruEmbedAttachment: NSTextAttachment {
   }
   var onSelectionChanged: ((Bool) -> Void)?
   var loadData: (() -> Data?)?
+  var loadDataAsync: (() async -> Data?)?
   var onSelect: (() -> Void)?
   var onCopy: (() -> Void)?
   var onCrop: (() -> Void)?
@@ -55,6 +68,16 @@ final class HaruEmbedAttachment: NSTextAttachment {
   var onSaveCopy: (() -> Void)?
   var onRemoveEmbed: (() -> Void)?
   var onDeleteAttachment: (() -> Void)?
+
+  var descriptor: HaruEmbedDescriptor {
+    HaruEmbedDescriptor(
+      embedID: embedID,
+      mediaKey: mediaKey,
+      title: title,
+      transcript: transcript,
+      displayFraction: displayFraction
+    )
+  }
 
   init(
     embedID: String,
@@ -115,6 +138,9 @@ final class HaruEmbedAttachment: NSTextAttachment {
   static let linkTint = NSAttributedString.Key("HaruLinkTint")
   static let inlineCodePill = NSAttributedString.Key("HaruInlineCodePill")
   static let codeBlockLine = NSAttributedString.Key("HaruCodeBlockLine")
+  static let codeBlockDigits = NSAttributedString.Key("HaruCodeBlockDigits")
+  static let codeTokenRecord = NSAttributedString.Key("HaruCodeTokenRecord")
+  static let codeBlockSlot = NSAttributedString.Key("HaruCodeBlockSlot")
   static let quoteBlockLine = NSAttributedString.Key("HaruQuoteBlockLine")
   static let calloutKind = NSAttributedString.Key("HaruCalloutKind")
   static let tableColumnStops = NSAttributedString.Key("HaruTableColumnStops")
@@ -394,10 +420,39 @@ final class HaruEmbedAttachment: NSTextAttachment {
   }
 
   static func html(_ rich: NSAttributedString) -> Data {
-    if !RichDocument.runs(in: rich).isEmpty {
+    var hasEmbed = false
+    rich.enumerateAttribute(.attachment, in: NSRange(location: 0, length: rich.length)) { value, _, stop in
+      if value is HaruEmbedAttachment {
+        hasEmbed = true
+        stop.pointee = true
+      }
+    }
+    if hasEmbed || !RichDocument.runs(in: rich).isEmpty {
       return Data(semanticHTML(rich).utf8)
     }
     return Data(render(rich, html: true).utf8)
+  }
+
+  private static func mimeType(for filename: String, data: Data) -> String {
+    if data.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "image/png" }
+    if data.starts(with: [0xFF, 0xD8, 0xFF]) { return "image/jpeg" }
+    if data.starts(with: [0x47, 0x49, 0x46, 0x38]) { return "image/gif" }
+    if data.count >= 12,
+      String(data: data[0..<4], encoding: .ascii) == "RIFF",
+      String(data: data[8..<12], encoding: .ascii) == "WEBP"
+    {
+      return "image/webp"
+    }
+    let ext = (filename as NSString).pathExtension.lowercased()
+    switch ext {
+    case "png": return "image/png"
+    case "jpg", "jpeg": return "image/jpeg"
+    case "gif": return "image/gif"
+    case "webp": return "image/webp"
+    case "heic": return "image/heic"
+    case "tiff", "tif": return "image/tiff"
+    default: return "application/octet-stream"
+    }
   }
 
   private static func escapeHTML(_ value: String) -> String {
@@ -430,7 +485,21 @@ final class HaruEmbedAttachment: NSTextAttachment {
       guard range.length > 0 else { return "" }
       var out = ""
       rich.enumerateAttributes(in: range) { attrs, span, _ in
+        if let embed = attrs[.attachment] as? HaruEmbedAttachment {
+          if embed.kindRaw == "image",
+            let bytes = embed.loadData?(),
+            bytes.count <= 8 * 1024 * 1024
+          {
+            let mime = Self.mimeType(for: embed.title, data: bytes)
+            let b64 = bytes.base64EncodedString()
+            out += "<img src=\"data:\(mime);base64,\(b64)\" alt=\"\(escapeHTML(embed.title))\">"
+          } else if !embed.title.isEmpty {
+            out += "<span>\(escapeHTML(embed.title))</span>"
+          }
+          return
+        }
         var segment = escapeHTML(text.substring(with: span))
+        segment = segment.replacingOccurrences(of: "\u{fffc}", with: "")
         segment = segment.replacingOccurrences(of: "\u{2028}", with: "<br>")
         func has(_ k: String) -> Bool { attrs[RichRun.key(k)] != nil }
         if has("code") { segment = "<code>\(segment)</code>" }
@@ -660,13 +729,191 @@ final class HaruEmbedAttachment: NSTextAttachment {
 
 // Rich editors keep their semantic attributes in TextKit, independent of fonts,
 // theme, cursor movement and selection. Only committed input enters the parser.
+final class HaruCodeTokenRecord: NSObject {
+  let tokens: [HaruCodeHighlightCache.Token]
+
+  init(tokens: [HaruCodeHighlightCache.Token]) {
+    self.tokens = tokens
+  }
+
+  override func isEqual(_ object: Any?) -> Bool {
+    guard let other = object as? HaruCodeTokenRecord else { return false }
+    return tokens == other.tokens
+  }
+
+  override var hash: Int {
+    var hasher = Hasher()
+    for token in tokens {
+      hasher.combine(token.start)
+      hasher.combine(token.length)
+      hasher.combine(token.kind)
+    }
+    return hasher.finalize()
+  }
+}
+
 extension Formatting {
+  struct CodeBlockMetrics {
+    let firstLineStart: Int
+    let lastLineStart: Int
+    let lineEnd: Int
+    let lineCount: Int
+    let digits: Int
+  }
+
+  /// Resolves full block geometry from a semantic fence run without requiring
+  /// the surrounding paint range to include every line of the block. Scans a
+  /// flat UTF-16 buffer so large code blocks stay cheap on every keystroke.
+  static func codeBlockMetrics(
+    _ storage: NSMutableAttributedString, text: NSString, fenceRange: NSRange
+  ) -> CodeBlockMetrics? {
+    guard fenceRange.location != NSNotFound, fenceRange.location >= 0,
+      fenceRange.location < text.length, fenceRange.length > 0
+    else { return nil }
+    let start = text.lineRange(for: NSRange(location: fenceRange.location, length: 0)).location
+    let end = min(text.length, NSMaxRange(fenceRange))
+    guard end > start,
+      storage.attribute(RichRun.key("fence"), at: start, effectiveRange: nil) != nil,
+      storage.attribute(RichRun.key("payload"), at: start, effectiveRange: nil) == nil
+    else { return nil }
+    let prefixLength = end - start
+    var buffer = [unichar](repeating: 0, count: prefixLength)
+    text.getCharacters(&buffer, range: NSRange(location: start, length: prefixLength))
+    var newlineCount = 0
+    var lastNewline = -1
+    for index in 0..<prefixLength where buffer[index] == 10 {
+      newlineCount += 1
+      lastNewline = index
+    }
+    let endsWithNewline = buffer[prefixLength - 1] == 10
+    let count = newlineCount + (endsWithNewline ? 0 : 1)
+    guard count > 0 else { return nil }
+    let lastLineStart: Int
+    if endsWithNewline {
+      var previous = -1
+      var index = prefixLength - 2
+      while index >= 0 {
+        if buffer[index] == 10 {
+          previous = index
+          break
+        }
+        index -= 1
+      }
+      lastLineStart = start + previous + 1
+    } else {
+      lastLineStart = start + lastNewline + 1
+    }
+    let lastEnd = NSMaxRange(
+      text.lineRange(for: NSRange(location: min(text.length - 1, lastLineStart), length: 0)))
+    return CodeBlockMetrics(
+      firstLineStart: start, lastLineStart: lastLineStart, lineEnd: lastEnd,
+      lineCount: count, digits: max(2, String(max(1, count)).count))
+  }
+
+  /// Stable per-document code block identity used to scope incremental
+  /// Tree-sitter sessions. Depends on block order, not the absolute text offset.
+  static func codeBlockSlot(in storage: NSAttributedString, at location: Int) -> Int {
+    let all = NSRange(location: 0, length: storage.length)
+    let fenceKey = RichRun.key("fence")
+    let payloadKey = RichRun.key("payload")
+    var slot = 0
+    var result = 0
+    storage.enumerateAttribute(fenceKey, in: all, options: []) { value, range, stop in
+      guard value != nil,
+        storage.attribute(payloadKey, at: range.location, effectiveRange: nil) == nil
+      else { return }
+      if range.location > location {
+        stop.pointee = true
+        return
+      }
+      if location < NSMaxRange(range) {
+        result = slot
+        stop.pointee = true
+        return
+      }
+      slot += 1
+    }
+    return result
+  }
+
+  /// Applies only the foreground color spans that differ between two token
+  /// lists, or that were cleared by the current paint range.
+  static func applyTokenChanges(
+    old: [HaruCodeHighlightCache.Token],
+    new: [HaruCodeHighlightCache.Token],
+    blockStart: Int,
+    blockEnd: Int,
+    repaintRange: NSRange,
+    storage: NSMutableAttributedString
+  ) {
+    let limit = max(0, blockEnd - blockStart)
+    var oldIndex = 0
+    var newIndex = 0
+    var oldEnd = -1
+    var newEnd = -1
+    var oldKind: String? = nil
+    var newKind: String? = nil
+    var position = 0
+    let repaintEnd = NSMaxRange(repaintRange)
+
+    func nextBoundary() -> Int {
+      let oldBound =
+        oldEnd >= 0
+        ? oldEnd : (oldIndex < old.count ? min(limit, max(0, old[oldIndex].start)) : Int.max)
+      let newBound =
+        newEnd >= 0
+        ? newEnd : (newIndex < new.count ? min(limit, max(0, new[newIndex].start)) : Int.max)
+      return min(oldBound, newBound)
+    }
+
+    while true {
+      let boundary = nextBoundary()
+      if boundary == Int.max { break }
+      if boundary > position {
+        let location = blockStart + position
+        let length = boundary - position
+        let absoluteEnd = location + length
+        let painted = absoluteEnd > repaintRange.location && location < repaintEnd
+        if oldKind != newKind || (newKind != nil && painted) {
+          let color = newKind.flatMap { HaruSyntaxTheme.color(for: $0) } ?? EditorColor.labelColor
+          storage.addAttribute(
+            .foregroundColor, value: color, range: NSRange(location: location, length: length))
+        }
+        position = boundary
+      }
+      var progressed = false
+      if oldEnd >= 0, oldEnd == boundary {
+        oldIndex += 1
+        oldEnd = -1
+        oldKind = nil
+        progressed = true
+      }
+      if newEnd >= 0, newEnd == boundary {
+        newIndex += 1
+        newEnd = -1
+        newKind = nil
+        progressed = true
+      }
+      if oldEnd < 0, oldIndex < old.count, old[oldIndex].start <= boundary {
+        oldEnd = min(limit, old[oldIndex].start + old[oldIndex].length)
+        oldKind = old[oldIndex].kind
+        progressed = true
+      }
+      if newEnd < 0, newIndex < new.count, new[newIndex].start <= boundary {
+        newEnd = min(limit, new[newIndex].start + new[newIndex].length)
+        newKind = new[newIndex].kind
+        progressed = true
+      }
+      if !progressed { break }
+    }
+  }
+
   static func paint(
     _ storage: NSMutableAttributedString,
     base: EditorFont,
     changed: NSRange? = nil,
     containerWidth: CGFloat = 680,
-    tokenProvider: ((_ language: String, _ source: String, _ range: NSRange) -> [HaruCodeHighlightCache.Token]?)? = nil
+    tokenProvider: ((_ language: String, _ source: String, _ range: NSRange, _ slot: Int) -> [HaruCodeHighlightCache.Token]?)? = nil
   ) {
     let trace = HaruEditorTrace.begin("Formatting.paint")
     var affectedCharacters: UInt64 = 0
@@ -697,33 +944,25 @@ extension Formatting {
       } else {
         end = NSMaxRange(all)
       }
-      // If any line in range is part of a table or fenced code block, expand to cover
-      // the whole block so column widths, gutter digits, and Tree-sitter tokens stay exact.
+      // Tables always repaint as a whole because column widths depend on every
+      // cell. Code blocks only repaint as a whole when their gutter metrics
+      // actually changed; ordinary edits repaint the touched lines.
       func isTableLine(_ loc: Int) -> Bool {
         guard loc >= 0, loc < text.length else { return false }
         return storage.attribute(RichRun.key("tableHeader"), at: loc, effectiveRange: nil) != nil
           || storage.attribute(RichRun.key("tableRow"), at: loc, effectiveRange: nil) != nil
       }
-      func isFenceLine(_ loc: Int) -> Bool {
-        guard loc >= 0, loc < text.length else { return false }
-        return storage.attribute(RichRun.key("fence"), at: loc, effectiveRange: nil) != nil
-          && storage.attribute(RichRun.key("payload"), at: loc, effectiveRange: nil) == nil
-      }
-      while start > 0 && (isTableLine(start) || isFenceLine(start)) {
+      while start > 0 && isTableLine(start) {
         let prev = text.lineRange(for: NSRange(location: start - 1, length: 0))
-        if (isTableLine(start) && isTableLine(prev.location))
-          || (isFenceLine(start) && isFenceLine(prev.location))
-        {
+        if isTableLine(prev.location) {
           start = prev.location
         } else {
           break
         }
       }
-      while end < text.length && end > 0 && (isTableLine(end - 1) || isFenceLine(end - 1)) {
+      while end < text.length && end > 0 && isTableLine(end - 1) {
         let next = text.lineRange(for: NSRange(location: end, length: 0))
-        if (isTableLine(end - 1) && isTableLine(next.location))
-          || (isFenceLine(end - 1) && isFenceLine(next.location))
-        {
+        if isTableLine(next.location) {
           end = NSMaxRange(next)
         } else {
           break
@@ -733,6 +972,51 @@ extension Formatting {
     } else {
       all = NSRange(location: 0, length: text.length)
     }
+    if changed != nil, text.length > 0, all.location < text.length {
+      var expanded = all
+      let fenceKey = RichRun.key("fence")
+      let payloadKey = RichRun.key("payload")
+      let full = NSRange(location: 0, length: text.length)
+      var cursor = text.lineRange(for: NSRange(location: all.location, length: 0)).location
+      let limit = NSMaxRange(all)
+      var lastCheckedFence = -1
+      while cursor < limit, cursor < text.length {
+        let line = text.lineRange(for: NSRange(location: cursor, length: 0))
+        if storage.attribute(fenceKey, at: cursor, effectiveRange: nil) != nil,
+          storage.attribute(payloadKey, at: cursor, effectiveRange: nil) == nil
+        {
+          var fenceRun = NSRange()
+          _ = storage.attribute(fenceKey, at: cursor, longestEffectiveRange: &fenceRun, in: full)
+          if fenceRun.location != lastCheckedFence {
+            lastCheckedFence = fenceRun.location
+            if let metrics = codeBlockMetrics(storage, text: text, fenceRange: fenceRun) {
+              var stored = storage.attribute(codeBlockDigits, at: cursor, effectiveRange: nil) as? Int
+              if stored == nil, line.length > 0 {
+                stored = storage.attribute(codeBlockDigits, at: NSMaxRange(line) - 1, effectiveRange: nil) as? Int
+              }
+              if stored == nil {
+                stored = storage.attribute(codeBlockDigits, at: metrics.lastLineStart, effectiveRange: nil) as? Int
+              }
+              if stored != metrics.digits {
+                var blockStart = metrics.firstLineStart
+                var blockEnd = metrics.lineEnd
+                if blockStart > 0 {
+                  blockStart = text.lineRange(for: NSRange(location: blockStart - 1, length: 0)).location
+                }
+                if blockEnd < text.length {
+                  blockEnd = NSMaxRange(text.lineRange(for: NSRange(location: blockEnd, length: 0)))
+                }
+                expanded = NSUnionRange(
+                  expanded, NSRange(location: blockStart, length: blockEnd - blockStart))
+              }
+            }
+          }
+        }
+        if NSMaxRange(line) <= cursor { break }
+        cursor = NSMaxRange(line)
+      }
+      all = expanded
+    }
     affectedCharacters = UInt64(all.length)
 
     storage.beginEditing()
@@ -741,7 +1025,7 @@ extension Formatting {
       NSAttributedString.Key.backgroundColor, .link, .strikethroughStyle,
       .underlineStyle, .baselineOffset, .paragraphStyle,
       checkMarker, linkIcon, linkTint, .kern,
-      inlineCodePill, codeBlockLine, quoteBlockLine, calloutKind, tableColumnStops,
+      inlineCodePill, codeBlockLine, codeBlockDigits, quoteBlockLine, calloutKind, tableColumnStops,
     ] + WritingAction.inline.map(\.attribute) {
       storage.removeAttribute(key, range: all)
     }
@@ -1089,53 +1373,124 @@ extension Formatting {
     }
 
     // Apply dynamic line-number gutter paragraph styles and cached Tree-sitter syntax colors
-    // per contiguous fenced code block.
+    // per contiguous fenced code block. Incremental paints cover only the
+    // touched lines but read block geometry from the full semantic fence run.
+    let fullStorageRange = NSRange(location: 0, length: storage.length)
+    var computedCodeSlots: [Int: Int]?
     for group in codeGroups {
-      guard let firstIdx = group.first, let lastIdx = group.last else { continue }
-      let lineCount = group.count
-      let blockStart = lines[firstIdx].range.location
-      let blockEnd = NSMaxRange(lines[lastIdx].range)
+      guard let firstIdx = group.first, firstIdx < lines.count else { continue }
+      let probe = lines[firstIdx].range.location
+      var fenceRun = NSRange()
+      guard storage.attribute(
+        RichRun.key("fence"), at: probe, longestEffectiveRange: &fenceRun, in: fullStorageRange
+      ) != nil, let metrics = codeBlockMetrics(storage, text: text, fenceRange: fenceRun)
+      else { continue }
+      let blockStart = metrics.firstLineStart
+      let blockEnd = metrics.lineEnd
       let blockRange = NSRange(location: blockStart, length: blockEnd - blockStart)
       guard blockRange.length > 0 else { continue }
 
-      // Re-apply code block paragraph style with exact gutter width for `lineCount` and 4-column tab stops.
-      var prevAfterForCode: CGFloat = 0
-      if firstIdx > 0 {
-        let prevRange = lines[firstIdx - 1].range
-        prevAfterForCode = (storage.attribute(.paragraphStyle, at: prevRange.location, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing ?? 0
-      } else if blockStart > 0 {
-        let prevLine = text.lineRange(for: NSRange(location: blockStart - 1, length: 0))
-        prevAfterForCode = (storage.attribute(.paragraphStyle, at: prevLine.location, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing ?? 0
-      }
-      for (offset, lineIdx) in group.enumerated() {
+      for lineIdx in group {
         let lineRange = lines[lineIdx].range
-        let nextRaw = lineIdx + 1 < lines.count ? lines[lineIdx + 1].raw : nextRawAfterAll
-        let (codeStyle, effectiveAfter) = HaruDocumentTypography.codeBlockParagraphStyle(
-          lineCount: lineCount,
-          firstLine: offset == 0,
-          lastLine: offset == lineCount - 1,
+        let firstLine = lineRange.location == metrics.firstLineStart
+        let lastLine = lineRange.location == metrics.lastLineStart
+        var previousAfter: CGFloat = 0
+        if firstLine, metrics.firstLineStart > 0 {
+          let prevLine = text.lineRange(
+            for: NSRange(location: metrics.firstLineStart - 1, length: 0))
+          previousAfter =
+            (storage.attribute(.paragraphStyle, at: prevLine.location, effectiveRange: nil)
+              as? NSParagraphStyle)?.paragraphSpacing ?? 0
+        }
+        let nextIsEmpty: Bool
+        if lastLine, metrics.lineEnd < text.length {
+          let nextLine = text.lineRange(for: NSRange(location: metrics.lineEnd, length: 0))
+          nextIsEmpty = isEmpty(classifyLine(nextLine))
+        } else {
+          nextIsEmpty = false
+        }
+        let (codeStyle, _) = HaruDocumentTypography.codeBlockParagraphStyle(
+          lineCount: metrics.lineCount,
+          firstLine: firstLine,
+          lastLine: lastLine,
           base: base,
           isFirstBlock: lineRange.location == 0,
-          previousAfter: prevAfterForCode,
-          nextIsEmpty: isEmpty(nextRaw)
+          previousAfter: previousAfter,
+          nextIsEmpty: nextIsEmpty
         )
         storage.addAttribute(.paragraphStyle, value: codeStyle, range: lineRange)
-        prevAfterForCode = effectiveAfter
+        storage.addAttribute(codeBlockDigits, value: metrics.digits, range: lineRange)
       }
 
       // Apply Tree-sitter semantic foreground colors (never modifying font, geometry, or RichRuns).
+      // Cached tokens are diffed against the previously painted tokens for this block;
+      // only changed spans and lines cleared by this paint receive attributes.
       let language = (storage.attribute(RichRun.key("fence"), at: blockStart, effectiveRange: nil) as? String) ?? ""
       let source = text.substring(with: blockRange)
-      let tokens: [HaruCodeHighlightCache.Token]
+      let tokens: [HaruCodeHighlightCache.Token]?
       if let tokenProvider {
-        tokens = tokenProvider(language, source, blockRange) ?? []
+        var slot = storage.attribute(codeBlockSlot, at: blockStart, effectiveRange: nil) as? Int
+        if slot == nil {
+          if computedCodeSlots == nil {
+            var slots: [Int: Int] = [:]
+            let fenceKey = RichRun.key("fence")
+            let payloadKey = RichRun.key("payload")
+            var index = 0
+            storage.enumerateAttribute(fenceKey, in: fullStorageRange, options: []) {
+              value, range, _ in
+              guard value != nil,
+                storage.attribute(payloadKey, at: range.location, effectiveRange: nil) == nil
+              else { return }
+              let lineStart = text.lineRange(
+                for: NSRange(location: range.location, length: 0)).location
+              slots[lineStart] = index
+              index += 1
+            }
+            computedCodeSlots = slots
+          }
+          let assigned = computedCodeSlots?[blockStart]
+            ?? codeBlockSlot(in: storage, at: blockStart)
+          storage.addAttribute(codeBlockSlot, value: assigned, range: blockRange)
+          slot = assigned
+        }
+        tokens = tokenProvider(language, source, blockRange, slot ?? 0)
       } else {
         tokens = HaruCodeHighlightCache.tokens(language: language, source: source)
       }
-      for token in tokens {
-        let tokenRange = NSRange(location: blockStart + token.start, length: token.length)
-        guard NSMaxRange(tokenRange) <= blockEnd, let color = HaruSyntaxTheme.color(for: token.kind) else { continue }
-        storage.addAttribute(.foregroundColor, value: color, range: tokenRange)
+      if let tokens {
+        let record: HaruCodeTokenRecord?
+        if let existing = storage.attribute(
+          codeTokenRecord, at: blockStart, effectiveRange: nil) as? HaruCodeTokenRecord
+        {
+          record = existing
+        } else if blockEnd > blockStart,
+          let tail = storage.attribute(
+            codeTokenRecord, at: blockEnd - 1, effectiveRange: nil) as? HaruCodeTokenRecord
+        {
+          record = tail
+        } else {
+          record = nil
+        }
+        if let record {
+          applyTokenChanges(
+            old: record.tokens, new: tokens, blockStart: blockStart, blockEnd: blockEnd,
+            repaintRange: all, storage: storage)
+        } else {
+          // No prior token list: repaint base colors and every token once.
+          storage.addAttribute(
+            .foregroundColor, value: EditorColor.labelColor, range: blockRange)
+          for token in tokens {
+            let tokenRange = NSRange(location: blockStart + token.start, length: token.length)
+            guard NSMaxRange(tokenRange) <= blockEnd,
+              let color = HaruSyntaxTheme.color(for: token.kind)
+            else { continue }
+            storage.addAttribute(.foregroundColor, value: color, range: tokenRange)
+          }
+        }
+        if record?.tokens != tokens {
+          storage.addAttribute(
+            codeTokenRecord, value: HaruCodeTokenRecord(tokens: tokens), range: blockRange)
+        }
       }
     }
   }

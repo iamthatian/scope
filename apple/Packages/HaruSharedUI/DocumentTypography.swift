@@ -454,36 +454,133 @@
 
   private struct Key: Hashable, Sendable {
     let language: String
-    let source: String
+    let length: Int
+    let digestA: UInt64
+    let digestB: UInt64
   }
 
-  private struct SessionKey: Hashable {
+  private struct Entry {
+    var tokens: [Token]
+    var cost: Int
+    var lastUse: UInt64
+  }
+
+  private struct SessionKey: Hashable, Sendable {
     let storage: ObjectIdentifier
     let slot: Int
   }
 
-  private static var cache: [Key: [Token]] = [:]
-  private static let maxEntries = 256
-  private static var sessions: [SessionKey: String] = [:]
-  private static var inFlight: [Key: [@MainActor () -> Void]] = [:]
-  private static var generation: UInt64 = 0
+  private struct SessionState {
+    let id: String
+    var lastUse: UInt64
+  }
+
+  private struct Request {
+    let key: Key
+    let language: String
+    let source: String
+    let sessionID: String
+    let serial: UInt64
+    var completions: [@MainActor () -> Void]
+  }
+
+  private struct RunningJob {
+    let serial: UInt64
+    let request: Request
+  }
+
+  // Bound memory by token count and source size instead of clearing the whole
+  // cache at a fixed entry count (which caused synchronized rebuild spikes).
+  private static var cache: [Key: Entry] = [:]
+  private static var cacheCost = 0
+  private static let maxEntries = 512
+  private static let maxCost = 8 * 1024 * 1024
+  private static let maxSessions = 128
+  private static let maxConcurrentParses = 4
+
+  private static var sessions: [SessionKey: SessionState] = [:]
+  private static var pending: [SessionKey: Request] = [:]
+  private static var running: [SessionKey: RunningJob] = [:]
+  private static var waiting: [SessionKey] = []
+  private static var activeParses = 0
+  private static var tick: UInt64 = 0
+  private static var serial: UInt64 = 0
 
   private static func normalized(_ language: String) -> String {
     language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   }
 
+  private static func nextTick() -> UInt64 {
+    tick &+= 1
+    return tick
+  }
+
+  /// Content identity without retaining the full source string in the cache.
+  /// Two independent 64-bit accumulators keep accidental collisions negligible
+  /// for in-memory syntax tokens.
+  private static func key(language: String, source: String) -> Key {
+    var a: UInt64 = 0xcbf2_9ce4_8422_2325
+    var b: UInt64 = 0x9e37_79b9_7f4a_7c15
+    var count = 0
+    func mix(_ buffer: UnsafeBufferPointer<UInt8>) {
+      count = buffer.count
+      for byte in buffer {
+        let value = UInt64(byte)
+        a = (a ^ value) &* 0x0000_0100_0000_01b3
+        b = ((b &+ value) &* 0x0000_0100_0000_01b3) ^ (b >> 29)
+      }
+    }
+    let contiguous = source.utf8.withContiguousStorageIfAvailable { buffer in
+      mix(buffer)
+      return true
+    }
+    if contiguous != true {
+      for byte in source.utf8 {
+        let value = UInt64(byte)
+        a = (a ^ value) &* 0x0000_0100_0000_01b3
+        b = ((b &+ value) &* 0x0000_0100_0000_01b3) ^ (b >> 29)
+        count += 1
+      }
+    }
+    return Key(
+      language: language, length: count,
+      digestA: a ^ UInt64(count), digestB: b ^ (UInt64(count) << 32))
+  }
+
+  private static func lookup(_ key: Key) -> [Token]? {
+    guard cache[key] != nil else { return nil }
+    cache[key]?.lastUse = nextTick()
+    return cache[key]?.tokens
+  }
+
+  private static func store(key: Key, tokens: [Token]) {
+    let cost = 128 + tokens.count * 24
+    if let existing = cache[key] { cacheCost -= existing.cost }
+    cache[key] = Entry(tokens: tokens, cost: cost, lastUse: nextTick())
+    cacheCost += cost
+    while cache.count > maxEntries || cacheCost > maxCost, !cache.isEmpty {
+      guard let victim = cache.min(by: { $0.value.lastUse < $1.value.lastUse })?.key else {
+        break
+      }
+      if let removed = cache.removeValue(forKey: victim) {
+        cacheCost -= removed.cost
+        HaruEditorTrace.count("highlight.cacheEvictions")
+      }
+    }
+  }
+
   static func cachedTokens(language: String, source: String) -> [Token]? {
     let lang = normalized(language)
     guard !lang.isEmpty, !source.isEmpty else { return [] }
-    return cache[Key(language: lang, source: source)]
+    return lookup(key(language: lang, source: source))
   }
 
   /// Synchronous cache-or-parse path used by non-editor callers and tests.
   static func tokens(language: String, source: String) -> [Token] {
     let lang = normalized(language)
     guard !lang.isEmpty, !source.isEmpty else { return [] }
-    let key = Key(language: lang, source: source)
-    if let hit = cache[key] {
+    let key = key(language: lang, source: source)
+    if let hit = lookup(key) {
       HaruEditorTrace.count("highlight.cacheHits")
       return hit
     }
@@ -497,15 +594,10 @@
     return result
   }
 
-  private static func store(key: Key, tokens: [Token]) {
-    if cache.count >= maxEntries, cache[key] == nil {
-      cache.removeAll(keepingCapacity: true)
-    }
-    cache[key] = tokens
-  }
-
   /// Returns cached tokens immediately, or schedules an incremental background
   /// parse and invokes `completion` on the main actor once the block is ready.
+  /// Requests are coalesced per structural block identity (storage + block
+  /// ordinal) and only the latest pending edit for a block is parsed next.
   static func requestTokens(
     language: String,
     source: String,
@@ -515,62 +607,125 @@
   ) -> [Token]? {
     let lang = normalized(language)
     guard !lang.isEmpty, !source.isEmpty else { return [] }
-    let key = Key(language: lang, source: source)
-    if let hit = cache[key] { return hit }
+    let key = key(language: lang, source: source)
+    if let hit = lookup(key) { return hit }
     // Small blocks parse cheaper than a task hop and keep immediate feedback
     // while typing; large blocks move to an incremental background session.
     if source.utf8.count <= 4096 {
       return tokens(language: language, source: source)
     }
-    if inFlight[key] != nil {
-      inFlight[key]?.append(completion)
+    let sessionKey = SessionKey(storage: storage, slot: slot)
+    if var existing = pending[sessionKey], existing.key == key {
+      existing.completions.append(completion)
+      pending[sessionKey] = existing
       return nil
     }
-    inFlight[key] = [completion]
-    let sessionKey = SessionKey(storage: storage, slot: slot)
-    let sessionID: String
-    if let existing = sessions[sessionKey] {
-      sessionID = existing
-    } else {
-      if sessions.count >= 128 {
-        for id in sessions.values { haruHighlightSessionClose(sessionId: id) }
-        sessions.removeAll(keepingCapacity: true)
-      }
-      let id = UUID().uuidString
-      sessions[sessionKey] = id
-      sessionID = id
-    }
-    generation &+= 1
-    let requestGeneration = generation
+    serial &+= 1
+    let request = Request(
+      key: key, language: lang, source: source, sessionID: sessionID(for: sessionKey),
+      serial: serial, completions: [completion])
     HaruEditorTrace.count("highlight.asyncRequests")
     HaruEditorTrace.count("highlight.sourceBytes", UInt64(source.utf8.count))
+    enqueue(sessionKey, request)
+    return nil
+  }
+
+  private static func sessionID(for sessionKey: SessionKey) -> String {
+    if var state = sessions[sessionKey] {
+      state.lastUse = nextTick()
+      sessions[sessionKey] = state
+      return state.id
+    }
+    if sessions.count >= maxSessions,
+      let victim = sessions.min(by: { $0.value.lastUse < $1.value.lastUse })?.key
+    {
+      if let removed = sessions.removeValue(forKey: victim) {
+        haruHighlightSessionClose(sessionId: removed.id)
+        HaruEditorTrace.count("highlight.sessionEvictions")
+      }
+    }
+    let id = UUID().uuidString
+    sessions[sessionKey] = SessionState(id: id, lastUse: nextTick())
+    return id
+  }
+
+  private static func enqueue(_ sessionKey: SessionKey, _ request: Request) {
+    pending[sessionKey] = request
+    if activeParses < maxConcurrentParses, running[sessionKey] == nil {
+      start(sessionKey)
+    } else if !waiting.contains(sessionKey) {
+      waiting.append(sessionKey)
+    }
+  }
+
+  private static func start(_ sessionKey: SessionKey) {
+    guard let request = pending.removeValue(forKey: sessionKey) else { return }
+    if lookup(request.key) != nil {
+      let completions = request.completions
+      Task { @MainActor in
+        for completion in completions { completion() }
+      }
+      return
+    }
+    running[sessionKey] = RunningJob(serial: request.serial, request: request)
+    activeParses += 1
+    let language = request.language
+    let source = request.source
+    let sessionID = request.sessionID
+    let serial = request.serial
+    let key = request.key
     Task.detached(priority: .userInitiated) {
       let trace = HaruEditorTrace.begin("haruHighlightCode")
       let spans = haruHighlightSessionParse(
-        sessionId: sessionID, language: lang, source: source)
+        sessionId: sessionID, language: language, source: source)
       trace.end()
       let tokens = spans.map { Token(start: Int($0.start), length: Int($0.length), kind: $0.kind) }
       await MainActor.run {
         HaruCodeHighlightCache.finish(
-          key: key, tokens: tokens, generation: requestGeneration)
+          sessionKey: sessionKey, serial: serial, key: key, tokens: tokens)
       }
     }
-    return nil
   }
 
-  private static func finish(key: Key, tokens: [Token], generation requestGeneration: UInt64) {
-    // A newer request for the same block may have superseded this one; the cache
-    // remains content-addressed, so only completions for the current generation run.
+  private static func finish(
+    sessionKey: SessionKey, serial: UInt64, key: Key, tokens: [Token]
+  ) {
+    guard let job = running[sessionKey], job.serial == serial else { return }
+    running.removeValue(forKey: sessionKey)
+    activeParses = max(0, activeParses - 1)
     store(key: key, tokens: tokens)
-    guard requestGeneration == generation || inFlight[key] != nil else { return }
-    let completions = inFlight.removeValue(forKey: key) ?? []
-    for completion in completions { completion() }
+    // A newer edit for this block supersedes the finished request's refresh.
+    if let next = pending.removeValue(forKey: sessionKey) {
+      pending[sessionKey] = next
+      if activeParses < maxConcurrentParses {
+        start(sessionKey)
+      } else if !waiting.contains(sessionKey) {
+        waiting.append(sessionKey)
+      }
+    } else {
+      for completion in job.request.completions { completion() }
+    }
+    pump()
+  }
+
+  private static func pump() {
+    while activeParses < maxConcurrentParses, !waiting.isEmpty {
+      let next = waiting.removeFirst()
+      guard pending[next] != nil, running[next] == nil else { continue }
+      start(next)
+    }
   }
 
   static func clear() {
-    for id in sessions.values { haruHighlightSessionClose(sessionId: id) }
+    for state in sessions.values { haruHighlightSessionClose(sessionId: state.id) }
     sessions.removeAll(keepingCapacity: false)
-    inFlight.removeAll(keepingCapacity: false)
+    pending.removeAll(keepingCapacity: false)
+    running.removeAll(keepingCapacity: false)
+    waiting.removeAll(keepingCapacity: false)
     cache.removeAll(keepingCapacity: false)
+    cacheCost = 0
+    activeParses = 0
+    tick = 0
+    serial = 0
   }
 }

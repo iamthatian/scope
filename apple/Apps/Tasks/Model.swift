@@ -164,13 +164,10 @@ enum Scope: String, CaseIterable {
   @Published var pendingChord: String?
   @Published var panel: TaskPanel?
   @Published var connection: TaskPanel?
-  private let completionToastID = UUID()
-  private let trashSubtasksToastID = UUID()
-  private let reopenParentToastID = UUID()
 
   func dismissCompletionToast() -> Bool {
-    guard feedback.visibleToasts.contains(where: { $0.id == completionToastID }) else { return false }
-    feedback.dismissToast(id: completionToastID)
+    guard feedback.confirmation?.kind == "tasks.confirmCompletion" else { return false }
+    feedback.confirmation = nil
     return true
   }
 
@@ -193,7 +190,6 @@ enum Scope: String, CaseIterable {
       ? String(localized: "1 subtask is unfinished.")
       : String(localized: "\(unfinished.count) subtasks are unfinished.")
 
-    // The window stays interactive while the choice is pending.
     let choose: @MainActor (Bool) -> Void = { [weak self] all in
       guard let self else { return }
       let byID = self.tasksByID
@@ -205,14 +201,13 @@ enum Scope: String, CaseIterable {
         self.confirmCompletion(current, resolve: resolve) { return }
       resolve(current, all)
     }
-    feedback.dismissToast(id: completionToastID)
-    feedback.present(FeedbackItem(
-      id: completionToastID, dedupeKey: "tasks.confirmCompletion", presentation: .toast,
-      severity: .neutral, priority: .important, lifetime: .persistent, symbol: "checklist",
-      title: title, detail: detail,
-      action: FeedbackAction(title: String(localized: "Complete all")) { choose(true) },
+    feedback.confirmation = FeedbackConfirmation(
+      kind: "tasks.confirmCompletion",
+      title: title,
+      message: detail,
+      primaryAction: FeedbackAction(title: String(localized: "Complete all")) { choose(true) },
       secondaryAction: FeedbackAction(title: String(localized: "Complete parent only")) { choose(false) }
-    ))
+    )
     return true
   }
 
@@ -242,14 +237,13 @@ enum Scope: String, CaseIterable {
       resolve(current, deleteAll)
     }
 
-    feedback.dismissToast(id: trashSubtasksToastID)
-    feedback.present(FeedbackItem(
-      id: trashSubtasksToastID, dedupeKey: "tasks.confirmTrashSubtasks", presentation: .toast,
-      severity: .neutral, priority: .important, lifetime: .persistent, symbol: "trash",
-      title: title, detail: detail,
-      action: FeedbackAction(title: String(localized: "Delete all")) { choose(true) },
+    feedback.confirmation = FeedbackConfirmation(
+      kind: "tasks.confirmTrashSubtasks",
+      title: title,
+      message: detail,
+      primaryAction: FeedbackAction(title: String(localized: "Delete all"), role: .destructive) { choose(true) },
       secondaryAction: FeedbackAction(title: String(localized: "Detach subtasks")) { choose(false) }
-    ))
+    )
     return true
   }
   @Published var overview: CollectionRecord?
@@ -294,23 +288,97 @@ enum Scope: String, CaseIterable {
   func project(_ row: Todo) -> ProjectPlan? {
     propertyRecord(row.collectionID)?.planning
   }
+  func workflowStages(for row: Todo) -> [Stage] {
+    let stages = project(row)?.stages ?? Stage.standard
+    return stages.isEmpty ? Stage.standard : stages
+  }
+  func defaultActiveStage(for row: Todo) -> Stage {
+    let stages = workflowStages(for: row)
+    return stages.first { $0.category == "ready" }
+      ?? stages.first { $0.category != "done" && $0.category != "canceled" }
+      ?? stages.first
+      ?? Stage.standard[1]
+  }
   func stage(_ row: Todo) -> Stage {
-    let key = plan.stages?[row.id.uuidString] ?? "ready"
-    return (project(row)?.stages ?? Stage.standard).first { $0.id == key }
-      ?? Stage.standard.first { $0.id == key }
-      ?? Stage(id: key, name: key, category: "started")
+    let stages = workflowStages(for: row)
+    if let key = plan.stages?[row.id.uuidString] {
+      return stages.first { $0.id == key }
+        ?? Stage.standard.first { $0.id == key }
+        ?? Stage(id: key, name: key, category: "started")
+    }
+    // Compact plans omit the ordinary ready state. Resolve through the task's
+    // own workflow instead of assuming the literal standard "ready" id.
+    if let status = row.status, !status.isEmpty {
+      if let match = stages.first(where: { $0.id == status || $0.name == status }) {
+        return match
+      }
+      if let match = Stage.standard.first(where: { $0.id == status || $0.name == status }) {
+        return match
+      }
+    }
+    return defaultActiveStage(for: row)
+  }
+  func lifecycleGlyph(for row: Todo) -> TaskLifecycleGlyph {
+    TaskLifecycleGlyph.resolve(
+      completed: row.completed != nil,
+      canceled: row.canceled != nil,
+      stage: stage(row),
+      defaultActiveStage: defaultActiveStage(for: row)
+    )
   }
   func availableStages(for row: Todo) -> [Stage] {
-    project(row)?.stages ?? Stage.standard
+    workflowStages(for: row)
   }
   func availableStages(for rows: [Todo]) -> [Stage] {
-    let projectIDs = Set(rows.compactMap(\.collectionID))
-    if projectIDs.count == 1, let id = projectIDs.first,
-      let stages = catalog.records.first(where: { $0.id == id })?.planning?.stages
+    guard let first = rows.first else { return Stage.standard }
+    // A status mutation must follow the task's originating workflow, never
+    // whichever project happens to be open in the sidebar.
+    if let id = first.collectionID,
+      let stages = catalog.records.first(where: { $0.id == id })?.planning?.stages, !stages.isEmpty
     {
       return stages
     }
-    return currentProject?.planning?.stages ?? Stage.standard
+    return Stage.standard
+  }
+  func taskDatePresentation(for row: Todo) -> TaskDatePresentation? {
+    let planned = row.planned
+    let due = row.date
+    guard planned != nil || due != nil else { return nil }
+    let calendar = Calendar.current
+    let field: TaskDateField
+    let primary: Date
+    var additional = false
+    switch (planned, due) {
+    case let (planned?, due?):
+      if calendar.isDate(planned, inSameDayAs: due) {
+        field = .planned
+        primary = planned
+      } else {
+        additional = true
+        switch filter.sort {
+        case "planned":
+          field = .planned
+          primary = planned
+        case "date":
+          field = .due
+          primary = due
+        default:
+          // Match the effective schedule used by Today/Upcoming and default ordering.
+          field = planned <= due ? .planned : .due
+          primary = field == .planned ? planned : due
+        }
+      }
+    case let (planned?, nil):
+      field = .planned
+      primary = planned
+    case let (nil, due?):
+      field = .due
+      primary = due
+    case (nil, nil):
+      return nil
+    }
+    return TaskDatePresentation(date: primary, field: field, hasAdditional: additional,
+      planned: planned, due: due)
   }
   func stageColor(_ stage: Stage) -> Color {
     HaruColors.namedColor(stage.color) ?? Kind.tasks.tint
@@ -970,7 +1038,7 @@ enum Scope: String, CaseIterable {
   var listProperties: Set<TaskPropertyKey> {
     get {
       if let saved = displayState.preferences.listProperties {
-        return Set(saved.compactMap(TaskPropertyKey.init(rawValue:)))
+        return TaskPropertyKey.migrated(saved)
       }
       return .defaultList
     }
@@ -984,7 +1052,7 @@ enum Scope: String, CaseIterable {
   var boardProperties: Set<TaskPropertyKey> {
     get {
       if let saved = displayState.preferences.boardProperties {
-        return Set(saved.compactMap(TaskPropertyKey.init(rawValue:)))
+        return TaskPropertyKey.migrated(saved)
       }
       return displayState.preferences.boardDetails == false ? .compactBoard : .defaultBoard
     }
@@ -1417,27 +1485,17 @@ enum Scope: String, CaseIterable {
   }
   let composer = TaskComposerCoordinator()
   let inlineSubtaskComposer = TaskComposerCoordinator(persistDrafts: false)
-  @Published var creationNotice: TaskCreationNotice?
-  private var creationNoticeTask: Task<Void, Never>?
   @Published var review: ReviewView?
   @Published var repeatTask: Todo?
   var earliestUpcoming: Date {
     Calendar.current.dateInterval(of: .day, for: Date())?.end ?? Date()
   }
   func showCreationNotice(taskID: UUID, destinationName: String) {
-    creationNoticeTask?.cancel()
-    creationNotice = TaskCreationNotice(taskID: taskID, destinationName: destinationName)
     feedback.post(
       .taskCreatedOutsideView(destination: destinationName, filtered: hasActiveFilter) { [weak self] in
         guard let self, let task = self.item(taskID) else { return }
         self.jump(task)
-        self.creationNotice = nil
       })
-    creationNoticeTask = Task { [weak self] in
-      try? await Task.sleep(for: .seconds(4.5))
-      guard !Task.isCancelled else { return }
-      self?.creationNotice = nil
-    }
   }
   var emptyTitle: String {
     if hasActiveFilter { return "No matching tasks" }
@@ -2780,10 +2838,33 @@ enum Scope: String, CaseIterable {
         if let sel = self.selected, rootIDs.contains(sel) { self.selected = nil }
       }
     }) { return false }
+    let completeAllCount =
+      command == "completeAll"
+      ? rows.filter { $0.completed == nil && $0.canceled == nil }.count + unfinishedSubtasks(of: rows).count
+      : 0
     func didChange() {
       if command == "trash" || command == "trashDetachingChildren" {
-        let message = rows.count == 1 ? "Task moved to Trash" : "\(rows.count) tasks moved to Trash"
-        showTrashNotice(message)
+        let receipt = topUndoReceipt
+        feedback.post(
+          .itemsTrashed(
+            count: rows.count,
+            singular: "task",
+            plural: "tasks",
+            undo: { [weak self] in
+              if let receipt { self?.undo(receipt: receipt) }
+            },
+            receipt: receipt
+          ))
+      } else if command == "completeAll" && completeAllCount > 0 {
+        let receipt = topUndoReceipt
+        feedback.post(
+          .tasksBulkCompleted(
+            count: completeAllCount,
+            undo: { [weak self] in
+              if let receipt { self?.undo(receipt: receipt) }
+            },
+            receipt: receipt
+          ))
       }
       let preservesSelection = [
         "stage", "priority", "deadline", "schedule", "milestone", "section",
@@ -2798,7 +2879,11 @@ enum Scope: String, CaseIterable {
       }
     }
     if fromDrop {
-      return submitDrop(action: command, write: { try TaskAccess.change(rows, command, value) }) { [self] success in
+      return submitDrop(
+        action: command,
+        affectedIDs: Set(rows.map(\.id)),
+        write: { try TaskAccess.change(rows, command, value) }
+      ) { [self] success in
         guard success else { return }
         lastToggle = nil
         if finishing || command == "completeAll" {
@@ -2808,7 +2893,11 @@ enum Scope: String, CaseIterable {
       }
     }
     do {
-      remember(try TaskAccess.change(rows, command, value), action: command)
+      remember(
+        try TaskAccess.change(rows, command, value),
+        action: command,
+        affectedIDs: Set(rows.map(\.id))
+      )
       error = nil
       lastToggle = nil
       reload()
@@ -2828,6 +2917,15 @@ enum Scope: String, CaseIterable {
     if change(active, "complete") {
       for row in active { recentlyCompleted.insert(row.id) }
       reconcileSelection(visibleIDs: Set(visible.map(\.id)))
+      let receipt = topUndoReceipt
+      feedback.post(
+        .tasksBulkCompleted(
+          count: active.count,
+          undo: { [weak self] in
+            if let receipt { self?.undo(receipt: receipt) }
+          },
+          receipt: receipt
+        ))
     }
   }
   func bulkReopen(_ rows: [Todo]) {
@@ -2836,6 +2934,15 @@ enum Scope: String, CaseIterable {
     if change(closed, "reopen") {
       for row in closed { recentlyCompleted.remove(row.id) }
       reconcileSelection(visibleIDs: Set(visible.map(\.id)))
+      let receipt = topUndoReceipt
+      feedback.post(
+        .tasksBulkReopened(
+          count: closed.count,
+          undo: { [weak self] in
+            if let receipt { self?.undo(receipt: receipt) }
+          },
+          receipt: receipt
+        ))
     }
   }
   @Published var pendingBulkPaste: HaruPastePlan?
@@ -3136,35 +3243,23 @@ enum Scope: String, CaseIterable {
         recentlyCompleted.remove(row.id)
       }
       lastToggle = row
-      if wasOpen {
-        feedback.post(
-          .taskCompleted(title: row.name) { [weak self] in
-            self?.undoToggle()
-          })
-      } else {
-        if let parentID = row.parentID.flatMap(UUID.init(uuidString:)),
-          let parent = item(parentID), !parent.trashed, parent.completed != nil
-        {
-          feedback.dismissToast(id: reopenParentToastID)
-          feedback.present(FeedbackItem(
-            id: reopenParentToastID, dedupeKey: "tasks.reopenParent.\(parent.id.uuidString)",
-            presentation: .toast, severity: .neutral, priority: .normal, lifetime: .undoable,
-            symbol: "arrow.uturn.backward.circle",
-            title: String(localized: "Reopened “\(row.name)”"),
-            detail: String(localized: "Parent “\(parent.name)” is still completed."),
-            action: FeedbackAction(title: String(localized: "Reopen parent")) { [weak self] in
-              guard let self, let latestParent = self.item(parent.id),
-                !latestParent.trashed, latestParent.completed != nil
-              else { return }
-              _ = self.change([latestParent], "reopen")
-            }
-          ))
-        } else {
-          feedback.post(
-            .taskReopened(title: row.name) { [weak self] in
-              self?.undoToggle()
-            })
-        }
+      if !wasOpen,
+        let parentID = row.parentID.flatMap(UUID.init(uuidString:)),
+        let parent = item(parentID), !parent.trashed, parent.completed != nil
+      {
+        feedback.present(FeedbackItem(
+          dedupeKey: "tasks.reopenParent.\(parent.id.uuidString)",
+          presentation: .toast, severity: .neutral, lifetime: .undoable,
+          symbol: "arrow.uturn.backward.circle",
+          title: String(localized: "Reopened “\(row.name)”"),
+          detail: String(localized: "Parent “\(parent.name)” is still completed."),
+          action: FeedbackAction(title: String(localized: "Reopen parent")) { [weak self] in
+            guard let self, let latestParent = self.item(parent.id),
+              !latestParent.trashed, latestParent.completed != nil
+            else { return }
+            _ = self.change([latestParent], "reopen")
+          }
+        ))
       }
     }
   }

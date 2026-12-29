@@ -26,6 +26,8 @@ import Observation
     scroll.horizontalScrollElasticity = .none
     let table = TaskTableView()
     table.library = w
+    table.dropCoordinator = source
+    table.registerForDraggedTypes([.string, .URL, .init("public.plain-text"), .init("public.text")])
     table.headerView = nil
     table.style = .plain
     table.backgroundColor = .clear
@@ -67,72 +69,115 @@ import Observation
     weak var table: NSTableView?
     private var parent: TaskTableSurface
     private var items: [Item] = []
-    private var proposalSubscription: AnyCancellable?
+    /// A list can be mounted in both split panes. Only the table under the
+    /// pointer may present the destination gap or commit the frozen proposal.
+    private var dragScope: DropPresentationID? {
+      guard let table, let window = table.window else { return nil }
+      return DropPresentationID(windowID: window.windowNumber,
+        paneID: ObjectIdentifier(parent.w), surface: "list")
+    }
+
+    private func scopedProposal() -> DropProposal {
+      guard let scope = dragScope else { return .none }
+      return DragSessionCoordinator.shared.proposal(for: scope)
+    }
     private let cellArtwork = AppKitTaskCell.Artwork()
     private var cellStyle: TaskCellStyle?
     private var dragSubscription: AnyCancellable?
-    private var projected = [TaskHoverPresentation]()
 
     func observeDrag() {
-      dragSubscription = DragSessionCoordinator.shared.$activeTaskIDs.sink { [weak self] ids in
-        self?.table?.enumerateAvailableRowViews { view, _ in
-          (view.view(atColumn: 0) as? AppKitTaskCell)?.setDragged(ids)
-        }
-      }
-      proposalSubscription = DragSessionCoordinator.shared.$proposal.sink { [weak self] proposal in
+      dragSubscription = DragSessionCoordinator.shared.$stateRevision.sink { [weak self] _ in
         guard let self else { return }
-        self.preview(proposal)
+        let ids = DragSessionCoordinator.shared.activeTaskIDs
         self.table?.enumerateAvailableRowViews { view, _ in
-          (view.view(atColumn: 0) as? AppKitTaskCell)?.showProposal(proposal)
+          guard let cell = view.view(atColumn: 0) as? AppKitTaskCell else { return }
+          cell.setDragged(ids)
         }
+        self.refreshDragPresentation()
+        self.scheduleDragLayout(animated: true)
       }
     }
 
-    // Keep AppKit's hit rectangles and the source view fixed while dragging.
-    // Only rotate the contents of equal-height visible sibling rows. Other
-    // moves still use the insertion gap, including nested and multi-row drops.
-    private func preview(_ proposal: DropProposal) {
-      for view in projected { view.preview = nil }
-      projected.removeAll(keepingCapacity: true)
-      let drag = DragSessionCoordinator.shared
-      guard let table, !table.isHiddenOrHasHiddenAncestor, active,
-        drag.localPayload != nil, drag.activeTaskIDs.count == 1, let id = drag.activeTaskIDs.first,
-        case .insertionGap(let target, let edge, _, let parentID) = proposal,
-        let anchor = UUID(uuidString: target), parent.w.editingRowID == nil,
-        let from = items.firstIndex(where: {
-          guard case .task(_, let key) = $0 else { return false }
-          return key == id
-        }),
-        case .task(let group, _) = items[from], let hit = items.firstIndex(of: .task(group, anchor)),
-        from != hit else { return }
-      let to = hit + (edge == .after ? 1 : 0) - (from < hit ? 1 : 0)
-      let range = min(from, hit)...max(from, hit)
-      let section = parent.sections[group]
-      var views = [TaskHoverPresentation]()
-      var rows = [Todo]()
-      for i in range {
-        guard case .task(group, let key) = items[i],
-          parent.w.plan.children?[key.uuidString] == nil,
-          abs((gapBase[items[i]] ?? table.rect(ofRow: i).height) - 34) < 0.5,
-          let cell = table.view(atColumn: 0, row: i, makeIfNecessary: false),
-          let view = (cell as? AppKitTaskCell)?.presentation
-        else { return }
-        let task = section.rows[offsets[i]]
-        guard task.parentID == parentID else { return }
-        views.append(view)
-        rows.append(task)
+    private func refreshDragPresentation() {
+      guard let table else { return }
+      let gap = dragGap()
+      table.enumerateAvailableRowViews { view, _ in
+        guard let cell = view.view(atColumn: 0) as? AppKitTaskCell else { return }
+        self.applyDragGap(to: cell, gap: gap)
       }
-      rows.insert(rows.remove(at: from - range.lowerBound), at: to - range.lowerBound)
-      projected = views
-      for (view, row) in zip(views, rows) { view.preview = row }
+    }
+
+    private struct DragGap {
+      let row: Int
+      let targetID: UUID
+      let before: Bool
+      let indent: Int
+      let nested: Bool
+      let height: CGFloat
+    }
+
+    private func applyDragGap(to cell: AppKitTaskCell, gap: DragGap?) {
+      if let gap {
+        cell.showGap(targetID: gap.targetID, before: gap.before, indent: gap.indent,
+          nested: gap.nested, placeholderHeight: gap.height)
+      } else {
+        cell.showGap(targetID: nil, before: false, indent: 0, nested: false, placeholderHeight: 0)
+      }
+    }
+
+    /// Visual gaps follow the destination's sibling position. After a parent
+    /// in a flattened outline, that space sits after the parent's subtree.
+    private func dragGap() -> DragGap? {
+      guard let table, table.numberOfRows == items.count else { return nil }
+      let drag = DragSessionCoordinator.shared
+      guard case .taskDestination(let destination) = scopedProposal(),
+        let sectionIndex = parent.sections.firstIndex(where: { $0.id == destination.containerID }),
+        let anchorID = destination.beforeID ?? destination.afterID else { return nil }
+      let section = parent.sections[sectionIndex]
+      guard let local = section.rows.firstIndex(where: { $0.id == anchorID }),
+        let anchorRow = items.firstIndex(of: .task(sectionIndex, anchorID)) else { return nil }
+      let before = destination.beforeID != nil
+      let active = drag.activeTaskIDSet
+      var row = anchorRow
+      if !before, !parent.flatView {
+        let anchorDepth = parent.w.plan.depth[anchorID.uuidString] ?? 0
+        var next = local + 1
+        while next < section.rows.count {
+          let candidate = section.rows[next]
+          let depth = parent.w.plan.depth[candidate.id.uuidString] ?? 0
+          if depth <= anchorDepth { break }
+          if active.contains(candidate.id) {
+            next += 1
+            continue
+          }
+          if let candidateRow = items.firstIndex(of: .task(sectionIndex, candidate.id)) {
+            row = candidateRow
+          }
+          next += 1
+        }
+      }
+      guard case .task(_, let targetID) = items[row] else { return nil }
+      let height = drag.dragSourceKind == .listRow
+        ? (drag.draggedItemHeight ?? TaskRowMetrics.rowHeight) : TaskRowMetrics.rowHeight
+      let nested = destination.parentID != nil && destination.parentID == destination.afterID?.uuidString
+      return DragGap(row: row, targetID: targetID, before: before, indent: destination.depth,
+        nested: nested, height: max(24, height))
     }
 
     private var offsets: [Int] = []
-    private var guides: [OutlineGuide] = []
     private var heights: [Int: CGFloat] = [:]
     private var pending: [Int: CGFloat] = [:]
-    // Measured height before the insertion space opened, including excerpts.
-    private var gapBase: [Item: CGFloat] = [:]
+    /// Measured base height of each row before any drag placeholder space.
+    private var baseHeights: [Item: CGFloat] = [:]
+    private var layoutVersion = 0
+    private var cachedDragVersion = -1
+    private var cachedDragIDs = Set<UUID>()
+    private var cachedLogicalStarts: [CGFloat] = []
+    private var cachedLogicalHeights: [CGFloat] = []
+    private var animateNextLayout = false
+    private var frozenDestination: TaskDropDestination?
+    private var frozenScreenRect: NSRect?
+    private var settledResult: Bool?
     private var scheduled = false
     private var resetHeights = false
     private var visit: Int?
@@ -191,7 +236,6 @@ import Observation
       editing = w.editingRowID
 
       let oldItems = items
-      let oldGuides = guides
       if !sameRows && rebuildIndex(value) {
         defer {
           if restore == nil, reveal == nil, !anchors.isEmpty {
@@ -199,14 +243,14 @@ import Observation
           }
         }
         if sameContext, sameVisit, previous.folded == value.folded,
-          previous.foldedTasks != value.foldedTasks, w.dropSections == nil, gapBase.isEmpty,
-          applyFoldDelta(from: oldItems, oldGuides: oldGuides, in: table) {
+          previous.foldedTasks != value.foldedTasks, w.dropSections == nil, !hasDragPresentation,
+          applyFoldDelta(from: oldItems, in: table) {
           refreshVisibleRows(reuseTasks: false)
           if restore != nil || reveal != nil { scheduleLayout() }
           return
         }
         if sameContext, sameVisit, previous.folded == value.folded, w.dropSections == nil,
-          gapBase.isEmpty, insertTasks(from: oldItems, in: table) {
+          !hasDragPresentation, insertTasks(from: oldItems, in: table) {
           refreshVisibleRows(reuseTasks: false)
           if restore != nil || reveal != nil { scheduleLayout() }
           return
@@ -215,10 +259,14 @@ import Observation
           // The temporary reorder changes only positions. Keep its existing
           // hosting graphs alive until authoritative row values arrive.
           if w.dropSections == nil { refreshVisibleRows(reuseTasks: false) }
+          if hasDragPresentation {
+            refreshDragPresentation()
+            syncDragHeights()
+            scheduleLayout(animated: true)
+          }
           if restore != nil || reveal != nil { scheduleLayout() }
           return
         }
-        gapBase.removeAll(keepingCapacity: true)
         heights.removeAll(keepingCapacity: true)
         pending.removeAll(keepingCapacity: true)
         table.reloadData()
@@ -226,7 +274,17 @@ import Observation
         if resetSizes { invalidateSizes() }
         refreshVisibleRows(reuseTasks: reuseTasks)
       }
+      if hasDragPresentation {
+        refreshDragPresentation()
+        syncDragHeights()
+        scheduleLayout(animated: true)
+      }
       if restore != nil || reveal != nil { scheduleLayout() }
+    }
+
+    private var hasDragPresentation: Bool {
+      let drag = DragSessionCoordinator.shared
+      return drag.isDragging || drag.proposal != .none || drag.phase == .settling
     }
 
     private struct Anchor {
@@ -243,9 +301,12 @@ import Observation
       let range = table.rows(in: visible)
       guard range.length > 0 else { return [] }
       let target: UUID?
-      if case .insertionGap(let key, _, _, _) = DragSessionCoordinator.shared.proposal {
-        target = UUID(uuidString: key)
-      } else { target = editing }
+      if case .taskDestination(let destination) = scopedProposal(),
+        parent.sections.contains(where: { $0.id == destination.containerID }) {
+        target = destination.anchorID
+      } else {
+        target = editing
+      }
       var result: [Anchor] = []
       for index in range.location..<min(NSMaxRange(range), items.count) {
         guard case .task(let group, let id) = items[index] else { continue }
@@ -302,6 +363,7 @@ import Observation
         var mounted = false
         table.enumerateAvailableRowViews { _, row in if row >= first { mounted = true } }
         if !mounted {
+          layoutVersion += 1
           table.noteNumberOfRowsChanged()
           table.noteHeightOfRows(withIndexesChanged: IndexSet([old.count - 1, items.count - 1]))
           return true
@@ -309,6 +371,7 @@ import Observation
       }
       heights = sizes
       pending = measurements
+      layoutVersion += 1
       NSAnimationContext.runAnimationGroup { context in
         context.duration = 0
         table.insertRows(at: inserted, withAnimation: [])
@@ -340,29 +403,17 @@ import Observation
       }
       heights = remap(heights)
       pending = remap(pending)
-      // Close the old gap in the same AppKit transaction as the move. A
-      // geometry callback would otherwise leave it visible for another frame.
-      var collapsed = IndexSet()
-      if parent.w.dropSections != nil {
-        for (item, height) in gapBase {
-          guard let index = items.firstIndex(of: item) else { continue }
-          heights[index] = height
-          pending[index] = nil
-          collapsed.insert(index)
-        }
-        gapBase.removeAll(keepingCapacity: true)
-      }
+      layoutVersion += 1
       NSAnimationContext.runAnimationGroup { context in
         context.duration = 0
         table.moveRow(at: from, to: to)
-        if !collapsed.isEmpty { table.noteHeightOfRows(withIndexesChanged: collapsed) }
       }
       return true
     }
 
     // Incrementally insert or remove a single contiguous descendant range on
     // task expand/collapse so folding never reloads a large virtualized table.
-    private func applyFoldDelta(from old: [Item], oldGuides: [OutlineGuide], in table: NSTableView) -> Bool {
+    private func applyFoldDelta(from old: [Item], in table: NSTableView) -> Bool {
       guard !old.isEmpty, !items.isEmpty, table.numberOfRows == old.count, old.count != items.count else {
         return false
       }
@@ -377,6 +428,7 @@ import Observation
         guard items[range].allSatisfy({ if case .task = $0 { return true }; return false }) else { return false }
         heights = Dictionary(uniqueKeysWithValues: heights.map { ($0.key >= prefix ? $0.key + delta : $0.key, $0.value) })
         pending = Dictionary(uniqueKeysWithValues: pending.map { ($0.key >= prefix ? $0.key + delta : $0.key, $0.value) })
+        layoutVersion += 1
         NSAnimationContext.runAnimationGroup { context in
           context.duration = 0
           table.insertRows(at: IndexSet(integersIn: range), withAnimation: [])
@@ -402,6 +454,7 @@ import Observation
         }
         heights = nextHeights
         pending = nextPending
+        layoutVersion += 1
         NSAnimationContext.runAnimationGroup { context in
           context.duration = 0
           table.removeRows(at: IndexSet(integersIn: range), withAnimation: [])
@@ -412,16 +465,13 @@ import Observation
 
     private func rebuildIndex(_ value: TaskTableSurface) -> Bool {
       var next: [Item] = []
-      var nextGuides: [OutlineGuide] = []
       offsets.removeAll(keepingCapacity: true)
       let depthMap = value.w.plan.depth
-      let computeDepths = !value.flatView && (!depthMap.isEmpty || value.inlineSubtaskParentID != nil)
       let inlineParent = value.inlineSubtaskParentID
       for (index, section) in value.sections.enumerated() {
         let group = section.id
         if section.label != nil || section.day != nil {
           next.append(.header(index, group))
-          nextGuides.append(.root)
           offsets.append(0)
           if value.folded.contains(section.id) { continue }
         }
@@ -445,52 +495,26 @@ import Observation
         if value.sections.count == 1 {
           let extra = inlineInsertAfter == nil ? 1 : 2
           next.reserveCapacity(next.count + rows.count + extra)
-          nextGuides.reserveCapacity(nextGuides.count + rows.count + extra)
         }
-        var sectionDepths: [Int]?
-        if computeDepths {
-          var depths = [Int]()
-          depths.reserveCapacity(rows.count + (inlineInsertAfter == nil ? 0 : 1))
-          var hasNested = false
-          for offset in rows.indices {
-            let d = TaskRowMetrics.clampedDepth(depthMap[rows[offset].id.uuidString] ?? 0)
-            if d > 0 { hasNested = true }
-            depths.append(d)
-            if inlineInsertAfter == offset {
-              if inlineDepth > 0 { hasNested = true }
-              depths.append(inlineDepth)
-            }
-          }
-          if hasNested { sectionDepths = depths }
-        }
-        let sectionGuides = sectionDepths.map(OutlineGuide.compute(depths:))
-        var guideCursor = 0
         for offset in rows.indices {
-          let id = rows[offset].id
-          next.append(.task(index, id))
-          nextGuides.append(sectionGuides?[guideCursor] ?? .root)
+          next.append(.task(index, rows[offset].id))
           offsets.append(offset)
-          guideCursor += 1
           if inlineInsertAfter == offset, let inlineParent {
             next.append(.inlineSubtask(index, inlineParent, inlineDepth))
-            nextGuides.append(sectionGuides?[guideCursor] ?? .root)
             offsets.append(offset)
-            guideCursor += 1
           }
         }
         if !section.habits.isEmpty {
           next.append(.habits(index, section.id))
-          nextGuides.append(.root)
           offsets.append(0)
         }
       }
       next.append(.footer)
-      nextGuides.append(.root)
       offsets.append(0)
 
-      guard items != next || guides != nextGuides else { return false }
+      guard items != next else { return false }
       items = next
-      guides = nextGuides
+      layoutVersion += 1
       return true
     }
 
@@ -514,8 +538,8 @@ import Observation
         let key = NSUserInterfaceItemIdentifier("inline-subtask")
         let view = table.makeView(withIdentifier: key, owner: self) as? InlineSubtaskRow ?? InlineSubtaskRow()
         view.identifier = key
-        let guide = guides.indices.contains(row) ? guides[row] : .root
-        view.configure(w: parent.w, parentID: parentID, depth: depth, guide: guide, width: parent.listWidth, style: style)
+        view.configure(w: parent.w, parentID: parentID, depth: depth,
+          showsPriority: parent.properties.contains(.priority), width: parent.listWidth, style: style)
         return view
       }
       if case .task = items[row] {
@@ -530,13 +554,6 @@ import Observation
           self.reveal = id
           self.scheduleLayout()
         }
-        cell.heightChanged = { [weak self, weak table] cell, height in
-          guard let self, let table else { return }
-          let index = table.row(for: cell)
-          guard self.items.indices.contains(index), case .task(_, let id) = self.items[index],
-            id == cell.task else { return }
-          self.measure(index, height: height)
-        }
         configure(cell, row: row, style: style)
         return cell
       }
@@ -549,16 +566,16 @@ import Observation
       guard case .task(let index, _) = items[row] else { return }
       let section = parent.sections[index]
       let destination = TaskSection(day: section.day, label: section.label,
-        stage: section.stage, listID: section.listID, rows: [])
-      let guide = guides.indices.contains(row) ? guides[row] : .root
+        stage: section.stage, listID: section.listID, milestoneID: section.milestoneID, rows: [])
       cell.configure(parent.w, row: section.rows[offsets[row]], section: destination,
         properties: parent.properties, compactSubtasks: parent.compactSubtasks,
-        flatView: parent.flatView, guide: guide,
+        flatView: parent.flatView,
         width: parent.listWidth, artwork: cellArtwork, style: style)
       let neighbors = selectionNeighbors(row)
       cell.updateSelection(parent.selecting, parent.selection.contains(section.rows[offsets[row]].id),
         above: neighbors.above, below: neighbors.below)
-      measure(row, height: cell.measuredHeight)
+      measure(row, baseHeight: cell.baseHeight)
+      applyDragGap(to: cell, gap: dragGap())
     }
 
     private func selectedTask(at row: Int) -> Bool {
@@ -571,19 +588,19 @@ import Observation
       return (selectedTask(at: row - 1), selectedTask(at: row + 1))
     }
 
-    private func measure(_ row: Int, height: CGFloat) {
-      let size = ceil(height * 2) / 2
-      guard let table, size != (pending[row] ?? tableView(table, heightOfRow: row)) else { return }
+    private func measure(_ row: Int, baseHeight: CGFloat) {
+      guard items.indices.contains(row) else { return }
+      let size = ceil(baseHeight * 2) / 2
       let item = items[row]
-      if case .task(_, let id) = item,
-        case .insertionGap(let target, _, _, _) = DragSessionCoordinator.shared.proposal,
-        target == id.uuidString, gapBase[item] == nil {
-        gapBase[item] = pending[row] ?? tableView(table, heightOfRow: row)
-      } else if size == gapBase[item] {
-        gapBase[item] = nil
+      let gap = hasDragPresentation ? dragGap() : nil
+      if baseHeights[item] == size, pending[row] == nil {
+        let desired = desiredHeight(forRow: row, base: size, gap: gap)
+        if abs((heights[row] ?? -1) - desired) < 0.01 { return }
       }
-      pending[row] = size
-      scheduleLayout()
+      baseHeights[item] = size
+      layoutVersion += 1
+      pending[row] = desiredHeight(forRow: row, base: size, gap: gap)
+      scheduleLayout(animated: hasDragPresentation)
     }
 
     private func accessory(_ view: ListAccessory, _ row: Int) {
@@ -594,7 +611,7 @@ import Observation
       case .footer: view.footer(parent.remainder)
       case .task, .inlineSubtask: return
       }
-      measure(row, height: view.height)
+      measure(row, baseHeight: view.height)
     }
 
     private func refreshVisibleRows(reuseTasks: Bool) {
@@ -603,14 +620,22 @@ import Observation
         guard self.items.indices.contains(row), let view = rowView.view(atColumn: 0) as? NSView else { return }
         if let cell = view as? AppKitTaskCell, let style = self.cellStyle {
           if reuseTasks, case .task(let section, let id) = self.items[row], cell.task == id,
-            cell.guide == (self.guides.indices.contains(row) ? self.guides[row] : .root),
             cell.state == TaskCellState(self.parent.w, self.parent.sections[section].rows[self.offsets[row]]) {
             let neighbors = self.selectionNeighbors(row)
             cell.updateSelection(self.parent.selecting, self.parent.selection.contains(id),
               above: neighbors.above, below: neighbors.below)
+            self.applyDragGap(to: cell, gap: self.dragGap())
           } else {
             self.configure(cell, row: row, style: style)
           }
+          return
+        }
+        if let inline = view as? InlineSubtaskRow,
+          case .inlineSubtask(_, let parentID, let depth) = self.items[row],
+          let style = self.cellStyle {
+          inline.configure(w: self.parent.w, parentID: parentID, depth: depth,
+            showsPriority: self.parent.properties.contains(.priority),
+            width: self.parent.listWidth, style: style)
           return
         }
         if let accessory = view as? ListAccessory { self.accessory(accessory, row) }
@@ -629,13 +654,16 @@ import Observation
       let visible = table.rows(in: table.visibleRect)
       heights = heights.filter { NSLocationInRange($0.key, visible) }
       pending = pending.filter { NSLocationInRange($0.key, visible) }
+      baseHeights.removeAll(keepingCapacity: true)
+      layoutVersion += 1
       resetHeights = true
       scheduleLayout()
     }
 
     // Geometry callbacks can run inside AppKit layout. Batch the changed rows
     // on the next main-loop turn and keep the top visible row anchored.
-    private func scheduleLayout() {
+    private func scheduleLayout(animated: Bool = false) {
+      if animated { animateNextLayout = true }
       guard !scheduled else { return }
       scheduled = true
       DispatchQueue.main.async { [weak self] in self?.layoutRows() }
@@ -646,6 +674,8 @@ import Observation
       guard let table, !items.isEmpty else { return }
       let visible = table.visibleRect
       let anchor = table.rows(in: visible).location
+      let animated = animateNextLayout
+      animateNextLayout = false
       var y: CGFloat?
       if resetHeights || !pending.isEmpty {
         let top = items.indices.contains(anchor) ? table.rect(ofRow: anchor).minY : nil
@@ -653,11 +683,17 @@ import Observation
         resetHeights = false
         heights.merge(pending) { _, new in new }
         pending.removeAll(keepingCapacity: true)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         NSAnimationContext.runAnimationGroup { context in
-          context.duration = 0
+          context.duration = animated && !reduceMotion ? DragDropTuning.displacementSpringResponse : 0
+          context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+          context.allowsImplicitAnimation = animated && !reduceMotion
           table.noteHeightOfRows(withIndexesChanged: changed)
         }
-        if let top { y = visible.minY + table.rect(ofRow: anchor).minY - top }
+        // Keep the clip origin stable while dragging; changing it would move
+        // logical row geometry under a stationary pointer and feed back into
+        // destination resolution.
+        if let top, !animated { y = visible.minY + table.rect(ofRow: anchor).minY - top }
       }
       if let restore {
         y = restore
@@ -672,6 +708,299 @@ import Observation
       if let y {
         let target = max(0, min(y, table.bounds.height - visible.height))
         if abs(target - table.visibleRect.minY) > 0.5 { table.scroll(NSPoint(x: 0, y: target)) }
+      }
+    }
+
+    // MARK: - Drag presentation and container-owned hit testing
+
+    private func fallbackHeight(forRow row: Int) -> CGFloat {
+      switch items[row] {
+      case .header(let section, _): return section == 0 ? 34 : 48
+      case .footer: return 96
+      case .habits(let section, _): return CGFloat(parent.sections[section].habits.count) * 34
+      case .task, .inlineSubtask: return TaskRowMetrics.rowHeight
+      }
+    }
+
+    private func baseHeight(forRow row: Int) -> CGFloat {
+      let item = items[row]
+      if let base = baseHeights[item] { return base }
+      if case .task = item { return TaskRowMetrics.rowHeight }
+      return heights[row] ?? fallbackHeight(forRow: row)
+    }
+
+    private func desiredHeight(forRow row: Int, base: CGFloat, gap: DragGap?) -> CGFloat {
+      guard case .task(_, let id) = items[row] else { return base }
+      let drag = DragSessionCoordinator.shared
+      // NSTableView requires a positive height; the source cell is also
+      // alpha-zero, so this leaves no visible footprint.
+      if drag.activeTaskIDSet.contains(id) { return 0.5 }
+      if let gap, gap.row == row { return base + max(0, gap.height) }
+      return base
+    }
+
+    private func syncDragHeights() {
+      guard let table, table.numberOfRows == items.count else { return }
+      let gap = dragGap()
+      for row in items.indices {
+        let base = baseHeight(forRow: row)
+        let desired = desiredHeight(forRow: row, base: base, gap: gap)
+        if abs((heights[row] ?? -1) - desired) > 0.01 {
+          pending[row] = desired
+        }
+      }
+    }
+
+    private func scheduleDragLayout(animated: Bool) {
+      syncDragHeights()
+      scheduleLayout(animated: animated)
+    }
+
+    private func logicalLayout() -> (starts: [CGFloat], heights: [CGFloat]) {
+      let drag = DragSessionCoordinator.shared
+      let active = drag.activeTaskIDSet
+      if cachedDragVersion == layoutVersion, cachedDragIDs == active,
+        cachedLogicalStarts.count == items.count {
+        return (cachedLogicalStarts, cachedLogicalHeights)
+      }
+      var starts = [CGFloat]()
+      var heights = [CGFloat]()
+      starts.reserveCapacity(items.count)
+      heights.reserveCapacity(items.count)
+      var y: CGFloat = 0
+      for row in items.indices {
+        starts.append(y)
+        let height: CGFloat
+        if case .task(_, let id) = items[row], active.contains(id) {
+          height = 0
+        } else {
+          height = baseHeight(forRow: row)
+        }
+        heights.append(height)
+        y += height
+      }
+      cachedDragVersion = layoutVersion
+      cachedDragIDs = active
+      cachedLogicalStarts = starts
+      cachedLogicalHeights = heights
+      return (starts, heights)
+    }
+
+    private func taskRow(atDocumentY y: CGFloat, starts: [CGFloat], heights: [CGFloat]) -> Int? {
+      guard !starts.isEmpty else { return nil }
+      var lo = 0, hi = starts.count - 1, index = 0
+      while lo <= hi {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= y {
+          index = mid
+          lo = mid + 1
+        } else {
+          hi = mid - 1
+        }
+      }
+      var row = index
+      while row < starts.count, heights[row] <= 0 { row += 1 }
+      if row < starts.count, starts[row] <= y, y < starts[row] + heights[row] { return row }
+      row = index
+      while row >= 0, heights[row] <= 0 { row -= 1 }
+      if row >= 0, starts[row] <= y, y < starts[row] + heights[row] { return row }
+      return nil
+    }
+
+    private func destination(in proposal: DropProposal) -> TaskDropDestination? {
+      guard case .taskDestination(let destination) = proposal,
+        parent.sections.contains(where: { $0.id == destination.containerID }) else { return nil }
+      return destination
+    }
+
+    private func clearTableProposal() {
+      guard let scope = dragScope else { return }
+      DragSessionCoordinator.shared.clearProposalIfMatching(from: scope) { proposal in
+        switch proposal {
+        case .taskDestination(let destination):
+          return parent.sections.contains { $0.id == destination.containerID }
+        case .invalid:
+          return true
+        default:
+          return false
+        }
+      }
+    }
+
+    func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+      draggingUpdated(sender)
+    }
+
+    func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+      guard let table else { return [] }
+      let drag = DragSessionCoordinator.shared
+      drag.updatePointer(windowX: sender.draggingLocation.x)
+      let values = taskDropValues(sender)
+      guard !values.isEmpty else {
+        clearTableProposal()
+        return []
+      }
+      let layout = logicalLayout()
+      let point = table.convert(sender.draggingLocation, from: nil)
+      guard let row = taskRow(atDocumentY: point.y, starts: layout.starts, heights: layout.heights),
+        case .task(let groupIndex, _) = items[row], offsets.indices.contains(row) else {
+        clearTableProposal()
+        return []
+      }
+      let section = parent.sections[groupIndex]
+      let offset = offsets[row]
+      guard section.rows.indices.contains(offset) else { return [] }
+      let target = section.rows[offset]
+      let targetID = target.id.uuidString
+      let previousIndent = drag.lastIndentTargetID == targetID ? drag.lastResolvedIndent : nil
+      let depth = parent.flatView
+        ? 0 : TaskRowMetrics.clampedDepth(parent.w.plan.depth[targetID] ?? 0)
+      let base = baseHeight(forRow: row)
+      let localY = point.y - layout.starts[row]
+      let isGrouped = section.stage != nil || section.day != nil
+        || (parent.w.filter.grouping != nil && parent.w.filter.grouping != "None")
+      let delta = cellStyle?.rtl == true ? -drag.dragHorizontalDelta : drag.dragHorizontalDelta
+      let decision = TaskListDropResolver.resolve(
+        draggedIDs: drag.activeTaskIDSet,
+        targetRow: target,
+        targetDepth: depth,
+        rowHeight: base,
+        location: CGPoint(x: 0, y: localY),
+        allByID: parent.w.tasksByID,
+        isManuallySorted: parent.w.filter.sort == nil,
+        isGrouped: isGrouped,
+        sectionID: section.id,
+        previousIndent: previousIndent,
+        previousProposal: scopedProposal(),
+        horizontalDelta: delta
+      )
+      if drag.lastIndentTargetID != targetID {
+        if let previous = drag.lastIndentTargetID { drag.springLoader.cancelHover(for: previous) }
+      }
+      drag.lastIndentTargetID = targetID
+      drag.lastResolvedIndent = decision.resolvedIndentLevel
+      if let scope = dragScope {
+        drag.updateProposal(decision.proposal, from: scope)
+      } else {
+        drag.updateProposal(decision.proposal)
+      }
+      if decision.isValid, parent.w.hasChildren(target.id), parent.w.folded.contains(target.id) {
+        let model = parent.w
+        let id = target.id
+        drag.springLoader.hover(
+          id: targetID,
+          delay: DragDropTuning.collapsedParentExpandDelay,
+          expand: {
+            guard model.folded.contains(id) else { return false }
+            model.setFold(id, collapsed: false)
+            return true
+          },
+          revert: {
+            model.setFold(id, collapsed: true)
+          }
+        )
+      } else {
+        drag.springLoader.cancelHover(for: targetID)
+      }
+      return decision.isValid ? .move : []
+    }
+
+    func draggingExited() {
+      let drag = DragSessionCoordinator.shared
+      drag.springLoader.cancelHover()
+      drag.lastIndentTargetID = nil
+      drag.lastResolvedIndent = nil
+      frozenDestination = nil
+      frozenScreenRect = nil
+      clearTableProposal()
+    }
+
+    private func placeholderScreenRect(for destination: TaskDropDestination) -> NSRect? {
+      guard let table, let window = table.window, let gap = dragGap() else { return nil }
+      let rowRect = table.rect(ofRow: gap.row)
+      let base = baseHeight(forRow: gap.row)
+      let y = gap.before ? rowRect.minY : rowRect.minY + base
+      let rect = CGRect(x: 0, y: y, width: table.bounds.width, height: gap.height)
+      return window.convertToScreen(table.convert(rect, to: nil))
+    }
+
+    func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      let drag = DragSessionCoordinator.shared
+      guard let destination = destination(in: scopedProposal()) else {
+        frozenDestination = nil
+        frozenScreenRect = nil
+        return false
+      }
+      frozenDestination = destination
+      frozenScreenRect = placeholderScreenRect(for: destination)
+      if drag.localPayload != nil, frozenScreenRect != nil {
+        sender.animatesToDestination = true
+        drag.beginSettlement()
+      }
+      return true
+    }
+
+    func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      let drag = DragSessionCoordinator.shared
+      let values = taskDropValues(sender)
+      guard !values.isEmpty, let destination = frozenDestination ?? destination(in: scopedProposal()),
+        let sectionIndex = parent.sections.firstIndex(where: { $0.id == destination.containerID })
+      else {
+        frozenDestination = nil
+        frozenScreenRect = nil
+        return false
+      }
+      let section = parent.sections[sectionIndex]
+      let local = drag.localPayload != nil
+      if local, sender.animatesToDestination, let rect = frozenScreenRect, let table {
+        settleDraggingItems(sender, for: table, toScreen: rect)
+      }
+      frozenDestination = nil
+      frozenScreenRect = nil
+
+      let events = parent.w.droppedCalendarEvents(from: values)
+      if !events.isEmpty {
+        let ok = parent.w.createTasks(from: events, in: section)
+        settledResult = local ? ok : nil
+        if !local { drag.endDrag(committed: ok) }
+        return ok
+      }
+      let dragged = parent.w.droppedTasks(from: values)
+      if !dragged.isEmpty {
+        let parentChanged = dragged.contains { $0.parentID != destination.parentID }
+        let (spec, toastDestination) = parent.w.makeMoveSpec(
+          for: dragged,
+          to: section,
+          parentID: parentChanged ? .some(destination.parentID) : nil,
+          anchorID: destination.anchorID,
+          after: destination.insertAfter,
+          includeOrdering: parent.w.filter.sort == nil
+        )
+        let isNesting = destination.parentID != nil
+          && destination.parentID == destination.afterID?.uuidString
+        let ok = parent.w.commitTaskDrop(
+          dragged,
+          spec: spec,
+          actionLabel: isNesting ? "nest" : "move",
+          toastDestination: toastDestination
+        )
+        settledResult = local ? ok : nil
+        if !local { drag.endDrag(committed: ok) }
+        return ok
+      }
+      let anchor = destination.anchorID.flatMap { parent.w.item($0) }
+      let linked = anchor.map { parent.w.linkDropped(values, to: $0) } ?? false
+      settledResult = local ? linked : nil
+      if !local { drag.endDrag(committed: linked) }
+      return linked
+    }
+
+    func concludeDragOperation(_ sender: NSDraggingInfo?) {
+      guard let result = settledResult else { return }
+      settledResult = nil
+      let drag = DragSessionCoordinator.shared
+      if drag.localPayload != nil {
+        drag.endDrag(committed: result)
       }
     }
   }
@@ -691,14 +1020,6 @@ struct TaskCellStyle: Equatable {
     bold = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
     contrast = bold
     interactive = true
-  }
-}
-
-@MainActor @Observable final class TaskHoverPresentation {
-  var hovered = false
-  @ObservationIgnored weak var nativeCell: AppKitTaskCell?
-  var preview: Todo? {
-    didSet { nativeCell?.previewChanged() }
   }
 }
 
@@ -769,6 +1090,31 @@ private final class TaskTableView: NSTableView, HoverTarget {
   }
 
   weak var library: TaskList?
+  weak var dropCoordinator: TaskTableSurface.Coordinator?
+
+  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    dropCoordinator?.draggingEntered(sender) ?? []
+  }
+
+  override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    dropCoordinator?.draggingUpdated(sender) ?? []
+  }
+
+  override func draggingExited(_ sender: NSDraggingInfo?) {
+    dropCoordinator?.draggingExited()
+  }
+
+  override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    dropCoordinator?.prepareForDragOperation(sender) ?? false
+  }
+
+  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    dropCoordinator?.performDragOperation(sender) ?? false
+  }
+
+  override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+    dropCoordinator?.concludeDragOperation(sender)
+  }
 
   // Keep precise trackpad deltas, including momentum, between row boundaries.
   override class var isCompatibleWithResponsiveScrolling: Bool { true }
@@ -1101,7 +1447,7 @@ private final class ListAccessory: NSView {
   private weak var model: TaskList?
   private var parentID: UUID?
   private var depth: Int = 1
-  private var guide = OutlineGuide.root
+  private var showsPriority = false
   private var width: CGFloat = 0
   private var style: TaskCellStyle?
   private let field = NSTextField()
@@ -1128,12 +1474,13 @@ private final class ListAccessory: NSView {
   }
   required init?(coder: NSCoder) { fatalError() }
 
-  func configure(w: TaskList, parentID: UUID, depth: Int, guide: OutlineGuide, width: CGFloat, style: TaskCellStyle) {
+  func configure(w: TaskList, parentID: UUID, depth: Int, showsPriority: Bool,
+    width: CGFloat, style: TaskCellStyle) {
     let targetChanged = self.parentID != parentID || self.model !== w
     self.model = w
     self.parentID = parentID
     self.depth = depth
-    self.guide = guide
+    self.showsPriority = showsPriority
     self.width = width
     self.style = style
     if targetChanged {
@@ -1154,7 +1501,7 @@ private final class ListAccessory: NSView {
 
   override func layout() {
     super.layout()
-    let titleX = TaskRowMetrics.titleX(depth: depth)
+    let titleX = TaskLeadingLayout(showsPriority: showsPriority).contentX(depth: depth)
     let trailing: CGFloat = 46
     let fieldWidth = max(40, width - titleX - trailing)
     if style?.rtl == true {
@@ -1167,30 +1514,22 @@ private final class ListAccessory: NSView {
   }
 
   override func draw(_ dirtyRect: NSRect) {
-    guard let style, let context = NSGraphicsContext.current?.cgContext else { return }
+    guard let style else { return }
     let bg = CGRect(x: TaskRowMetrics.rowHighlightInset, y: 1,
       width: max(0, width - TaskRowMetrics.rowHighlightInset * 2), height: TaskRowMetrics.rowHeight - 2)
     NSColor.labelColor.withAlphaComponent(0.025).setFill()
     NSBezierPath(roundedRect: bg, xRadius: 7, yRadius: 7).fill()
 
-    // Draw matching ancestor hierarchy guides.
-    let clamped = TaskRowMetrics.clampedDepth(guide.depth)
-    if clamped > 0 && guide.visibleMask != 0 {
-      let pixel = 1 / style.scale
-      NSColor.labelColor.withAlphaComponent(style.scheme ? 0.14 : 0.13).setFill()
-      for level in 0..<clamped {
-        let bit = UInt64(1) << level
-        guard (guide.visibleMask & bit) != 0 else { continue }
-        let continues = (guide.continuationMask & bit) != 0
-        let rawX = style.rtl ? width - TaskRowMetrics.guideX(level: level) : TaskRowMetrics.guideX(level: level)
-        let x = (rawX * style.scale).rounded(.down) / style.scale
-        let endY: CGFloat = continues ? bounds.height : (TaskRowMetrics.rowHeight - 6)
-        context.fill(CGRect(x: x, y: 0, width: pixel, height: max(0, endY)))
-      }
+    let layout = TaskLeadingLayout(showsPriority: showsPriority)
+    if showsPriority {
+      let rawPriorityX = layout.priorityCenterX(depth: depth)
+      let priorityX = style.rtl ? width - rawPriorityX : rawPriorityX
+      let glyph = TaskGlyphImages.priority(.none, size: 12)
+      glyph.draw(in: CGRect(x: priorityX - 7, y: TaskRowMetrics.rowHeight / 2 - 7, width: 14, height: 14),
+        from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
-
     // Subtle completion circle placeholder aligned with sibling completion lane.
-    let rawCenterX = TaskRowMetrics.completionCenterX(depth: depth)
+    let rawCenterX = layout.completionCenterX(depth: depth)
     let centerX = style.rtl ? width - rawCenterX : rawCenterX
     if let circle = NSImage(systemSymbolName: "circle", accessibilityDescription: nil)?
       .withSymbolConfiguration(.init(pointSize: TaskRowMetrics.completionGlyph, weight: .regular)

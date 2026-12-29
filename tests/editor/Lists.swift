@@ -4,6 +4,7 @@ import AppKit
 struct Lists {
   @MainActor static func main() {
     _ = NSApplication.shared
+    runAuditRegressions()
     let view = ListTextView(usingTextLayoutManager: true)
     view.isRichText = false
     view.baseFont = .systemFont(ofSize: 16)
@@ -799,5 +800,279 @@ struct Lists {
     }
 
     print("PASS AppKit list shortcuts, IME composition, bidi selection, native embeds and commands")
+  }
+
+  @MainActor static func runAuditRegressions() {
+    // Regression 1: Table boundary preservation — never swallow following paragraphs as rows.
+    do {
+      let mdWithBlankLine = """
+      | Col A | Col B |
+      | --- | --- |
+      | 1 | 2 |
+
+      First paragraph after table.
+      Second paragraph after table.
+      Third paragraph after table.
+      """
+      guard let parsed = HaruTableBlock.fromMarkdown(mdWithBlankLine) else {
+        preconditionFailure("Failed to parse table with trailing blank line")
+      }
+      precondition(parsed.rows.count == 1, "Table swallowed trailing paragraphs after blank line: \(parsed.rows.count)")
+
+      let mdWithoutBlankLine = """
+      | Col A | Col B |
+      | --- | --- |
+      | 1 | 2 |
+      Prose paragraph with no pipe immediately following table.
+      """
+      guard let parsed2 = HaruTableBlock.fromMarkdown(mdWithoutBlankLine) else {
+        preconditionFailure("Failed to parse table with trailing prose")
+      }
+      precondition(parsed2.rows.count == 1, "Table swallowed trailing prose without pipe: \(parsed2.rows.count)")
+    }
+
+    // Regression 2: Semantic table cell representation (never exposes raw Markdown while editing).
+    do {
+      let cell = HaruTableCell("[Project documentation](https://example.com)")
+      precondition(cell.text == "Project documentation", "Table cell exposed raw Markdown: \(cell.text)")
+      precondition(cell.runs.contains(where: { $0.kind == "url" && $0.value == "https://example.com" }), "Missing url run in table cell")
+      let attr = HaruTableBlock.renderCellAttributed(
+        cell, isHeader: false, alignment: .left, baseFont: HaruDocumentTypography.bodyFont())
+      precondition(attr.string == "Project documentation", "Rendered cell exposed raw Markdown: \(attr.string)")
+      let roundTripped = HaruTableBlock.cellFromAttributed(attr)
+      precondition(roundTripped == cell, "Table cell semantic round-trip failed")
+      precondition(roundTripped.markdown == "[Project documentation](https://example.com)", "Table cell Markdown export mismatch: \(roundTripped.markdown)")
+    }
+
+    // Regression 3: Standalone URL paste produces a semantic link run.
+    do {
+      let pasted = RichDocument.pasted("https://example.com/docs")
+      precondition(pasted.body == "https://example.com/docs", "Unexpected URL body")
+      precondition(
+        pasted.runs.contains(where: { $0.kind == "url" && $0.value == "https://example.com/docs" }),
+        "Standalone pasted URL was not converted into a semantic link run"
+      )
+    }
+
+    // Regression 4: Cmd+V image paste validation (readablePasteboardTypes + validateUserInterfaceItem).
+    do {
+      let editor = ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+      editor.isEditable = true
+      editor.attach = { _, _ in }
+      precondition(editor.readablePasteboardTypes.contains(.png), "readablePasteboardTypes missing .png")
+      precondition(editor.readablePasteboardTypes.contains(.fileURL), "readablePasteboardTypes missing .fileURL")
+      precondition(editor.readablePasteboardTypes.contains(Formatting.nativeFragmentType), "readablePasteboardTypes missing nativeFragmentType")
+      let pngItem = NSPasteboardItem()
+      pngItem.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+      let testBoard = NSPasteboard.withUniqueName()
+      testBoard.clearContents()
+      testBoard.writeObjects([pngItem])
+      precondition(editor.canPasteFromPasteboard(testBoard), "Image-only clipboard must be pasteable")
+      testBoard.releaseGlobally()
+    }
+
+    // Regression 5: Canonical clipboard fragment preserves embeds across documents & avoids offset corruption.
+    do {
+      // Minimal valid 1x1 PNG
+      let pngData = Data([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00,
+        0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82
+      ])
+      let embed = HaruEmbedAttachment(
+        embedID: "img-1", mediaKey: "key-1", title: "pixel.png", subtitle: "69 B", kindRaw: "image")
+      embed.loadData = { pngData }
+      let sourceAttr = NSMutableAttributedString(string: "Before\n")
+      sourceAttr.append(NSAttributedString(attachment: embed))
+      sourceAttr.append(NSAttributedString(string: "\nAfter"))
+      let clip = Formatting.clipboardItem(sourceAttr)
+      guard let frag = Formatting.readNativeFragment(clip) else {
+        preconditionFailure("Native clipboard fragment missing")
+      }
+      precondition(frag.embeds.count == 1 && frag.embeds[0].offset == 7 && frag.embeds[0].data == pngData,
+                   "Portable embed missing from native clipboard fragment")
+      precondition(clip.data(forType: .rtfd) != nil, "RTFD representation missing for embedded image")
+      let htmlStr = clip.data(forType: .html).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+      precondition(htmlStr.contains("data:image/png;base64,"), "HTML clipboard missing portable image data URI")
+      let plainStr = clip.string(forType: .string) ?? ""
+      precondition(!plainStr.contains("\u{fffc}"), "Plain text clipboard leaked U+FFFC")
+
+      // Paste into a different editor where img-1 is unavailable in destination doc, exercising importEmbed.
+      let dest = ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+      dest.isEditable = true
+      dest.loadRich("", runs: [], embeds: [])
+      dest.makeAttachment = { id in
+        let missing = HaruEmbedAttachment(embedID: id, title: "Attachment", subtitle: "Unavailable", kindRaw: "file")
+        missing.isUnavailable = true
+        return missing
+      }
+      var importedCount = 0
+      dest.importEmbed = { copied in
+        importedCount += 1
+        return HaruEmbedAttachment(
+          embedID: "imported-\(importedCount)", mediaKey: copied.mediaKey,
+          title: copied.title, kindRaw: copied.kindRaw)
+      }
+      dest.pasteNativeFragment(frag)
+      precondition(importedCount == 1, "Expected cross-document embed import")
+      let pastedEmbed = dest.textStorage?.attribute(.attachment, at: 7, effectiveRange: nil) as? HaruEmbedAttachment
+      precondition(pastedEmbed?.embedID == "imported-1", "Imported embed not placed at exact offset")
+    }
+
+    // Regression 6: Caret and attachment selection semantics — caret adjacent to embed must not auto-snap.
+    do {
+      let editor = ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+      editor.isEditable = true
+      let embed = HaruEmbedAttachment(embedID: "e1", mediaKey: "k1", title: "pic.png", kindRaw: "image")
+      editor.makeAttachment = { id in id == "e1" ? embed : nil }
+      editor.loadRich("A\u{fffc}B", runs: [], embeds: [DocumentEmbed(offset: 1, id: "e1")])
+      editor.setSelectedRange(NSRange(location: 0, length: 0))
+      precondition(editor.selectedRange() == NSRange(location: 0, length: 0),
+                   "Collapsed caret before embed on same line was snapped to object selection")
+      editor.setSelectedRange(NSRange(location: 2, length: 0))
+      precondition(editor.selectedRange() == NSRange(location: 2, length: 0),
+                   "Collapsed caret after embed on same line was snapped to object selection")
+    }
+
+    // Regression 7: Atomic slash command on empty line establishes heading typingAttributes & single undo.
+    do {
+      let editor = ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+      let win = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 400, height: 200),
+                         styleMask: .borderless, backing: .buffered, defer: false)
+      win.contentView = editor
+      editor.isEditable = true
+      editor.allowsUndo = true
+      editor.loadRich("/heading", runs: [], embeds: [])
+      let undo = editor.undoManager!
+      undo.removeAllActions()
+      undo.groupsByEvent = false
+      undo.beginUndoGrouping()
+      let h1 = WritingAction.block(alias: "h1", insertion: "# ")!
+      editor.executeSlashStyle(h1, replacing: NSRange(location: 0, length: 8))
+      undo.endUndoGrouping()
+      precondition(editor.string.isEmpty, "Slash trigger was not removed")
+      precondition(editor.typingAttributes[RichRun.key("heading")] as? String == "1",
+                   "Empty heading line lost heading typingAttributes")
+      undo.undo()
+      precondition(editor.string == "/heading", "Single undo did not restore slash trigger: \(editor.string)")
+      win.orderOut(nil)
+    }
+
+    // Regression 8: In-place inline attribute mutation preserves selection and supports undo.
+    do {
+      let editor = ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+      let win = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 400, height: 200),
+                         styleMask: .borderless, backing: .buffered, defer: false)
+      win.contentView = editor
+      editor.isEditable = true
+      editor.allowsUndo = true
+      editor.loadRich("Hello world", runs: [], embeds: [])
+      editor.setSelectedRange(NSRange(location: 0, length: 5))
+      let undo = editor.undoManager!
+      undo.removeAllActions()
+      undo.groupsByEvent = false
+      undo.beginUndoGrouping()
+      let bold = WritingAction.inline.first(where: { $0.marker == "**" })!
+      precondition(editor.applyInlineAttributes(bold, in: NSRange(location: 0, length: 5)), "Expected in-place bold")
+      undo.endUndoGrouping()
+      precondition(editor.selectedRange() == NSRange(location: 0, length: 5), "Selection changed on in-place bold")
+      precondition(RichDocument.runs(in: editor.textStorage!).contains(where: { $0.kind == "bold" && $0.start == 0 && $0.length == 5 }))
+      undo.undo()
+      precondition(RichDocument.runs(in: editor.textStorage!).isEmpty, "Undo did not revert in-place bold")
+      win.orderOut(nil)
+    }
+
+    // Regression 9: Media identity & image cache stability across 100 typed characters above and below.
+    do {
+      let pngData = Data([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00,
+        0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82
+      ])
+      HaruMediaPresentationCache.shared.removeAll()
+      let editor = ListTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 300))
+      editor.isEditable = true
+      var makeCount = 0
+      let desc = HaruEmbedDescriptor(
+        embedID: "stable-img", mediaKey: "stable-key", title: "stable.png", transcript: nil, displayFraction: 1)
+      editor.describeAttachment = { id in id == "stable-img" ? desc : nil }
+      editor.makeAttachment = { id in
+        guard id == "stable-img" else { return nil }
+        makeCount += 1
+        let e = HaruEmbedAttachment(
+          embedID: id, mediaKey: "stable-key", title: "stable.png", subtitle: "69 B", kindRaw: "image")
+        e.cacheScope = "test-scope"
+        e.loadData = { pngData }
+        return e
+      }
+      editor.loadRich("Top\n\u{fffc}\nBottom", runs: [], embeds: [DocumentEmbed(offset: 4, id: "stable-img")])
+      guard let originalEmbed = editor.textStorage?.attribute(.attachment, at: 4, effectiveRange: nil) as? HaruEmbedAttachment else {
+        preconditionFailure("Original image attachment missing")
+      }
+      // Prime the shared media presentation cache once.
+      let semaphore = DispatchSemaphore(value: 0)
+      var decoded: CGImage?
+      Task { @MainActor in
+        decoded = await HaruMediaPresentationCache.shared.loadImage(key: originalEmbed.imageCacheKey) { pngData }
+        semaphore.signal()
+      }
+      while semaphore.wait(timeout: .now() + .milliseconds(10)) == .timedOut {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+      }
+      precondition(decoded != nil, "Initial image decode failed")
+
+      let baseline = HaruEditorStats.shared.snapshot().counters
+      let initialMakeCount = makeCount
+
+      // Type 100 characters above and 100 characters below the image, echoing each edit through loadRich.
+      for i in 0..<100 {
+        let ch = i % 2 == 0 ? "a" : "한"
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        editor.insertText(ch, replacementRange: editor.selectedRange())
+        let body = editor.string
+        let runs = editor.currentSemanticRuns()
+        let embeds = editor.currentEmbeds().map { DocumentEmbed(offset: $0.0, id: $0.1) }
+        editor.notePublishedDocument(body: body, runs: runs)
+        editor.loadRich(body, runs: runs, embeds: embeds)
+
+        editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+        editor.insertText(ch, replacementRange: editor.selectedRange())
+        let body2 = editor.string
+        let runs2 = editor.currentSemanticRuns()
+        let embeds2 = editor.currentEmbeds().map { DocumentEmbed(offset: $0.0, id: $0.1) }
+        editor.notePublishedDocument(body: body2, runs: runs2)
+        editor.loadRich(body2, runs: runs2, embeds: embeds2)
+      }
+
+      // Verify cached image is immediately available on a freshly instantiated InlineAttachmentCard
+      // without triggering any additional file reads or decodes.
+      precondition(HaruMediaPresentationCache.shared.cachedImage(for: originalEmbed.imageCacheKey) != nil,
+                   "Cached image evicted or missing after typing")
+      let after = HaruEditorStats.shared.snapshot().counters
+      let additionalReads = (after["media.fileReads"] ?? 0) - (baseline["media.fileReads"] ?? 0)
+      let additionalDecodes = (after["media.imageDecodes"] ?? 0) - (baseline["media.imageDecodes"] ?? 0)
+      let replacedAttachments = (after["attachment.replaced"] ?? 0) - (baseline["attachment.replaced"] ?? 0)
+      let placeholders = (after["media.placeholderShown"] ?? 0) - (baseline["media.placeholderShown"] ?? 0)
+
+      precondition(additionalReads == 0, "Expected 0 additional image file reads, got \(additionalReads)")
+      precondition(additionalDecodes == 0, "Expected 0 additional image decodes, got \(additionalDecodes)")
+      precondition(replacedAttachments == 0, "Expected 0 unrelated attachment replacements, got \(replacedAttachments)")
+      precondition(placeholders == 0, "Expected 0 loading placeholder reappearances, got \(placeholders)")
+      precondition(makeCount == initialMakeCount, "Attachment was needlessly reconstructed \(makeCount - initialMakeCount) times")
+
+      let finalOffset = editor.currentEmbeds().first?.0 ?? -1
+      let finalEmbed = finalOffset >= 0
+        ? editor.textStorage?.attribute(.attachment, at: finalOffset, effectiveRange: nil) as? HaruEmbedAttachment
+        : nil
+      precondition(finalEmbed === originalEmbed, "Original HaruEmbedAttachment instance identity was not preserved")
+    }
+
+    print("PASS audit regressions (9/9): media stability, clipboard embeds, table boundaries, semantic cells, Cmd+V validation, caret semantics, atomic slash, standalone URLs, in-place formatting")
   }
 }

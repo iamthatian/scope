@@ -1,5 +1,6 @@
 #if TASKS && os(macOS)
 import AppKit
+import Combine
 
 struct BoardStyle: Equatable {
   static func == (lhs: Self, rhs: Self) -> Bool {
@@ -19,7 +20,7 @@ struct BoardStyle: Equatable {
   var paper = NSColor.textBackgroundColor
 }
 
-final class BoardRoot: NSView, BoardOperations {
+@MainActor final class BoardRoot: NSView, BoardOperations {
   let w: TaskList
   private var open: (Todo) -> Void
   private let strip = BoardStrip.Strip()
@@ -30,11 +31,10 @@ final class BoardRoot: NSView, BoardOperations {
   private var empty: BoardEmpty?
   private let error = NSTextField(labelWithString: "")
   private var active = false
-  var targetedCardID: UUID?
-  var targetedColumnID: String?
   var projection = BoardProjection()
   private var loaded: Input?
   private var rendered: Presentation?
+  private var dragSubscriptions = Set<AnyCancellable>()
 
   private struct Presentation: Equatable {
     let lanes: String
@@ -88,6 +88,10 @@ final class BoardRoot: NSView, BoardOperations {
     error.font = .systemFont(ofSize: 12)
     error.isHidden = true
     addSubview(error)
+    let drag = DragSessionCoordinator.shared
+    drag.$stateRevision.sink { [weak self] _ in
+      MainActor.assumeIsolated { self?.refresh() }
+    }.store(in: &dragSubscriptions)
   }
   required init?(coder: NSCoder) { fatalError("Programmatic Board") }
 
@@ -109,8 +113,7 @@ final class BoardRoot: NSView, BoardOperations {
     if loaded != input || projection.expires <= Date()
       || (returning && (w.attentionDrilldown != nil || w.filter.grouping == "Status")) {
       load()
-    } else if lastSize != bounds.size || rendered != Presentation(w, style)
-      || targetedCardID != nil || targetedColumnID != nil {
+    } else if lastSize != bounds.size || rendered != Presentation(w, style) {
       refresh()
     }
   }
@@ -180,18 +183,23 @@ final class BoardRoot: NSView, BoardOperations {
     } else { empty?.removeFromSuperview(); empty = nil }
   }
 
+  private var dragScope: DropPresentationID? {
+    guard let window else { return nil }
+    return DropPresentationID(windowID: window.windowNumber,
+      paneID: ObjectIdentifier(w), surface: "board")
+  }
+
   private func heading(_ c: Column) -> BoardHeading {
     let list = projection.cards[c.id] ?? []
-    let incoming = incomingCard(c, existing: list)
+    let drag = DragSessionCoordinator.shared
+    let destination = dragScope.flatMap { drag.boardDestination(for: c.id, in: $0) }
     let canAdd = w.canCapture && !["done", "canceled"].contains(c.stage?.category ?? "")
       && (c.stage == nil || (w.currentProject?.planning?.stages ?? Stage.standard).contains { $0.id == c.id })
     var ordered = list
     var labels = [UUID: String]()
     var groups = [UUID: [BoardSlot]]()
-    var previews = [UUID: Todo]()
     let lane = lanes
-    if lane == "None" { previews = previewCards(list) }
-    else {
+    if lane != "None" {
       let buckets = Dictionary(grouping: list) { slot -> String in
         switch lane {
         case "Priority": return ["No priority", "Low", "Medium", "High"][slot.task.priority ?? 0]
@@ -204,12 +212,13 @@ final class BoardRoot: NSView, BoardOperations {
         guard let group = buckets[name], let first = group.first else { continue }
         if !name.isEmpty { labels[first.id] = name }
         for item in group { groups[item.id] = group }
-        previews.merge(previewCards(group)) { _, next in next }
         ordered.append(contentsOf: group)
       }
     }
-    let rows = BoardRows(w: w, rows: ordered, stage: c.stage, properties: w.boardProperties,
-      previews: previews, incoming: incoming, target: targetedCardID, open: { [weak self] in self?.open($0) }, labels: labels,
+
+    let rows = BoardRows(w: w, columnID: c.id, rows: ordered, stage: c.stage, properties: w.boardProperties,
+      destination: destination, labels: labels,
+      open: { [weak self] in self?.open($0) },
       actions: { [weak self] row in
         guard let self else { return [] }
         let cards = groups[row.id] ?? list
@@ -217,18 +226,18 @@ final class BoardRoot: NSView, BoardOperations {
         return BoardCommands(w: self.w, row: row).menu(
           up: index.flatMap { i in i > 0 ? { [weak self] in _ = self?.move(row, within: cards, column: c.id, to: i - 1) } : nil },
           down: index.flatMap { i in i + 1 < cards.count ? { [weak self] in _ = self?.move(row, within: cards, column: c.id, to: i + 1) } : nil })
-      }, hover: { [weak self] id, inside in
-        guard let self else { return }
-        if inside { self.targetedCardID = id }
-        else if self.targetedCardID == id { self.targetedCardID = nil }
-        self.refresh()
-      }, drop: { [weak self] id, values in
-        guard let self else { return false }
-        let result = self.commitCardDrop(values, id: id, cards: groups[id] ?? list, column: c)
-        self.refresh()
-        return result
+      },
+      hover: { [weak self] in self?.updateHover($0, columnID: c.id) },
+      canDrop: { [weak self] values, _ in
+        self?.w.boardCanDrop(values, column: c) ?? false
+      },
+      drop: { [weak self] values, next in
+        self?.finishBoardDrop(values, next, column: c) ?? false
       })
-    return BoardHeading(title: c.title, rows: rows, highlighted: targetedColumnID == c.id && incoming == nil,
+
+    // The spatial placeholder communicates the destination; a column border
+    // would be a competing second indicator.
+    return BoardHeading(title: c.title, rows: rows,
       hide: { [weak self] in
         guard let self else { return }
         self.composer = nil
@@ -241,17 +250,35 @@ final class BoardRoot: NSView, BoardOperations {
         self.refresh()
       } : nil, context: composer == c.id && canAdd ? columnContext(c) : nil,
       dismiss: { [weak self] in self?.composer = nil; self?.refresh() },
-      hover: { [weak self] inside in
-        guard let self else { return }
-        if inside { self.targetedColumnID = c.id }
-        else if self.targetedColumnID == c.id { self.targetedColumnID = nil }
-        self.refresh()
-      }, drop: { [weak self] values in
-        guard let self else { return false }
-        let result = self.commitColumnDrop(values, column: c)
-        self.refresh()
-        return result
+      hover: { [weak self] in self?.updateHover($0, columnID: c.id) },
+      drop: { [weak self] values, next in
+        self?.finishBoardDrop(values, next, column: c) ?? false
       })
+  }
+
+  private func updateHover(_ next: TaskDropDestination?, columnID: String) {
+    guard let scope = dragScope else { return }
+    let drag = DragSessionCoordinator.shared
+    if let next {
+      drag.updateProposal(.taskDestination(next), from: scope)
+    } else {
+      drag.clearProposalIfMatching(from: scope) { proposal in
+        if case .taskDestination(let current) = proposal { return current.containerID == columnID }
+        return false
+      }
+    }
+  }
+
+  private func finishBoardDrop(_ values: [String], _ destination: TaskDropDestination,
+    column c: Column) -> Bool {
+    let ok = commitBoardDrop(values, to: destination, column: c)
+    refresh()
+    // Local AppKit drops remain visually settled until AppKit's conclude
+    // callback; external drops clear immediately.
+    if DragSessionCoordinator.shared.localPayload == nil {
+      DragSessionCoordinator.shared.endDrag(committed: ok)
+    }
+    return ok
   }
 }
 #endif

@@ -153,14 +153,18 @@ fn highlight_diff(source: &str, range: Range<usize>, out: &mut Vec<(Range<usize>
     }
 }
 
-fn collect(
+fn capture_spans(
     grammar: &Grammar,
     tree: &Tree,
     source: &str,
     offset_base: usize,
+    query_range: Option<Range<usize>>,
     out: &mut Vec<(Range<usize>, &'static str)>,
 ) {
     let mut cursor = QueryCursor::new();
+    if let Some(range) = query_range {
+        cursor.set_byte_range(range);
+    }
     let mut captures = cursor.captures(&grammar.query, tree.root_node(), source.as_bytes());
     while let Some((m, i)) = captures.next() {
         let cap = m.captures[*i];
@@ -192,17 +196,80 @@ fn collect(
             continue;
         }
         let start_byte = offset_base + node_range.start;
-        if out.last().is_none_or(|prev| prev.0.end <= start_byte) {
-            let mut start = start_byte;
-            for line in source[node_range].split_inclusive('\n') {
-                let end = start + line.trim_end_matches(['\r', '\n']).len();
-                if start < end {
-                    out.push((start..end, kind));
-                }
-                start += line.len();
+        let mut start = start_byte;
+        for line in source[node_range].split_inclusive('\n') {
+            let end = start + line.trim_end_matches(['\r', '\n']).len();
+            if start < end {
+                out.push((start..end, kind));
             }
+            start += line.len();
         }
     }
+}
+
+// Captures are emitted in query order, which is not guaranteed to be source
+// order for overlapping patterns. Normalize to one deterministic, non-overlapping
+// stream so both full and incremental updates produce identical coordinates.
+fn normalize_spans(
+    mut spans: Vec<(Range<usize>, &'static str)>,
+) -> Vec<(Range<usize>, &'static str)> {
+    if spans.is_empty() {
+        return spans;
+    }
+    spans.sort_by_key(|(range, _)| range.start);
+    let mut out: Vec<(Range<usize>, &'static str)> = Vec::with_capacity(spans.len());
+    let mut last_end = 0usize;
+    for (range, kind) in spans {
+        if range.is_empty() {
+            continue;
+        }
+        if out.is_empty() || range.start >= last_end {
+            last_end = range.end;
+            out.push((range, kind));
+        }
+    }
+    out
+}
+
+fn collect(
+    grammar: &Grammar,
+    tree: &Tree,
+    source: &str,
+    offset_base: usize,
+    out: &mut Vec<(Range<usize>, &'static str)>,
+) {
+    let mut spans = Vec::new();
+    capture_spans(grammar, tree, source, offset_base, None, &mut spans);
+    out.extend(normalize_spans(spans));
+}
+
+fn line_start(source: &str, byte: usize) -> usize {
+    source[..byte.min(source.len())]
+        .rfind('\n')
+        .map_or(0, |index| index + 1)
+}
+
+fn line_end(source: &str, byte: usize) -> usize {
+    let byte = byte.min(source.len());
+    source[byte..]
+        .find('\n')
+        .map_or(source.len(), |index| byte + index + 1)
+}
+
+fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.retain(|range| range.start < range.end);
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
 }
 
 pub(crate) fn tokens(
@@ -245,7 +312,7 @@ pub(crate) fn tokens(
 
 fn to_utf16(
     source: &str,
-    byte_spans: Vec<(Range<usize>, &'static str)>,
+    byte_spans: &[(Range<usize>, &'static str)],
 ) -> Vec<(usize, usize, &'static str)> {
     if byte_spans.is_empty() {
         return vec![];
@@ -258,11 +325,11 @@ fn to_utf16(
     }
     utf16[source.len()] = pos;
     byte_spans
-        .into_iter()
+        .iter()
         .filter_map(|(r, kind)| {
             let start = *utf16.get(r.start)?;
             let end = *utf16.get(r.end)?;
-            (end > start).then_some((start, end - start, kind))
+            (end > start).then_some((start, end - start, *kind))
         })
         .collect()
 }
@@ -275,7 +342,7 @@ pub fn highlight_utf16(language: &str, source: &str) -> Vec<(usize, usize, &'sta
     }
     let mut byte_spans = vec![];
     tokens(source, language, 0..source.len(), &mut byte_spans);
-    to_utf16(source, byte_spans)
+    to_utf16(source, &byte_spans)
 }
 
 fn point_at(text: &str, byte: usize) -> Point {
@@ -335,6 +402,8 @@ pub struct CodeHighlightSession {
     parser: Option<Parser>,
     tree: Option<Tree>,
     source: String,
+    byte_spans: Vec<(Range<usize>, &'static str)>,
+    utf16_spans: Vec<(usize, usize, &'static str)>,
 }
 
 impl Default for CodeHighlightSession {
@@ -344,6 +413,8 @@ impl Default for CodeHighlightSession {
             parser: None,
             tree: None,
             source: String::new(),
+            byte_spans: Vec::new(),
+            utf16_spans: Vec::new(),
         }
     }
 }
@@ -358,10 +429,25 @@ impl CodeHighlightSession {
         self.parser = None;
         self.tree = None;
         self.source.clear();
+        self.byte_spans.clear();
+        self.utf16_spans.clear();
+    }
+
+    fn finish(
+        &mut self,
+        source: &str,
+        byte_spans: Vec<(Range<usize>, &'static str)>,
+    ) -> Vec<(usize, usize, &'static str)> {
+        let utf16 = to_utf16(source, &byte_spans);
+        self.source = source.to_owned();
+        self.byte_spans = byte_spans;
+        self.utf16_spans = utf16.clone();
+        utf16
     }
 
     /// Returns block-local UTF-16 spans for `source`, reusing the previous tree
     /// with an explicit byte/point edit when the language is unchanged.
+    /// Changed-range queries avoid recollecting captures for untouched code.
     pub fn highlight(&mut self, language: &str, source: &str) -> Vec<(usize, usize, &'static str)> {
         if source.len() > 128 * 1024 {
             self.reset();
@@ -386,10 +472,18 @@ impl CodeHighlightSession {
             return vec![];
         }
         if matches!(effective.as_str(), "diff" | "patch") {
+            if self.language == effective && self.source == source {
+                return self.utf16_spans.clone();
+            }
             self.reset();
             let mut spans = vec![];
             highlight_diff(source, 0..source.len(), &mut spans);
-            return to_utf16(source, spans);
+            let utf16 = to_utf16(source, &spans);
+            self.language = effective;
+            self.source = source.to_owned();
+            self.byte_spans = spans;
+            self.utf16_spans = utf16.clone();
+            return utf16;
         }
         let Some(grammar) = grammar(&effective) else {
             self.reset();
@@ -404,18 +498,23 @@ impl CodeHighlightSession {
             }
             self.parser = Some(parser);
             self.tree = None;
+            self.byte_spans.clear();
+            self.utf16_spans.clear();
+            self.source.clear();
             self.language = effective;
         }
-        let old_tree = if language_changed {
+        if self.tree.is_some() && self.source == source {
+            return self.utf16_spans.clone();
+        }
+        let edit = if language_changed {
             None
         } else {
-            if let Some(tree) = self.tree.as_mut() {
-                if let Some(edit) = text_edit(&self.source, source) {
-                    tree.edit(&edit);
-                }
-            }
-            self.tree.take()
+            text_edit(&self.source, source)
         };
+        let mut old_tree = if language_changed { None } else { self.tree.take() };
+        if let (Some(tree), Some(edit)) = (old_tree.as_mut(), edit.as_ref()) {
+            tree.edit(edit);
+        }
         let Some(parser) = self.parser.as_mut() else {
             self.reset();
             return vec![];
@@ -424,11 +523,67 @@ impl CodeHighlightSession {
             self.reset();
             return vec![];
         };
-        let mut byte_spans = vec![];
-        collect(&grammar, &tree, source, 0, &mut byte_spans);
-        self.source = source.to_owned();
+        let byte_spans = if let (Some(old), Some(edit)) = (old_tree.as_ref(), edit.as_ref()) {
+            // Recollect whole lines that intersect a structural change so any
+            // token crossing the edit boundary is replaced consistently.
+            let mut ranges: Vec<Range<usize>> = old
+                .changed_ranges(&tree)
+                .filter(|range| {
+                    range.start_byte <= source.len() && range.end_byte <= source.len()
+                })
+                .map(|range| {
+                    line_start(source, range.start_byte)..line_end(source, range.end_byte)
+                })
+                .collect();
+            if edit.start_byte <= source.len() && edit.new_end_byte <= source.len() {
+                ranges.push(
+                    line_start(source, edit.start_byte)..line_end(source, edit.new_end_byte),
+                );
+            }
+            let query_ranges = merge_ranges(ranges);
+            let delta = edit.new_end_byte as isize - edit.old_end_byte as isize;
+            let mut combined: Vec<(Range<usize>, &'static str)> =
+                Vec::with_capacity(self.byte_spans.len());
+            for (range, kind) in &self.byte_spans {
+                let mapped = if range.end <= edit.start_byte {
+                    Some(range.clone())
+                } else if range.start >= edit.old_end_byte {
+                    let start = range.start as isize + delta;
+                    let end = range.end as isize + delta;
+                    (start >= 0 && end > start).then_some(start as usize..end as usize)
+                } else {
+                    None
+                };
+                let Some(mapped) = mapped else { continue; };
+                if mapped.end > source.len() {
+                    continue;
+                }
+                if query_ranges
+                    .iter()
+                    .any(|query| mapped.end > query.start && mapped.start < query.end)
+                {
+                    continue;
+                }
+                combined.push((mapped, *kind));
+            }
+            for range in &query_ranges {
+                capture_spans(
+                    &grammar,
+                    &tree,
+                    source,
+                    0,
+                    Some(range.clone()),
+                    &mut combined,
+                );
+            }
+            normalize_spans(combined)
+        } else {
+            let mut spans = Vec::new();
+            collect(&grammar, &tree, source, 0, &mut spans);
+            spans
+        };
         self.tree = Some(tree);
-        to_utf16(source, byte_spans)
+        self.finish(source, byte_spans)
     }
 }
 
@@ -453,6 +608,58 @@ fn incremental_session_matches_stateless_across_unicode_edits() {
         let incremental = session.highlight("swift", &source);
         let baseline = highlight_utf16("swift", &source);
         assert_eq!(incremental, baseline, "mismatch for {source:?}");
+    }
+}
+
+#[test]
+fn incremental_session_matches_stateless_across_structural_edits() {
+    let fixtures: [(&str, &[&str]); 3] = [
+        (
+            "swift",
+            &[
+                "let value = 1\nfunc demo() { print(\"hi\") }",
+                "let  value = 1\nfunc demo() { print(\"hi\") }",
+                "// comment\nlet  value = 1\nfunc demo() { print(\"hi\") }",
+                "/* multi\nline */\nlet  value = 1\nfunc demo() { print(\"hi\") }",
+                "/* multi\nline changed */\nlet  value = 1\n\nfunc demo() { print(\"hi\") }",
+                "/* multi\nline changed */\nlet  value = 1\n\nfunc demo() { print(\"hi\"); }",
+                "/* multi\nline changed */\nlet  value = 1\nfunc demo() { print(\"hi\"); }",
+                "let  value = 1\nfunc demo() { print(\"hi\"); }",
+                "",
+                "let value = 1",
+            ],
+        ),
+        (
+            "python",
+            &[
+                "def f():\n    return \"\"\"one\ntwo\"\"\"",
+                "def f():\n    return \"\"\"one\nthree\nfour\"\"\"",
+                "def f():\n    x = 1  # note\n    return \"\"\"one\nthree\nfour\"\"\"",
+                "def f():\n    x = 2  # noted\n    return \"\"\"one\nthree\nfour\"\"\"",
+                "def f():\n    return \"\"\"one\nthree\nfour\"\"\"",
+            ],
+        ),
+        (
+            "rust",
+            &[
+                "fn main() { let x = 1; }",
+                "fn main() {\n    let x = 1;\n}",
+                "fn main() {\n    // 댓글 🌱\n    let x = 1;\n}",
+                "fn main() {\n    // 댓글 🌱 changed\n    let x = 2;\n}",
+                "fn main() {\n    let x = 2;\n}",
+            ],
+        ),
+    ];
+    for (language, sources) in fixtures {
+        let mut session = CodeHighlightSession::new();
+        for source in sources {
+            let incremental = session.highlight(language, source);
+            let baseline = highlight_utf16(language, source);
+            assert_eq!(
+                incremental, baseline,
+                "incremental mismatch for {language}: {source:?}"
+            );
+        }
     }
 }
 

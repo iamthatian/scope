@@ -38,11 +38,55 @@ enum HaruTableAlignment: Character, Equatable, Hashable, Sendable {
   }
 }
 
-struct HaruTableCell: Equatable, Hashable, Sendable {
-  var markdown: String
+struct HaruTableCell: Codable, Equatable, Hashable, Sendable {
+  var text: String
+  var runs: [RichRun]
 
+  init(text: String, runs: [RichRun] = []) {
+    self.text = text
+    self.runs = runs
+  }
+
+  /// Import boundary: parses inline Markdown into semantic text + runs.
   init(_ markdown: String = "") {
-    self.markdown = markdown
+    if markdown.isEmpty || !markdown.contains(where: { "*_`~[=".contains($0) }) {
+      self.text = markdown
+      self.runs = []
+    } else {
+      let doc = RichDocument(body: markdown, runs: nil, embeds: [], renderObjects: false)
+      self.text = doc.body
+      self.runs = doc.runs
+    }
+  }
+
+  var isEmpty: Bool { text.isEmpty }
+
+  /// Export boundary: serializes semantic text + runs to inline GFM Markdown.
+  var markdown: String {
+    get { Self.serializeMarkdown(text: text, runs: runs) }
+    set { self = HaruTableCell(newValue) }
+  }
+
+  private static func serializeMarkdown(text: String, runs: [RichRun]) -> String {
+    guard !text.isEmpty, !runs.isEmpty else { return text }
+    let doc = RichDocument(body: text, runs: runs, embeds: [], renderObjects: false)
+    let attr = doc.attributed()
+    let ns = attr.string as NSString
+    var out = ""
+    attr.enumerateAttributes(in: NSRange(location: 0, length: attr.length)) { attrs, span, _ in
+      var s = ns.substring(with: span)
+      if attrs[RichRun.key("code")] != nil { s = "`\(s)`" }
+      if attrs[RichRun.key("bold")] != nil { s = "**\(s)**" }
+      if attrs[RichRun.key("italic")] != nil { s = "*\(s)*" }
+      if attrs[RichRun.key("strike")] != nil { s = "~~\(s)~~" }
+      if attrs[RichRun.key("underline")] != nil { s = "++\(s)++" }
+      if attrs[RichRun.key("highlight")] != nil { s = "==\(s)==" }
+      if let url = attrs[RichRun.key("url")] as? String, !url.isEmpty {
+        s = "[\(s)](\(url))"
+      }
+      out += s
+    }
+    return out
   }
 }
 
@@ -136,13 +180,21 @@ struct HaruTableBlock: Equatable, Hashable, Sendable {
   // MARK: - Structural Mutations (Immutable -> Single Undoable Transaction)
 
   func updatingCell(row: Int, col: Int, markdown: String) -> Self {
+    let normalized = markdown.replacingOccurrences(of: "\r\n", with: "\n")
+    return updatingCell(row: row, col: col, cell: HaruTableCell(normalized))
+  }
+
+  func updatingCell(row: Int, col: Int, cell: HaruTableCell) -> Self {
     guard row >= 0, row < totalRowCount, col >= 0, col < columnCount else { return self }
     var copy = self
-    let normalized = markdown.replacingOccurrences(of: "\r\n", with: "\n")
+    var normalized = cell
+    if normalized.text.contains("\r\n") {
+      normalized.text = normalized.text.replacingOccurrences(of: "\r\n", with: "\n")
+    }
     if row == 0 {
-      copy.header.cells[col] = HaruTableCell(normalized)
+      copy.header.cells[col] = normalized
     } else {
-      copy.rows[row - 1].cells[col] = HaruTableCell(normalized)
+      copy.rows[row - 1].cells[col] = normalized
     }
     return copy
   }
@@ -355,15 +407,25 @@ struct HaruTableBlock: Equatable, Hashable, Sendable {
   }
 
   /// Parses a GFM Markdown table string (preserving escaped pipes, inline markup, and column alignments).
+  /// Strictly terminates the table at the first blank line or non-table prose line so following
+  /// paragraphs are never swallowed as table rows.
   static func fromMarkdown(_ markdown: String) -> Self? {
-    let rawLines = markdown
+    let allLines = markdown
       .replacingOccurrences(of: "\r\n", with: "\n")
       .components(separatedBy: "\n")
       .map { $0.trimmingCharacters(in: .whitespaces) }
-      .filter { !$0.isEmpty }
-    guard rawLines.count >= 2 else { return nil }
-    let headerCells = splitGFMRow(rawLines[0])
-    let delimCells = splitGFMRow(rawLines[1])
+
+    // Skip leading blank lines only; internal blank lines terminate the table.
+    guard let firstNonEmpty = allLines.firstIndex(where: { !$0.isEmpty }),
+      firstNonEmpty + 1 < allLines.count
+    else { return nil }
+
+    let headerLine = allLines[firstNonEmpty]
+    let delimLine = allLines[firstNonEmpty + 1]
+    guard hasUnescapedPipe(headerLine) || hasUnescapedPipe(delimLine) else { return nil }
+
+    let headerCells = splitGFMRow(headerLine)
+    let delimCells = splitGFMRow(delimLine)
     guard !headerCells.isEmpty, !delimCells.isEmpty,
       delimCells.allSatisfy({ cell in
         let t = cell.trimmingCharacters(in: .whitespaces)
@@ -381,14 +443,36 @@ struct HaruTableBlock: Equatable, Hashable, Sendable {
       return .none
     }
     let header = HaruTableRow(strings: headerCells.map(unescapeCellMarkdown))
-    let bodyRows = rawLines.dropFirst(2).map { line in
-      HaruTableRow(strings: splitGFMRow(line).map(unescapeCellMarkdown))
+
+    var bodyRows: [HaruTableRow] = []
+    for line in allLines[(firstNonEmpty + 2)...] {
+      // A blank line or non-pipe prose/block line terminates the table boundary.
+      if line.isEmpty { break }
+      if !hasUnescapedPipe(line) { break }
+      if line.hasPrefix("#") || line.hasPrefix(">") || line.hasPrefix("```") || line.hasPrefix("~~~") {
+        break
+      }
+      bodyRows.append(HaruTableRow(strings: splitGFMRow(line).map(unescapeCellMarkdown)))
     }
     return Self(
       alignments: alignments,
       header: header,
       rows: bodyRows.isEmpty ? [HaruTableRow(strings: Array(repeating: "", count: headerCells.count))] : bodyRows
     )
+  }
+
+  private static func hasUnescapedPipe(_ line: String) -> Bool {
+    var escaped = false
+    for ch in line {
+      if escaped {
+        escaped = false
+      } else if ch == "\\" {
+        escaped = true
+      } else if ch == "|" {
+        return true
+      }
+    }
+    return false
   }
 
   static func fromTSV(_ tsv: String) -> [[String]]? {
@@ -437,6 +521,16 @@ struct HaruTableBlock: Equatable, Hashable, Sendable {
     alignment: HaruTableAlignment,
     baseFont: EditorFont
   ) -> NSAttributedString {
+    renderCellAttributed(HaruTableCell(markdown), isHeader: isHeader, alignment: alignment, baseFont: baseFont)
+  }
+
+  @MainActor
+  static func renderCellAttributed(
+    _ cell: HaruTableCell,
+    isHeader: Bool,
+    alignment: HaruTableAlignment,
+    baseFont: EditorFont
+  ) -> NSMutableAttributedString {
     let font = HaruDocumentTypography.tableFont(header: isHeader, base: baseFont)
     let pStyle = NSMutableParagraphStyle()
     pStyle.alignment = alignment.textAlignment
@@ -448,10 +542,12 @@ struct HaruTableBlock: Equatable, Hashable, Sendable {
       let ink = NSColor.labelColor
       let linkColor = NSColor.linkColor
       let codeBg = NSColor.labelColor.withAlphaComponent(0.06)
+      let highlightBg = NSColor.systemYellow.withAlphaComponent(0.28)
     #else
       let ink = UIColor.label
       let linkColor = UIColor.link
       let codeBg = UIColor.label.withAlphaComponent(0.06)
+      let highlightBg = UIColor.systemYellow.withAlphaComponent(0.28)
     #endif
 
     let baseAttrs: [NSAttributedString.Key: Any] = [
@@ -459,20 +555,14 @@ struct HaruTableBlock: Equatable, Hashable, Sendable {
       .foregroundColor: ink,
       .paragraphStyle: pStyle,
     ]
-    guard !markdown.isEmpty else {
-      return NSAttributedString(string: "", attributes: baseAttrs)
+    guard !cell.text.isEmpty else {
+      return NSMutableAttributedString(string: "", attributes: baseAttrs)
     }
 
-    // Fast path when cell has no inline Markdown punctuation.
-    let hasMarkup = markdown.contains(where: { "*_`~[=".contains($0) })
-    guard hasMarkup else {
-      return NSAttributedString(string: markdown, attributes: baseAttrs)
-    }
-
-    let doc = RichDocument(body: markdown, runs: nil, embeds: [], renderObjects: false)
-    let result = NSMutableAttributedString(string: doc.body, attributes: baseAttrs)
-    for run in doc.runs where run.start >= 0 && run.length > 0 && run.start <= result.length - run.length {
+    let result = NSMutableAttributedString(string: cell.text, attributes: baseAttrs)
+    for run in cell.runs where run.start >= 0 && run.length > 0 && run.start <= result.length - run.length {
       let r = run.range
+      result.addAttribute(RichRun.key(run.kind), value: run.value, range: r)
       switch run.kind {
       case "bold":
         #if os(macOS)
@@ -500,6 +590,8 @@ struct HaruTableBlock: Equatable, Hashable, Sendable {
         result.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: r)
       case "underline":
         result.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: r)
+      case "highlight":
+        result.addAttribute(.backgroundColor, value: highlightBg, range: r)
       case "url":
         if let url = URL(string: run.value) {
           result.addAttributes([
@@ -513,5 +605,16 @@ struct HaruTableBlock: Equatable, Hashable, Sendable {
       }
     }
     return result
+  }
+
+  /// Extracts a semantic `HaruTableCell` (`text` + `runs`) directly from an attributed string
+  /// edited in the table cell editor without round-tripping through raw Markdown.
+  static func cellFromAttributed(_ attributed: NSAttributedString) -> HaruTableCell {
+    let text = attributed.string
+    guard !text.isEmpty else { return HaruTableCell(text: "", runs: []) }
+    let runs = RichDocument.runs(in: attributed).filter {
+      ["bold", "italic", "code", "strike", "underline", "highlight", "url"].contains($0.kind)
+    }
+    return HaruTableCell(text: text, runs: runs)
   }
 }

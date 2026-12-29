@@ -51,7 +51,8 @@ struct Todo {
       _ = sample(10)
       precondition(sample(26) && sample(14))
       precondition(sample(21, target: other))
-      guard case .insertionGap(_, .after, _, _) = drag.proposal else { fatalError() }
+      guard case .taskDestination(let destination) = drag.proposal,
+        destination.afterID == other.id else { fatalError() }
       drag.cancelDrag()
       precondition(drag.activeTaskIDSet.isEmpty && drag.proposal == .none)
     }

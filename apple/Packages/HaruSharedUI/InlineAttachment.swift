@@ -205,9 +205,138 @@ private final class InlineAudioPlayer: NSObject, ObservableObject, AVAudioPlayer
   }
 }
 
+struct MediaCacheKey: Hashable, Sendable {
+  let scope: String
+  let assetKey: String
+  let pixelSize: Int
+}
+
+/// Shared, memory-bounded media presentation cache decoupled from SwiftUI view lifetimes.
+/// Decoded thumbnails and in-flight decode tasks survive TextKit attachment view recreation
+/// so typing, scrolling, or resizing never reloads or flashes placeholders for unchanged media.
+@MainActor
+final class HaruMediaPresentationCache {
+  static let shared = HaruMediaPresentationCache()
+
+  private final class ImageBox {
+    let image: CGImage
+    let pages: Int?
+    init(image: CGImage, pages: Int? = nil) {
+      self.image = image
+      self.pages = pages
+    }
+  }
+
+  private let images = NSCache<NSString, ImageBox>()
+  private var inFlightImages: [MediaCacheKey: Task<CGImage?, Never>] = [:]
+  private var inFlightPDFs: [MediaCacheKey: Task<(CGImage?, Int?), Never>] = [:]
+
+  private init() {
+    images.totalCostLimit = 64 * 1024 * 1024
+    images.countLimit = 128
+  }
+
+  private func cacheKeyString(_ key: MediaCacheKey) -> NSString {
+    "\(key.scope)|\(key.assetKey)|\(key.pixelSize)" as NSString
+  }
+
+  func cachedImage(for key: MediaCacheKey) -> CGImage? {
+    images.object(forKey: cacheKeyString(key))?.image
+  }
+
+  func cachedPDF(for key: MediaCacheKey) -> (CGImage, Int?)? {
+    guard let box = images.object(forKey: cacheKeyString(key)) else { return nil }
+    return (box.image, box.pages)
+  }
+
+  func loadImage(
+    key: MediaCacheKey,
+    fetchBytes: @escaping @MainActor () async -> Data?
+  ) async -> CGImage? {
+    if let hit = cachedImage(for: key) {
+      return hit
+    }
+    if let existing = inFlightImages[key] {
+      return await existing.value
+    }
+    let task = Task<CGImage?, Never> {
+      HaruEditorTrace.count("media.fileReads")
+      guard let bytes = await fetchBytes() else { return nil }
+      HaruEditorTrace.count("media.imageDecodes")
+      let decoded = await Task.detached(priority: .utility) {
+        ImagePreview.thumbnail(bytes)
+      }.value
+      if let decoded {
+        let cost = decoded.bytesPerRow * decoded.height
+        self.images.setObject(ImageBox(image: decoded), forKey: self.cacheKeyString(key), cost: max(1, cost))
+      }
+      return decoded
+    }
+    inFlightImages[key] = task
+    let result = await task.value
+    inFlightImages.removeValue(forKey: key)
+    return result
+  }
+
+  func loadPDF(
+    key: MediaCacheKey,
+    fetchBytes: @escaping @MainActor () async -> Data?
+  ) async -> (CGImage?, Int?) {
+    if let hit = cachedPDF(for: key) {
+      return (hit.0, hit.1)
+    }
+    if let existing = inFlightPDFs[key] {
+      return await existing.value
+    }
+    let task = Task<(CGImage?, Int?), Never> {
+      HaruEditorTrace.count("media.fileReads")
+      guard let bytes = await fetchBytes() else { return (nil, nil) }
+      HaruEditorTrace.count("media.pdfDecodes")
+      let result = await Task.detached(priority: .utility) { () -> (CGImage?, Int?) in
+        guard let doc = PDFDocument(data: bytes) else { return (nil, nil) }
+        let pages = doc.pageCount
+        guard let page = doc.page(at: 0) else { return (nil, pages) }
+        let thumb = page.thumbnail(of: CGSize(width: 120, height: 156), for: .cropBox)
+        #if os(macOS)
+          let cg = thumb.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        #else
+          let cg = thumb.cgImage
+        #endif
+        return (cg, pages)
+      }.value
+      if let cg = result.0 {
+        let cost = cg.bytesPerRow * cg.height
+        self.images.setObject(
+          ImageBox(image: cg, pages: result.1), forKey: self.cacheKeyString(key), cost: max(1, cost))
+      }
+      return result
+    }
+    inFlightPDFs[key] = task
+    let result = await task.value
+    inFlightPDFs.removeValue(forKey: key)
+    return result
+  }
+
+  func removeAll() {
+    images.removeAllObjects()
+    for task in inFlightImages.values { task.cancel() }
+    for task in inFlightPDFs.values { task.cancel() }
+    inFlightImages.removeAll()
+    inFlightPDFs.removeAll()
+  }
+}
+
 extension HaruEmbedAttachment {
   func mediaWidth(_ available: CGFloat) -> CGFloat {
     min(available, max(136, available * displayFraction))
+  }
+
+  var imageCacheKey: MediaCacheKey {
+    MediaCacheKey(scope: cacheScope, assetKey: mediaKey, pixelSize: 960)
+  }
+
+  var pdfCacheKey: MediaCacheKey {
+    MediaCacheKey(scope: cacheScope, assetKey: mediaKey, pixelSize: 156)
   }
 }
 
@@ -224,6 +353,18 @@ struct InlineAttachmentCard: View {
   @State private var hovering = false
   @State private var copiedToast = false
   @StateObject private var audio = InlineAudioPlayer()
+
+  init(attachment: HaruEmbedAttachment) {
+    self.attachment = attachment
+    if attachment.kindRaw == "image" {
+      _image = State(initialValue: HaruMediaPresentationCache.shared.cachedImage(for: attachment.imageCacheKey))
+    } else if attachment.kindRaw == "pdf",
+      let cached = HaruMediaPresentationCache.shared.cachedPDF(for: attachment.pdfCacheKey)
+    {
+      _pdfThumb = State(initialValue: cached.0)
+      _pdfPages = State(initialValue: cached.1)
+    }
+  }
 
   var body: some View {
     if attachment.kindRaw == "entity", let ref = EntityRef.fromEmbedID(attachment.embedID) {
@@ -407,6 +548,7 @@ struct InlineAttachmentCard: View {
           RoundedRectangle(cornerRadius: 10)
             .fill(.quaternary.opacity(0.45))
             .overlay(ProgressView().controlSize(.small))
+            .onAppear { HaruEditorTrace.count("media.placeholderShown") }
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -585,40 +727,48 @@ struct InlineAttachmentCard: View {
     .haruTooltip(String(localized: "Preview attachment"))
   }
 
+  private func fetchBytes() async -> Data? {
+    if let asyncLoader = attachment.loadDataAsync {
+      return await asyncLoader()
+    }
+    return attachment.loadData?()
+  }
+
   private func loadMedia() async {
     unavailable = false
-    guard let bytes = attachment.loadData?() else {
-      unavailable = true
-      return
-    }
-    loadedBytes = bytes
     switch attachment.kindRaw {
     case "image":
-      let thumb = await Task.detached(priority: .utility) {
-        ImagePreview.thumbnail(bytes)
-      }.value
+      if image != nil { return }
+      if let hit = HaruMediaPresentationCache.shared.cachedImage(for: attachment.imageCacheKey) {
+        image = hit
+        return
+      }
+      let thumb = await HaruMediaPresentationCache.shared.loadImage(key: attachment.imageCacheKey) {
+        await fetchBytes()
+      }
       if !Task.isCancelled {
         image = thumb
         if thumb == nil { unavailable = true }
       }
     case "pdf":
-      let result = await Task.detached(priority: .utility) { () -> (CGImage?, Int?) in
-        guard let doc = PDFDocument(data: bytes) else { return (nil, nil) }
-        let pages = doc.pageCount
-        guard let page = doc.page(at: 0) else { return (nil, pages) }
-        let thumb = page.thumbnail(of: CGSize(width: 120, height: 156), for: .cropBox)
-        #if os(macOS)
-          let cg = thumb.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        #else
-          let cg = thumb.cgImage
-        #endif
-        return (cg, pages)
-      }.value
+      if pdfThumb != nil { return }
+      if let hit = HaruMediaPresentationCache.shared.cachedPDF(for: attachment.pdfCacheKey) {
+        pdfThumb = hit.0
+        pdfPages = hit.1
+        return
+      }
+      let result = await HaruMediaPresentationCache.shared.loadPDF(key: attachment.pdfCacheKey) {
+        await fetchBytes()
+      }
       if !Task.isCancelled {
         pdfThumb = result.0
         pdfPages = result.1
+        if result.0 == nil && result.1 == nil { unavailable = true }
       }
     case "audio":
+      guard loadedBytes == nil else { return }
+      guard let bytes = await fetchBytes() else { unavailable = true; return }
+      loadedBytes = bytes
       unavailable = !audio.prepare(bytes)
     default:
       break
@@ -657,7 +807,13 @@ private struct InlineVideo: View {
     .task(id: attachment.mediaKey) {
       clean()
       unavailable = false
-      guard let bytes = attachment.loadData?() else { unavailable = true; return }
+      let bytes: Data?
+      if let asyncLoader = attachment.loadDataAsync {
+        bytes = await asyncLoader()
+      } else {
+        bytes = attachment.loadData?()
+      }
+      guard let bytes else { unavailable = true; return }
       let ext = (attachment.title as NSString).pathExtension.lowercased()
       do {
         let dir = try MediaStaging.make()

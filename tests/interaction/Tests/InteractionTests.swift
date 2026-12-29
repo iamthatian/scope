@@ -108,9 +108,8 @@ final class InteractionTests: XCTestCase {
       let view = VStack(spacing: 8) {
         DropInsertionGapView()
         DropInsertionGapView(indentLevel: 2, isNestedChild: true)
-        ToastCard(toast: toast, index: 0, isExpanded: true, reduceMotion: true,
-          onAction: { _ in }, onDismiss: {}, onFocusChanged: { _ in },
-          onDragStateChanged: { _ in }, onTapCollapsed: {})
+        ToastCard(toast: toast,
+          onAction: { _ in }, onDismiss: {}, onFocusChanged: { _ in })
       }.padding().frame(width: 360).background(scheme == .light ? Color.white : Color.black)
         .environment(\.colorScheme, scheme)
       let renderer = ImageRenderer(content: view)

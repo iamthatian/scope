@@ -44,6 +44,9 @@ struct WritingView: NSViewRepresentable {
       if let view { suggestions?.present(view) }
     }
     suggestions.apply = { [weak view] result in _ = view?.applyEdit(result) }
+    suggestions.removeRange = { [weak view] range in
+      view?.replaceRich(range, with: NSAttributedString(string: ""))
+    }
     suggestions.embedRequest = { [weak view, weak library, record] kind, range in
       guard let view, let library, let record else { return }
       view.presentEmbedPicker(
@@ -54,17 +57,14 @@ struct WritingView: NSViewRepresentable {
     suggestions.insertRich = { [weak view] range, style, insert in
       guard let view else { return }
       if let style {
-        view.replaceRich(range, with: NSAttributedString(string: ""))
-        view.applyStyle(style)
+        view.executeSlashStyle(style, replacing: range)
       } else {
         view.replaceRich(range, with: RichDocument(body: insert, runs: nil, embeds: []).attributed())
       }
     }
     suggestions.insertCommand = { [weak view] command, range in
       guard let view else { return }
-      view.setSelectedRange(range)
-      view.insertText("", replacementRange: range)
-      if !view.performEdit(command) { NSSound.beep() }
+      view.executeSlashCommand(command, replacing: range)
     }
     suggestions.attachFileRequest = { [weak view] range in
       guard let view else { return }
@@ -96,6 +96,19 @@ struct WritingView: NSViewRepresentable {
       return AttachmentFactory.makeEmbed(
         id: id, library: library, rowID: record, presenter: presenter,
         onSelect: { [weak view] in view?.selectEmbed(id: id) })
+    }
+    view.describeAttachment = makeEmbed != nil ? nil : { [weak library, record] id in
+      guard let library, let record else { return nil }
+      if let ref = EntityRef.fromEmbedID(id) {
+        return HaruEmbedDescriptor(
+          embedID: id, mediaKey: id, title: ref.domain.singular.capitalized,
+          transcript: nil, displayFraction: 1)
+      }
+      guard let item = library.item(record)?.attachments?[id] else { return nil }
+      return HaruEmbedDescriptor(
+        embedID: item.id, mediaKey: item.key, title: item.name,
+        transcript: item.transcript,
+        displayFraction: min(1, max(0.1, item.displayFraction ?? 1)))
     }
     view.linkTargets = { [weak library, record] in library?.linkTargets(excluding: record) ?? [] }
     view.linkPlaceholder = library.kind.linkPlaceholder
@@ -143,21 +156,48 @@ struct WritingView: NSViewRepresentable {
 
     // Pure scrolling, hover and selection must not force a full-document measurement.
     let backingScale = nsView.window?.backingScaleFactor ?? 2
-    let key = Coordinator.MeasurementKey(
-      documentRevision: view.documentRevision,
-      layoutRevision: view.layoutRevision,
+    let key = Coordinator.LayoutKey(
       widthInPixels: Int((width * backingScale).rounded()),
       fontHalfPoints: Int((writingFont.pointSize * 2).rounded())
     )
-    if let cached = context.coordinator.measuredHeights[key] {
+    let coordinator = context.coordinator
+    if let cached = coordinator.measuredHeights[key],
+      cached.documentRevision == view.documentRevision,
+      cached.layoutRevision == view.layoutRevision
+    {
+      coordinator.touchMeasurement(key)
       HaruEditorTrace.count("sizeThatFits.cacheHits")
-      return CGSize(width: width, height: cached)
+      return CGSize(width: width, height: cached.height)
     }
     HaruEditorTrace.count("sizeThatFits.cacheMisses")
     let inset = view.textContainerInset
     let lineWidth = max(1, width - 2 * inset.width)
     if abs(container.size.width - lineWidth) > 0.5 {
       container.size = CGSize(width: lineWidth, height: .greatestFiniteMagnitude)
+    }
+    // One character edit since the previous measurement at this width/font:
+    // lay out only the touched paragraphs and reuse every valid layout
+    // fragment from the previous measurement.
+    if let cached = coordinator.measuredHeights[key],
+      cached.editSerial &+ 1 == view.layoutEditSerial,
+      cached.layoutRevision &+ 1 == view.layoutRevision,
+      let edit = view.lastLayoutEditRange,
+      let local = Self.localLayoutRange(view: view, edit: edit),
+      let localRange = Self.textRange(local, in: layout)
+    {
+      let layoutTrace = HaruEditorTrace.begin("ensureLayout.partial")
+      HaruEditorTrace.count("ensureLayout.partialCalls")
+      HaruEditorTrace.count("ensureLayout.requestedCharacters", UInt64(local.length))
+      layout.ensureLayout(for: localRange)
+      layoutTrace.end()
+      if let sum = Self.layoutFragmentHeight(layout) {
+        let height = max(28, ceil(sum + 2 * inset.height))
+        coordinator.storeMeasurement(
+          height, for: key, documentRevision: view.documentRevision,
+          layoutRevision: view.layoutRevision, editSerial: view.layoutEditSerial)
+        HaruEditorTrace.count("sizeThatFits.incremental")
+        return CGSize(width: width, height: height)
+      }
     }
     let layoutTrace = HaruEditorTrace.begin("ensureLayout")
     HaruEditorTrace.count("ensureLayout.calls")
@@ -166,11 +206,94 @@ struct WritingView: NSViewRepresentable {
     layout.ensureLayout(for: layout.documentRange)
     layoutTrace.end()
     let height = max(28, ceil(layout.usageBoundsForTextContainer.maxY + 2 * inset.height))
-    if context.coordinator.measuredHeights.count > 64 {
-      context.coordinator.measuredHeights.removeAll(keepingCapacity: true)
-    }
-    context.coordinator.measuredHeights[key] = height
+    coordinator.storeMeasurement(
+      height, for: key, documentRevision: view.documentRevision,
+      layoutRevision: view.layoutRevision, editSerial: view.layoutEditSerial)
     return CGSize(width: width, height: height)
+  }
+
+  /// Layout region that must be refreshed for one text edit: the touched
+  /// lines plus neighbors (paragraph spacing can change across boundaries) and
+  /// any enclosing code block (gutter digit changes can reflow every line).
+  static func localLayoutRange(view: ListTextView, edit: NSRange) -> NSRange? {
+    guard let storage = view.textStorage else { return nil }
+    let ns = storage.string as NSString
+    let length = ns.length
+    guard length > 0 else { return nil }
+    let editStart = min(max(0, edit.location), length)
+    let editEnd = min(length, max(editStart, edit.location + edit.length))
+    var line = ns.lineRange(for: NSRange(location: min(editStart, length - 1), length: 0))
+    if editEnd > editStart {
+      line = NSUnionRange(
+        line,
+        ns.lineRange(for: NSRange(location: min(length - 1, editEnd - 1), length: 0)))
+    }
+    var start = line.location
+    var end = NSMaxRange(line)
+    if start > 0 { start = ns.lineRange(for: NSRange(location: start - 1, length: 0)).location }
+    if end < length {
+      end = NSMaxRange(ns.lineRange(for: NSRange(location: end, length: 0)))
+    }
+    let fenceKey = RichRun.key("fence")
+    let payloadKey = RichRun.key("payload")
+    let full = NSRange(location: 0, length: length)
+    var cursor = start
+    while cursor < end, cursor < length {
+      let current = ns.lineRange(for: NSRange(location: cursor, length: 0))
+      if storage.attribute(fenceKey, at: cursor, effectiveRange: nil) != nil,
+        storage.attribute(payloadKey, at: cursor, effectiveRange: nil) == nil
+      {
+        var run = NSRange()
+        _ = storage.attribute(fenceKey, at: cursor, longestEffectiveRange: &run, in: full)
+        if run.length > 0 {
+          let first = ns.lineRange(
+            for: NSRange(location: min(run.location, length - 1), length: 0)).location
+          let lastPosition = min(length - 1, max(run.location, NSMaxRange(run) - 1))
+          let last = NSMaxRange(
+            ns.lineRange(for: NSRange(location: lastPosition, length: 0)))
+          start = min(start, first)
+          end = max(end, last)
+          if start > 0 {
+            start = ns.lineRange(for: NSRange(location: start - 1, length: 0)).location
+          }
+          if end < length {
+            end = NSMaxRange(ns.lineRange(for: NSRange(location: end, length: 0)))
+          }
+          cursor = last
+          continue
+        }
+      }
+      let next = NSMaxRange(current)
+      if next <= cursor { break }
+      cursor = next
+    }
+    let clampedEnd = min(end, length)
+    guard clampedEnd >= start else { return nil }
+    return NSRange(location: start, length: clampedEnd - start)
+  }
+
+  static func textRange(_ range: NSRange, in layout: NSTextLayoutManager) -> NSTextRange? {
+    guard let content = layout.textContentManager else { return nil }
+    let documentStart = content.documentRange.location
+    guard let start = content.location(documentStart, offsetBy: range.location),
+      let end = content.location(start, offsetBy: range.length),
+      let textRange = NSTextRange(location: start, end: end)
+    else { return nil }
+    return textRange
+  }
+
+  /// Sum of already-materialized layout fragment heights. Every fragment was
+  /// laid out by the last measurement or the local ensureLayout above; the sum
+  /// matches usageBoundsForTextContainer for a complete layout.
+  static func layoutFragmentHeight(_ layout: NSTextLayoutManager) -> CGFloat? {
+    var total: CGFloat = 0
+    var count = 0
+    layout.enumerateTextLayoutFragments(from: nil, options: []) { fragment in
+      total += fragment.layoutFragmentFrame.height
+      count += 1
+      return true
+    }
+    return count > 0 ? total : nil
   }
 
   func updateNSView(_ scroll: NSScrollView, context: Context) {
@@ -192,6 +315,19 @@ struct WritingView: NSViewRepresentable {
       return AttachmentFactory.makeEmbed(
         id: id, library: library, rowID: record, presenter: presenter,
         onSelect: { [weak view] in view?.selectEmbed(id: id) })
+    }
+    view.describeAttachment = makeEmbed != nil ? nil : { [weak library, record] id in
+      guard let library, let record else { return nil }
+      if let ref = EntityRef.fromEmbedID(id) {
+        return HaruEmbedDescriptor(
+          embedID: id, mediaKey: id, title: ref.domain.singular.capitalized,
+          transcript: nil, displayFraction: 1)
+      }
+      guard let item = library.item(record)?.attachments?[id] else { return nil }
+      return HaruEmbedDescriptor(
+        embedID: item.id, mediaKey: item.key, title: item.name,
+        transcript: item.transcript,
+        displayFraction: min(1, max(0.1, item.displayFraction ?? 1)))
     }
     view.linkTargets = { [weak library, record] in library?.linkTargets(excluding: record) ?? [] }
     view.linkPlaceholder = library.kind.linkPlaceholder
@@ -217,15 +353,39 @@ struct WritingView: NSViewRepresentable {
     (scroll.documentView as? ListTextView)?.linkPopover?.close()
   }
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
-      struct MeasurementKey: Hashable {
-        let documentRevision: UInt64
-        let layoutRevision: UInt64
+      struct LayoutKey: Hashable {
         let widthInPixels: Int
         let fontHalfPoints: Int
       }
+      struct Measurement {
+        var height: CGFloat
+        var documentRevision: UInt64
+        var layoutRevision: UInt64
+        var editSerial: UInt64
+        var lastUse: UInt64
+      }
       let suggestions = EditorSuggestions()
       var lastQuery = ""
-      var measuredHeights: [MeasurementKey: CGFloat] = [:]
+      var measuredHeights: [LayoutKey: Measurement] = [:]
+      private var measurementTick: UInt64 = 0
+      func touchMeasurement(_ key: LayoutKey) {
+        measurementTick &+= 1
+        measuredHeights[key]?.lastUse = measurementTick
+      }
+      func storeMeasurement(
+        _ height: CGFloat, for key: LayoutKey, documentRevision: UInt64,
+        layoutRevision: UInt64, editSerial: UInt64
+      ) {
+        measurementTick &+= 1
+        measuredHeights[key] = Measurement(
+          height: height, documentRevision: documentRevision, layoutRevision: layoutRevision,
+          editSerial: editSerial, lastUse: measurementTick)
+        while measuredHeights.count > 16,
+          let victim = measuredHeights.min(by: { $0.value.lastUse < $1.value.lastUse })?.key
+        {
+          measuredHeights.removeValue(forKey: victim)
+        }
+      }
     var documentChanged: ((String, [DocumentEmbed]) -> Void)?
     var onTextDidChange: ((String, UInt64) -> Void)?
     var text: Binding<String>
@@ -246,7 +406,7 @@ struct WritingView: NSViewRepresentable {
       if let view = notification.object as? ListTextView, !view.hasMarkedText() {
         view.bumpDocumentRevision()
         let currentEmbeds = view.currentEmbeds().map { DocumentEmbed(offset: $0.0, id: $0.1) }
-        let publishedRuns = view.textStorage.map(RichDocument.runs) ?? []
+        let publishedRuns = view.currentSemanticRuns()
         view.notePublishedDocument(body: view.string, runs: publishedRuns)
         if let documentChanged {
           documentChanged(view.string, currentEmbeds)
@@ -471,6 +631,25 @@ struct WritingView: NSViewRepresentable {
           view.insertEmbed(embed)
         }
       } catch { library.error = error.localizedDescription }
+    }
+    view.importEmbed = { [weak view, weak library, weak presenter] copied in
+      guard let library, let view, let presenter, view.isEditable, !view.hasMarkedText(),
+        let bytes = copied.data, bytes.count <= TextCapture.fileLimit
+      else { return nil }
+      do {
+        let filename = copied.title.isEmpty ? "Attachment" : copied.title
+        let record = try library.addAttachment(bytes, named: filename, to: row.id, embedAt: nil)
+        if abs(copied.displayFraction - 1) > 0.001, var updated = library.item(row.id), !updated.trashed {
+          updated.attachments?[record.id]?.displayFraction = min(1, max(0.1, copied.displayFraction))
+          library.save(updated)
+        }
+        return AttachmentFactory.makeEmbed(
+          id: record.id, library: library, rowID: row.id, presenter: presenter,
+          onSelect: { [weak view] in view?.selectEmbed(id: record.id) })
+      } catch {
+        library.error = error.localizedDescription
+        return nil
+      }
     }
   }
   func attachPickedFile(_ url: URL, library: AppModel, row: Row) {

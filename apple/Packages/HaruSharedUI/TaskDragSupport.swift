@@ -1,19 +1,19 @@
 #if TASKS
   import SwiftUI
 
-  // MARK: - Task Row Geometry & Hierarchy Guides
+  // MARK: - Task Row Geometry
 
   /// Single source of truth for the permanent leading-edge geometry of task list rows.
   /// Selection stays pinned to the leading lane independently of nesting depth, while
-  /// disclosure, completion, and title shift strictly by `depth * indentation`.
+  /// priority, lifecycle, and title shift strictly by `depth * indentation`.
   enum TaskRowMetrics {
     static let rowHighlightInset: CGFloat = 14
     static let leadingInset: CGFloat = 8
     static let rowLeading: CGFloat = rowHighlightInset + leadingInset
     static let selectionLane: CGFloat = 24
     static let selectionGlyph: CGFloat = 14
-    static let disclosureLane: CGFloat = 18
-    static let disclosureGlyph: CGFloat = 9.5
+    static let priorityLane: CGFloat = 24
+    static let priorityGlyph: CGFloat = 12
     static let completionLane: CGFloat = 22
     static let completionGlyph: CGFloat = 16
     static var indentation: CGFloat { DragDropTuning.indentStep }
@@ -21,7 +21,6 @@
     static let propertySpacing: CGFloat = 5
     static let rowHeight: CGFloat = 34
     static let maxVisualDepth: Int = 6
-    static let maxGuideDepth: Int = 63
 
     static func clampedDepth(_ depth: Int) -> Int {
       min(max(0, depth), maxVisualDepth)
@@ -35,55 +34,46 @@
       rowLeading + selectionLane + CGFloat(clampedDepth(depth)) * indentation
     }
 
-    static func disclosureCenterX(depth: Int) -> CGFloat {
-      outlineX(depth: depth) + disclosureLane / 2
+    static func priorityCenterX(depth: Int) -> CGFloat {
+      outlineX(depth: depth) + priorityLane / 2
     }
 
-    static func completionCenterX(depth: Int) -> CGFloat {
-      outlineX(depth: depth) + disclosureLane + completionLane / 2
+    static func completionCenterX(depth: Int, showsPriority: Bool = false) -> CGFloat {
+      outlineX(depth: depth) + (showsPriority ? priorityLane : 0) + completionLane / 2
     }
 
-    static func titleX(depth: Int) -> CGFloat {
-      outlineX(depth: depth) + disclosureLane + completionLane + titleSpacing
-    }
-
-    static func guideX(level: Int) -> CGFloat {
-      outlineX(depth: level) + disclosureLane / 2
+    static func titleX(depth: Int, showsPriority: Bool = false) -> CGFloat {
+      outlineX(depth: depth) + (showsPriority ? priorityLane : 0) + completionLane + titleSpacing
     }
   }
 
-  /// Precomputed per-row outline guide state for a flat virtualized section projection.
-  struct OutlineGuide: Equatable, Sendable {
-    let depth: Int
-    /// Bit L (0 <= L < depth) is set when this row draws a vertical guide for ancestor level L.
-    let visibleMask: UInt64
-    /// Bit L (0 <= L < depth) is set when ancestor level L continues to a later visible row in the section.
-    let continuationMask: UInt64
-    let isLastSibling: Bool
+  /// Resolved leading layout shared by the native list, inline creators, drag
+  /// previews, rename fields and accessibility frames.
+  struct TaskLeadingLayout: Equatable {
+    let showsPriority: Bool
 
-    static let root = OutlineGuide(depth: 0, visibleMask: 0, continuationMask: 0, isLastSibling: false)
+    var priorityWidth: CGFloat {
+      showsPriority ? TaskRowMetrics.priorityLane : 0
+    }
 
-    /// Computes outline guide continuation masks in a single O(N) reverse pass.
-    /// Guides continue through every visible descendant of an ancestor and terminate
-    /// cleanly at its last visible descendant without crossing unrelated sibling tasks.
-    static func compute(depths: [Int]) -> [OutlineGuide] {
-      guard !depths.isEmpty else { return [] }
-      var result = Array(repeating: OutlineGuide.root, count: depths.count)
-      var openMask: UInt64 = 0
-      for i in depths.indices.reversed() {
-        let d = min(max(0, depths[i]), TaskRowMetrics.maxGuideDepth)
-        let ancestorMask: UInt64 = d == 0 ? 0 : ((d >= 64) ? ~0 : ((UInt64(1) << d) - 1))
-        let continuing = openMask & ancestorMask
-        let isLast = d > 0 && ((openMask & (UInt64(1) << (d - 1))) == 0)
-        result[i] = OutlineGuide(
-          depth: d,
-          visibleMask: ancestorMask,
-          continuationMask: continuing,
-          isLastSibling: isLast
-        )
-        openMask = ancestorMask
-      }
-      return result
+    func priorityX(depth: Int) -> CGFloat {
+      TaskRowMetrics.outlineX(depth: depth)
+    }
+
+    func priorityCenterX(depth: Int) -> CGFloat {
+      priorityX(depth: depth) + TaskRowMetrics.priorityLane / 2
+    }
+
+    func completionX(depth: Int) -> CGFloat {
+      priorityX(depth: depth) + priorityWidth
+    }
+
+    func completionCenterX(depth: Int) -> CGFloat {
+      completionX(depth: depth) + TaskRowMetrics.completionLane / 2
+    }
+
+    func contentX(depth: Int) -> CGFloat {
+      completionX(depth: depth) + TaskRowMetrics.completionLane + TaskRowMetrics.titleSpacing
     }
   }
 
@@ -126,12 +116,14 @@
 
   struct TaskListDropDecision: Equatable {
     let proposal: DropProposal
-    let targetParentID: String?
-    let anchorID: UUID?
-    let after: Bool
+    let destination: TaskDropDestination?
     let isValid: Bool
     let isNestingIntoTarget: Bool
     let resolvedIndentLevel: Int
+
+    var targetParentID: String? { destination?.parentID }
+    var anchorID: UUID? { destination?.anchorID }
+    var after: Bool { destination?.insertAfter ?? false }
   }
 
   enum TaskListDropResolver {
@@ -146,15 +138,15 @@
       isGrouped: Bool,
       sectionID: String?,
       previousIndent: Int?,
-      previousProposal: DropProposal = .none
+      previousProposal: DropProposal = .none,
+      horizontalDelta: CGFloat = 0
     ) -> TaskListDropDecision {
+      let containerID = sectionID ?? ""
       // Reject dropping onto self or any descendant of a dragged task.
       if !draggedIDs.isEmpty && isTaskDescendant(targetRow.id, ofAny: draggedIDs, all: allByID) {
         return TaskListDropDecision(
           proposal: .invalid,
-          targetParentID: nil,
-          anchorID: nil,
-          after: false,
+          destination: nil,
           isValid: false,
           isNestingIntoTarget: false,
           resolvedIndentLevel: targetDepth
@@ -168,9 +160,7 @@
         if isGrouped, let sectionID {
           return TaskListDropDecision(
             proposal: .containerHighlight(targetID: sectionID),
-            targetParentID: targetRow.parentID,
-            anchorID: nil,
-            after: false,
+            destination: nil,
             isValid: true,
             isNestingIntoTarget: false,
             resolvedIndentLevel: targetDepth
@@ -178,9 +168,7 @@
         }
         return TaskListDropDecision(
           proposal: .invalid,
-          targetParentID: nil,
-          anchorID: nil,
-          after: false,
+          destination: nil,
           isValid: false,
           isNestingIntoTarget: false,
           resolvedIndentLevel: targetDepth
@@ -191,77 +179,84 @@
       // Only retain the edge while still over the same row. Fresh entries
       // and ordinary clicks never inherit the previous target's deadband.
       var threshold = safeHeight * 0.5
-      if case .insertionGap(let id, let edge, _, _) = previousProposal,
-        id == targetRow.id.uuidString {
-        let margin = min(5, safeHeight * 0.1)
-        threshold += edge == .before ? margin : -margin
+      if case .taskDestination(let previous) = previousProposal,
+        previous.containerID == containerID {
+        let previousTarget = previous.beforeID ?? previous.afterID
+        if previousTarget == targetRow.id {
+          let margin = min(5, safeHeight * 0.1)
+          threshold += previous.insertAfter ? -margin : margin
+        }
       }
       let placeAfter = location.y >= threshold
-      let edge: DropEdge = placeAfter ? .after : .before
 
-      // Horizontal nesting / outdenting with hysteresis:
-      // Base x aligns with the row's outline lane (`outlineX(depth:)`).
-      let baseIndentX = TaskRowMetrics.outlineX(depth: targetDepth)
-      let nestThreshold = baseIndentX + DragDropTuning.indentStep + DragDropTuning.nestingHysteresis
-      let nestReleaseThreshold = baseIndentX + DragDropTuning.indentStep - DragDropTuning.nestingHysteresis * 0.5
-      let outdentThreshold = baseIndentX - DragDropTuning.nestingHysteresis
-
+      // Nesting is requested by deliberate horizontal travel from the original
+      // grab point, never by the absolute x of a wide row.
       let wasNesting = previousIndent == targetDepth + 1
-      let wantsNest = placeAfter && (
-        wasNesting ? (location.x >= nestReleaseThreshold) : (location.x >= nestThreshold)
-      )
+      let nestStart = DragDropTuning.nestingDistance
+      let nestRelease = max(0, DragDropTuning.nestingDistance - DragDropTuning.nestingHysteresis)
+      let wantsNest = placeAfter && horizontalDelta >= (wasNesting ? nestRelease : nestStart)
 
       if wantsNest && targetDepth < TaskRowMetrics.maxVisualDepth {
         let nestedIndent = targetDepth + 1
+        let destination = TaskDropDestination(
+          containerID: containerID,
+          parentID: targetRow.id.uuidString,
+          beforeID: nil,
+          afterID: targetRow.id,
+          depth: nestedIndent
+        )
         return TaskListDropDecision(
-          proposal: .insertionGap(
-            targetID: targetRow.id.uuidString,
-            edge: .after,
-            indentLevel: nestedIndent,
-            parentID: targetRow.id.uuidString
-          ),
-          targetParentID: targetRow.id.uuidString,
-          anchorID: nil,
-          after: false,
+          proposal: .taskDestination(destination),
+          destination: destination,
           isValid: true,
           isNestingIntoTarget: true,
           resolvedIndentLevel: nestedIndent
         )
       }
 
-      // Outdent to parent's parent when dragging left across the indentation boundary on a nested row.
-      if targetDepth > 0 && placeAfter && location.x <= outdentThreshold {
+      // Outdent to the parent's parent after deliberate leftward travel on a nested row.
+      if targetDepth > 0 && placeAfter {
         let currentParentRow = targetRow.parentID.flatMap { UUID(uuidString: $0) }.flatMap { allByID[$0] }
         let promotedParentID = currentParentRow?.parentID
         let anchorForPromotion = currentParentRow?.id ?? targetRow.id
         let promotedIndent = max(0, targetDepth - 1)
-        return TaskListDropDecision(
-          proposal: .insertionGap(
-            targetID: targetRow.id.uuidString,
-            edge: .after,
-            indentLevel: promotedIndent,
-            parentID: promotedParentID
-          ),
-          targetParentID: promotedParentID,
-          anchorID: anchorForPromotion,
-          after: true,
-          isValid: true,
-          isNestingIntoTarget: false,
-          resolvedIndentLevel: promotedIndent
-        )
+        let outdentStart = -DragDropTuning.nestingDistance
+        let outdentRelease = -max(0, DragDropTuning.nestingDistance - DragDropTuning.nestingHysteresis)
+        let wasOutdenting: Bool
+        if case .taskDestination(let previous) = previousProposal {
+          wasOutdenting = previous.parentID == promotedParentID && previous.afterID == anchorForPromotion
+        } else {
+          wasOutdenting = false
+        }
+        if horizontalDelta <= (wasOutdenting ? outdentRelease : outdentStart) {
+          let destination = TaskDropDestination(
+            containerID: containerID,
+            parentID: promotedParentID,
+            beforeID: nil,
+            afterID: anchorForPromotion,
+            depth: promotedIndent
+          )
+          return TaskListDropDecision(
+            proposal: .taskDestination(destination),
+            destination: destination,
+            isValid: true,
+            isNestingIntoTarget: false,
+            resolvedIndentLevel: promotedIndent
+          )
+        }
       }
 
       // Standard sibling reorder at the target row's hierarchy level.
+      let destination = TaskDropDestination(
+        containerID: containerID,
+        parentID: targetRow.parentID,
+        beforeID: placeAfter ? nil : targetRow.id,
+        afterID: placeAfter ? targetRow.id : nil,
+        depth: targetDepth
+      )
       return TaskListDropDecision(
-        proposal: .insertionGap(
-          targetID: targetRow.id.uuidString,
-          edge: edge,
-          indentLevel: targetDepth,
-          parentID: targetRow.parentID
-        ),
-        targetParentID: targetRow.parentID,
-        anchorID: targetRow.id,
-        after: placeAfter,
+        proposal: .taskDestination(destination),
+        destination: destination,
         isValid: true,
         isNestingIntoTarget: false,
         resolvedIndentLevel: targetDepth
@@ -284,12 +279,7 @@
     private var circleColor: Color {
       if isCompleted { return Kind.tasks.tint }
       if isCanceled { return .secondary }
-      switch row.priority {
-      case 3: return HaruColors.priorityHigh
-      case 2: return HaruColors.priorityMedium
-      case 1: return HaruColors.priorityLow
-      default: return HaruColors.secondaryTone(opacity: 0.6)
-      }
+      return .secondary
     }
 
     private var maxPreviewWidth: CGFloat {
@@ -301,6 +291,10 @@
 
     var body: some View {
       HStack(spacing: 8) {
+        if let priority = row.priority {
+          TaskPriorityGlyphView(glyph: TaskPriorityGlyph(priority: priority), size: 12)
+            .frame(width: 18)
+        }
         Image(
           systemName: isCanceled
             ? "xmark.circle"
@@ -477,27 +471,39 @@
         lastToggle = nil
         reconcileSelection(visibleIDs: Set(visible.map(\.id)))
         if let toastDestination {
+          let receipt = topUndoReceipt
           feedback.post(
             .itemsMoved(
               count: normalized.count,
               singular: "task",
               plural: "tasks",
               destination: toastDestination,
-              undo: { [weak self] in self?.reverseChange() }
+              undo: { [weak self] in
+                if let receipt { self?.undo(receipt: receipt) }
+              },
+              receipt: receipt
             )
           )
         }
       }
       if let dropCompletion {
-        return submitDrop(action: actionLabel, preview: { previewDrop(normalized, spec) },
-          write: { try TaskAccess.move(normalized, spec: spec) }) { [self] success in
+        return submitDrop(
+          action: actionLabel,
+          affectedIDs: Set(normalized.map(\.id)),
+          preview: { previewDrop(normalized, spec) },
+          write: { try TaskAccess.move(normalized, spec: spec) }
+        ) { [self] success in
             if dropSections != nil { dropSections = nil }
             if success { didMove() }
             dropCompletion(success)
           }
       }
       do {
-        remember(try TaskAccess.move(normalized, spec: spec), action: actionLabel)
+        remember(
+          try TaskAccess.move(normalized, spec: spec),
+          action: actionLabel,
+          affectedIDs: Set(normalized.map(\.id))
+        )
         error = nil
         reload()
         didMove()

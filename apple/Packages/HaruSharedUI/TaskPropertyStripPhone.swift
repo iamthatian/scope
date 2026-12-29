@@ -49,6 +49,7 @@
       let value: String?
       let text: String?
       let icon: String?
+      var glyph: TaskPriorityGlyph? = nil
       let tint: Color
       var caption = false
     }
@@ -58,7 +59,7 @@
         Item(
           key: chip.id, title: chip.title, value: chip.value,
           text: chip.value ?? (chip.iconOnlyWhenEmpty ? nil : chip.title), icon: chip.icon,
-          tint: chip.tint)
+          glyph: chip.priorityGlyph, tint: chip.tint)
       }
       let row = source.row
       let properties = source.properties
@@ -267,8 +268,12 @@
         accessibilityLabel = next.caption ? next.text : next.title
         accessibilityValue = next.value
         accessibilityTraits = next.caption ? .staticText : .button
-        symbol = next.icon.flatMap {
-          UIImage(systemName: $0, withConfiguration: UIImage.SymbolConfiguration(font: type))
+        if let glyph = next.glyph {
+          symbol = glyph.image(size: 14)
+        } else {
+          symbol = next.icon.flatMap {
+            UIImage(systemName: $0, withConfiguration: UIImage.SymbolConfiguration(font: type))
+          }
         }
         let color: UIColor = next.caption ? UIColor(next.tint) : .secondaryLabel
         text = next.text.map {

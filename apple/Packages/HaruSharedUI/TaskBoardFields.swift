@@ -15,6 +15,8 @@ struct BoardChip {
   let row: Todo
   let properties: Set<TaskPropertyKey>
   let columnStage: Stage?
+  var section: TaskSection? = nil
+  var leadingControls = false
 
   var stage: Stage {
     guard let columnStage, row.status == columnStage.id, w.plan.stages?[row.id.uuidString] != columnStage.id
@@ -22,12 +24,34 @@ struct BoardChip {
     return w.availableStages(for: row).first { $0.id == columnStage.id } ?? columnStage
   }
 
+  var priorityGlyph: TaskPriorityGlyph {
+    TaskPriorityGlyph(priority: row.priority)
+  }
+
+  var lifecycleGlyph: TaskLifecycleGlyph {
+    TaskLifecycleGlyph.resolve(
+      completed: row.completed != nil,
+      canceled: row.canceled != nil,
+      stage: stage,
+      defaultActiveStage: w.defaultActiveStage(for: row))
+  }
+
+  var showsPriority: Bool {
+    properties.contains(.priority)
+  }
+
   var hasEmptyProperties: Bool {
-    (properties.contains(.project) && row.collectionID == nil)
+    let dates: Bool
+    if properties.contains(.date) {
+      dates = row.planned == nil && row.date == nil
+    } else {
+      dates = (properties.contains(.planned) && row.planned == nil)
+        || (properties.contains(.due) && row.date == nil)
+    }
+    return dates
+      || (properties.contains(.project) && row.collectionID == nil)
       || (properties.contains(.labels) && (row.tagIDs ?? []).isEmpty)
       || (properties.contains(.milestone) && row.milestoneID == nil && w.project(row)?.milestones.isEmpty == false)
-      || (properties.contains(.planned) && row.planned == nil)
-      || (properties.contains(.due) && row.date == nil)
       || (properties.contains(.estimate) && row.duration == nil)
       || (properties.contains(.effort) && row.effort == nil)
   }
@@ -74,27 +98,34 @@ struct BoardChip {
     func add(_ id: TaskLinePriority, _ key: TaskPropertyKey, _ icon: String, _ value: String?,
       _ tint: NSColor = .secondaryLabelColor) {
       result.append(BoardChip(id: id, title: key.title, icon: icon, value: value, tint: tint,
-        iconOnlyWhenEmpty: id == .priority))
+        iconOnlyWhenEmpty: id == .priority || id == .date))
     }
-    if properties.contains(.status) {
-      let choice = stage
-      add(.status, .status, choice.symbol, choice.name, boardColor(choice.tint))
+    // Priority and lifecycle are leading structural controls. Status text and
+    // priority pills are never repeated in the trailing property flow.
+    if properties.contains(.date) {
+      if let presentation = w.taskDatePresentation(for: row) {
+        let overdue = presentation.field == .due && row.completed == nil && row.canceled == nil
+          && presentation.date < Calendar.current.startOfDay(for: .now)
+        let label = presentation.date.formatted(.dateTime.month().day()) + (presentation.hasAdditional ? " +" : "")
+        add(.date, .date, presentation.hasAdditional ? "calendar.badge.clock" : "calendar", label,
+          overdue ? boardColor(HaruColors.statusOverdue) : .secondaryLabelColor)
+      } else if showEmpty {
+        add(.date, .date, "calendar", nil)
+      }
+    } else {
+      if properties.contains(.planned), showEmpty || row.planned != nil {
+        add(.planned, .planned, "calendar", row.planned?.formatted(.dateTime.month().day()))
+      }
+      if properties.contains(.due), showEmpty || row.date != nil {
+        let overdue = row.completed == nil && row.canceled == nil
+          && row.date.map { $0 < Calendar.current.startOfDay(for: .now) } == true
+        add(.due, .due, "flag.checkered", row.date?.formatted(.dateTime.month().day()),
+          overdue ? boardColor(HaruColors.statusOverdue) : .secondaryLabelColor)
+      }
     }
-    if properties.contains(.priority) {
-      let p = row.priority ?? 0
-      add(.priority, .priority, p == 0 ? "flag" : "flag.fill", [1: "Low", 2: "Medium", 3: "High"][p],
-        p == 3 ? boardColor(HaruColors.priorityHigh) : p == 2 ? boardColor(HaruColors.priorityMedium)
-        : p == 1 ? boardColor(HaruColors.priorityLow) : .secondaryLabelColor)
-    }
-    if properties.contains(.planned), showEmpty || row.planned != nil {
-      add(.planned, .planned, "calendar", row.planned?.formatted(.dateTime.month().day()))
-    }
-    if properties.contains(.due), showEmpty || row.date != nil {
-      let overdue = row.completed == nil && row.canceled == nil && row.date.map { $0 < Calendar.current.startOfDay(for: .now) } == true
-      add(.due, .due, "flag.checkered", row.date?.formatted(.dateTime.month().day()),
-        overdue ? boardColor(HaruColors.statusOverdue) : .secondaryLabelColor)
-    }
-    if properties.contains(.project), showEmpty || (row.collectionID != nil && row.collectionID != w.currentProject?.id) {
+    let sourceIsSectionContext = section?.listID != nil && section?.listID == row.collectionID
+    if properties.contains(.project), !sourceIsSectionContext,
+      showEmpty || (row.collectionID != nil && row.collectionID != w.currentProject?.id) {
       let list = w.propertyRecord(row.collectionID).flatMap {
         $0.trashed == true || $0.removed == true || $0.archived == true ? nil : $0
       }
@@ -107,7 +138,10 @@ struct BoardChip {
       add(.labels, .labels, first == nil ? "tag" : "circle.fill", first.map { $0.name + suffix },
         TagColor.resolved(first?.color).map(boardColor) ?? .secondaryLabelColor)
     }
-    if properties.contains(.milestone), showEmpty || row.milestoneID != nil,
+    let milestoneIsSectionContext = section?.milestoneID != nil
+      && section?.milestoneID == row.milestoneID
+    if properties.contains(.milestone), !milestoneIsSectionContext,
+      showEmpty || row.milestoneID != nil,
       let milestones = w.project(row)?.milestones, !milestones.isEmpty {
       add(.milestone, .milestone, "diamond", milestones.first { $0.id == row.milestoneID }?.name)
     }

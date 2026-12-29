@@ -2,7 +2,7 @@
   import SwiftUI
 
   enum TaskLinePriority: Int {
-    case created, parent, secondary, add, effort, estimate, milestone, labels, project, planned, priority, status, blocked, due
+    case created, parent, secondary, add, effort, estimate, milestone, labels, project, planned, priority, status, blocked, due, date
   }
 
   #if os(iOS)
@@ -24,11 +24,14 @@
     @SwiftUI.State private var showEmpty = false
 
     var hasEmptyProperties: Bool {
-      (properties.contains(.project) && row.collectionID == nil)
+      let missingDate = properties.contains(.date)
+        ? row.planned == nil && row.date == nil
+        : (properties.contains(.planned) && row.planned == nil)
+          || (properties.contains(.due) && row.date == nil)
+      return (properties.contains(.project) && row.collectionID == nil)
         || (properties.contains(.labels) && (row.tagIDs ?? []).isEmpty)
         || (properties.contains(.milestone) && row.milestoneID == nil && w.project(row)?.milestones.isEmpty == false)
-        || (properties.contains(.planned) && row.planned == nil)
-        || (properties.contains(.due) && row.date == nil)
+        || missingDate
         || (properties.contains(.estimate) && row.duration == nil)
         || (properties.contains(.effort) && row.effort == nil)
     }
@@ -64,8 +67,9 @@
       if properties.contains(.priority) {
         let priority = row.priority ?? 0
         values.append(PropertyControl(
-          title: TaskPropertyKey.priority.title, icon: priority == 0 ? "flag" : "flag.fill",
+          title: TaskPropertyKey.priority.title, icon: "",
           value: [1: "Low", 2: "Medium", 3: "High"][priority], iconOnlyWhenEmpty: true,
+          priorityGlyph: TaskPriorityGlyph(priority: priority),
           tint: priority == 3 ? HaruColors.priorityHigh
             : priority == 2 ? HaruColors.priorityMedium
             : priority == 1 ? HaruColors.priorityLow : .secondary
@@ -77,8 +81,14 @@
         }
         .rank(priority == 0 ? .secondary : .priority))
       }
-      if properties.contains(.planned), showEmpty || row.planned != nil { values.append(dateProperty(planned: true).rank(.planned)) }
-      if properties.contains(.due), showEmpty || row.date != nil { values.append(dateProperty(planned: false).rank(.due)) }
+      if properties.contains(.date) {
+        if showEmpty || w.taskDatePresentation(for: row) != nil {
+          values.append(dateProperty().rank(.date))
+        }
+      } else {
+        if properties.contains(.planned), showEmpty || row.planned != nil { values.append(dateProperty(planned: true).rank(.planned)) }
+        if properties.contains(.due), showEmpty || row.date != nil { values.append(dateProperty(planned: false).rank(.due)) }
+      }
       if properties.contains(.project), showEmpty || row.collectionID != nil,
         showEmpty || row.collectionID != w.currentProject?.id { values.append(projectProperty.rank(.project)) }
       if properties.contains(.labels), showEmpty || row.tagIDs?.isEmpty == false { values.append(labelsProperty.rank(.labels)) }
@@ -169,6 +179,33 @@
       }
     }
 
+    private func dateProperty() -> PropertyControl {
+      let presentation = w.taskDatePresentation(for: row)
+      let field = presentation?.field ?? .planned
+      let command = field == .planned ? "schedule" : "deadline"
+      let date = presentation?.date
+      let overdue = field == .due && row.completed == nil && row.canceled == nil
+        && date.map { $0 < Calendar.current.startOfDay(for: .now) } == true
+      return PropertyControl(
+        title: TaskPropertyKey.date.title,
+        icon: presentation?.hasAdditional == true ? "calendar.badge.clock" : "calendar",
+        value: date.map { $0.formatted(.dateTime.month().day()) + (presentation?.hasAdditional == true ? " +" : "") },
+        tint: overdue ? HaruColors.statusOverdue : .secondary
+      ) { shown in
+        HaruDatePickerContent(
+          selectedDate: date, configuration: .init(allowsClearing: date != nil),
+          onClear: {
+            shown.wrappedValue = false
+            w.change([row], command)
+          }, onDismiss: { shown.wrappedValue = false },
+          onSelect: { next in
+            shown.wrappedValue = false
+            w.change([row], command, .date(next))
+          }
+        )
+      }
+    }
+
     private func dateProperty(planned: Bool) -> PropertyControl {
       let date = planned ? row.planned : row.date
       let command = planned ? "schedule" : "deadline"
@@ -208,17 +245,20 @@
     let icon: String
     let value: String?
     let iconOnlyWhenEmpty: Bool
+    var priorityGlyph: TaskPriorityGlyph? = nil
     let tint: Color
     // Keep the idle control independent of the editor's view hierarchy.
     // The editor is constructed only after activation.
     let content: (Binding<Bool>) -> AnyView
 
     init<Panel: View>(title: String, icon: String, value: String?, iconOnlyWhenEmpty: Bool = false,
+      priorityGlyph: TaskPriorityGlyph? = nil,
       tint: Color = .secondary, @ViewBuilder content: @escaping (Binding<Bool>) -> Panel) {
       self.title = title
       self.icon = icon
       self.value = value
       self.iconOnlyWhenEmpty = iconOnlyWhenEmpty
+      self.priorityGlyph = priorityGlyph
       self.tint = tint
       self.content = { AnyView(content($0)) }
     }

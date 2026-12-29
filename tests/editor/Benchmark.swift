@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 
 private final class FlippedView: NSView {
   override var isFlipped: Bool { true }
@@ -586,6 +587,133 @@ struct EditorBenchmark {
     window.orderOut(nil)
   }
 
+  // MARK: - Production coordinator typing
+
+  /// Exercises the real WritingView.Coordinator path: incremental semantic-run
+  /// publication, library model update and ordered write-behind persistence.
+  static func runProductionCoordinator(quick: Bool, assertions: inout [[String: Any]]) {
+    let root = FileManager.default.temporaryDirectory.appending(
+      path: "haru-smoke.bench.\(UUID().uuidString)")
+    setenv("HARU_TEST_DIR", root.path, 1)
+    let library = TaskList()
+    guard library.ready else {
+      assertions.append([
+        "name": "productionCoordinator.libraryReady", "pass": false, "detail": "library not ready",
+      ])
+      return
+    }
+    let row = Todo(title: "Editor benchmark")
+    library.save(row)
+    guard library.item(row.id) != nil else {
+      assertions.append([
+        "name": "productionCoordinator.seededRow", "pass": false, "detail": "save failed",
+      ])
+      return
+    }
+    let doc = mixedDocument(bytes: 100 * 1024)
+    let host = makeHost(doc)
+    let coordinator = WritingView.Coordinator(
+      Binding(get: { "" }, set: { _ in }), library: library, record: row.id)
+    host.view.delegate = coordinator
+    defer {
+      host.window.orderOut(nil)
+      withExtendedLifetime(coordinator) {}
+      try? FileManager.default.removeItem(at: root)
+    }
+    HaruEditorStats.shared.reset()
+    let length = (host.view.string as NSString).length
+    host.view.setSelectedRange(NSRange(location: length, length: 0))
+    let iterations = quick ? 8 : 24
+    var times: [Double] = []
+    for _ in 0..<iterations {
+      let start = nowNanos()
+      host.view.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+      times.append(ms(nowNanos() - start))
+      pump(0.002)
+    }
+    let typed = HaruEditorStats.shared.snapshot()
+    let flushStart = nowNanos()
+    library.flushDocumentWrites()
+    let flushMs = ms(nowNanos() - flushStart)
+    let saved = library.item(row.id)?.body ?? ""
+    let suffix = String(repeating: "x", count: iterations)
+    let afterFlush = HaruEditorStats.shared.snapshot()
+    assertions.append([
+      "name": "productionCoordinator.persistenceFlushes",
+      "pass": saved.hasSuffix(suffix),
+      "detail": "savedLength=\(saved.utf16.count) expectedSuffix=\(iterations) itemPresent=\(library.item(row.id) != nil) error=\(library.error ?? "nil") drafts=\(library.hasDrafts)",
+    ])
+    let splices = typed.counters["RichDocument.runs.incrementalSplices"] ?? 0
+    let fallbacks = typed.counters["RichDocument.runs.fullFallbacks"] ?? 0
+    assertions.append([
+      "name": "productionCoordinator.incrementalSemanticRuns",
+      "pass": splices > 0 && fallbacks == 0,
+      "detail": "splices=\(splices) fullFallbacks=\(fallbacks)",
+    ])
+    let writes = afterFlush.counters["library.documentWrites.scheduled"] ?? 0
+    results["productionCoordinator"] = [
+      "bytes": doc.body.utf8.count,
+      "iterations": iterations,
+      "typingP50Ms": percentile(times, 0.5),
+      "typingP95Ms": percentile(times, 0.95),
+      "flushMs": flushMs,
+      "scheduledWrites": writes,
+      "counters": afterFlush.counters,
+    ]
+  }
+
+  // MARK: - Incremental fits-content height
+
+  static func runIncrementalHeight(quick: Bool, assertions: inout [[String: Any]]) {
+    let doc = mixedDocument(bytes: 200 * 1024)
+    let host = makeHost(doc)
+    defer { host.window.orderOut(nil) }
+    guard let layout = host.view.textLayoutManager else { return }
+    let inset = host.view.textContainerInset
+    host.view.textContainer?.size = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+    layout.ensureLayout(for: layout.documentRange)
+    let iterations = quick ? 4 : 12
+    var times: [Double] = []
+    var mismatches = 0
+    var example = ""
+    let start = (host.view.string as NSString).length
+    host.view.setSelectedRange(NSRange(location: start, length: 0))
+    for _ in 0..<iterations {
+      host.view.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+      guard let edit = host.view.lastLayoutEditRange,
+        let local = WritingView.localLayoutRange(view: host.view, edit: edit),
+        let range = WritingView.textRange(local, in: layout)
+      else {
+        mismatches += 1
+        break
+      }
+      let t0 = nowNanos()
+      layout.ensureLayout(for: range)
+      let sum = WritingView.layoutFragmentHeight(layout) ?? 0
+      times.append(ms(nowNanos() - t0))
+      let localHeight = max(28, ceil(sum + 2 * inset.height))
+      layout.ensureLayout(for: layout.documentRange)
+      let fullHeight = max(28, ceil(layout.usageBoundsForTextContainer.maxY + 2 * inset.height))
+      if abs(localHeight - fullHeight) > 0.5 {
+        mismatches += 1
+        example = "local=\(localHeight) full=\(fullHeight)"
+      }
+    }
+    assertions.append([
+      "name": "height.incrementalMatchesFullLayout",
+      "pass": mismatches == 0,
+      "detail": mismatches == 0
+        ? "samples=\(times.count) p95=\(String(format: "%.2f", percentile(times, 0.95)))ms"
+        : "mismatches=\(mismatches) \(example)",
+    ])
+    results["incrementalHeight"] = [
+      "iterations": iterations,
+      "p50Ms": percentile(times, 0.5),
+      "p95Ms": percentile(times, 0.95),
+      "mismatches": mismatches,
+    ]
+  }
+
   // MARK: - Entry point
 
   @MainActor static func main() async {
@@ -614,6 +742,8 @@ struct EditorBenchmark {
     runHighlightBenchmark(quick: quick, assertions: &assertions)
     runTableResizeBenchmark(quick: quick, assertions: &assertions)
     runViewportPropagation(quick: quick, assertions: &assertions)
+    runProductionCoordinator(quick: quick, assertions: &assertions)
+    runIncrementalHeight(quick: quick, assertions: &assertions)
 
     // Async highlight completion on the editor path.
     let codeDoc = codeDocument(lines: 500)
@@ -642,11 +772,62 @@ struct EditorBenchmark {
     var reported = strictBudgetFailures
     if strict {
       for (name, value) in results {
-        guard let dict = value as? [String: Any],
-          let steady = dict["steadyScroll"] as? [String: Any],
+        guard let dict = value as? [String: Any] else { continue }
+        if let steady = dict["steadyScroll"] as? [String: Any],
           let p95 = steady["p95Ms"] as? Double, p95 > 2.0
-        else { continue }
-        reported.append(["name": "\(name).draw.p95Budget", "pass": false, "detail": "p95=\(p95)ms > 2ms"])
+        {
+          reported.append([
+            "name": "\(name).draw.p95Budget", "pass": false,
+            "detail": "p95=\(p95)ms > 2ms",
+          ])
+        }
+        if let typing = dict["typingAtEOF"] as? [String: Any],
+          let p95 = typing["p95Ms"] as? Double, p95 > 16.67
+        {
+          reported.append([
+            "name": "\(name).typing.p95Budget", "pass": false,
+            "detail": "p95=\(p95)ms > 16.67ms",
+          ])
+        }
+        if let formatting = dict["formatting"] as? [String: Any],
+          let p95 = formatting["p95Ms"] as? Double, p95 > 16.67
+        {
+          reported.append([
+            "name": "\(name).formatting.p95Budget", "pass": false,
+            "detail": "p95=\(p95)ms > 16.67ms",
+          ])
+        }
+        if let resize = dict["widthResize"] as? [String: Any],
+          let p95 = resize["p95Ms"] as? Double,
+          let bytes = dict["bytes"] as? Int
+        {
+          // Resizing reflows the whole document; allow a size-proportional
+          // budget while still gating typing at frame time.
+          let budget = max(50.0, Double(bytes) / 3_000.0)
+          if p95 > budget {
+            reported.append([
+              "name": "\(name).resize.p95Budget", "pass": false,
+              "detail": "p95=\(p95)ms > \(String(format: "%.2f", budget))ms",
+            ])
+          }
+        }
+        if let load = dict["loadMs"] as? Double, let bytes = dict["bytes"] as? Int {
+          let budget = 500.0 + Double(bytes) / 200.0
+          if load > budget {
+            reported.append([
+              "name": "\(name).loadBudget", "pass": false,
+              "detail": String(format: "%.1fms > %.1fms", load, budget),
+            ])
+          }
+        }
+      }
+      if let production = results["productionCoordinator"] as? [String: Any],
+        let p95 = production["typingP95Ms"] as? Double, p95 > 16.67
+      {
+        reported.append([
+          "name": "productionCoordinator.typing.p95Budget", "pass": false,
+          "detail": "p95=\(p95)ms > 16.67ms",
+        ])
       }
     }
     let report: [String: Any] = [

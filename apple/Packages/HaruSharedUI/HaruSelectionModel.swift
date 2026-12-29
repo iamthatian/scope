@@ -7,6 +7,7 @@ struct HaruSelectionOption<ID: Hashable>: Identifiable {
   let title: String
   var subtitle: String? = nil
   var systemImage: String? = nil
+  var taskPriorityGlyph: TaskPriorityGlyph? = nil
   var color: Color? = nil
   var section: String? = nil
   var keywords: [String] = []
@@ -18,6 +19,7 @@ struct HaruSelectionOption<ID: Hashable>: Identifiable {
     title: String,
     subtitle: String? = nil,
     systemImage: String? = nil,
+    taskPriorityGlyph: TaskPriorityGlyph? = nil,
     color: Color? = nil,
     section: String? = nil,
     keywords: [String] = [],
@@ -28,6 +30,7 @@ struct HaruSelectionOption<ID: Hashable>: Identifiable {
     self.title = title
     self.subtitle = subtitle
     self.systemImage = systemImage
+    self.taskPriorityGlyph = taskPriorityGlyph
     self.color = color
     self.section = section
     self.keywords = keywords

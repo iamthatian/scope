@@ -49,6 +49,9 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
     ]
     @SwiftUI.State private var pendingMatrix: (target: Int, ids: [UUID])?
     private var drag: DragSessionCoordinator { .shared }
+    private var dragScope: DropPresentationID {
+      DropPresentationID(paneID: ObjectIdentifier(w), surface: "matrix")
+    }
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -56,14 +59,15 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
     // until the move is accepted, and ignore unrelated drag proposals.
     private struct MatrixTarget<Content: View>: View {
       let target: DropProposal
+      let scope: DropPresentationID
       @ViewBuilder let content: ([UUID]?) -> Content
       @ProductivityState private var hover: [UUID]?
 
       var body: some View {
         let drag = DragSessionCoordinator.shared
         content(hover)
-          .onReceive(drag.$proposal.combineLatest(drag.$activeTaskIDs)) { proposal, ids in
-            let next = proposal == target ? ids : nil
+          .onReceive(drag.$proposal.combineLatest(drag.$activeTaskIDs)) { _, ids in
+            let next = drag.proposal(for: scope) == target ? ids : nil
             if hover != next { hover = next }
           }
       }
@@ -98,7 +102,7 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
           ) {
             ForEach(quadrants.indices, id: \.self) { index in
               let target = DropProposal.containerHighlight(targetID: "matrix-\(index)")
-              MatrixTarget(target: target) { hover in
+              MatrixTarget(target: target, scope: dragScope) { hover in
                 let tasks = pendingMatrix == nil && hover?.isEmpty == false
                   ? projected(base, target: index, ids: hover ?? [], committed: false)[index]
                   : quadrants[index]
@@ -148,6 +152,7 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
         )
         .font(.caption).foregroundStyle(.secondary)
         ForEach(tasks) { task in
+          let dates = TaskDates(row: task, scope: w.scope)
           HStack(alignment: .firstTextBaseline, spacing: compact ? 5 : 8) {
             TaskRowSymbol(name: "circle", label: "Complete " + task.name, size: 16,
               tint: HaruColors.secondaryTone(opacity: 0.65)) { w.toggle(task) }
@@ -169,14 +174,27 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
             }
           }
           .padding(.vertical, 4)
+          .frame(maxWidth: .infinity, alignment: .leading)
           .contentShape(Rectangle())
-          .haruDraggable(
+          .sourceDragSource(
             payload: { dragRows(task).map(\.referenceText).joined(separator: "\n") },
-            onBegin: { drag.beginTaskDrag(ids: dragRows(task).map(\.id)) },
-            onEnd: { drag.endDrag(committed: $0) }
-          ) {
-            TaskRowDragPreview(row: task, count: dragRows(task).count, width: 240)
-          }
+            onBegin: { size in
+              let rows = dragRows(task)
+              drag.beginTaskDrag(ids: rows.map(\.id), itemHeight: size.height,
+                itemWidth: size.width, sourceKind: .other)
+            },
+            onEnd: { drag.endDrag(committed: $0) },
+            preview: { size in
+              MatrixTaskRowPreview(
+                name: task.name,
+                summary: dates.summary,
+                summaryOverdue: dates.overdue,
+                project: task.collectionID.flatMap { w.group == $0 ? nil : w.catalog.label($0) },
+                compact: compact,
+                showsMenu: !compact,
+                measured: size)
+            }
+          )
         }
         if tasks.isEmpty {
           Text("No tasks").foregroundStyle(.secondary).padding(.vertical)
@@ -197,7 +215,7 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
           delegate: SpatialStringDropDelegate(
             onEntered: { _ in _ = updateTarget(target, quadrant: i) },
             onUpdated: { _ in updateTarget(target, quadrant: i) },
-            onExited: { drag.clearProposalIfMatching { $0 == target } },
+            onExited: { drag.clearProposalIfMatching(from: dragScope) { $0 == target } },
             onPerform: { values, _ in
               let committed = move(w.droppedTasks(from: values), to: i)
               drag.endDrag(committed: committed)
@@ -212,14 +230,27 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
       return normalizeTaskSelection(w.visible.filter { w.selection.contains($0.id) }, all: w.tasksByID)
     }
 
+    /// Destination eligibility: every dragged task must currently live in a
+    /// different visible quadrant. A multiselection is accepted or rejected
+    /// as a unit, never filtered down to a compatible subset.
+    private func canMove(_ ids: [UUID], to i: Int) -> Bool {
+      guard !ids.isEmpty, w.plan.matrix.indices.contains(i) else { return false }
+      let visible = Set(w.visible.map(\.id))
+      var eligible = Set<UUID>()
+      for (index, bucket) in w.plan.matrix.enumerated() where index != i {
+        for id in bucket where visible.contains(id) { eligible.insert(id) }
+      }
+      return ids.allSatisfy { eligible.contains($0) }
+    }
+
     private func updateTarget(_ target: DropProposal, quadrant: Int)
       -> SpatialStringDropDelegate.DropProposalResult
     {
-      if drag.isDragging && !drag.activeTaskIDs.contains(where: { !w.plan.matrix[quadrant].contains($0) }) {
-        drag.clearProposalIfMatching { $0 == target }
+      if drag.isDragging && !canMove(drag.activeTaskIDs, to: quadrant) {
+        drag.clearProposalIfMatching(from: dragScope) { $0 == target }
         return .forbidden
       }
-      drag.updateProposal(target)
+      drag.updateProposal(target, from: dragScope)
       return .move
     }
 
@@ -238,10 +269,9 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
     @discardableResult
     func move(_ tasks: [Todo], to i: Int) -> Bool {
       guard headings.indices.contains(i), w.plan.matrix.indices.contains(i) else { return false }
-      let visible = Set(w.visible.map(\.id))
-      let eligible = Set(w.plan.matrix.indices.filter { $0 != i }.flatMap { w.plan.matrix[$0] })
-      let moving = tasks.filter { visible.contains($0.id) && eligible.contains($0.id) }
-      guard !moving.isEmpty, let end = Calendar.current.dateInterval(of: .day, for: .now)?.end
+      let moving = tasks
+      guard canMove(moving.map(\.id), to: i),
+        let end = Calendar.current.dateInterval(of: .day, for: .now)?.end
       else { return false }
       var spec = TaskMoveSpec()
       spec.matrix = .init(quadrant: i, dayEnd: end)

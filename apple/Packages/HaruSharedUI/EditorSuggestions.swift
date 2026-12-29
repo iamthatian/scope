@@ -58,6 +58,7 @@ private extension InputOption {
   private var classify: (InputOption, NSRange) -> Void = { _, _ in }
   var selection: () -> (String, NSRange)? = { nil }
   var apply: (Writing.Edit) -> Void = { _ in }
+  var removeRange: ((NSRange) -> Void)?
   var embedRequest: ((Kind, NSRange) -> Void)?
   var insertRich: ((NSRange, WritingAction?, String) -> Void)?
   var insertCommand: ((String, NSRange) -> Void)?
@@ -87,15 +88,14 @@ private extension InputOption {
       guard let row = library?.item(id), !row.trashed else { return false }
       return row.body.utf8.elementsEqual(body.utf8)
     }
-    classify = { [weak library] item, range in
-      guard let library, var row = library.item(id), let slice = Range(range, in: row.body) else { return }
+    classify = { [weak library] item, _ in
+      guard let library, var row = library.item(id), !row.trashed else { return }
       if item.kind == "tag" {
         row.tagIDs = Array(Set((row.tagIDs ?? []) + [item.id])).sorted()
       } else {
         row.collectionID = item.id
         row.clearLegacyGroup()
       }
-      row.body.removeSubrange(slice)
       library.save(row)
     }
   }
@@ -126,24 +126,29 @@ private extension InputOption {
   }
 
   func changed() {
-    dismiss()
+    pending?.cancel()
+    pending = nil
     guard let (body, caret) = selection(), caret.length == 0, caret.location > 0,
-      caret.location <= body.utf16.count else { return }
+      caret.location <= body.utf16.count else { dismiss(); return }
     let tail = body.utf16.prefix(caret.location).suffix(256)
     // Avoid scanning the document (or the library) for ordinary prose.
     let line = tail.reversed().prefix { $0 != 10 }
-    guard let trigger = line.first(where: { [35, 64, 91, 126, 47].contains($0) }) else { return }
+    guard let trigger = line.first(where: { [35, 64, 91, 126, 47].contains($0) }) else { dismiss(); return }
     let domain = domain
     if trigger == 47 {
       guard line.drop(while: { $0 != 47 }).dropFirst().allSatisfy({ $0 == 32 || $0 == 9 }),
-        !line.prefix(while: { $0 != 47 }).contains(32) else { return }
+        !line.prefix(while: { $0 != 47 }).contains(32) else { dismiss(); return }
       let queryUnits = Array(line.prefix(while: { $0 != 47 }).reversed())
       let query = String(decoding: queryUnits, as: UTF16.self).lowercased()
       let basePlan = InputPlan.read(body, domain, "body", [], caret: caret.location)
       let start = basePlan?.start ?? max(0, caret.location - queryUnits.count - 1)
       let length = basePlan?.length ?? (queryUnits.count + 1)
       let merged = augmentSlashCommands(basePlan?.matches ?? [], query: query, domain: domain)
-      show(matches: merged, start: start, length: length, body: body, caret: caret)
+      if merged.isEmpty {
+        dismiss()
+      } else {
+        show(matches: merged, start: start, length: length, body: body, caret: caret)
+      }
     } else {
       pending = Task { [weak self] in
         try? await Task.sleep(for: .milliseconds(20))
@@ -153,7 +158,11 @@ private extension InputOption {
         }
         let plan = await work.value
         guard !Task.isCancelled else { return }
-        self?.show(plan, body, caret)
+        if let plan, !plan.matches.isEmpty {
+          self?.show(plan, body, caret)
+        } else {
+          self?.dismiss()
+        }
       }
     }
   }
@@ -190,7 +199,7 @@ private extension InputOption {
   }
 
   private func commit(_ index: Int) {
-    guard let active = session, valid(active), current(active.body),
+    guard let active = session, valid(active),
       active.items.indices.contains(index) else { dismiss(); return }
     let item = active.items[index]
     dismiss()
@@ -225,6 +234,9 @@ private extension InputOption {
       }
     }
     if item.kind == "tag" || item.kind == "destination" {
+      // Remove trigger text through the editor's semantic transaction so richRuns
+      // and embed offsets remain exact, then apply the metadata classification.
+      removeRange?(active.range)
       classify(item, active.range)
     } else if let insertRich, let insert = item.insert {
       insertRich(active.range, item.style, insert)

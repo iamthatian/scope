@@ -75,6 +75,9 @@
     @CalendarPanelState private var timelineMode = false
     @CalendarPanelState private var liveResizeMinutes: [String: Int] = [:]
     private var dragCoordinator: DragSessionCoordinator { .shared }
+    private var dragScope: DropPresentationID {
+      DropPresentationID(paneID: ObjectIdentifier(w), surface: "calendar")
+    }
     @CalendarPanelState private var timePreview: DropProposal = .none
     @CalendarPanelState private var timedTaskID: UUID?
     @Environment(\.scenePhase) private var phase
@@ -535,7 +538,8 @@
       .padding(.bottom, 8)
       // Week cells own their hover state. Matrix and list proposals must
       // not rebuild the calendar while a task crosses between views.
-      .onReceive(dragCoordinator.$proposal) { proposal in
+      .onReceive(dragCoordinator.$proposal) { _ in
+        let proposal = dragCoordinator.proposal(for: dragScope)
         if case .timeBlockPreview = proposal { timePreview = proposal }
         else if timePreview != .none { timePreview = .none }
       }
@@ -591,33 +595,42 @@
           } else {
             VStack(alignment: .leading, spacing: 3) {
               ForEach(tasks.prefix(16)) { row in
-                HStack(spacing: 6) {
-                  Circle()
-                    .stroke(HaruColors.secondaryTone(opacity: 0.5), lineWidth: 1.2)
-                    .frame(width: 10, height: 10)
-                  Text(row.name)
-                    .font(.system(size: 12))
-                    .lineLimit(1)
-                  Spacer(minLength: 4)
-                  if calendar.connected {
-                    Button {
-                      calendar.prepare(row, day: calendar.date)
-                    } label: {
-                      Image(systemName: "calendar.badge.plus")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .haruTooltip(String(localized: "Schedule time block"))
+                SourceSizedDragSource(
+                  payload: { row.referenceText },
+                  onBegin: { size in
+                    dragCoordinator.beginTaskDrag(ids: [row.id], itemHeight: size.height,
+                      itemWidth: size.width, sourceKind: .other)
+                  },
+                  onEnd: { dragCoordinator.endDrag(committed: $0) },
+                  preview: { size in
+                    CalendarUnscheduledTaskPreview(name: row.name,
+                      showsBlockButton: calendar.connected, measured: size)
                   }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(HaruColors.primaryTone(opacity: 0.035), in: .rect(cornerRadius: 6))
-                .contentShape(Rectangle())
-                .draggable(row.referenceText) {
-                  TaskRowDragPreview(row: row, width: 240)
-                    .onAppear { dragCoordinator.beginTaskDrag(ids: [row.id]) }
+                ) {
+                  HStack(spacing: 6) {
+                    Circle()
+                      .stroke(HaruColors.secondaryTone(opacity: 0.5), lineWidth: 1.2)
+                      .frame(width: 10, height: 10)
+                    Text(row.name)
+                      .font(.system(size: 12))
+                      .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if calendar.connected {
+                      Button {
+                        calendar.prepare(row, day: calendar.date)
+                      } label: {
+                        Image(systemName: "calendar.badge.plus")
+                          .font(.system(size: 11))
+                          .foregroundStyle(.secondary)
+                      }
+                      .buttonStyle(.plain)
+                      .haruTooltip(String(localized: "Schedule time block"))
+                    }
+                  }
+                  .padding(.horizontal, 8)
+                  .padding(.vertical, 5)
+                  .background(HaruColors.primaryTone(opacity: 0.035), in: .rect(cornerRadius: 6))
+                  .contentShape(Rectangle())
                 }
               }
             }
@@ -878,59 +891,78 @@
                 Divider().opacity(0.4)
                 ForEach(events) { event in
                   let accent = eventColor(event)
-                  HStack(spacing: 4) {
-                    RoundedRectangle(cornerRadius: 1.5).fill(accent).frame(width: 2)
-                    VStack(alignment: .leading, spacing: 1) {
-                      if !event.allDay {
-                        Text(event.start.formatted(date: .omitted, time: .shortened))
-                          .font(.system(size: 9.5).monospacedDigit())
-                          .foregroundStyle(.secondary)
+                  SourceSizedDragSource(
+                    payload: { eventDragPayload(event) },
+                    onBegin: { _ in
+                      dragCoordinator.beginEventDrag(payload: event.identifier)
+                    },
+                    onEnd: { ok in
+                      if dragCoordinator.activeEventPayload == event.identifier {
+                        dragCoordinator.endDrag(committed: ok)
                       }
-                      Text(event.title)
-                        .font(.system(size: 11, weight: .medium))
-                        .lineLimit(2)
+                    },
+                    preview: { size in
+                      CalendarEventChipPreview(
+                        title: event.title,
+                        startText: event.start.formatted(date: .omitted, time: .shortened),
+                        showsTime: !event.allDay,
+                        accent: accent,
+                        measured: size)
                     }
-                  }
-                  .padding(4)
-                  .frame(maxWidth: .infinity, alignment: .leading)
-                  .background(accent.opacity(0.1), in: .rect(cornerRadius: 5))
-                  .contentShape(Rectangle())
-                  .draggable(eventDragPayload(event)) {
-                    CalendarEventDragPreview(
-                      title: event.title,
-                      timeText: eventTimeLabel(event),
-                      durationMinutes: eventDurationMinutes(event),
-                      tint: accent
-                    )
-                    .onAppear { dragCoordinator.beginEventDrag(payload: event.identifier) }
+                  ) {
+                    HStack(spacing: 4) {
+                      RoundedRectangle(cornerRadius: 1.5).fill(accent).frame(width: 2)
+                      VStack(alignment: .leading, spacing: 1) {
+                        if !event.allDay {
+                          Text(event.start.formatted(date: .omitted, time: .shortened))
+                            .font(.system(size: 9.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        }
+                        Text(event.title)
+                          .font(.system(size: 11, weight: .medium))
+                          .lineLimit(2)
+                      }
+                    }
+                    .padding(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(accent.opacity(0.1), in: .rect(cornerRadius: 5))
+                    .contentShape(Rectangle())
                   }
                 }
                 ForEach(tasks) { task in
-                  HStack(spacing: 4) {
-                    Button { w.toggle(task) } label: {
-                      Image(systemName: "circle")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    }.buttonStyle(.plain)
-                    .haruTooltip(String(localized: "Complete task"))
-                    Button { w.jump(task) } label: {
-                      Text(task.name)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }.buttonStyle(.plain)
-                    .haruTooltip(task.name)
+                  SourceSizedDragSource(
+                    payload: { task.referenceText },
+                    onBegin: { size in
+                      dragCoordinator.beginTaskDrag(ids: [task.id], itemHeight: size.height,
+                        itemWidth: size.width, sourceKind: .other)
+                    },
+                    onEnd: { dragCoordinator.endDrag(committed: $0) },
+                    preview: { size in
+                      CalendarTaskChipPreview(name: task.name, measured: size)
+                    }
+                  ) {
+                    HStack(spacing: 4) {
+                      Button { w.toggle(task) } label: {
+                        Image(systemName: "circle")
+                          .font(.system(size: 10.5))
+                          .foregroundStyle(.secondary)
+                      }.buttonStyle(.plain)
+                      .haruTooltip(String(localized: "Complete task"))
+                      Button { w.jump(task) } label: {
+                        Text(task.name)
+                          .font(.system(size: 11))
+                          .foregroundStyle(.primary)
+                          .lineLimit(1)
+                          .truncationMode(.tail)
+                          .frame(maxWidth: .infinity, alignment: .leading)
+                      }.buttonStyle(.plain)
+                      .haruTooltip(task.name)
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 3)
+                    .background(HaruColors.primaryTone(opacity: 0.035), in: .rect(cornerRadius: 5))
+                    .contentShape(Rectangle())
                   }
-                  .padding(.horizontal, 4)
-                  .padding(.vertical, 3)
-                  .background(HaruColors.primaryTone(opacity: 0.035), in: .rect(cornerRadius: 5))
-                  .contentShape(Rectangle())
-                  .haruDraggable(payload: { task.referenceText },
-                    onBegin: { dragCoordinator.beginTaskDrag(ids: [task.id]) },
-                    onEnd: { dragCoordinator.endDrag(committed: $0) }
-                  ) { TaskRowDragPreview(row: task, width: 240) }
                 }
                 Spacer(minLength: 16)
               }
@@ -987,33 +1019,46 @@
                 .font(.system(size: 11.5, weight: isToday || isSelected ? .bold : .medium).monospacedDigit())
                 .foregroundStyle(isToday ? Kind.tasks.tint : .primary)
               ForEach(events.prefix(2)) { event in
-                Text(event.title)
-                  .font(.system(size: 10))
-                  .lineLimit(1)
-                  .padding(.horizontal, 3.5)
-                  .padding(.vertical, 1.5)
-                  .frame(maxWidth: .infinity, alignment: .leading)
-                  .background(eventColor(event).opacity(0.13), in: .rect(cornerRadius: 3.5))
-                  .draggable(eventDragPayload(event)) {
-                    CalendarEventDragPreview(
-                      title: event.title,
-                      timeText: eventTimeLabel(event),
-                      durationMinutes: eventDurationMinutes(event),
-                      tint: eventColor(event)
-                    )
-                    .onAppear { dragCoordinator.beginEventDrag(payload: event.identifier) }
+                let accent = eventColor(event)
+                SourceSizedDragSource(
+                  payload: { eventDragPayload(event) },
+                  onBegin: { _ in dragCoordinator.beginEventDrag(payload: event.identifier) },
+                  onEnd: { ok in
+                    if dragCoordinator.activeEventPayload == event.identifier {
+                      dragCoordinator.endDrag(committed: ok)
+                    }
+                  },
+                  preview: { size in
+                    CalendarEventLinePreview(title: event.title, accent: accent, measured: size)
                   }
+                ) {
+                  Text(event.title)
+                    .font(.system(size: 10))
+                    .lineLimit(1)
+                    .padding(.horizontal, 3.5)
+                    .padding(.vertical, 1.5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(accent.opacity(0.13), in: .rect(cornerRadius: 3.5))
+                }
               }
               ForEach(tasks.prefix(max(0, 3 - min(2, events.count)))) { task in
-                Text(task.name)
-                  .font(.system(size: 10))
-                  .foregroundStyle(.secondary)
-                  .lineLimit(1)
-                  .frame(maxWidth: .infinity, alignment: .leading)
-                  .draggable(task.referenceText) {
-                    TaskRowDragPreview(row: task, width: 220)
-                      .onAppear { dragCoordinator.beginTaskDrag(ids: [task.id]) }
+                SourceSizedDragSource(
+                  payload: { task.referenceText },
+                  onBegin: { size in
+                    dragCoordinator.beginTaskDrag(ids: [task.id], itemHeight: size.height,
+                      itemWidth: size.width, sourceKind: .other)
+                  },
+                  onEnd: { dragCoordinator.endDrag(committed: $0) },
+                  preview: { size in
+                    CalendarTaskLinePreview(name: task.name, measured: size)
                   }
+                ) {
+                  Text(task.name)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
               }
               if overflowCount > 0 {
                 Text("+\(overflowCount)")
@@ -1218,15 +1263,26 @@
                 lineWidth: 1)
           )
           .contentShape(Rectangle())
-          .draggable(eventDragPayload(event)) {
-            CalendarEventDragPreview(
-              title: event.title,
-              timeText: eventTimeLabel(event),
-              durationMinutes: eventDurationMinutes(event),
-              tint: accent
-            )
-            .onAppear { dragCoordinator.beginEventDrag(payload: event.identifier) }
-          }
+          .sourceDragSource(
+            payload: { eventDragPayload(event) },
+            onBegin: { _ in dragCoordinator.beginEventDrag(payload: event.identifier) },
+            onEnd: { ok in
+              if dragCoordinator.activeEventPayload == event.identifier {
+                dragCoordinator.endDrag(committed: ok)
+              }
+            },
+            preview: { size in
+              CalendarAgendaEventPreview(
+                title: event.title,
+                calendarName: event.calendar,
+                startText: event.start.formatted(date: .omitted, time: .shortened),
+                endText: event.end.formatted(date: .omitted, time: .shortened),
+                allDay: event.allDay,
+                accent: accent,
+                selected: event.task != nil && event.task == selectedTask?.id,
+                measured: size)
+            }
+          )
         }
 
         // Planned / untimed tasks section (targeted drop zone for date scheduling — keeps deadline separate)
@@ -1388,15 +1444,22 @@
                 RoundedRectangle(cornerRadius: 6)
                   .stroke(accent.opacity(0.4), lineWidth: 0.8)
               )
-              .draggable(eventDragPayload(event)) {
-                CalendarEventDragPreview(
-                  title: event.title,
-                  timeText: eventTimeLabel(event),
-                  durationMinutes: displayMinutes,
-                  tint: accent
-                )
-                .onAppear { dragCoordinator.beginEventDrag(payload: event.identifier) }
-              }
+              .sourceDragSource(
+                payload: { eventDragPayload(event) },
+                onBegin: { _ in dragCoordinator.beginEventDrag(payload: event.identifier) },
+                onEnd: { ok in
+                  if dragCoordinator.activeEventPayload == event.identifier {
+                    dragCoordinator.endDrag(committed: ok)
+                  }
+                },
+                preview: { size in
+                  CalendarTimeBlockPreview(
+                    title: event.title,
+                    timeMinutes: "\(event.start.formatted(date: .omitted, time: .shortened)) · \(displayMinutes)m",
+                    accent: accent,
+                    measured: size)
+                }
+              )
 
               // Direct-manipulation bottom edge resize handle for Haru task blocks
               if let taskID = event.task, let task = w.item(taskID) {
@@ -1502,7 +1565,8 @@
               let end = start.addingTimeInterval(TimeInterval(previewMinutes * 60))
               let conflict = timedEvents.contains { $0.start < end && $0.end > start }
               dragCoordinator.updateProposal(
-                .timeBlockPreview(day: day, start: start, durationMinutes: previewMinutes, hasConflict: conflict)
+                .timeBlockPreview(day: day, start: start, durationMinutes: previewMinutes, hasConflict: conflict),
+                from: dragScope
               )
             },
             onUpdated: { loc in
@@ -1510,12 +1574,13 @@
               let end = start.addingTimeInterval(TimeInterval(previewMinutes * 60))
               let conflict = timedEvents.contains { $0.start < end && $0.end > start }
               dragCoordinator.updateProposal(
-                .timeBlockPreview(day: day, start: start, durationMinutes: previewMinutes, hasConflict: conflict)
+                .timeBlockPreview(day: day, start: start, durationMinutes: previewMinutes, hasConflict: conflict),
+                from: dragScope
               )
               return .move
             },
             onExited: {
-              dragCoordinator.clearProposalIfMatching { proposal in
+              dragCoordinator.clearProposalIfMatching(from: dragScope) { proposal in
                 if case .timeBlockPreview(let d, _, _, _) = proposal {
                   return cal.isDate(d, inSameDayAs: day)
                 }
@@ -1576,10 +1641,22 @@
         }
       }
       .contentShape(Rectangle())
-      .draggable(task.referenceText) {
-        TaskRowDragPreview(row: task, width: 240)
-          .onAppear { dragCoordinator.beginTaskDrag(ids: [task.id]) }
-      }
+      .sourceDragSource(
+        payload: { task.referenceText },
+        onBegin: { size in
+          dragCoordinator.beginTaskDrag(ids: [task.id], itemHeight: size.height,
+            itemWidth: size.width, sourceKind: .other)
+        },
+        onEnd: { dragCoordinator.endDrag(committed: $0) },
+        preview: { size in
+          CalendarAgendaTaskPreview(
+            name: task.name,
+            current: isCurrentTask,
+            due: isDueOnDay,
+            showsBlockButton: calendar.connected,
+            measured: size)
+        }
+      )
     }
   }
 

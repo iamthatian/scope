@@ -322,7 +322,7 @@ extension NSView {
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
     if let tracking { removeTrackingArea(tracking) }
-    let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited],
+    let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeInKeyWindow],
       owner: self, userInfo: nil)
     addTrackingArea(area)
     tracking = area

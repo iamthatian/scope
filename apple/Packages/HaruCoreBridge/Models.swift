@@ -1006,7 +1006,7 @@ struct NoteRelations: Decodable {
 
 struct WorkSession: Codable, Equatable { let start, end: Date }
 
-struct RichRun: Codable, Equatable, Sendable {
+struct RichRun: Codable, Equatable, Hashable, Sendable {
   var kind: String
   var start: Int
   var length: Int
@@ -1218,6 +1218,22 @@ struct RichDocument: Equatable {
       let start = (body as NSString).range(of: expr).location
       return Self(body: body, runs: [RichRun(kind: "math", start: start, length: expr.utf16.count, value: "2")], embeds: [])
     }
+    // Standalone pasted URL becomes a clickable semantic link without changing visible text.
+    if runs == nil, embeds.isEmpty, !expr.isEmpty,
+      !expr.contains(where: { $0.isWhitespace || $0.isNewline }),
+      let url = URL(string: expr),
+      let scheme = url.scheme?.lowercased(),
+      (["http", "https", "haru"].contains(scheme) && !(url.host ?? "").isEmpty) || scheme == "mailto"
+    {
+      let start = (body as NSString).range(of: expr).location
+      if start != NSNotFound {
+        return Self(
+          body: body,
+          runs: [RichRun(kind: "url", start: start, length: expr.utf16.count, value: expr)],
+          embeds: []
+        )
+      }
+    }
     return Self(body: body, runs: runs, embeds: embeds)
   }
 
@@ -1348,21 +1364,129 @@ struct RichDocument: Equatable {
     runs = Self.runs(in: part)
   }
 
+  // Canonical ordering of serialized semantic runs; also the set of attributes
+  // the editor persists. Keep this list in sync with crates/haru-model/src/rich.rs.
+  static let runKinds = ["bold", "code", "definition", "fence", "footnote", "heading", "headingAttrs", "highlight", "html", "image", "italic", "math", "payload", "quote", "rule", "strike", "tableHeader", "tableRow", "term", "title", "underline", "url", "wiki"]
+  private static let runKindByAttribute: [String: Int] = {
+    var map = [String: Int](minimumCapacity: runKinds.count)
+    for (index, kind) in runKinds.enumerated() { map[RichRun.key(kind).rawValue] = index }
+    return map
+  }()
+
   static func runs(in storage: NSAttributedString) -> [RichRun] {
     let trace = HaruEditorTrace.begin("RichDocument.runs")
     defer { trace.end() }
     HaruEditorTrace.count("RichDocument.runs.calls")
-    var result: [RichRun] = []
-    let all = NSRange(location: 0, length: storage.length)
-    let kinds = ["bold", "code", "definition", "fence", "footnote", "heading", "headingAttrs", "highlight", "html", "image", "italic", "math", "payload", "quote", "rule", "strike", "tableHeader", "tableRow", "term", "title", "underline", "url", "wiki"]
-    HaruEditorTrace.count(
-      "RichDocument.runs.characterPasses", UInt64(storage.length) &* UInt64(kinds.count))
-    for kind in kinds {
-      storage.enumerateAttribute(RichRun.key(kind), in: all) { value, range, _ in
-        if let value = value as? String {
-          result.append(RichRun(kind: kind, start: range.location, length: range.length, value: value))
+    HaruEditorTrace.count("RichDocument.runs.characterPasses", UInt64(storage.length))
+    return extractRuns(in: storage, range: NSRange(location: 0, length: storage.length))
+  }
+
+  /// Extracts semantic runs clipped to `range` in a single attribute traversal.
+  /// `enumerateAttributes` may split at visual-only attribute changes (fonts,
+  /// syntax colors), so contiguous fragments with the same semantic value merge.
+  static func runs(in storage: NSAttributedString, range: NSRange) -> [RichRun] {
+    let length = storage.length
+    guard range.location != NSNotFound, range.location >= 0, range.location <= length,
+      range.length >= 0, range.length <= length - range.location
+    else { return [] }
+    HaruEditorTrace.count("RichDocument.runs.rangeCalls")
+    HaruEditorTrace.count("RichDocument.runs.characterPasses", UInt64(range.length))
+    return extractRuns(in: storage, range: range)
+  }
+
+  private static func extractRuns(in storage: NSAttributedString, range: NSRange)
+    -> [RichRun]
+  {
+    guard range.length > 0 else { return [] }
+    var buckets = [[RichRun]](repeating: [], count: runKinds.count)
+    storage.enumerateAttributes(in: range, options: []) { attrs, span, _ in
+      for (key, value) in attrs {
+        guard let index = runKindByAttribute[key.rawValue], let value = value as? String else {
+          continue
+        }
+        let end = NSMaxRange(span)
+        if var last = buckets[index].last, NSMaxRange(last.range) == span.location,
+          last.value == value
+        {
+          last.length = end - last.start
+          buckets[index][buckets[index].count - 1] = last
+        } else {
+          buckets[index].append(
+            RichRun(kind: runKinds[index], start: span.location, length: span.length, value: value))
         }
       }
+    }
+    var result: [RichRun] = []
+    result.reserveCapacity(buckets.reduce(0) { $0 + $1.count })
+    for bucket in buckets { result.append(contentsOf: bucket) }
+    return result
+  }
+
+  /// Splices runs extracted from a replacement window into a prior canonical
+  /// snapshot. Returns nil when the snapshot cannot be proven consistent so
+  /// callers can fall back to a full extraction.
+  static func spliceRuns(
+    _ runs: [RichRun], replacing oldRange: NSRange, newLength: Int, with replacement: [RichRun]
+  ) -> [RichRun]? {
+    guard oldRange.location != NSNotFound, oldRange.location >= 0, oldRange.length >= 0,
+      newLength >= 0
+    else { return nil }
+    let oldEnd = NSMaxRange(oldRange)
+    let delta = newLength - oldRange.length
+    let replacementEnd = oldRange.location + newLength
+    var oldBuckets = [[RichRun]](repeating: [], count: runKinds.count)
+    var newBuckets = [[RichRun]](repeating: [], count: runKinds.count)
+    for run in runs {
+      guard run.start >= 0, run.length > 0,
+        let index = runKindByAttribute[RichRun.key(run.kind).rawValue]
+      else { return nil }
+      oldBuckets[index].append(run)
+    }
+    for run in replacement {
+      guard run.start >= oldRange.location, run.start + run.length <= replacementEnd,
+        let index = runKindByAttribute[RichRun.key(run.kind).rawValue]
+      else { return nil }
+      newBuckets[index].append(run)
+    }
+    func appendMerged(_ run: RichRun, to bucket: inout [RichRun]) {
+      guard run.length > 0 else { return }
+      if var last = bucket.last, last.start + last.length == run.start, last.value == run.value {
+        last.length += run.length
+        bucket[bucket.count - 1] = last
+      } else {
+        bucket.append(run)
+      }
+    }
+    var result: [RichRun] = []
+    result.reserveCapacity(runs.count + replacement.count + 4)
+    for kind in runKinds.indices {
+      var out: [RichRun] = []
+      var suffix: [RichRun] = []
+      for run in oldBuckets[kind] {
+        let runEnd = run.start + run.length
+        if runEnd <= oldRange.location {
+          appendMerged(run, to: &out)
+        } else if run.start >= oldEnd {
+          var shifted = run
+          shifted.start += delta
+          appendMerged(shifted, to: &suffix)
+        } else {
+          if run.start < oldRange.location {
+            var prefix = run
+            prefix.length = oldRange.location - run.start
+            appendMerged(prefix, to: &out)
+          }
+          if runEnd > oldEnd {
+            var tail = run
+            tail.start = oldEnd + delta
+            tail.length = runEnd - oldEnd
+            appendMerged(tail, to: &suffix)
+          }
+        }
+      }
+      for run in newBuckets[kind] { appendMerged(run, to: &out) }
+      for run in suffix { appendMerged(run, to: &out) }
+      result.append(contentsOf: out)
     }
     return result
   }

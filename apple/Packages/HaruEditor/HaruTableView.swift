@@ -145,7 +145,7 @@ final class HaruTableLayout {
     )
     if let hit = cellAttrCache[key] { return hit }
     let built = HaruTableBlock.renderCellAttributed(
-      cell.markdown, isHeader: isHeader, alignment: alignment, baseFont: baseFont)
+      cell, isHeader: isHeader, alignment: alignment, baseFont: baseFont)
     if cellAttrCache.count > 4096 { cellAttrCache.removeAll(keepingCapacity: true) }
     cellAttrCache[key] = built
     return built
@@ -658,8 +658,85 @@ private final class HaruTableCellEditor: NSTextView {
       {
         if onRectangularPaste?(grid) == true { return }
       }
+      // Semantic URL paste inside a table cell (over selection or standalone URL at caret).
+      if let rawURL = (item.string(forType: .URL) ?? item.string(forType: .string))?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+        let parsedURL = URL(string: rawURL),
+        let scheme = parsedURL.scheme?.lowercased(),
+        ["http", "https", "mailto", "haru"].contains(scheme),
+        !rawURL.contains(where: \.isWhitespace)
+      {
+        let range = selectedRange()
+        let label: String
+        if range.length > 0, let storage = textStorage {
+          label = (storage.string as NSString).substring(with: range)
+        } else {
+          label = rawURL
+        }
+        var attrs = typingAttributes
+        attrs[RichRun.key("url")] = rawURL
+        attrs[.link] = parsedURL
+        attrs[.foregroundColor] = NSColor.linkColor
+        attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+        let linked = NSAttributedString(string: label, attributes: attrs)
+        if shouldChangeText(in: range, replacementString: label) {
+          textStorage?.replaceCharacters(in: range, with: linked)
+          didChangeText()
+          setSelectedRange(NSRange(location: range.location + linked.length, length: 0))
+          return
+        }
+      }
     }
     super.pasteAsPlainText(sender)
+  }
+
+  private func toggleInlineRun(_ kind: String) {
+    guard let storage = textStorage else { return }
+    let range = selectedRange()
+    guard range.length > 0, NSMaxRange(range) <= storage.length else { return }
+    let key = RichRun.key(kind)
+    let alreadyOn = storage.attribute(key, at: range.location, effectiveRange: nil) != nil
+    let base = font ?? NSFont.systemFont(ofSize: 13.5)
+    storage.beginEditing()
+    if alreadyOn {
+      storage.removeAttribute(key, range: range)
+      switch kind {
+      case "bold":
+        storage.addAttribute(.font, value: base, range: range)
+      case "italic":
+        let cur = (storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont) ?? base
+        storage.addAttribute(.font, value: NSFontManager.shared.convert(cur, toNotHaveTrait: .italicFontMask), range: range)
+      case "underline":
+        storage.removeAttribute(.underlineStyle, range: range)
+      case "strike":
+        storage.removeAttribute(.strikethroughStyle, range: range)
+      case "code":
+        storage.addAttribute(.font, value: base, range: range)
+        storage.removeAttribute(.backgroundColor, range: range)
+      default:
+        break
+      }
+    } else {
+      storage.addAttribute(key, value: "1", range: range)
+      switch kind {
+      case "bold":
+        storage.addAttribute(.font, value: NSFont.systemFont(ofSize: base.pointSize, weight: .semibold), range: range)
+      case "italic":
+        let cur = (storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont) ?? base
+        storage.addAttribute(.font, value: NSFontManager.shared.convert(cur, toHaveTrait: .italicFontMask), range: range)
+      case "underline":
+        storage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+      case "strike":
+        storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+      case "code":
+        storage.addAttribute(.font, value: HaruDocumentTypography.inlineCodeFont(base: base), range: range)
+        storage.addAttribute(.backgroundColor, value: NSColor.labelColor.withAlphaComponent(0.06), range: range)
+      default:
+        break
+      }
+    }
+    storage.endEditing()
+    didChangeText()
   }
 
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -678,6 +755,15 @@ private final class HaruTableCellEditor: NSTextView {
             onUndoRequest?()
           }
           return true
+        }
+        if mods == .command {
+          switch key {
+          case "b": toggleInlineRun("bold"); return true
+          case "i": toggleInlineRun("italic"); return true
+          case "u": toggleInlineRun("underline"); return true
+          case "e": toggleInlineRun("code"); return true
+          default: break
+          }
         }
       }
     }
@@ -808,7 +894,8 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   private func makeCellEditor() -> HaruTableCellEditor {
     let tv = HaruTableCellEditor(frame: .zero)
     tv.drawsBackground = false
-    tv.isRichText = false
+    tv.isRichText = true
+    tv.importsGraphics = false
     tv.allowsUndo = false
     tv.isAutomaticQuoteSubstitutionEnabled = false
     tv.isAutomaticDashSubstitutionEnabled = false
@@ -1087,9 +1174,23 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     cellEditor.font = font
     cellEditor.textColor = .labelColor
     cellEditor.defaultParagraphStyle = pStyle
-    cellEditor.typingAttributes = [.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: pStyle]
+    let baseAttrs: [NSAttributedString.Key: Any] = [
+      .font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: pStyle,
+    ]
+    cellEditor.typingAttributes = baseAttrs
     cellEditor.placeholderText = isHeader ? "Header" : nil
-    cellEditor.string = initialText ?? attachment.table.cell(row: target.row, col: target.col).markdown
+    let rendered: NSAttributedString
+    if let initialText {
+      rendered = NSAttributedString(string: initialText, attributes: baseAttrs)
+    } else {
+      rendered = HaruTableBlock.renderCellAttributed(
+        attachment.table.cell(row: target.row, col: target.col),
+        isHeader: isHeader,
+        alignment: attachment.table.alignments[target.col],
+        baseFont: attachment.baseFont
+      )
+    }
+    cellEditor.textStorage?.setAttributedString(rendered)
     cellEditor.isHidden = false
     positionCellEditor(at: target)
 
@@ -1116,10 +1217,10 @@ final class HaruTableView: NSView, NSTextViewDelegate {
 
   private func commitCellIfNeeded() {
     guard isEditingCell, let pos = activeCell else { return }
-    let text = cellEditor.string
-    let current = attachment.table.cell(row: pos.row, col: pos.col).markdown
-    if text != current {
-      let updated = attachment.table.updatingCell(row: pos.row, col: pos.col, markdown: text)
+    let edited = HaruTableBlock.cellFromAttributed(cellEditor.attributedString())
+    let current = attachment.table.cell(row: pos.row, col: pos.col)
+    if edited != current {
+      let updated = attachment.table.updatingCell(row: pos.row, col: pos.col, cell: edited)
       commitTableMutation(updated)
     }
   }

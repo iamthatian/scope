@@ -1179,21 +1179,15 @@ struct PhoneHome: View {
     }
     .environment(w.feedback)
     .haruFeedbackHost(w.feedback, bottomOffset: w.selecting ? 64 : 8)
-    .onAppear {
-      w.feedback.onErrorDismissed = { [weak library = w, weak phoneSession = session] in
-        library?.error = nil
-        phoneSession?.problem = nil
-      }
-    }
     .onChange(of: session.problem) { _, problem in
       if let problem, !problem.isEmpty {
         w.feedback.post(
-          .rawSystemError(problem) { [weak library = w, weak phoneSession = session] in
+          .rawSystemError(id: "phone.sync", problem) { [weak library = w, weak phoneSession = session] in
             library?.retry()
             Task { await phoneSession?.sync() }
           })
-      } else if w.error == nil {
-        w.feedback.clearError()
+      } else {
+        w.feedback.clearOperation(id: "phone.sync")
       }
     }
   }

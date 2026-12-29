@@ -291,26 +291,64 @@ pub fn haru_highlight_code(language: String, source: String) -> Vec<HaruSpan> {
     highlight_spans(haru_model::highlight::highlight_utf16(&language, &source))
 }
 
+const HIGHLIGHT_SESSION_LIMIT: usize = 64;
+
+struct HighlightSessionEntry {
+    session: std::sync::Mutex<haru_model::highlight::CodeHighlightSession>,
+    last_used: std::sync::atomic::AtomicU64,
+}
+
 static HIGHLIGHT_SESSIONS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, haru_model::highlight::CodeHighlightSession>>,
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<HighlightSessionEntry>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+static HIGHLIGHT_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Parses a code block with an incremental Tree-sitter session identified by
 /// `session_id`. Reusing the id across edits reuses the previous syntax tree.
+/// The registry lock is held only for lookup/insertion; each session has its
+/// own lock so independent code blocks can parse concurrently.
 #[uniffi::export]
 pub fn haru_highlight_session_parse(
     session_id: String,
     language: String,
     source: String,
 ) -> Vec<HaruSpan> {
-    let mut sessions = HIGHLIGHT_SESSIONS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if sessions.len() >= 64 && !sessions.contains_key(&session_id) {
-        sessions.clear();
-    }
-    let session = sessions.entry(session_id).or_default();
-    highlight_spans(session.highlight(&language, &source))
+    use std::sync::atomic::Ordering;
+    let entry = {
+        let mut sessions = HIGHLIGHT_SESSIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let tick = HIGHLIGHT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(entry) = sessions.get(&session_id) {
+            entry.last_used.store(tick, Ordering::Relaxed);
+            std::sync::Arc::clone(entry)
+        } else {
+            if sessions.len() >= HIGHLIGHT_SESSION_LIMIT {
+                if let Some(oldest) = sessions
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+                    .map(|(id, _)| id.clone())
+                {
+                    sessions.remove(&oldest);
+                }
+            }
+            let entry = std::sync::Arc::new(HighlightSessionEntry {
+                session: std::sync::Mutex::new(haru_model::highlight::CodeHighlightSession::new()),
+                last_used: std::sync::atomic::AtomicU64::new(tick),
+            });
+            sessions.insert(session_id, std::sync::Arc::clone(&entry));
+            entry
+        }
+    };
+    let spans = {
+        let mut session = entry
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        session.highlight(&language, &source)
+    };
+    highlight_spans(spans)
 }
 
 #[uniffi::export]

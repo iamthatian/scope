@@ -734,8 +734,11 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
         let moving = rows[offset]
         let normalHeight = table.rect(ofRow: first).height
         let source = table.view(atColumn: 0, row: first + offset, makeIfNecessary: true)!
-        let target = destination(table.view(atColumn: 0, row: first, makeIfNecessary: true)!)!
-        let info = RowDrop(view: target, payload: moving.referenceText, point: CGPoint(x: 24, y: 4))
+        let target = destination(table.view(atColumn: 0, row: first, makeIfNecessary: true)!) ?? table
+        let targetPoint = target === table
+          ? CGPoint(x: 24, y: table.rect(ofRow: first).minY + 4)
+          : CGPoint(x: 24, y: 4)
+        let info = RowDrop(view: target, payload: moving.referenceText, point: targetPoint)
         defer { info.draggingPasteboard.releaseGlobally() }
         let hoverStart = CACurrentMediaTime()
         drag.beginTaskDrag(ids: [moving.id])
@@ -747,6 +750,7 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
         pump(0.35)
         let start = CACurrentMediaTime()
         precondition(target.prepareForDragOperation(info) && target.performDragOperation(info))
+        target.concludeDragOperation(info)
         let accepted = CACurrentMediaTime()
         repeat {
           pump(0.0001)
@@ -808,12 +812,14 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
       report("wide")
       precondition(abs(height(1) - wide) < 2)
       let drag = DragSessionCoordinator.shared
-      drag.beginTaskDrag(ids: [first])
-      drag.updateProposal(.insertionGap(targetID: second.uuidString, edge: .after, indentLevel: 1,
-        parentID: second.uuidString))
+      let sectionID = w.sections.first { $0.rows.contains { $0.id == second } }?.id ?? "all"
+      drag.beginTaskDrag(ids: [first], itemHeight: TaskRowMetrics.rowHeight, sourceKind: .listRow)
+      drag.updateProposal(.taskDestination(TaskDropDestination(
+        containerID: sectionID, parentID: w.item(second)?.parentID,
+        beforeID: nil, afterID: second, depth: 0)))
       pump(0.5)
       report("gap")
-      precondition(abs(height(2) - wide - 32) < 2)
+      precondition(abs(height(2) - wide - TaskRowMetrics.rowHeight) < 2)
       drag.cancelDrag()
       pump(0.5)
       report("cancel")
@@ -826,7 +832,10 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
       pump(0.6)
       report("return")
       precondition(w.listOffset < 3)
-      click(window, CGPoint(x: 319, y: 578))
+      let leading = TaskLeadingLayout(showsPriority: w.listProperties.contains(.priority))
+      let titlePoint = table.convert(
+        CGPoint(x: leading.contentX(depth: 0) + 12, y: table.rect(ofRow: 1).midY), to: nil)
+      click(window, titlePoint)
       let deadline = Date(timeIntervalSinceNow: 2)
       repeat { pump(0.05) } while !(window.firstResponder is NSTextView) && Date() < deadline
       guard w.editingRowID == first, let editor = window.firstResponder as? NSTextView else {
@@ -844,15 +853,23 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
         if !view.registeredDraggedTypes.isEmpty { return view }
         return view.subviews.compactMap(destination).first
       }
-      guard let cell = table.view(atColumn: 0, row: 2, makeIfNecessary: true),
-        let target = destination(cell) else { fatalError("Missing row drop target") }
-      let info = RowDrop(view: target, payload: rows[0].referenceText)
+      guard table.view(atColumn: 0, row: 2, makeIfNecessary: true) != nil
+      else { fatalError("Missing row for nesting test") }
+      let target = destination(table) ?? table
+      drag.beginTaskDrag(ids: [first], itemHeight: TaskRowMetrics.rowHeight, sourceKind: .listRow)
+      drag.localPayload = rows[0].referenceText
+      // Let the source row collapse so the target anchor reflects the live
+      // layout the pointer will actually resolve against.
+      pump(0.2)
+      let info = RowDrop(view: target, payload: rows[0].referenceText,
+        point: CGPoint(x: 130, y: table.rect(ofRow: 2).minY + 29))
       defer { info.draggingPasteboard.releaseGlobally() }
-      drag.beginTaskDrag(ids: [first])
+      drag.dragStartWindowX = info.draggingLocation.x - 40
       precondition(target.draggingEntered(info).contains(.move))
       precondition(target.draggingUpdated(info).contains(.move))
       pump(0.4)
       precondition(target.prepareForDragOperation(info) && target.performDragOperation(info))
+      target.concludeDragOperation(info)
       pump(0.8)
       precondition(w.item(first)?.parentID == second.uuidString, "Drop did not nest the dragged task")
       print("table parity passed")
@@ -1212,9 +1229,7 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
       } verify: { _ in
         precondition(w.item(id)?.completed != nil, "Completion click failed")
         print("completed in place", w.sections.first?.rows.first?.id == id)
-        precondition(w.feedback.visibleToasts.contains {
-          $0.dedupeKey == "task.completed" && $0.action?.id == "undo"
-        }, "Expected completion feedback with Undo")
+        precondition(w.feedback.displayedToasts.isEmpty, "Individual completion should stay silent")
       }
     }
     if phases.contains("menus") {

@@ -390,5 +390,5 @@ extension View {
 // MARK: - 7. ToastPresenter (Transient Feedback & Undo)
 
 /// Shared suite boundary for transient feedback and undo notifications.
-typealias ToastPresenter = ToastStackHost
+typealias ToastPresenter = ToastHost
 

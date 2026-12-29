@@ -184,8 +184,13 @@
           }
           key = ""
         default:
-          key = stageIDs?[row.id.uuidString] ?? "ready"
-          if known.insert(key).inserted { stages.append(self.stage(row)) }
+          let stage = self.stage(row)
+          if mode == "Status" && boardUsesCanonicalStages {
+            key = stage.category
+          } else {
+            key = stageIDs?[row.id.uuidString] ?? stage.id
+          }
+          if known.insert(stage.id).inserted { stages.append(stage) }
         }
         buckets[key, default: []].append(slot)
       }
@@ -208,13 +213,14 @@
       var id: String
       var title: String
       var stage: Stage?
+      /// True for an aggregate board's canonical category column; its id is a
+      /// workflow category, not a stage belonging to one project.
+      var canonical: Bool = false
     }
 
   @MainActor protocol BoardOperations {
     var w: TaskList { get }
     var projection: BoardProjection { get nonmutating set }
-    var targetedColumnID: String? { get }
-    var targetedCardID: UUID? { get }
     func load()
   }
 
@@ -246,16 +252,24 @@
         return [Column(id: "", title: "No label")]
           + w.catalog.groups(.tag).map { Column(id: $0.id, title: $0.name) }
       default:
-        var stages = w.currentProject?.planning?.stages ?? Stage.standard
-        var known = Set(stages.map(\.id))
-        for stage in projection.stages where known.insert(stage.id).inserted { stages.append(stage) }
+        let canonical = w.boardUsesCanonicalStages
+        let stages = canonical
+          ? w.canonicalBoardStages
+          : (w.currentProject?.planning?.stages ?? Stage.standard)
         return stages.filter { s in
           hidden || !s.hidden || (w.scope == .canceled && s.category == "canceled")
             || (w.plan.requestedStages?.contains(s.id) == true)
         }.map {
-          Column(id: $0.id, title: $0.name, stage: $0)
+          Column(id: canonical ? $0.category : $0.id, title: $0.name, stage: $0,
+            canonical: canonical)
         }
       }
+    }
+
+    /// Preflight used during hover and by commit. Whole selection only.
+    @MainActor
+    func boardCanDrop(_ values: [String], column c: Column) -> Bool {
+      w.boardCanDrop(values, column: c)
     }
     func move(_ r: Todo, within cards: [BoardSlot], column key: String, to index: Int) -> Bool {
       guard w.filter.sort == nil, let start = cards.firstIndex(where: { $0.id == r.id }),
@@ -275,89 +289,187 @@
       projection.cards[key] = projection.cards[key]?.map { laneIDs.contains($0.id) ? (replacement.next() ?? $0) : $0 }
       return true
     }
-    func drop(_ task: Todo, _ c: Column) -> Bool {
-      switch grouping {
-      case "Section":
-        return w.change([task], "section", c.id.isEmpty ? nil : .text(c.id))
-      case "Priority":
-        return w.change([task], "priority", c.id == "0" ? nil : .number(Int(c.id) ?? 0))
-      case "Project": return w.change([task], "project", c.id.isEmpty ? nil : .project(c.id))
-      case "Milestone":
-        guard c.id.isEmpty || w.project(task)?.milestones.contains(where: { $0.id == c.id }) == true
-        else {
-          w.error = "Choose a milestone in this task’s project."
-          return false
-        }
-        return w.change([task], "milestone", c.id.isEmpty ? nil : .project(c.id))
-      case "Tag": return !c.id.isEmpty && w.organize([task], "tag", name: c.id)
-      default:
-        guard let s = c.stage, w.stage(task).id != s.id else { return false }
-        if !(w.project(task)?.stages ?? Stage.standard).contains(where: { $0.id == s.id }) {
-          w.error = "This stage belongs to another project."
-          return false
-        }
-        return w.change([task], "stage", .stage(s))
+    /// Canonical destination for a column drop. Passing a card inserts before
+    /// it; omitting one appends after the column's remaining cards.
+    @MainActor
+    func boardDestination(_ c: Column, beforeCardID: UUID? = nil) -> TaskDropDestination {
+      let active = DragSessionCoordinator.shared.activeTaskIDSet
+      let remaining = (projection.cards[c.id] ?? []).filter { !active.contains($0.id) }
+      let index: Int
+      if let beforeCardID, let found = remaining.firstIndex(where: { $0.id == beforeCardID }) {
+        index = found
+      } else {
+        index = remaining.count
       }
+      return TaskDropDestination(
+        containerID: c.id,
+        parentID: nil,
+        beforeID: index < remaining.count ? remaining[index].id : nil,
+        afterID: index > 0 ? remaining[index - 1].id : nil,
+        depth: 0
+      )
     }
-    func dropTasks(_ dropped: [Todo], into c: Column) -> Bool {
+
+    /// Both hover placement and the write are derived from one destination.
+    /// Metadata/grouping and board rank are submitted in a single task move
+    /// transaction, so manual order is retained when a card changes column.
+    @MainActor
+    func commitBoardDrop(_ values: [String], to destination: TaskDropDestination?, column c: Column) -> Bool {
+      let events = w.droppedCalendarEvents(from: values)
+      if !events.isEmpty {
+        let ok = w.createTasks(from: events)
+        DragSessionCoordinator.shared.endDrag(committed: ok)
+        return ok
+      }
+      let dropped = w.droppedTasks(from: values)
       let normalized = normalizeTaskSelection(dropped, all: w.tasksByID)
       guard !normalized.isEmpty else { return false }
-      func transfer(_ moving: [Todo], spec: TaskMoveSpec, actionLabel: String) -> Bool {
-        guard w.commitTaskDrop(moving, spec: spec, actionLabel: actionLabel, finish: { _ in load() })
-        else { return false }
-        let ids = Set(moving.map(\.id))
-        var preview = projection.cards
-        for key in preview.keys { preview[key]?.removeAll { ids.contains($0.id) } }
-        preview[c.id, default: []].append(contentsOf: moving.map { row in
-          var next = row
-          if let stage = c.stage { next.status = stage.id }
-          return BoardSlot([next], at: 0)
-        })
-        projection.cards = preview
-        return true
+      let target = destination?.containerID == c.id ? destination! : boardDestination(c)
+      return commitBoardMove(normalized, to: target, column: c)
+    }
+
+    @MainActor
+    private func commitBoardMove(_ normalized: [Todo], to destination: TaskDropDestination, column c: Column) -> Bool {
+      if grouping == "Tag" {
+        return !c.id.isEmpty && w.organizeDrop(normalized, "tag", name: c.id)
       }
+
+      var moving = normalized
+      var spec = TaskMoveSpec()
+      var actionLabel = "move"
+      var metadataChanged = false
+
       switch grouping {
       case "Section":
-        var spec = TaskMoveSpec()
-        spec.section = c.id.isEmpty ? .clear : .set(c.id)
-        return transfer(normalized, spec: spec, actionLabel: "section")
+        let target: String? = c.id.isEmpty ? nil : c.id
+        let changed = moving.contains { ($0.section?.isEmpty == false ? $0.section : nil) != target }
+        if changed {
+          spec.section = target.map { .set($0) } ?? .clear
+          moving = moving.map { row in
+            var next = row
+            next.section = target
+            return next
+          }
+          actionLabel = "section"
+          metadataChanged = true
+        }
       case "Priority":
         let level = Int(c.id) ?? 0
-        var spec = TaskMoveSpec()
-        spec.priority = level > 0 ? .set(level) : .clear
-        return transfer(normalized, spec: spec, actionLabel: "priority")
+        let changed = moving.contains { ($0.priority ?? 0) != level }
+        if changed {
+          spec.priority = level > 0 ? .set(level) : .clear
+          moving = moving.map { row in
+            var next = row
+            next.priority = level > 0 ? level : nil
+            return next
+          }
+          actionLabel = "priority"
+          metadataChanged = true
+        }
       case "Project":
-        var spec = TaskMoveSpec()
-        spec.project = c.id.isEmpty ? .clear : .set(c.id)
-        return transfer(normalized, spec: spec, actionLabel: "project")
+        let target: String? = c.id.isEmpty ? nil : c.id
+        let changed = moving.contains { ($0.collectionID?.isEmpty == false ? $0.collectionID : nil) != target }
+        if changed {
+          spec.project = target.map { .set($0) } ?? .clear
+          moving = moving.map { row in
+            var next = row
+            next.project = target ?? ""
+            return next
+          }
+          actionLabel = "project"
+          metadataChanged = true
+        }
       case "Milestone":
-        let compatible = normalized.filter {
+        let compatible = moving.allSatisfy {
           c.id.isEmpty || w.project($0)?.milestones.contains(where: { $0.id == c.id }) == true
         }
-        guard !compatible.isEmpty else {
+        guard compatible else {
           w.error = "Choose a milestone in this task’s project."
           return false
         }
-        var spec = TaskMoveSpec()
-        spec.milestone = c.id.isEmpty ? .clear : .set(c.id)
-        return transfer(compatible, spec: spec, actionLabel: "milestone")
-      case "Tag":
-        return !c.id.isEmpty && w.organizeDrop(normalized, "tag", name: c.id)
-      default:
-        guard let s = c.stage else { return false }
-        let needing = normalized.filter { w.stage($0).id != s.id }
-        guard !needing.isEmpty else { return false }
-        let compatible = needing.filter {
-          (w.project($0)?.stages ?? Stage.standard).contains(where: { $0.id == s.id })
+        let target: String? = c.id.isEmpty ? nil : c.id
+        let changed = moving.contains { $0.milestoneID != target }
+        if changed {
+          spec.milestone = target.map { .set($0) } ?? .clear
+          moving = moving.map { row in
+            var next = row
+            next.milestoneID = target
+            return next
+          }
+          actionLabel = "milestone"
+          metadataChanged = true
         }
-        guard !compatible.isEmpty else {
-          w.error = "This stage belongs to another project."
+      default:
+        guard let plan = w.boardDropStagePlan(moving.map(\.id), column: c) else {
+          w.error = c.canonical || w.boardUsesCanonicalStages
+            ? "These tasks do not share a stage in this workflow. Move them separately."
+            : "This stage belongs to another project."
           return false
         }
-        var spec = TaskMoveSpec()
-        spec.stage = s
-        return transfer(compatible, spec: spec, actionLabel: "stage")
+        if let destination = plan.destination {
+          // Every moved row finishes in the same stage id, so the storage
+          // transaction can update status and board rank atomically.
+          spec.stage = destination
+          let updates = plan.updates
+          moving = moving.map { row in
+            guard let next = updates[row.id] else { return row }
+            var copy = row
+            copy.status = next.id
+            return copy
+          }
+          actionLabel = "stage"
+          metadataChanged = true
+        }
       }
+
+      let movingIDs = Set(moving.map(\.id))
+      let existing = (projection.cards[c.id] ?? []).filter { !movingIDs.contains($0.id) }
+      let requestsOrder = w.filter.sort == nil
+      var insertion = 0
+      if let before = destination.beforeID, let index = existing.firstIndex(where: { $0.id == before }) {
+        insertion = index
+      } else if let after = destination.afterID, let index = existing.firstIndex(where: { $0.id == after }) {
+        insertion = index + 1
+      } else if destination.beforeID != nil || destination.afterID != nil {
+        // The anchor is no longer in this column; append rather than lose the drop.
+        insertion = existing.count
+      }
+
+      if requestsOrder {
+        spec.orderField = "boardRank"
+        spec.siblingIDs = existing.map(\.id.uuidString)
+        if let before = destination.beforeID, existing.contains(where: { $0.id == before }) {
+          spec.anchorID = before.uuidString
+          spec.after = false
+        } else if let after = destination.afterID, existing.contains(where: { $0.id == after }) {
+          spec.anchorID = after.uuidString
+          spec.after = true
+        } else {
+          spec.anchorID = nil
+          spec.after = false
+        }
+        var desired = existing.map(\.id)
+        desired.insert(contentsOf: moving.map(\.id), at: min(insertion, desired.count))
+        if !metadataChanged && desired == (projection.cards[c.id] ?? []).map(\.id) {
+          return false
+        }
+      } else if !metadataChanged {
+        return false
+      }
+
+      guard w.commitTaskDrop(moving, spec: spec, actionLabel: actionLabel, finish: { _ in load() })
+      else { return false }
+
+      // Keep the optimistic projection in the same order the atomic write
+      // requested. The next load replaces it with the persisted rows.
+      var preview = projection.cards
+      for key in preview.keys { preview[key]?.removeAll { movingIDs.contains($0.id) } }
+      var rows = preview[c.id] ?? []
+      let slots = moving.map { BoardSlot([$0], at: 0) }
+      rows.insert(contentsOf: slots, at: min(insertion, rows.count))
+      preview[c.id] = rows
+      projection.cards = preview
+      return true
     }
     func columnContext(_ c: Column) -> TaskCreationContext {
       var ctx = TaskCreationContext(
@@ -384,68 +496,22 @@
       case "Tag":
         if !c.id.isEmpty { ctx.labelIds = [c.id] }
       default:
-        ctx.statusId = c.id
+        if c.canonical || w.boardUsesCanonicalStages {
+          let projectId = ctx.projectId
+          let stages = (projectId.flatMap { w.propertyRecord($0)?.planning?.stages }) ?? Stage.standard
+          let category = c.id
+          let stage = stages.first { $0.id == category }
+            ?? {
+              let matches = stages.filter { $0.category == category }
+              return matches.count == 1 ? matches[0] : nil
+            }()
+            ?? Stage.standard.first { $0.id == category }
+          ctx.statusId = stage?.id ?? category
+        } else {
+          ctx.statusId = c.id
+        }
       }
       return ctx
-    }
-    // A stage change needs the same card contents during hover and while
-    // waiting for storage. Leave the source mounted for the drag session.
-    func incomingCard(_ column: Column, existing: [BoardSlot]) -> Todo? {
-      let drag = DragSessionCoordinator.shared
-      guard targetedColumnID == column.id, lanes == "None",
-        drag.activeTaskIDs.count == 1, let id = drag.activeTaskIDs.first,
-        !existing.contains(where: { $0.id == id }), var row = w.item(id),
-        let stage = column.stage, stage.category != "done", stage.category != "canceled",
-        (w.project(row)?.stages ?? Stage.standard).contains(where: { $0.id == stage.id })
-      else { return nil }
-      row.status = stage.id
-      return row
-    }
-
-    func commitColumnDrop(_ values: [String], column c: Column) -> Bool {
-      let events = w.droppedCalendarEvents(from: values)
-      if !events.isEmpty {
-        let ok = w.createTasks(from: events)
-        DragSessionCoordinator.shared.endDrag(committed: ok)
-        return ok
-      }
-      let dropped = w.droppedTasks(from: values)
-      let ok = dropTasks(dropped, into: c)
-      DragSessionCoordinator.shared.endDrag(committed: ok)
-      return ok
-    }
-
-    // Keep the drop targets keyed to the original lane. Hovering an item
-    // previews the very same rotation that move(_:within:column:to:) commits.
-    func previewCards(_ cards: [BoardSlot]) -> [UUID: Todo] {
-      guard let target = targetedCardID, w.filter.sort == nil else { return [:] }
-      let ids = DragSessionCoordinator.shared.activeTaskIDs
-      guard ids.count == 1, let from = cards.firstIndex(where: { $0.id == ids.first }),
-        let to = cards.firstIndex(where: { $0.id == target }), from != to else { return [:] }
-      var result = [target: cards[from].task]
-      for i in min(from, to)..<max(from, to) {
-        let a = cards[i], b = cards[i + 1]
-        if from < to { result[a.id] = b.task } else { result[b.id] = a.task }
-      }
-      return result
-    }
-
-    func commitCardDrop(_ values: [String], id: UUID, cards: [BoardSlot], column c: Column) -> Bool {
-      let dropped = w.droppedTasks(from: values)
-      guard !dropped.isEmpty,
-        let index = cards.firstIndex(where: { $0.id == id })
-      else {
-        DragSessionCoordinator.shared.endDrag(committed: false)
-        return false
-      }
-      let ok: Bool
-      if dropped.count == 1, let task = dropped.first, cards.contains(where: { $0.id == task.id }) {
-        ok = move(task, within: cards, column: c.id, to: index)
-      } else {
-        ok = dropTasks(dropped, into: c)
-      }
-      DragSessionCoordinator.shared.endDrag(committed: ok)
-      return ok
     }
   }
 #endif

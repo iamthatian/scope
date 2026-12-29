@@ -659,6 +659,7 @@ private struct SplitPicker: View {
 struct NoteWindow: View {
   @ObservedObject var w: AppModel
   let id: UUID?
+  @Environment(\.controlActiveState) private var controlActiveState
   @SwiftUI.State private var windowFeedback = FeedbackCenter()
   var body: some View {
     VStack {
@@ -673,5 +674,15 @@ struct NoteWindow: View {
     .environment(windowFeedback)
     .haruFeedbackHost(windowFeedback)
     .haruTooltipHost()
+    .onChange(of: controlActiveState, initial: true) { _, state in
+      if state == .key {
+        w.feedback.setActiveWindowCenter(windowFeedback)
+      } else {
+        w.feedback.clearActiveWindowCenter(windowFeedback)
+      }
+    }
+    .onDisappear {
+      w.feedback.clearActiveWindowCenter(windowFeedback)
+    }
   }
 }

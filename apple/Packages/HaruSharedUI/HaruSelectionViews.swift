@@ -16,6 +16,7 @@ struct HaruSelectionTrigger: View {
   let valueTitle: String
   var isPlaceholder: Bool = false
   var systemImage: String? = nil
+  var taskPriorityGlyph: TaskPriorityGlyph? = nil
   var iconColor: Color? = nil
   var dotColor: Color? = nil
   var variant: HaruInputVariant = .inline
@@ -29,7 +30,9 @@ struct HaruSelectionTrigger: View {
 
   var body: some View {
     HStack(spacing: HaruMetrics.iconTextSpacing) {
-      if let dotColor {
+      if let taskPriorityGlyph {
+        TaskPriorityGlyphView(glyph: taskPriorityGlyph, size: 12)
+      } else if let dotColor {
         Circle()
           .fill(dotColor)
           .frame(width: 7, height: 7)
@@ -98,7 +101,11 @@ struct HaruSelectionRow<ID: Hashable>: View {
       onSelect()
     } label: {
       HStack(spacing: HaruMetrics.iconTextSpacing + 2) {
-        if let systemImage = option.systemImage {
+        if let glyph = option.taskPriorityGlyph {
+          TaskPriorityGlyphView(glyph: glyph, size: 12)
+            .frame(width: 16, alignment: .center)
+            .accessibilityHidden(true)
+        } else if let systemImage = option.systemImage {
           Image(systemName: systemImage)
             .font(.system(size: HaruMetrics.iconSize, weight: .medium))
             .foregroundStyle(
@@ -349,6 +356,7 @@ struct HaruSelect<ID: Hashable>: View {
         valueTitle: selectedOption?.title ?? placeholder,
         isPlaceholder: selectedOption == nil,
         systemImage: selectedOption?.systemImage,
+        taskPriorityGlyph: selectedOption?.taskPriorityGlyph,
         iconColor: selectedOption?.color,
         dotColor: selectedOption?.systemImage == nil ? selectedOption?.color : nil,
         variant: variant,
@@ -522,13 +530,13 @@ struct HaruOptionGrid<ID: Hashable>: View {
   @SwiftUI.State private var fallbackID = UUID().uuidString
   @Environment(\.haruAccent) private var accent
 
-  private var selectedSummary: (title: String, icon: String?, color: Color?) {
+  private var selectedSummary: (title: String, icon: String?, color: Color?, glyph: TaskPriorityGlyph?) {
     let chosen = options.filter { selectedIDs.contains($0.id) }
-    guard let first = chosen.first else { return (placeholder, nil, nil) }
+    guard let first = chosen.first else { return (placeholder, nil, nil, nil) }
     if chosen.count == 1 {
-      return (first.title, first.systemImage, first.color)
+      return (first.title, first.systemImage, first.color, first.taskPriorityGlyph)
     }
-    return ("\(first.title) +\(chosen.count - 1)", first.systemImage, first.color)
+    return ("\(first.title) +\(chosen.count - 1)", first.systemImage, first.color, first.taskPriorityGlyph)
   }
 
   var body: some View {
@@ -541,6 +549,7 @@ struct HaruOptionGrid<ID: Hashable>: View {
         valueTitle: summary.title,
         isPlaceholder: selectedIDs.isEmpty,
         systemImage: summary.icon,
+        taskPriorityGlyph: summary.glyph,
         iconColor: summary.color,
         variant: variant,
         scale: scale,
@@ -567,7 +576,10 @@ struct HaruOptionGrid<ID: Hashable>: View {
               }
             } label: {
               VStack(spacing: 4) {
-                if let icon = option.systemImage {
+                if let glyph = option.taskPriorityGlyph {
+                  TaskPriorityGlyphView(glyph: glyph, size: 14)
+                    .accessibilityHidden(true)
+                } else if let icon = option.systemImage {
                   Image(systemName: icon)
                     .font(.system(size: HaruMetrics.iconSize + 2, weight: .medium))
                     .foregroundStyle(selected ? accent : (option.color ?? HaruColors.textSecondary))

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 /// Keep only the controls intersecting the viewport. Measured heights survive
 /// scrolling, while unvisited rows contribute an estimate to the scroll range.
@@ -21,6 +22,11 @@ final class PriorityMatrix: NSScrollView {
     }
   }
   private var drag: DragSessionCoordinator { .shared }
+  private var dragScope: DropPresentationID? {
+    guard let window else { return nil }
+    return DropPresentationID(windowID: window.windowNumber,
+      paneID: ObjectIdentifier(w), surface: "matrix")
+  }
   private let headings = ["Do first", "Schedule", "Delegate", "Reconsider"]
   private let rules = ["Important · Due today or earlier", "Important · Later or undated",
     "Lower priority · Due today or earlier", "Lower priority · Later or undated"]
@@ -30,6 +36,7 @@ final class PriorityMatrix: NSScrollView {
   private var columns = 2
   private var compact = false
   private var busy = false
+  private var dragSubscription: AnyCancellable?
   private var pad: CGFloat { compact ? 10 : 14 }
 
   init(w: TaskList, open: @escaping (Todo) -> Void) {
@@ -51,8 +58,32 @@ final class PriorityMatrix: NSScrollView {
     contentView.postsBoundsChangedNotifications = true
     NotificationCenter.default.addObserver(self, selector: #selector(tileRows),
       name: NSView.boundsDidChangeNotification, object: contentView)
+    dragSubscription = DragSessionCoordinator.shared.$stateRevision.sink { [weak self] _ in
+      MainActor.assumeIsolated { self?.refreshDragVisibility() }
+    }
   }
   required init?(coder: NSCoder) { fatalError() }
+
+  private var projectedTarget: Int? { pendingMatrix?.target ?? hover }
+
+  /// The native drag source stays mounted for the whole session. Source rows
+  /// are hidden rather than removed, so the destination projection is the only
+  /// visible copy and surrounding rows never reflow under the pointer.
+  private func refreshDragVisibility() {
+    let active = drag.activeTaskIDs
+    let target = projectedTarget
+    for group in quadrants {
+      for (row, view) in group.mounted {
+        guard group.tasks.indices.contains(row) else {
+          if view.alphaValue != 1 { view.alphaValue = 1 }
+          continue
+        }
+        let hide = !active.isEmpty && group.index != target && active.contains(group.tasks[row].id)
+        let alpha: CGFloat = hide ? 0 : 1
+        if view.alphaValue != alpha { view.alphaValue = alpha }
+      }
+    }
+  }
 
   func update(_ next: BoardStyle) {
     guard revision != w.rowsRevision || catalog != w.catalogRevision || style != next || size != bounds.size else { return }
@@ -151,10 +182,15 @@ final class PriorityMatrix: NSScrollView {
       var cursor = origin + offset
       var end = first
       let inset: CGFloat = 6
+      let active = drag.activeTaskIDs
+      let target = projectedTarget
       while cursor < visible.maxY && end < n {
         let view = group.mounted[end] ?? makeRow(group.tasks[end], index, width: width - pad * 2 + inset * 2, inset: inset)
         if view.superview == nil { group.addSubview(view); group.mounted[end] = view }
         view.frame.origin = CGPoint(x: pad - inset, y: cursor - y)
+        let hide = !active.isEmpty && group.index != target && active.contains(group.tasks[end].id)
+        let alpha: CGFloat = hide ? 0 : 1
+        if view.alphaValue != alpha { view.alphaValue = alpha }
         let stride = view.frame.height + 8
         group.heights.measure(end, stride)
         cursor += stride
@@ -231,12 +267,29 @@ final class PriorityMatrix: NSScrollView {
       row.addSubview(menu)
       row.actionButton = menu
     }
+    label.dragHost = row
     label.dragEntry = .init(view: label, direct: true, isEnabled: { true },
       payload: { [weak self] in self?.dragRows(task).map(\.referenceText).joined(separator: "\n") ?? "" },
-      nativePreview: { boardPreview(task) },
-      onBegin: { [weak self] in
+      // The preview is the real matrix row (completion control, title, date
+      // and project lines), not a generic title pill. `sourceView` keeps the
+      // pointer anchored to the same point of the row even though the label
+      // is the hit-test anchor.
+      nativePreview: { [weak row] in
+        guard let row,
+          let image = NativeDragPreview.snapshot(of: row, padding: 10, cornerRadius: 7,
+            surface: boardColor(HaruColors.surfaceSidebar),
+            outline: NSColor.labelColor.withAlphaComponent(0.08),
+            shadow: true, scale: row.window?.backingScaleFactor,
+            appearance: row.effectiveAppearance)
+        else { return boardPreview(task) }
+        return image
+      },
+      sourceView: { [weak row] in row },
+      onBegin: { [weak self, weak row] in
         guard let self else { return }
-        self.drag.beginTaskDrag(ids: self.dragRows(task).map(\.id))
+        let rows = self.dragRows(task)
+        self.drag.beginTaskDrag(ids: rows.map(\.id),
+          itemHeight: row?.bounds.height, itemWidth: row?.bounds.width, sourceKind: .other)
       }, onEnd: { [weak self] ok in
         self?.hover = nil
         DragSessionCoordinator.shared.endDrag(committed: ok)
@@ -276,13 +329,27 @@ final class PriorityMatrix: NSScrollView {
     guard w.selecting, w.selection.contains(task.id) else { return [task] }
     return normalizeTaskSelection(w.visible.filter { w.selection.contains($0.id) }, all: w.tasksByID)
   }
+  /// Destination eligibility: every dragged task must currently live in a
+  /// different visible quadrant. A multiselection is accepted or rejected as
+  /// a unit; incompatible members are never silently filtered out.
+  func canMove(_ ids: [UUID], to i: Int) -> Bool {
+    guard !ids.isEmpty, headings.indices.contains(i), w.plan.matrix.indices.contains(i) else {
+      return false
+    }
+    let visible = Set(w.visible.map(\.id))
+    var eligible = Set<UUID>()
+    for (index, bucket) in w.plan.matrix.enumerated() where index != i {
+      for id in bucket where visible.contains(id) { eligible.insert(id) }
+    }
+    return ids.allSatisfy { eligible.contains($0) }
+  }
+
   @discardableResult
   func move(_ tasks: [Todo], to i: Int) -> Bool {
     guard headings.indices.contains(i), w.plan.matrix.indices.contains(i) else { return false }
-    let visible = Set(w.visible.map(\.id))
-    let eligible = Set(w.plan.matrix.indices.filter { $0 != i }.flatMap { w.plan.matrix[$0] })
-    let moving = tasks.filter { visible.contains($0.id) && eligible.contains($0.id) }
-    guard !moving.isEmpty, let end = Calendar.current.dateInterval(of: .day, for: .now)?.end
+    let moving = tasks
+    guard canMove(moving.map(\.id), to: i),
+      let end = Calendar.current.dateInterval(of: .day, for: .now)?.end
     else { return false }
     var spec = TaskMoveSpec()
     spec.matrix = .init(quadrant: i, dayEnd: end)
@@ -369,13 +436,22 @@ final class PriorityMatrix: NSScrollView {
     override var isFlipped: Bool { true }
     var lines = [(NSAttributedString, CGRect)]()
     var dragEntry: MacDragController.Entry?
+    weak var dragHost: NSView?
     override func viewWillMove(toWindow next: NSWindow?) {
-      if window != nil && window !== next { MacDragController.shared.unregister(for: self) }
+      if window != nil && window !== next {
+        MacDragController.shared.unregister(for: self)
+        if let dragHost { MacDragController.shared.unregister(for: dragHost) }
+      }
       super.viewWillMove(toWindow: next)
     }
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      if window != nil, let dragEntry { MacDragController.shared.register(dragEntry, for: self) }
+      if window != nil, let dragEntry {
+        MacDragController.shared.register(dragEntry, for: self)
+        // The row is the real presentation and pickup geometry. Registering
+        // the same entry keeps drags starting from any row surface.
+        if let dragHost { MacDragController.shared.register(dragEntry, for: dragHost) }
+      }
     }
     var action: () -> Void = {}
     var menuAction: () -> Void = {}
@@ -466,25 +542,46 @@ final class PriorityMatrix: NSScrollView {
       layer?.borderWidth = active ? 2 : 0.75
     }
     private var target: DropProposal { .containerHighlight(targetID: "matrix-\(index)") }
+
+    private func clearTarget() {
+      guard let owner else { return }
+      if let scope = owner.dragScope {
+        owner.drag.clearProposalIfMatching(from: scope) { $0 == self.target }
+      }
+      if owner.hover == index { owner.hover = nil }
+    }
+
+    /// Validate before highlighting. A forbidden quadrant must never read as
+    /// an accepted destination while the pointer is over it.
+    private func draggedIDs(_ sender: NSDraggingInfo) -> [UUID] {
+      guard let owner else { return [] }
+      if owner.drag.isDragging && !owner.drag.activeTaskIDs.isEmpty {
+        return owner.drag.activeTaskIDs
+      }
+      return owner.w.droppedTasks(from: taskDropValues(sender)).map(\.id)
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-      guard let owner else { return [] }
-      if owner.drag.isDragging && !owner.drag.activeTaskIDs.contains(where: { !owner.w.plan.matrix[index].contains($0) }) {
+      guard let owner, let scope = owner.dragScope,
+        owner.canMove(draggedIDs(sender), to: index) else {
+        clearTarget()
         return []
       }
-      owner.drag.updateProposal(target)
+      owner.drag.updateProposal(target, from: scope)
       owner.hover = index
       return .move
     }
-    override func draggingExited(_ sender: NSDraggingInfo?) {
-      owner?.drag.clearProposalIfMatching { $0 == self.target }
-      if owner?.hover == index { owner?.hover = nil }
-    }
+    override func draggingExited(_ sender: NSDraggingInfo?) { clearTarget() }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
       guard let owner else { return false }
       let values = taskDropValues(sender)
-      owner.hover = nil
+      guard !values.isEmpty else {
+        clearTarget()
+        return false
+      }
       let result = owner.move(owner.w.droppedTasks(from: values), to: index)
+      if owner.hover == index { owner.hover = nil }
       owner.drag.endDrag(committed: result)
       return result
     }

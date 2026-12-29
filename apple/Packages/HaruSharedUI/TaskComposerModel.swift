@@ -184,12 +184,6 @@
     }
   }
 
-  struct TaskCreationNotice: Identifiable, Equatable {
-    let id = UUID()
-    let taskID: UUID
-    let destinationName: String
-  }
-
   enum TaskComposerDiscardPrompt: Equatable {
     case dismissWithChanges
     case explicitDiscard

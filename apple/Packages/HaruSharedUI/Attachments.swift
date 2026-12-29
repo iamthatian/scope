@@ -143,8 +143,10 @@ enum AttachmentFactory {
       return embed
     }
     guard let record = supplied ?? library.item(rowID)?.attachments?[id] else {
-      return HaruEmbedAttachment(
+      let missing = HaruEmbedAttachment(
         embedID: id, title: "Attachment", subtitle: "Unavailable", kindRaw: "file")
+      missing.isUnavailable = true
+      return missing
     }
     let ratio: CGFloat? = {
       guard let w = record.width, let h = record.height, h > 0 else { return nil }
@@ -158,6 +160,7 @@ enum AttachmentFactory {
       kindRaw: record.kind.rawValue,
       aspectRatio: ratio,
       transcript: record.transcript)
+    embed.cacheScope = rowID.uuidString
     embed.displayFraction = min(1, max(0.1, record.displayFraction ?? 1))
     if supplied == nil, library.item(rowID)?.trashed == false {
       embed.onResize = { [weak library] fraction in
@@ -170,6 +173,9 @@ enum AttachmentFactory {
     embed.onSelect = onSelect
     embed.loadData = { [weak library] in
       try? library?.file(record.key, for: rowID)
+    }
+    embed.loadDataAsync = { [weak library] in
+      try? await library?.previewBytes(record.key, for: rowID)
     }
     embed.onPreview = { [weak library, weak presenter] in
       guard let library, let presenter else { return }

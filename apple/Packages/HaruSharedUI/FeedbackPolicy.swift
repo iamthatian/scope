@@ -13,13 +13,14 @@ enum FeedbackPolicy {
   }
 
   /// Converts a raw system or bridge error string into a concise, privacy-safe title and optional detail.
+  /// Never makes claims about data integrity solely from matching raw error strings.
   static func sanitizeError(_ raw: String) -> (title: String, detail: String?) {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
       return ("Something went wrong", "Please try again.")
     }
     if trimmed.hasPrefix("Unsaved changes.") {
-      return ("Couldn't save changes", "Your edits are still available locally.")
+      return ("Couldn't save changes", "Please try saving again.")
     }
     if trimmed.localizedCaseInsensitiveContains("save your drafts")
       || trimmed.localizedCaseInsensitiveContains("save drafts")
@@ -30,7 +31,7 @@ enum FeedbackPolicy {
       || trimmed.localizedCaseInsensitiveContains("nscocoaerrordomain")
       || trimmed.localizedCaseInsensitiveContains("ckerrordomain")
     {
-      return ("Couldn't complete operation", "Your local data is unchanged.")
+      return ("Couldn't complete operation", "Please try again.")
     }
     return (trimmed, nil)
   }
@@ -47,60 +48,45 @@ enum FeedbackPolicy {
         dedupeKey: "task.created.\(destination)",
         presentation: .toast,
         severity: .success,
-        priority: .normal,
         lifetime: .confirmation,
         symbol: "checkmark.circle.fill",
         title: "Task created in \(destination)",
-        detail: filtered ? "This task is outside the current filtered view." : nil,
-        action: FeedbackAction(title: "Open", handler: open)
+        detail: filtered ? "Outside the current filtered view." : nil,
+        action: FeedbackAction(id: "open", title: "Open", handler: open),
+        dismissible: false
       )
 
-    case .taskCompleted(let title, let undo):
-      let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-      let display = cleanTitle.isEmpty ? "Task completed" : "Task completed"
-      let detail = cleanTitle.isEmpty ? nil : cleanTitle
+    case .tasksBulkCompleted(let count, let undo, let receipt):
+      let safeCount = max(1, count)
+      let title = safeCount == 1 ? "Task completed" : "\(safeCount) tasks completed"
       return FeedbackItem(
-        dedupeKey: "task.completed",
+        dedupeKey: "tasks.bulk.completed",
         presentation: .toast,
         severity: .success,
-        priority: .normal,
         lifetime: .undoable,
         symbol: "checkmark.circle.fill",
-        title: display,
-        detail: detail,
+        title: title,
         action: FeedbackAction(id: "undo", title: "Undo", handler: undo),
-        aggregation: ToastAggregation(
-          key: "task.completed",
-          itemCount: 1,
-          combineActions: true
-        ) { count in
-          count == 1 ? "Task completed" : "\(count) tasks completed"
-        }
+        undoReceipt: receipt,
+        dismissible: false
       )
 
-    case .taskReopened(let title, let undo):
-      let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-      let detail = cleanTitle.isEmpty ? nil : cleanTitle
+    case .tasksBulkReopened(let count, let undo, let receipt):
+      let safeCount = max(1, count)
+      let title = safeCount == 1 ? "Task reopened" : "\(safeCount) tasks reopened"
       return FeedbackItem(
-        dedupeKey: "task.reopened",
+        dedupeKey: "tasks.bulk.reopened",
         presentation: .toast,
         severity: .neutral,
-        priority: .normal,
         lifetime: .undoable,
         symbol: "arrow.uturn.backward.circle",
-        title: "Task reopened",
-        detail: detail,
+        title: title,
         action: FeedbackAction(id: "undo", title: "Undo", handler: undo),
-        aggregation: ToastAggregation(
-          key: "task.reopened",
-          itemCount: 1,
-          combineActions: true
-        ) { count in
-          count == 1 ? "Task reopened" : "\(count) tasks reopened"
-        }
+        undoReceipt: receipt,
+        dismissible: false
       )
 
-    case .itemsTrashed(let count, let singular, let plural, let undo):
+    case .itemsTrashed(let count, let singular, let plural, let undo, let receipt):
       let safeCount = max(1, count)
       let title =
         safeCount == 1
@@ -110,58 +96,46 @@ enum FeedbackPolicy {
         dedupeKey: "items.trashed.\(singular)",
         presentation: .toast,
         severity: .neutral,
-        priority: .normal,
         lifetime: .undoable,
         symbol: "trash",
         title: title,
         action: FeedbackAction(id: "undo", title: "Undo", handler: undo),
-        aggregation: ToastAggregation(
-          key: "items.trashed.\(singular)",
-          itemCount: safeCount,
-          combineActions: true
-        ) { total in
-          total == 1
-            ? "\(singular.capitalized) moved to Trash"
-            : "\(total) \(plural) moved to Trash"
-        }
+        undoReceipt: receipt,
+        dismissible: false
       )
 
-    case .collectionTrashed(let label, let undo):
+    case .collectionTrashed(let label, let undo, let receipt):
       return FeedbackItem(
         dedupeKey: "collection.trashed",
         presentation: .toast,
         severity: .neutral,
-        priority: .normal,
         lifetime: .undoable,
         symbol: "trash",
         title: "\(label) moved to Trash",
-        action: FeedbackAction(id: "undo", title: "Undo", handler: undo)
+        action: FeedbackAction(id: "undo", title: "Undo", handler: undo),
+        undoReceipt: receipt,
+        dismissible: false
       )
 
-    case .itemsMoved(let count, let singular, let plural, let destination, let undo):
+    case .itemsMoved(let count, let singular, let plural, let destination, let undo, let receipt):
       let safeCount = max(1, count)
-      let format: (Int) -> String = { total in
-        let subject = total == 1 ? singular.capitalized : "\(total) \(plural)"
-        if let destination, !destination.isEmpty {
-          return "\(subject) moved to \(destination)"
-        }
-        return "\(subject) moved"
+      let subject = safeCount == 1 ? singular.capitalized : "\(safeCount) \(plural)"
+      let title: String
+      if let destination, !destination.isEmpty {
+        title = "\(subject) moved to \(destination)"
+      } else {
+        title = "\(subject) moved"
       }
       return FeedbackItem(
         dedupeKey: "items.moved.\(singular).\(destination ?? "")",
         presentation: .toast,
         severity: .neutral,
-        priority: .normal,
         lifetime: .undoable,
         symbol: "folder",
-        title: format(safeCount),
+        title: title,
         action: FeedbackAction(id: "undo", title: "Undo", handler: undo),
-        aggregation: ToastAggregation(
-          key: "items.moved.\(singular).\(destination ?? "")",
-          itemCount: safeCount,
-          combineActions: true,
-          formatTitle: format
-        )
+        undoReceipt: receipt,
+        dismissible: false
       )
 
     case .linkCopied(let count):
@@ -171,11 +145,10 @@ enum FeedbackPolicy {
         dedupeKey: "clipboard.link",
         presentation: .toast,
         severity: .info,
-        priority: .routine,
         lifetime: .information,
         symbol: "link",
         title: title,
-        consolidateDuplicates: true
+        dismissible: false
       )
 
     case .documentExported(let title, let showInFinder):
@@ -183,11 +156,13 @@ enum FeedbackPolicy {
         dedupeKey: "document.exported",
         presentation: .toast,
         severity: .success,
-        priority: .normal,
         lifetime: .confirmation,
         symbol: "arrow.up.doc",
         title: title,
-        action: showInFinder.map { FeedbackAction(id: "show-in-finder", title: "Show in Finder", handler: $0) }
+        action: showInFinder.map {
+          FeedbackAction(id: "show-in-finder", title: "Show in Finder", handler: $0)
+        },
+        dismissible: false
       )
 
     case .focusSessionFinished(let title):
@@ -195,54 +170,55 @@ enum FeedbackPolicy {
         dedupeKey: "focus.finished",
         presentation: .toast,
         severity: .success,
-        priority: .important,
         lifetime: .confirmation,
         symbol: "checkmark.circle",
-        title: title
+        title: title,
+        dismissible: false
       )
 
-    case .attachmentUploadFailed(let detail, let retry):
+    case .attachmentUploadFailed(let id, let detail, let retry):
       return FeedbackItem(
-        dedupeKey: "attachment.upload.failed",
+        operationID: id,
+        dedupeKey: "error.\(id)",
         presentation: .actionableError,
         severity: .error,
-        priority: .critical,
         lifetime: .persistent,
         symbol: "exclamationmark.circle",
         title: "Couldn't upload attachment",
-        detail: detail ?? "Your file is still available locally.",
+        detail: detail,
         action: retry.map { FeedbackAction(id: "retry", title: "Retry", handler: $0) },
-        consolidateDuplicates: true
+        dismissible: true
       )
 
-    case .recoverableError(let title, let detail, let retry):
+    case .recoverableError(let id, let title, let detail, let retry):
+      let opID = id ?? "error.\(title)"
       return FeedbackItem(
-        dedupeKey: "error.\(title)",
+        operationID: opID,
+        dedupeKey: "error.\(opID)",
         presentation: .actionableError,
         severity: .error,
-        priority: .critical,
         lifetime: .persistent,
         symbol: "exclamationmark.circle",
         title: title,
         detail: detail,
         action: retry.map { FeedbackAction(id: "retry", title: "Retry", handler: $0) },
-        consolidateDuplicates: true
+        dismissible: true
       )
 
-    case .rawSystemError(let raw, let retry):
+    case .rawSystemError(let id, let raw, let retry):
       guard !isNotificationDenialMessage(raw) else { return nil }
       let sanitized = sanitizeError(raw)
       return FeedbackItem(
-        dedupeKey: "error.raw.\(sanitized.title)",
+        operationID: id,
+        dedupeKey: "error.\(id)",
         presentation: .actionableError,
         severity: .error,
-        priority: .critical,
         lifetime: .persistent,
         symbol: "exclamationmark.circle",
         title: sanitized.title,
         detail: sanitized.detail,
         action: retry.map { FeedbackAction(id: "retry", title: "Retry", handler: $0) },
-        consolidateDuplicates: true
+        dismissible: true
       )
 
     case .notificationsDenied(let feature, let openSettings):
@@ -260,7 +236,6 @@ enum FeedbackPolicy {
         dedupeKey: "notice.notifications.\(feature.rawValue)",
         presentation: .contextualNotice,
         severity: .warning,
-        priority: .important,
         scope: .feature(feature),
         lifetime: .persistent,
         symbol: "bell.slash",
@@ -275,7 +250,6 @@ enum FeedbackPolicy {
         dedupeKey: "notice.sync.conflict",
         presentation: .contextualNotice,
         severity: .warning,
-        priority: .important,
         scope: .feature(.sync),
         lifetime: .persistent,
         symbol: "exclamationmark.triangle",

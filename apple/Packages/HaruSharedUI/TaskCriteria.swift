@@ -148,9 +148,9 @@
         if rule.op != "empty" {
           if rule.field == "priority" {
             let prioOptions: [HaruSelectionOption<String>] = [
-              .init(id: "3", title: "High", systemImage: "flag.fill", color: HaruColors.statusOverdue),
-              .init(id: "2", title: "Medium", systemImage: "flag.fill", color: HaruColors.statusWaiting),
-              .init(id: "1", title: "Low", systemImage: "flag.fill", color: HaruColors.textPrimary),
+              .init(id: "3", title: "High", taskPriorityGlyph: .high, color: HaruColors.statusOverdue),
+              .init(id: "2", title: "Medium", taskPriorityGlyph: .medium, color: HaruColors.statusWaiting),
+              .init(id: "1", title: "Low", taskPriorityGlyph: .low, color: HaruColors.textPrimary),
             ]
             HaruSelect(
               label: "Priority",

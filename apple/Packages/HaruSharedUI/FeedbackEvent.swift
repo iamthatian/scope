@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+  import AppKit
+#endif
 
 // MARK: - Presentation & Semantics
 
@@ -23,19 +26,6 @@ enum FeedbackSeverity: Equatable, Sendable {
   case error
 }
 
-/// Priority tier governing queue retention and overflow behavior.
-/// Higher-priority items (e.g. actionable errors) are never evicted by routine confirmations.
-enum ToastPriority: Int, Comparable, Equatable, Sendable {
-  case routine = 0
-  case normal = 1
-  case important = 2
-  case critical = 3
-
-  static func < (lhs: ToastPriority, rhs: ToastPriority) -> Bool {
-    lhs.rawValue < rhs.rawValue
-  }
-}
-
 /// Feature surfaces that can host persistent contextual notices.
 enum FeedbackFeature: String, Hashable, Sendable {
   case focus
@@ -52,23 +42,32 @@ enum FeedbackScope: Equatable, Sendable {
 
 /// Standardized message lifetimes.
 enum FeedbackLifetime: Equatable, Sendable {
-  /// Brief informational confirmation (3 seconds).
+  /// Brief informational confirmation (2.5 seconds).
   case information
   /// Standard confirmation (4 seconds).
   case confirmation
-  /// Reversible operation with Undo (9 seconds; within the 8–10s window).
+  /// Reversible operation with Undo (8 seconds).
   case undoable
   /// Remains visible until dismissed or the underlying condition resolves.
   case persistent
 
   var duration: Duration? {
     switch self {
-    case .information: .seconds(3)
+    case .information: .milliseconds(2500)
     case .confirmation: .seconds(4)
-    case .undoable: .seconds(9)
+    case .undoable: .seconds(8)
     case .persistent: nil
     }
   }
+}
+
+/// Stable identity for a committed undoable transaction.
+/// Toasts reference a receipt rather than an arbitrary closure so an older toast
+/// can never reverse an unrelated intervening mutation.
+struct UndoReceipt: Equatable, Hashable, Sendable {
+  let operationID: UUID
+  let affectedIDs: Set<UUID>
+  let action: String
 }
 
 /// Passive background status for non-interruptive indicators.
@@ -133,37 +132,6 @@ struct FeedbackAction: Identifiable {
   #endif
 }
 
-#if os(macOS)
-  import AppKit
-#endif
-
-// MARK: - Aggregation Metadata
-
-/// Describes how rapid compatible operations within the aggregation window (600–1000 ms)
-/// combine into a single summary toast with a merged action (e.g. "3 tasks completed" + Undo).
-struct ToastAggregation {
-  /// Operations sharing the same `key` within the aggregation window are eligible to merge.
-  let key: String
-  /// Number of domain items represented by this single event (default 1).
-  let itemCount: Int
-  /// Produces the aggregated title when `totalCount > 1`.
-  let formatTitle: (Int) -> String
-  /// Whether undo actions from merged toasts can be chained safely (LIFO order).
-  let combineActions: Bool
-
-  init(
-    key: String,
-    itemCount: Int = 1,
-    combineActions: Bool = true,
-    formatTitle: @escaping (Int) -> String
-  ) {
-    self.key = key
-    self.itemCount = max(1, itemCount)
-    self.combineActions = combineActions
-    self.formatTitle = formatTitle
-  }
-}
-
 // MARK: - Semantic Events
 
 /// Domain-level semantic events emitted by Haru apps.
@@ -178,20 +146,33 @@ enum FeedbackEvent {
 
   // Transient toasts & reversible confirmations
   case taskCreatedOutsideView(destination: String, filtered: Bool = false, open: @MainActor () -> Void)
-  case taskCompleted(title: String, undo: @MainActor () -> Void)
-  case taskReopened(title: String, undo: @MainActor () -> Void)
-  case itemsTrashed(count: Int, singular: String, plural: String, undo: @MainActor () -> Void)
-  case collectionTrashed(label: String, undo: @MainActor () -> Void)
+  case tasksBulkCompleted(count: Int, undo: @MainActor () -> Void, receipt: UndoReceipt? = nil)
+  case tasksBulkReopened(count: Int, undo: @MainActor () -> Void, receipt: UndoReceipt? = nil)
+  case itemsTrashed(
+    count: Int, singular: String, plural: String,
+    undo: @MainActor () -> Void, receipt: UndoReceipt? = nil
+  )
+  case collectionTrashed(
+    label: String, undo: @MainActor () -> Void, receipt: UndoReceipt? = nil
+  )
   case itemsMoved(
-    count: Int, singular: String, plural: String, destination: String?, undo: @MainActor () -> Void)
+    count: Int, singular: String, plural: String, destination: String?,
+    undo: @MainActor () -> Void, receipt: UndoReceipt? = nil
+  )
   case linkCopied(count: Int = 1)
   case documentExported(title: String, showInFinder: (@MainActor () -> Void)? = nil)
   case focusSessionFinished(title: String)
 
-  // Actionable recoverable errors (persist until dismissed or resolved)
-  case attachmentUploadFailed(detail: String? = nil, retry: (@MainActor () -> Void)? = nil)
-  case recoverableError(title: String, detail: String? = nil, retry: (@MainActor () -> Void)? = nil)
-  case rawSystemError(String, retry: (@MainActor () -> Void)? = nil)
+  // Operation-scoped recoverable errors (persist until dismissed or resolved)
+  case attachmentUploadFailed(
+    id: String = "attachment.upload", detail: String? = nil, retry: (@MainActor () -> Void)? = nil
+  )
+  case recoverableError(
+    id: String? = nil, title: String, detail: String? = nil, retry: (@MainActor () -> Void)? = nil
+  )
+  case rawSystemError(
+    id: String = "system.error", String, retry: (@MainActor () -> Void)? = nil
+  )
 
   // Persistent contextual notices (inside the affected feature)
   case notificationsDenied(feature: FeedbackFeature, openSettings: @MainActor () -> Void)
@@ -211,7 +192,7 @@ enum FeedbackEvent {
     onConfirm: @MainActor () -> Void
   )
 
-  // Progress
+  // Operation-scoped progress
   case progressStarted(id: String, title: String)
   case progressFinished(id: String)
 }
@@ -220,55 +201,49 @@ enum FeedbackEvent {
 
 struct FeedbackItem: Identifiable {
   let id: UUID
+  let operationID: String?
   let dedupeKey: String
   let presentation: FeedbackPresentation
   let severity: FeedbackSeverity
-  let priority: ToastPriority
   let scope: FeedbackScope
   let lifetime: FeedbackLifetime
   let symbol: String
   let title: String
   let detail: String?
   let action: FeedbackAction?
-  let secondaryAction: FeedbackAction?
+  let undoReceipt: UndoReceipt?
   let dismissible: Bool
   let announcement: String
-  let aggregation: ToastAggregation?
-  let consolidateDuplicates: Bool
 
   init(
     id: UUID = UUID(),
+    operationID: String? = nil,
     dedupeKey: String,
     presentation: FeedbackPresentation,
     severity: FeedbackSeverity,
-    priority: ToastPriority = .normal,
     scope: FeedbackScope = .window,
     lifetime: FeedbackLifetime,
     symbol: String,
     title: String,
     detail: String? = nil,
     action: FeedbackAction? = nil,
-    secondaryAction: FeedbackAction? = nil,
-    dismissible: Bool = true,
-    announcement: String? = nil,
-    aggregation: ToastAggregation? = nil,
-    consolidateDuplicates: Bool = false
+    undoReceipt: UndoReceipt? = nil,
+    dismissible: Bool = false,
+    announcement: String? = nil
   ) {
     self.id = id
+    self.operationID = operationID
     self.dedupeKey = dedupeKey
     self.presentation = presentation
     self.severity = severity
-    self.priority = priority
     self.scope = scope
     self.lifetime = lifetime
     self.symbol = symbol
     self.title = title
     self.detail = detail
     self.action = action
-    self.secondaryAction = secondaryAction
+    self.undoReceipt = undoReceipt
     self.dismissible = dismissible
-    self.aggregation = aggregation
-    self.consolidateDuplicates = consolidateDuplicates
     if let announcement {
       self.announcement = announcement
     } else if let detail, !detail.isEmpty {
@@ -285,6 +260,37 @@ struct FeedbackAlert: Identifiable {
   let message: String
   let primaryAction: FeedbackAction
   let cancelTitle: String
+}
+
+/// Interactive decision prompt (popover/sheet on macOS, confirmation dialog on iOS)
+/// used when an operation requires a user choice before proceeding (e.g. completing
+/// or deleting a parent task with unfinished subtasks).
+struct FeedbackConfirmation: Identifiable {
+  let id: UUID
+  let kind: String
+  let title: String
+  let message: String
+  let primaryAction: FeedbackAction
+  let secondaryAction: FeedbackAction?
+  let cancelTitle: String
+
+  init(
+    id: UUID = UUID(),
+    kind: String,
+    title: String,
+    message: String,
+    primaryAction: FeedbackAction,
+    secondaryAction: FeedbackAction? = nil,
+    cancelTitle: String = "Cancel"
+  ) {
+    self.id = id
+    self.kind = kind
+    self.title = title
+    self.message = message
+    self.primaryAction = primaryAction
+    self.secondaryAction = secondaryAction
+    self.cancelTitle = cancelTitle
+  }
 }
 
 struct FeedbackProgress: Identifiable, Equatable {

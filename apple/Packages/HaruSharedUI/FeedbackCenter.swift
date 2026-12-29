@@ -1,89 +1,103 @@
 import Observation
 import SwiftUI
 
-/// Reasons why the toast stack's timers and deferred insertions are currently paused.
+/// Reasons why active toast expiration timers are currently paused.
 struct ToastInteractionReasons: OptionSet, Sendable {
   let rawValue: Int
 
   static let hovered = ToastInteractionReasons(rawValue: 1 << 0)
-  static let expanded = ToastInteractionReasons(rawValue: 1 << 1)
-  static let focused = ToastInteractionReasons(rawValue: 1 << 2)
-  static let dragging = ToastInteractionReasons(rawValue: 1 << 3)
-  static let windowInactive = ToastInteractionReasons(rawValue: 1 << 4)
+  static let focused = ToastInteractionReasons(rawValue: 1 << 1)
+  static let windowInactive = ToastInteractionReasons(rawValue: 1 << 2)
 
-  /// Reasons where the user is actively interacting with cards and action targets must stay stationary.
-  var defersInsertion: Bool {
-    !intersection([.hovered, .expanded, .focused, .dragging]).isEmpty
+  /// Reasons where the user is actively interacting with a toast so action targets stay stationary.
+  var defersReplacement: Bool {
+    !intersection([.hovered, .focused]).isEmpty
   }
 
-  /// Any active reason pauses expiration timers for the entire visible stack.
+  /// Any active reason pauses expiration timers.
   var pausesTimers: Bool {
     !isEmpty
   }
 }
 
 /// Window-scoped feedback coordinator shared across Haru Tasks, Notes, and Journal.
-/// Manages the collapsible toast stack, bounded pending queue, in-place progress morphs,
-/// feature-scoped contextual notices, passive status indicators, and native modal alerts.
+/// Owns:
+/// - At most one transient toast (`transient`) — new transient feedback replaces the previous one.
+/// - Independent operation-scoped progress and recoverable errors (`operations`), keyed by operation ID
+///   so routine feedback can never evict an ongoing operation or failure.
+/// - Feature-scoped contextual notices (`notices`).
+/// - Passive background status (`status`).
+/// - Native modal alerts (`activeAlert`) and decision confirmations (`confirmation`).
 @Observable @MainActor final class FeedbackCenter {
-  /// Visible stack of up to 3 cards. Index 0 is the front (newest) card.
-  private(set) var visibleToasts: [ToastModel] = []
-  /// Number of queued + deferred messages waiting behind the visible stack.
-  private(set) var pendingToastCount: Int = 0
-  /// Whether the stack is currently expanded into individually actionable cards.
-  var isExpanded: Bool = false {
-    didSet {
-      guard isExpanded != oldValue else { return }
-      setInteraction(.expanded, active: isExpanded)
-    }
-  }
-
+  /// The single active transient toast (informational or undoable).
+  private(set) var transient: ToastModel?
+  /// Operation-scoped persistent feedback (progress and recoverable errors), keyed by operation ID.
+  private(set) var operations: [String: ToastModel] = [:]
+  private var operationOrder: [String] = []
   /// Feature-scoped persistent contextual notices (e.g. Focus notifications disabled, sync conflicts).
   private(set) var notices: [FeedbackFeature: FeedbackItem] = [:]
   /// Passive background status indicator.
   private(set) var status: FeedbackStatus = .idle
   /// Native modal alert for irreversible or genuinely blocking conditions.
   var activeAlert: FeedbackAlert?
-  /// Callback invoked when the user dismisses an error toast so the model can clear its transient error string.
-  var onErrorDismissed: (() -> Void)?
+  /// Interactive confirmation prompt (e.g. completing or deleting a parent task with subtasks).
+  var confirmation: FeedbackConfirmation?
 
-  private var queue: ToastQueue
   private let lifetime: ToastLifetimeController
   private let clock = ContinuousClock()
   private var interactionReasons: ToastInteractionReasons = []
+  private var deferredTransient: ToastModel?
   private var progressHandles: [String: ToastHandle] = [:]
+  private weak var activeWindowCenter: FeedbackCenter?
   /// Exposed for unit tests to disable AccessibilityNotification posting in headless runners.
   var announcementsEnabled: Bool = true
 
-  init(
-    maxVisible: Int = ToastQueue.defaultMaxVisible,
-    maxPending: Int = ToastQueue.defaultMaxPending,
-    aggregationWindow: Duration = ToastQueue.defaultAggregationWindow,
-    staleRoutineAge: Duration = ToastQueue.defaultStaleRoutineAge
-  ) {
-    self.queue = ToastQueue(
-      maxVisible: maxVisible,
-      maxPending: maxPending,
-      aggregationWindow: aggregationWindow,
-      staleRoutineAge: staleRoutineAge
-    )
+  /// Routes feedback emitted on this shared center to an initiating secondary window's center
+  /// while that window is active/key.
+  func setActiveWindowCenter(_ center: FeedbackCenter) {
+    guard center !== self else { return }
+    activeWindowCenter = center
+  }
+
+  /// Clears secondary-window routing when that window resigns key or closes.
+  func clearActiveWindowCenter(_ center: FeedbackCenter) {
+    if activeWindowCenter === center {
+      activeWindowCenter = nil
+    }
+  }
+
+  init() {
     self.lifetime = ToastLifetimeController()
     self.lifetime.onExpire = { [weak self] id in
       self?.handleExpiration(id: id)
     }
   }
 
+  /// Ordered list of active operation-scoped toasts (progress & recoverable errors).
+  var activeOperations: [ToastModel] {
+    operationOrder.compactMap { operations[$0] }
+  }
+
+  /// All currently displayed toasts: independent active operations plus the single transient toast.
+  var displayedToasts: [ToastModel] {
+    var result = activeOperations
+    if let transient {
+      result.append(transient)
+    }
+    return result
+  }
+
   // MARK: - Concise Public Toast API
 
-  /// Presents a success confirmation toast, optionally with an Undo action.
+  /// Presents a transient success confirmation toast, optionally with an Undo action.
   @discardableResult
   func success(
     _ title: String,
     description: String? = nil,
     undo: (@MainActor () -> Void)? = nil,
+    receipt: UndoReceipt? = nil,
     action: FeedbackAction? = nil,
     dedupeKey: String? = nil,
-    aggregation: ToastAggregation? = nil,
     now: ContinuousClock.Instant? = nil
   ) -> UUID {
     let resolvedAction =
@@ -91,20 +105,19 @@ struct ToastInteractionReasons: OptionSet, Sendable {
     let toast = ToastModel(
       dedupeKey: dedupeKey ?? "success.\(title)",
       severity: .success,
-      priority: .normal,
       lifetime: resolvedAction != nil ? .undoable : .confirmation,
       symbol: "checkmark.circle.fill",
       title: title,
       description: description,
       action: resolvedAction,
-      aggregation: aggregation,
-      now: now ?? clock.now
+      undoReceipt: receipt,
+      dismissible: false
     )
-    enqueueToast(toast, now: now)
+    setTransient(toast, now: now)
     return toast.id
   }
 
-  /// Presents a brief informational toast (3s default lifetime).
+  /// Presents a brief informational toast (2.5s default lifetime).
   @discardableResult
   func info(
     _ title: String,
@@ -116,16 +129,14 @@ struct ToastInteractionReasons: OptionSet, Sendable {
     let toast = ToastModel(
       dedupeKey: dedupeKey ?? "info.\(title)",
       severity: .info,
-      priority: .routine,
       lifetime: .information,
       symbol: "info.circle",
       title: title,
       description: description,
       action: action,
-      consolidateDuplicates: true,
-      now: now ?? clock.now
+      dismissible: false
     )
-    enqueueToast(toast, now: now)
+    setTransient(toast, now: now)
     return toast.id
   }
 
@@ -142,79 +153,82 @@ struct ToastInteractionReasons: OptionSet, Sendable {
     let toast = ToastModel(
       dedupeKey: dedupeKey ?? "warning.\(title)",
       severity: .warning,
-      priority: .important,
       lifetime: lifetime,
       symbol: "exclamationmark.triangle",
       title: title,
       description: description,
       action: action,
-      consolidateDuplicates: true,
-      now: now ?? clock.now
+      dismissible: lifetime == .persistent
     )
-    enqueueToast(toast, now: now)
+    setTransient(toast, now: now)
     return toast.id
   }
 
-  /// Presents a persistent actionable error toast that consolidates duplicates and never gets evicted by routine messages.
+  /// Presents an operation-scoped persistent recoverable error.
+  /// Stored independently of transient toasts so routine feedback never evicts it.
   @discardableResult
   func error(
+    id operationID: String? = nil,
     _ title: String,
     description: String? = nil,
     retry: (@MainActor () -> Void)? = nil,
     action: FeedbackAction? = nil,
-    dedupeKey: String? = nil,
     now: ContinuousClock.Instant? = nil
   ) -> UUID {
+    let resolvedOpID = operationID ?? "error.\(title)"
     let resolvedAction =
       action ?? retry.map { FeedbackAction(id: "retry", title: "Retry", handler: $0) }
     let toast = ToastModel(
-      dedupeKey: dedupeKey ?? "error.\(title)",
+      operationID: resolvedOpID,
+      dedupeKey: "error.\(resolvedOpID)",
       severity: .error,
-      priority: .critical,
       lifetime: .persistent,
       symbol: "exclamationmark.circle",
       title: title,
       description: description,
       action: resolvedAction,
-      consolidateDuplicates: true,
-      isError: true,
-      now: now ?? clock.now
+      dismissible: true,
+      isError: true
     )
-    enqueueToast(toast, now: now)
-    return toast.id
+    return setOperation(toast, operationID: resolvedOpID, now: now)
   }
 
-  /// Presents a persistent progress toast and returns a handle to morph it in place as the operation progresses and completes.
+  /// Presents an operation-scoped progress toast and returns a handle to morph it in place.
   func progress(
+    id operationID: String? = nil,
     _ title: String,
     description: String? = nil,
     cancel: (@MainActor () -> Void)? = nil,
     now: ContinuousClock.Instant? = nil
   ) -> ToastHandle {
+    let resolvedOpID = operationID ?? "progress.\(UUID().uuidString)"
     let action = cancel.map {
       FeedbackAction(id: "cancel", title: "Cancel", role: .cancel, handler: $0)
     }
     let toast = ToastModel(
-      dedupeKey: "progress.\(UUID().uuidString)",
+      operationID: resolvedOpID,
+      dedupeKey: "progress.\(resolvedOpID)",
       severity: .info,
-      priority: .important,
       lifetime: .persistent,
       symbol: "arrow.triangle.2.circlepath",
       title: title,
       description: description,
       progress: .indeterminate,
       action: action,
-      dismissible: cancel == nil,
-      now: now ?? clock.now
+      dismissible: false
     )
-    enqueueToast(toast, now: now)
-    return ToastHandle(id: toast.id, center: self)
+    let id = setOperation(toast, operationID: resolvedOpID, now: now)
+    return ToastHandle(id: id, operationID: resolvedOpID, center: self)
   }
 
   // MARK: - Semantic Event Pipeline
 
   /// Emits a domain-level semantic event into the feedback pipeline.
   func post(_ event: FeedbackEvent, now: ContinuousClock.Instant? = nil) {
+    if let target = activeWindowCenter, target !== self {
+      target.post(event, now: now)
+      return
+    }
     switch event {
     case .notificationsAllowed(let feature):
       clearNotice(for: feature)
@@ -252,13 +266,15 @@ struct ToastInteractionReasons: OptionSet, Sendable {
       if let existing = progressHandles[id] {
         existing.update(title: title)
       } else {
-        progressHandles[id] = progress(title, now: now)
+        progressHandles[id] = progress(id: id, title, now: now)
       }
       return
 
     case .progressFinished(let id):
       if let handle = progressHandles.removeValue(forKey: id) {
         handle.dismiss()
+      } else {
+        clearOperation(id: id)
       }
       return
 
@@ -272,6 +288,10 @@ struct ToastInteractionReasons: OptionSet, Sendable {
 
   /// Presents a pre-resolved feedback item according to its presentation mechanism.
   func present(_ item: FeedbackItem, now: ContinuousClock.Instant? = nil) {
+    if let target = activeWindowCenter, target !== self {
+      target.present(item, now: now)
+      return
+    }
     switch item.presentation {
     case .none, .statusIndicator, .nativeAlert, .progress:
       return
@@ -284,9 +304,14 @@ struct ToastInteractionReasons: OptionSet, Sendable {
         announce(item.announcement)
       }
 
-    case .actionableError, .toast:
-      let toast = ToastModel(from: item, now: now ?? clock.now)
-      enqueueToast(toast, now: now)
+    case .actionableError:
+      let toast = ToastModel(from: item)
+      let opID = item.operationID ?? item.dedupeKey
+      _ = setOperation(toast, operationID: opID, now: now)
+
+    case .toast:
+      let toast = ToastModel(from: item)
+      setTransient(toast, now: now)
     }
   }
 
@@ -300,65 +325,67 @@ struct ToastInteractionReasons: OptionSet, Sendable {
     notices.removeValue(forKey: feature)
   }
 
-  // MARK: - Stack Actions & Dismissal
+  // MARK: - Dismissal & Operation Ownership
 
-  /// Dismisses a specific toast (or the front-most toast if `id` is nil).
-  /// Dismissing a toast never cancels an operation or resolves its underlying error.
-  func dismissToast(id: UUID? = nil, now: ContinuousClock.Instant? = nil) {
-    let targetID = id ?? visibleToasts.first?.id
-    guard let targetID else { return }
-    let current = now ?? clock.now
-    lifetime.cancel(id: targetID)
-    let result = queue.dismiss(
-      id: targetID,
-      now: current,
-      isInteracting: interactionReasons.defersInsertion
-    )
-    syncPublishedState()
-    for promoted in result.promoted {
-      lifetime.start(id: promoted.id, lifetime: promoted.lifetime, now: current)
-    }
-    if result.removed?.isError == true {
-      onErrorDismissed?()
-    }
-    if visibleToasts.count <= 1 && isExpanded {
-      isExpanded = false
+  /// Dismisses a specific toast (or the active transient toast if `id` is nil).
+  /// Dismissing an error presentation never implies its underlying failure was resolved
+  /// and never clears unrelated operation errors.
+  func dismissToast(id: UUID? = nil) {
+    if let targetID = id {
+      if transient?.id == targetID {
+        lifetime.cancel(id: targetID)
+        transient = nil
+        return
+      }
+      if let opID = operationOrder.first(where: { operations[$0]?.id == targetID }) {
+        clearOperation(id: opID)
+      }
+    } else if let current = transient {
+      lifetime.cancel(id: current.id)
+      transient = nil
     }
   }
 
-  /// Dismisses every toast in the visible stack and pending queue.
+  /// Clears a specific operation-scoped progress or error by its operation ID.
+  func clearOperation(id operationID: String) {
+    if let target = activeWindowCenter, target !== self {
+      target.clearOperation(id: operationID)
+    }
+    guard let removed = operations.removeValue(forKey: operationID) else { return }
+    operationOrder.removeAll { $0 == operationID }
+    progressHandles.removeValue(forKey: operationID)
+    lifetime.cancel(id: removed.id)
+  }
+
+  /// Dismisses the transient toast and all active operation toasts.
   func dismissAllToasts() {
-    let hadError = visibleToasts.contains(where: \.isError)
     lifetime.cancelAll()
-    _ = queue.dismissAll()
+    transient = nil
+    deferredTransient = nil
+    operations.removeAll()
+    operationOrder.removeAll()
     progressHandles.removeAll()
-    syncPublishedState()
-    if isExpanded {
-      isExpanded = false
+  }
+
+  /// Invalidates any active or deferred transient undo toast whose receipt is no longer
+  /// at the top of the undo stack.
+  func invalidateUndo(unlessTopOperationID topID: UUID?) {
+    if let target = activeWindowCenter, target !== self {
+      target.invalidateUndo(unlessTopOperationID: topID)
     }
-    if hadError {
-      onErrorDismissed?()
+    if let receipt = transient?.undoReceipt, receipt.operationID != topID {
+      if let id = transient?.id {
+        lifetime.cancel(id: id)
+      }
+      transient = nil
+    }
+    if let receipt = deferredTransient?.undoReceipt, receipt.operationID != topID {
+      deferredTransient = nil
     }
   }
 
-  /// Clears active error toasts (e.g. when the underlying error state resolves).
-  func clearError(now: ContinuousClock.Instant? = nil) {
-    let current = now ?? clock.now
-    let result = queue.removeErrors(
-      now: current,
-      isInteracting: interactionReasons.defersInsertion
-    )
-    for id in result.removedIDs {
-      lifetime.cancel(id: id)
-    }
-    syncPublishedState()
-    for promoted in result.promoted {
-      lifetime.start(id: promoted.id, lifetime: promoted.lifetime, now: current)
-    }
-  }
-
-  /// Executes the action associated with an exact toast.
-  /// Transient non-progress toasts dismiss automatically when their action is invoked.
+  /// Executes the action associated with a toast.
+  /// Transient non-progress, non-error toasts dismiss automatically when their action is invoked.
   func performAction(_ action: FeedbackAction, for toast: ToastModel) {
     if !toast.isError && toast.progress == nil {
       dismissToast(id: toast.id)
@@ -366,37 +393,41 @@ struct ToastInteractionReasons: OptionSet, Sendable {
     action.handler()
   }
 
-  // MARK: - In-Place Morphing
+  // MARK: - In-Place Operation Morphing
 
-  func morphToast(
-    id: UUID,
+  func morphOperation(
+    id operationID: String,
     announceChange: Bool = false,
     restartTimer: Bool = false,
     now: ContinuousClock.Instant? = nil,
     _ mutate: (inout ToastModel) -> Void
   ) {
+    guard var existing = operations[operationID] else { return }
     let current = now ?? clock.now
-    guard let result = queue.update(id: id, now: current, mutate) else { return }
-    syncPublishedState()
-    if result.isVisible && restartTimer {
-      lifetime.start(id: result.toast.id, lifetime: result.toast.lifetime, now: current)
+    mutate(&existing)
+    operations[operationID] = existing
+    if restartTimer {
+      lifetime.start(id: existing.id, lifetime: existing.lifetime, now: current)
+    } else if existing.lifetime.duration == nil {
+      lifetime.cancel(id: existing.id)
     }
     if announceChange {
-      announce(result.toast.announcement)
+      announce(existing.announcement)
     }
   }
 
   // MARK: - Interaction & Lifecycle State
 
-  /// Updates a specific interaction reason (hover, expand, focus, drag, windowInactive).
-  /// Pauses all visible timers while any reason is active, and flushes deferred insertions once interaction ends.
+  /// Updates a specific interaction reason (hovered, focused, windowInactive).
+  /// Pauses expiration timers while any reason is active, and applies any deferred
+  /// transient replacement once hover/focus ends so action targets never jump.
   func setInteraction(
     _ reason: ToastInteractionReasons,
     active: Bool,
     now: ContinuousClock.Instant? = nil
   ) {
     let current = now ?? clock.now
-    let wasDeferring = interactionReasons.defersInsertion
+    let wasDeferring = interactionReasons.defersReplacement
 
     if active {
       interactionReasons.insert(reason)
@@ -406,16 +437,9 @@ struct ToastInteractionReasons: OptionSet, Sendable {
 
     lifetime.setPaused(interactionReasons.pausesTimers, now: current)
 
-    // When active user interaction ends, flush any deferred toasts into the visible stack.
-    if wasDeferring && !interactionReasons.defersInsertion {
-      let flushed = queue.flushDeferred(now: current)
-      syncPublishedState()
-      for id in flushed.demoted {
-        lifetime.cancel(id: id)
-      }
-      for toast in flushed.becameVisible {
-        lifetime.start(id: toast.id, lifetime: toast.lifetime, now: current)
-      }
+    if wasDeferring && !interactionReasons.defersReplacement, let pending = deferredTransient {
+      deferredTransient = nil
+      installTransient(pending, now: current)
     }
   }
 
@@ -430,49 +454,72 @@ struct ToastInteractionReasons: OptionSet, Sendable {
 
   // MARK: - Private Helpers
 
-  private func enqueueToast(_ toast: ToastModel, now: ContinuousClock.Instant?) {
+  private func setTransient(_ incoming: ToastModel, now: ContinuousClock.Instant?) {
     let current = now ?? clock.now
-    let result = queue.enqueue(
-      toast,
-      now: current,
-      isInteracting: interactionReasons.defersInsertion
-    )
-    syncPublishedState()
+    if interactionReasons.defersReplacement && transient != nil {
+      // Keep the current toast stationary while hovered/focused; latest transient wins on exit.
+      deferredTransient = incoming
+      return
+    }
+    deferredTransient = nil
+    installTransient(incoming, now: current)
+  }
 
-    for demotedID in result.demotedFromVisible {
-      lifetime.cancel(id: demotedID)
+  private func installTransient(_ incoming: ToastModel, now: ContinuousClock.Instant) {
+    if let existing = transient {
+      lifetime.cancel(id: existing.id)
     }
-    for becameVisible in result.becameVisible {
-      lifetime.start(id: becameVisible.id, lifetime: becameVisible.lifetime, now: current)
-    }
-    if let updated = result.updatedInPlace, visibleToasts.contains(where: { $0.id == updated.id }) {
-      // Refresh timer on aggregated/consolidated visible toast so user has time to read & Undo.
+    transient = incoming
+    lifetime.start(id: incoming.id, lifetime: incoming.lifetime, now: now)
+    announce(incoming.announcement)
+  }
+
+  @discardableResult
+  private func setOperation(
+    _ incoming: ToastModel,
+    operationID: String,
+    now: ContinuousClock.Instant?
+  ) -> UUID {
+    let current = now ?? clock.now
+    if var existing = operations[operationID] {
+      if existing.isError && incoming.isError
+        && existing.title == incoming.title && existing.description == incoming.description
+      {
+        existing.duplicateCount += 1
+        if let action = incoming.action {
+          existing.action = action
+        }
+        operations[operationID] = existing
+        return existing.id
+      }
+      lifetime.cancel(id: existing.id)
+      var updated = incoming
+      updated.operationID = operationID
+      operations[operationID] = updated
       lifetime.start(id: updated.id, lifetime: updated.lifetime, now: current)
+      announce(updated.announcement)
+      return updated.id
     }
-    if let toAnnounce = result.shouldAnnounce {
-      announce(toAnnounce.announcement)
-    }
+
+    var inserted = incoming
+    inserted.operationID = operationID
+    operations[operationID] = inserted
+    operationOrder.append(operationID)
+    lifetime.start(id: inserted.id, lifetime: inserted.lifetime, now: current)
+    announce(inserted.announcement)
+    return inserted.id
   }
 
   private func handleExpiration(id: UUID) {
-    let current = clock.now
-    let result = queue.dismiss(
-      id: id,
-      now: current,
-      isInteracting: interactionReasons.defersInsertion
-    )
-    syncPublishedState()
-    for promoted in result.promoted {
-      lifetime.start(id: promoted.id, lifetime: promoted.lifetime, now: current)
+    if transient?.id == id {
+      transient = nil
+      return
     }
-    if visibleToasts.count <= 1 && isExpanded {
-      isExpanded = false
+    if let opID = operationOrder.first(where: { operations[$0]?.id == id }) {
+      operations.removeValue(forKey: opID)
+      operationOrder.removeAll { $0 == opID }
+      progressHandles.removeValue(forKey: opID)
     }
-  }
-
-  private func syncPublishedState() {
-    visibleToasts = queue.visible
-    pendingToastCount = queue.pendingCount
   }
 
   private func announce(_ text: String) {

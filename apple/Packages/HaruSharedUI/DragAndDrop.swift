@@ -6,12 +6,17 @@ import UniformTypeIdentifiers
 enum DragDropTuning {
   static let activationDistance: CGFloat = 4
   static let pickupDuration: Double = 0.12
+  static let displacementSpringResponse: Double = 0.18
+  static let displacementSpringDamping: Double = 0.92
   static let displacementSpring: Animation = .spring(response: 0.18, dampingFraction: 0.92)
+  static let insertionHysteresis: CGFloat = 5
   static let settlementSpring: Animation = .spring(response: 0.20, dampingFraction: 0.90)
   static let previewOpacity: Double = 0.95
   static let previewCornerRadius: CGFloat = 7
   static let indentStep: CGFloat = 20
-  static let nestingHysteresis: CGFloat = 10
+  /// Deliberate horizontal travel from the original grab point before a task nests.
+  static let nestingDistance: CGFloat = 24
+  static let nestingHysteresis: CGFloat = 8
   static let collapsedParentExpandDelay: Double = 0.55
   static let sidebarSpringLoadDelay: Double = 0.60
   static let autoscrollBand: CGFloat = 40
@@ -26,11 +31,59 @@ enum DropEdge: Equatable, Sendable {
   case after
 }
 
+/// Identifies the one surface that owns a hover/insertion projection. The same
+/// task, section or column id can exist in several split panes; dropping and
+/// placeholder presentation are only valid for the pane under the pointer.
+struct DropPresentationID: Hashable, Sendable {
+  let windowID: Int
+  let paneID: ObjectIdentifier?
+  let surface: String
+
+  init(windowID: Int = 0, paneID: ObjectIdentifier? = nil, surface: String) {
+    self.windowID = windowID
+    self.paneID = paneID
+    self.surface = surface
+  }
+}
+
+/// One authoritative drop position shared by hover presentation and commit.
+/// List containers use a section identifier; board containers use a column
+/// identifier. `beforeID` and `afterID` name the neighboring tasks in the
+/// destination order, while `parentID`/`depth` describe hierarchy in lists.
+struct TaskDropDestination: Equatable, Sendable {
+  let containerID: String
+  let parentID: String?
+  let beforeID: UUID?
+  let afterID: UUID?
+  let depth: Int
+
+  var anchorID: UUID? { beforeID ?? afterID }
+  var insertAfter: Bool { beforeID == nil && afterID != nil }
+
+  func replacing(parentID: String?, depth: Int) -> TaskDropDestination {
+    TaskDropDestination(containerID: containerID, parentID: parentID,
+      beforeID: beforeID, afterID: afterID, depth: depth)
+  }
+}
+
+enum DragPhase: Equatable, Sendable {
+  case idle
+  case lifting
+  case dragging
+  case settling
+  case cancelling
+}
+
+enum TaskDragSourceKind: Equatable, Sendable {
+  case listRow
+  case boardCard
+  case other
+}
+
 enum DropProposal: Equatable, Sendable {
   case none
-  case insertionGap(targetID: String, edge: DropEdge, indentLevel: Int, parentID: String?)
+  case taskDestination(TaskDropDestination)
   case containerHighlight(targetID: String)
-  case cardPlaceholder(columnID: String, beforeCardID: String?)
   case timeBlockPreview(day: Date, start: Date, durationMinutes: Int, hasConflict: Bool)
   case invalid
 }
@@ -95,6 +148,25 @@ final class DragSessionCoordinator: ObservableObject {
   @Published private(set) var activeListID: String?
   @Published private(set) var activeEventPayload: String?
   @Published private(set) var proposal: DropProposal = .none
+  /// The presentation that owns `proposal`. Nil for unscoped legacy callers.
+  private(set) var proposalScope: DropPresentationID?
+  @Published private(set) var phase: DragPhase = .idle
+  /// Monotonic drag-session token. Delayed native/storage callbacks carry the
+  /// token they started with and may not clear a newer session's state.
+  private(set) var session: UInt64 = 0
+  /// Emitted after the drag state has been stored. `@Published` itself emits
+  /// during `willSet`, before readers would see the new proposal or active IDs.
+  @Published private(set) var stateRevision: UInt64 = 0
+
+  /// Measured presentation geometry captured when the source begins a drag.
+  /// Destinations use it for placeholder size and relative nesting decisions.
+  private(set) var draggedItemHeight: CGFloat?
+  private(set) var draggedItemWidth: CGFloat?
+  private(set) var dragSourceKind: TaskDragSourceKind = .other
+  private(set) var dragHorizontalDelta: CGFloat = 0
+  var dragStartWindowX: CGFloat?
+  private(set) var dragGrabOffset: CGPoint?
+  private(set) var dragSourceSize: CGSize?
 
   /// Last horizontal indent resolved for a given row target, used for nesting hysteresis.
   var lastIndentTargetID: String?
@@ -106,63 +178,172 @@ final class DragSessionCoordinator: ObservableObject {
     !activeTaskIDs.isEmpty || activeListID != nil || activeEventPayload != nil
   }
 
-  func beginTaskDrag(ids: [UUID]) {
+  func beginTaskDrag(ids: [UUID], itemHeight: CGFloat? = nil, itemWidth: CGFloat? = nil,
+    sourceKind: TaskDragSourceKind = .other) {
     #if os(macOS)
       WindowPointerRouter.dragBegan()
     #endif
+    session &+= 1
     activeTaskIDs = ids
     activeListID = nil
     activeEventPayload = nil
     proposal = .none
+    proposalScope = nil
     lastIndentTargetID = nil
     lastResolvedIndent = nil
+    draggedItemHeight = itemHeight
+    draggedItemWidth = itemWidth
+    dragSourceKind = sourceKind
+    dragHorizontalDelta = 0
+    dragStartWindowX = nil
+    dragGrabOffset = nil
+    dragSourceSize = nil
+    phase = .lifting
+    stateRevision &+= 1
+  }
+
+  #if os(macOS)
+    /// Called after `beginTaskDrag` from the native controller with the exact
+    /// press location and source view size.
+    func captureDragSource(view: NSView, downEvent: NSEvent) {
+      let point = downEvent.locationInWindow
+      dragStartWindowX = point.x
+      dragGrabOffset = view.convert(point, from: nil)
+      dragSourceSize = view.bounds.size
+      if draggedItemWidth == nil, view.bounds.width > 0 {
+        draggedItemWidth = view.bounds.width
+      }
+      if draggedItemHeight == nil, view.bounds.height > 0 {
+        draggedItemHeight = view.bounds.height
+      }
+      dragHorizontalDelta = 0
+    }
+
+    /// Updates horizontal displacement for nesting. AppKit window coordinates
+    /// always increase to the right, independent of the row's layout direction.
+    func updatePointer(windowX: CGFloat) {
+      if let start = dragStartWindowX {
+        dragHorizontalDelta = windowX - start
+      }
+    }
+  #endif
+
+  func beginDragging() {
+    if phase == .lifting { phase = .dragging }
+  }
+
+  func beginSettlement() {
+    if phase == .dragging || phase == .lifting { phase = .settling }
+  }
+
+  /// Board destinations belong to columns; list destinations belong to sections.
+  func boardDestination(for containerID: String) -> TaskDropDestination? {
+    guard proposalScope == nil,
+      case .taskDestination(let destination) = proposal,
+      destination.containerID == containerID else { return nil }
+    return destination
+  }
+
+  func boardDestination(for containerID: String, in scope: DropPresentationID) -> TaskDropDestination? {
+    guard proposalScope == scope,
+      case .taskDestination(let destination) = proposal,
+      destination.containerID == containerID else { return nil }
+    return destination
+  }
+
+  /// Proposal visible only to its owning surface. Other panes keep showing
+  /// their stable data until the targeted pane commits its optimistic change.
+  func proposal(for scope: DropPresentationID) -> DropProposal {
+    proposalScope == scope ? proposal : .none
   }
 
   func beginListDrag(id: String) {
     #if os(macOS)
       WindowPointerRouter.dragBegan()
     #endif
+    session &+= 1
     activeTaskIDs = []
     activeListID = id
     activeEventPayload = nil
     proposal = .none
+    proposalScope = nil
+    stateRevision &+= 1
   }
 
   func beginEventDrag(payload: String) {
     #if os(macOS)
       WindowPointerRouter.dragBegan()
     #endif
+    session &+= 1
     activeTaskIDs = []
     activeListID = nil
     activeEventPayload = payload
     proposal = .none
+    proposalScope = nil
+    stateRevision &+= 1
   }
 
+  /// Unscoped legacy entry point. Prefer `updateProposal(_:from:)`.
   func updateProposal(_ next: DropProposal) {
-    if proposal != next {
+    if proposal != next || proposalScope != nil {
       proposal = next
+      proposalScope = nil
+      stateRevision &+= 1
     }
   }
 
+  func updateProposal(_ next: DropProposal, from scope: DropPresentationID) {
+    let target: DropPresentationID? = next == .none ? nil : scope
+    if proposal != next || proposalScope != target {
+      proposal = next
+      proposalScope = target
+      stateRevision &+= 1
+    }
+  }
+
+  /// Unscoped legacy entry point. Only clears an unscoped proposal so a stale
+  /// exit from one pane can never erase the targeted pane's projection.
   func clearProposalIfMatching(_ predicate: (DropProposal) -> Bool) {
-    if predicate(proposal) {
+    if proposalScope == nil, predicate(proposal) {
       proposal = .none
+      stateRevision &+= 1
     }
   }
 
-  func endDrag(committed: Bool) {
+  func clearProposalIfMatching(from scope: DropPresentationID, _ predicate: (DropProposal) -> Bool) {
+    if proposalScope == scope, predicate(proposal) {
+      proposal = .none
+      proposalScope = nil
+      stateRevision &+= 1
+    }
+  }
+
+  func endDrag(committed: Bool, session expected: UInt64? = nil) {
+    if let expected, expected != session { return }
+    session &+= 1
     localPayload = nil
     #if TASKS
       taskSnapshot = nil
     #endif
     springLoader.finish(committed: committed)
-    guard isDragging || proposal != .none else { return }
+    guard isDragging || proposal != .none || proposalScope != nil || phase != .idle
+      || draggedItemHeight != nil else { return }
     if !activeTaskIDs.isEmpty { activeTaskIDs = [] }
     if activeListID != nil { activeListID = nil }
     if activeEventPayload != nil { activeEventPayload = nil }
     if proposal != .none { proposal = .none }
+    proposalScope = nil
     lastIndentTargetID = nil
     lastResolvedIndent = nil
+    phase = .idle
+    draggedItemHeight = nil
+    draggedItemWidth = nil
+    dragSourceKind = .other
+    dragHorizontalDelta = 0
+    dragStartWindowX = nil
+    dragGrabOffset = nil
+    dragSourceSize = nil
+    stateRevision &+= 1
   }
 
   func cancelDrag() {
@@ -185,23 +366,19 @@ struct DropInsertionGapView: View {
 
   var body: some View {
     let leading = leadingBase + CGFloat(max(0, indentLevel)) * DragDropTuning.indentStep
-    HStack(spacing: 0) {
-      RoundedRectangle(cornerRadius: 1.5)
-        .fill(tint)
-        .frame(width: 2.5, height: max(14, height - 10))
-      RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
-        .fill(tint.opacity(isNestedChild ? 0.11 : 0.075))
-        .overlay(
+    RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
+      .fill(tint.opacity(isNestedChild ? 0.11 : 0.075))
+      .overlay {
+        if isNestedChild {
           RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
-            .stroke(tint.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: isNestedChild ? [3, 2] : []))
-        )
-        .padding(.leading, 4)
-    }
-    .frame(height: height)
-    .padding(.leading, leading)
-    .padding(.trailing, 16)
-    .allowsHitTesting(false)
-    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98, anchor: .center)))
+            .stroke(tint.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+        }
+      }
+      .frame(height: height)
+      .padding(.leading, leading)
+      .padding(.trailing, 16)
+      .allowsHitTesting(false)
+      .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98, anchor: .center)))
   }
 }
 
@@ -297,20 +474,32 @@ struct SpatialStringDropDelegate: DropDelegate {
       var isEnabled: () -> Bool
       var payload: () -> String
       var preview: @MainActor () -> NSImage
+      /// Optional real row/card view used for pointer-relative pickup geometry
+      /// when the preview is larger than the hit-test anchor (for example a
+      /// matrix label whose preview is the whole row).
+      var sourceView: (() -> NSView?)?
       var onBegin: () -> Void
       var onEnd: (Bool) -> Void
 
       convenience init(view: NSView, direct: Bool = false, isEnabled: @escaping () -> Bool,
         payload: @escaping () -> String, preview: @escaping () -> AnyView,
+        sourceView: (() -> NSView?)? = nil,
         onBegin: @escaping () -> Void, onEnd: @escaping (Bool) -> Void) {
         self.init(view: view, direct: direct, isEnabled: isEnabled, payload: payload,
           nativePreview: { [weak view] in
             let scale = view?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-            let renderer = ImageRenderer(content: preview())
-            renderer.scale = scale
-            guard let cg = renderer.cgImage else { return NSImage(size: NSSize(width: 220, height: 36)) }
-            return NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale))
-          }, onBegin: onBegin, onEnd: onEnd)
+            var image = NSImage(size: NSSize(width: 220, height: 36))
+            let appearance = view?.effectiveAppearance ?? NSApp.effectiveAppearance
+            appearance.performAsCurrentDrawingAppearance {
+              let renderer = ImageRenderer(content: preview())
+              renderer.scale = scale
+              if let cg = renderer.cgImage {
+                image = NSImage(cgImage: cg,
+                  size: NSSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale))
+              }
+            }
+            return image
+          }, sourceView: sourceView, onBegin: onBegin, onEnd: onEnd)
       }
 
       init(
@@ -319,6 +508,7 @@ struct SpatialStringDropDelegate: DropDelegate {
         isEnabled: @escaping () -> Bool,
         payload: @escaping () -> String,
         nativePreview: @escaping @MainActor () -> NSImage,
+        sourceView: (() -> NSView?)? = nil,
         onBegin: @escaping () -> Void,
         onEnd: @escaping (Bool) -> Void
       ) {
@@ -327,6 +517,7 @@ struct SpatialStringDropDelegate: DropDelegate {
         self.isEnabled = isEnabled
         self.payload = payload
         self.preview = nativePreview
+        self.sourceView = sourceView
         self.onBegin = onBegin
         self.onEnd = onEnd
       }
@@ -337,6 +528,7 @@ struct SpatialStringDropDelegate: DropDelegate {
     private var pendingDownEvent: NSEvent?
     private var pendingEntry: Entry?
     private var activeEndCallback: ((Bool) -> Void)?
+    private var activeSession: UInt64 = 0
     private var sessionActive = false
 
     private override init() {
@@ -412,6 +604,7 @@ struct SpatialStringDropDelegate: DropDelegate {
           text: text,
           preview: entry.preview(),
           anchorView: anchorView,
+          sourceView: entry.sourceView?() ?? anchorView,
           downEvent: down,
           currentEvent: event,
           onBegin: entry.onBegin,
@@ -461,6 +654,7 @@ struct SpatialStringDropDelegate: DropDelegate {
       text: String,
       preview: NSImage,
       anchorView: NSView,
+      sourceView: NSView,
       downEvent: NSEvent,
       currentEvent: NSEvent,
       onBegin: () -> Void,
@@ -474,21 +668,43 @@ struct SpatialStringDropDelegate: DropDelegate {
 
       let draggingItem = NSDraggingItem(pasteboardWriter: pasteboardItem)
       let cursorInView = anchorView.convert(currentEvent.locationInWindow, from: nil)
-      // Anchor preview directly at the pointer with the leading icon/title right beside the cursor.
-      // Accounts for the 10pt shadow padding around the rendered card.
-      let anchorX = min(34, imageSize.width * 0.35)
-      let frame = NSRect(
-        x: cursorInView.x - anchorX,
-        y: cursorInView.y - imageSize.height * 0.5,
-        width: imageSize.width,
-        height: imageSize.height
-      )
-      draggingItem.setDraggingFrame(frame, contents: nsImage)
 
       sessionActive = true
       activeEndCallback = onEnd
       onBegin()
-      DragSessionCoordinator.shared.localPayload = text
+      let coordinator = DragSessionCoordinator.shared
+      activeSession = coordinator.session
+      coordinator.captureDragSource(view: sourceView, downEvent: downEvent)
+      coordinator.localPayload = text
+      coordinator.beginDragging()
+      // Preserve the part of the object under the pointer instead of
+      // recentering it. This keeps the lift from reading as a new object.
+      let sourceSize = coordinator.dragSourceSize ?? anchorView.bounds.size
+      let grab = coordinator.dragGrabOffset
+      let horizontalPad = (imageSize.width - sourceSize.width) / 2
+      let verticalPad = (imageSize.height - sourceSize.height) / 2
+      let anchorX: CGFloat
+      let anchorY: CGFloat
+      if let grab, sourceSize.width > 1, sourceSize.height > 1,
+        abs(horizontalPad - verticalPad) <= 0.75, horizontalPad >= 0, horizontalPad <= 40 {
+        // Snapshot previews are the real source plus a symmetric shadow
+        // gutter. Keep the grabbed point exactly under the pointer.
+        anchorX = min(max(grab.x + horizontalPad, 0), imageSize.width)
+        anchorY = min(max(grab.y + verticalPad, 0), imageSize.height)
+      } else if let grab, sourceSize.width > 1, sourceSize.height > 1 {
+        anchorX = min(max(imageSize.width * (grab.x / sourceSize.width), 0), imageSize.width)
+        anchorY = min(max(imageSize.height * (grab.y / sourceSize.height), 0), imageSize.height)
+      } else {
+        anchorX = min(34, imageSize.width * 0.35)
+        anchorY = imageSize.height * 0.5
+      }
+      let frame = NSRect(
+        x: cursorInView.x - anchorX,
+        y: cursorInView.y - anchorY,
+        width: imageSize.width,
+        height: imageSize.height
+      )
+      draggingItem.setDraggingFrame(frame, contents: nsImage)
 
       let session = anchorView.beginDraggingSession(
         with: [draggingItem],
@@ -512,11 +728,24 @@ struct SpatialStringDropDelegate: DropDelegate {
     ) {
       Task { @MainActor in
         self.sessionActive = false
-        DragSessionCoordinator.shared.localPayload = nil
+        let coordinator = DragSessionCoordinator.shared
         let cb = self.activeEndCallback
         self.activeEndCallback = nil
+        // A newer drag may have begun while AppKit was finishing this one.
+        guard coordinator.session == self.activeSession else { return }
+        coordinator.localPayload = nil
         cb?(operation != [])
       }
+    }
+  }
+
+  @MainActor
+  func settleDraggingItems(_ sender: NSDraggingInfo, for view: NSView, toScreen rect: NSRect) {
+    sender.animatesToDestination = true
+    sender.enumerateDraggingItems(
+      options: [], for: view, classes: [NSPasteboardItem.self], searchOptions: [:]
+    ) { item, index, _ in
+      item.draggingFrame = rect.offsetBy(dx: CGFloat(index) * 6, dy: CGFloat(index) * 6)
     }
   }
 
@@ -609,10 +838,17 @@ extension View {
   // Keep the target mounted while UIKit loads a board drop's provider.
   // Clear its preview in the same update as the reorder.
   func haruSpatialStringDrop(_ action: @escaping ([String], CGPoint) -> Bool,
-    isTargeted: @escaping (Bool) -> Void) -> some View {
+    isTargeted: @escaping (Bool) -> Void,
+    validate: (() -> Bool)? = nil) -> some View {
     onDrop(of: [.plainText, .utf8PlainText, .text, .url], delegate: SpatialStringDropDelegate(
       onEntered: { _ in isTargeted(true) },
-      onUpdated: { _ in DragSessionCoordinator.shared.localPayload == nil ? .copy : .move },
+      onUpdated: { _ in
+        if let validate, !validate() {
+          isTargeted(false)
+          return .forbidden
+        }
+        return DragSessionCoordinator.shared.localPayload == nil ? .copy : .move
+      },
       onExited: { isTargeted(false) },
       onPerform: { values, point in
         isTargeted(false)

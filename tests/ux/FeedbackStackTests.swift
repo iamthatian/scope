@@ -21,15 +21,17 @@ private func check(
 @MainActor
 struct FeedbackStackTests {
   static func main() {
-    testVisibleStackCapAndPendingPromotion()
-    testPriorityPreventsErrorEviction()
-    testStaleRoutinePendingExpiration()
-    testRapidTaskCompletionAggregationAndCombinedUndo()
-    testDuplicateErrorConsolidation()
+    testSilentRoutineAndNotificationDenialPolicy()
+    testSingleTransientReplacementNoStaleReplay()
+    testExplicitBulkOperationSummary()
+    testUndoReceiptIdentityAndInvalidation()
+    testIndependentOperationErrorOwnership()
+    testDuplicateOperationErrorConsolidation()
     testInPlaceProgressMorphingPreservesIdentity()
-    testDeferredInsertionDuringInteraction()
-    testTimersStartOnlyWhenVisibleAndPauseOnInteraction()
-    testSilenceAndNotificationDenialPolicy()
+    testStableActionTargetsDuringInteraction()
+    testTimersPauseOnInteractionAndWindowInactive()
+    testHonestErrorSanitization()
+    testMultiWindowRouting()
     print("PASS FeedbackStackTests")
   }
 
@@ -39,200 +41,8 @@ struct FeedbackStackTests {
     return center
   }
 
-  // 1. Maximum 3 visible cards, newest at front (index 0), 4th enters pending and promotes on dismiss.
-  static func testVisibleStackCapAndPendingPromotion() {
-    let center = makeCenter()
-    let t0 = ContinuousClock.now
-
-    let id1 = center.info("First", now: t0)
-    let id2 = center.info("Second", now: t0.advanced(by: .milliseconds(100)))
-    let id3 = center.info("Third", now: t0.advanced(by: .milliseconds(200)))
-    let id4 = center.info("Fourth", now: t0.advanced(by: .milliseconds(300)))
-
-    check(center.visibleToasts.count == 3, "Visible stack must cap at 3 cards")
-    check(center.visibleToasts.map(\.id) == [id3, id2, id1], "Newest toast must be at front (index 0)")
-    check(center.pendingToastCount == 1, "Fourth toast must wait in pending queue")
-    check(!center.hasActiveTimer(for: id4), "Pending toast timer must NOT start until visible")
-
-    center.dismissToast(id: id3, now: t0.advanced(by: .milliseconds(400)))
-    check(center.visibleToasts.count == 3, "Dismissing one card promotes next pending card")
-    check(center.visibleToasts[0].id == id4, "Promoted toast enters front of stack")
-    check(center.pendingToastCount == 0, "Pending queue is now empty")
-    check(center.hasActiveTimer(for: id4), "Timer starts once promoted toast becomes visible")
-  }
-
-  // 2. Important/critical errors are never evicted by routine messages and surface ahead of routine cards.
-  static func testPriorityPreventsErrorEviction() {
-    let center = makeCenter()
-    let t0 = ContinuousClock.now
-
-    let _ = center.info("Copied 1", now: t0)
-    let _ = center.info("Copied 2", now: t0.advanced(by: .milliseconds(50)))
-    let _ = center.info("Copied 3", now: t0.advanced(by: .milliseconds(100)))
-
-    let errID = center.error(
-      "Couldn't upload attachment",
-      description: "Your file is still available locally.",
-      now: t0.advanced(by: .milliseconds(150))
-    )
-
-    check(center.visibleToasts.count == 3, "Stack stays capped at 3")
-    check(center.visibleToasts[0].id == errID, "Critical error surfaces at front over routine toasts")
-    check(center.pendingToastCount == 1, "Demoted routine toast moves to pending queue")
-
-    // Flood with routine successes; the error must remain visible.
-    for i in 0..<20 {
-      _ = center.info("Routine \(i)", now: t0.advanced(by: .milliseconds(200 + i * 10)))
-    }
-    check(
-      center.visibleToasts.contains(where: { $0.id == errID }),
-      "Critical error must never be evicted by routine messages"
-    )
-    check(center.pendingToastCount <= ToastQueue.defaultMaxPending, "Pending queue stays bounded")
-  }
-
-  // 3. Routine messages in the pending queue expire when stale.
-  static func testStaleRoutinePendingExpiration() {
-    let center = makeCenter()
-    let t0 = ContinuousClock.now
-
-    let _ = center.error("Error 1", now: t0)
-    let _ = center.error("Error 2", now: t0.advanced(by: .milliseconds(10)))
-    let err3 = center.error("Error 3", now: t0.advanced(by: .milliseconds(20)))
-    let _ = center.info("Stale link copied", now: t0.advanced(by: .milliseconds(30)))
-
-    check(center.pendingToastCount == 1, "Routine toast queued behind 3 errors")
-
-    // Advance beyond staleRoutineAge (15s) and dismiss an error.
-    center.dismissToast(id: err3, now: t0.advanced(by: .seconds(20)))
-    check(center.pendingToastCount == 0, "Stale routine message pruned from pending queue")
-    check(center.visibleToasts.count == 2, "Stale routine message not promoted after expiration")
-  }
-
-  // 4. Compatible operations within 800 ms aggregate into one toast with combined LIFO Undo.
-  static func testRapidTaskCompletionAggregationAndCombinedUndo() {
-    let center = makeCenter()
-    let t0 = ContinuousClock.now
-    var undone: [String] = []
-
-    center.post(.taskCompleted(title: "Alpha") { undone.append("Alpha") }, now: t0)
-    let initialID = center.visibleToasts.first?.id
-    check(initialID != nil, "First completion creates toast")
-    check(center.visibleToasts[0].title == "Task completed", "Single completion title")
-    check(center.visibleToasts[0].description == "Alpha", "Single completion subtitle")
-
-    center.post(
-      .taskCompleted(title: "Beta") { undone.append("Beta") },
-      now: t0.advanced(by: .milliseconds(250))
-    )
-    center.post(
-      .taskCompleted(title: "Gamma") { undone.append("Gamma") },
-      now: t0.advanced(by: .milliseconds(500))
-    )
-
-    check(center.visibleToasts.count == 1, "Rapid completions aggregate into a single card")
-    check(center.visibleToasts[0].id == initialID, "Aggregated toast keeps stable identity")
-    check(center.visibleToasts[0].title == "3 tasks completed", "Aggregated title shows count")
-    check(center.visibleToasts[0].description == nil, "Aggregated toast clears single-item subtitle")
-
-    guard let action = center.visibleToasts[0].action else {
-      check(false, "Aggregated toast must retain combined Undo action")
-      return
-    }
-    center.performAction(action, for: center.visibleToasts[0])
-    check(undone == ["Gamma", "Beta", "Alpha"], "Combined Undo unwinds in LIFO order")
-    check(center.visibleToasts.isEmpty, "Transient toast dismisses after Undo")
-  }
-
-  // 5. Ten identical attachment upload failures consolidate into a single error toast.
-  static func testDuplicateErrorConsolidation() {
-    let center = makeCenter()
-    let t0 = ContinuousClock.now
-
-    for i in 0..<10 {
-      center.post(
-        .attachmentUploadFailed(detail: "Your file is still available locally."),
-        now: t0.advanced(by: .milliseconds(i * 50))
-      )
-    }
-
-    check(center.visibleToasts.count == 1, "Duplicate errors consolidate into one toast")
-    check(center.pendingToastCount == 0, "No duplicate errors queued")
-    check(center.visibleToasts[0].duplicateCount == 10, "Tracks exact duplicate count")
-    check(
-      center.visibleToasts[0].displayTitle == "Couldn't upload attachment (10)",
-      "Displays consolidated error count"
-    )
-  }
-
-  // 6. Long-running operations morph a single toast in place without changing its identity.
-  static func testInPlaceProgressMorphingPreservesIdentity() {
-    let center = makeCenter()
-    let t0 = ContinuousClock.now
-
-    let handle = center.progress("Exporting notebook…", now: t0)
-    check(center.visibleToasts.count == 1, "Progress toast visible")
-    check(center.visibleToasts[0].id == handle.id, "Handle matches toast ID")
-    check(center.visibleToasts[0].progress == .indeterminate, "Starts indeterminate")
-    check(!center.hasActiveTimer(for: handle.id), "Progress toast is persistent (no auto-dismiss)")
-
-    handle.update(progress: 0.65)
-    check(center.visibleToasts.count == 1, "Still single toast")
-    check(center.visibleToasts[0].id == handle.id, "Same identity after progress update")
-    check(center.visibleToasts[0].progress == .determinate(0.65), "Updated determinate progress")
-
-    handle.succeed("Notebook exported", action: FeedbackAction(title: "Show in Finder") {})
-    check(center.visibleToasts.count == 1, "Still single toast after completion morph")
-    check(center.visibleToasts[0].id == handle.id, "Same identity after completion morph")
-    check(center.visibleToasts[0].progress == nil, "Progress cleared on success")
-    check(center.visibleToasts[0].severity == .success, "Morphed to success severity")
-    check(center.visibleToasts[0].title == "Notebook exported", "Morphed title")
-    check(center.hasActiveTimer(for: handle.id), "Expiration timer starts once morphed to success")
-  }
-
-  // 7. New toasts arriving during user interaction are deferred so action targets never jump.
-  static func testDeferredInsertionDuringInteraction() {
-    let center = makeCenter()
-    let t0 = ContinuousClock.now
-
-    let id1 = center.success("First", undo: {}, now: t0)
-    center.setInteraction(.hovered, active: true, now: t0.advanced(by: .milliseconds(50)))
-
-    let id2 = center.info("Arrived during hover", now: t0.advanced(by: .milliseconds(100)))
-    check(center.visibleToasts.map(\.id) == [id1], "Visible stack does not shift during hover")
-    check(center.pendingToastCount == 1, "Deferred toast counted as pending")
-    check(!center.hasActiveTimer(for: id2), "Deferred toast timer has not started")
-
-    center.setInteraction(.hovered, active: false, now: t0.advanced(by: .milliseconds(300)))
-    check(center.visibleToasts.map(\.id) == [id2, id1], "Deferred toast flushes once hover ends")
-    check(center.hasActiveTimer(for: id2), "Timer starts after flush into visible stack")
-  }
-
-  // 8. Whole-stack timer pause when expanded, focused, or window inactive.
-  static func testTimersStartOnlyWhenVisibleAndPauseOnInteraction() {
-    let center = makeCenter()
-    let t0 = ContinuousClock.now
-
-    let id1 = center.info("One", now: t0)
-    let id2 = center.info("Two", now: t0.advanced(by: .milliseconds(50)))
-    check(center.hasActiveTimer(for: id1) && center.hasActiveTimer(for: id2), "Visible timers active")
-    check(!center.isTimersPaused, "Timers running initially")
-
-    center.setInteraction(.windowInactive, active: true, now: t0.advanced(by: .milliseconds(100)))
-    check(center.isTimersPaused, "Timers pause when window becomes inactive")
-
-    center.setInteraction(.windowInactive, active: false, now: t0.advanced(by: .milliseconds(500)))
-    check(!center.isTimersPaused, "Timers resume when window becomes active")
-
-    center.isExpanded = true
-    check(center.isTimersPaused, "Timers pause while stack is expanded")
-
-    center.isExpanded = false
-    check(!center.isTimersPaused, "Timers resume when stack collapses")
-  }
-
-  // 9. Routine operations stay silent and notification denial never surfaces as a global error toast.
-  static func testSilenceAndNotificationDenialPolicy() {
+  // 1. Routine operations stay silent and notification denial never surfaces as a global error toast.
+  static func testSilentRoutineAndNotificationDenialPolicy() {
     let center = makeCenter()
     center.post(.taskCreatedVisibly)
     center.post(.taskPropertyChanged)
@@ -241,6 +51,226 @@ struct FeedbackStackTests {
     center.post(.focusStarted)
     center.post(.rawSystemError("Notifications are not allowed for this application"))
 
-    check(center.visibleToasts.isEmpty, "Routine events and notification denials must stay quiet")
+    check(center.transient == nil, "Routine events and notification denials must stay quiet")
+    check(center.activeOperations.isEmpty, "No operation errors should be created for notification denial")
+  }
+
+  // 2. One transient toast at a time; newer routine toasts replace older ones with no backlog replay.
+  static func testSingleTransientReplacementNoStaleReplay() {
+    let center = makeCenter()
+    let t0 = ContinuousClock.now
+
+    let id1 = center.info("First", now: t0)
+    let id2 = center.info("Second", now: t0.advanced(by: .milliseconds(100)))
+    let id3 = center.info("Third", now: t0.advanced(by: .milliseconds(200)))
+
+    check(center.transient?.id == id3, "Latest transient toast replaces previous ones")
+    check(center.displayedToasts.count == 1, "Only one transient toast is displayed")
+    check(!center.hasActiveTimer(for: id1) && !center.hasActiveTimer(for: id2), "Replaced timers are cancelled")
+    check(center.hasActiveTimer(for: id3), "Active transient toast has timer")
+
+    center.dismissToast(id: id3)
+    check(center.transient == nil, "Dismissing active transient leaves no stale backlog replay")
+    check(center.displayedToasts.isEmpty, "No queued historical messages appear")
+  }
+
+  // 3. Explicit bulk completion emits one concise single-line summary toast with Undo.
+  static func testExplicitBulkOperationSummary() {
+    let center = makeCenter()
+    let t0 = ContinuousClock.now
+    var undone = false
+    let receipt = UndoReceipt(operationID: UUID(), affectedIDs: [UUID(), UUID(), UUID()], action: "complete")
+
+    center.post(
+      .tasksBulkCompleted(count: 3, undo: { undone = true }, receipt: receipt),
+      now: t0
+    )
+
+    guard let toast = center.transient else {
+      check(false, "Bulk completion must present one summary toast")
+      return
+    }
+    check(toast.title == "3 tasks completed", "Bulk summary shows exact count")
+    check(toast.description == nil, "Bulk summary stays compact and single-line")
+    check(!toast.dismissible, "Routine undoable toast omits routine dismiss button")
+    check(toast.undoReceipt == receipt, "Toast carries transaction UndoReceipt")
+    check(toast.lifetime == .undoable, "Undoable toast uses 8s lifetime")
+
+    guard let action = toast.action else {
+      check(false, "Bulk summary must expose Undo action")
+      return
+    }
+    center.performAction(action, for: toast)
+    check(undone, "Undo action executes once for the bulk transaction")
+    check(center.transient == nil, "Transient toast dismisses after Undo")
+  }
+
+  // 4. Undo receipts invalidate when a subsequent operation commits.
+  static func testUndoReceiptIdentityAndInvalidation() {
+    let center = makeCenter()
+    let t0 = ContinuousClock.now
+    let receiptA = UndoReceipt(operationID: UUID(), affectedIDs: [UUID()], action: "trash")
+    let opB = UUID()
+
+    center.post(
+      .itemsTrashed(count: 1, singular: "task", plural: "tasks", undo: {}, receipt: receiptA),
+      now: t0
+    )
+    check(center.transient?.undoReceipt == receiptA, "Trash toast tracks receipt A")
+
+    // Keeping the same top operation preserves the toast.
+    center.invalidateUndo(unlessTopOperationID: receiptA.operationID)
+    check(center.transient?.undoReceipt == receiptA, "Top receipt remains valid")
+
+    // An intervening mutation B invalidates receipt A's toast.
+    center.invalidateUndo(unlessTopOperationID: opB)
+    check(center.transient == nil, "Stale undo toast is invalidated once superseded")
+  }
+
+  // 5. Operation-scoped errors have independent ownership and are never evicted by routine toasts.
+  static func testIndependentOperationErrorOwnership() {
+    let center = makeCenter()
+    let t0 = ContinuousClock.now
+
+    center.post(.rawSystemError(id: "library.error", "Save failed"), now: t0)
+    center.post(.rawSystemError(id: "phone.sync", "Sync failed"), now: t0.advanced(by: .milliseconds(50)))
+
+    // Flood with routine transient messages; neither operation error may be evicted.
+    for i in 0..<10 {
+      _ = center.info("Copied \(i)", now: t0.advanced(by: .milliseconds(100 + i * 20)))
+    }
+    check(center.operations["library.error"] != nil, "library.error survives routine toasts")
+    check(center.operations["phone.sync"] != nil, "phone.sync survives routine toasts")
+    check(center.transient?.title == "Copied 9", "Transient toast still tracks latest routine message")
+
+    // Clearing one operation clears only that failure.
+    center.clearOperation(id: "phone.sync")
+    check(center.operations["phone.sync"] == nil, "Cleared operation is removed")
+    check(center.operations["library.error"] != nil, "Unrelated operation error remains intact")
+
+    // Dismissing the remaining error removes its presentation cleanly.
+    let libErrID = center.operations["library.error"]!.id
+    center.dismissToast(id: libErrID)
+    check(center.operations["library.error"] == nil, "Dismissed error presentation is removed")
+  }
+
+  // 6. Repeated identical failures for the same operation ID consolidate in place.
+  static func testDuplicateOperationErrorConsolidation() {
+    let center = makeCenter()
+    let t0 = ContinuousClock.now
+
+    for i in 0..<10 {
+      center.post(
+        .attachmentUploadFailed(id: "attachment.upload", detail: "Destination unavailable."),
+        now: t0.advanced(by: .milliseconds(i * 50))
+      )
+    }
+
+    check(center.activeOperations.count == 1, "Repeated identical errors consolidate into one operation entry")
+    check(center.activeOperations[0].duplicateCount == 10, "Tracks exact duplicate count")
+    check(
+      center.activeOperations[0].displayTitle == "Couldn't upload attachment (10)",
+      "Displays consolidated error count"
+    )
+    check(center.activeOperations[0].dismissible, "Persistent error remains dismissible")
+  }
+
+  // 7. Long-running operations morph in place while preserving identity.
+  static func testInPlaceProgressMorphingPreservesIdentity() {
+    let center = makeCenter()
+    let t0 = ContinuousClock.now
+
+    let handle = center.progress(id: "export.notebook", "Exporting notebook…", now: t0)
+    check(center.activeOperations.count == 1, "Progress operation is active")
+    check(center.activeOperations[0].id == handle.id, "Handle matches toast ID")
+    check(center.activeOperations[0].progress == .indeterminate, "Starts indeterminate")
+    check(!center.hasActiveTimer(for: handle.id), "Progress toast is persistent (no auto-dismiss)")
+
+    handle.update(progress: 0.64)
+    check(center.activeOperations[0].id == handle.id, "Same identity after progress update")
+    check(center.activeOperations[0].progress == .determinate(0.64), "Updated determinate progress")
+
+    handle.succeed("Notebook exported", action: FeedbackAction(title: "Show in Finder") {})
+    check(center.activeOperations.count == 1, "Still single operation after completion morph")
+    check(center.activeOperations[0].id == handle.id, "Same identity after completion morph")
+    check(center.activeOperations[0].progress == nil, "Progress cleared on success")
+    check(center.activeOperations[0].severity == .success, "Morphed to success severity")
+    check(center.activeOperations[0].title == "Notebook exported", "Morphed title")
+    check(center.hasActiveTimer(for: handle.id), "Expiration timer starts once morphed to success")
+  }
+
+  // 8. Hovering or focusing a toast keeps its action target stationary until interaction ends.
+  static func testStableActionTargetsDuringInteraction() {
+    let center = makeCenter()
+    let t0 = ContinuousClock.now
+
+    let id1 = center.success("4 tasks moved to Trash", undo: {}, now: t0)
+    center.setInteraction(.hovered, active: true, now: t0.advanced(by: .milliseconds(50)))
+
+    let id2 = center.info("Link copied", now: t0.advanced(by: .milliseconds(100)))
+    check(center.transient?.id == id1, "Current toast does not jump while hovered")
+    check(!center.hasActiveTimer(for: id2), "Deferred toast timer has not started yet")
+
+    center.setInteraction(.hovered, active: false, now: t0.advanced(by: .milliseconds(300)))
+    check(center.transient?.id == id2, "Latest deferred transient applies once hover ends")
+    check(center.hasActiveTimer(for: id2), "Timer starts once applied")
+  }
+
+  // 9. Timers suspend during hover, keyboard focus, and window inactivity.
+  static func testTimersPauseOnInteractionAndWindowInactive() {
+    let center = makeCenter()
+    let t0 = ContinuousClock.now
+
+    let id = center.info("Link copied", now: t0)
+    check(center.hasActiveTimer(for: id), "Visible toast timer starts")
+    check(!center.isTimersPaused, "Timers running initially")
+
+    center.setInteraction(.windowInactive, active: true, now: t0.advanced(by: .milliseconds(100)))
+    check(center.isTimersPaused, "Timers pause when window becomes inactive")
+
+    center.setInteraction(.windowInactive, active: false, now: t0.advanced(by: .milliseconds(500)))
+    check(!center.isTimersPaused, "Timers resume when window becomes active")
+
+    center.setInteraction(.focused, active: true, now: t0.advanced(by: .milliseconds(600)))
+    check(center.isTimersPaused, "Timers pause while keyboard focused")
+
+    center.setInteraction(.focused, active: false, now: t0.advanced(by: .milliseconds(900)))
+    check(!center.isTimersPaused, "Timers resume when focus leaves")
+  }
+
+  // 10. Error sanitization does not promise unchanged local data from raw string matching.
+  static func testHonestErrorSanitization() {
+    let sanitized = FeedbackPolicy.sanitizeError("The operation couldn't be completed. (NSCocoaErrorDomain error 512.)")
+    check(sanitized.title == "Couldn't complete operation", "Sanitizes NSCocoaErrorDomain title")
+    check(
+      !(sanitized.detail?.localizedCaseInsensitiveContains("unchanged") ?? false),
+      "Does not claim local data is unchanged solely from string matching"
+    )
+  }
+
+  // 11. Multi-window routing delivers feedback to the initiating secondary window when active.
+  static func testMultiWindowRouting() {
+    let main = makeCenter()
+    let secondary = makeCenter()
+    let t0 = ContinuousClock.now
+
+    main.setActiveWindowCenter(secondary)
+    let receipt = UndoReceipt(operationID: UUID(), affectedIDs: [UUID()], action: "trash")
+    main.post(
+      .itemsTrashed(count: 1, singular: "note", plural: "notes", undo: {}, receipt: receipt),
+      now: t0
+    )
+
+    check(main.transient == nil, "Main window stays clear when secondary window initiated the action")
+    check(secondary.transient?.title == "Note moved to Trash", "Secondary window receives the toast")
+
+    // Undo invalidation propagates to the active secondary window.
+    main.invalidateUndo(unlessTopOperationID: UUID())
+    check(secondary.transient == nil, "Undo invalidation clears stale receipt in secondary window")
+
+    main.clearActiveWindowCenter(secondary)
+    main.post(.linkCopied(count: 1), now: t0.advanced(by: .milliseconds(100)))
+    check(main.transient?.title == "Link copied", "Main window receives feedback once secondary resigns key")
+    check(secondary.transient == nil, "Inactive secondary window does not receive main window feedback")
   }
 }

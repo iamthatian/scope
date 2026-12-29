@@ -103,8 +103,12 @@ extension ListTextView {
   func applyStyle(_ action: WritingAction) {
     guard isEditable, !hasMarkedText(), selectedRanges.count == 1 else { return }
     if richEditing, action.command != "link", let storage = textStorage {
-      if let (range,part) = Formatting.styled(storage, selection: selectedRange(), action: action) {
-        replaceRich(range, with: part, select: true)
+      let range = selectedRange()
+      if range.length > 0, applyInlineAttributes(action, in: range) {
+        return
+      }
+      if let (targetRange, part) = Formatting.styled(storage, selection: range, action: action) {
+        replaceRich(targetRange, with: part, select: true)
       }
       return
     }
@@ -120,6 +124,54 @@ extension ListTextView {
     } else if !performEdit(action.command, label: action.marker) {
       NSSound.beep()
     }
+  }
+
+  func presentLinkControls(range: NSRange, urlString: String) {
+    linkPopover?.close()
+    guard let window, let storage = textStorage, NSMaxRange(range) <= storage.length else { return }
+    let label = (storage.string as NSString).substring(with: range)
+    let screenRect = firstRect(forCharacterRange: range, actualRange: nil)
+    var anchor = convert(window.convertFromScreen(screenRect), from: nil)
+    if anchor.width < 1 { anchor.size.width = 1 }
+    if anchor.height < 1 { anchor.size.height = 16 }
+    let popover = NSPopover()
+    popover.behavior = .transient
+    let view = LinkControlsView(
+      initialLabel: label,
+      initialURL: urlString,
+      isEditable: isEditable,
+      onOpen: { [weak popover] in
+        popover?.close()
+        if let url = URL(string: urlString) { NSWorkspace.shared.open(url) }
+      },
+      onCopy: { [weak popover] in
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(urlString, forType: .string)
+        popover?.close()
+      },
+      onSave: { [weak self, weak popover] newLabel, newURL in
+        popover?.close()
+        guard let self, let storage = self.textStorage, NSMaxRange(range) <= storage.length else { return }
+        let trimmedURL = newURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = newLabel.isEmpty ? trimmedURL : newLabel
+        guard !trimmedURL.isEmpty, !display.isEmpty else { return }
+        let part = NSMutableAttributedString(string: display)
+        part.addAttribute(RichRun.key("url"), value: trimmedURL, range: NSRange(location: 0, length: part.length))
+        self.replaceRich(range, with: part)
+      },
+      onRemove: { [weak self, weak popover] in
+        popover?.close()
+        guard let self, let storage = self.textStorage, NSMaxRange(range) <= storage.length else { return }
+        let existing = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
+        let all = NSRange(location: 0, length: existing.length)
+        existing.removeAttribute(RichRun.key("url"), range: all)
+        existing.removeAttribute(.link, range: all)
+        self.replaceRich(range, with: existing)
+      }
+    )
+    popover.contentViewController = NSHostingController(rootView: view)
+    popover.show(relativeTo: anchor, of: self, preferredEdge: .maxY)
+    linkPopover = popover
   }
 
   private func presentLinkPicker() {
@@ -289,6 +341,14 @@ final class WritingScrollView: NSScrollView {
     layoutSearchOverlay()
   }
 
+  private enum ToolbarInteractionState: Equatable {
+    case hidden
+    case selecting
+    case visible
+    case performingCommand
+  }
+  private var toolbarState: ToolbarInteractionState = .hidden
+
   func dismissPalette(reason: String = "unspecified") {
     if palette != nil || pending != nil {
       HaruEditorTrace.count("palette.dismissed.\(reason)")
@@ -297,6 +357,7 @@ final class WritingScrollView: NSScrollView {
     pending = nil
     presentedRange = nil
     presentedSelection = nil
+    toolbarState = .hidden
     if let palette {
       palette.parent?.removeChildWindow(palette)
       palette.orderOut(nil)
@@ -313,7 +374,7 @@ final class WritingScrollView: NSScrollView {
   // The window hosts the bar so short editors don't clip it. Track ancestor scrolling too.
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
-    if palette != nil { refreshSelection() }
+    if palette != nil, toolbarState != .performingCommand { refreshSelection() }
   }
 
   override func scrollWheel(with event: NSEvent) {
@@ -327,27 +388,42 @@ final class WritingScrollView: NSScrollView {
 
   override func reflectScrolledClipView(_ clipView: NSClipView) {
     super.reflectScrolledClipView(clipView)
-    if palette != nil, !isPerformingToolbarAction { refreshSelection() }
+    if palette != nil, !isPerformingToolbarAction, toolbarState != .performingCommand {
+      refreshSelection()
+    }
     reposition?()
   }
 
   func refreshSelection() {
+    if isPerformingToolbarAction || toolbarState == .performingCommand { return }
     guard let editor = documentView as? ListTextView, let window,
-      (window.firstResponder === editor || isPerformingToolbarAction),
+      window.firstResponder === editor,
       editor.selectedRange().length > 0 else {
       dismissPalette(reason: "unfocused")
       return
     }
-    if presentedRange != editor.selectedRange() { dismissPalette(reason: "selectionChanged") }
+    // Never destroy an already-visible persistent toolbar on a selection change;
+    // update its model and anchor in place once the selection settles.
+    let currentRange = editor.selectedRange()
+    if palette != nil {
+      if presentedRange != currentRange {
+        pending?.cancel()
+        pending = nil
+        positionPalette()
+      }
+      return
+    }
+    if presentedRange != currentRange {
+      pending?.cancel()
+      pending = nil
+    }
     guard pending == nil else { return }
-    // Only the initial appearance is debounced while selecting. Once the panel
-    // exists, formatting changes update its model instead of recreating it.
-    let delay = palette == nil
+    toolbarState = .selecting
     pending = Task { @MainActor [weak self] in
-      if delay { try? await Task.sleep(for: .milliseconds(160)) }
+      try? await Task.sleep(for: .milliseconds(160))
       guard !Task.isCancelled, let self else { return }
-      self.positionPalette()
       self.pending = nil
+      self.positionPalette()
     }
   }
 
@@ -417,15 +493,25 @@ final class WritingScrollView: NSScrollView {
     model.tooltipCoordinator = tooltipCoordinator
     model.toolbarTint = toolbarTint
     model.perform = { [weak self, weak editor] action in
-      guard let self, self.palette?.isVisible == true, let editor,
-        editor.selectedRange() == range else { return }
+      guard let self, self.palette?.isVisible == true, let editor else { return }
+      let activeRange = editor.selectedRange()
+      guard activeRange.length > 0 else {
+        self.dismissPalette(reason: "emptySelection")
+        return
+      }
       self.isPerformingToolbarAction = true
-      defer { self.isPerformingToolbarAction = false }
+      self.toolbarState = .performingCommand
+      defer {
+        self.isPerformingToolbarAction = false
+        self.toolbarState = self.palette != nil ? .visible : .hidden
+      }
       editor.applyStyle(action)
-      // Update formatting state in place. The panel and its selection
-      // ownership survive the formatting transaction.
-      if let storage = editor.textStorage, let model = self.toolbarModel {
-        model.states = WritingAction.bar.map { $0.state(in: storage, selection: range) }
+      // Recalculate button states from the live selection and reposition only after
+      // the formatting transaction settles.
+      let postRange = editor.selectedRange()
+      if postRange.length > 0, let storage = editor.textStorage, let model = self.toolbarModel {
+        model.states = WritingAction.bar.map { $0.state(in: storage, selection: postRange) }
+        self.presentedRange = postRange
       }
       self.positionPalette()
     }
@@ -457,6 +543,7 @@ final class WritingScrollView: NSScrollView {
     presentedRange = range
     toolbarModel = model
     palette = panel
+    toolbarState = .visible
     window.addChildWindow(panel, ordered: .above)
     panel.orderFront(nil)
   }
@@ -541,5 +628,98 @@ struct FloatingEditorToolbar: View {
       .tint(toolbarTint)
       .pointerStyle(.default)
       .focusEffectDisabled()
+  }
+}
+
+private struct LinkControlsView: View {
+  let initialLabel: String
+  let initialURL: String
+  let isEditable: Bool
+  let onOpen: () -> Void
+  let onCopy: () -> Void
+  let onSave: (String, String) -> Void
+  let onRemove: () -> Void
+
+  @SwiftUI.State private var editing = false
+  @SwiftUI.State private var labelText: String
+  @SwiftUI.State private var urlText: String
+
+  init(
+    initialLabel: String,
+    initialURL: String,
+    isEditable: Bool,
+    onOpen: @escaping () -> Void,
+    onCopy: @escaping () -> Void,
+    onSave: @escaping (String, String) -> Void,
+    onRemove: @escaping () -> Void
+  ) {
+    self.initialLabel = initialLabel
+    self.initialURL = initialURL
+    self.isEditable = isEditable
+    self.onOpen = onOpen
+    self.onCopy = onCopy
+    self.onSave = onSave
+    self.onRemove = onRemove
+    _labelText = SwiftUI.State(initialValue: initialLabel)
+    _urlText = SwiftUI.State(initialValue: initialURL)
+  }
+
+  var body: some View {
+    if editing {
+      VStack(alignment: .leading, spacing: 8) {
+        TextField("Label", text: $labelText)
+          .textFieldStyle(.roundedBorder)
+        TextField("URL", text: $urlText)
+          .textFieldStyle(.roundedBorder)
+          .onSubmit { onSave(labelText, urlText) }
+        HStack {
+          Spacer()
+          Button("Cancel") { editing = false }
+          Button("Save") { onSave(labelText, urlText) }
+            .keyboardShortcut(.defaultAction)
+        }
+      }
+      .padding(10)
+      .frame(width: 280)
+    } else {
+      HStack(spacing: 6) {
+        Button(action: onOpen) {
+          HStack(spacing: 4) {
+            Image(systemName: "arrow.up.right.square")
+            Text(initialURL)
+              .lineLimit(1)
+              .truncationMode(.middle)
+              .frame(maxWidth: 200, alignment: .leading)
+          }
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.tint)
+        .help("Open link")
+
+        Divider().frame(height: 14)
+
+        Button(action: onCopy) {
+          Image(systemName: "doc.on.doc")
+        }
+        .buttonStyle(.plain)
+        .help("Copy link")
+
+        if isEditable {
+          Button { editing = true } label: {
+            Image(systemName: "pencil")
+          }
+          .buttonStyle(.plain)
+          .help("Edit link")
+
+          Button(action: onRemove) {
+            Image(systemName: "link.badge.minus")
+          }
+          .buttonStyle(.plain)
+          .help("Remove link")
+        }
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 6)
+    }
   }
 }

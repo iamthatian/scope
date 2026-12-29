@@ -6,14 +6,16 @@ import AppKit
   let symbol: String?
   var enabled: Bool
   let children: [BoardAction]
+  let glyph: TaskPriorityGlyph?
   let run: () -> Void
 
   init(_ title: String, _ symbol: String? = nil, enabled: Bool = true, children: [BoardAction] = [],
-    run: @escaping () -> Void = {}) {
+    glyph: TaskPriorityGlyph? = nil, run: @escaping () -> Void = {}) {
     self.title = title
     self.symbol = symbol
     self.enabled = enabled
     self.children = children
+    self.glyph = glyph
     self.run = run
   }
 }
@@ -35,9 +37,9 @@ import AppKit
   }
 
   private func priorities() -> [BoardAction] {
-    ["High", "Medium", "Low", "None"].enumerated().map { i, name in
-      let value = 3 - i
-      return Action(name, (row.priority ?? 0) == value ? "checkmark" : nil) {
+    [TaskPriorityGlyph.high, .medium, .low, .none].map { glyph in
+      let value = glyph.rawValue
+      return Action(glyph.title, (row.priority ?? 0) == value ? "checkmark" : nil, glyph: glyph) {
         w.change(rows, "priority", value == 0 ? nil : .number(value))
       }
     }
@@ -56,6 +58,12 @@ import AppKit
     switch key {
     case .status: return BoardPanel(actions: stages(), width: 220)
     case .priority: return BoardPanel(actions: priorities(), width: 180)
+    case .date:
+      let presentation = w.taskDatePresentation(for: row)
+      let field = presentation?.field ?? .planned
+      return BoardPanel(date: presentation?.date) { date in
+        w.change(rows, field == .planned ? "schedule" : "deadline", date.map(TaskValue.date))
+      }
     case .planned, .due:
       let planned = key == .planned
       return BoardPanel(date: planned ? row.planned : row.date) { date in

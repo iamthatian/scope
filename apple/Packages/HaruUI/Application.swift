@@ -478,9 +478,6 @@ struct Root: View {
       .environment(w.feedback)
       .haruFeedbackHost(w.feedback, bottomOffset: (w.selecting && !w.selection.isEmpty) ? 68 : 0)
       .haruTooltipHost()
-      .onAppear {
-        w.feedback.onErrorDismissed = { [weak library = w] in library?.error = nil }
-      }
       .dailyBackups(w)
       .sheet(item: $w.managing) { kind in
         CollectionEditor(domain: w.kind, kind: kind, catalog: w.catalog, error: w.error, save: w.saveGroup).haruTooltipHost()

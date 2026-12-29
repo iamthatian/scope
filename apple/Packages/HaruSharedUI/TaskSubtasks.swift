@@ -45,7 +45,7 @@
     static let storageKey = "haru.tasks.subtaskDisplayPreferences"
 
     static let configurableKeys: [TaskPropertyKey] = [
-      .priority, .identifier, .labels, .planned, .due, .estimate, .project, .blocked, .subtasks,
+      .priority, .identifier, .labels, .date, .estimate, .project, .blocked, .subtasks,
     ]
 
     var ordering: SubtaskOrdering = .manual
@@ -53,12 +53,20 @@
     var nested: Bool = true
     var visiblePropertyRawValues: [String] = [
       TaskPropertyKey.priority.rawValue,
-      TaskPropertyKey.due.rawValue,
+      TaskPropertyKey.date.rawValue,
       TaskPropertyKey.subtasks.rawValue,
     ]
 
     var visibleProperties: Set<TaskPropertyKey> {
-      get { Set(visiblePropertyRawValues.compactMap(TaskPropertyKey.init(rawValue:))) }
+      get {
+        var keys = Set(visiblePropertyRawValues.compactMap(TaskPropertyKey.init(rawValue:)))
+        if keys.contains(.planned) || keys.contains(.due) {
+          keys.insert(.date)
+          keys.remove(.planned)
+          keys.remove(.due)
+        }
+        return keys
+      }
       set { visiblePropertyRawValues = newValue.map(\.rawValue).sorted() }
     }
 
@@ -579,8 +587,12 @@
     let onAddNestedSubtask: () -> Void
 
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @SwiftUI.State private var disclosureHovered = false
+    @FocusState private var disclosureFocused: Bool
 
     private var child: Todo { node.task }
+    private var lifecycle: TaskLifecycleGlyph { w.lifecycleGlyph(for: child) }
     private var isCompleted: Bool { child.completed != nil }
     private var isCanceled: Bool { child.canceled != nil }
     private var isSelected: Bool { w.selecting && w.selection.contains(child.id) }
@@ -604,15 +616,32 @@
       return date.formatted(.dateTime.month(.abbreviated).day().year())
     }
 
-    private var dueColor: Color {
-      guard let due = child.date else { return .secondary }
-      if !isCompleted && !isCanceled && due < Calendar.current.startOfDay(for: Date()) {
+    private var lifecycleColor: Color {
+      switch lifecycle {
+      case .completed: Kind.tasks.tint
+      case .canceled: HaruColors.statusNeutral
+      case .checkbox: .secondary
+      case .workflow(let stage): stage.tint
+      }
+    }
+
+    private var dateColor: Color {
+      guard let presentation = w.taskDatePresentation(for: child) else { return .secondary }
+      if presentation.field == .due, !isCompleted, !isCanceled,
+        presentation.date < Calendar.current.startOfDay(for: Date()) {
         return HaruColors.statusOverdue
       }
-      if !isCompleted && !isCanceled && Calendar.current.isDateInToday(due) {
+      if !isCompleted, !isCanceled, Calendar.current.isDateInToday(presentation.date) {
         return Kind.tasks.tint
       }
       return .secondary
+    }
+
+    private func disclosureLabel(canToggle: Bool) -> String {
+      if canToggle {
+        return "\(child.name), \(node.directDone) of \(node.directTotal) subtasks complete, \(node.isExpanded ? "expanded" : "collapsed"). \(node.isExpanded ? "Collapse subtasks" : "Expand subtasks")"
+      }
+      return "\(child.name), \(node.directDone) of \(node.directTotal) subtasks complete. Open task"
     }
 
     private func formatDuration(_ mins: Int) -> String {
@@ -655,43 +684,26 @@
             }
           #endif
 
-          // Nesting indentation
+          // Nesting indentation only. Permanent disclosure remains after the title.
           if node.depth > 0 {
-            Color.clear.frame(width: CGFloat(node.depth) * 18, height: 1)
+            Color.clear.frame(width: CGFloat(node.depth) * TaskRowMetrics.indentation, height: 1)
           }
 
-          // Disclosure chevron (separate hit target from selection, completion, and navigation)
-          if prefs.nested && node.hasChildren && node.depth < maxNestedDepth {
-            Button(action: onToggleExpand) {
-              Image(systemName: node.isExpanded ? "chevron.down" : "chevron.right")
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(.tertiary)
-                .frame(width: 14, height: 20)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(node.isExpanded ? "Collapse \(child.name)" : "Expand \(child.name)")
-          } else if prefs.nested && (node.depth > 0 || visibleTasks.contains { (w.plan.children?[$0.id.uuidString]?[1] ?? 0) > 0 }) {
-            Color.clear.frame(width: 14, height: 1)
+          if prefs.visibleProperties.contains(.priority) {
+            TaskPriorityGlyphView(glyph: TaskPriorityGlyph(priority: child.priority), size: 12)
+              .frame(width: 24, height: 22)
+              .accessibilityLabel("Priority: \(TaskPriorityGlyph(priority: child.priority).title)")
           }
 
-          // Task status / completion control
+          // Workflow-aware completion control.
           Button {
             w.toggle(child)
           } label: {
-            Image(
-              systemName: isCanceled
-                ? "xmark.circle"
-                : isCompleted ? "checkmark.circle.fill" : stage.symbol
-            )
-            .font(.system(size: 15))
-            .foregroundStyle(
-              isCanceled
-                ? HaruColors.statusNeutral
-                : isCompleted ? Kind.tasks.tint : stage.tint
-            )
-            .frame(width: 20, height: 22)
-            .contentShape(Rectangle())
+            Image(systemName: lifecycle.symbol)
+              .font(.system(size: 15))
+              .foregroundStyle(lifecycleColor)
+              .frame(width: 20, height: 22)
+              .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
           .disabled(isCanceled)
@@ -712,6 +724,41 @@
               .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
+
+          if node.hasChildren {
+            let count = "\(node.directDone)/\(node.directTotal)"
+            let showsCount = prefs.visibleProperties.contains(.subtasks)
+            let showChevron = !showsCount || disclosureHovered || disclosureFocused
+            let width = showsCount
+              ? TaskDisclosureMetrics.width(for: count) : 24
+            let canToggle = prefs.nested && node.depth < maxNestedDepth
+            let label = disclosureLabel(canToggle: canToggle)
+            Button {
+              if canToggle { onToggleExpand() } else { open(child) }
+            } label: {
+              Group {
+                if showChevron {
+                  Image(systemName: "chevron.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(node.isExpanded ? 90 : 0))
+                } else {
+                  Text(verbatim: count)
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                }
+              }
+              .frame(width: width, height: 20)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { disclosureHovered = $0 }
+            .focused($disclosureFocused)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: showChevron)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: node.isExpanded)
+            .accessibilityLabel(label)
+            .accessibilityValue(node.isExpanded ? "Expanded" : "Collapsed")
+          }
 
           // Trailing properties driven by SubtaskDisplayPreferences
           trailingProperties
@@ -805,52 +852,10 @@
             .foregroundStyle(.tertiary)
         }
 
-        if visible.contains(.planned), let planned = child.planned {
-          Text(formatCompactDate(planned))
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-
-        if visible.contains(.due), let due = child.date {
-          Text(formatCompactDate(due))
-            .font(.caption)
-            .foregroundStyle(dueColor)
-        }
-
-        if visible.contains(.priority), let priority = child.priority, priority > 0 {
-          Image(systemName: "flag.fill")
-            .font(.system(size: 10.5))
-            .foregroundStyle(
-              priority == 3
-                ? HaruColors.priorityHigh
-                : priority == 2 ? HaruColors.priorityMedium : .secondary
-            )
-        }
-
-        if visible.contains(.subtasks), node.hasChildren {
-          Button {
-            if node.depth >= maxNestedDepth {
-              open(child)
-            } else {
-              onToggleExpand()
-            }
-          } label: {
-            HStack(spacing: 2) {
-              Text("\(node.directDone)/\(node.directTotal)")
-                .font(.caption.monospacedDigit())
-              if node.depth >= maxNestedDepth {
-                Image(systemName: "arrow.up.right")
-                  .font(.system(size: 8.5, weight: .semibold))
-              }
-            }
-            .foregroundStyle(.tertiary)
-          }
-          .buttonStyle(.plain)
-          .haruTooltip(
-            node.depth >= maxNestedDepth
-              ? String(localized: "Open to view nested subtasks")
-              : String(localized: "\(node.directDone) of \(node.directTotal) subtasks complete")
-          )
+        if visible.contains(.date), let presentation = w.taskDatePresentation(for: child) {
+          Text(verbatim: formatCompactDate(presentation.date) + (presentation.hasAdditional ? " +" : ""))
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(dateColor)
         }
       }
       .fixedSize()

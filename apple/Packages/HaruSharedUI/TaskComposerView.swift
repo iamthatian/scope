@@ -804,16 +804,15 @@
     }
 
     private func priorityChip(_ value: Int) -> some View {
-      let name = ["None", "Low", "Medium", "High"][max(0, min(3, value))]
+      let glyph = TaskPriorityGlyph(priority: value)
+      let name = glyph.title
       let color: Color = value == 3 ? HaruColors.priorityHigh
         : value == 2 ? HaruColors.priorityMedium : HaruColors.priorityLow
       return Button {
         showPriorityPopover.toggle()
       } label: {
         HStack(spacing: 4) {
-          Image(systemName: "flag.fill")
-            .font(.system(size: 11))
-            .foregroundStyle(color)
+          TaskPriorityGlyphView(glyph: glyph, size: 12)
           Text(name)
             .font(.system(size: 12.5, weight: .medium))
             .foregroundStyle(color)
@@ -1440,32 +1439,27 @@
 
     var body: some View {
       VStack(alignment: .leading, spacing: 2) {
-        priorityRow("High", value: 3, color: HaruColors.priorityHigh)
-        priorityRow("Medium", value: 2, color: HaruColors.priorityMedium)
-        priorityRow("Low", value: 1, color: HaruColors.priorityLow)
-        if selected != nil {
-          Divider().padding(.vertical, 3)
-          HaruButton("Clear priority", role: .destructive) { onSelect(nil) }
-            .buttonStyle(.plain)
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-        }
+        priorityRow(.high)
+        priorityRow(.medium)
+        priorityRow(.low)
+        priorityRow(.none)
       }
       .padding(8)
       .frame(width: 170)
     }
 
-    private func priorityRow(_ title: String, value: Int, color: Color) -> some View {
-      Button {
-        onSelect(value)
+    private func priorityRow(_ glyph: TaskPriorityGlyph) -> some View {
+      let value = glyph.rawValue
+      let title = glyph.title
+      let selected = (self.selected ?? 0) == value
+      return Button {
+        onSelect(value == 0 ? nil : value)
       } label: {
         HStack(spacing: 8) {
-          Image(systemName: "flag.fill").foregroundStyle(color)
+          TaskPriorityGlyphView(glyph: glyph, size: 12)
           Text(title).font(.callout)
           Spacer()
-          if selected == value {
+          if selected {
             Image(systemName: "checkmark").font(.caption.weight(.semibold))
               .foregroundStyle(Kind.tasks.tint)
           }
@@ -1918,49 +1912,6 @@
   extension View {
     func taskComposerHost(_ w: TaskList) -> some View {
       modifier(TaskComposerHost(w: w, coordinator: w.composer))
-    }
-  }
-
-  // MARK: - Post-Creation Hidden-Task Toast ("Task created in Haru · Open")
-
-  struct TaskCreationToast: View {
-    @ObservedObject var w: TaskList
-    var body: some View {
-      if let notice = w.creationNotice {
-        HStack(spacing: 10) {
-          Image(systemName: "checkmark.circle.fill")
-            .foregroundStyle(Kind.tasks.tint)
-          Text("Task created in \(notice.destinationName)")
-            .font(.callout)
-            .foregroundStyle(.primary)
-          HaruButton("Open") {
-            if let task = w.item(notice.taskID) {
-              w.jump(task)
-            }
-            w.creationNotice = nil
-          }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
-          Button {
-            w.creationNotice = nil
-          } label: {
-            Image(systemName: "xmark")
-              .font(.caption)
-          }
-          .buttonStyle(.plain)
-          .haruTooltip(String(localized: "Dismiss"))
-          .foregroundStyle(.secondary)
-          .accessibilityLabel("Dismiss")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-          RoundedRectangle(cornerRadius: 10).stroke(HaruColors.primaryTone(opacity: 0.1), lineWidth: 0.75)
-        )
-        .shadow(color: HaruColors.blackOverlay(opacity: 0.10), radius: 8, y: 3)
-        .transition(.opacity.combined(with: .move(edge: .bottom)))
-      }
     }
   }
 #endif

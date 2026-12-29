@@ -6,6 +6,7 @@
     var label: String? = nil
     var stage: Stage? = nil
     var listID: String? = nil
+    var milestoneID: String? = nil
     var id: String {
       listID ?? stage?.id ?? label ?? day.map { String($0.timeIntervalSinceReferenceDate) } ?? "all"
     }
@@ -31,14 +32,16 @@
     func sharesTaskSnapshot(with other: TaskSection) -> Bool {
       contents === other.contents && habits.isEmpty && other.habits.isEmpty
         && day == other.day && label == other.label && stage == other.stage && listID == other.listID
+        && milestoneID == other.milestoneID
     }
 
     init(day: Date?, label: String? = nil, stage: Stage? = nil, listID: String? = nil,
-         rows: [Todo], habits: [HabitProgress] = []) {
+         milestoneID: String? = nil, rows: [Todo], habits: [HabitProgress] = []) {
       self.day = day
       self.label = label
       self.stage = stage
       self.listID = listID
+      self.milestoneID = milestoneID
       contents = Contents(rows)
       self.habits = habits
     }
@@ -169,17 +172,33 @@
             return TaskSection(day: nil, label: label, rows: groupRows)
           }
         }
-        let groups = Dictionary(grouping: rows) { row -> String in
-          switch mode {
-          case "Section":
-            return (row.section?.isEmpty == false ? row.section! : "No section")
-          case "Milestone":
-            return project(row)?.milestones.first { $0.id == row.milestoneID }?.name
-              ?? "No milestone"
-          default: return row.collectionID.map { catalog.label($0) } ?? "Inbox"
+        switch mode {
+        case "Section":
+          let groups = Dictionary(grouping: rows) {
+            ($0.section?.isEmpty == false ? $0.section! : "No section")
+          }
+          return groups.keys.sorted().map { TaskSection(day: nil, label: $0, rows: groups[$0] ?? []) }
+        case "Milestone":
+          var milestoneIDs = [String: String]()
+          let groups = Dictionary(grouping: rows) { row -> String in
+            let milestone = project(row)?.milestones.first { $0.id == row.milestoneID }
+            if let milestone { milestoneIDs[milestone.name] = milestone.id }
+            return milestone?.name ?? "No milestone"
+          }
+          return groups.keys.sorted().map {
+            TaskSection(day: nil, label: $0, milestoneID: milestoneIDs[$0], rows: groups[$0] ?? [])
+          }
+        default:
+          let groups = Dictionary(grouping: rows) { row -> String in
+            row.collectionID.map { catalog.label($0) } ?? "Inbox"
+          }
+          return groups.keys.sorted().map { label in
+            let listID = rows.first {
+              ($0.collectionID.map { catalog.label($0) } ?? "Inbox") == label
+            }?.collectionID
+            return TaskSection(day: nil, label: label, listID: listID, rows: groups[label] ?? [])
           }
         }
-        return groups.keys.sorted().map { TaskSection(day: nil, label: $0, rows: groups[$0] ?? []) }
       }
       if !group.isEmpty, currentListHasChildren, includeSublists, filter.grouping == nil {
         let descendantIDs = catalog.listDescendantIDs(of: group)

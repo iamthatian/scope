@@ -143,17 +143,17 @@ private final class BoardDocument: NSView {
 
 @MainActor struct BoardRows {
   let w: TaskList
+  let columnID: String
   let rows: [BoardSlot]
   let stage: Stage?
   let properties: Set<TaskPropertyKey>
-  let previews: [UUID: Todo]
-  let incoming: Todo?
-  let target: UUID?
-  let open: (Todo) -> Void
+  let destination: TaskDropDestination?
   let labels: [UUID: String]
+  let open: (Todo) -> Void
   let actions: (Todo) -> [BoardAction]
-  let hover: (UUID, Bool) -> Void
-  let drop: (UUID, [String]) -> Bool
+  let hover: (TaskDropDestination?) -> Void
+  let canDrop: ([String], TaskDropDestination) -> Bool
+  let drop: ([String], TaskDropDestination) -> Bool
 
   // Keep only lightweight state when a column leaves the horizontal viewport.
   struct Position {
@@ -175,6 +175,11 @@ private final class BoardDocument: NSView {
     private var width: CGFloat = 0
     private var busy = false
     private var invalid = true
+    private var placeholder: BoardGap?
+    private var fallbackPlaceholderHeight: CGFloat = 64
+    private var frozenDestination: TaskDropDestination?
+    private var settledResult: Bool?
+    private var placeholderHeights = [String: CGFloat]()
 
     func update(_ value: BoardRows, environment: BoardStyle) {
       if model == nil {
@@ -183,12 +188,22 @@ private final class BoardDocument: NSView {
         verticalScrollElasticity = .automatic
         documentView = canvas
         contentView.postsBoundsChangedNotifications = true
+        registerForDraggedTypes([.string, .URL, .init("public.text"), .init("public.plain-text")])
         NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
           name: NSView.boundsDidChangeNotification, object: contentView)
       }
+      let reflowOnly = model.map { previous in
+        previous.columnID == value.columnID
+          && previous.w === value.w
+          && previous.w.rowsRevision == value.w.rowsRevision
+          && previous.stage?.id == value.stage?.id
+          && previous.properties == value.properties
+          && previous.labels == value.labels
+          && previous.rows.map(\.id) == value.rows.map(\.id)
+      } ?? false
       model = value
       self.environment = environment
-      invalid = true
+      if !reflowOnly { invalid = true }
       render()
     }
 
@@ -248,15 +263,70 @@ private final class BoardDocument: NSView {
       return lo
     }
 
+    private var activeIDs: Set<UUID> { DragSessionCoordinator.shared.activeTaskIDSet }
+
+    private func logicalRows(for model: BoardRows) -> [BoardSlot] {
+      let active = activeIDs
+      return model.rows.filter { !active.contains($0.id) }
+    }
+
+    private func insertionIndex(for destination: TaskDropDestination, in rows: [BoardSlot]) -> Int {
+      if let before = destination.beforeID, let index = rows.firstIndex(where: { $0.id == before }) {
+        return index
+      }
+      if let after = destination.afterID, let index = rows.firstIndex(where: { $0.id == after }) {
+        return index + 1
+      }
+      return rows.count
+    }
+
+    private func placeholderHeight(for model: BoardRows, rows: [BoardSlot]) -> CGFloat {
+      let drag = DragSessionCoordinator.shared
+      if let id = drag.activeTaskIDs.first, let tile = tiles[id], tile.height > 20 {
+        return tile.height
+      }
+      if drag.dragSourceKind == .boardCard, let height = drag.draggedItemHeight, height > 20 {
+        return height
+      }
+      if let id = drag.activeTaskIDs.first, let row = model.w.item(id) {
+        return measuredCardHeight(row, model: model)
+      }
+      return max(24, drag.draggedItemHeight ?? fallbackPlaceholderHeight)
+    }
+
+    private func measuredCardHeight(_ row: Todo, model: BoardRows) -> CGFloat {
+      let key = row.id.uuidString + "|" + String(Int((width * 2).rounded()))
+        + "|" + (model.stage?.id ?? "") + "|" + String(model.properties.count)
+        + "|" + String(model.w.rowsRevision)
+      if let cached = placeholderHeights[key] { return cached }
+      var task = row
+      if let stage = model.stage { task.status = stage.id }
+      let source = BoardFields(w: model.w, row: task, properties: model.properties, columnStage: model.stage)
+      let chips = task.trashed ? [] : source.chips(showEmpty: false)
+      let card = BoardFace(row: task, slot: task, showMenu: { _ in }, chips: chips, created: nil,
+        expandable: false, expanded: false, editing: nil, toggle: {}, open: {}, expand: {}, edit: { _, _ in })
+      let face = BoardFace.Face()
+      face.configure(card, environment: environment, fields: source)
+      let height = ceil(face.measure(width).height) + (model.labels[task.id] == nil ? 0 : 22)
+      if placeholderHeights.count >= 32 { placeholderHeights.removeAll(keepingCapacity: true) }
+      placeholderHeights[key] = height
+      return height
+    }
+
     private func render() {
       guard !busy, let model, contentSize.width > 0, contentSize.height > 0 else { return }
       busy = true
       defer { busy = false }
-      let count = model.rows.count + (model.incoming == nil ? 0 : 1)
+      let active = activeIDs
+      let rows = model.rows.filter { !active.contains($0.id) }
+      let insertion = model.destination.map { insertionIndex(for: $0, in: rows) }
+      let count = rows.count + (insertion == nil ? 0 : 1)
       let visible = contentView.bounds
-      let reset = width != contentSize.width || starts.count != count + 1
+      let widthChanged = width != contentSize.width
+      let reset = widthChanged || starts.count != count + 1
       if reset {
         width = contentSize.width
+        if widthChanged { invalid = true }
         starts = (0...count).map { CGFloat($0) * estimate }
       }
       let first = firstIndex(at: max(0, visible.minY))
@@ -264,24 +334,50 @@ private final class BoardDocument: NSView {
       var keep = Set<UUID>()
       var y = starts[i]
       while i < count && y < visible.maxY {
-        let slot = i < model.rows.count ? model.rows[i].task : nil
-        guard let item = slot ?? model.incoming else { break }
-        let row = model.previews[item.id] ?? item
+        if let insertion, i == insertion {
+          let marker = placeholder ?? BoardGap()
+          if placeholder == nil {
+            marker.wantsLayer = true
+            marker.alphaValue = 0
+            canvas.addSubview(marker)
+            placeholder = marker
+          }
+          let height = placeholderHeight(for: model, rows: rows)
+          let frame = CGRect(x: 0, y: y, width: width, height: height)
+          marker.moveWithSpring(to: frame, reduceMotion: environment.accessibilityReduceMotion)
+          marker.needsDisplay = true
+          if marker.alphaValue < 1 {
+            if environment.accessibilityReduceMotion {
+              marker.alphaValue = 1
+            } else {
+              NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                marker.animator().alphaValue = 1
+              }
+            }
+          }
+          starts[i] = y
+          y += height + 9
+          i += 1
+          continue
+        }
+        let rowIndex = insertion.map { i > $0 ? i - 1 : i } ?? i
+        let item = rows[rowIndex].task
         let id = item.id
         let tile = tiles[id] ?? Tile()
         keep.insert(id)
-        if tiles[id] == nil || invalid || reset {
-          let gap = model.target == id && model.previews[id] == nil &&
-            !DragSessionCoordinator.shared.activeTaskIDSet.contains(id)
-          tile.configure(model, slot: slot, row: row, width: width, environment: environment,
-            gap: gap, expanded: expanded.contains(id), expand: { [weak self] in self?.toggle(id) })
+        if tiles[id] == nil || invalid {
+          tile.configure(model, row: item, width: width, environment: environment,
+            expanded: expanded.contains(id), expand: { [weak self] in self?.toggle(id) })
           if tiles[id] == nil {
             tiles[id] = tile
             canvas.addSubview(tile)
           }
         }
+        tile.alphaValue = 1
         let frame = CGRect(x: 0, y: y, width: width, height: tile.height)
-        if tile.frame != frame { tile.frame = frame }
+        tile.moveWithSpring(to: frame, reduceMotion: environment.accessibilityReduceMotion)
         starts[i] = y
         y += tile.height + 9
         i += 1
@@ -294,7 +390,16 @@ private final class BoardDocument: NSView {
         for j in i...count { starts[j] += delta }
       }
       invalid = false
+      if insertion == nil, let marker = placeholder {
+        marker.removeFromSuperview()
+        placeholder = nil
+      }
       for (id, tile) in tiles where !keep.contains(id) {
+        // The native drag source must stay mounted for the session's lifetime.
+        if active.contains(id) {
+          tile.alphaValue = 0
+          continue
+        }
         tile.removeFromSuperview()
         tiles.removeValue(forKey: id)
       }
@@ -303,6 +408,168 @@ private final class BoardDocument: NSView {
         canvas.setFrameSize(size)
         // AppKit can clamp the clip origin after a resize or deletion.
         if visible.origin != contentView.bounds.origin { needsLayout = true }
+      }
+    }
+
+    private var presentationScope: DropPresentationID? {
+      guard let model, let window else { return nil }
+      return DropPresentationID(windowID: window.windowNumber,
+        paneID: ObjectIdentifier(model.w), surface: "board")
+    }
+
+    private var currentDestination: TaskDropDestination? {
+      guard let model, let scope = presentationScope,
+        case .taskDestination(let destination) = DragSessionCoordinator.shared.proposal(for: scope),
+        destination.containerID == model.columnID else { return nil }
+      return destination
+    }
+
+    private func resolveDestination(at y: CGFloat, rows: [BoardSlot]) -> TaskDropDestination? {
+      guard let model else { return nil }
+      if rows.isEmpty {
+        return TaskDropDestination(containerID: model.columnID, parentID: nil,
+          beforeID: nil, afterID: nil, depth: 0)
+      }
+      var samples = [(index: Int, midY: CGFloat)]()
+      samples.reserveCapacity(rows.count)
+      for (index, slot) in rows.enumerated() {
+        if let frame = tiles[slot.id]?.frame, frame.height > 0 {
+          samples.append((index, frame.midY))
+        }
+      }
+      guard !samples.isEmpty else { return currentDestination }
+      var raw = samples.last!.index + 1
+      for sample in samples where y < sample.midY {
+        raw = sample.index
+        break
+      }
+      if let current = currentDestination {
+        let currentIndex = insertionIndex(for: current, in: rows)
+        if currentIndex != raw {
+          let margin = DragDropTuning.insertionHysteresis
+          if raw > currentIndex {
+            if currentIndex < rows.count, let mid = tiles[rows[currentIndex].id]?.frame.midY,
+              y < mid + margin {
+              raw = currentIndex
+            }
+          } else if currentIndex > 0, let mid = tiles[rows[currentIndex - 1].id]?.frame.midY,
+            y > mid - margin {
+            raw = currentIndex
+          }
+        }
+      }
+      return TaskDropDestination(
+        containerID: model.columnID,
+        parentID: nil,
+        beforeID: raw < rows.count ? rows[raw].id : nil,
+        afterID: raw > 0 ? rows[raw - 1].id : nil,
+        depth: 0
+      )
+    }
+
+    private func updateDestination(_ sender: NSDraggingInfo) -> NSDragOperation {
+      guard let model else { return [] }
+      let drag = DragSessionCoordinator.shared
+      let values = boardDropValues(sender)
+      guard !values.isEmpty else {
+        if currentDestination != nil { model.hover(nil) }
+        return []
+      }
+      let rows = logicalRows(for: model)
+      let point = canvas.convert(sender.draggingLocation, from: nil)
+      guard let destination = resolveDestination(at: point.y, rows: rows),
+        model.canDrop(values, destination) else {
+        // A forbidden destination must never look accepted during hover.
+        if currentDestination != nil { model.hover(nil) }
+        return []
+      }
+      if destination != currentDestination {
+        model.hover(destination)
+      }
+      return drag.localPayload == nil ? .copy : .move
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+      if let event = NSApp.currentEvent { _ = autoscroll(with: event) }
+      return updateDestination(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+      if let event = NSApp.currentEvent { _ = autoscroll(with: event) }
+      return updateDestination(sender)
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+      frozenDestination = nil
+      if let sender, let parent = superview {
+        let point = parent.convert(sender.draggingLocation, from: nil)
+        if parent.bounds.contains(point) { return }
+      }
+      model?.hover(nil)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      guard let model else { return false }
+      let values = boardDropValues(sender)
+      guard !values.isEmpty else {
+        if currentDestination != nil { model.hover(nil) }
+        return false
+      }
+      let rows = logicalRows(for: model)
+      let point = canvas.convert(sender.draggingLocation, from: nil)
+      var destination = currentDestination
+      if destination == nil, let resolved = resolveDestination(at: point.y, rows: rows) {
+        // Some external drags arrive without a final draggingUpdated. Install
+        // the destination now so the placeholder exists before animation.
+        guard model.canDrop(values, resolved) else {
+          if currentDestination != nil { model.hover(nil) }
+          return false
+        }
+        model.hover(resolved)
+        destination = currentDestination ?? resolved
+      }
+      guard let destination, model.canDrop(values, destination) else {
+        if currentDestination != nil { model.hover(nil) }
+        return false
+      }
+      frozenDestination = destination
+      let local = DragSessionCoordinator.shared.localPayload != nil
+      // The destination placeholder is already in place; let AppKit carry
+      // the native drag image into it before the item is revealed.
+      sender.animatesToDestination = local && placeholder != nil
+      if local && placeholder != nil {
+        DragSessionCoordinator.shared.beginSettlement()
+      }
+      return true
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      guard let model, let destination = frozenDestination ?? currentDestination else { return false }
+      let values = boardDropValues(sender)
+      guard !values.isEmpty, model.canDrop(values, destination) else {
+        frozenDestination = nil
+        if currentDestination != nil { model.hover(nil) }
+        return false
+      }
+      let local = DragSessionCoordinator.shared.localPayload != nil
+      if local, sender.animatesToDestination, let placeholder, let window {
+        let screen = window.convertToScreen(canvas.convert(placeholder.frame, to: nil))
+        settleDraggingItems(sender, for: self, toScreen: screen)
+      }
+      frozenDestination = nil
+      let ok = model.drop(values, destination)
+      settledResult = local ? ok : nil
+      if !local {
+        DragSessionCoordinator.shared.endDrag(committed: ok)
+      }
+      return ok
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+      guard let result = settledResult else { return }
+      settledResult = nil
+      if DragSessionCoordinator.shared.localPayload != nil {
+        DragSessionCoordinator.shared.endDrag(committed: result)
       }
     }
   }
@@ -317,15 +584,14 @@ private final class BoardDocument: NSView {
     private var cardHovered = false
     private var face: BoardFace.Face?
     private var laneLabel: NSTextField?
-    private var insertion: BoardGap?
     private var panel: BoardPanel?
     private var editKey: TaskLinePriority?
-    private var hover: ((Bool) -> Void)?
-    private var drop: (([String]) -> Bool)?
     private(set) var height: CGFloat = 0
 
     override init(frame: NSRect) {
       super.init(frame: frame)
+      wantsLayer = true
+      layerContentsRedrawPolicy = .onSetNeedsDisplay
       surface.wantsLayer = true
       surface.layer?.addSublayer(shape)
       surface.layer?.addSublayer(hoverShape)
@@ -334,7 +600,6 @@ private final class BoardDocument: NSView {
       shape.shadowRadius = 1
       shape.shadowOffset = CGSize(width: 0, height: -1)
       addSubview(surface)
-      registerForDraggedTypes([.string, .URL, .init("public.text"), .init("public.plain-text")])
     }
     required init?(coder: NSCoder) { fatalError("Programmatic Board tile") }
 
@@ -361,16 +626,8 @@ private final class BoardDocument: NSView {
       super.viewWillMove(toWindow: next)
     }
 
-    func configure(_ model: BoardRows, slot: Todo?, row: Todo, width: CGFloat, environment env: BoardStyle,
-      gap: Bool, expanded: Bool, expand: @escaping () -> Void) {
-      if let slot {
-        let id = slot.id
-        hover = { [action = model.hover] in action(id, $0) }
-        drop = { [action = model.drop] in action(id, $0) }
-      } else {
-        hover = nil
-        drop = nil
-      }
+    func configure(_ model: BoardRows, row: Todo, width: CGFloat, environment env: BoardStyle,
+      expanded: Bool, expand: @escaping () -> Void) {
       let lane = model.labels[row.id]
       if let lane {
         let field = laneLabel ?? NSTextField(labelWithString: "")
@@ -380,16 +637,6 @@ private final class BoardDocument: NSView {
         if laneLabel == nil { addSubview(field); laneLabel = field }
       } else { laneLabel?.removeFromSuperview(); laneLabel = nil }
       let top: CGFloat = lane == nil ? 0 : 22
-      let offset = top + (gap ? 36 : 0)
-      if gap && insertion == nil {
-        let marker = BoardGap()
-        addSubview(marker)
-        insertion = marker
-      } else if !gap {
-        insertion?.removeFromSuperview()
-        insertion = nil
-      }
-      insertion?.frame = CGRect(x: 0, y: top, width: width, height: 30)
       let view = face ?? BoardFace.Face()
       if face == nil {
         face = view
@@ -402,7 +649,7 @@ private final class BoardDocument: NSView {
       }
       let source = BoardFields(w: model.w, row: row, properties: model.properties, columnStage: model.stage)
       let chips = row.trashed ? [] : source.chips(showEmpty: expanded)
-      let card = BoardFace(row: row, slot: slot ?? row, showMenu: { [weak self] point in
+      let card = BoardFace(row: row, slot: row, showMenu: { [weak self] point in
         guard let self else { return }
         self.present(BoardPanel(actions: model.actions(row), width: 246),
           rect: CGRect(origin: point, size: CGSize(width: 1, height: 1)), key: nil)
@@ -414,26 +661,13 @@ private final class BoardDocument: NSView {
           let commands = BoardCommands(w: model.w, row: row)
           self.present(commands.editor(key), rect: rect, key: key)
         })
-      if slot != nil { card.register(view) }
+      card.register(view)
       view.configure(card, environment: env, fields: source)
       let size = view.measure(width)
-      height = offset + size.height
+      height = top + size.height
       let previous = surface.frame
-      surface.frame = CGRect(origin: CGPoint(x: 0, y: offset), size: size)
-      if !env.accessibilityReduceMotion, gap, previous.minY != offset, !previous.isEmpty {
-        // Match DragDropTuning.displacementSpring.
-        let spring = CASpringAnimation(keyPath: "position.y")
-        let frequency = 2 * Double.pi / 0.18
-        spring.stiffness = frequency * frequency
-        spring.damping = 2 * 0.92 * frequency
-        spring.fromValue = previous.minY - offset
-        spring.toValue = 0
-        spring.isAdditive = true
-        spring.duration = spring.settlingDuration
-        surface.layer?.add(spring, forKey: "insert")
-      } else if !gap {
-        surface.layer?.removeAnimation(forKey: "insert")
-      }
+      surface.frame = CGRect(origin: CGPoint(x: 0, y: top), size: size)
+      surface.layer?.removeAnimation(forKey: "insert")
       view.frame = surface.bounds
       view.layoutSubtreeIfNeeded()
       let closed = row.completed != nil || row.canceled != nil
@@ -480,23 +714,6 @@ private final class BoardDocument: NSView {
       }
       host.show(from: face, rect: rect)
     }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-      hover?(true)
-      return draggingUpdated(sender)
-    }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-      guard drop != nil else { return [] }
-      if let event = NSApp.currentEvent { _ = autoscroll(with: event) }
-      return DragSessionCoordinator.shared.localPayload == nil ? .copy : .move
-    }
-    override func draggingExited(_ sender: NSDraggingInfo?) { hover?(false) }
-    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { drop != nil }
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-      hover?(false)
-      let values = boardDropValues(sender)
-      return !values.isEmpty && drop?(values) == true
-    }
   }
 }
 
@@ -511,13 +728,12 @@ private final class BoardDocument: NSView {
 @MainActor struct BoardHeading {
   let title: String
   let rows: BoardRows
-  let highlighted: Bool
   let hide: () -> Void
   let add: (() -> Void)?
   let context: TaskCreationContext?
   let dismiss: () -> Void
-  let hover: (Bool) -> Void
-  let drop: ([String]) -> Bool
+  let hover: (TaskDropDestination?) -> Void
+  let drop: ([String], TaskDropDestination) -> Bool
 
   private final class Control: NSButton {
     private var symbol: NSImage?
@@ -544,7 +760,7 @@ private final class BoardDocument: NSView {
     override func updateTrackingAreas() {
       super.updateTrackingAreas()
       if let tracking { removeTrackingArea(tracking) }
-      let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited],
+      let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeInKeyWindow],
         owner: self, userInfo: nil)
       addTrackingArea(area)
       tracking = area
@@ -582,7 +798,6 @@ private final class BoardDocument: NSView {
     private var panel: BoardPanel?
     private var quick: BoardComposer?
     private let heading = CALayer()
-    private let marker = CAShapeLayer()
     private var headerHeight: CGFloat = 28
     override var isFlipped: Bool { true }
 
@@ -592,10 +807,6 @@ private final class BoardDocument: NSView {
       layer?.cornerRadius = 12
       layer?.cornerCurve = .continuous
       layer?.addSublayer(heading)
-      marker.fillColor = nil
-      marker.lineWidth = 1
-      marker.lineDashPattern = [4, 4]
-      layer?.addSublayer(marker)
       addSubview(stack)
       addSubview(options)
       addSubview(plus)
@@ -621,7 +832,7 @@ private final class BoardDocument: NSView {
       options.configure(String(localized: "Column options"), env)
       prepareHeading(value)
       place()
-      stack.isHidden = value.rows.rows.isEmpty && value.rows.incoming == nil
+      stack.isHidden = value.rows.rows.isEmpty && value.rows.destination == nil
       if !stack.isHidden || stack.documentView != nil { stack.update(value.rows, environment: env) }
       needsDisplay = true
     }
@@ -646,18 +857,8 @@ private final class BoardDocument: NSView {
     // rounded fill in the full-height backing store is costly at first flush.
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
-      guard let model, let layer else { return }
-      let tint = boardColor(Kind.tasks.tint)
-      layer.backgroundColor = (model.highlighted ? tint.withAlphaComponent(0.08)
-        : NSColor.labelColor.withAlphaComponent(0.025)).cgColor
-      layer.borderColor = tint.withAlphaComponent(0.6).cgColor
-      layer.borderWidth = model.highlighted ? 1.5 : 0
-      marker.isHidden = !model.highlighted || !stack.isHidden
-      if !marker.isHidden {
-        marker.frame = bounds
-        marker.strokeColor = NSColor.secondaryLabelColor.withAlphaComponent(0.2).cgColor
-        marker.path = boardPath(CGRect(x: 10.5, y: 50.5, width: bounds.width - 21, height: 55), 9.5)
-      }
+      guard let layer else { return }
+      layer.backgroundColor = NSColor.labelColor.withAlphaComponent(0.025).cgColor
     }
 
     func endEditingSession() {
@@ -712,20 +913,94 @@ private final class BoardDocument: NSView {
       host.show(from: options, rect: options.bounds)
     }
 
+    private var validTarget = false
+
+    private func fallbackDestination() -> TaskDropDestination? {
+      guard let model else { return nil }
+      let active = DragSessionCoordinator.shared.activeTaskIDSet
+      let remaining = model.rows.rows.filter { !active.contains($0.id) }
+      return TaskDropDestination(
+        containerID: model.rows.columnID,
+        parentID: nil,
+        beforeID: nil,
+        afterID: remaining.last?.id,
+        depth: 0
+      )
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-      model?.hover(true)
-      return draggingUpdated(sender)
+      let values = boardDropValues(sender)
+      guard let model, !values.isEmpty, let destination = fallbackDestination(),
+        model.rows.canDrop(values, destination) else {
+        validTarget = false
+        model?.hover(nil)
+        return []
+      }
+      validTarget = true
+      model.hover(destination)
+      return DragSessionCoordinator.shared.localPayload == nil ? .copy : .move
     }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-      DragSessionCoordinator.shared.localPayload == nil ? .copy : .move
+      guard validTarget else { return [] }
+      return DragSessionCoordinator.shared.localPayload == nil ? .copy : .move
     }
-    override func draggingExited(_ sender: NSDraggingInfo?) { model?.hover(false) }
-    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { model != nil }
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-      model?.hover(false)
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+      validTarget = false
+      if let sender {
+        let point = convert(sender.draggingLocation, from: nil)
+        if bounds.contains(point) { return }
+      }
+      model?.hover(nil)
+    }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
       let values = boardDropValues(sender)
-      return !values.isEmpty && model?.drop(values) == true
+      guard let model, !values.isEmpty, let destination = fallbackDestination(),
+        model.rows.canDrop(values, destination) else {
+        validTarget = false
+        model?.hover(nil)
+        return false
+      }
+      validTarget = true
+      model.hover(destination)
+      return true
     }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      guard let destination = fallbackDestination(), let model else { return false }
+      let values = boardDropValues(sender)
+      validTarget = false
+      guard !values.isEmpty, model.rows.canDrop(values, destination) else {
+        model.hover(nil)
+        return false
+      }
+      return model.drop(values, destination)
+    }
+  }
+}
+
+private extension NSView {
+  /// Interruptible displacement: retarget from the layer's current
+  /// presentation position instead of restarting from the previous model frame.
+  func moveWithSpring(to frame: CGRect, reduceMotion: Bool) {
+    guard self.frame != frame else { return }
+    guard !reduceMotion, !self.frame.isEmpty, let layer else {
+      self.frame = frame
+      return
+    }
+    let current = layer.presentation()?.position.y ?? layer.position.y
+    self.frame = frame
+    guard let target = self.layer else { return }
+    let final = target.position.y
+    target.removeAnimation(forKey: "displace")
+    let spring = CASpringAnimation(keyPath: "position.y")
+    let frequency = 2 * Double.pi / DragDropTuning.displacementSpringResponse
+    spring.stiffness = frequency * frequency
+    spring.damping = 2 * DragDropTuning.displacementSpringDamping * frequency
+    spring.mass = 1
+    spring.fromValue = current - final
+    spring.toValue = 0
+    spring.isAdditive = true
+    spring.duration = spring.settlingDuration
+    target.add(spring, forKey: "displace")
   }
 }
 #endif

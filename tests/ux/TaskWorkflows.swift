@@ -4,6 +4,20 @@ import CryptoKit
 import AVFoundation
 import SwiftUI
 
+@MainActor private final class WorkflowBoard: BoardOperations {
+  let w: TaskList
+  var projection: BoardProjection
+
+  init(_ w: TaskList) throws {
+    self.w = w
+    projection = try w.boardProjection()
+  }
+
+  func load() {
+    if let next = try? w.boardProjection() { projection = next }
+  }
+}
+
 @main struct TaskWorkflows {
   @MainActor static func main() async throws {
     precondition(
@@ -39,7 +53,9 @@ import SwiftUI
       try await habitTests()
       return
     }
-    try await checkDocumentEditing()
+    if ProcessInfo.processInfo.environment["HARU_TASKS_ONLY"] != "1" {
+      try await checkDocumentEditing()
+    }
     if ProcessInfo.processInfo.environment["HARU_EDITOR_ONLY"] == "1" { return }
     try checkTaskSnapshots()
     checkScheduleLayout()
@@ -120,6 +136,42 @@ import SwiftUI
     _ = try TaskAccess.create([root, waiting, extra])
     w.reload()
     check(w.visible.count == 3 && w.plan.blocked.contains(waiting.id), "Load tasks")
+    do {
+      let board = try WorkflowBoard(w)
+      let readyID = "ready"
+      let ready = board.projection.cards[readyID] ?? []
+      precondition(ready.contains { $0.id == root.id } && ready.contains { $0.id == extra.id },
+        "Board place has ready cards: \(ready.map(\.id))")
+      let expectedIndex = ready.firstIndex { $0.id == extra.id }!
+      let destination = TaskDropDestination(
+        containerID: readyID, parentID: nil, beforeID: extra.id,
+        afterID: expectedIndex > 0 ? ready[expectedIndex - 1].id : nil, depth: 0)
+      let column = TaskBoardColumn(id: readyID, title: "Todo",
+        stage: plan.stages.first { $0.id == readyID }!)
+      let backlog = w.item(waiting.id)!
+      precondition(board.commitBoardDrop([backlog.referenceText], to: destination, column: column),
+        w.error ?? "Cross-column board drop rejected")
+      let optimistic = board.projection.cards[readyID]?.map(\.id) ?? []
+      precondition(optimistic.firstIndex(of: waiting.id) == expectedIndex,
+        "Optimistic insertion keeps destination rank")
+      let deadline = Date().addingTimeInterval(5)
+      while w.item(waiting.id)?.status != readyID {
+        try await Task.sleep(for: .milliseconds(5))
+        precondition(Date() < deadline, w.error ?? "Cross-column board move timed out")
+      }
+      w.reload()
+      let persisted = try w.boardProjection().cards[readyID]?.map(\.id) ?? []
+      precondition(persisted.contains(waiting.id), "Persisted cross-column card stays in destination")
+      precondition(persisted.firstIndex(of: waiting.id)! < persisted.firstIndex(of: extra.id)!,
+        "Cross-column board move keeps the indicated insertion position")
+      w.reverseChange()
+      let undoDeadline = Date().addingTimeInterval(5)
+      while w.item(waiting.id)?.status == readyID {
+        try await Task.sleep(for: .milliseconds(5))
+        precondition(Date() < undoDeadline, w.error ?? "Cross-column board undo timed out")
+      }
+      w.reload()
+    }
     let dayEnd = Calendar.current.dateInterval(of: .day, for: Date())!.end
     check(w.boardCanUseListPlan(until: dayEnd), "Open project can reuse its List schedule")
     check(!w.boardCanUseListPlan(until: dayEnd.addingTimeInterval(86400)), "Never reuse yesterday's plan")
@@ -235,7 +287,7 @@ import SwiftUI
         HaruGraphView(w: w, projection: .dependencies, focus: waiting.id).padding(),
         width: 840, height: 500, name: "dependencies")
     }
-    check(w.restructure(root, "checklist"), "Convert")
+    check(w.restructure(w.item(root.id)!, "checklist"), "Convert")
     let children = w.visible.filter { $0.parentID == root.id.uuidString }
     check(children.count == 2 && w.item(root.id)!.body.contains("[x]"), "Preserve checked items")
     check(w.plan.reverse?[root.id.uuidString] == [waiting.id], "Blocks")
@@ -304,9 +356,10 @@ import SwiftUI
     check(w.panel == nil && w.connection?.rows.first?.id == root.id, "Connection uses picker")
     w.connection = nil
     w.toggle(w.item(root.id)!)
-    let prompt = w.feedback.visibleToasts.first
-    check(prompt?.description == "2 subtasks are unfinished." && prompt?.lifetime == .persistent,
+    let prompt = w.feedback.confirmation
+    check(prompt?.message == "2 subtasks are unfinished." && prompt?.kind == "tasks.confirmCompletion",
       "Ask before closing parent")
+    check(w.feedback.displayedToasts.isEmpty, "Parent confirmation uses dialog, not toast")
     check(w.dismissCompletionToast() && w.item(root.id)?.completed == nil, "Dismiss without completing")
     if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
       let preview = TaskList()
@@ -636,26 +689,29 @@ import SwiftUI
       try TaskAccess.create([parent, child])
       fresh.reload()
       fresh.toggle(fresh.item(parent.id)!)
-      guard let parentOnly = fresh.feedback.visibleToasts.first, let secondary = parentOnly.secondaryAction
+      guard let parentOnly = fresh.feedback.confirmation, let secondary = parentOnly.secondaryAction
       else { fatalError("Missing parent-only action") }
       check(parentOnly.title.contains(parent.title), "Identify the parent task")
-      fresh.feedback.performAction(secondary, for: parentOnly)
+      fresh.feedback.confirmation = nil
+      secondary.handler()
       check(fresh.item(parent.id)?.completed != nil && fresh.item(child.id)?.completed == nil, "Parent only")
       fresh.reverseChange()
       fresh.toggle(fresh.item(parent.id)!)
-      guard let all = fresh.feedback.visibleToasts.first, let primary = all.action
-      else { fatalError("Missing complete-all action") }
+      guard let all = fresh.feedback.confirmation else { fatalError("Missing complete-all action") }
       let extra = Todo(title: "Attach receipts", parentID: parent.id.uuidString, revision: 1)
       try TaskAccess.create([extra])
       fresh.reload()
-      fresh.feedback.performAction(primary, for: all)
+      fresh.feedback.confirmation = nil
+      all.primaryAction.handler()
       check(fresh.item(parent.id)?.completed == nil, "Reconfirm when subtasks change")
-      guard let updated = fresh.feedback.visibleToasts.first, let confirm = updated.action
-      else { fatalError("Missing refreshed completion choice") }
-      fresh.feedback.performAction(confirm, for: updated)
+      guard let updated = fresh.feedback.confirmation else { fatalError("Missing refreshed completion choice") }
+      fresh.feedback.confirmation = nil
+      updated.primaryAction.handler()
       check([parent, child, extra].allSatisfy { fresh.item($0.id)?.completed != nil }, "Complete all")
+      check(fresh.feedback.transient?.title == "3 tasks completed", "Complete-all emits one summary toast")
       fresh.reverseChange()
       check([parent, child, extra].allSatisfy { fresh.item($0.id)?.completed == nil }, "Undo complete all")
+      check(fresh.feedback.transient == nil, "Undo invalidates stale summary toast")
     }
     do {
       let key = Storage.autoCompleteParentKey
@@ -1010,32 +1066,85 @@ import SwiftUI
     // 1. Row geometry invariants
     precondition(TaskRowMetrics.indentation == 20, "Indentation per depth must be 20pt")
     precondition(TaskRowMetrics.selectionLane == 24, "Selection lane must be 24pt")
+    precondition(TaskRowMetrics.priorityLane == 24, "Priority lane must be 24pt")
+    precondition(TaskRowMetrics.completionLane == 22, "Lifecycle lane must be 22pt")
+    precondition(TaskRowMetrics.rowHeight == 34, "Row height remains 34pt")
     precondition(
       TaskRowMetrics.outlineX(depth: 1) - TaskRowMetrics.outlineX(depth: 0) == TaskRowMetrics.indentation,
       "Outline shifts strictly by indentation"
     )
+    let compactLeading = TaskLeadingLayout(showsPriority: false)
+    let priorityLeading = TaskLeadingLayout(showsPriority: true)
     precondition(
-      TaskRowMetrics.completionCenterX(depth: 2)
-        == TaskRowMetrics.outlineX(depth: 2) + TaskRowMetrics.disclosureLane + TaskRowMetrics.completionLane / 2,
-      "Completion center follows reserved disclosure lane"
+      compactLeading.completionCenterX(depth: 2)
+        == TaskRowMetrics.outlineX(depth: 2) + TaskRowMetrics.completionLane / 2,
+      "Completion center shifts with depth without a reserved disclosure lane"
     )
     precondition(
-      TaskRowMetrics.titleX(depth: 0)
-        == TaskRowMetrics.outlineX(depth: 0) + TaskRowMetrics.disclosureLane + TaskRowMetrics.completionLane + TaskRowMetrics.titleSpacing,
-      "Title follows disclosure + completion + spacing"
+      priorityLeading.priorityWidth == 24
+        && priorityLeading.contentX(depth: 0)
+          == TaskRowMetrics.outlineX(depth: 0) + TaskRowMetrics.priorityLane
+            + TaskRowMetrics.completionLane + TaskRowMetrics.titleSpacing,
+      "Priority lane precedes lifecycle and title without changing depth indentation"
+    )
+    precondition(
+      compactLeading.contentX(depth: 0)
+        == TaskRowMetrics.outlineX(depth: 0) + TaskRowMetrics.completionLane + TaskRowMetrics.titleSpacing,
+      "Disabled priority removes the entire lane"
     )
 
-    // 2. OutlineGuide reverse-pass continuation masks
-    let flat = OutlineGuide.compute(depths: [0, 0, 0])
-    precondition(flat.allSatisfy { $0.visibleMask == 0 && $0.continuationMask == 0 }, "Flat list draws no guides")
-    let tree = OutlineGuide.compute(depths: [0, 1, 2, 1, 0])
-    precondition(tree[0].visibleMask == 0 && tree[0].continuationMask == 0, "Root draws no ancestor guides")
-    precondition(tree[1].visibleMask == 0b1 && tree[1].continuationMask == 0b1, "First child continues level 0")
-    precondition(tree[2].visibleMask == 0b11 && tree[2].continuationMask == 0b01, "Grandchild continues 0 and terminates 1")
-    precondition(tree[3].visibleMask == 0b1 && tree[3].continuationMask == 0b0, "Last child terminates level 0")
-    precondition(tree[4].visibleMask == 0 && tree[4].continuationMask == 0, "Unrelated sibling draws no guides")
-    let tail = OutlineGuide.compute(depths: [0, 1, 2])
-    precondition(tail[1].continuationMask == 0b1 && tail[2].continuationMask == 0b0, "EOF subtree terminates cleanly")
+    // 2. Shared priority, lifecycle, disclosure and Date presentation
+    precondition(TaskPriorityGlyph(priority: nil) == .none && TaskPriorityGlyph(priority: 3) == .high,
+      "Existing numeric priority maps onto shared glyph states")
+    let readyStage = Stage.standard.first { $0.id == "ready" }!
+    let customReady = Stage(id: "proof", name: "Proofreading", category: "ready")
+    precondition(
+      TaskLifecycleGlyph.resolve(completed: false, canceled: false,
+        stage: readyStage, defaultActiveStage: readyStage) == .checkbox,
+      "The workflow's ordinary active state uses a neutral checkbox"
+    )
+    precondition(
+      TaskLifecycleGlyph.resolve(completed: false, canceled: false,
+        stage: customReady, defaultActiveStage: readyStage) == .workflow(customReady),
+      "A distinct custom status keeps its expressive workflow glyph"
+    )
+    precondition(
+      TaskLifecycleGlyph.resolve(completed: true, canceled: false,
+        stage: customReady, defaultActiveStage: readyStage) == .completed,
+      "Terminal state wins over workflow status"
+    )
+    precondition(TaskDisclosureMetrics.width(for: "2/5") >= 28
+      && TaskDisclosureMetrics.width(for: "2/5") == TaskDisclosureMetrics.width(for: "2/5"),
+      "Disclosure width stays fixed for count and chevron artwork")
+
+    let dateSample = Todo(title: "Date sample", date: Date(timeIntervalSinceReferenceDate: 900_000),
+      planned: Date(timeIntervalSinceReferenceDate: 800_000))
+    let dateList = TaskList()
+    let effective = dateList.taskDatePresentation(for: dateSample)
+    precondition(effective?.field == .planned && effective?.date == dateSample.planned && effective?.hasAdditional == true,
+      "Different planned and due dates present the effective primary date plus an indicator")
+    dateList.filter.sort = "date"
+    precondition(dateList.taskDatePresentation(for: dateSample)?.field == .due,
+      "Due sorting makes the due date primary")
+    dateList.filter.sort = "planned"
+    precondition(dateList.taskDatePresentation(for: dateSample)?.field == .planned,
+      "Planned sorting makes the planned date primary")
+    let day = Calendar.current.startOfDay(for: .now)
+    let sameDay = Todo(title: "Same day", date: day.addingTimeInterval(7200),
+      planned: day.addingTimeInterval(3600))
+    precondition(dateList.taskDatePresentation(for: sameDay)?.hasAdditional == false,
+      "Same-day planned and due values collapse into one Date")
+    let plannedOnly = Todo(title: "Planned only", planned: day)
+    let dueOnly = Todo(title: "Due only", date: day)
+    precondition(dateList.taskDatePresentation(for: plannedOnly)?.date == day
+      && dateList.taskDatePresentation(for: dueOnly)?.date == day,
+      "Either legacy date alone presents as the unified Date")
+    precondition(Set<TaskPropertyKey>.defaultList.contains(.date)
+      && !Set<TaskPropertyKey>.defaultList.contains(.planned)
+      && !Set<TaskPropertyKey>.defaultList.contains(.due),
+      "Default list properties expose Date instead of duplicate legacy date keys")
+    precondition(TaskPropertyKey.migrated(["planned"]).contains(.date),
+      "Saved planned visibility migrates to Date")
 
     // 3. Real hierarchy: selection, collapse preservation, hidden count, and keyboard navigation
     w.browse(.inbox)
@@ -1098,18 +1207,27 @@ import SwiftUI
       allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: nil
     )
     precondition(!dropSelf.isValid, "Rejects dropping ancestor into descendant")
-    let nestX = TaskRowMetrics.outlineX(depth: 0) + TaskRowMetrics.indentation + DragDropTuning.nestingHysteresis + 1
+    // Absolute x in a wide row must not nest without deliberate horizontal travel.
+    let narrow = TaskListDropResolver.resolve(
+      draggedIDs: [childB.id], targetRow: root, targetDepth: 0, rowHeight: 34,
+      location: CGPoint(x: TaskRowMetrics.outlineX(depth: 0) + 200, y: 24),
+      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: nil,
+      horizontalDelta: 0
+    )
+    precondition(!narrow.isNestingIntoTarget, "Vertical movement alone preserves the target's hierarchy level")
     let dropNest = TaskListDropResolver.resolve(
       draggedIDs: [childB.id], targetRow: root, targetDepth: 0, rowHeight: 34,
-      location: CGPoint(x: nestX, y: 24),
-      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: nil
+      location: CGPoint(x: 0, y: 24),
+      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: nil,
+      horizontalDelta: DragDropTuning.nestingDistance + 1
     )
     precondition(dropNest.isValid && dropNest.isNestingIntoTarget && dropNest.targetParentID == root.id.uuidString,
-      "Drop past outlineX + indent + hysteresis nests as child")
+      "Deliberate rightward travel nests under the target")
     let keepNest = TaskListDropResolver.resolve(
       draggedIDs: [childB.id], targetRow: root, targetDepth: 0, rowHeight: 34,
-      location: CGPoint(x: TaskRowMetrics.outlineX(depth: 0) + TaskRowMetrics.indentation, y: 24),
-      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: 1
+      location: CGPoint(x: 0, y: 24),
+      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: 1,
+      horizontalDelta: DragDropTuning.nestingDistance - 1
     )
     precondition(keepNest.isNestingIntoTarget, "Hysteresis holds nesting near boundary")
 
@@ -1173,7 +1291,7 @@ import SwiftUI
       && w.item(batchChild.id)?.parentID == batchParent.id.uuidString,
       "One undo restores parent and detached child")
 
-    print("PASS subtask hierarchy metrics, guides, selection, keyboard, flat views, inline creation, and drop alignment")
+    print("PASS subtask hierarchy metrics, disclosure, selection, keyboard, flat views, inline creation, and drop alignment")
   }
 
   @MainActor static func contextualSidebarTests(_ w: TaskList) {
@@ -1457,7 +1575,8 @@ import SwiftUI
     precondition(w.layout == .board, "Parent list remembers Board layout")
 
     precondition(w.listProperties.isEmpty)
-    precondition(w.boardProperties == [.planned, .labels, .created])
+    precondition(w.boardProperties == [.date, .labels, .created],
+      "Legacy planned/due visibility migrates to the unified Date property")
     precondition(w.hiddenBoardColumnIDs == [""])
     w.hiddenBoardColumnIDs.remove("")
     precondition(w.hiddenBoardColumnIDs.isEmpty)

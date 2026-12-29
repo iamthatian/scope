@@ -836,7 +836,7 @@ final class ListSettings: NSView {
     if !w.group.isEmpty || w.scope == .today || (habits && w.showHabits) { toggle(1, "Show completed", w.showCompletedInList) }
     label("List properties")
     y += 25
-    for (i, key) in TaskPropertyKey.allCases.enumerated() {
+    for (i, key) in TaskPropertyKey.displayKeys.enumerated() {
       let button = NSButton(checkboxWithTitle: key.title, target: self, action: #selector(property))
       button.tag = i
       button.font = .systemFont(ofSize: 12)
@@ -860,7 +860,7 @@ final class ListSettings: NSView {
     else { w.showCompletedInList = sender.state == .on }
   }
   @objc private func property(_ sender: NSButton) {
-    let key = TaskPropertyKey.allCases[sender.tag]
+    let key = TaskPropertyKey.displayKeys[sender.tag]
     if sender.state == .on { w.listProperties.insert(key) } else { w.listProperties.remove(key) }
   }
 }

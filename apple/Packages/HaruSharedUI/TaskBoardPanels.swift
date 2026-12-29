@@ -100,13 +100,18 @@ final class BoardPanelSurface: NSView {
 private final class BoardMenuItem: NSButton {
   var click: () -> Void = {}
   private let symbolImage: NSImage?
+  private let priorityGlyph: TaskPriorityGlyph?
+  private let showsSelection: Bool
   private let showsSubmenuArrow: Bool
   private var tracking: NSTrackingArea?
   private var inside = false
 
-  init(_ title: String, symbol: String? = nil, submenu: Bool = false, click: @escaping () -> Void) {
+  init(_ title: String, symbol: String? = nil, glyph: TaskPriorityGlyph? = nil,
+    submenu: Bool = false, click: @escaping () -> Void) {
     self.click = click
     showsSubmenuArrow = submenu
+    priorityGlyph = glyph
+    showsSelection = symbol == "checkmark" && glyph != nil
     symbolImage = symbol.flatMap {
       NSImage(systemSymbolName: $0, accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: 12.5, weight: .medium))
@@ -141,7 +146,13 @@ private final class BoardMenuItem: NSButton {
     }
     let enabled = isEnabled
     var x: CGFloat = 9
-    if let symbolImage {
+    if let priorityGlyph {
+      let image = TaskGlyphImages.priority(priorityGlyph)
+      image.draw(in: CGRect(x: x, y: (bounds.height - 14) / 2, width: 14, height: 14),
+        from: .zero, operation: .sourceOver, fraction: enabled ? 1 : 0.35,
+        respectFlipped: true, hints: nil)
+      x += 22
+    } else if let symbolImage {
       let size = symbolImage.size
       symbolImage.draw(
         in: CGRect(x: x + (16 - size.width) / 2, y: (bounds.height - size.height) / 2,
@@ -150,7 +161,7 @@ private final class BoardMenuItem: NSButton {
         respectFlipped: true, hints: nil)
       x += 22
     }
-    let arrowSpace: CGFloat = showsSubmenuArrow ? 18 : 0
+    let arrowSpace: CGFloat = showsSubmenuArrow ? 18 : (showsSelection ? 20 : 0)
     let paragraph = NSMutableParagraphStyle()
     paragraph.lineBreakMode = .byTruncatingTail
     paragraph.alignment = .left
@@ -172,6 +183,16 @@ private final class BoardMenuItem: NSButton {
         in: CGRect(x: bounds.width - 9 - size.width, y: (bounds.height - size.height) / 2,
           width: size.width, height: size.height),
         from: .zero, operation: .sourceOver, fraction: enabled ? 0.55 : 0.25,
+        respectFlipped: true, hints: nil)
+    } else if showsSelection,
+      let check = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold)
+          .applying(.init(paletteColors: [NSColor(Kind.tasks.tint)]))) {
+      let size = check.size
+      check.draw(
+        in: CGRect(x: bounds.width - 9 - size.width, y: (bounds.height - size.height) / 2,
+          width: size.width, height: size.height),
+        from: .zero, operation: .sourceOver, fraction: enabled ? 1 : 0.35,
         respectFlipped: true, hints: nil)
     }
   }
@@ -293,7 +314,7 @@ final class HaruBoardPopup: NSView {
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
     if let tracking { removeTrackingArea(tracking) }
-    let region = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited],
+    let region = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeInKeyWindow],
       owner: self, userInfo: nil)
     tracking = region
     addTrackingArea(region)
@@ -511,7 +532,8 @@ final class HaruBoardPopup: NSView {
     document.frame = CGRect(x: 0, y: 0, width: width - 2 * inset, height: contentHeight)
     for (index, item) in items.enumerated() {
       let back = index == 0 && !history.isEmpty
-      let button = BoardMenuItem(item.title, symbol: item.symbol, submenu: !item.children.isEmpty) { [weak self] in
+      let button = BoardMenuItem(item.title, symbol: item.symbol, glyph: item.glyph,
+        submenu: !item.children.isEmpty) { [weak self] in
         guard let self else { return }
         if back { item.run(); return }
         if !item.children.isEmpty {
