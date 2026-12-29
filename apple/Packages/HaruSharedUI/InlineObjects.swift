@@ -354,11 +354,18 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
 
   static func install(_ storage: NSMutableAttributedString, session: RenderSession,
                       visible: @escaping @MainActor (Int) -> Bool, dark: Bool, font: EditorFont, width: CGFloat,
-                      local: ((String) -> Data?)?, reflow: @escaping () -> Void) {
+                      local: ((String) -> Data?)?, scope: NSRange? = nil,
+                      reflow: @escaping (NSRange) -> Void) {
     let all = NSRange(location: 0, length: storage.length)
+    let scanRange: NSRange
+    if let scope, scope.location >= 0, scope.length > 0, NSMaxRange(scope) <= storage.length {
+      scanRange = scope
+    } else {
+      scanRange = all
+    }
     var pending = [ObjectAttachment]()
     let maxWidth = min(520, max(64, width - 16))
-    storage.enumerateAttribute(RichRun.key("payload"), in: all, options: .reverse) { value, range, _ in
+    storage.enumerateAttribute(RichRun.key("payload"), in: scanRange, options: .reverse) { value, range, _ in
       guard let raw = value as? String else { return }
       for i in range.location..<NSMaxRange(range) where (storage.string as NSString).character(at: i) == 0xfffc {
         let attrs = storage.attributes(at: i, effectiveRange: nil)
@@ -451,7 +458,7 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
                 object.bounds = bounds
                 storage.addAttribute(.attachment, value: object, range: r)
                 stop.pointee = true
-                reflow()
+                reflow(r)
               }
             }
           }
@@ -476,7 +483,7 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
                   object.bounds = CGRect(origin: CGPoint(x: 0, y: -3), size: image.size)
                   storage.addAttribute(.attachment, value: object, range: r)
                   stop.pointee = true
-                  reflow()
+                  reflow(r)
                 }
               }
             }

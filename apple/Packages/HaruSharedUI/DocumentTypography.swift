@@ -236,8 +236,9 @@
     case .heading:
       style.minimumLineHeight = roundToHalf(22 * s)
       style.lineHeightMultiple = 1.2
-    case .body:
+    case .body, .empty:
       style.minimumLineHeight = roundToHalf(22 * s)
+      style.maximumLineHeight = 0
       style.lineHeightMultiple = 1.38
     case .listItem(let indent, _, _):
       style.minimumLineHeight = roundToHalf(22 * s)
@@ -268,9 +269,6 @@
       style.headIndent = 16
     case .rule:
       style.minimumLineHeight = roundToHalf(16 * s)
-    case .empty:
-      style.minimumLineHeight = roundToHalf(10 * s)
-      style.maximumLineHeight = roundToHalf(12 * s)
     }
 
     let immutable = style.copy() as! NSParagraphStyle
@@ -296,6 +294,36 @@
       .font: base,
       .foregroundColor: color,
       .paragraphStyle: defaultBodyStyle(base: base),
+    ]
+  }
+
+  /// Typing attributes for a fenced code block, derived from a single insertion context.
+  /// All characters (including the first and the paragraph terminator) share this geometry.
+  static func codeTypingAttributes(
+    language: String,
+    base: EditorFont,
+    lineCount: Int = 1,
+    firstLine: Bool = true
+  ) -> [NSAttributedString.Key: Any] {
+    #if os(macOS)
+      let color = NSColor.labelColor
+    #else
+      let color = UIColor.label
+    #endif
+    let style = codeBlockParagraphStyle(
+      lineCount: lineCount,
+      firstLine: firstLine,
+      lastLine: false,
+      base: base,
+      isFirstBlock: firstLine,
+      previousAfter: 0,
+      nextIsEmpty: false
+    ).style
+    return [
+      .font: codeBlockFont(base: base),
+      .foregroundColor: color,
+      .paragraphStyle: style,
+      RichRun.key("fence"): language,
     ]
   }
 

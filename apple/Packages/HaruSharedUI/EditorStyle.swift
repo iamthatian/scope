@@ -1227,8 +1227,15 @@ extension Formatting {
     let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
     let all = NSRange(location: 0, length: part.length)
     if block {
-      for name in ["heading","quote","fence"] { part.removeAttribute(RichRun.key(name), range: all) }
+      let blockKeys = action.command == "code"
+        ? ["heading","quote","fence","bold","italic","strike","underline","highlight","code","link","url","math","footnote","wiki","image"]
+        : ["heading","quote","fence"]
+      for name in blockKeys { part.removeAttribute(RichRun.key(name), range: all) }
       if action.command == "code" {
+        let full = NSRange(location: 0, length: part.length)
+        for attr in [NSAttributedString.Key.link, .backgroundColor, .underlineStyle, .strikethroughStyle, .baselineOffset] {
+          part.removeAttribute(attr, range: full)
+        }
         if part.length == 0 { part.append(NSAttributedString(string: "\n")) }
         part.addAttribute(RichRun.key("fence"), value: "", range: NSRange(location: 0, length: part.length))
       } else if action.marker.hasPrefix("#") {
@@ -1281,15 +1288,10 @@ extension Formatting {
         let lineRange = s.lineRange(for: target)
         let line = NSRange(location: lineRange.location, length: target.location - lineRange.location)
         let current = s.substring(with: line)
-        // Exit a fenced code block on explicit closing fence (``` / ~~~) OR pressing Return
-        // on a trailing empty line at the end of the code block.
-        let atBlockEnd = target.location == s.length
-          || !RichDocument.isCode(storage, at: target.location)
-        if ["```", "~~~"].contains(current) || (current.isEmpty && atBlockEnd && lineRange.location > 0) {
-          let replaceRange = current.isEmpty
-            ? NSRange(location: lineRange.location - 1, length: 1)
-            : line
-          replaceRich(replaceRange, NSAttributedString(string: "\n"))
+        // Only an explicit closing fence leaves a code block. Empty code lines
+        // remain code; Cmd + Return is the dedicated exit gesture.
+        if ["```", "~~~"].contains(current) {
+          replaceRich(line, NSAttributedString(string: "\n"))
           return true
         }
       }

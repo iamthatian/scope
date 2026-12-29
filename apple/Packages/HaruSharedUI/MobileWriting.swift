@@ -270,7 +270,7 @@
         else { return false }
         return firstRect(for:range).intersects(bounds)
       }, dark: traitCollection.userInterfaceStyle == .dark, font: base, width: bounds.width > 32 ? bounds.width : 340,
-                            local: inlineFile) { [weak self] in
+                            local: inlineFile, scope: range) { [weak self] _ in
         self?.setNeedsLayout()
         self?.invalidateIntrinsicContentSize()
       }

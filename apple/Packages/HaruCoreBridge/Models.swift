@@ -1022,10 +1022,85 @@ struct RichDocument: Equatable {
     return lines.count > 1 || first.contains(";")
   }
 
+  /// Explicit semantic context at an insertion boundary. A caret is a boundary,
+  /// not a character; resolve it from the paragraph that will receive input.
+  enum InsertionContext: Equatable {
+    case body
+    case heading(level: Int)
+    case code(language: String)
+    case list(indent: Int)
+    case quote
+  }
+
+  static func insertionContext(in storage: NSAttributedString, at index: Int) -> InsertionContext {
+    let length = storage.length
+    guard length > 0 else { return .body }
+    let ns = storage.string as NSString
+    let loc = min(max(0, index), length)
+
+    // The paragraph that will receive inserted characters.
+    let startsParagraph = loc > 0 && ns.character(at: loc - 1) == 10
+    let paragraphStart: Int
+    if startsParagraph {
+      paragraphStart = loc
+    } else {
+      paragraphStart = ns.lineRange(for: NSRange(location: min(loc, length - 1), length: 0)).location
+    }
+
+    // Semantic block membership is stored per character. For an empty
+    // paragraph (including a trailing newline at EOF), inherit context only
+    // from the preceding paragraph terminator.
+    if paragraphStart >= length {
+      guard loc > 0 else { return .body }
+      let attrs = storage.attributes(at: length - 1, effectiveRange: nil)
+      if attrs[RichRun.key("payload")] == nil,
+        let lang = attrs[RichRun.key("fence")] as? String
+      {
+        return .code(language: lang)
+      }
+      return .body
+    }
+    let attrs = storage.attributes(at: paragraphStart, effectiveRange: nil)
+    if attrs[RichRun.key("payload")] == nil,
+      let lang = attrs[RichRun.key("fence")] as? String
+    {
+      return .code(language: lang)
+    }
+    let line = ns.lineRange(for: NSRange(location: paragraphStart, length: 0))
+    let contentEnd = line.length > 0 && ns.character(at: NSMaxRange(line) - 1) == 10
+      ? NSMaxRange(line) - 1 : NSMaxRange(line)
+    guard line.location < contentEnd else { return .body }
+    if let level = (attrs[RichRun.key("heading")] as? String).flatMap(Int.init) {
+      return .heading(level: level)
+    }
+    if attrs[RichRun.key("quote")] != nil { return .quote }
+    var i = line.location
+    var spaces = 0
+    while i < contentEnd, ns.character(at: i) == 32 || ns.character(at: i) == 9 {
+      spaces += ns.character(at: i) == 9 ? 2 : 1
+      i += 1
+    }
+    if i < contentEnd {
+      let ch = ns.character(at: i)
+      if ch == 0x2022 || ch == 0x2610 || ch == 0x2611 {
+        return .list(indent: spaces / 2)
+      }
+      if ch >= 48 && ch <= 57 {
+        var j = i
+        while j < contentEnd, ns.character(at: j) >= 48 && ns.character(at: j) <= 57 { j += 1 }
+        if j < contentEnd, ns.character(at: j) == 46 || ns.character(at: j) == 41,
+          j + 1 < contentEnd, ns.character(at: j + 1) == 32
+        {
+          return .list(indent: spaces / 2)
+        }
+      }
+    }
+    return .body
+  }
+
   static func isCode(_ storage: NSAttributedString, at index: Int) -> Bool {
-    guard storage.length > 0 else { return false }
-    let attrs = storage.attributes(at: min(max(0,index),storage.length-1), effectiveRange: nil)
-    return attrs[RichRun.key("fence")] != nil && attrs[RichRun.key("payload")] == nil
+    if case .code = insertionContext(in: storage, at: index) { return true }
+    return false
   }
 
   // Only infer bare diagram and TeX snippets on paste, never from ordinary stored text.

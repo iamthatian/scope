@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 /// Two-pass native table layout engine:
 /// Pass 1: Content-aware column sizing with manual width preservation, redistribution, and overflow.
@@ -42,12 +43,40 @@ final class HaruTableLayout {
   private var cachedFontSize: CGFloat = 0
   private var cachedManualWidths: [Int: CGFloat] = [:]
   private var cellAttrCache: [CellCacheKey: NSAttributedString] = [:]
+  private var cellWidthCache: [CellCacheKey: CGFloat] = [:]
+  private var cellHeightCache: [CellHeightKey: CGFloat] = [:]
 
   private struct CellCacheKey: Hashable {
     let markdown: String
     let isHeader: Bool
     let alignment: HaruTableAlignment
     let fontSizeHalf: Int
+  }
+
+  private struct CellHeightKey: Hashable {
+    let markdown: String
+    let isHeader: Bool
+    let alignment: HaruTableAlignment
+    let fontSizeHalf: Int
+    let widthHalf: Int
+  }
+
+  private func intrinsicWidth(
+    for cell: HaruTableCell,
+    isHeader: Bool,
+    alignment: HaruTableAlignment,
+    baseFont: NSFont
+  ) -> CGFloat {
+    let key = CellCacheKey(
+      markdown: cell.markdown, isHeader: isHeader,
+      alignment: alignment, fontSizeHalf: Int((baseFont.pointSize * 2).rounded()))
+    if let hit = cellWidthCache[key] { return hit }
+    let width = attributedString(
+      for: cell, isHeader: isHeader, alignment: alignment, baseFont: baseFont
+    ).size().width
+    if cellWidthCache.count > 4096 { cellWidthCache.removeAll(keepingCapacity: true) }
+    cellWidthCache[key] = width
+    return width
   }
 
   func setManualWidth(_ width: CGFloat, forColumn col: Int) {
@@ -121,8 +150,7 @@ final class HaruTableLayout {
   func compute(
     table: HaruTableBlock,
     availableWidth: CGFloat,
-    baseFont: NSFont,
-    allowManualOverflow: Bool = false
+    baseFont: NSFont
   ) {
     let width = max(180, floor(availableWidth))
     let cols = table.columnCount
@@ -133,8 +161,7 @@ final class HaruTableLayout {
     if cachedTable == table,
       abs(cachedAvailableWidth - width) < 0.5,
       abs(cachedFontSize - baseFont.pointSize) < 0.1,
-      cachedManualWidths == manualWidths,
-      !allowManualOverflow
+      cachedManualWidths == manualWidths
     {
       return
     }
@@ -160,7 +187,8 @@ final class HaruTableLayout {
         if !md.isEmpty { hasContent[c] = true }
         let attr = attributedString(
           for: row.cells[c], isHeader: isHeader, alignment: table.alignments[c], baseFont: baseFont)
-        let natural = ceil(attr.size().width) + hPad + 2
+        let natural = ceil(intrinsicWidth(
+          for: row.cells[c], isHeader: isHeader, alignment: table.alignments[c], baseFont: baseFont)) + hPad + 2
         prefWidths[c] = max(prefWidths[c], min(natural, width * 0.65))
         let text = attr.string
         if !text.isEmpty {
@@ -181,13 +209,30 @@ final class HaruTableLayout {
     let sumMin = minWidths.reduce(0, +)
     var allocated = Array(repeating: Self.minColumnWidth, count: cols)
 
-    if sumMin >= width {
-      // Wide table whose minimum widths exceed the document column:
-      // honor minimums (and any larger manual widths) and let horizontal scroll handle overflow.
-      for c in 0..<cols {
-        allocated[c] = max(minWidths[c], manualWidths[c] ?? minWidths[c])
+    // Resolved widths are frozen once any column is manually resized. A
+    // manual resize adjusts only the targeted column; contentWidth may exceed
+    // viewportWidth, which is a legitimate scrollable layout result.
+    let hasManual = !manualWidths.isEmpty
+    if hasManual {
+      let seed: [CGFloat]
+      if columnWidths.count == cols {
+        seed = columnWidths
+      } else {
+        // New table shape: derive a sensible baseline, then apply manual widths.
+        seed = prefWidths.map { max($0.rounded(.down), Self.minColumnWidth) }
       }
-    } else if manualWidths.isEmpty {
+      for c in 0..<cols {
+        if let manual = manualWidths[c] {
+          allocated[c] = max(Self.minColumnWidth, manual.rounded())
+        } else {
+          allocated[c] = max(Self.minColumnWidth, seed[c])
+        }
+      }
+    } else if sumMin >= width {
+      // Wide table whose minimum widths exceed the document column:
+      // honor minimums and let horizontal scroll handle overflow.
+      for c in 0..<cols { allocated[c] = minWidths[c] }
+    } else {
       let sumPref = prefWidths.reduce(0, +)
       if sumPref <= width {
         // Distribute extra space gently by preference weight so narrow columns stay compact.
@@ -207,88 +252,6 @@ final class HaruTableLayout {
       }
       let remainder = width - allocated.reduce(0, +)
       if cols > 0 { allocated[cols - 1] += remainder }
-    } else {
-      // Preserve manually resized widths where possible while redistributing auto columns
-      // (and scaling manual widths cleanly if adding a column or shrinking the viewport).
-      var manualIndices: [Int] = []
-      var autoIndices: [Int] = []
-      var manualTargets: [CGFloat] = Array(repeating: 0, count: cols)
-      var sumManual: CGFloat = 0
-      var sumAutoMin: CGFloat = 0
-      var sumAutoPref: CGFloat = 0
-
-      for c in 0..<cols {
-        if let m = manualWidths[c] {
-          let clamped = max(minWidths[c], m)
-          manualIndices.append(c)
-          manualTargets[c] = clamped
-          sumManual += clamped
-        } else {
-          autoIndices.append(c)
-          sumAutoMin += minWidths[c]
-          sumAutoPref += prefWidths[c]
-        }
-      }
-
-      if allowManualOverflow && sumManual + sumAutoMin > width {
-        // User is actively dragging a column wider than the viewport: honor drag & scroll horizontally.
-        for c in manualIndices { allocated[c] = manualTargets[c] }
-        for c in autoIndices { allocated[c] = minWidths[c] }
-      } else if autoIndices.isEmpty {
-        // All columns manually sized: scale gently to fit width if overflowing or underfilling.
-        let sumManualMin = manualIndices.reduce(CGFloat(0)) { $0 + minWidths[$1] }
-        if sumManual <= width {
-          let extra = width - sumManual
-          for c in manualIndices {
-            let weight = sumManual > 0 ? (manualTargets[c] / sumManual) : (1.0 / CGFloat(cols))
-            allocated[c] = floor(manualTargets[c] + extra * weight)
-          }
-        } else {
-          let flexTotal = max(1, sumManual - sumManualMin)
-          let availableFlex = max(0, width - sumManualMin)
-          for c in manualIndices {
-            let flex = max(0, manualTargets[c] - minWidths[c])
-            allocated[c] = floor(minWidths[c] + availableFlex * (flex / flexTotal))
-          }
-        }
-        let remainder = width - allocated.reduce(0, +)
-        if cols > 0 { allocated[cols - 1] += remainder }
-      } else if sumManual + sumAutoPref <= width {
-        // Keep manual columns exact; distribute remaining space among auto columns.
-        for c in manualIndices { allocated[c] = manualTargets[c] }
-        let extra = width - sumManual - sumAutoPref
-        for c in autoIndices {
-          let weight = sumAutoPref > 0 ? (prefWidths[c] / sumAutoPref) : (1.0 / CGFloat(autoIndices.count))
-          allocated[c] = floor(prefWidths[c] + extra * weight)
-        }
-        if let lastAuto = autoIndices.last {
-          allocated[lastAuto] += width - allocated.reduce(0, +)
-        }
-      } else if sumManual + sumAutoMin <= width {
-        // Keep manual columns exact; compress auto columns between min and preferred.
-        for c in manualIndices { allocated[c] = manualTargets[c] }
-        let flexTotal = max(1, sumAutoPref - sumAutoMin)
-        let availableFlex = max(0, width - sumManual - sumAutoMin)
-        for c in autoIndices {
-          let flex = max(0, prefWidths[c] - minWidths[c])
-          allocated[c] = floor(minWidths[c] + availableFlex * (flex / flexTotal))
-        }
-        if let lastAuto = autoIndices.last {
-          allocated[lastAuto] += width - allocated.reduce(0, +)
-        }
-      } else {
-        // Viewport narrowed or column added: give auto columns minWidth and compress manual columns toward minWidth.
-        for c in autoIndices { allocated[c] = minWidths[c] }
-        let sumManualMin = manualIndices.reduce(CGFloat(0)) { $0 + minWidths[$1] }
-        let flexTotal = max(1, sumManual - sumManualMin)
-        let availableFlex = max(0, width - sumAutoMin - sumManualMin)
-        for c in manualIndices {
-          let flex = max(0, manualTargets[c] - minWidths[c])
-          allocated[c] = floor(minWidths[c] + availableFlex * (flex / flexTotal))
-        }
-        let remainder = width - allocated.reduce(0, +)
-        if cols > 0 { allocated[cols - 1] += remainder }
-      }
     }
 
     columnWidths = allocated
@@ -316,10 +279,17 @@ final class HaruTableLayout {
         if cellText.isEmpty { continue }
         let attr = attributedString(
           for: row.cells[c], isHeader: isHeader, alignment: table.alignments[c], baseFont: baseFont)
-        let singleW = attr.size().width
+        let singleW = intrinsicWidth(
+          for: row.cells[c], isHeader: isHeader, alignment: table.alignments[c], baseFont: baseFont)
+        let heightKey = CellHeightKey(
+          markdown: cellText, isHeader: isHeader, alignment: table.alignments[c],
+          fontSizeHalf: Int((baseFont.pointSize * 2).rounded()),
+          widthHalf: Int((contentW * 2).rounded()))
         let cellH: CGFloat
         if singleW <= contentW && !cellText.contains("\n") {
           cellH = ceil(attr.size().height)
+        } else if let cached = cellHeightCache[heightKey] {
+          cellH = cached
         } else {
           let rect = attr.boundingRect(
             with: NSSize(width: contentW, height: .greatestFiniteMagnitude),
@@ -327,6 +297,8 @@ final class HaruTableLayout {
             context: nil
           )
           cellH = ceil(rect.height)
+          if cellHeightCache.count > 16384 { cellHeightCache.removeAll(keepingCapacity: true) }
+          cellHeightCache[heightKey] = cellH
         }
         if cellH > maxCellH { maxCellH = cellH }
       }
@@ -500,11 +472,20 @@ final class HaruTableAttachmentViewProvider: NSTextAttachmentViewProvider {
 
 /// Subtle perimeter rail button that highlights softly on hover without obscuring table content.
 @MainActor
-private final class HaruTableRailButton: NSButton {
+final class HaruTableRailButton: NSButton {
+  enum Kind { case menu, addRow, addCol }
+  var kind: Kind = .menu
+  var onPressChanged: ((Bool) -> Void)?
   private var hovering = false
   private var area: NSTrackingArea?
   private let tipID = UUID()
   var haruTip: HaruTooltipContent?
+
+  override func mouseDown(with event: NSEvent) {
+    onPressChanged?(true)
+    super.mouseDown(with: event)
+    onPressChanged?(false)
+  }
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -705,9 +686,34 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   private var activeCell: HaruTableCellPos?
   private var cellSelection: HaruTableCellRange?
   private var isEditingCell = false
-  private var isHovered = false
   private var isResizingColumn = false
   private var trackingAreaRef: NSTrackingArea?
+
+  private enum HoverRegion: Equatable {
+    case cells
+    case rightEdge
+    case bottomEdge
+  }
+  private struct InteractionState {
+    var hoveredRegion: HoverRegion?
+    var pressedControl: HaruTableRailButton.Kind?
+    var menuPresented = false
+    var resizingColumn: Int?
+  }
+  private var interaction = InteractionState() {
+    didSet {
+      if interaction.hoveredRegion != oldValue.hoveredRegion
+        || interaction.pressedControl != oldValue.pressedControl
+        || interaction.menuPresented != oldValue.menuPresented
+        || interaction.resizingColumn != oldValue.resizingColumn
+      {
+        updateControlVisibility()
+      }
+    }
+  }
+  private let leftFade = CAGradientLayer()
+  private let rightFade = CAGradientLayer()
+  private var scrollObserver: NSObjectProtocol?
 
   // Quiet perimeter controls (reserved outside the table grid — shown only on hover or focus)
   private let tableCaption = NSTextField(labelWithString: "Table")
@@ -727,6 +733,16 @@ final class HaruTableView: NSView, NSTextViewDelegate {
 
     scrollView.documentView = gridView
     addSubview(scrollView)
+    scrollView.contentView.postsBoundsChangedNotifications = true
+    scrollObserver = NotificationCenter.default.addObserver(
+      forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor [weak self] in self?.updateOverflowFades() }
+    }
+    leftFade.isHidden = true
+    rightFade.isHidden = true
+    layer?.addSublayer(leftFade)
+    layer?.addSublayer(rightFade)
 
     gridView.onCellClick = { [weak self] pos, shift in
       self?.handleCellClick(pos, extending: shift)
@@ -739,6 +755,14 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     }
     gridView.onColumnReset = { [weak self] col in
       self?.handleColumnReset(col: col)
+    }
+    gridView.onHoverChanged = { [weak self] inside in
+      guard let self, self.attachment.isEditable else { return }
+      if inside {
+        self.interaction.hoveredRegion = .cells
+      } else if self.interaction.hoveredRegion == .cells {
+        self.interaction.hoveredRegion = nil
+      }
     }
 
     configurePerimeterControls()
@@ -754,18 +778,22 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     tableCaption.isHidden = true
     addSubview(tableCaption)
 
-    func styleRail(_ btn: HaruTableRailButton, symbol: String, tooltip: String, action: Selector) {
+    func styleRail(_ btn: HaruTableRailButton, kind: HaruTableRailButton.Kind, symbol: String, tooltip: String, action: Selector) {
+      btn.kind = kind
       btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)?
         .withSymbolConfiguration(.init(pointSize: 10.5, weight: .medium))
       btn.haruTip = HaruTooltipContent(title: tooltip)
       btn.target = self
       btn.action = action
       btn.isHidden = true
+      btn.onPressChanged = { [weak self] pressed in
+        self?.interaction.pressedControl = pressed ? kind : nil
+      }
       addSubview(btn)
     }
-    styleRail(menuButton, symbol: "ellipsis", tooltip: "Table options", action: #selector(openTableMenu(_:)))
-    styleRail(addRowButton, symbol: "plus", tooltip: "Add row below", action: #selector(appendRowAction(_:)))
-    styleRail(addColButton, symbol: "plus", tooltip: "Add column on right", action: #selector(appendColumnAction(_:)))
+    styleRail(menuButton, kind: .menu, symbol: "ellipsis", tooltip: "Table options", action: #selector(openTableMenu(_:)))
+    styleRail(addRowButton, kind: .addRow, symbol: "plus", tooltip: "Add row below", action: #selector(appendRowAction(_:)))
+    styleRail(addColButton, kind: .addCol, symbol: "plus", tooltip: "Add column on right", action: #selector(appendColumnAction(_:)))
   }
 
   private func makeCellEditor() -> HaruTableCellEditor {
@@ -806,13 +834,12 @@ final class HaruTableView: NSView, NSTextViewDelegate {
 
   /// Synchronously recomputes table column/row geometry and positions subviews.
   /// Call before focusing newly inserted cells so `cellRect` is never stale.
-  func recomputeLayoutNow(allowManualOverflow: Bool = false) {
+  func recomputeLayoutNow() {
     let viewportW = tableViewportWidth
     attachment.layout.compute(
       table: attachment.table,
       availableWidth: viewportW,
-      baseFont: attachment.baseFont,
-      allowManualOverflow: allowManualOverflow
+      baseFont: attachment.baseFont
     )
     let tableW = attachment.layout.totalWidth
     let tableH = attachment.layout.totalHeight
@@ -821,13 +848,6 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     scrollView.frame = NSRect(x: 0, y: topY, width: viewportW, height: tableH)
     scrollView.hasHorizontalScroller = tableW > viewportW + 0.5
     gridView.frame = NSRect(x: 0, y: 0, width: max(viewportW, tableW), height: tableH)
-
-    let showControls = (isHovered || isEditingCell || cellSelection != nil || isResizingColumn) && attachment.isEditable
-    tableCaption.isHidden = !showControls
-    for btn in [menuButton, addRowButton, addColButton] {
-      btn.updateChrome()
-      btn.isHidden = !showControls
-    }
 
     let visibleRight = min(viewportW, tableW)
     // Top bar: strictly above header row (y: 0..<topRailHeight)
@@ -838,7 +858,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       x: visibleRight + HaruTableLayout.rightRailGap,
       y: topY,
       width: HaruTableLayout.rightRailWidth,
-      height: tableH
+      height: min(tableH, max(0, bounds.height - topY))
     )
     // Bottom rail: strictly below last row of table
     addRowButton.frame = NSRect(
@@ -848,15 +868,62 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       height: HaruTableLayout.bottomRailHeight
     )
 
+    updateControlVisibility()
+    updateOverflowFades()
+
     if isEditingCell, let cell = activeCell {
       positionCellEditor(at: cell)
     }
     gridView.needsDisplay = true
   }
 
+  private func updateControlVisibility() {
+    let editable = attachment.isEditable
+    let region = interaction.hoveredRegion
+    let interacting = interaction.pressedControl != nil || interaction.menuPresented
+      || interaction.resizingColumn != nil
+    let menuVisible = editable && (region != nil || interacting || isEditingCell || cellSelection != nil)
+    let columnVisible = editable && (region == .rightEdge || interaction.pressedControl == .addCol)
+    let rowVisible = editable && (region == .bottomEdge || interaction.pressedControl == .addRow)
+    tableCaption.isHidden = !menuVisible
+    menuButton.updateChrome()
+    addRowButton.updateChrome()
+    addColButton.updateChrome()
+    menuButton.isHidden = !menuVisible
+    addColButton.isHidden = !columnVisible
+    addRowButton.isHidden = !rowVisible
+  }
+
+  private func updateOverflowFades() {
+    guard bounds.width > 0 else { return }
+    let viewportW = tableViewportWidth
+    let topY: CGFloat = attachment.isEditable ? HaruTableLayout.topRailHeight : 0
+    let tableH = min(attachment.layout.totalHeight, max(0, bounds.height - topY))
+    let contentW = attachment.layout.totalWidth
+    let offsetX = scrollView.contentView.bounds.origin.x
+    let fadeWidth: CGFloat = 18
+    let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    let base = isDark ? NSColor(white: 0.11, alpha: 1) : NSColor(white: 0.98, alpha: 1)
+    let showLeft = offsetX > 0.5 && attachment.isEditable
+    let showRight = attachment.isEditable && offsetX + viewportW < contentW - 0.5
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    leftFade.frame = CGRect(x: 0, y: topY, width: fadeWidth, height: tableH)
+    rightFade.frame = CGRect(x: max(0, viewportW - fadeWidth), y: topY, width: fadeWidth, height: tableH)
+    leftFade.isHidden = !showLeft
+    rightFade.isHidden = !showRight
+    leftFade.colors = [base.cgColor, base.withAlphaComponent(0).cgColor]
+    leftFade.startPoint = CGPoint(x: 0, y: 0.5)
+    leftFade.endPoint = CGPoint(x: 1, y: 0.5)
+    rightFade.colors = [base.withAlphaComponent(0).cgColor, base.cgColor]
+    rightFade.startPoint = CGPoint(x: 0, y: 0.5)
+    rightFade.endPoint = CGPoint(x: 1, y: 0.5)
+    CATransaction.commit()
+  }
+
   override func layout() {
     super.layout()
-    recomputeLayoutNow(allowManualOverflow: isResizingColumn)
+    recomputeLayoutNow()
   }
 
   func refreshLayout() {
@@ -872,7 +939,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     if let area = trackingAreaRef { removeTrackingArea(area) }
     let area = NSTrackingArea(
       rect: .zero,
-      options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+      options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
       owner: self,
       userInfo: nil
     )
@@ -882,14 +949,47 @@ final class HaruTableView: NSView, NSTextViewDelegate {
 
   override func mouseEntered(with event: NSEvent) {
     super.mouseEntered(with: event)
-    isHovered = true
-    needsLayout = true
+    updateHoverRegion(with: event)
+  }
+
+  override func mouseMoved(with event: NSEvent) {
+    super.mouseMoved(with: event)
+    updateHoverRegion(with: event)
   }
 
   override func mouseExited(with event: NSEvent) {
     super.mouseExited(with: event)
-    isHovered = false
-    needsLayout = true
+    // Moving between descendants is not an exit from the composite table.
+    let local = convert(event.locationInWindow, from: nil)
+    guard !bounds.contains(local) else { return }
+    interaction.hoveredRegion = nil
+  }
+
+  private func updateHoverRegion(with event: NSEvent) {
+    guard attachment.isEditable else {
+      interaction.hoveredRegion = nil
+      return
+    }
+    let point = convert(event.locationInWindow, from: nil)
+    guard bounds.contains(point) else {
+      interaction.hoveredRegion = nil
+      return
+    }
+    let rightHit = addColButton.frame.insetBy(dx: -6, dy: 0)
+    let bottomHit = addRowButton.frame.insetBy(dx: 0, dy: -6)
+    let next: HoverRegion?
+    if rightHit.contains(point) {
+      next = .rightEdge
+    } else if bottomHit.contains(point) {
+      next = .bottomEdge
+    } else if scrollView.frame.contains(point) {
+      next = .cells
+    } else {
+      next = nil
+    }
+    if next != interaction.hoveredRegion {
+      interaction.hoveredRegion = next
+    }
   }
 
   // MARK: - Column Resizing
@@ -897,8 +997,9 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   private func handleColumnResize(col: Int, width: CGFloat, finished: Bool) {
     guard attachment.isEditable else { return }
     isResizingColumn = !finished
+    interaction.resizingColumn = finished ? nil : col
     attachment.layout.setManualWidth(width, forColumn: col)
-    recomputeLayoutNow(allowManualOverflow: !finished)
+    recomputeLayoutNow()
     if finished {
       attachment.onReflow?()
     }
@@ -1008,10 +1109,16 @@ final class HaruTableView: NSView, NSTextViewDelegate {
 
   private func commitTableMutation(_ updated: HaruTableBlock) {
     guard updated != attachment.table else { return }
-    attachment.table = updated
-    recomputeLayoutNow()
+    // Capture all interaction state before committing so committing a cell
+    // never clears the active cell, cell selection or control ownership.
+    let retainedCell = activeCell
+    let retainedSelection = cellSelection
+    let wasEditing = isEditingCell
     attachment.onCommit?(updated)
-    attachment.onReflow?()
+    recomputeLayoutNow()
+    activeCell = retainedCell
+    cellSelection = retainedSelection
+    isEditingCell = wasEditing
     refreshLayout()
   }
 
@@ -1280,6 +1387,8 @@ final class HaruTableView: NSView, NSTextViewDelegate {
 
   @objc private func openTableMenu(_ sender: NSButton) {
     commitCellIfNeeded()
+    interaction.menuPresented = true
+    defer { interaction.menuPresented = false }
     let pos = activeCell ?? cellSelection?.focus ?? HaruTableCellPos(row: 1, col: 0)
     let menu = NSMenu()
     func add(_ title: String, _ action: Selector, enabled: Bool = true) {
@@ -1363,6 +1472,12 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     cellEditor.isHidden = true
     attachment.onDeleteTable?()
   }
+
+  deinit {
+    if let scrollObserver {
+      NotificationCenter.default.removeObserver(scrollObserver)
+    }
+  }
 }
 
 /// Lightweight custom-drawn canvas for table cells — draws only rows intersecting `dirtyRect`,
@@ -1379,6 +1494,7 @@ private final class HaruTableGridCanvas: NSView {
   var onColumnResize: ((Int, CGFloat, Bool) -> Void)?
   var onColumnReset: ((Int) -> Void)?
 
+  var onHoverChanged: ((Bool) -> Void)?
   private var hoveredCell: HaruTableCellPos?
   private var hoveredDivider: Int?
   private var draggingDivider: Int?
@@ -1411,7 +1527,13 @@ private final class HaruTableGridCanvas: NSView {
     trackingAreaRef = area
   }
 
+  override func mouseEntered(with event: NSEvent) {
+    super.mouseEntered(with: event)
+    onHoverChanged?(true)
+  }
+
   override func mouseMoved(with event: NSEvent) {
+    onHoverChanged?(true)
     let local = convert(event.locationInWindow, from: nil)
     let nextDivider = attachment.isEditable ? attachment.layout.hitTestColumnDivider(at: local) : nil
     let nextCell = nextDivider == nil ? attachment.layout.hitTestCell(at: local) : nil
@@ -1433,6 +1555,7 @@ private final class HaruTableGridCanvas: NSView {
 
   override func mouseExited(with event: NSEvent) {
     super.mouseExited(with: event)
+    onHoverChanged?(false)
     if hoveredDivider != nil {
       hoveredDivider = nil
       NSCursor.arrow.set()

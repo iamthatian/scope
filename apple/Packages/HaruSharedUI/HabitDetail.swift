@@ -123,14 +123,12 @@ struct HabitDetail: View {
             .font(.system(size: HaruMetrics.documentTitle, weight: .semibold))
             .textFieldStyle(.plain).onSubmit { save() }
           #if os(macOS)
-            ZStack(alignment: .topLeading) {
-              if details.isEmpty { DetailsPlaceholder() }
-              WritingView(view: editor.view, bodyText: $details, focus: false, fitsContent: true,
-                documentChanged: { text, _ in
-                  details = text
-                  runs = editor.view.textStorage.map(RichDocument.runs)
-                }, draftRuns: runs, library: w, record: nil, presenter: editor.presenter)
-            }
+            WritingView(view: editor.view, bodyText: $details, focus: false, fitsContent: true,
+              placeholder: "Add details…",
+              documentChanged: { text, _ in
+                details = text
+                runs = editor.view.textStorage.map(RichDocument.runs)
+              }, draftRuns: runs, library: w, record: nil, presenter: editor.presenter)
           #else
             TextField("Add details…", text: $details, axis: .vertical).textFieldStyle(.plain)
           #endif

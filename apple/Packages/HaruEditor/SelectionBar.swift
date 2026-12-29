@@ -228,14 +228,41 @@ extension ListTextView {
   }
 }
 
+/// Observable formatting state for one persistent toolbar panel.
+@MainActor final class FloatingToolbarModel: ObservableObject {
+  @Published var states: [WritingAction.State] = []
+  var width: CGFloat = 0
+  var tooltipEdge: TooltipPlacement = .top
+  var tooltipCoordinator: TooltipCoordinator?
+  var toolbarTint: Color = .accentColor
+  var perform: ((WritingAction) -> Void)?
+}
+
+private struct FloatingToolbarHost: View {
+  @ObservedObject var model: FloatingToolbarModel
+
+  var body: some View {
+    FloatingEditorToolbar(
+      states: model.states,
+      width: max(1, model.width),
+      tooltipEdge: model.tooltipEdge,
+      tooltipCoordinator: model.tooltipCoordinator,
+      toolbarTint: model.toolbarTint
+    ) { action in model.perform?(action) }
+  }
+}
+
 // Keep the palette outside the document so it never affects line layout or selection.
 final class WritingScrollView: NSScrollView {
   weak var tooltipCoordinator: TooltipCoordinator?
   var toolbarTint: Color = .accentColor
   var reposition: (() -> Void)?
   private var palette: NSPanel?
+  private var toolbarModel: FloatingToolbarModel?
   private var pending: Task<Void, Never>?
   private var presentedRange: NSRange?
+  private var presentedSelection: NSRange?
+  private var isPerformingToolbarAction = false
   private let searchOverlay = SearchScrollbarOverlayView()
 
   func updateSearchMarkers(fractions: [CGFloat], activeFraction: CGFloat?) {
@@ -266,11 +293,13 @@ final class WritingScrollView: NSScrollView {
     pending?.cancel()
     pending = nil
     presentedRange = nil
+    presentedSelection = nil
     if let palette {
       palette.parent?.removeChildWindow(palette)
       palette.orderOut(nil)
       self.palette = nil
     }
+    toolbarModel = nil
   }
 
   override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -295,18 +324,21 @@ final class WritingScrollView: NSScrollView {
 
   override func reflectScrolledClipView(_ clipView: NSClipView) {
     super.reflectScrolledClipView(clipView)
-    if palette != nil { refreshSelection() }
+    if palette != nil, !isPerformingToolbarAction { refreshSelection() }
     reposition?()
   }
 
   func refreshSelection() {
     guard let editor = documentView as? ListTextView, let window,
-      window.firstResponder === editor, editor.selectedRange().length > 0 else {
+      (window.firstResponder === editor || isPerformingToolbarAction),
+      editor.selectedRange().length > 0 else {
       dismissPalette()
       return
     }
     if presentedRange != editor.selectedRange() { dismissPalette() }
     guard pending == nil else { return }
+    // Only the initial appearance is debounced while selecting. Once the panel
+    // exists, formatting changes update its model instead of recreating it.
     let delay = palette == nil
     pending = Task { @MainActor [weak self] in
       if delay { try? await Task.sleep(for: .milliseconds(160)) }
@@ -318,7 +350,8 @@ final class WritingScrollView: NSScrollView {
 
   private func positionPalette() {
     guard let editor = documentView as? ListTextView, let window,
-      window.firstResponder === editor, !editor.hasMarkedText(), !editor.sourceMode,
+      (window.firstResponder === editor || (palette != nil && isPerformingToolbarAction)),
+      !editor.hasMarkedText(), !editor.sourceMode,
       editor.isEditable, editor.selectedRanges.count == 1, editor.selectedRange().length > 0,
       let storage = editor.textStorage,
       !(storage.string as NSString).substring(with: editor.selectedRange())
@@ -359,25 +392,41 @@ final class WritingScrollView: NSScrollView {
     }
     let useAbove = fitsAbove
     let states = WritingAction.bar.map { $0.state(in: storage, selection: range) }
-    let bar = FloatingEditorToolbar(
-      states: states, width: visible.width, tooltipEdge: useAbove ? .top : .bottom,
-      tooltipCoordinator: tooltipCoordinator, toolbarTint: toolbarTint
-    ) { [weak self, weak editor] action in
-      guard let self, self.palette?.isVisible == true, let editor,
-        editor.window?.firstResponder === editor, editor.selectedRange() == range else { return }
-      self.dismissPalette()
-      editor.applyStyle(action)
-      self.refreshSelection()
-    }
-    let width = bar.barWidth
+    let barWidth = min(visible.width, CGFloat(WritingAction.bar.count * 30 + 24))
     let frame = NSRect(
-      x: max(visible.minX, min(first.midX - width / 2, visible.maxX - width)),
-      y: useAbove ? above : below, width: width, height: height)
+      x: max(visible.minX, min(first.midX - barWidth / 2, visible.maxX - barWidth)),
+      y: useAbove ? above : below, width: barWidth, height: height)
     let target = window.convertToScreen(convert(frame, to: nil))
-    if let palette {
+    if let palette, let model = toolbarModel {
+      // Retain panel, host view and selection ownership; reflect the new
+      // formatting state and reposition only when geometry changed.
+      if model.states != states { model.states = states }
+      model.width = visible.width
+      model.tooltipEdge = useAbove ? .top : .bottom
+      presentedRange = range
       if palette.frame != target { palette.setFrame(target, display: true) }
       return
     }
+    let model = FloatingToolbarModel()
+    model.states = states
+    model.width = visible.width
+    model.tooltipEdge = useAbove ? .top : .bottom
+    model.tooltipCoordinator = tooltipCoordinator
+    model.toolbarTint = toolbarTint
+    model.perform = { [weak self, weak editor] action in
+      guard let self, self.palette?.isVisible == true, let editor,
+        editor.selectedRange() == range else { return }
+      self.isPerformingToolbarAction = true
+      defer { self.isPerformingToolbarAction = false }
+      editor.applyStyle(action)
+      // Update formatting state in place. The panel and its selection
+      // ownership survive the formatting transaction.
+      if let storage = editor.textStorage, let model = self.toolbarModel {
+        model.states = WritingAction.bar.map { $0.state(in: storage, selection: range) }
+      }
+      self.positionPalette()
+    }
+    let bar = FloatingToolbarHost(model: model)
 
     // SwiftUI can paint over subviews added directly to its hosting view while
     // leaving their hit regions live. Keep drawing and hit testing together.
@@ -403,6 +452,7 @@ final class WritingScrollView: NSScrollView {
     panel.contentView = host
     panel.setFrame(target, display: true)
     presentedRange = range
+    toolbarModel = model
     palette = panel
     window.addChildWindow(panel, ordered: .above)
     panel.orderFront(nil)

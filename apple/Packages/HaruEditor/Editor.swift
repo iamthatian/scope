@@ -9,6 +9,7 @@ struct WritingView: NSViewRepresentable {
   let focus: Bool
   var fitsContent = false
   var journal = false
+  var placeholder = ""
   var query = ""
   var makeEmbed: ((String) -> HaruEmbedAttachment?)?
   var documentChanged: ((String, [DocumentEmbed]) -> Void)?
@@ -85,6 +86,7 @@ struct WritingView: NSViewRepresentable {
     }
     context.coordinator.documentChanged = documentChanged
     context.coordinator.onTextDidChange = onTextDidChange
+    view.placeholder = placeholder.isEmpty ? nil : placeholder
     view.inlineFile = { [weak library, record] target in
       guard let library, let record else { return nil }
       return InlineObjects.file(target, library: library, record: record)
@@ -135,15 +137,29 @@ struct WritingView: NSViewRepresentable {
       let container = view.textContainer, let layout = view.textLayoutManager
     else { return nil }
 
-    // Measure with the editor's own formatting and inline attachments at the proposed width.
+    // Pure scrolling, hover and selection must not force a full-document measurement.
+    let backingScale = nsView.window?.backingScaleFactor ?? 2
+    let key = Coordinator.MeasurementKey(
+      documentRevision: view.documentRevision,
+      layoutRevision: view.layoutRevision,
+      widthInPixels: Int((width * backingScale).rounded()),
+      fontHalfPoints: Int((writingFont.pointSize * 2).rounded())
+    )
+    if let cached = context.coordinator.measuredHeights[key] {
+      return CGSize(width: width, height: cached)
+    }
     let inset = view.textContainerInset
     let lineWidth = max(1, width - 2 * inset.width)
-    if container.size.width != lineWidth {
+    if abs(container.size.width - lineWidth) > 0.5 {
       container.size = CGSize(width: lineWidth, height: .greatestFiniteMagnitude)
     }
     layout.ensureLayout(for: layout.documentRange)
-    let height = ceil(layout.usageBoundsForTextContainer.maxY + 2 * inset.height)
-    return CGSize(width: width, height: max(28, height))
+    let height = max(28, ceil(layout.usageBoundsForTextContainer.maxY + 2 * inset.height))
+    if context.coordinator.measuredHeights.count > 64 {
+      context.coordinator.measuredHeights.removeAll(keepingCapacity: true)
+    }
+    context.coordinator.measuredHeights[key] = height
+    return CGSize(width: width, height: height)
   }
 
   func updateNSView(_ scroll: NSScrollView, context: Context) {
@@ -155,6 +171,7 @@ struct WritingView: NSViewRepresentable {
     context.coordinator.suggestions.configure(library, id: record)
     context.coordinator.documentChanged = documentChanged
     context.coordinator.onTextDidChange = onTextDidChange
+    view.placeholder = placeholder.isEmpty ? nil : placeholder
     view.inlineFile = { [weak library, record] target in
       guard let library, let record else { return nil }
       return InlineObjects.file(target, library: library, record: record)
@@ -188,9 +205,16 @@ struct WritingView: NSViewRepresentable {
     coordinator.suggestions.dismiss()
     (scroll.documentView as? ListTextView)?.linkPopover?.close()
   }
-  @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
-    let suggestions = EditorSuggestions()
-    var lastQuery = ""
+    @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+      struct MeasurementKey: Hashable {
+        let documentRevision: UInt64
+        let layoutRevision: UInt64
+        let widthInPixels: Int
+        let fontHalfPoints: Int
+      }
+      let suggestions = EditorSuggestions()
+      var lastQuery = ""
+      var measuredHeights: [MeasurementKey: CGFloat] = [:]
     var documentChanged: ((String, [DocumentEmbed]) -> Void)?
     var onTextDidChange: ((String, UInt64) -> Void)?
     var text: Binding<String>
@@ -211,10 +235,12 @@ struct WritingView: NSViewRepresentable {
       if let view = notification.object as? ListTextView, !view.hasMarkedText() {
         view.bumpDocumentRevision()
         let currentEmbeds = view.currentEmbeds().map { DocumentEmbed(offset: $0.0, id: $0.1) }
+        let publishedRuns = view.textStorage.map(RichDocument.runs) ?? []
+        view.notePublishedDocument(body: view.string, runs: publishedRuns)
         if let documentChanged {
           documentChanged(view.string, currentEmbeds)
         } else if let library, let record {
-          library.updateBodyAndEmbeds(view.string, embeds: currentEmbeds, for: record, runs: view.textStorage.map(RichDocument.runs))
+          library.updateBodyAndEmbeds(view.string, embeds: currentEmbeds, for: record, runs: publishedRuns)
         } else {
           text.wrappedValue = view.string
         }
@@ -559,17 +585,6 @@ struct WritingView: NSViewRepresentable {
     }
   }
 
-  struct DetailsPlaceholder: View {
-    @AppStorage("HaruEditorScale") private var scale = 1.0
-
-    var body: some View {
-      Text("Add details…")
-        .font(.system(size: ((HaruDocumentTypography.bodySize * scale) * 2).rounded() / 2))
-        .foregroundStyle(.secondary)
-        .allowsHitTesting(false)
-    }
-  }
-
   struct TaskDetails: View {
     @ObservedObject var w: AppModel
     let row: Row
@@ -593,27 +608,23 @@ struct WritingView: NSViewRepresentable {
 
     var body: some View {
       VStack(alignment: .leading, spacing: 10) {
-        ZStack(alignment: .topLeading) {
-          if text.isEmpty {
-            DetailsPlaceholder()
-          }
-          HStack(alignment: .top, spacing: 8) {
-            WritingView(
-              view: owner.view, bodyText: $text, embeds: row.embeds ?? [], focus: false,
-              fitsContent: true, query: w.filter.titleOnly ? "" : query,
-              onTextDidChange: { text, rev in
-                owner.findSession.documentDidChange(text: text, revision: rev)
-              },
-              onAttachFile: { owner.pickingFile = true },
-              onRecordAudio: { owner.recordingAudio = true },
-              library: w, record: row.id,
-              presenter: owner.presenter)
-              .focusedValue(\.writingEditor, owner.view)
-              .modifier(TaskLineCommands(w: w, row: row, owner: owner, text: text))
-            if !query.isEmpty && !w.filter.titleOnly {
-              OccurrenceControls { owner.view.navigate(query, backward: $0) }
-                .buttonStyle(.borderless)
-            }
+        HStack(alignment: .top, spacing: 8) {
+          WritingView(
+            view: owner.view, bodyText: $text, embeds: row.embeds ?? [], focus: false,
+            fitsContent: true, placeholder: "Add details…",
+            query: w.filter.titleOnly ? "" : query,
+            onTextDidChange: { text, rev in
+              owner.findSession.documentDidChange(text: text, revision: rev)
+            },
+            onAttachFile: { owner.pickingFile = true },
+            onRecordAudio: { owner.recordingAudio = true },
+            library: w, record: row.id,
+            presenter: owner.presenter)
+            .focusedValue(\.writingEditor, owner.view)
+            .modifier(TaskLineCommands(w: w, row: row, owner: owner, text: text))
+          if !query.isEmpty && !w.filter.titleOnly {
+            OccurrenceControls { owner.view.navigate(query, backward: $0) }
+              .buttonStyle(.borderless)
           }
         }
 
@@ -684,26 +695,21 @@ struct WritingView: NSViewRepresentable {
             ).focused($titleFocused)
             .onSubmit { owner.view.window?.makeFirstResponder(owner.view) }
         #endif
-        ZStack(alignment: .topLeading) {
-          if row.body.isEmpty {
-            Text(prompt)
-              .font(.system(size: journal ? HaruDocumentTypography.journalBodySize : HaruDocumentTypography.bodySize))
-              .foregroundStyle(.secondary).allowsHitTesting(false)
-          }
-          WritingView(
-            view: owner.view, bodyText: w.binding(row, \.body), embeds: row.embeds ?? [],
-            focus: w.focusBody == row.id,
-            journal: journal, query: w.filter.titleOnly ? "" : w.query,
-            onTextDidChange: { text, rev in
-              owner.findSession.documentDidChange(text: text, revision: rev)
-            },
-            onAttachFile: { owner.pickingFile = true },
-            onRecordAudio: { owner.recordingAudio = true },
-            library: w, record: row.id,
-            presenter: owner.presenter
-          )
-          .focusedValue(\.writingEditor, owner.view)
-        }.frame(maxHeight: .infinity)
+        WritingView(
+          view: owner.view, bodyText: w.binding(row, \.body), embeds: row.embeds ?? [],
+          focus: w.focusBody == row.id,
+          journal: journal, placeholder: prompt,
+          query: w.filter.titleOnly ? "" : w.query,
+          onTextDidChange: { text, rev in
+            owner.findSession.documentDidChange(text: text, revision: rev)
+          },
+          onAttachFile: { owner.pickingFile = true },
+          onRecordAudio: { owner.recordingAudio = true },
+          library: w, record: row.id,
+          presenter: owner.presenter
+        )
+        .focusedValue(\.writingEditor, owner.view)
+        .frame(maxHeight: .infinity)
         .overlay(alignment: .topTrailing) {
           if owner.findSession.isPresented {
             HaruDocumentFindBar(session: owner.findSession, tint: w.kind.tint)
