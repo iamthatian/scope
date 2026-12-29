@@ -236,6 +236,25 @@ impl Store {
         }
         Ok(())
     }
+    fn effective_project(&self, project_id: &str, setting: &str) -> Result<Option<Value>> {
+        let mut current = project_id.to_owned();
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(current.clone()) {
+            let Ok(project) = self.get(&current) else {
+                return Ok(None);
+            };
+            if project["inheritSettings"][setting] == true {
+                if let Some(parent) = project["parentID"].as_str() {
+                    if self.get(parent).is_ok() {
+                        current = parent.to_owned();
+                        continue;
+                    }
+                }
+            }
+            return Ok(Some(project));
+        }
+        Ok(self.get(project_id).ok())
+    }
     fn apply_completion(
         &self,
         rows: &mut Vec<Value>,
@@ -464,8 +483,9 @@ impl Store {
                             || matches!(key, "duplicate") && category == "canceled" {
                             true
                         } else if let Some(project) = row["collectionID"].as_str() {
-                            self.get(project)?["planning"]["stages"]
-                                .as_array()
+                            self.effective_project(project, "workflow")?
+                                .filter(|p| haru_model::workflow::has_workflow(p))
+                                .and_then(|p| p["planning"]["stages"].as_array().cloned())
                                 .is_some_and(|stages| {
                                     stages
                                         .iter()
@@ -478,13 +498,46 @@ impl Store {
                         return Err(haru_model::Error::Conflict("Workflow changed. Choose a stage in this project."));
                     }
                 }
-                haru_model::tasks::change(
-                    &mut row,
-                    field(request, "command")?,
-                    now,
-                    &request["value"],
-                    rows.len(),
-                )?;
+                if request["command"] == "project" {
+                    let prev_status = row["status"].clone();
+                    let prev_active = row["previousActiveStatus"].clone();
+                    haru_model::tasks::change(
+                        &mut row,
+                        field(request, "command")?,
+                        now,
+                        &request["value"],
+                        rows.len(),
+                    )?;
+                    row["status"] = prev_status;
+                    row["previousActiveStatus"] = prev_active;
+                    let dest_stages = row["collectionID"]
+                        .as_str()
+                        .and_then(|pid| self.effective_project(pid, "workflow").ok().flatten())
+                        .filter(|p| haru_model::workflow::has_workflow(p))
+                        .and_then(|p| p["planning"]["stages"].as_array().cloned());
+                    haru_model::workflow::convert_status_for_destination(
+                        &mut row,
+                        dest_stages.as_deref(),
+                    );
+                } else {
+                    haru_model::tasks::change(
+                        &mut row,
+                        field(request, "command")?,
+                        now,
+                        &request["value"],
+                        rows.len(),
+                    )?;
+                    if matches!(request["command"].as_str(), Some("complete" | "toggle")) {
+                        let has_wf = row["collectionID"]
+                            .as_str()
+                            .and_then(|pid| self.effective_project(pid, "workflow").ok().flatten())
+                            .is_some_and(|p| haru_model::workflow::has_workflow(&p));
+                        if !has_wf {
+                            row["status"] = Value::Null;
+                            row["previousActiveStatus"] = Value::Null;
+                        }
+                    }
+                }
             }
             if !siblings.is_empty() {
                 if let Some(tags) = row["tagIDs"].as_array_mut() {
@@ -515,9 +568,14 @@ impl Store {
                 {
                     let project = self.get(p)?;
                     let plan = &project["planning"];
+                    let effective_rules = self.effective_project(p, "rules")?;
+                    let rules_plan = effective_rules
+                        .as_ref()
+                        .map(|ep| &ep["planning"])
+                        .unwrap_or(plan);
                     if request["value"]["category"] == "started"
                         && row["focusStart"].is_null()
-                        && plan["startFocus"] == true
+                        && rules_plan["startFocus"] == true
                     {
                         row["focusStart"] = now.into();
                     }
@@ -742,21 +800,37 @@ impl Store {
             ensure_entry(id, &by_id, &mut modified_order, &mut before_map, &mut after_map)?;
             let row = after_map.get_mut(id).ok_or("Missing item")?;
 
-            // Apply project change first (since project clears stage/milestone).
+            // Apply project change first (converting status cleanly for destination workflow).
             if has_project {
                 let val = explicit_project.unwrap_or(&Value::Null);
                 if row["collectionID"] != *val {
-                    row["status"] = Value::Null;
                     row["milestoneID"] = Value::Null;
                     row["collectionID"] = val.clone();
                     row["project"] = serde_json::json!("");
+                    let dest_stages = val
+                        .as_str()
+                        .and_then(|pid| self.effective_project(pid, "workflow").ok().flatten())
+                        .filter(|p| haru_model::workflow::has_workflow(p))
+                        .and_then(|p| p["planning"]["stages"].as_array().cloned());
+                    haru_model::workflow::convert_status_for_destination(
+                        row,
+                        dest_stages.as_deref(),
+                    );
                 }
             } else if let Some(ref parent_proj) = inherited_project {
                 if row["collectionID"] != *parent_proj {
-                    row["status"] = Value::Null;
                     row["milestoneID"] = Value::Null;
                     row["collectionID"] = parent_proj.clone();
                     row["project"] = serde_json::json!("");
+                    let dest_stages = parent_proj
+                        .as_str()
+                        .and_then(|pid| self.effective_project(pid, "workflow").ok().flatten())
+                        .filter(|p| haru_model::workflow::has_workflow(p))
+                        .and_then(|p| p["planning"]["stages"].as_array().cloned());
+                    haru_model::workflow::convert_status_for_destination(
+                        row,
+                        dest_stages.as_deref(),
+                    );
                 }
             }
 
@@ -781,9 +855,9 @@ impl Store {
                         || matches!(key, "duplicate") && category == "canceled" {
                         true
                     } else if let Some(project_id) = row["collectionID"].as_str() {
-                        by_id
-                            .get(project_id)
-                            .and_then(|p| p["planning"]["stages"].as_array())
+                        self.effective_project(project_id, "workflow")?
+                            .filter(|p| haru_model::workflow::has_workflow(p))
+                            .and_then(|p| p["planning"]["stages"].as_array().cloned())
                             .is_some_and(|stages| {
                                 stages
                                     .iter()
@@ -956,10 +1030,15 @@ impl Store {
             {
                 if let Some(project) = by_id.get(p) {
                     let plan = &project["planning"];
+                    let effective_rules = self.effective_project(p, "rules")?;
+                    let rules_plan = effective_rules
+                        .as_ref()
+                        .map(|ep| &ep["planning"])
+                        .unwrap_or(plan);
                     if let Some(stage_val) = spec.get("stage") {
                         if stage_val["category"] == "started"
                             && row["focusStart"].is_null()
-                            && plan["startFocus"] == true
+                            && rules_plan["startFocus"] == true
                         {
                             row["focusStart"] = now.into();
                         }

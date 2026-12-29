@@ -1100,7 +1100,7 @@
       let projects = catalog.records
         .filter { $0.kind == .project }
         .map { record in
-          let stages = (record.planning?.stages ?? Stage.standard).map {
+          let stages = catalog.effectiveStages(for: record.id).map {
             ComposerStageSnapshot(id: $0.id, name: $0.name, category: $0.category, hidden: $0.hidden)
           }
           let milestones = (record.planning?.milestones ?? []).map(\.id)

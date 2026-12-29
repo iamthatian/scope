@@ -108,7 +108,7 @@ import AppKit
       }
       return BoardPanel(actions: choices, width: 160)
     case .effort:
-      let scale = w.project(row)?.scale == "Fibonacci" ? [0, 1, 2, 3, 5, 8, 13] : [0, 1, 2, 3, 4, 5]
+      let scale = w.effectiveScale(for: row) == "Fibonacci" ? [0, 1, 2, 3, 5, 8, 13] : [0, 1, 2, 3, 4, 5]
       return BoardPanel(actions: scale.map { points in
         Action(points == 0 ? "Clear effort" : "\(points) pt", points == (row.effort ?? 0) ? "checkmark" : nil) {
           if var current = w.item(row.id) { current.effort = points == 0 ? nil : points; w.save(current) }

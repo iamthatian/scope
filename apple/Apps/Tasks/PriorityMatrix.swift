@@ -17,8 +17,9 @@ final class PriorityMatrix: NSScrollView {
   private var hover: Int? {
     didSet {
       guard oldValue != hover else { return }
-      // Changing a target must leave the AppKit drag source attached.
-      reload(changed: Set([oldValue, hover].compactMap { $0 }))
+      // Update only the affected quadrants incrementally without discarding
+      // mounted views or resetting measured heights during routine dragging.
+      updateProjection(changed: Set([oldValue, hover].compactMap { $0 }))
     }
   }
   private var drag: DragSessionCoordinator { .shared }
@@ -70,7 +71,7 @@ final class PriorityMatrix: NSScrollView {
   /// are hidden rather than removed, so the destination projection is the only
   /// visible copy and surrounding rows never reflow under the pointer.
   private func refreshDragVisibility() {
-    let active = drag.activeTaskIDs
+    let suppressed = drag.suppressedSourceTaskIDs(in: dragScope)
     let target = projectedTarget
     for group in quadrants {
       for (row, view) in group.mounted {
@@ -78,11 +79,60 @@ final class PriorityMatrix: NSScrollView {
           if view.alphaValue != 1 { view.alphaValue = 1 }
           continue
         }
-        let hide = !active.isEmpty && group.index != target && active.contains(group.tasks[row].id)
+        let hide = !suppressed.isEmpty && group.index != target && suppressed.contains(group.tasks[row].id)
         let alpha: CGFloat = hide ? 0 : 1
         if view.alphaValue != alpha { view.alphaValue = alpha }
       }
     }
+  }
+
+  /// Incrementally updates `tasks`, count badge, empty placeholder and mounted
+  /// row indices for `changed` quadrants during dragging without destroying
+  /// quadrant subviews or discarding measured row heights.
+  private func updateProjection(changed: Set<Int>) {
+    guard style != nil, bounds.width > 0 else { return }
+    let base = w.matrixRows()
+    var rows = pendingMatrix.map { projected(base, target: $0.target, ids: $0.ids, committed: true) } ?? base
+    if let hover, pendingMatrix == nil {
+      rows[hover] = projected(base, target: hover, ids: drag.activeTaskIDs, committed: false)[hover]
+    }
+    let estimate: CGFloat = compact ? 44 : 75
+    for i in changed where quadrants.indices.contains(i) {
+      let group = quadrants[i]
+      let oldTasks = group.tasks
+      let oldMounted = group.mounted
+      var mountedByID = [UUID: NSView]()
+      var heightByID = [UUID: CGFloat]()
+      for (rowIndex, task) in oldTasks.enumerated() {
+        if let view = oldMounted[rowIndex] {
+          mountedByID[task.id] = view
+          heightByID[task.id] = view.frame.height + 8
+        }
+      }
+      let nextTasks = rows.indices.contains(i) ? rows[i] : []
+      group.tasks = nextTasks
+      group.heights = RowHeights(nextTasks.count, estimate: estimate)
+      var nextMounted = [Int: NSView]()
+      var keptIDs = Set<UUID>()
+      for (rowIndex, task) in nextTasks.enumerated() {
+        if let view = mountedByID[task.id] {
+          nextMounted[rowIndex] = view
+          keptIDs.insert(task.id)
+          if let h = heightByID[task.id] {
+            group.heights.measure(rowIndex, h)
+          }
+        }
+      }
+      for (id, view) in mountedByID where !keptIDs.contains(id) {
+        view.removeFromSuperview()
+      }
+      group.mounted = nextMounted
+      group.countField?.stringValue = nextTasks.count.formatted()
+      group.countField?.sizeToFit()
+      group.emptyField?.isHidden = !nextTasks.isEmpty
+      group.needsDisplay = true
+    }
+    tileRows()
   }
 
   func update(_ next: BoardStyle) {
@@ -132,10 +182,10 @@ final class PriorityMatrix: NSScrollView {
       group.addSubview(title)
       let count = NSTextField(labelWithString: group.tasks.count.formatted())
       count.textColor = .secondaryLabelColor
-      count.textColor = .secondaryLabelColor
       count.sizeToFit()
       count.frame.origin = CGPoint(x: title.frame.maxX + 4, y: middle - count.frame.height/2)
       group.addSubview(count)
+      group.countField = count
       if w.canCapture {
         let create = BoardButton("", symbol: "plus") { [weak w] in
           guard let w else { return }
@@ -157,12 +207,12 @@ final class PriorityMatrix: NSScrollView {
       rule.frame = CGRect(x: pad - 2, y: pad + (w.canCapture ? 40 : 24), width: available + 4, height: height + 1)
       group.addSubview(rule)
       group.start = rule.frame.maxY + 8
-      if group.tasks.isEmpty {
-        let empty = NSTextField(labelWithString: "No tasks")
-        empty.textColor = .secondaryLabelColor
-        empty.frame = CGRect(x: pad - 2, y: group.start + 14, width: available, height: 20)
-        group.addSubview(empty)
-      }
+      let empty = NSTextField(labelWithString: "No tasks")
+      empty.textColor = .secondaryLabelColor
+      empty.frame = CGRect(x: pad - 2, y: group.start + 14, width: available, height: 20)
+      empty.isHidden = !group.tasks.isEmpty
+      group.addSubview(empty)
+      group.emptyField = empty
     }
     tileRows()
   }
@@ -182,13 +232,13 @@ final class PriorityMatrix: NSScrollView {
       var cursor = origin + offset
       var end = first
       let inset: CGFloat = 6
-      let active = drag.activeTaskIDs
+      let suppressed = drag.suppressedSourceTaskIDs(in: dragScope)
       let target = projectedTarget
       while cursor < visible.maxY && end < n {
         let view = group.mounted[end] ?? makeRow(group.tasks[end], index, width: width - pad * 2 + inset * 2, inset: inset)
         if view.superview == nil { group.addSubview(view); group.mounted[end] = view }
         view.frame.origin = CGPoint(x: pad - inset, y: cursor - y)
-        let hide = !active.isEmpty && group.index != target && active.contains(group.tasks[end].id)
+        let hide = !suppressed.isEmpty && group.index != target && suppressed.contains(group.tasks[end].id)
         let alpha: CGFloat = hide ? 0 : 1
         if view.alphaValue != alpha { view.alphaValue = alpha }
         let stride = view.frame.height + 8
@@ -289,7 +339,8 @@ final class PriorityMatrix: NSScrollView {
         guard let self else { return }
         let rows = self.dragRows(task)
         self.drag.beginTaskDrag(ids: rows.map(\.id),
-          itemHeight: row?.bounds.height, itemWidth: row?.bounds.width, sourceKind: .other)
+          itemHeight: row?.bounds.height, itemWidth: row?.bounds.width,
+          sourceKind: .other, sourceScope: self.dragScope)
       }, onEnd: { [weak self] ok in
         self?.hover = nil
         DragSessionCoordinator.shared.endDrag(committed: ok)
@@ -525,6 +576,10 @@ final class PriorityMatrix: NSScrollView {
     var tasks = [Todo]()
     var heights = RowHeights(0, estimate: 0)
     var mounted = [Int: NSView]()
+    weak var countField: NSTextField?
+    weak var emptyField: NSTextField?
+    private var frozenScreenRect: NSRect?
+    private var settledResult: Bool?
     override init(frame: CGRect) {
       super.init(frame: frame)
       wantsLayer = true
@@ -572,18 +627,72 @@ final class PriorityMatrix: NSScrollView {
       owner.hover = index
       return .move
     }
-    override func draggingExited(_ sender: NSDraggingInfo?) { clearTarget() }
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+      frozenScreenRect = nil
+      clearTarget()
+    }
+
+    private func destinationScreenRect(for ids: [UUID]) -> NSRect? {
+      guard let window, let owner else { return nil }
+      if let firstID = ids.first,
+        let rowIndex = tasks.lastIndex(where: { $0.id == firstID }),
+        let view = mounted[rowIndex] {
+        return window.convertToScreen(convert(view.frame, to: nil))
+      }
+      let inset: CGFloat = 6
+      let width = max(1, bounds.width - owner.pad * 2 + inset * 2)
+      let height = owner.drag.draggedItemHeight ?? (owner.compact ? 36 : 52)
+      let y = start + max(0, heights.total - height)
+      let fallback = CGRect(x: owner.pad - inset, y: y, width: width, height: height)
+      return window.convertToScreen(convert(fallback, to: nil))
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      guard let owner else { return false }
+      let ids = draggedIDs(sender)
+      guard owner.canMove(ids, to: index) else {
+        frozenScreenRect = nil
+        clearTarget()
+        return false
+      }
+      if owner.hover != index { owner.hover = index }
+      frozenScreenRect = destinationScreenRect(for: ids)
+      let local = owner.drag.localPayload != nil
+      if local, frozenScreenRect != nil {
+        sender.animatesToDestination = true
+        owner.drag.beginSettlement()
+      }
+      return true
+    }
+
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
       guard let owner else { return false }
       let values = taskDropValues(sender)
       guard !values.isEmpty else {
+        frozenScreenRect = nil
         clearTarget()
         return false
       }
+      let local = owner.drag.localPayload != nil
+      if local, sender.animatesToDestination, let rect = frozenScreenRect {
+        settleDraggingItems(sender, toScreen: rect)
+      }
+      frozenScreenRect = nil
       let result = owner.move(owner.w.droppedTasks(from: values), to: index)
       if owner.hover == index { owner.hover = nil }
-      owner.drag.endDrag(committed: result)
+      settledResult = local ? result : nil
+      if !local {
+        owner.drag.endDrag(committed: result)
+      }
       return result
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+      guard let result = settledResult, let owner else { return }
+      settledResult = nil
+      if owner.drag.localPayload != nil {
+        owner.drag.endDrag(committed: result)
+      }
     }
   }
 }

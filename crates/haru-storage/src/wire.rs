@@ -58,6 +58,11 @@ mod shape {
         priority: i64,
         archive_days: i64,
         requires: Vec<String>,
+        #[serde(default)]
+        workflow_enabled: Option<bool>,
+        #[serde(default)]
+        workflow_scheme: Option<String>,
+        #[serde(default)]
         stages: Vec<Stage>,
         milestones: Vec<Milestone>,
     }

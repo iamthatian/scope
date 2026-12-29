@@ -48,6 +48,16 @@
         }
       }
     },
+    "%@ (from %@)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ (from %2$@)"
+          }
+        }
+      }
+    },
     "%@ active" : {
 
     },
@@ -552,9 +562,6 @@
 
     },
     "%lld minutes" : {
-
-    },
-    "%lld more messages" : {
 
     },
     "%lld notes" : {
@@ -1397,6 +1404,16 @@
     "%lld visible stages" : {
 
     },
+    "%lld visible stages from %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld visible stages from %2$@"
+          }
+        }
+      }
+    },
     "%lld words" : {
 
     },
@@ -1442,6 +1459,22 @@
     "%lldpt" : {
 
     },
+    "• Estimate scale: %@ · Deadline lead: %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "• Estimate scale: %1$@ · Deadline lead: %2$@"
+          }
+        }
+      }
+    },
+    "• Focus timer on In progress: %@" : {
+
+    },
+    "• Move to Todo when unblocked: %@" : {
+
+    },
     "↑ ↓ Navigate · ↵ Insert · Esc Close" : {
 
     },
@@ -1449,9 +1482,6 @@
 
     },
     "+%lld more" : {
-
-    },
-    "+%lld queued" : {
 
     },
     "+5" : {
@@ -1476,9 +1506,6 @@
 
     },
     "1 item" : {
-
-    },
-    "1 more message" : {
 
     },
     "1 note" : {
@@ -3078,9 +3105,6 @@
     "Close Split" : {
 
     },
-    "Collapse" : {
-
-    },
     "Collapse %@" : {
 
     },
@@ -4016,12 +4040,6 @@
     "Expand composer" : {
 
     },
-    "Expand stack, %lld more messages" : {
-
-    },
-    "Expand stack, 1 more message" : {
-
-    },
     "Expand subtask composer" : {
 
     },
@@ -4791,6 +4809,9 @@
 
     },
     "Indexed text" : {
+
+    },
+    "Inherit from %@" : {
 
     },
     "Ink" : {
@@ -8177,9 +8198,6 @@
     "Show more" : {
 
     },
-    "Show more messages" : {
-
-    },
     "Show more results" : {
 
     },
@@ -8548,6 +8566,9 @@
 
     },
     "Task hierarchy" : {
+
+    },
+    "Task identifiers are off in %@." : {
 
     },
     "Task sequence" : {
@@ -9499,6 +9520,9 @@
 
     },
     "Use the selection bar to edit selected tasks." : {
+
+    },
+    "Using rules from %@:" : {
 
     },
     "Verify and connect" : {

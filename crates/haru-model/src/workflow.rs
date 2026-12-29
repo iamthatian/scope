@@ -2,6 +2,114 @@ use crate::{field, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+/// Returns whether a project explicitly or implicitly has a workflow scheme enabled.
+/// - `planning == null` -> `false` (binary completion)
+/// - `workflowEnabled == false` or `workflowScheme == "none"` -> `false`
+/// - `workflowEnabled == true` or non-empty `workflowScheme != "none"` -> `true`
+/// - Legacy fallback when neither flag is set: `true` iff `planning.stages` is non-empty.
+pub fn has_workflow(project: &Value) -> bool {
+    let plan = &project["planning"];
+    if plan.is_null() {
+        return false;
+    }
+    if let Some(enabled) = plan["workflowEnabled"].as_bool() {
+        return enabled;
+    }
+    if let Some(scheme) = plan["workflowScheme"].as_str() {
+        return !scheme.is_empty() && scheme != "none";
+    }
+    plan["stages"]
+        .as_array()
+        .is_some_and(|stages| !stages.is_empty())
+}
+
+/// Resolves the effective workflow stages for a project, walking `inheritSettings.workflow`.
+/// Returns `None` when the effective project has no workflow scheme (binary completion).
+pub fn effective_stages<'a>(all: &'a [Value], project_id: Option<&'a str>) -> Option<&'a [Value]> {
+    let pid = project_id.filter(|id| !id.is_empty())?;
+    let project = crate::organization::effective_project_in_slice(all, pid, "workflow")?;
+    if !has_workflow(project) {
+        return None;
+    }
+    project["planning"]["stages"]
+        .as_array()
+        .filter(|stages| !stages.is_empty())
+        .map(|stages| stages.as_slice())
+}
+
+/// Returns the default open stage ID for a workflow scheme.
+pub fn default_open_stage(stages: &[Value]) -> Option<&str> {
+    stages
+        .iter()
+        .find(|s| s["category"] == "ready")
+        .or_else(|| {
+            stages
+                .iter()
+                .find(|s| !matches!(s["category"].as_str(), Some("done" | "canceled")))
+        })
+        .and_then(|s| s["id"].as_str())
+}
+
+/// Returns the default completed stage ID for a workflow scheme.
+pub fn default_done_stage(stages: &[Value]) -> Option<&str> {
+    stages
+        .iter()
+        .find(|s| s["category"] == "done")
+        .and_then(|s| s["id"].as_str())
+}
+
+/// Returns the default canceled stage ID for a workflow scheme.
+pub fn default_canceled_stage(stages: &[Value]) -> Option<&str> {
+    stages
+        .iter()
+        .find(|s| s["category"] == "canceled")
+        .and_then(|s| s["id"].as_str())
+}
+
+/// Converts a task's status fields when moving into a destination workflow scheme
+/// (or `None` when moving to a project/Inbox without a workflow scheme).
+/// Preserves the existing status when it is compatible with the destination scheme.
+pub fn convert_status_for_destination(row: &mut Value, dest_stages: Option<&[Value]>) {
+    let Some(stages) = dest_stages else {
+        row["status"] = Value::Null;
+        row["previousActiveStatus"] = Value::Null;
+        return;
+    };
+    let current = row["status"].as_str().unwrap_or("");
+    let find_matching = |want_terminal: Option<&str>| -> Option<&str> {
+        stages.iter().find_map(|s| {
+            let id = s["id"].as_str()?;
+            if id != current {
+                return None;
+            }
+            let cat = s["category"].as_str().unwrap_or("");
+            match want_terminal {
+                Some(term) if cat == term => Some(id),
+                None if !matches!(cat, "done" | "canceled") => Some(id),
+                _ => None,
+            }
+        })
+    };
+    if row["completed"].is_number() {
+        let next = find_matching(Some("done")).or_else(|| default_done_stage(stages));
+        row["status"] = next.map(|id| json!(id)).unwrap_or(Value::Null);
+    } else if row["canceled"].is_number() {
+        let next = find_matching(Some("canceled")).or_else(|| default_canceled_stage(stages));
+        row["status"] = next.map(|id| json!(id)).unwrap_or(Value::Null);
+    } else {
+        let next = find_matching(None).or_else(|| default_open_stage(stages));
+        row["status"] = next.map(|id| json!(id)).unwrap_or(Value::Null);
+    }
+    if let Some(prev) = row["previousActiveStatus"].as_str() {
+        let valid_prev = stages.iter().any(|s| {
+            s["id"] == prev && !matches!(s["category"].as_str(), Some("done" | "canceled"))
+        });
+        if !valid_prev {
+            row["previousActiveStatus"] = Value::Null;
+        }
+    }
+}
+
 pub fn validate(project: &Value) -> Result<()> {
     let plan = &project["planning"];
     if plan.is_null() {
@@ -12,44 +120,55 @@ pub fn validate(project: &Value) -> Result<()> {
     }
     crate::stage_rules::validate(plan)?;
     crate::rules::validate(project)?;
-    let mut ids = HashSet::new();
-    let mut names = HashSet::new();
-    let mut categories = HashSet::new();
-    for s in plan["stages"].as_array().ok_or("Missing workflow")? {
-        let name = field(s, "name")?.trim().to_lowercase();
-        let cat = field(s, "category")?;
-        let key = field(s, "id")?;
-        if key.is_empty()
-            || (matches!(key, "backlog" | "ready" | "started" | "done" | "canceled") && key != cat)
-        {
-            return Err("Invalid workflow stage".into());
+    let workflow_active = has_workflow(project);
+    let stages = plan["stages"].as_array();
+    if workflow_active || stages.is_some_and(|s| !s.is_empty()) {
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        let mut categories = HashSet::new();
+        for s in stages.ok_or("Missing workflow")? {
+            let name = field(s, "name")?.trim().to_lowercase();
+            let cat = field(s, "category")?;
+            let key = field(s, "id")?;
+            if key.is_empty()
+                || (matches!(key, "backlog" | "ready" | "started" | "done" | "canceled") && key != cat)
+            {
+                return Err("Invalid workflow stage".into());
+            }
+            if name.is_empty()
+                || !names.insert(name)
+                || !ids.insert(field(s, "id")?)
+                || !matches!(cat, "backlog" | "ready" | "started" | "done" | "canceled")
+            {
+                return Err("Choose distinct names for workflow stages".into());
+            }
+            categories.insert(cat);
         }
-        if name.is_empty()
-            || !names.insert(name)
-            || !ids.insert(field(s, "id")?)
-            || !matches!(cat, "backlog" | "ready" | "started" | "done" | "canceled")
+        if plan["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["hidden"] == true)
         {
-            return Err("Choose distinct names for workflow stages".into());
+            return Err("Keep a stage visible on the board".into());
         }
-        categories.insert(cat);
-    }
-    if plan["stages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|s| s["hidden"] == true)
-    {
-        return Err("Keep a stage visible on the board".into());
-    }
-    if !["ready", "done", "canceled"]
-        .iter()
-        .all(|k| categories.contains(k))
-    {
-        return Err("Keep at least one ready, completed and canceled stage".into());
-    }
-    for m in plan["milestones"].as_array().ok_or("Missing milestones")? {
-        if field(m, "name")?.trim().is_empty() || !ids.insert(field(m, "id")?) {
-            return Err("Name each milestone".into());
+        if !["ready", "done", "canceled"]
+            .iter()
+            .all(|k| categories.contains(k))
+        {
+            return Err("Keep at least one ready, completed and canceled stage".into());
+        }
+        for m in plan["milestones"].as_array().ok_or("Missing milestones")? {
+            if field(m, "name")?.trim().is_empty() || !ids.insert(field(m, "id")?) {
+                return Err("Name each milestone".into());
+            }
+        }
+    } else {
+        let mut ids = HashSet::new();
+        for m in plan["milestones"].as_array().ok_or("Missing milestones")? {
+            if field(m, "name")?.trim().is_empty() || !ids.insert(field(m, "id")?) {
+                return Err("Name each milestone".into());
+            }
         }
     }
     if let (Some(a), Some(b)) = (plan["start"].as_f64(), plan["target"].as_f64()) {
@@ -487,16 +606,23 @@ pub fn cascade(
             {
                 continue;
             }
-            let Some(p) = all.iter().find(|p| {
-                p["id"] == row["collectionID"]
-                    && (p["planning"]["readyOnUnblock"] == true
-                        || p["planning"]["automations"].is_array())
-            }) else {
+            let Some(cid) = row["collectionID"].as_str() else {
                 continue;
             };
+            let Some(p) = all.iter().find(|p| p["id"] == cid && p["kind"] == "project") else {
+                continue;
+            };
+            let rules_p =
+                crate::organization::effective_project_in_slice(all, cid, "rules").unwrap_or(p);
+            let ready_on_unblock = rules_p["planning"]["readyOnUnblock"] == true;
+            if !ready_on_unblock && !p["planning"]["automations"].is_array() {
+                continue;
+            }
             let mut next = row.clone();
-            if p["planning"]["readyOnUnblock"] == true {
-                let stage = p["planning"]["stages"]
+            if ready_on_unblock {
+                let wf_p = crate::organization::effective_project_in_slice(all, cid, "workflow")
+                    .unwrap_or(p);
+                let stage = wf_p["planning"]["stages"]
                     .as_array()
                     .and_then(|v| v.iter().find(|s| s["category"] == "ready"))
                     .ok_or("Missing Ready stage")?;
@@ -959,5 +1085,65 @@ mod tests {
         assert_eq!(changes[0]["tagIDs"], json!(["group:t2"]));
         assert!(changes[1]["filter"]["tag"].is_null());
         assert_eq!(changes[2]["removed"], json!(true));
+    }
+    #[test]
+    fn optional_workflow_inheritance_and_status_conversion() {
+        let stages = json!([
+            {"id":"backlog","name":"Backlog","category":"backlog","color":"gray","hidden":false},
+            {"id":"ready","name":"Todo","category":"ready","color":"blue","hidden":false},
+            {"id":"started","name":"In progress","category":"started","color":"orange","hidden":false},
+            {"id":"done","name":"Done","category":"done","color":"mint","hidden":false},
+            {"id":"canceled","name":"Canceled","category":"canceled","color":"gray","hidden":false}
+        ]);
+        let plain = json!({"id":"group:plain","kind":"project","name":"Life"});
+        let disabled = json!({
+            "id":"group:disabled","kind":"project","name":"Personal",
+            "planning":{"workflowEnabled":false,"stages":[],"milestones":[]}
+        });
+        let enabled = json!({
+            "id":"group:dev","kind":"project","name":"Haru Suite",
+            "planning":{"workflowEnabled":true,"workflowScheme":"development","stages":stages,"milestones":[]}
+        });
+        let child = json!({
+            "id":"group:tasks","kind":"project","name":"Tasks",
+            "parentID":"group:dev",
+            "inheritSettings":{"workflow":true}
+        });
+        assert!(!has_workflow(&plain));
+        assert!(!has_workflow(&disabled));
+        assert!(has_workflow(&enabled));
+        validate(&disabled).unwrap();
+        validate(&enabled).unwrap();
+
+        let all = vec![plain, disabled, enabled, child];
+        assert!(effective_stages(&all, None).is_none());
+        assert!(effective_stages(&all, Some("group:plain")).is_none());
+        assert!(effective_stages(&all, Some("group:disabled")).is_none());
+        assert_eq!(effective_stages(&all, Some("group:dev")).unwrap().len(), 5);
+        assert_eq!(effective_stages(&all, Some("group:tasks")).unwrap().len(), 5);
+
+        let dev_stages = effective_stages(&all, Some("group:dev")).unwrap();
+
+        // Regular incomplete -> workflow => default open ("ready")
+        let mut row = json!({"id":"t1","completed":null,"canceled":null,"status":null});
+        convert_status_for_destination(&mut row, Some(dev_stages));
+        assert_eq!(row["status"], "ready");
+
+        // Regular complete -> workflow => default done ("done")
+        let mut done_row = json!({"id":"t2","completed":100.0,"canceled":null,"status":null});
+        convert_status_for_destination(&mut done_row, Some(dev_stages));
+        assert_eq!(done_row["status"], "done");
+
+        // Workflow -> same scheme preserves "started"
+        let mut active_row = json!({"id":"t3","completed":null,"canceled":null,"status":"started"});
+        convert_status_for_destination(&mut active_row, Some(dev_stages));
+        assert_eq!(active_row["status"], "started");
+
+        // Workflow -> no scheme clears status while keeping completed/canceled timestamps
+        convert_status_for_destination(&mut active_row, None);
+        assert!(active_row["status"].is_null());
+        convert_status_for_destination(&mut done_row, None);
+        assert!(done_row["status"].is_null());
+        assert_eq!(done_row["completed"], 100.0);
     }
 }

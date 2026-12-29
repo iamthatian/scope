@@ -170,6 +170,7 @@
     @SwiftUI.State private var draggingID: UUID?
     @SwiftUI.State private var dropTargetID: UUID?
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let maxNestedDepth = 2 // 3 displayed nested levels: 0, 1, 2
 
@@ -284,13 +285,16 @@
         // Header row (disclosure chevron, title, direct count, display options, quick add)
         HStack(spacing: 6) {
           Button {
-            isSectionExpanded.toggle()
+            withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) {
+              isSectionExpanded.toggle()
+            }
           } label: {
             HStack(spacing: 6) {
-              Image(systemName: isSectionExpanded ? "chevron.down" : "chevron.right")
-                .font(.system(size: 10, weight: .semibold))
+              Image(systemName: "arrowtriangle.right.fill")
+                .font(.system(size: 8))
                 .foregroundStyle(.tertiary)
-                .frame(width: 12)
+                .rotationEffect(.degrees(isSectionExpanded ? 90 : 0))
+                .frame(width: 12, height: 12)
               Text("Subtasks")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
@@ -358,10 +362,12 @@
                   isDropTarget: dropTargetID == node.id,
                   open: open,
                   onToggleExpand: {
-                    if expandedSubtasks.contains(node.id) {
-                      expandedSubtasks.remove(node.id)
-                    } else {
-                      expandedSubtasks.insert(node.id)
+                    withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) {
+                      if expandedSubtasks.contains(node.id) {
+                        expandedSubtasks.remove(node.id)
+                      } else {
+                        expandedSubtasks.insert(node.id)
+                      }
                     }
                   },
                   onAddNestedSubtask: {
@@ -738,8 +744,8 @@
             } label: {
               Group {
                 if showChevron {
-                  Image(systemName: "chevron.right")
-                    .font(.system(size: 10.5, weight: .semibold))
+                  Image(systemName: "arrowtriangle.right.fill")
+                    .font(.system(size: 8))
                     .foregroundStyle(.secondary)
                     .rotationEffect(.degrees(node.isExpanded ? 90 : 0))
                 } else {

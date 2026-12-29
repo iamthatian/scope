@@ -198,7 +198,7 @@ import SwiftUI
     state = TaskCellState(w, row)
     selecting = w.selecting
     selected = w.selection.contains(row.id)
-    dragged = DragSessionCoordinator.shared.activeTaskIDSet.contains(row.id)
+    dragged = DragSessionCoordinator.shared.isSourceSuppressed(row.id, in: dragScope)
     alphaValue = dragged ? 0 : 1
     if selecting { dismissPanel(); finishEditing(commit: true) }
     if w.editingRowID != row.id { finishEditing(commit: false) }
@@ -620,8 +620,8 @@ import SwiftUI
     visual.interaction = .informational
     if showChevron {
       visual.label = nil
-      visual.icon = icon(part.disclosure?.expanded == true ? "chevron.down" : "chevron.right",
-        10.5, .secondaryLabelColor)
+      visual.icon = icon(part.disclosure?.expanded == true ? "arrowtriangle.down.fill" : "arrowtriangle.right.fill",
+        8, .secondaryLabelColor)
       visual.appearance = .glyph
     } else {
       visual.icon = nil
@@ -758,9 +758,10 @@ import SwiftUI
       fill.cornerRadius = 7
       fill.cornerCurve = .continuous
       fill.backgroundColor = NSColor.labelColor.withAlphaComponent(0.03).cgColor
-      // The table extends beneath a floating inspector. Match the painter's
-      // content width so the hover tint stops at the same edge as selection.
-      let area = CGRect(x: 14, y: top, width: max(0, width - 28), height: contentHeight)
+      // Begin the hover highlight at the task's visual bounds (immediately
+      // before the first permanent control, excluding the selection gutter).
+      let depth = flatView ? 0 : TaskRowMetrics.clampedDepth(state?.depth ?? 0)
+      let area = taskVisualRect(depth: depth, y: top, height: contentHeight)
       fill.frame = layer.convert(area, to: parent)
       if fill.superlayer !== parent { parent.insertSublayer(fill, below: layer) }
       hoverFill = fill
@@ -836,8 +837,11 @@ import SwiftUI
 
   private func render(_ dirtyRect: NSRect, excludingControls: Bool = false) {
     guard style != nil, let context = NSGraphicsContext.current?.cgContext else { return }
-    let rect = CGRect(x: TaskRowMetrics.rowHighlightInset, y: top,
+    let depth = flatView ? 0 : TaskRowMetrics.clampedDepth(state?.depth ?? 0)
+    let selectionRect = CGRect(x: TaskRowMetrics.rowHighlightInset, y: top,
       width: max(0, width - TaskRowMetrics.rowHighlightInset * 2), height: contentHeight)
+    let visualRect = taskVisualRect(depth: depth, y: top, height: contentHeight)
+    let rect = selected ? selectionRect : visualRect
     let path = selected ? selectionPath(rect) : CGPath(roundedRect: rect, cornerWidth: 7, cornerHeight: 7, transform: nil)
     let tint = boardColor(Kind.tasks.tint)
     let nested = gap?.nested == true
@@ -849,15 +853,12 @@ import SwiftUI
       context.fillPath()
     }
     if let gap {
-      let contentX = TaskLeadingLayout(showsPriority: properties.contains(.priority))
-        .contentX(depth: gap.indent)
       let height = max(0, gapExtent)
       let y: CGFloat = gap.before ? 0 : contentHeight
       let inset: CGFloat = 2
       let radius = DragDropTuning.previewCornerRadius
-      let shape = NSBezierPath(roundedRect: CGRect(x: contentX, y: y + inset,
-        width: max(0, width - contentX - 18), height: max(0, height - inset * 2)),
-        xRadius: radius, yRadius: radius)
+      let gapRect = taskVisualRect(depth: gap.indent, y: y + inset, height: max(0, height - inset * 2))
+      let shape = NSBezierPath(roundedRect: gapRect, xRadius: radius, yRadius: radius)
       tint.withAlphaComponent(nested ? 0.11 : 0.075).setFill()
       shape.fill()
       if nested {
@@ -866,7 +867,7 @@ import SwiftUI
         shape.stroke()
       }
     }
-    let opacity: CGFloat = dragged ? 0 : closed ? 0.56 : 1
+    let opacity: CGFloat = closed ? 0.56 : 1
     for part in parts where dirtyRect.intersects(frame(part)) {
       if excludingControls && part.usesControlLayer { continue }
       if part.target == .title && field != nil { continue }
@@ -1379,10 +1380,27 @@ import SwiftUI
 
   // MARK: Drag source and destination presentation
 
+  private var dragScope: DropPresentationID? {
+    guard let window, let model else { return nil }
+    return DropPresentationID(windowID: window.windowNumber,
+      paneID: ObjectIdentifier(model), surface: "list")
+  }
+
+  private func taskVisualRect(depth: Int, y: CGFloat, height: CGFloat) -> CGRect {
+    TaskLeadingLayout(showsPriority: properties.contains(.priority))
+      .visualRect(depth: depth, width: width, y: y, height: height)
+  }
+
+  private func snapshotContentRect() -> CGRect {
+    let depth = flatView ? 0 : TaskRowMetrics.clampedDepth(state?.depth ?? 0)
+    return taskVisualRect(depth: depth, y: top, height: contentHeight)
+  }
+
   private func listPreviewImage(_ row: Todo) -> NSImage {
-    // Snapshot the real row so indentation, priority, lifecycle and disclosure
-    // geometry in the drag image agree with the live list.
-    if let image = NativeDragPreview.snapshot(of: self, padding: 10, cornerRadius: 7,
+    // Snapshot the task's visual bounds (excluding the selection gutter) so
+    // hover, drag preview, placeholder and settlement all share one geometry.
+    let rect = snapshotContentRect()
+    if let image = NativeDragPreview.snapshot(of: self, rect: rect, padding: 10, cornerRadius: 7,
       surface: boardColor(HaruColors.surfaceBase),
       outline: NSColor.labelColor.withAlphaComponent(0.08), shadow: true) {
       return image
@@ -1409,14 +1427,18 @@ import SwiftUI
       nativePreview: { [weak self] in
         guard let self, let row = self.slot else { return NSImage() }
         return self.listPreviewImage(row)
-      }, onBegin: { [weak self] in
+      },
+      sourceContentRect: { [weak self] in self?.snapshotContentRect() },
+      onBegin: { [weak self] in
         guard let self else { return }
         self.pressed = nil
+        let rect = self.snapshotContentRect()
         DragSessionCoordinator.shared.beginTaskDrag(
           ids: self.dragRows.map(\.id),
-          itemHeight: self.contentHeight,
-          itemWidth: self.width,
-          sourceKind: .listRow
+          itemHeight: rect.height,
+          itemWidth: rect.width,
+          sourceKind: .listRow,
+          sourceScope: self.dragScope
         )
       }, onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) }), for: self)
   }
@@ -1461,12 +1483,11 @@ import SwiftUI
     super.viewWillMove(toWindow: next)
   }
 
-  func setDragged(_ ids: [UUID]) {
+  func setDragged(_ ids: Set<UUID>) {
     let active = task.map(ids.contains) ?? false
     guard dragged != active else { return }
     dragged = active
     alphaValue = active ? 0 : 1
-    needsDisplay = true
   }
 
   /// Draw the measured placeholder on the visual row chosen by the table.

@@ -1389,6 +1389,9 @@ extension Formatting {
       let blockEnd = metrics.lineEnd
       let blockRange = NSRange(location: blockStart, length: blockEnd - blockStart)
       guard blockRange.length > 0 else { continue }
+      let paintedStart = lines[group[0]].range.location
+      let paintedEnd = NSMaxRange(lines[group[group.count - 1]].range)
+      let paintedRange = NSRange(location: paintedStart, length: paintedEnd - paintedStart)
 
       for lineIdx in group {
         let lineRange = lines[lineIdx].range
@@ -1452,6 +1455,8 @@ extension Formatting {
             ?? codeBlockSlot(in: storage, at: blockStart)
           storage.addAttribute(codeBlockSlot, value: assigned, range: blockRange)
           slot = assigned
+        } else if paintedRange != blockRange, let slot {
+          storage.addAttribute(codeBlockSlot, value: slot, range: paintedRange)
         }
         tokens = tokenProvider(language, source, blockRange, slot ?? 0)
       } else {
@@ -1490,6 +1495,8 @@ extension Formatting {
         if record?.tokens != tokens {
           storage.addAttribute(
             codeTokenRecord, value: HaruCodeTokenRecord(tokens: tokens), range: blockRange)
+        } else if paintedRange != blockRange, let record {
+          storage.addAttribute(codeTokenRecord, value: record, range: paintedRange)
         }
       }
     }

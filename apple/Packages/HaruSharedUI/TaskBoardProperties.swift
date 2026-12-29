@@ -122,7 +122,7 @@
       }
       if properties.contains(.effort), showEmpty || row.effort != nil {
         values.append(PropertyControl(title: TaskPropertyKey.effort.title, icon: "chart.bar", value: row.effort.map { "\($0)pt" }) { shown in
-          let scale = w.project(row)?.scale == "Fibonacci" ? [1, 2, 3, 5, 8, 13] : [1, 2, 3, 4, 5]
+          let scale = w.effectiveScale(for: row) == "Fibonacci" ? [1, 2, 3, 5, 8, 13] : [1, 2, 3, 4, 5]
           HaruSelectionList(
             options: [HaruSelectionOption(id: 0, title: "Clear effort")]
               + scale.map { HaruSelectionOption(id: $0, title: "\($0) pt") },

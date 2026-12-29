@@ -147,13 +147,22 @@ struct HabitRows: View {
   @ObservedObject var w: TaskList
   let rows: [HabitProgress]
   var agenda = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     if !rows.isEmpty {
       if !agenda {
-        Button { w.habitsCollapsed.toggle() } label: {
-          HStack {
-            Image(systemName: w.habitsCollapsed ? "chevron.right" : "chevron.down").font(.caption)
+        Button {
+          withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) {
+            w.habitsCollapsed.toggle()
+          }
+        } label: {
+          HStack(spacing: 6) {
+            Image(systemName: "arrowtriangle.right.fill")
+              .font(.system(size: 8))
+              .foregroundStyle(.tertiary)
+              .rotationEffect(.degrees(w.habitsCollapsed ? 0 : 90))
+              .frame(width: 12, height: 12)
             Text("Habits").fontWeight(.semibold)
             if w.showCompletedInList {
               Text("\(rows.filter(\.complete).count)/\(rows.count)").foregroundStyle(.secondary)

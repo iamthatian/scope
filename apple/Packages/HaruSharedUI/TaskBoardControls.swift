@@ -10,6 +10,7 @@ func boardPath(_ rect: CGRect, _ radius: CGFloat) -> CGPath {
 /// not-yet-mounted card), draw the same card anatomy used by the board: status
 /// glyph, title and metadata on a full-width card, never a compact title pill.
 @MainActor func boardPreview(_ task: Todo) -> NSImage {
+  NativeDragPreview.recordFallback()
   let card = BoardPreviewCard(task: task)
   let scale = NSScreen.main?.backingScaleFactor ?? 2
   return NativeDragPreview.snapshot(of: card, padding: 10, cornerRadius: 10,

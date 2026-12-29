@@ -2,7 +2,7 @@ use haru_model::{Domain, Result};
 use rusqlite::Connection;
 use serde_json::Value;
 
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 
 pub struct Store {
     pub(crate) auto_complete_parent: Option<bool>,
@@ -107,6 +107,9 @@ impl Store {
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,payload BLOB NOT NULL);",
             )?;
+        }
+        if domain == Domain::Tasks && version >= 2 && version < 12 {
+            crate::identifiers::migrate_sequential(&tx, peer as u64)?;
         }
         // Publish the writer compatibility floor only after rebuilding all derived terms.
         if version < SCHEMA_VERSION {

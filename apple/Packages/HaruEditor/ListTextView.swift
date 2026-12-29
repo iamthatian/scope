@@ -891,6 +891,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   /// paragraphs touched since their previous height measurement.
   private(set) var layoutEditSerial: UInt64 = 0
   private(set) var lastLayoutEditRange: NSRange?
+  private(set) var lastLayoutEditOldRange: NSRange?
 
   deinit {
     if let semanticObserver { NotificationCenter.default.removeObserver(semanticObserver) }
@@ -907,10 +908,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       let edited = storage.editedRange
       let delta = storage.changeInLength
       MainActor.assumeIsolated {
-        self?.noteSemanticEdit(
-          old: NSRange(location: edited.location, length: edited.length - delta),
-          new: edited)
-        self?.recordLayoutEdit(edited)
+        let old = NSRange(location: edited.location, length: max(0, edited.length - delta))
+        self?.noteSemanticEdit(old: old, new: edited)
+        self?.recordLayoutEdit(old: old, new: edited)
       }
     }
   }
@@ -936,9 +936,15 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     semanticNeedsFullRefresh = false
   }
 
-  private func recordLayoutEdit(_ range: NSRange) {
+  private func recordLayoutEdit(old: NSRange, new: NSRange) {
     layoutEditSerial &+= 1
-    lastLayoutEditRange = range.location == NSNotFound ? nil : range
+    guard new.location != NSNotFound else {
+      lastLayoutEditRange = nil
+      lastLayoutEditOldRange = nil
+      return
+    }
+    lastLayoutEditRange = new
+    lastLayoutEditOldRange = old
   }
 
   func invalidateSemanticRuns() {
@@ -1026,6 +1032,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         }, length: storage.length)
       layoutEditSerial &+= 1
       lastLayoutEditRange = nil
+      lastLayoutEditOldRange = nil
     } else {
       loadProjection(doc.body, embeds: placements)
     }
@@ -1290,6 +1297,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       invalidateSemanticRuns()
       layoutEditSerial &+= 1
       lastLayoutEditRange = nil
+      lastLayoutEditOldRange = nil
       syncEmbeds(embeds)
       refreshFormatting()
       setSelectedRange(range)

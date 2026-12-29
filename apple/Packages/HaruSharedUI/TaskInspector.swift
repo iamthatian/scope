@@ -281,7 +281,7 @@
     }
 
     private var effortScale: [Int] {
-      let base = w.project(row)?.scale == "Fibonacci" ? [1, 2, 3, 5, 8, 13] : [1, 2, 3, 4, 5]
+      let base = w.effectiveScale(for: row) == "Fibonacci" ? [1, 2, 3, 5, 8, 13] : [1, 2, 3, 4, 5]
       return Array(Set(base + [row.effort].compactMap { $0 })).sorted()
     }
 

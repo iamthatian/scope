@@ -150,7 +150,7 @@
           return result
         }
         if mode == "Status" {
-          var orderedStages = currentProject?.planning?.stages ?? Stage.standard
+          var orderedStages = currentProject.map { catalog.effectiveStages(for: $0.id) } ?? Stage.standard
           var known = Set(orderedStages.map(\.id))
           for row in rows {
             let s = stage(row)

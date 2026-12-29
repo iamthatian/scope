@@ -8,6 +8,7 @@ final class BoardFlipped: NSView {
 
 final class BoardButton: NSButton {
   var click: () -> Void = {}
+  var showsHoverBackground = true
   var haruTip: HaruTooltipContent? {
     didSet {
       if inside {
@@ -63,7 +64,7 @@ final class BoardButton: NSButton {
     super.viewWillMove(toWindow: newWindow)
   }
   override func draw(_ dirtyRect: NSRect) {
-    if inside || window?.firstResponder === self {
+    if showsHoverBackground && (inside || window?.firstResponder === self) {
       NSColor.labelColor.withAlphaComponent(0.08).setFill()
       NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
     }

@@ -261,7 +261,7 @@
           .haruTooltip(String(localized: "Column options"))
           if w.canCapture && !["done", "canceled"].contains(c.stage?.category ?? "")
             && (c.stage == nil
-              || (w.currentProject?.planning?.stages ?? Stage.standard).contains(where: {
+              || (w.currentProject.map { w.catalog.effectiveStages(for: $0.id) } ?? Stage.standard).contains(where: {
                 $0.id == c.id
               }))
           {

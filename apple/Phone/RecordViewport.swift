@@ -345,8 +345,8 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
       if let counts = w.plan.children?[row.id.uuidString], counts.count == 2 {
         subtasks.isHidden = false
         let face = font(.caption1, mono: true)
-        let disclosure = w.folded.contains(row.id) ? "chevron.forward" : "chevron.down"
-        subtasks.setImage(symbol(disclosure, face), for: .normal)
+        let disclosure = w.folded.contains(row.id) ? "arrowtriangle.forward.fill" : "arrowtriangle.down.fill"
+        subtasks.setImage(UIImage(systemName: disclosure, withConfiguration: UIImage.SymbolConfiguration(pointSize: 8)), for: .normal)
         subtasks.titleLabel?.font = face
         subtasks.setTitle(properties.contains(.subtasks) ? " \(counts[0])/\(counts[1])" : nil, for: .normal)
         subtasks.accessibilityLabel = "\(counts[0]) of \(counts[1]) subtasks complete. Toggle subtasks"

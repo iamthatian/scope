@@ -260,18 +260,22 @@ enum Scope: String, CaseIterable {
     return projects
   }
 
-  var workflows: [String: [Stage]] { workflows(in: scheduleProjects) }
-  private func workflows(in projects: [CollectionRecord]) -> [String: [Stage]] {
+  var workflows: [String: [Stage]] { workflows(in: scheduleProjects, catalog: catalog) }
+  private func workflows(in projects: [CollectionRecord], catalog: Catalog) -> [String: [Stage]] {
     var result = ["": Stage.standard]
-    for project in projects { result[project.id] = project.planning?.stages }
+    for project in projects {
+      result[project.id] = catalog.effectiveProject(for: project.id, setting: .workflow)?.planning?.stages
+    }
     return result
   }
-  func deadlineEnds(_ dayEnd: Date) -> [String: Date] { deadlineEnds(dayEnd, in: scheduleProjects) }
-  private func deadlineEnds(_ dayEnd: Date, in projects: [CollectionRecord]) -> [String: Date] {
+  func deadlineEnds(_ dayEnd: Date) -> [String: Date] {
+    deadlineEnds(dayEnd, in: scheduleProjects, catalog: catalog)
+  }
+  private func deadlineEnds(_ dayEnd: Date, in projects: [CollectionRecord], catalog: Catalog) -> [String: Date] {
     guard scope == .today else { return [:] }
     var result = [String: Date]()
     for project in projects {
-      if let days = project.planning?.deadlineLead, (1...7).contains(days) {
+      if let days = catalog.effectiveRulesPlan(for: project.id)?.deadlineLead, (1...7).contains(days) {
         result[project.id] = Calendar.current.date(byAdding: .day, value: days, to: dayEnd)
       }
     }
@@ -288,9 +292,11 @@ enum Scope: String, CaseIterable {
   func project(_ row: Todo) -> ProjectPlan? {
     propertyRecord(row.collectionID)?.planning
   }
+  func effectiveScale(for row: Todo) -> String? {
+    catalog.effectiveRulesPlan(for: row.collectionID)?.scale
+  }
   func workflowStages(for row: Todo) -> [Stage] {
-    let stages = project(row)?.stages ?? Stage.standard
-    return stages.isEmpty ? Stage.standard : stages
+    catalog.effectiveStages(for: row.collectionID)
   }
   func defaultActiveStage(for row: Todo) -> Stage {
     let stages = workflowStages(for: row)
@@ -2090,8 +2096,8 @@ enum Scope: String, CaseIterable {
     let archivedIDs = catalog.archivedListIDs().sorted()
     var request = Storage.scheduleQuery(
       scope: group.isEmpty ? (isHabitScope || scope == .sessionHistory ? Scope.all.rawValue : scope.rawValue) : "Project", until: end,
-      sequential: projects.filter { $0.sequential == true }.map(\.id),
-      filter: filter, workflows: workflows(in: projects), deadlineEnds: deadlineEnds(end, in: projects),
+      sequential: projects.filter { catalog.effectiveSequential(for: $0.id) }.map(\.id),
+      filter: filter, workflows: workflows(in: projects, catalog: catalog), deadlineEnds: deadlineEnds(end, in: projects, catalog: catalog),
       includeClosed: includeClosedForStatus,
       collectionIDs: scopedListIDs,
       archivedCollections: archivedIDs.isEmpty ? nil : archivedIDs)

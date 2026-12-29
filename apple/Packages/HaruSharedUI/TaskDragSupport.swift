@@ -75,6 +75,25 @@
     func contentX(depth: Int) -> CGFloat {
       completionX(depth: depth) + TaskRowMetrics.completionLane + TaskRowMetrics.titleSpacing
     }
+
+    /// Leading edge of the task's visual bounds (immediately before the first
+    /// permanent priority/status control, excluding the transient selection
+    /// checkbox gutter at x=27..41). Shared by hover fill, drag snapshot,
+    /// insertion placeholder and settlement destination.
+    func visualStartX(depth: Int) -> CGFloat {
+      priorityX(depth: depth) - 4
+    }
+
+    func visualRect(depth: Int, width: CGFloat, y: CGFloat, height: CGFloat) -> CGRect {
+      let startX = visualStartX(depth: depth)
+      let trailingInset = TaskRowMetrics.rowHighlightInset
+      return CGRect(
+        x: startX,
+        y: y,
+        width: max(0, width - startX - trailingInset),
+        height: height
+      )
+    }
   }
 
   // MARK: - Subtree Selection Normalization

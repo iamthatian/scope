@@ -611,6 +611,10 @@
     @ListSheetState private var prefix: String
     @ListSheetState private var showIdentifiers: Bool
     @ListSheetState private var identifierError: String?
+    @ListSheetState private var inheritIdentifiers: Bool
+    @ListSheetState private var inheritWorkflow: Bool
+    @ListSheetState private var inheritSequential: Bool
+    @ListSheetState private var inheritRules: Bool
 
     init(w: TaskList, list: CollectionRecord) {
       self.w = w
@@ -625,20 +629,47 @@
       _identifiersEnabled = SwiftUI.State(initialValue: list.identifierPrefixes != nil
         && list.identifiersDisabled != true)
       _showIdentifiers = SwiftUI.State(initialValue: list.showIdentifiers ?? (list.identifierPrefixes == nil))
+      let inherit = list.inheritSettings
+      _inheritIdentifiers = SwiftUI.State(initialValue: inherit?.identifiers == true)
+      _inheritWorkflow = SwiftUI.State(initialValue: inherit?.workflow == true)
+      _inheritSequential = SwiftUI.State(initialValue: inherit?.sequential == true)
+      _inheritRules = SwiftUI.State(initialValue: inherit?.rules == true)
+    }
+
+    private var parentList: CollectionRecord? {
+      list.parentID.flatMap { w.catalog.activeGroup($0) }
+    }
+
+    private func inheritedSource(for setting: Catalog.InheritableListSetting) -> CollectionRecord? {
+      list.parentID.flatMap { w.catalog.effectiveProject(for: $0, setting: setting) } ?? parentList
+    }
+
+    private func currentInheritance() -> ListInheritance? {
+      guard parentList != nil else { return nil }
+      let value = ListInheritance(
+        identifiers: inheritIdentifiers ? true : nil,
+        workflow: inheritWorkflow ? true : nil,
+        sequential: inheritSequential ? true : nil,
+        rules: inheritRules ? true : nil
+      )
+      return value.isEmpty ? nil : value
     }
 
     private func saveIdentifiers() -> Bool {
       guard var latest = w.catalog.activeGroup(list.id) else { return false }
-      if identifiersEnabled {
-        guard prefix.range(of: #"^[A-Z][A-Z0-9]{0,9}$"#, options: .regularExpression) != nil else {
-          identifierError = "Use 1–10 letters or digits, starting with a letter."
-          return false
+      latest.inheritSettings = currentInheritance()
+      if !(parentList != nil && inheritIdentifiers) {
+        if identifiersEnabled {
+          guard prefix.range(of: #"^[A-Z][A-Z0-9]{0,9}$"#, options: .regularExpression) != nil else {
+            identifierError = "Use 1–10 letters or digits, starting with a letter."
+            return false
+          }
+          latest.identifierPrefixes = [prefix] + (latest.identifierPrefixes ?? []).filter { $0 != prefix }
+          latest.identifiersDisabled = nil
+          latest.showIdentifiers = showIdentifiers
+        } else if latest.identifierPrefixes != nil {
+          latest.identifiersDisabled = true
         }
-        latest.identifierPrefixes = [prefix] + (latest.identifierPrefixes ?? []).filter { $0 != prefix }
-        latest.identifiersDisabled = nil
-        latest.showIdentifiers = showIdentifiers
-      } else if latest.identifierPrefixes != nil {
-        latest.identifiersDisabled = true
       }
       if latest == w.catalog.activeGroup(list.id) { return true }
       guard w.saveGroup(latest) else {
@@ -652,6 +683,7 @@
       guard var latest = w.catalog.activeGroup(list.id) else { return }
       latest.planning = plan
       latest.sequential = sequential ? true : nil
+      latest.inheritSettings = currentInheritance()
       _ = w.saveGroup(latest)
     }
 
@@ -679,24 +711,40 @@
           VStack(alignment: .leading, spacing: 18) {
             settingsSection("Task naming", subtitle: "Give tasks a prefix and number, like ABC-123.") {
               VStack(alignment: .leading, spacing: 8) {
-                Toggle("Enable task identifiers", isOn: $identifiersEnabled)
-                if identifiersEnabled {
-                  HStack {
-                    Text("Prefix")
-                    TextField("Prefix", text: $prefix)
-                      .textFieldStyle(.roundedBorder).frame(width: 104)
-                      .onChange(of: prefix) { prefix = prefix.uppercased() }
-                    if !prefix.isEmpty {
-                      Text(verbatim: "\(prefix)-1, \(prefix)-2, \(prefix)-3")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                if let parent = parentList {
+                  Toggle("Inherit from \(parent.name)", isOn: $inheritIdentifiers)
+                }
+                if let parent = parentList, inheritIdentifiers {
+                  let source = inheritedSource(for: .identifiers) ?? parent
+                  if source.identifiersDisabled != true, let p = source.identifierPrefixes?.first {
+                    Text(verbatim: "Using \(p)-1, \(p)-2, \(p)-3 from \(source.name)\(source.showIdentifiers == true ? "" : " (hidden in lists)")")
+                      .font(.caption.monospacedDigit())
+                      .foregroundStyle(.secondary)
+                  } else {
+                    Text("Task identifiers are off in \(source.name).")
+                      .font(.caption)
+                      .foregroundStyle(.secondary)
+                  }
+                } else {
+                  Toggle("Enable task identifiers", isOn: $identifiersEnabled)
+                  if identifiersEnabled {
+                    HStack {
+                      Text("Prefix")
+                      TextField("Prefix", text: $prefix)
+                        .textFieldStyle(.roundedBorder).frame(width: 104)
+                        .onChange(of: prefix) { prefix = prefix.uppercased() }
+                      if !prefix.isEmpty {
+                        Text(verbatim: "\(prefix)-1, \(prefix)-2, \(prefix)-3")
+                          .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                      }
                     }
                   }
+                  Toggle("Show task IDs in lists and boards", isOn: Binding(
+                    get: { identifiersEnabled && showIdentifiers },
+                    set: { showIdentifiers = $0 }
+                  ))
+                  .disabled(!identifiersEnabled)
                 }
-                Toggle("Show task IDs in lists and boards", isOn: Binding(
-                  get: { identifiersEnabled && showIdentifiers },
-                  set: { showIdentifiers = $0 }
-                ))
-                .disabled(!identifiersEnabled)
                 if let identifierError {
                   Text(identifierError).font(.caption).foregroundStyle(HaruColors.validationError)
                 }
@@ -705,28 +753,57 @@
             }
             // Workflow
             settingsSection("Workflow", subtitle: "Manage task statuses and stages for this list.") {
-              HStack {
-                Text("\(plan.stages.filter { !$0.hidden }.count) visible stages")
-                  .font(.callout)
-                  .foregroundStyle(.secondary)
-                Spacer()
-                HaruButton("Configure workflow…") {
-                  showingWorkflowEditor = true
+              VStack(alignment: .leading, spacing: 8) {
+                if let parent = parentList {
+                  Toggle("Inherit from \(parent.name)", isOn: $inheritWorkflow)
+                    .font(.callout)
+                    .onChange(of: inheritWorkflow) { persist() }
                 }
-                .controlSize(.small)
+                if let parent = parentList, inheritWorkflow {
+                  let source = inheritedSource(for: .workflow) ?? parent
+                  let stages = source.planning?.stages ?? Stage.standard
+                  Text("\(stages.filter { !$0.hidden }.count) visible stages from \(source.name)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                } else {
+                  HStack {
+                    Text("\(plan.stages.filter { !$0.hidden }.count) visible stages")
+                      .font(.callout)
+                      .foregroundStyle(.secondary)
+                    Spacer()
+                    HaruButton("Configure workflow…") {
+                      showingWorkflowEditor = true
+                    }
+                    .controlSize(.small)
+                  }
+                }
               }
             }
 
             // Execution order (Parallel vs Sequential)
             settingsSection("Execution order", subtitle: "Sequential mode makes only the first incomplete task available at a time.") {
-              HaruSegmentedControl(
-                segments: [.init(false, title: "Parallel"), .init(true, title: "Sequential")],
-                selection: $sequential,
-                expand: true
-              )
-              .accessibilityElement(children: .contain)
-              .accessibilityLabel("Execution order")
-              .onChange(of: sequential) { persist() }
+              VStack(alignment: .leading, spacing: 8) {
+                if let parent = parentList {
+                  Toggle("Inherit from \(parent.name)", isOn: $inheritSequential)
+                    .font(.callout)
+                    .onChange(of: inheritSequential) { persist() }
+                }
+                if let parent = parentList, inheritSequential {
+                  let source = inheritedSource(for: .sequential) ?? parent
+                  Text("\(source.sequential == true ? "Sequential" : "Parallel") (from \(source.name))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                } else {
+                  HaruSegmentedControl(
+                    segments: [.init(false, title: "Parallel"), .init(true, title: "Sequential")],
+                    selection: $sequential,
+                    expand: true
+                  )
+                  .accessibilityElement(children: .contain)
+                  .accessibilityLabel("Execution order")
+                  .onChange(of: sequential) { persist() }
+                }
+              }
             }
 
             // Recurrence
@@ -748,37 +825,56 @@
             // Rules & behavior
             settingsSection("Rules", subtitle: "List-specific automation and planning behavior.") {
               VStack(alignment: .leading, spacing: 10) {
-                Toggle("Start focus timer when entering In progress", isOn: $plan.startFocus)
-                  .onChange(of: plan.startFocus) { persist() }
-                Toggle("Move task to Todo when blockers finish", isOn: $plan.readyOnUnblock)
-                  .onChange(of: plan.readyOnUnblock) { persist() }
-                HStack {
-                  Text("Estimate scale")
-                  Spacer()
-                  HaruSelect(
-                    label: "Estimate scale",
-                    selection: plan.scale ?? "Linear",
-                    options: [
-                      HaruSelectionOption(id: "Linear", title: "Linear (1–5)"),
-                      HaruSelectionOption(id: "Fibonacci", title: "Fibonacci (1–13)"),
-                    ],
-                    variant: .subtle,
-                    scale: .compact,
-                    popoverID: "project-estimate-scale"
-                  ) { next in
-                    plan.scale = next == "Linear" ? nil : next
-                    persist()
-                  }
+                if let parent = parentList {
+                  Toggle("Inherit from \(parent.name)", isOn: $inheritRules)
+                    .onChange(of: inheritRules) { persist() }
                 }
-                HStack {
-                  Text("Deadline lead in Today")
-                  Spacer()
-                  HaruSelect(
-                    label: "Deadline lead in Today", selection: plan.deadlineLead ?? 0,
-                    options: (0...7).map { .init(id: $0, title: $0 == 0 ? "Off" : "\($0)d") }
-                  ) { days in
-                    plan.deadlineLead = days == 0 ? nil : days
-                    persist()
+                if let parent = parentList, inheritRules {
+                  let source = inheritedSource(for: .rules) ?? parent
+                  let inheritedPlan = source.planning ?? ProjectPlan()
+                  let scaleLabel = inheritedPlan.scale == "Fibonacci" ? "Fibonacci (1–13)" : "Linear (1–5)"
+                  let leadLabel = (inheritedPlan.deadlineLead ?? 0) == 0 ? "Off" : "\(inheritedPlan.deadlineLead ?? 0)d"
+                  VStack(alignment: .leading, spacing: 4) {
+                    Text("Using rules from \(source.name):")
+                    Text("• Focus timer on In progress: \(inheritedPlan.startFocus ? "On" : "Off")")
+                    Text("• Move to Todo when unblocked: \(inheritedPlan.readyOnUnblock ? "On" : "Off")")
+                    Text("• Estimate scale: \(scaleLabel) · Deadline lead: \(leadLabel)")
+                  }
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+                } else {
+                  Toggle("Start focus timer when entering In progress", isOn: $plan.startFocus)
+                    .onChange(of: plan.startFocus) { persist() }
+                  Toggle("Move task to Todo when blockers finish", isOn: $plan.readyOnUnblock)
+                    .onChange(of: plan.readyOnUnblock) { persist() }
+                  HStack {
+                    Text("Estimate scale")
+                    Spacer()
+                    HaruSelect(
+                      label: "Estimate scale",
+                      selection: plan.scale ?? "Linear",
+                      options: [
+                        HaruSelectionOption(id: "Linear", title: "Linear (1–5)"),
+                        HaruSelectionOption(id: "Fibonacci", title: "Fibonacci (1–13)"),
+                      ],
+                      variant: .subtle,
+                      scale: .compact,
+                      popoverID: "project-estimate-scale"
+                    ) { next in
+                      plan.scale = next == "Linear" ? nil : next
+                      persist()
+                    }
+                  }
+                  HStack {
+                    Text("Deadline lead in Today")
+                    Spacer()
+                    HaruSelect(
+                      label: "Deadline lead in Today", selection: plan.deadlineLead ?? 0,
+                      options: (0...7).map { .init(id: $0, title: $0 == 0 ? "Off" : "\($0)d") }
+                    ) { days in
+                      plan.deadlineLead = days == 0 ? nil : days
+                      persist()
+                    }
                   }
                 }
               }

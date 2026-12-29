@@ -136,7 +136,7 @@ fn transfer(from: &mut Store, to: &mut Store) {
 }
 
 #[test]
-fn concurrent_prefix_changes_keep_both_names_and_offline_numbers() {
+fn concurrent_prefix_changes_keep_both_names_and_sequential_numbers() {
     let (mut a, mut b) = (store(), store());
     for db in [&mut a, &mut b] {
         db.sync(&json!({"action":"syncBind","account":"acc"}))
@@ -145,20 +145,28 @@ fn concurrent_prefix_changes_keep_both_names_and_offline_numbers() {
     let mut group = project();
     group["identifierPrefixes"] = json!(["DEV"]);
     a.save(&group).unwrap();
+    a.save(&task(A)).unwrap();
     transfer(&mut a, &mut b);
-    for (db, id, prefix) in [(&mut a, A, "ALPHA"), (&mut b, B, "BETA")] {
-        db.save(&task(id)).unwrap();
-        group["revision"] = json!(2);
-        group["identifierPrefixes"] = json!([prefix]);
-        db.save(&group).unwrap();
-    }
+    // Synced peers allocate regular sequential numbers starting from 1.
+    assert_eq!(a.get(A).unwrap()["taskReference"]["number"], 1);
+    b.save(&task(B)).unwrap();
+    assert_eq!(b.get(B).unwrap()["taskReference"]["number"], 2);
+    // Concurrent prefix renames keep both prefixes resolvable.
+    let mut ga = a.get("group:dev").unwrap();
+    ga["revision"] = json!(ga["revision"].as_i64().unwrap() + 1);
+    ga["identifierPrefixes"] = json!(["ALPHA"]);
+    a.save(&ga).unwrap();
+    let mut gb = b.get("group:dev").unwrap();
+    gb["revision"] = json!(gb["revision"].as_i64().unwrap() + 1);
+    gb["identifierPrefixes"] = json!(["BETA"]);
+    b.save(&gb).unwrap();
     transfer(&mut a, &mut b);
     transfer(&mut b, &mut a);
-    for id in [A, B] {
+    for (id, expected) in [(A, 1), (B, 2)] {
         let n = a.get(id).unwrap()["taskReference"]["number"]
             .as_i64()
             .unwrap();
-        assert!((1_000_000..10_000_000).contains(&n));
+        assert_eq!(n, expected);
         for db in [&a, &b] {
             for prefix in ["DEV", "ALPHA", "BETA"] {
                 assert_eq!(db.resolve_task(&format!("{prefix}-{n}")).unwrap(), id);
@@ -226,4 +234,147 @@ fn conflicting_offline_prefixes_can_be_renamed_without_losing_old_claims() {
     db.save(&second).unwrap();
     assert_eq!(db.resolve_task("OTHER-1").unwrap(), B);
     assert!(db.resolve_task("HR-1").is_err());
+}
+
+#[test]
+fn child_list_can_inherit_parent_identifiers_and_backfill() {
+    let mut db = store();
+    let mut parent = project();
+    parent["id"] = json!("group:suite");
+    parent["name"] = json!("Haru Suite");
+    parent["identifierPrefixes"] = json!(["HS"]);
+    db.save(&parent).unwrap();
+
+    let mut child = json!({
+        "kind": "project",
+        "id": "group:child",
+        "name": "Tasks",
+        "parentID": "group:suite",
+        "revision": 1,
+        "body": ""
+    });
+    db.save(&child).unwrap();
+
+    // Without inheritance enabled, child tasks get no identifier.
+    let mut t1 = task(A);
+    t1["collectionID"] = json!("group:child");
+    db.save(&t1).unwrap();
+    assert!(db.get(A).unwrap()["taskReference"].is_null());
+
+    // Opt into inheriting identifiers from parent -> backfills existing child task.
+    child["revision"] = json!(2);
+    child["inheritSettings"] = json!({"identifiers": true});
+    db.save(&child).unwrap();
+    let a = db.get(A).unwrap();
+    assert_eq!(a["taskReference"]["namespace"], "group:suite");
+    assert_eq!(a["taskReference"]["number"], 1);
+    assert_eq!(db.resolve_task("HS-1").unwrap(), A);
+
+    // New task in parent shares the same sequential counter.
+    let mut t2 = task(B);
+    t2["collectionID"] = json!("group:suite");
+    db.save(&t2).unwrap();
+    let b = db.get(B).unwrap();
+    assert_eq!(b["taskReference"]["namespace"], "group:suite");
+    assert_eq!(b["taskReference"]["number"], 2);
+    assert_eq!(db.resolve_task("HS-2").unwrap(), B);
+}
+
+#[test]
+fn schema_migration_renumbers_legacy_seven_digit_ids_sequentially() {
+    let path = std::env::temp_dir().join(format!(
+        "haru-migrate-seq-{}.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let path_str = path.to_str().unwrap();
+
+    {
+        let mut db = Store::open(path_str, Domain::Tasks).unwrap();
+        let mut group = project();
+        group["identifierPrefixes"] = json!(["KEW"]);
+        let mut t1 = task(A);
+        t1["created"] = json!(100.0);
+        t1["taskReference"] = json!({"namespace": "group:dev", "number": 2_686_680});
+        let mut t2 = task(B);
+        t2["created"] = json!(200.0);
+        t2["taskReference"] = json!({"namespace": "group:dev", "number": 7_123_456});
+        db.import_archive(&json!({
+            "domain": "Tasks",
+            "format": 1,
+            "groups": [group],
+            "items": [t1, t2]
+        }))
+        .unwrap();
+        assert_eq!(db.get(A).unwrap()["taskReference"]["number"], 2_686_680);
+        assert_eq!(db.get(B).unwrap()["taskReference"]["number"], 7_123_456);
+    }
+
+    // Downgrade user_version to 11 so opening triggers the v12 migration.
+    {
+        let conn = rusqlite::Connection::open(path_str).unwrap();
+        conn.pragma_update(None, "user_version", 11).unwrap();
+    }
+
+    let db = Store::open(path_str, Domain::Tasks).unwrap();
+    assert_eq!(db.get(A).unwrap()["taskReference"]["number"], 1);
+    assert_eq!(db.get(B).unwrap()["taskReference"]["number"], 2);
+    assert_eq!(db.resolve_task("KEW-1").unwrap(), A);
+    assert_eq!(db.resolve_task("KEW-2").unwrap(), B);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn child_list_inherits_rules_sequential_and_workflow() {
+    let mut db = store();
+    let parent = json!({
+        "kind": "project",
+        "id": "group:parent",
+        "name": "Parent",
+        "revision": 1,
+        "body": "",
+        "sequential": true,
+        "planning": {
+            "startFocus": true,
+            "readyOnUnblock": true,
+            "deadlineLead": 3,
+            "milestones": [],
+            "stages": [
+                {"id": "ready", "name": "Queued", "category": "ready", "color": "blue", "hidden": false},
+                {"id": "started", "name": "Doing", "category": "started", "color": "orange", "hidden": false},
+                {"id": "done", "name": "Done", "category": "done", "color": "green", "hidden": false},
+                {"id": "canceled", "name": "Canceled", "category": "canceled", "color": "gray", "hidden": false}
+            ]
+        }
+    });
+    let child = json!({
+        "kind": "project",
+        "id": "group:child",
+        "name": "Child",
+        "parentID": "group:parent",
+        "revision": 1,
+        "body": "",
+        "inheritSettings": {
+            "workflow": true,
+            "sequential": true,
+            "rules": true
+        }
+    });
+    db.save(&parent).unwrap();
+    db.save(&child).unwrap();
+
+    let mut t1 = task(A);
+    t1["collectionID"] = json!("group:child");
+    db.save(&t1).unwrap();
+
+    // Moving to a "started" stage should auto-start focus via inherited startFocus rule.
+    db.change_tasks(&json!({
+        "targets": [{"id": A, "revision": 1}],
+        "command": "stage",
+        "value": {"id": "started", "category": "started"},
+        "now": 5000.0
+    }))
+    .unwrap();
+    assert_eq!(db.get(A).unwrap()["focusStart"], 5000.0);
 }

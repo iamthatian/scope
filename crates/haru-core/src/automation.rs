@@ -66,10 +66,19 @@ fn list(store: &Store, g: &Grant, v: &Value) -> Result<Value> {
             r["kind"] == "project" && g.collection.as_ref().is_none_or(|s| r["id"] == s.as_str())
         }) {
             let key = field(group, "id")?;
-            if group["sequential"] == true {
+            let seq_proj = haru_model::organization::effective_project_in_slice(
+                &groups,
+                key,
+                "sequential",
+            )
+            .unwrap_or(group);
+            if seq_proj["sequential"] == true {
                 sequential.push(key)
             }
-            if let Some(lead) = group["planning"]["deadlineLead"]
+            let rules_proj =
+                haru_model::organization::effective_project_in_slice(&groups, key, "rules")
+                    .unwrap_or(group);
+            if let Some(lead) = rules_proj["planning"]["deadlineLead"]
                 .as_u64()
                 .filter(|x| (1..=7).contains(x))
             {
@@ -79,8 +88,11 @@ fn list(store: &Store, g: &Grant, v: &Value) -> Result<Value> {
                         .ok_or("Invalid date")?
                 )?);
             }
-            if group["planning"]["stages"].is_array() {
-                workflows[key] = group["planning"]["stages"].clone()
+            let wf_proj =
+                haru_model::organization::effective_project_in_slice(&groups, key, "workflow")
+                    .unwrap_or(group);
+            if wf_proj["planning"]["stages"].is_array() {
+                workflows[key] = wf_proj["planning"]["stages"].clone()
             }
         }
         let mut dates = json!({"1":end,"0":start});

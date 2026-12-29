@@ -14,10 +14,26 @@
     /// Retina backing stores and dark/light appearances all agree.
     @MainActor
     enum NativeDragPreview {
+      /// Counts how many times a caller fell back to synthetic preview
+      /// reconstruction (e.g. `boardPreview`) instead of snapshotting the live
+      /// source view. Exposed for diagnostics and regression tests.
+      private(set) static var fallbackCount: Int = 0
+
+      static func recordFallback() {
+        fallbackCount += 1
+      }
+
+      static func resetFallbackCount() {
+        fallbackCount = 0
+      }
+
       /// Snapshot an existing AppKit view (a real list row, board card, matrix
       /// row, timeline bar, etc.) with the supplied frame and appearance.
+      /// Pass `rect` to capture a content sub-rect (for example excluding a
+      /// list row's selection gutter).
       static func snapshot(
         of view: NSView,
+        rect: CGRect? = nil,
         padding: CGFloat = 10,
         cornerRadius: CGFloat = 10,
         surface: NSColor? = nil,
@@ -26,21 +42,22 @@
         scale: CGFloat? = nil,
         appearance: NSAppearance? = nil
       ) -> NSImage? {
-        let sourceSize = view.bounds.size
+        let captureRect = (rect ?? view.bounds).intersection(view.bounds)
+        let sourceSize = captureRect.size
         guard sourceSize.width > 0.5, sourceSize.height > 0.5 else { return nil }
         let appearance = appearance ?? view.effectiveAppearance
         let scale = normalizedScale(scale ?? view.window?.backingScaleFactor
           ?? NSScreen.main?.backingScaleFactor ?? 2)
-        var output: NSBitmapImageRep?
+        var output: NSImage?
         appearance.performAsCurrentDrawingAppearance {
-          guard let source = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
-          view.cacheDisplay(in: view.bounds, to: source)
+          guard let source = view.bitmapImageRepForCachingDisplay(in: captureRect) else { return }
+          view.cacheDisplay(in: captureRect, to: source)
           guard let cg = source.cgImage else { return }
-          output = compose(cgImage: cg, sourceSize: sourceSize, padding: padding,
+          output = composeImage(cgImage: cg, sourceSize: sourceSize, padding: padding,
             cornerRadius: cornerRadius, surface: surface, outline: outline, shadow: shadow,
             scale: scale)
         }
-        return image(from: output, scale: scale)
+        return output
       }
 
       /// Compose a pre-rendered upright CGImage (for example from
@@ -59,13 +76,13 @@
       ) -> NSImage? {
         let scale = normalizedScale(scale ?? NSScreen.main?.backingScaleFactor ?? 2)
         let appearance = appearance ?? NSAppearance.currentDrawing()
-        var output: NSBitmapImageRep?
+        var output: NSImage?
         appearance.performAsCurrentDrawingAppearance {
-          output = compose(cgImage: cgImage, sourceSize: sourceSize, padding: padding,
+          output = composeImage(cgImage: cgImage, sourceSize: sourceSize, padding: padding,
             cornerRadius: cornerRadius, surface: surface, outline: outline, shadow: shadow,
             scale: scale)
         }
-        return image(from: output, scale: scale)
+        return output
       }
 
       /// Render a SwiftUI mirror of an item at its measured logical size.
@@ -84,7 +101,7 @@
         guard size.width > 0.5, size.height > 0.5 else { return nil }
         let scale = normalizedScale(scale ?? NSScreen.main?.backingScaleFactor ?? 2)
         let appearance = appearance ?? NSAppearance.currentDrawing()
-        var output: NSBitmapImageRep?
+        var output: NSImage?
         appearance.performAsCurrentDrawingAppearance {
           let rendered: AnyView
           if let colorScheme {
@@ -96,11 +113,11 @@
           let renderer = ImageRenderer(content: rendered)
           renderer.scale = scale
           guard let cg = renderer.cgImage else { return }
-          output = compose(cgImage: cg, sourceSize: size, padding: padding,
+          output = composeImage(cgImage: cg, sourceSize: size, padding: padding,
             cornerRadius: cornerRadius, surface: surface, outline: outline, shadow: shadow,
             scale: scale)
         }
-        return image(from: output, scale: scale)
+        return output
       }
 
       /// The vertical size a drag preview occupies for a source row/card and
@@ -110,13 +127,11 @@
         min(max(scale, 1), 3)
       }
 
-      private static func image(from rep: NSBitmapImageRep?, scale: CGFloat) -> NSImage? {
-        guard let rep, let cg = rep.cgImage else { return nil }
-        return NSImage(cgImage: cg, size: CGSize(width: CGFloat(rep.pixelsWide) / scale,
-          height: CGFloat(rep.pixelsHigh) / scale))
-      }
-
-      private static func compose(
+      /// Composes `cgImage` into an explicit pixel-sized `CGContext` with a
+      /// single `scale` transformation (matching `TaskBacking.swift`), then
+      /// wraps the resulting `CGImage` in an `NSImage` whose `.size` is the
+      /// exact logical point size.
+      private static func composeImage(
         cgImage: CGImage,
         sourceSize: CGSize,
         padding: CGFloat,
@@ -125,26 +140,23 @@
         outline: NSColor?,
         shadow: Bool,
         scale: CGFloat
-      ) -> NSBitmapImageRep? {
+      ) -> NSImage? {
         let logical = CGSize(
           width: max(1, sourceSize.width + padding * 2),
           height: max(1, sourceSize.height + padding * 2)
         )
         let pixelsWide = max(1, Int((logical.width * scale).rounded(.up)))
         let pixelsHigh = max(1, Int((logical.height * scale).rounded(.up)))
-        guard let rep = NSBitmapImageRep(
-          bitmapDataPlanes: nil, pixelsWide: pixelsWide, pixelsHigh: pixelsHigh,
-          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-          colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-          let context = NSGraphicsContext(bitmapImageRep: rep)
-        else { return nil }
-        rep.size = logical
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
-        let cg = context.cgContext
-        // `NSGraphicsContext(bitmapImageRep:)` keeps user space in pixels, not
-        // in the representation's point size. Scale explicitly so the logical
-        // frame, padding and shadow are all expressed in points.
+        guard let cg = CGContext(
+          data: nil,
+          width: pixelsWide,
+          height: pixelsHigh,
+          bitsPerComponent: 8,
+          bytesPerRow: 0,
+          space: CGColorSpaceCreateDeviceRGB(),
+          bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        ) else { return nil }
+        cg.interpolationQuality = .high
         cg.scaleBy(x: scale, y: scale)
         // Bitmap contexts are unflipped (origin bottom-left, y up). The rect is
         // symmetric in padding, and CGImage rows stay upright.
@@ -182,8 +194,8 @@
         } else {
           cg.draw(cgImage, in: target)
         }
-        NSGraphicsContext.restoreGraphicsState()
-        return rep
+        guard let rendered = cg.makeImage() else { return nil }
+        return NSImage(cgImage: rendered, size: logical)
       }
     }
   #endif

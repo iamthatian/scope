@@ -55,6 +55,21 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
             return Err("Use 1–10 uppercase letters or digits, starting with a letter".into());
         }
     }
+    if !row["inheritSettings"].is_null() {
+        if domain != Domain::Tasks
+            || kind != Some("project")
+            || row["inheritSettings"].as_object().is_none_or(|map| {
+                map.iter().any(|(k, v)| {
+                    !matches!(
+                        k.as_str(),
+                        "identifiers" | "workflow" | "sequential" | "rules"
+                    ) || (!v.is_null() && !v.is_boolean())
+                })
+            })
+        {
+            return Err("Invalid list inheritance settings".into());
+        }
+    }
     if !row["archivedWith"].is_null() {
         let with = field(row, "archivedWith")?;
         if domain != Domain::Tasks
@@ -232,6 +247,59 @@ pub fn parent_kind(row: &Value) -> Result<Option<&'static str>> {
         None => Ok(None),
         _ => Err("This collection cannot have a parent".into()),
     }
+}
+
+/// Resolves the effective project for an inheritable list setting
+/// (`"identifiers"`, `"workflow"`, `"sequential"`, or `"rules"`), walking up
+/// `parentID` while `inheritSettings[setting] == true`.
+pub fn effective_project<'a>(
+    projects: &'a std::collections::HashMap<String, Value>,
+    project_id: &'a str,
+    setting: &str,
+) -> Option<(&'a str, &'a Value)> {
+    let mut current = project_id;
+    let mut seen = HashSet::new();
+    while seen.insert(current) {
+        let project = projects.get(current)?;
+        if project["inheritSettings"][setting] == true {
+            if let Some(parent) = project["parentID"]
+                .as_str()
+                .filter(|p| projects.contains_key(*p))
+            {
+                current = parent;
+                continue;
+            }
+        }
+        return Some((current, project));
+    }
+    projects.get(project_id).map(|p| (project_id, p))
+}
+
+/// Slice variant of [`effective_project`] for callers operating on all rows.
+pub fn effective_project_in_slice<'a>(
+    all: &'a [Value],
+    project_id: &'a str,
+    setting: &str,
+) -> Option<&'a Value> {
+    let mut current = project_id;
+    let mut seen = HashSet::new();
+    while seen.insert(current) {
+        let project = all
+            .iter()
+            .find(|r| r["id"] == current && r["kind"] == "project")?;
+        if project["inheritSettings"][setting] == true {
+            if let Some(parent) = project["parentID"]
+                .as_str()
+                .filter(|p| all.iter().any(|r| r["id"] == *p && r["kind"] == "project"))
+            {
+                current = parent;
+                continue;
+            }
+        }
+        return Some(project);
+    }
+    all.iter()
+        .find(|r| r["id"] == project_id && r["kind"] == "project")
 }
 
 // Old name-only groups get identical identities on independently upgraded replicas.

@@ -143,6 +143,19 @@ struct WritingView: NSViewRepresentable {
     if focus { DispatchQueue.main.async { view.window?.makeFirstResponder(view) } }
     return scroll
   }
+  struct HeightFragment: Equatable {
+    let start: Int
+    let end: Int
+    let height: CGFloat
+  }
+
+  struct HeightMeasurement {
+    let height: CGFloat
+    let rawHeight: CGFloat
+    let fragments: [HeightFragment]
+    let textLength: Int
+  }
+
   func sizeThatFits(
     _ proposal: ProposedViewSize, nsView: NSScrollView, context: Context
   ) -> CGSize? {
@@ -167,7 +180,7 @@ struct WritingView: NSViewRepresentable {
     {
       coordinator.touchMeasurement(key)
       HaruEditorTrace.count("sizeThatFits.cacheHits")
-      return CGSize(width: width, height: cached.height)
+      return CGSize(width: width, height: cached.measurement.height)
     }
     HaruEditorTrace.count("sizeThatFits.cacheMisses")
     let inset = view.textContainerInset
@@ -175,41 +188,33 @@ struct WritingView: NSViewRepresentable {
     if abs(container.size.width - lineWidth) > 0.5 {
       container.size = CGSize(width: lineWidth, height: .greatestFiniteMagnitude)
     }
-    // One character edit since the previous measurement at this width/font:
-    // lay out only the touched paragraphs and reuse every valid layout
-    // fragment from the previous measurement.
+    let textLength = view.textStorage?.length ?? 0
+    // One ordinary edit since the previous measurement at this width/font:
+    // measure only fragments intersecting the touched lines and apply the
+    // height delta to the cached total. TextKit may discard offscreen
+    // fragments, so the cache (not every live fragment) is the source of truth.
     if let cached = coordinator.measuredHeights[key],
       cached.editSerial &+ 1 == view.layoutEditSerial,
       cached.layoutRevision &+ 1 == view.layoutRevision,
+      let oldEdit = view.lastLayoutEditOldRange,
       let edit = view.lastLayoutEditRange,
       let local = Self.localLayoutRange(view: view, edit: edit),
-      let localRange = Self.textRange(local, in: layout)
+      let measured = Self.measureIncrementalHeight(
+        layout: layout, cached: cached.measurement, oldEdit: oldEdit, newEdit: edit,
+        localRange: local, textLength: textLength, inset: inset)
     {
-      let layoutTrace = HaruEditorTrace.begin("ensureLayout.partial")
-      HaruEditorTrace.count("ensureLayout.partialCalls")
-      HaruEditorTrace.count("ensureLayout.requestedCharacters", UInt64(local.length))
-      layout.ensureLayout(for: localRange)
-      layoutTrace.end()
-      if let sum = Self.layoutFragmentHeight(layout) {
-        let height = max(28, ceil(sum + 2 * inset.height))
-        coordinator.storeMeasurement(
-          height, for: key, documentRevision: view.documentRevision,
-          layoutRevision: view.layoutRevision, editSerial: view.layoutEditSerial)
-        HaruEditorTrace.count("sizeThatFits.incremental")
-        return CGSize(width: width, height: height)
-      }
+      coordinator.storeMeasurement(
+        measured, for: key, documentRevision: view.documentRevision,
+        layoutRevision: view.layoutRevision, editSerial: view.layoutEditSerial)
+      HaruEditorTrace.count("sizeThatFits.incremental")
+      return CGSize(width: width, height: measured.height)
     }
-    let layoutTrace = HaruEditorTrace.begin("ensureLayout")
-    HaruEditorTrace.count("ensureLayout.calls")
-    HaruEditorTrace.count(
-      "ensureLayout.requestedCharacters", UInt64(view.textStorage?.length ?? 0))
-    layout.ensureLayout(for: layout.documentRange)
-    layoutTrace.end()
-    let height = max(28, ceil(layout.usageBoundsForTextContainer.maxY + 2 * inset.height))
+    let measured = Self.fullHeightMeasurement(
+      layout: layout, textLength: textLength, inset: inset)
     coordinator.storeMeasurement(
-      height, for: key, documentRevision: view.documentRevision,
+      measured, for: key, documentRevision: view.documentRevision,
       layoutRevision: view.layoutRevision, editSerial: view.layoutEditSerial)
-    return CGSize(width: width, height: height)
+    return CGSize(width: width, height: measured.height)
   }
 
   /// Layout region that must be refreshed for one text edit: the touched
@@ -272,28 +277,96 @@ struct WritingView: NSViewRepresentable {
     return NSRange(location: start, length: clampedEnd - start)
   }
 
-  static func textRange(_ range: NSRange, in layout: NSTextLayoutManager) -> NSTextRange? {
-    guard let content = layout.textContentManager else { return nil }
-    let documentStart = content.documentRange.location
-    guard let start = content.location(documentStart, offsetBy: range.location),
-      let end = content.location(start, offsetBy: range.length),
-      let textRange = NSTextRange(location: start, end: end)
-    else { return nil }
-    return textRange
+  static func fullHeightMeasurement(
+    layout: NSTextLayoutManager, textLength: Int, inset: NSSize
+  ) -> HeightMeasurement {
+    let trace = HaruEditorTrace.begin("ensureLayout")
+    HaruEditorTrace.count("ensureLayout.calls")
+    HaruEditorTrace.count("ensureLayout.requestedCharacters", UInt64(textLength))
+    layout.ensureLayout(for: layout.documentRange)
+    trace.end()
+    var fragments: [HeightFragment] = []
+    var total: CGFloat = 0
+    if let content = layout.textContentManager {
+      let documentStart = content.documentRange.location
+      layout.enumerateTextLayoutFragments(from: nil, options: []) { fragment in
+        let start = content.offset(from: documentStart, to: fragment.rangeInElement.location)
+        let end = content.offset(from: documentStart, to: fragment.rangeInElement.endLocation)
+        let height = fragment.layoutFragmentFrame.height
+        fragments.append(HeightFragment(start: start, end: end, height: height))
+        total += height
+        return true
+      }
+    }
+    return HeightMeasurement(
+      height: max(28, ceil(total + 2 * inset.height)), rawHeight: total,
+      fragments: fragments, textLength: textLength)
   }
 
-  /// Sum of already-materialized layout fragment heights. Every fragment was
-  /// laid out by the last measurement or the local ensureLayout above; the sum
-  /// matches usageBoundsForTextContainer for a complete layout.
-  static func layoutFragmentHeight(_ layout: NSTextLayoutManager) -> CGFloat? {
-    var total: CGFloat = 0
-    var count = 0
-    layout.enumerateTextLayoutFragments(from: nil, options: []) { fragment in
-      total += fragment.layoutFragmentFrame.height
-      count += 1
+  /// Updates a cached full measurement using only fragments intersecting the
+  /// edited lines. Fragments cached from the previous measurement supply the
+  /// removed height, including for paragraphs TextKit has since discarded.
+  static func measureIncrementalHeight(
+    layout: NSTextLayoutManager,
+    cached: HeightMeasurement,
+    oldEdit: NSRange,
+    newEdit: NSRange,
+    localRange: NSRange,
+    textLength: Int,
+    inset: NSSize
+  ) -> HeightMeasurement? {
+    guard let content = layout.textContentManager else { return nil }
+    let delta = newEdit.length - oldEdit.length
+    guard cached.textLength + delta == textLength else { return nil }
+    let localStart = max(0, min(localRange.location, textLength))
+    let localEnd = max(localStart, min(NSMaxRange(localRange), textLength))
+    guard localEnd > localStart else { return nil }
+    func mapOld(_ position: Int) -> Int {
+      if position <= newEdit.location {
+        return min(max(0, position), cached.textLength)
+      }
+      if position >= NSMaxRange(newEdit) {
+        return min(max(0, position - delta), cached.textLength)
+      }
+      return min(max(0, newEdit.location), cached.textLength)
+    }
+    let oldStart = mapOld(localStart)
+    let oldEnd = mapOld(localEnd)
+    let removed = cached.fragments.filter { $0.end > oldStart && $0.start < oldEnd }
+    let removedHeight = removed.reduce(0) { $0 + $1.height }
+    guard let startLocation = content.location(
+      content.documentRange.location, offsetBy: localStart)
+    else { return nil }
+    let documentStart = content.documentRange.location
+    var newFragments: [HeightFragment] = []
+    var newHeight: CGFloat = 0
+    layout.enumerateTextLayoutFragments(
+      from: startLocation, options: [.ensuresLayout]
+    ) { fragment in
+      let start = content.offset(from: documentStart, to: fragment.rangeInElement.location)
+      let end = content.offset(from: documentStart, to: fragment.rangeInElement.endLocation)
+      if start >= localEnd { return false }
+      guard end > localStart else { return true }
+      let height = fragment.layoutFragmentFrame.height
+      newFragments.append(HeightFragment(start: start, end: end, height: height))
+      newHeight += height
       return true
     }
-    return count > 0 ? total : nil
+    guard !newFragments.isEmpty else { return nil }
+    var fragments = cached.fragments.filter { !($0.end > oldStart && $0.start < oldEnd) }
+    if delta != 0 {
+      for index in fragments.indices where fragments[index].start >= oldEnd {
+        fragments[index] = HeightFragment(
+          start: fragments[index].start + delta, end: fragments[index].end + delta,
+          height: fragments[index].height)
+      }
+    }
+    fragments.append(contentsOf: newFragments)
+    fragments.sort { $0.start < $1.start }
+    let raw = max(0, cached.rawHeight - removedHeight + newHeight)
+    return HeightMeasurement(
+      height: max(28, ceil(raw + 2 * inset.height)), rawHeight: raw,
+      fragments: fragments, textLength: textLength)
   }
 
   func updateNSView(_ scroll: NSScrollView, context: Context) {
@@ -358,10 +431,10 @@ struct WritingView: NSViewRepresentable {
         let fontHalfPoints: Int
       }
       struct Measurement {
-        var height: CGFloat
-        var documentRevision: UInt64
-        var layoutRevision: UInt64
-        var editSerial: UInt64
+        let measurement: WritingView.HeightMeasurement
+        let documentRevision: UInt64
+        let layoutRevision: UInt64
+        let editSerial: UInt64
         var lastUse: UInt64
       }
       let suggestions = EditorSuggestions()
@@ -373,13 +446,13 @@ struct WritingView: NSViewRepresentable {
         measuredHeights[key]?.lastUse = measurementTick
       }
       func storeMeasurement(
-        _ height: CGFloat, for key: LayoutKey, documentRevision: UInt64,
-        layoutRevision: UInt64, editSerial: UInt64
+        _ measurement: WritingView.HeightMeasurement, for key: LayoutKey,
+        documentRevision: UInt64, layoutRevision: UInt64, editSerial: UInt64
       ) {
         measurementTick &+= 1
         measuredHeights[key] = Measurement(
-          height: height, documentRevision: documentRevision, layoutRevision: layoutRevision,
-          editSerial: editSerial, lastUse: measurementTick)
+          measurement: measurement, documentRevision: documentRevision,
+          layoutRevision: layoutRevision, editSerial: editSerial, lastUse: measurementTick)
         while measuredHeights.count > 16,
           let victim = measuredHeights.min(by: { $0.value.lastUse < $1.value.lastUse })?.key
         {

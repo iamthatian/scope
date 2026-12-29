@@ -237,7 +237,7 @@
     }
 
     private var availableStages: [Stage] {
-      let all = activeProject?.planning?.stages ?? Stage.standard
+      let all = activeProject.map { w.catalog.effectiveStages(for: $0.id) } ?? Stage.standard
       return all.filter { $0.category != "done" && $0.category != "canceled" }
     }
 

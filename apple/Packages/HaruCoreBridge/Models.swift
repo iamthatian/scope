@@ -723,6 +723,17 @@ struct HabitCheckIn: Codable, Equatable {
   var completedSteps: [UUID]?
 }
 
+struct ListInheritance: Codable, Equatable {
+  var identifiers: Bool?
+  var workflow: Bool?
+  var sequential: Bool?
+  var rules: Bool?
+
+  var isEmpty: Bool {
+    identifiers != true && workflow != true && sequential != true && rules != true
+  }
+}
+
 struct CollectionRecord: Codable, Identifiable, Equatable {
   var habit: HabitDefinition?
   var checkIn: HabitCheckIn?
@@ -730,6 +741,7 @@ struct CollectionRecord: Codable, Identifiable, Equatable {
   var identifierPrefixes: [String]?
   var retiredTaskNumbers: [Int]?
   var identifiersDisabled, showIdentifiers: Bool?
+  var inheritSettings: ListInheritance?
   var id = "group:" + UUID().uuidString
   var kind: GroupKind
   var created: Date? = Date()
@@ -922,6 +934,43 @@ struct Catalog: Codable {
       !inList || project.showIdentifiers == true
     else { return nil }
     return "\(prefix)-\(reference.number)"
+  }
+
+  enum InheritableListSetting {
+    case identifiers, workflow, sequential, rules
+  }
+
+  func effectiveProject(for id: String?, setting: InheritableListSetting) -> CollectionRecord? {
+    guard let id, !id.isEmpty else { return nil }
+    var currentID: String? = id
+    var seen = Set<String>()
+    while let cur = currentID, seen.insert(cur).inserted, let record = anyGroup(cur) {
+      let inherits: Bool = switch setting {
+      case .identifiers: record.inheritSettings?.identifiers == true
+      case .workflow: record.inheritSettings?.workflow == true
+      case .sequential: record.inheritSettings?.sequential == true
+      case .rules: record.inheritSettings?.rules == true
+      }
+      if inherits, let parentID = record.parentID, anyGroup(parentID) != nil {
+        currentID = parentID
+        continue
+      }
+      return record
+    }
+    return anyGroup(id)
+  }
+
+  func effectiveStages(for id: String?) -> [Stage] {
+    let stages = effectiveProject(for: id, setting: .workflow)?.planning?.stages ?? Stage.standard
+    return stages.isEmpty ? Stage.standard : stages
+  }
+
+  func effectiveSequential(for id: String?) -> Bool {
+    effectiveProject(for: id, setting: .sequential)?.sequential == true
+  }
+
+  func effectiveRulesPlan(for id: String?) -> ProjectPlan? {
+    effectiveProject(for: id, setting: .rules)?.planning
   }
 
   func anyGroup(_ id: String?) -> CollectionRecord? {

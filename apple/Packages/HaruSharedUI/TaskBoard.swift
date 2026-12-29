@@ -76,7 +76,7 @@
     private var boardRequest: BoardRequest {
       let end = Calendar.current.dateInterval(of: .day, for: Date())!.end
       return BoardRequest(items: items, scope: group.isEmpty ? scope.rawValue : "Project", end: end,
-        sequential: catalog.groups(.project).filter { $0.sequential == true }.map(\.id),
+        sequential: catalog.groups(.project).filter { catalog.effectiveSequential(for: $0.id) }.map(\.id),
         filter: filter, workflows: workflows, deadlines: deadlineEnds(end),
         includeClosed: [.all, .today, .upcoming, .inbox].contains(scope), generation: scheduleGeneration)
     }
@@ -255,7 +255,7 @@
         let canonical = w.boardUsesCanonicalStages
         let stages = canonical
           ? w.canonicalBoardStages
-          : (w.currentProject?.planning?.stages ?? Stage.standard)
+          : (w.currentProject.map { w.catalog.effectiveStages(for: $0.id) } ?? Stage.standard)
         return stages.filter { s in
           hidden || !s.hidden || (w.scope == .canceled && s.category == "canceled")
             || (w.plan.requestedStages?.contains(s.id) == true)
@@ -498,7 +498,7 @@
       default:
         if c.canonical || w.boardUsesCanonicalStages {
           let projectId = ctx.projectId
-          let stages = (projectId.flatMap { w.propertyRecord($0)?.planning?.stages }) ?? Stage.standard
+          let stages = projectId.map { w.catalog.effectiveStages(for: $0) } ?? Stage.standard
           let category = c.id
           let stage = stages.first { $0.id == category }
             ?? {

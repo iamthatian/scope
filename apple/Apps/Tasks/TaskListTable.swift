@@ -7,6 +7,7 @@ import Observation
   let sections: [TaskSection]
   let folded: Set<String>
   let foldedTasks: Set<UUID>
+  let habitsCollapsed: Bool
   let properties: Set<TaskPropertyKey>
   let compactSubtasks: Bool
   let flatView: Bool
@@ -61,7 +62,8 @@ import Observation
     case header(Int, String)
     case task(Int, UUID)
     case inlineSubtask(Int, UUID, Int)
-    case habits(Int, String)
+    case habitsHeader(Int, String)
+    case habit(Int, String, String)
     case footer
   }
 
@@ -88,10 +90,10 @@ import Observation
     func observeDrag() {
       dragSubscription = DragSessionCoordinator.shared.$stateRevision.sink { [weak self] _ in
         guard let self else { return }
-        let ids = DragSessionCoordinator.shared.activeTaskIDs
+        let suppressed = DragSessionCoordinator.shared.suppressedSourceTaskIDs(in: self.dragScope)
         self.table?.enumerateAvailableRowViews { view, _ in
           guard let cell = view.view(atColumn: 0) as? AppKitTaskCell else { return }
-          cell.setDragged(ids)
+          cell.setDragged(suppressed)
         }
         self.refreshDragPresentation()
         self.scheduleDragLayout(animated: true)
@@ -137,7 +139,7 @@ import Observation
       guard let local = section.rows.firstIndex(where: { $0.id == anchorID }),
         let anchorRow = items.firstIndex(of: .task(sectionIndex, anchorID)) else { return nil }
       let before = destination.beforeID != nil
-      let active = drag.activeTaskIDSet
+      let suppressed = drag.suppressedSourceTaskIDs(in: dragScope)
       var row = anchorRow
       if !before, !parent.flatView {
         let anchorDepth = parent.w.plan.depth[anchorID.uuidString] ?? 0
@@ -146,7 +148,7 @@ import Observation
           let candidate = section.rows[next]
           let depth = parent.w.plan.depth[candidate.id.uuidString] ?? 0
           if depth <= anchorDepth { break }
-          if active.contains(candidate.id) {
+          if suppressed.contains(candidate.id) {
             next += 1
             continue
           }
@@ -208,6 +210,8 @@ import Observation
         && parent.sections.count == value.sections.count
         && zip(parent.sections, value.sections).allSatisfy { $0.sharesTaskSnapshot(with: $1) }
       let sameRows = sameSnapshot && parent.folded == value.folded
+        && parent.habitsCollapsed == value.habitsCollapsed
+        && parent.remainder.map(\.id) == value.remainder.map(\.id)
         && parent.flatView == value.flatView
         && parent.inlineSubtaskParentID == value.inlineSubtaskParentID
       let sameContext = oldStyle == cellStyle && !resetSizes && parent.w === w
@@ -216,7 +220,8 @@ import Observation
       let previous = parent
       let sameVisit = visit == w.visitNumber && revision == w.viewportRevision
       let preserve = w.dropSections == nil && !sameRows && sameVisit && !scrolling && active
-        && parent.w === w && parent.folded == value.folded
+        && parent.w === w && parent.folded == value.folded && parent.foldedTasks == value.foldedTasks
+        && parent.habitsCollapsed == value.habitsCollapsed
       let anchors = preserve ? viewportAnchors(table) : []
       parent = value
       if visit != w.visitNumber || revision != w.viewportRevision {
@@ -242,20 +247,24 @@ import Observation
             restoreViewport(anchors, table: table)
           }
         }
-        if sameContext, sameVisit, previous.folded == value.folded,
-          previous.foldedTasks != value.foldedTasks, w.dropSections == nil, !hasDragPresentation,
+        let foldChanged = previous.folded != value.folded
+          || previous.foldedTasks != value.foldedTasks
+          || previous.habitsCollapsed != value.habitsCollapsed
+        if sameContext, sameVisit, foldChanged, w.dropSections == nil, !hasDragPresentation,
           applyFoldDelta(from: oldItems, in: table) {
           refreshVisibleRows(reuseTasks: false)
           if restore != nil || reveal != nil { scheduleLayout() }
           return
         }
-        if sameContext, sameVisit, previous.folded == value.folded, w.dropSections == nil,
+        if sameContext, sameVisit, previous.folded == value.folded,
+          previous.habitsCollapsed == value.habitsCollapsed, w.dropSections == nil,
           !hasDragPresentation, insertTasks(from: oldItems, in: table) {
           refreshVisibleRows(reuseTasks: false)
           if restore != nil || reveal != nil { scheduleLayout() }
           return
         }
-        if sameContext, previous.folded == value.folded, moveSingleRow(from: oldItems, in: table) {
+        if sameContext, previous.folded == value.folded,
+          previous.habitsCollapsed == value.habitsCollapsed, moveSingleRow(from: oldItems, in: table) {
           // The temporary reorder changes only positions. Keep its existing
           // hosting graphs alive until authoritative row values arrive.
           if w.dropSections == nil { refreshVisibleRows(reuseTasks: false) }
@@ -411,53 +420,61 @@ import Observation
       return true
     }
 
-    // Incrementally insert or remove a single contiguous descendant range on
-    // task expand/collapse so folding never reloads a large virtualized table.
+    // Incrementally insert or remove rows on section, subtask, or habits
+    // expand/collapse so folding animates smoothly without reloading the table.
     private func applyFoldDelta(from old: [Item], in table: NSTableView) -> Bool {
       guard !old.isEmpty, !items.isEmpty, table.numberOfRows == old.count, old.count != items.count else {
         return false
       }
+      let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
       if items.count > old.count {
-        let delta = items.count - old.count
-        var prefix = 0
-        while prefix < old.count && old[prefix] == items[prefix] { prefix += 1 }
-        guard prefix + delta <= items.count,
-          old[prefix...].elementsEqual(items[(prefix + delta)...])
-        else { return false }
-        let range = prefix..<(prefix + delta)
-        guard items[range].allSatisfy({ if case .task = $0 { return true }; return false }) else { return false }
-        heights = Dictionary(uniqueKeysWithValues: heights.map { ($0.key >= prefix ? $0.key + delta : $0.key, $0.value) })
-        pending = Dictionary(uniqueKeysWithValues: pending.map { ($0.key >= prefix ? $0.key + delta : $0.key, $0.value) })
-        layoutVersion += 1
-        NSAnimationContext.runAnimationGroup { context in
-          context.duration = 0
-          table.insertRows(at: IndexSet(integersIn: range), withAnimation: [])
-        }
-        return true
-      } else {
-        let delta = old.count - items.count
-        var prefix = 0
-        while prefix < items.count && old[prefix] == items[prefix] { prefix += 1 }
-        guard prefix + delta <= old.count,
-          items[prefix...].elementsEqual(old[(prefix + delta)...])
-        else { return false }
-        let range = prefix..<(prefix + delta)
-        guard old[range].allSatisfy({ if case .task = $0 { return true }; return false }) else { return false }
+        var inserted = IndexSet()
         var nextHeights = [Int: CGFloat](), nextPending = [Int: CGFloat]()
-        for (row, value) in heights {
-          if row < prefix { nextHeights[row] = value }
-          else if row >= prefix + delta { nextHeights[row - delta] = value }
+        var oldIdx = 0
+        for nextIdx in items.indices {
+          if oldIdx < old.count && items[nextIdx] == old[oldIdx] {
+            if let value = heights[oldIdx] { nextHeights[nextIdx] = value }
+            if let value = pending[oldIdx] { nextPending[nextIdx] = value }
+            oldIdx += 1
+          } else {
+            inserted.insert(nextIdx)
+          }
         }
-        for (row, value) in pending {
-          if row < prefix { nextPending[row] = value }
-          else if row >= prefix + delta { nextPending[row - delta] = value }
-        }
+        guard oldIdx == old.count, !inserted.isEmpty else { return false }
         heights = nextHeights
         pending = nextPending
         layoutVersion += 1
         NSAnimationContext.runAnimationGroup { context in
-          context.duration = 0
-          table.removeRows(at: IndexSet(integersIn: range), withAnimation: [])
+          context.duration = reduceMotion ? 0 : 0.18
+          context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+          table.beginUpdates()
+          table.insertRows(at: inserted, withAnimation: reduceMotion ? [] : [.slideDown, .effectFade])
+          table.endUpdates()
+        }
+        return true
+      } else {
+        var removed = IndexSet()
+        var nextHeights = [Int: CGFloat](), nextPending = [Int: CGFloat]()
+        var nextIdx = 0
+        for oldIdx in old.indices {
+          if nextIdx < items.count && old[oldIdx] == items[nextIdx] {
+            if let value = heights[oldIdx] { nextHeights[nextIdx] = value }
+            if let value = pending[oldIdx] { nextPending[nextIdx] = value }
+            nextIdx += 1
+          } else {
+            removed.insert(oldIdx)
+          }
+        }
+        guard nextIdx == items.count, !removed.isEmpty else { return false }
+        heights = nextHeights
+        pending = nextPending
+        layoutVersion += 1
+        NSAnimationContext.runAnimationGroup { context in
+          context.duration = reduceMotion ? 0 : 0.18
+          context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+          table.beginUpdates()
+          table.removeRows(at: removed, withAnimation: reduceMotion ? [] : [.slideUp, .effectFade])
+          table.endUpdates()
         }
         return true
       }
@@ -505,8 +522,24 @@ import Observation
           }
         }
         if !section.habits.isEmpty {
-          next.append(.habits(index, section.id))
+          next.append(.habitsHeader(index, section.id))
           offsets.append(0)
+          if !value.habitsCollapsed {
+            for (habitOffset, habit) in section.habits.enumerated() {
+              next.append(.habit(index, section.id, habit.id))
+              offsets.append(habitOffset)
+            }
+          }
+        }
+      }
+      if !value.remainder.isEmpty {
+        next.append(.habitsHeader(-1, "remainder"))
+        offsets.append(0)
+        if !value.habitsCollapsed {
+          for (habitOffset, habit) in value.remainder.enumerated() {
+            next.append(.habit(-1, "remainder", habit.id))
+            offsets.append(habitOffset)
+          }
         }
       }
       next.append(.footer)
@@ -526,8 +559,9 @@ import Observation
       if let height = heights[row] { return height }
       switch items[row] {
       case .header(let section, _): return section == 0 ? 34 : 48
+      case .habitsHeader: return 32
+      case .habit: return 34
       case .footer: return 96
-      case .habits(let section, _): return CGFloat(parent.sections[section].habits.count) * 34
       case .task, .inlineSubtask: return 34
       }
     }
@@ -540,6 +574,13 @@ import Observation
         view.identifier = key
         view.configure(w: parent.w, parentID: parentID, depth: depth,
           showsPriority: parent.properties.contains(.priority), width: parent.listWidth, style: style)
+        return view
+      }
+      if case .habit(let sectionIndex, _, _) = items[row] {
+        let key = NSUserInterfaceItemIdentifier("habit-row")
+        let view = table.makeView(withIdentifier: key, owner: self) as? HabitTableCell ?? HabitTableCell()
+        view.identifier = key
+        configureHabit(view, sectionIndex: sectionIndex, row: row)
         return view
       }
       if case .task = items[row] {
@@ -603,13 +644,21 @@ import Observation
       scheduleLayout(animated: hasDragPresentation)
     }
 
+    private func configureHabit(_ cell: HabitTableCell, sectionIndex: Int, row: Int) {
+      let rows = sectionIndex >= 0 ? parent.sections[sectionIndex].habits : parent.remainder
+      guard offsets.indices.contains(row), rows.indices.contains(offsets[row]) else { return }
+      cell.configure(parent.w, progress: rows[offsets[row]], width: parent.listWidth)
+    }
+
     private func accessory(_ view: ListAccessory, _ row: Int) {
-      view.reset(parent.w, width: parent.listWidth)
+      view.prepare(parent.w, width: parent.listWidth)
       switch items[row] {
       case .header(let i, _): view.header(parent.sections[i], first: i == 0)
-      case .habits(let i, _): view.habits(parent.sections[i].habits)
-      case .footer: view.footer(parent.remainder)
-      case .task, .inlineSubtask: return
+      case .habitsHeader(let i, let key):
+        let rows = i >= 0 ? parent.sections[i].habits : parent.remainder
+        view.habitsHeader(rows, key: "habits:\(key)")
+      case .footer: view.footer()
+      case .task, .inlineSubtask, .habit: return
       }
       measure(row, baseHeight: view.height)
     }
@@ -628,6 +677,11 @@ import Observation
           } else {
             self.configure(cell, row: row, style: style)
           }
+          return
+        }
+        if let habitCell = view as? HabitTableCell,
+          case .habit(let sectionIndex, _, _) = self.items[row] {
+          self.configureHabit(habitCell, sectionIndex: sectionIndex, row: row)
           return
         }
         if let inline = view as? InlineSubtaskRow,
@@ -716,8 +770,9 @@ import Observation
     private func fallbackHeight(forRow row: Int) -> CGFloat {
       switch items[row] {
       case .header(let section, _): return section == 0 ? 34 : 48
+      case .habitsHeader: return 32
+      case .habit: return 34
       case .footer: return 96
-      case .habits(let section, _): return CGFloat(parent.sections[section].habits.count) * 34
       case .task, .inlineSubtask: return TaskRowMetrics.rowHeight
       }
     }
@@ -731,10 +786,10 @@ import Observation
 
     private func desiredHeight(forRow row: Int, base: CGFloat, gap: DragGap?) -> CGFloat {
       guard case .task(_, let id) = items[row] else { return base }
-      let drag = DragSessionCoordinator.shared
+      let suppressed = DragSessionCoordinator.shared.suppressedSourceTaskIDs(in: dragScope)
       // NSTableView requires a positive height; the source cell is also
       // alpha-zero, so this leaves no visible footprint.
-      if drag.activeTaskIDSet.contains(id) { return 0.5 }
+      if suppressed.contains(id) { return 0.5 }
       if let gap, gap.row == row { return base + max(0, gap.height) }
       return base
     }
@@ -745,7 +800,10 @@ import Observation
       for row in items.indices {
         let base = baseHeight(forRow: row)
         let desired = desiredHeight(forRow: row, base: base, gap: gap)
-        if abs((heights[row] ?? -1) - desired) > 0.01 {
+        let committed = heights[row] ?? fallbackHeight(forRow: row)
+        if abs(committed - desired) <= 0.01 {
+          pending.removeValue(forKey: row)
+        } else {
           pending[row] = desired
         }
       }
@@ -757,9 +815,8 @@ import Observation
     }
 
     private func logicalLayout() -> (starts: [CGFloat], heights: [CGFloat]) {
-      let drag = DragSessionCoordinator.shared
-      let active = drag.activeTaskIDSet
-      if cachedDragVersion == layoutVersion, cachedDragIDs == active,
+      let suppressed = DragSessionCoordinator.shared.suppressedSourceTaskIDs(in: dragScope)
+      if cachedDragVersion == layoutVersion, cachedDragIDs == suppressed,
         cachedLogicalStarts.count == items.count {
         return (cachedLogicalStarts, cachedLogicalHeights)
       }
@@ -771,7 +828,7 @@ import Observation
       for row in items.indices {
         starts.append(y)
         let height: CGFloat
-        if case .task(_, let id) = items[row], active.contains(id) {
+        if case .task(_, let id) = items[row], suppressed.contains(id) {
           height = 0
         } else {
           height = baseHeight(forRow: row)
@@ -780,7 +837,7 @@ import Observation
         y += height
       }
       cachedDragVersion = layoutVersion
-      cachedDragIDs = active
+      cachedDragIDs = suppressed
       cachedLogicalStarts = starts
       cachedLogicalHeights = heights
       return (starts, heights)
@@ -920,7 +977,8 @@ import Observation
       let rowRect = table.rect(ofRow: gap.row)
       let base = baseHeight(forRow: gap.row)
       let y = gap.before ? rowRect.minY : rowRect.minY + base
-      let rect = CGRect(x: 0, y: y, width: table.bounds.width, height: gap.height)
+      let rect = TaskLeadingLayout(showsPriority: parent.properties.contains(.priority))
+        .visualRect(depth: gap.indent, width: parent.listWidth, y: y, height: gap.height)
       return window.convertToScreen(table.convert(rect, to: nil))
     }
 
@@ -952,8 +1010,8 @@ import Observation
       }
       let section = parent.sections[sectionIndex]
       let local = drag.localPayload != nil
-      if local, sender.animatesToDestination, let rect = frozenScreenRect, let table {
-        settleDraggingItems(sender, for: table, toScreen: rect)
+      if local, sender.animatesToDestination, let rect = frozenScreenRect {
+        settleDraggingItems(sender, toScreen: rect)
       }
       frozenDestination = nil
       frozenScreenRect = nil
@@ -1214,6 +1272,7 @@ final class TaskListTable: NSView, NSTextFieldDelegate {
     let snapshot = TaskTableSurface(w: w, sections: rows,
       folded: w.query.isEmpty ? w.foldedSections : [],
       foldedTasks: w.query.isEmpty ? w.folded : [],
+      habitsCollapsed: w.habitsCollapsed,
       properties: w.listProperties,
       compactSubtasks: w.usesDefaultListProperties,
       flatView: w.isFlatSubtaskView,
@@ -1233,44 +1292,296 @@ final class TaskListTable: NSView, NSTextFieldDelegate {
   }
 }
 
+private final class HabitTableCell: NSView {
+  override var isFlipped: Bool { true }
+  private let line = HabitLine(frame: .zero)
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    addSubview(line)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  func configure(_ w: TaskList, progress: HabitProgress, width: CGFloat) {
+    line.frame = CGRect(x: 14, y: 0, width: max(0, width - 28), height: 34)
+    line.update(w, progress.record, .agenda(progress))
+  }
+}
+
+private final class DisclosureHeaderView: NSView {
+  override var isFlipped: Bool { true }
+  private let arrowLayer = CALayer()
+  private let iconView = NSImageView()
+  private let titleField = NSTextField(labelWithString: "")
+  private var onToggle: () -> Void = {}
+  private var currentKey: String?
+  private var currentExpanded = true
+  private var hasIcon = false
+  private var mouseDownInside = false
+  private var tracking: NSTrackingArea?
+  private var inside = false
+  private let tipID = UUID()
+
+  var haruTip: HaruTooltipContent? {
+    didSet {
+      if inside {
+        if let haruTip { _ = haruRequestTooltip(id: tipID, content: haruTip, in: bounds) }
+        else { haruExitTooltip(id: tipID) }
+      }
+    }
+  }
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    arrowLayer.bounds = CGRect(x: 0, y: 0, width: 14, height: 14)
+    arrowLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+    arrowLayer.contentsGravity = .center
+    layer?.addSublayer(arrowLayer)
+
+    iconView.imageScaling = .scaleNone
+    iconView.isHidden = true
+    addSubview(iconView)
+
+    titleField.isEditable = false
+    titleField.isSelectable = false
+    titleField.isBordered = false
+    titleField.drawsBackground = false
+    titleField.lineBreakMode = .byTruncatingTail
+    titleField.maximumNumberOfLines = 1
+    addSubview(titleField)
+
+    setAccessibilityRole(.button)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  func configure(
+    key: String,
+    expanded: Bool,
+    icon: (symbol: String, tint: NSColor)?,
+    title: NSAttributedString,
+    tooltip: String?,
+    accessibilityLabel: String,
+    accessibilityHelp: String,
+    onToggle: @escaping () -> Void
+  ) {
+    let animateArrow = currentKey == key && currentExpanded != expanded
+    let previousExpanded = currentExpanded
+    currentKey = key
+    currentExpanded = expanded
+    self.onToggle = onToggle
+    haruTip = tooltip.map { HaruTooltipContent(title: $0) }
+
+    if let icon {
+      hasIcon = true
+      iconView.isHidden = false
+      iconView.image = NSImage(systemSymbolName: icon.symbol, accessibilityDescription: nil)?
+        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+          .applying(.init(paletteColors: [icon.tint])))
+    } else {
+      hasIcon = false
+      iconView.isHidden = true
+      iconView.image = nil
+    }
+
+    titleField.attributedStringValue = title
+    setAccessibilityLabel(accessibilityLabel)
+    setAccessibilityValue(expanded ? "Expanded" : "Collapsed")
+    setAccessibilityHelp(accessibilityHelp)
+
+    refreshArrowImage()
+    let targetAngle: CGFloat = expanded ? .pi / 2 : 0
+    let targetTransform = CATransform3DMakeRotation(targetAngle, 0, 0, 1)
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    arrowLayer.transform = targetTransform
+    CATransaction.commit()
+
+    if animateArrow && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+      anim.fromValue = previousExpanded ? CGFloat.pi / 2 : CGFloat(0)
+      anim.toValue = targetAngle
+      anim.duration = 0.16
+      anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+      arrowLayer.add(anim, forKey: "disclosure-rotation")
+    } else {
+      arrowLayer.removeAnimation(forKey: "disclosure-rotation")
+    }
+
+    layoutSublayersAndSubviews()
+  }
+
+  private func refreshArrowImage() {
+    let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    arrowLayer.contentsScale = scale
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      let config = NSImage.SymbolConfiguration(pointSize: 8, weight: .regular)
+        .applying(.init(paletteColors: [.tertiaryLabelColor]))
+      let image = NSImage(systemSymbolName: "arrowtriangle.right.fill", accessibilityDescription: nil)?
+        .withSymbolConfiguration(config)
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      arrowLayer.contents = image
+      CATransaction.commit()
+    }
+  }
+
+  private func layoutSublayersAndSubviews() {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    arrowLayer.bounds = CGRect(x: 0, y: 0, width: 14, height: 14)
+    arrowLayer.position = CGPoint(x: 7, y: bounds.height / 2)
+    CATransaction.commit()
+
+    if hasIcon {
+      iconView.frame = CGRect(x: 18, y: floor((bounds.height - 16) / 2), width: 16, height: 16)
+    }
+    let textX: CGFloat = hasIcon ? 39 : 19
+    let textHeight: CGFloat = 18
+    titleField.frame = CGRect(
+      x: textX,
+      y: floor((bounds.height - textHeight) / 2),
+      width: max(0, bounds.width - textX),
+      height: textHeight
+    )
+  }
+
+  override func layout() {
+    super.layout()
+    layoutSublayersAndSubviews()
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    refreshArrowImage()
+  }
+
+  override func viewDidChangeBackingProperties() {
+    super.viewDidChangeBackingProperties()
+    refreshArrowImage()
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window != nil { refreshArrowImage() }
+  }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let tracking { removeTrackingArea(tracking) }
+    let region = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+      owner: self, userInfo: nil)
+    tracking = region
+    addTrackingArea(region)
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    inside = true
+    if let haruTip { _ = haruRequestTooltip(id: tipID, content: haruTip, in: bounds) }
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    inside = false
+    haruExitTooltip(id: tipID)
+  }
+
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if window != nil, newWindow == nil {
+      inside = false
+      haruInvalidateTooltip(id: tipID)
+    }
+    super.viewWillMove(toWindow: newWindow)
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    mouseDownInside = true
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    guard mouseDownInside else { return }
+    mouseDownInside = false
+    let pt = convert(event.locationInWindow, from: nil)
+    if bounds.contains(pt) {
+      onToggle()
+    }
+  }
+
+  override func accessibilityPerformPress() -> Bool {
+    onToggle()
+    return true
+  }
+}
+
 private final class ListAccessory: NSView {
   override var isFlipped: Bool { true }
   private weak var model: TaskList?
   private var section: TaskSection?
   private var width: CGFloat = 0
   private(set) var height: CGFloat = 0
+  private var disclosureHeader: DisclosureHeaderView?
+  private var extraSubviews: [NSView] = []
+
   func reset(_ w: TaskList, width: CGFloat) {
+    prepare(w, width: width)
+    clearExtras()
+    disclosureHeader?.removeFromSuperview()
+    disclosureHeader = nil
+    addTask?.removeFromSuperview()
+    addTask = nil
+  }
+
+  func prepare(_ w: TaskList, width: CGFloat) {
     if model == nil { registerForDraggedTypes([.string, .URL, .init("public.plain-text"), .init("public.text")]) }
     model = w
-    section = nil
-    addTask = nil
-    sectionHovered = false
-    targeted = false
-    subviews = []
     self.width = width
     height = 0
   }
+
+  private func clearExtras() {
+    for view in extraSubviews { view.removeFromSuperview() }
+    extraSubviews.removeAll(keepingCapacity: true)
+  }
+
+  private func ensureDisclosureHeader(frame: CGRect) -> DisclosureHeaderView {
+    let header: DisclosureHeaderView
+    if let existing = disclosureHeader {
+      header = existing
+    } else {
+      header = DisclosureHeaderView(frame: frame)
+      disclosureHeader = header
+      addSubview(header)
+    }
+    header.frame = frame
+    header.isHidden = false
+    return header
+  }
+
   @discardableResult private func button(_ title: String, _ symbol: String?, _ frame: CGRect,
     _ action: @escaping () -> Void) -> BoardButton {
     let control = BoardButton(title, symbol: symbol, click: action)
     control.frame = frame
     addSubview(control)
+    extraSubviews.append(control)
     return control
   }
   func showEmpty() {
     guard let w = model else { return }
+    section = nil
     let icon = NSImageView(image: NSImage(systemSymbolName: w.query.isEmpty ? w.scope.icon : "magnifyingglass",
       accessibilityDescription: nil) ?? NSImage())
     icon.symbolConfiguration = .init(pointSize: 34, weight: .light)
     icon.contentTintColor = .secondaryLabelColor
     icon.frame = CGRect(x: 0, y: bounds.midY - 40, width: width, height: 40)
     addSubview(icon)
+    extraSubviews.append(icon)
     let label = NSTextField(labelWithString: w.hasActiveFilter ? "No matching tasks" : w.emptyTitle)
     label.frame = CGRect(x: 0, y: bounds.midY + 12, width: width, height: 22)
     label.alignment = .center
     label.font = .systemFont(ofSize: 15, weight: .medium)
     label.textColor = .secondaryLabelColor
     addSubview(label)
+    extraSubviews.append(label)
     if w.hasActiveFilter {
       button("Clear filters", nil, CGRect(x: width/2 - 45, y: bounds.midY + 38, width: 90, height: 28)) {
         w.clearFilterCriteria()
@@ -1279,89 +1590,156 @@ private final class ListAccessory: NSView {
   }
   func header(_ group: TaskSection, first: Bool) {
     guard let w = model else { return }
+    clearExtras()
     section = group
     height = first ? 34 : 48
     let name = group.label ?? group.day?.formatted(.dateTime.weekday(.wide).month().day()) ?? ""
     let isTodayCompleted = w.scope == .today && w.group.isEmpty && group.label == "Completed"
     let folded = isTodayCompleted ? false : w.isSectionFolded(group)
     let y = height - 30
-    let toggle = button("", nil, CGRect(x: 24, y: y, width: max(1, width - 76), height: 26)) {
+    let list = group.listID.flatMap { w.catalog.activeGroup($0) }
+    let icon: (String, NSColor)? = if let stage = group.stage {
+      (stage.symbol, boardColor(stage.tint))
+    } else if let list {
+      (list.listIconName, boardColor(list.listTintColor))
+    } else {
+      nil
+    }
+    let text = NSMutableAttributedString()
+    text.append(NSAttributedString(string: name, attributes: [
+      .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+      .foregroundColor: NSColor.labelColor.withAlphaComponent(0.86),
+    ]))
+    text.append(NSAttributedString(string: "  \(group.rows.count)", attributes: [
+      .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular),
+      .foregroundColor: NSColor.tertiaryLabelColor,
+    ]))
+
+    let toggle = ensureDisclosureHeader(frame: CGRect(x: 22, y: y, width: max(1, width - 74), height: 26))
+    toggle.configure(
+      key: "section:\(group.id)",
+      expanded: !folded,
+      icon: icon,
+      title: text,
+      tooltip: name,
+      accessibilityLabel: name,
+      accessibilityHelp: folded ? "Double-click to expand group" : "Double-click to collapse group"
+    ) {
       if isTodayCompleted { w.showCompletedInList = false }
       else { w.toggleSectionFold(group) }
     }
-    toggle.setAccessibilityLabel(name)
-    toggle.setAccessibilityValue(folded ? "Collapsed" : "Expanded")
-    toggle.setAccessibilityHelp(folded ? "Double-click to expand group" : "Double-click to collapse group")
-    toggle.haruTip = HaruTooltipContent(title: name)
-    let list = group.listID.flatMap { w.catalog.activeGroup($0) }
-    let text = NSMutableAttributedString()
-    func append(_ symbol: String, _ size: CGFloat, _ tint: NSColor) {
-      if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-        .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
-          .applying(.init(paletteColors: [tint]))) {
-        let attachment = NSTextAttachment()
-        attachment.image = image
-        text.append(NSAttributedString(attachment: attachment))
-        text.append(NSAttributedString(string: "  "))
-      }
-    }
-    append(folded ? "chevron.right" : "chevron.down", 9, .tertiaryLabelColor)
-    if let stage = group.stage { append(stage.symbol, 12, boardColor(stage.tint)) }
-    else if let list { append(list.listIconName, 12, boardColor(list.listTintColor)) }
-    text.append(NSAttributedString(string: name, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-      .foregroundColor: NSColor.labelColor.withAlphaComponent(0.86)]))
-    text.append(NSAttributedString(string: "  \(group.rows.count)", attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular), .foregroundColor: NSColor.tertiaryLabelColor]))
-    toggle.attributedTitle = text
+
     if w.canCapture && !isTodayCompleted {
-      let plus = button("", "plus", CGRect(x: width - 46, y: y + 2, width: 22, height: 22)) {
-        w.openComposer(w.creationContext(for: group))
+      let plus: BoardButton
+      if let existing = addTask {
+        plus = existing
+      } else {
+        plus = BoardButton("", symbol: "plus", click: {})
+        addTask = plus
+        addSubview(plus)
       }
-      addTask = plus
-      plus.alphaValue = sectionHovered ? 1 : 0.45
+      plus.isHidden = false
+      plus.frame = CGRect(x: width - 46, y: y + 2, width: 22, height: 22)
+      plus.click = { w.openComposer(w.creationContext(for: group)) }
+      plus.alphaValue = sectionHovered || targeted ? 1 : 0.45
       plus.contentTintColor = .secondaryLabelColor
       plus.setAccessibilityLabel("Add task to " + name)
       plus.haruTip = HaruTooltipContent(title: "Add task")
+    } else {
+      addTask?.isHidden = true
     }
+    needsDisplay = true
   }
-  func habits(_ rows: [HabitProgress]) {
+  func habitsHeader(_ rows: [HabitProgress], key: String) {
     guard let w = model, !rows.isEmpty else { return }
-    let count = w.showCompletedInList ? "  \(rows.filter(\.complete).count)/\(rows.count)" : ""
-    button("Habits" + count, w.habitsCollapsed ? "chevron.right" : "chevron.down",
-      CGRect(x: 24, y: height, width: width - 48, height: 32)) { w.habitsCollapsed.toggle() }
-    height += 32
-    guard !w.habitsCollapsed else { return }
-    for row in rows {
-      let line = HabitLine(frame: CGRect(x: 14, y: height, width: max(0, width - 28), height: 34))
-      line.update(w, row.record, .agenda(row))
-      addSubview(line)
-      height += 34
+    clearExtras()
+    section = nil
+    addTask?.isHidden = true
+    height = 32
+    let text = NSMutableAttributedString(string: String(localized: "Habits"), attributes: [
+      .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+      .foregroundColor: NSColor.secondaryLabelColor,
+    ])
+    if w.showCompletedInList {
+      text.append(NSAttributedString(string: "  \(rows.filter(\.complete).count)/\(rows.count)", attributes: [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular),
+        .foregroundColor: NSColor.tertiaryLabelColor,
+      ]))
     }
+    let toggle = ensureDisclosureHeader(frame: CGRect(x: 22, y: 0, width: max(1, width - 44), height: 32))
+    toggle.configure(
+      key: key,
+      expanded: !w.habitsCollapsed,
+      icon: nil,
+      title: text,
+      tooltip: nil,
+      accessibilityLabel: String(localized: "Habits"),
+      accessibilityHelp: w.habitsCollapsed ? "Double-click to expand habits" : "Double-click to collapse habits"
+    ) {
+      w.habitsCollapsed.toggle()
+    }
+    needsDisplay = true
   }
-  func footer(_ rows: [HabitProgress]) {
+  func footer() {
     guard let w = model else { return }
+    clearExtras()
+    section = nil
+    addTask?.isHidden = true
+    var showedCompleted = false
     if !w.group.isEmpty && !w.isHistory && w.scope != .trash && w.filter.grouping == nil {
       let n = w.listSummary(for: w.group, includeDescendants: w.currentListHasChildren && w.includeSublists).completedCount
       if n > 0 {
-        button("Completed · \(n)", w.showCompletedInList ? "chevron.down" : "chevron.right",
-          CGRect(x: 24, y: 10, width: width - 48, height: 32)) { w.showCompletedInList.toggle() }
-          .contentTintColor = .secondaryLabelColor
+        showedCompleted = true
+        let title = NSAttributedString(string: "Completed · \(n)", attributes: [
+          .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+          .foregroundColor: NSColor.secondaryLabelColor,
+        ])
+        let toggle = ensureDisclosureHeader(frame: CGRect(x: 22, y: 10, width: max(1, width - 44), height: 32))
+        toggle.configure(
+          key: "footer:completed",
+          expanded: w.showCompletedInList,
+          icon: nil,
+          title: title,
+          tooltip: nil,
+          accessibilityLabel: "Completed · \(n)",
+          accessibilityHelp: w.showCompletedInList ? "Double-click to hide completed tasks" : "Double-click to show completed tasks"
+        ) {
+          w.showCompletedInList.toggle()
+        }
         height += 42
       }
     } else if w.scope == .today && w.group.isEmpty && !w.isHistory && w.filter.grouping == nil && !w.showCompletedInList {
       let n = w.todayCompletedTasks.count
       if n > 0 {
-        button("Completed · \(n)", "chevron.right",
-          CGRect(x: 24, y: 10, width: width - 48, height: 32)) { w.showCompletedInList = true }
-          .contentTintColor = .secondaryLabelColor
+        showedCompleted = true
+        let title = NSAttributedString(string: "Completed · \(n)", attributes: [
+          .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+          .foregroundColor: NSColor.secondaryLabelColor,
+        ])
+        let toggle = ensureDisclosureHeader(frame: CGRect(x: 22, y: 10, width: max(1, width - 44), height: 32))
+        toggle.configure(
+          key: "footer:today-completed",
+          expanded: false,
+          icon: nil,
+          title: title,
+          tooltip: nil,
+          accessibilityLabel: "Completed · \(n)",
+          accessibilityHelp: "Double-click to show completed tasks"
+        ) {
+          w.showCompletedInList = true
+        }
         height += 42
       }
     }
-    habits(rows)
+    if !showedCompleted {
+      disclosureHeader?.isHidden = true
+    }
     if w.searchLoading {
       let spinner = NSProgressIndicator(frame: CGRect(x: width/2 - 8, y: height, width: 16, height: 16))
       spinner.style = .spinning
       spinner.controlSize = .small
       addSubview(spinner)
+      extraSubviews.append(spinner)
       spinner.startAnimation(nil)
       height += 16
     } else if w.hasMoreSearch {
@@ -1370,6 +1748,7 @@ private final class ListAccessory: NSView {
       height += 32
     }
     height += w.selecting && !w.selection.isEmpty ? 144 : 96
+    needsDisplay = true
   }
   override func mouseDown(with event: NSEvent) {
     if model?.selecting == true { model?.endSelection() }
@@ -1397,8 +1776,8 @@ private final class ListAccessory: NSView {
   override func draw(_ dirtyRect: NSRect) {
     let tint = boardColor(Kind.tasks.tint)
     if section != nil {
-      if targeted || sectionHovered {
-        (targeted ? tint.withAlphaComponent(0.10) : NSColor.labelColor.withAlphaComponent(0.028)).setFill()
+      if targeted {
+        tint.withAlphaComponent(0.10).setFill()
         let rect = CGRect(x: 14, y: height - 30, width: max(0, width - 28), height: 26)
         NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7).fill()
       }

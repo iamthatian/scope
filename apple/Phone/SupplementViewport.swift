@@ -172,13 +172,15 @@ final class PhoneSupplementCell: UICollectionViewListCell {
         }
       case .habits(let rows):
         minimum.constant = 36
-        disclosure.image = UIImage(systemName: w.habitsCollapsed ? "chevron.forward" : "chevron.down",
-          withConfiguration: UIImage.SymbolConfiguration(textStyle: .caption1))
+        disclosure.image = UIImage(systemName: w.habitsCollapsed ? "arrowtriangle.forward.fill" : "arrowtriangle.down.fill",
+          withConfiguration: UIImage.SymbolConfiguration(pointSize: 8))
         title.text = String(localized: "Habits")
         count.isHidden = !w.showCompletedInList
         count.text = "\(rows.filter(\.complete).count)/\(rows.count)"
         count.font = .preferredFont(forTextStyle: .body)
-        activate = { [weak w] in w?.habitsCollapsed.toggle() }
+        activate = { [weak w] in
+          withAnimation(.snappy(duration: 0.18)) { w?.habitsCollapsed.toggle() }
+        }
       case .habit(let progress):
         action.isHidden = true
         habit.isHidden = false

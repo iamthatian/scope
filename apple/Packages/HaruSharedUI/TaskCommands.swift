@@ -129,13 +129,19 @@
     @ObservedObject var w: TaskList
     let row: Todo
     var showCount = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
       if let c = w.plan.children?[row.id.uuidString], c.count == 2 {
+        let expanded = !w.folded.contains(row.id)
         Button {
           w.toggleFold(row.id)
         } label: {
           HStack(spacing: 4) {
-            Image(systemName: w.folded.contains(row.id) ? "chevron.right" : "chevron.down")
+            Image(systemName: "arrowtriangle.right.fill")
+              .font(.system(size: 8))
+              .rotationEffect(.degrees(expanded ? 90 : 0))
+              .frame(width: 10, height: 10)
+              .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: expanded)
             if showCount { Text("\(c[0])/\(c[1])") }
           }
           .font(.caption.monospacedDigit()).foregroundStyle(.secondary).padding(.vertical, 3)

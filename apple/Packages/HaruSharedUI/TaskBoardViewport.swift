@@ -263,7 +263,9 @@ private final class BoardDocument: NSView {
       return lo
     }
 
-    private var activeIDs: Set<UUID> { DragSessionCoordinator.shared.activeTaskIDSet }
+    private var activeIDs: Set<UUID> {
+      DragSessionCoordinator.shared.suppressedSourceTaskIDs(in: presentationScope)
+    }
 
     private func logicalRows(for model: BoardRows) -> [BoardSlot] {
       let active = activeIDs
@@ -534,8 +536,9 @@ private final class BoardDocument: NSView {
       }
       frozenDestination = destination
       let local = DragSessionCoordinator.shared.localPayload != nil
-      // The destination placeholder is already in place; let AppKit carry
-      // the native drag image into it before the item is revealed.
+      // Freeze the placeholder at its final model frame so settlement and
+      // real-card reveal agree on the exact rectangle with no jump.
+      placeholder?.layer?.removeAnimation(forKey: "displace")
       sender.animatesToDestination = local && placeholder != nil
       if local && placeholder != nil {
         DragSessionCoordinator.shared.beginSettlement()
@@ -554,7 +557,7 @@ private final class BoardDocument: NSView {
       let local = DragSessionCoordinator.shared.localPayload != nil
       if local, sender.animatesToDestination, let placeholder, let window {
         let screen = window.convertToScreen(canvas.convert(placeholder.frame, to: nil))
-        settleDraggingItems(sender, for: self, toScreen: screen)
+        settleDraggingItems(sender, toScreen: screen)
       }
       frozenDestination = nil
       let ok = model.drop(values, destination)
@@ -649,7 +652,7 @@ private final class BoardDocument: NSView {
       }
       let source = BoardFields(w: model.w, row: row, properties: model.properties, columnStage: model.stage)
       let chips = row.trashed ? [] : source.chips(showEmpty: expanded)
-      let card = BoardFace(row: row, slot: row, showMenu: { [weak self] point in
+      let card = BoardFace(row: row, slot: row, paneID: ObjectIdentifier(model.w), showMenu: { [weak self] point in
         guard let self else { return }
         self.present(BoardPanel(actions: model.actions(row), width: 246),
           rect: CGRect(origin: point, size: CGSize(width: 1, height: 1)), key: nil)

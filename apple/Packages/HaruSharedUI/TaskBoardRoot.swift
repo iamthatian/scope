@@ -194,7 +194,7 @@ struct BoardStyle: Equatable {
     let drag = DragSessionCoordinator.shared
     let destination = dragScope.flatMap { drag.boardDestination(for: c.id, in: $0) }
     let canAdd = w.canCapture && !["done", "canceled"].contains(c.stage?.category ?? "")
-      && (c.stage == nil || (w.currentProject?.planning?.stages ?? Stage.standard).contains { $0.id == c.id })
+      && (c.stage == nil || (w.currentProject.map { w.catalog.effectiveStages(for: $0.id) } ?? Stage.standard).contains { $0.id == c.id })
     var ordered = list
     var labels = [UUID: String]()
     var groups = [UUID: [BoardSlot]]()

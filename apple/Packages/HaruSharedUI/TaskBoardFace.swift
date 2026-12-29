@@ -4,6 +4,7 @@ import AppKit
 @MainActor struct BoardFace {
   let row: Todo
   let slot: Todo
+  var paneID: ObjectIdentifier? = nil
   let showMenu: (CGPoint) -> Void
   let chips: [BoardChip]
   let created: Date?
@@ -15,6 +16,7 @@ import AppKit
 
   func register(_ view: Face) {
     let task = slot
+    let paneID = paneID
     // The card is the drag anchor. Keep the original slot even during a reorder preview.
     MacDragController.shared.register(.init(view: view, direct: true, isEnabled: { true },
       payload: { task.referenceText },
@@ -23,7 +25,16 @@ import AppKit
         return cardPreview(view, task: task)
       },
       sourceView: { [weak view] in view },
-      onBegin: { DragSessionCoordinator.shared.beginTaskDrag(ids: [task.id], sourceKind: .boardCard) },
+      onBegin: { [weak view] in
+        let scope = view?.window.map {
+          DropPresentationID(windowID: $0.windowNumber, paneID: paneID, surface: "board")
+        }
+        DragSessionCoordinator.shared.beginTaskDrag(
+          ids: [task.id],
+          sourceKind: .boardCard,
+          sourceScope: scope
+        )
+      },
       onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) }), for: view)
   }
 

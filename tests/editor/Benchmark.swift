@@ -671,33 +671,45 @@ struct EditorBenchmark {
     guard let layout = host.view.textLayoutManager else { return }
     let inset = host.view.textContainerInset
     host.view.textContainer?.size = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
-    layout.ensureLayout(for: layout.documentRange)
-    let iterations = quick ? 4 : 12
+    let initialLength = host.view.textStorage?.length ?? 0
+    var cached = WritingView.fullHeightMeasurement(
+      layout: layout, textLength: initialLength, inset: inset)
+    let edits = quick ? ["x", "\n", "y", "z\n"] : ["x", "\n", "y", "z\n", "w", "v", "\n", "u\n"]
     var times: [Double] = []
     var mismatches = 0
     var example = ""
     let start = (host.view.string as NSString).length
     host.view.setSelectedRange(NSRange(location: start, length: 0))
-    for _ in 0..<iterations {
-      host.view.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
-      guard let edit = host.view.lastLayoutEditRange,
-        let local = WritingView.localLayoutRange(view: host.view, edit: edit),
-        let range = WritingView.textRange(local, in: layout)
+    for input in edits {
+      host.view.insertText(input, replacementRange: NSRange(location: NSNotFound, length: 0))
+      let length = host.view.textStorage?.length ?? 0
+      guard let oldEdit = host.view.lastLayoutEditOldRange,
+        let edit = host.view.lastLayoutEditRange,
+        let local = WritingView.localLayoutRange(view: host.view, edit: edit)
       else {
         mismatches += 1
+        example = "missing edit metadata"
         break
       }
       let t0 = nowNanos()
-      layout.ensureLayout(for: range)
-      let sum = WritingView.layoutFragmentHeight(layout) ?? 0
+      let measured = WritingView.measureIncrementalHeight(
+        layout: layout, cached: cached, oldEdit: oldEdit, newEdit: edit,
+        localRange: local, textLength: length, inset: inset)
       times.append(ms(nowNanos() - t0))
-      let localHeight = max(28, ceil(sum + 2 * inset.height))
-      layout.ensureLayout(for: layout.documentRange)
-      let fullHeight = max(28, ceil(layout.usageBoundsForTextContainer.maxY + 2 * inset.height))
-      if abs(localHeight - fullHeight) > 0.5 {
+      let full = WritingView.fullHeightMeasurement(
+        layout: layout, textLength: length, inset: inset)
+      guard let measured else {
         mismatches += 1
-        example = "local=\(localHeight) full=\(fullHeight)"
+        example = "incremental returned nil"
+        break
       }
+      if abs(measured.height - full.height) > 0.5 {
+        mismatches += 1
+        if example.isEmpty {
+          example = "local=\(measured.height) full=\(full.height) input=\(input.debugDescription)"
+        }
+      }
+      cached = measured
     }
     assertions.append([
       "name": "height.incrementalMatchesFullLayout",
@@ -707,11 +719,57 @@ struct EditorBenchmark {
         : "mismatches=\(mismatches) \(example)",
     ])
     results["incrementalHeight"] = [
-      "iterations": iterations,
+      "iterations": edits.count,
       "p50Ms": percentile(times, 0.5),
       "p95Ms": percentile(times, 0.95),
       "mismatches": mismatches,
     ]
+  }
+
+  // MARK: - Partial rich-code paint parity
+
+  static func runPartialCodePaintParity(
+    quick: Bool, assertions: inout [[String: Any]]
+  ) {
+    let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    let source = """
+      func demo() {
+        let value = 1 // 한글 🌱 comment
+        print("value: \\(value)")
+        return value
+      }
+      """
+    let storage = NSMutableAttributedString(string: source)
+    storage.addAttribute(
+      RichRun.key("fence"), value: "swift",
+      range: NSRange(location: 0, length: storage.length))
+    Formatting.paint(storage, base: font)
+    var mismatches = 0
+    var checked = 0
+    let edits: [(String, String)] = [
+      ("value = 1", "value = 42"),
+      ("42", " 42"),
+      ("// 한글", "// changed 한글"),
+    ]
+    for (needle, replacement) in edits {
+      let range = (storage.string as NSString).range(of: needle)
+      guard range.location != NSNotFound else { continue }
+      storage.replaceCharacters(in: range, with: replacement)
+      let changed = NSRange(location: range.location, length: replacement.utf16.count)
+      let copy = NSMutableAttributedString(attributedString: storage)
+      Formatting.paint(copy, base: font)
+      Formatting.paint(storage, base: font, changed: changed)
+      checked += 1
+      if !storage.isEqual(to: copy) {
+        mismatches += 1
+      }
+    }
+    assertions.append([
+      "name": "paint.partialCodeBlockMatchesFull",
+      "pass": mismatches == 0,
+      "detail": "checked=\(checked) mismatches=\(mismatches)",
+    ])
+    results["partialCodePaint"] = ["checked": checked, "mismatches": mismatches]
   }
 
   // MARK: - Entry point
@@ -744,6 +802,7 @@ struct EditorBenchmark {
     runViewportPropagation(quick: quick, assertions: &assertions)
     runProductionCoordinator(quick: quick, assertions: &assertions)
     runIncrementalHeight(quick: quick, assertions: &assertions)
+    runPartialCodePaintParity(quick: quick, assertions: &assertions)
 
     // Async highlight completion on the editor path.
     let codeDoc = codeDocument(lines: 500)
