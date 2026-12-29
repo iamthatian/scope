@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "Haru 剪藏"
+  },
+  "description": {
+    "message": "将所选文本或文章及来源保存为 Haru 可用的 Markdown。"
+  },
+  "title": {
+    "message": "标题"
+  },
+  "text": {
+    "message": "所选文本或文章"
+  },
+  "source": {
+    "message": "来源网址"
+  },
+  "task": {
+    "message": "在 Haru Tasks 中查看"
+  },
+  "save": {
+    "message": "保存 Markdown"
+  },
+  "instructions": {
+    "message": "在 Haru 的 Capture and export → Choose files 中导入保存的文件。"
+  },
+  "selectText": {
+    "message": "请在页面上选择文本并重新打开剪藏工具。"
+  },
+  "unavailable": {
+    "message": "无法剪藏此页。请尝试网页文章。"
+  },
+  "invalidURL": {
+    "message": "请输入不含凭据的 HTTP 或 HTTPS 网址。"
+  },
+  "tooLarge": {
+    "message": "请选择小于 32 MiB 的文本。"
+  },
+  "missingTitle": {
+    "message": "请输入标题。"
+  },
+  "tooLong": {
+    "message": "请缩短选区或保存为 Markdown。"
+  }
+}

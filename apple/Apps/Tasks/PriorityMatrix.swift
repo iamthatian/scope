@@ -1,0 +1,463 @@
+import AppKit
+
+/// Keep only the controls intersecting the viewport. Measured heights survive
+/// scrolling, while unvisited rows contribute an estimate to the scroll range.
+final class PriorityMatrix: NSScrollView {
+  private let w: TaskList
+  private let open: (Todo) -> Void
+  private let document = BoardFlipped()
+  private var quadrants = [Quadrant]()
+  private var revision: UInt64?
+  private var catalog: UUID?
+  private var style: BoardStyle?
+  private var size = CGSize.zero
+  private var panel: BoardPanel?
+  private var pendingMatrix: (target: Int, ids: [UUID])? { didSet { reload() } }
+  private var hover: Int? {
+    didSet {
+      guard oldValue != hover else { return }
+      // Changing a target must leave the AppKit drag source attached.
+      reload(changed: Set([oldValue, hover].compactMap { $0 }))
+    }
+  }
+  private var drag: DragSessionCoordinator { .shared }
+  private let headings = ["Do first", "Schedule", "Delegate", "Reconsider"]
+  private let rules = ["Important · Due today or earlier", "Important · Later or undated",
+    "Lower priority · Due today or earlier", "Lower priority · Later or undated"]
+  private let compactRules = ["Important · Due", "Important · Later", "Low priority · Due", "Low priority · Later"]
+  private let colors = [boardColor(HaruColors.priorityHigh), boardColor(HaruColors.priorityLow),
+    boardColor(HaruColors.priorityMedium), boardColor(HaruColors.statusNeutral)]
+  private var columns = 2
+  private var compact = false
+  private var busy = false
+  private var pad: CGFloat { compact ? 10 : 14 }
+
+  init(w: TaskList, open: @escaping (Todo) -> Void) {
+    self.w = w
+    self.open = open
+    super.init(frame: .zero)
+    wantsLayer = true
+    drawsBackground = false
+    hasVerticalScroller = true
+    autohidesScrollers = true
+    documentView = document
+    for index in headings.indices {
+      let group = Quadrant()
+      group.index = index
+      group.owner = self
+      document.addSubview(group)
+      quadrants.append(group)
+    }
+    contentView.postsBoundsChangedNotifications = true
+    NotificationCenter.default.addObserver(self, selector: #selector(tileRows),
+      name: NSView.boundsDidChangeNotification, object: contentView)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  func update(_ next: BoardStyle) {
+    guard revision != w.rowsRevision || catalog != w.catalogRevision || style != next || size != bounds.size else { return }
+    revision = w.rowsRevision
+    catalog = w.catalogRevision
+    style = next
+    size = bounds.size
+    reload()
+  }
+
+  private func reload(changed: Set<Int>? = nil) {
+    guard let style, bounds.width > 0 else { return }
+    let width = bounds.width - style.inspectorInset
+    columns = width < 310 ? 1 : 2
+    compact = columns == 2 && width < 520
+    let base = w.matrixRows()
+    var rows = pendingMatrix.map { projected(base, target: $0.target, ids: $0.ids, committed: true) } ?? base
+    if let hover, pendingMatrix == nil {
+      rows[hover] = projected(base, target: hover, ids: drag.activeTaskIDs, committed: false)[hover]
+    }
+    let cellWidth = max(1, (width - 4 - 8 * CGFloat(columns - 1)) / CGFloat(columns))
+    for (i, group) in quadrants.enumerated() {
+      if let changed, !changed.contains(i) { continue }
+      group.subviews = []
+      group.mounted.removeAll()
+      group.tasks = rows.indices.contains(i) ? rows[i] : []
+      group.heights = RowHeights(group.tasks.count, estimate: compact ? 44 : 75)
+      group.frame.size.width = cellWidth
+      group.needsDisplay = true
+      let tint = colors[i]
+      var x = pad
+      if !compact {
+        let dot = NSView(frame: CGRect(x: x, y: pad + (w.canCapture ? 11.5 : 3), width: 9, height: 9))
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 4.5
+        dot.layer?.backgroundColor = tint.cgColor
+        group.addSubview(dot)
+        x += 17
+      }
+      let middle = pad + (w.canCapture ? 16 : 8)
+      let title = NSTextField(labelWithString: headings[i])
+      title.font = .boldSystemFont(ofSize: compact ? 11 : 13)
+      title.textColor = compact ? tint : .labelColor
+      title.sizeToFit()
+      title.frame.origin = CGPoint(x: x - 2, y: middle - title.frame.height/2)
+      group.addSubview(title)
+      let count = NSTextField(labelWithString: group.tasks.count.formatted())
+      count.textColor = .secondaryLabelColor
+      count.textColor = .secondaryLabelColor
+      count.sizeToFit()
+      count.frame.origin = CGPoint(x: title.frame.maxX + 4, y: middle - count.frame.height/2)
+      group.addSubview(count)
+      if w.canCapture {
+        let create = BoardButton("", symbol: "plus") { [weak w] in
+          guard let w else { return }
+          w.openComposer(TaskCreationContext(origin: .listGroup, projectId: w.group.isEmpty ? nil : w.group,
+            priority: i < 2 ? 2 : 1))
+          if i.isMultiple(of: 2) { w.composer.setDeadline(.now) }
+        }
+        create.frame = CGRect(x: cellWidth - pad - 32, y: pad, width: 32, height: 32)
+        create.toolTip = "Add to " + headings[i]
+        create.setAccessibilityLabel(create.toolTip)
+        group.addSubview(create)
+      }
+      let rule = NSTextField(wrappingLabelWithString: compact ? compactRules[i] : rules[i])
+      rule.textColor = boardColor(HaruColors.secondaryTone(opacity: 1))
+      rule.font = .systemFont(ofSize: 10)
+      let available = max(1, cellWidth - 2 * pad)
+      let height = ceil((rule.stringValue as NSString).boundingRect(with: CGSize(width: available, height: 100),
+        options: .usesLineFragmentOrigin, attributes: [.font: rule.font!]).height)
+      rule.frame = CGRect(x: pad - 2, y: pad + (w.canCapture ? 40 : 24), width: available + 4, height: height + 1)
+      group.addSubview(rule)
+      group.start = rule.frame.maxY + 8
+      if group.tasks.isEmpty {
+        let empty = NSTextField(labelWithString: "No tasks")
+        empty.textColor = .secondaryLabelColor
+        empty.frame = CGRect(x: pad - 2, y: group.start + 14, width: available, height: 20)
+        group.addSubview(empty)
+      }
+    }
+    tileRows()
+  }
+
+  @objc private func tileRows() {
+    guard !busy, style != nil else { return }
+    busy = true
+    defer { busy = false }
+    let visible = contentView.bounds.insetBy(dx: 0, dy: -32)
+    var y: CGFloat = 2
+    var bottom = y
+    for (index, group) in quadrants.enumerated() {
+      let width = group.frame.width
+      let n = group.tasks.count
+      let origin = y + group.start
+      let (first, offset) = group.heights.locate(visible.minY - origin)
+      var cursor = origin + offset
+      var end = first
+      let inset: CGFloat = 6
+      while cursor < visible.maxY && end < n {
+        let view = group.mounted[end] ?? makeRow(group.tasks[end], index, width: width - pad * 2 + inset * 2, inset: inset)
+        if view.superview == nil { group.addSubview(view); group.mounted[end] = view }
+        view.frame.origin = CGPoint(x: pad - inset, y: cursor - y)
+        let stride = view.frame.height + 8
+        group.heights.measure(end, stride)
+        cursor += stride
+        end += 1
+      }
+      for (row, view) in group.mounted where !(first..<end).contains(row) {
+        view.removeFromSuperview()
+        group.mounted[row] = nil
+      }
+      let total = group.heights.total
+      let height = max(compact ? 130 : 156, group.start + (n == 0 ? 44 : total - 8) + pad)
+      let column = index % columns
+      let x = style?.rtl == true ? columns - 1 - column : column
+      group.frame = CGRect(x: 2 + CGFloat(x) * (width + 8), y: y, width: width, height: height)
+      bottom = max(bottom, group.frame.maxY)
+      if column == columns - 1 { y = bottom + 12 }
+    }
+    document.frame.size = CGSize(width: contentSize.width, height: max(bottom + 2, contentSize.height))
+  }
+
+  private func makeRow(_ task: Todo, _ index: Int, width: CGFloat, inset: CGFloat) -> NSView {
+    let row = MatrixRow()
+    let x: CGFloat = inset + (compact ? 23 : 26)
+    let label = MatrixLabel()
+    label.action = { [weak self] in self?.open(task) }
+    label.menuAction = { [weak self, weak label] in
+      guard let self, let label else { return }
+      self.showMenu(task, index, label)
+    }
+    label.wantsLayer = true
+    label.layerContentsRedrawPolicy = .onSetNeedsDisplay
+    label.toolTip = task.name
+    label.setAccessibilityElement(true)
+    label.setAccessibilityRole(.button)
+    label.setAccessibilityLabel(task.name)
+    let lineWidth = max(1, width - x - inset - (compact ? 0 : 36))
+    var height: CGFloat = 0
+    func line(_ value: String, _ size: CGFloat, _ tint: NSColor) {
+      if value.isEmpty { return }
+      let text = NSAttributedString(string: value, attributes: [.font: NSFont.systemFont(ofSize: size), .foregroundColor: tint])
+      if height > 0 { height += 4 }
+      let h = ceil(text.boundingRect(with: CGSize(width: lineWidth, height: .greatestFiniteMagnitude),
+        options: .usesLineFragmentOrigin).height)
+      label.lines.append((text, CGRect(x: 0, y: height, width: lineWidth, height: h)))
+      height += h
+    }
+    let titleSize: CGFloat = compact ? 11 : 13
+    line(task.name, titleSize, .labelColor)
+    if !compact {
+      let dates = TaskDates(row: task, scope: w.scope)
+      line(dates.summary, 12, dates.overdue ? boardColor(HaruColors.statusOverdue) : .secondaryLabelColor)
+    }
+    if let id = task.collectionID, w.group != id { line(w.catalog.label(id), 10, .secondaryLabelColor) }
+    let top: CGFloat = compact ? 6 : 8
+    let bottom: CGFloat = compact ? 6 : 8
+    let titleFont = NSFont.systemFont(ofSize: titleSize)
+    let firstLineHeight = ceil(titleFont.ascender - titleFont.descender)
+    let firstLineMidY = top + firstLineHeight / 2 + 1
+    label.frame = CGRect(x: x, y: top, width: lineWidth, height: height)
+    row.frame.size = CGSize(width: width, height: max(compact ? 26 : 40, top + height + bottom))
+    row.addSubview(label)
+    let toggle = BoardButton("", symbol: "circle") { [weak w] in w?.toggle(task) }
+    toggle.image = toggle.image?.withSymbolConfiguration(.init(pointSize: 16, weight: .regular))
+    toggle.contentTintColor = boardColor(HaruColors.secondaryTone(opacity: 0.65))
+    toggle.frame = CGRect(x: inset - 2, y: round(firstLineMidY - 11), width: 22, height: 22)
+    toggle.toolTip = "Complete " + task.name
+    toggle.setAccessibilityLabel(toggle.toolTip)
+    row.addSubview(toggle)
+    if !compact {
+      let menu = BoardButton("", symbol: "ellipsis", click: label.menuAction)
+      menu.frame = CGRect(x: width - inset - 28, y: round(firstLineMidY - 14), width: 28, height: 28)
+      menu.toolTip = "Move or edit " + task.name
+      menu.setAccessibilityLabel(menu.toolTip)
+      row.addSubview(menu)
+    }
+    label.dragEntry = .init(view: label, direct: true, isEnabled: { true },
+      payload: { [weak self] in self?.dragRows(task).map(\.referenceText).joined(separator: "\n") ?? "" },
+      nativePreview: { boardPreview(task) },
+      onBegin: { [weak self] in
+        guard let self else { return }
+        self.drag.beginTaskDrag(ids: self.dragRows(task).map(\.id))
+      }, onEnd: { [weak self] ok in
+        self?.hover = nil
+        DragSessionCoordinator.shared.endDrag(committed: ok)
+      })
+    return row
+  }
+
+  private func showMenu(_ task: Todo, _ index: Int, _ label: NSView) {
+    panel?.close()
+    let moves = headings.indices.filter { $0 != index }.map { i in
+      BoardAction(headings[i]) { [weak self] in self?.move([task], to: i) }
+    }
+    panel = BoardPanel(actions: [
+      BoardAction(task.pinned ? "Unpin" : "Pin") { [weak w] in w?.togglePinned([task]) },
+      BoardAction("Due today") { [weak w] in w?.change([task], "deadline", .date(.now)) },
+      BoardAction("Clear deadline") { [weak w] in w?.change([task], "deadline") },
+      BoardAction("Move to", children: moves)
+    ], width: 230)
+    panel?.show(from: label, rect: label.bounds)
+  }
+  private func projected(_ base: [[Todo]], target: Int, ids: [UUID], committed: Bool) -> [[Todo]] {
+    var rows = base
+    guard rows.indices.contains(target) else { return rows }
+    let moving = Set(ids)
+    var additions = [UUID: Todo]()
+    for source in rows.indices where source != target {
+      for var row in rows[source] where moving.contains(row.id) {
+        if source % 2 != target % 2 { row.date = target.isMultiple(of: 2) ? .now : nil }
+        additions[row.id] = row
+      }
+      if committed { rows[source].removeAll { moving.contains($0.id) } }
+    }
+    rows[target].append(contentsOf: ids.compactMap { additions[$0] })
+    return rows
+  }
+  private func dragRows(_ task: Todo) -> [Todo] {
+    guard w.selecting, w.selection.contains(task.id) else { return [task] }
+    return normalizeTaskSelection(w.visible.filter { w.selection.contains($0.id) }, all: w.tasksByID)
+  }
+  @discardableResult
+  func move(_ tasks: [Todo], to i: Int) -> Bool {
+    guard headings.indices.contains(i), w.plan.matrix.indices.contains(i) else { return false }
+    let visible = Set(w.visible.map(\.id))
+    let eligible = Set(w.plan.matrix.indices.filter { $0 != i }.flatMap { w.plan.matrix[$0] })
+    let moving = tasks.filter { visible.contains($0.id) && eligible.contains($0.id) }
+    guard !moving.isEmpty, let end = Calendar.current.dateInterval(of: .day, for: .now)?.end
+    else { return false }
+    var spec = TaskMoveSpec()
+    spec.matrix = .init(quadrant: i, dayEnd: end)
+    guard w.commitTaskDrop(moving, spec: spec, toastDestination: headings[i],
+      finish: { [weak self] _ in self?.pendingMatrix = nil }) else { return false }
+    pendingMatrix = (i, moving.map(\.id))
+    return true
+  }
+
+  private final class MatrixRow: NSView, HoverTarget {
+    override var isFlipped: Bool { true }
+    private var hovered = false
+
+    override func viewWillMove(toWindow next: NSWindow?) {
+      if let window, window !== next { WindowPointerRouter.detach(self, from: window) }
+      super.viewWillMove(toWindow: next)
+    }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if let window {
+        wantsLayer = true
+        WindowPointerRouter.attach(self, to: window)
+      }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+      super.viewDidChangeEffectiveAppearance()
+      needsDisplay = true
+    }
+
+    func movePointer(to point: CGPoint) {
+      guard !hovered else { return }
+      hovered = true
+      needsDisplay = true
+    }
+
+    func clearHover() {
+      guard hovered else { return }
+      hovered = false
+      needsDisplay = true
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+      layer?.cornerRadius = 7
+      effectiveAppearance.performAsCurrentDrawingAppearance {
+        layer?.backgroundColor = hovered
+          ? NSColor.labelColor.withAlphaComponent(0.045).cgColor
+          : NSColor.clear.cgColor
+      }
+    }
+  }
+
+  private final class MatrixLabel: NSView {
+    override var isFlipped: Bool { true }
+    var lines = [(NSAttributedString, CGRect)]()
+    var dragEntry: MacDragController.Entry?
+    override func viewWillMove(toWindow next: NSWindow?) {
+      if window != nil && window !== next { MacDragController.shared.unregister(for: self) }
+      super.viewWillMove(toWindow: next)
+    }
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if window != nil, let dragEntry { MacDragController.shared.register(dragEntry, for: self) }
+    }
+    var action: () -> Void = {}
+    var menuAction: () -> Void = {}
+    override var acceptsFirstResponder: Bool { NSApp.isFullKeyboardAccessEnabled }
+    override func keyDown(with event: NSEvent) {
+      if event.keyCode == 36 || event.keyCode == 49 { action() }
+      else { super.keyDown(with: event) }
+    }
+    private var pressed = false
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateTaskBacking { draw(bounds) } }
+    override func draw(_ dirtyRect: NSRect) {
+      for (text, area) in lines { text.draw(with: area, options: .usesLineFragmentOrigin) }
+    }
+    override func accessibilityPerformPress() -> Bool { action(); return true }
+    override func accessibilityPerformShowMenu() -> Bool { menuAction(); return true }
+    override func mouseDown(with event: NSEvent) { pressed = true }
+    override func mouseDragged(with event: NSEvent) { pressed = false }
+    override func mouseUp(with event: NSEvent) {
+      if pressed && bounds.contains(convert(event.locationInWindow, from: nil)) { action() }
+      pressed = false
+    }
+    override func rightMouseDown(with event: NSEvent) { menuAction() }
+  }
+
+  // Prefix sums of deviations from the estimate. Scroll thumb jumps and
+  // height corrections both take logarithmic time regardless of past visits.
+  private struct RowHeights {
+    let estimate: CGFloat
+    private var changes: [CGFloat]
+    private var measured: [Int: CGFloat] = [:]
+    private(set) var total: CGFloat
+    init(_ count: Int, estimate: CGFloat) {
+      self.estimate = estimate
+      changes = Array(repeating: 0, count: count + 1)
+      total = CGFloat(count) * estimate
+    }
+    mutating func measure(_ row: Int, _ height: CGFloat) {
+      let delta = height - (measured[row] ?? estimate)
+      guard delta != 0 else { return }
+      measured[row] = height
+      total += delta
+      var i = row + 1
+      while i < changes.count {
+        changes[i] += delta
+        i += i & -i
+      }
+    }
+    func locate(_ y: CGFloat) -> (Int, CGFloat) {
+      guard y > 0 else { return (0, 0) }
+      var bit = 1 << (Int.bitWidth - 1 - changes.count.leadingZeroBitCount)
+      var row = 0
+      var offset: CGFloat = 0
+      while bit > 0 {
+        let next = row + bit
+        if next < changes.count {
+          let bottom = offset + CGFloat(bit) * estimate + changes[next]
+          if bottom <= y { row = next; offset = bottom }
+        }
+        bit >>= 1
+      }
+      return (row, offset)
+    }
+  }
+
+  private final class Quadrant: NSView {
+    override var isFlipped: Bool { true }
+    weak var owner: PriorityMatrix?
+    var index = 0
+    var start: CGFloat = 0
+    var tasks = [Todo]()
+    var heights = RowHeights(0, estimate: 0)
+    var mounted = [Int: NSView]()
+    override init(frame: CGRect) {
+      super.init(frame: frame)
+      wantsLayer = true
+      registerForDraggedTypes([.string, .URL, .init("public.plain-text"), .init("public.text")])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    // A quadrant can span hundreds of thousands of points. A filled
+    // layer carries only geometry, never a document-sized bitmap.
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+      let active = owner?.hover == index && owner?.drag.activeTaskIDs.isEmpty == true
+      layer?.cornerRadius = 12
+      layer?.backgroundColor = boardColor(HaruColors.surfaceSidebar).cgColor
+      layer?.borderColor = (active ? NSColor.controlAccentColor : NSColor.labelColor.withAlphaComponent(0.07)).cgColor
+      layer?.borderWidth = active ? 2 : 0.75
+    }
+    private var target: DropProposal { .containerHighlight(targetID: "matrix-\(index)") }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+      guard let owner else { return [] }
+      if owner.drag.isDragging && !owner.drag.activeTaskIDs.contains(where: { !owner.w.plan.matrix[index].contains($0) }) {
+        return []
+      }
+      owner.drag.updateProposal(target)
+      owner.hover = index
+      return .move
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+      owner?.drag.clearProposalIfMatching { $0 == self.target }
+      if owner?.hover == index { owner?.hover = nil }
+    }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      guard let owner else { return false }
+      let values = taskDropValues(sender)
+      owner.hover = nil
+      let result = owner.move(owner.w.droppedTasks(from: values), to: index)
+      owner.drag.endDrag(committed: result)
+      return result
+    }
+  }
+}

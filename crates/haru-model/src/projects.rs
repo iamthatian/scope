@@ -11,7 +11,7 @@ pub fn template(
 ) -> Result<Vec<Value>> {
     let now = v["now"].as_f64().ok_or("Missing time")?;
     if source["revision"] != v["revision"] {
-        return Err("Source changed. Reopen and try again.".into());
+        return Err(crate::Error::Conflict("Source changed. Reopen and try again."));
     }
     let saving = v["command"] == "saveTemplate";
     let (root, items) = if saving {
@@ -72,13 +72,13 @@ pub fn template(
     };
     let blueprint = json!({"items":copies,"root":snapshot}).to_string();
     Ok(vec![
-        json!({"kind":"template","body":"","revision":1,"id":format!("group:{}",uuid()),"name":name,"blueprint":blueprint,"projectTemplate":project}),
+        json!({"kind":"template","created":now,"body":"","revision":1,"id":format!("group:{}",uuid()),"name":name,"blueprint":blueprint,"projectTemplate":project}),
     ])
 }
 
 pub fn operation(mut group: Value, items: Vec<Value>, v: &Value) -> Result<Vec<Value>> {
     if group["kind"] != "project" || group["revision"] != v["revision"] {
-        return Err("Project changed".into());
+        return Err(crate::Error::Conflict("Project changed"));
     }
     let now = v["now"].as_f64().ok_or("Missing time")?;
     let mut members: Vec<_> = items
@@ -104,9 +104,13 @@ pub fn operation(mut group: Value, items: Vec<Value>, v: &Value) -> Result<Vec<V
             if name.is_empty() {
                 return Err("Name the new project".into());
             }
+            for key in ["identifierPrefixes", "identifiersDisabled", "showIdentifiers", "retiredTaskNumbers"] {
+                group.as_object_mut().unwrap().remove(key);
+            }
             group["id"] = json!(field(v, "destination")?);
             group["name"] = json!(name);
             group["revision"] = json!(1);
+            group["created"] = json!(now);
             group["recurrence"] = Value::Null;
             let mut milestone_ids = std::collections::HashMap::new();
             if group["planning"].is_object() {
@@ -114,8 +118,8 @@ pub fn operation(mut group: Value, items: Vec<Value>, v: &Value) -> Result<Vec<V
                     group["planning"][k] = Value::Null;
                 }
                 group["planning"]["requires"] = json!([]);
-                group["planning"]["status"] = json!("Planned");
-                group["planning"]["health"] = json!("On track");
+                group["planning"]["status"] = Value::Null;
+                group["planning"]["health"] = Value::Null;
                 let prefix = field(&group, "id")?.to_owned();
                 for (i, m) in group["planning"]["milestones"]
                     .as_array_mut()

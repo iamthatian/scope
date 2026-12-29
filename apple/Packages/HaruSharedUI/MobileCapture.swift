@@ -52,9 +52,9 @@
     let canvas: PKCanvasView
     func makeUIView(context: Context) -> PKCanvasView {
       canvas.drawingPolicy = .anyInput
-      canvas.tool = PKInkingTool(.pen, color: .black, width: 3)
+      canvas.tool = PKInkingTool(.pen, color: UIColor(HaruColors.canvasInk), width: 3)
       canvas.overrideUserInterfaceStyle = .light
-      canvas.backgroundColor = .white
+      canvas.backgroundColor = UIColor(HaruColors.canvasPaper)
       return canvas
     }
     func updateUIView(_ view: PKCanvasView, context: Context) {}
@@ -68,7 +68,7 @@
       guard !drawing.bounds.isEmpty else { return nil }
       let box = drawing.bounds.insetBy(dx: -12, dy: -12)
       return UIGraphicsImageRenderer(size: box.size).image { context in
-        UIColor.white.setFill()
+        UIColor(HaruColors.canvasPaper).setFill()
         context.fill(CGRect(origin: .zero, size: box.size))
         drawing.image(from: box, scale: 2).draw(at: .zero)
       }.pngData()
@@ -79,17 +79,18 @@
     let failed: (String) -> Void
     @StateObject private var state = CaptureSession()
     var body: some View {
-      Menu {
+      HaruActionPopover {
         if VNDocumentCameraViewController.isSupported {
-          Button("Scan document", systemImage: "doc.viewfinder") { state.scan = true }
+          HaruButton("Scan document", systemImage: "doc.viewfinder") { state.scan = true }
         }
-        Button("Sketch", systemImage: "pencil.tip") {
+        HaruButton("Sketch", systemImage: "pencil.tip") {
           state.canvas.drawing = PKDrawing()
           state.sketch = true
         }
       } label: {
         Label("Scan or draw", systemImage: "pencil.and.scribble")
       }
+      .haruTooltip(String(localized: "Scan or draw"))
       .fullScreenCover(isPresented: $state.scan) {
         Scanner { result in
           state.scan = false
@@ -105,16 +106,28 @@
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
               ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") { state.sketch = false }
+                HaruButton("Cancel") { state.sketch = false }
               }
               ToolbarItemGroup(placement: .bottomBar) {
-                Button("Pen") { state.canvas.tool = PKInkingTool(.pen, color: .black, width: 3) }
-                Button("Eraser") { state.canvas.tool = PKEraserTool(.bitmap) }
-                Button("Undo") { state.canvas.undoManager?.undo() }
-                Button("Redo") { state.canvas.undoManager?.redo() }
+                HaruButton("Pen") {
+                  state.canvas.tool = PKInkingTool(.pen, color: UIColor(HaruColors.canvasInk), width: 3)
+                }
+                HaruButton("Pencil") {
+                  state.canvas.tool = PKInkingTool(.pencil, color: UIColor(HaruColors.canvasInk), width: 5)
+                }
+                Menu {
+                  ForEach(HighlightShade.allCases, id: \.self) { shade in
+                    Button(shade.rawValue.capitalized) {
+                      state.canvas.tool = PKInkingTool(.marker, color: shade.color, width: 18)
+                    }
+                  }
+                } label: { Label("Highlighter", systemImage: "highlighter") }
+                HaruButton("Eraser") { state.canvas.tool = PKEraserTool(.bitmap) }
+                HaruButton("Undo") { state.canvas.undoManager?.undo() }
+                HaruButton("Redo") { state.canvas.undoManager?.redo() }
               }
               ToolbarItem(placement: .confirmationAction) {
-                Button("Attach") {
+                HaruButton("Attach") {
                   if let data = state.image() {
                     state.sketch = false
                     insert(data, "Sketch.png")

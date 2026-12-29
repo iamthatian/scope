@@ -16,6 +16,18 @@ import SwiftUI
     let fresh = Diary()
     precondition(fresh.items.filter { $0.tracking == "habit" }.count == 1)
     precondition(Set(fresh.items.compactMap(\.tracking)) == ["habit", "annual", "countdown"])
+    let original = fresh.journalCounts.total
+    var entry = Entry(date: Date())
+    entry.collectionID = "first"
+    fresh.items.append(entry)
+    precondition(fresh.journalCounts.total == original + 1)
+    precondition(fresh.journalCounts.byJournal["first"] == 1)
+    let last = fresh.items.count - 1
+    fresh.items[last].collectionID = "second"
+    precondition(fresh.journalCounts.byJournal["first"] == nil)
+    precondition(fresh.journalCounts.byJournal["second"] == 1)
+    fresh.items[last].trashed = true
+    precondition(fresh.journalCounts.total == original && fresh.journalCounts.byJournal["second"] == nil)
     let input = try JSONSerialization.data(withJSONObject: [
       "action": "tracking", "today": "2026-12-27",
       "rows": [

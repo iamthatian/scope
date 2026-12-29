@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "Pemotong web Haru"
+  },
+  "description": {
+    "message": "Simpan teks atau artikel beserta sumbernya sebagai Markdown untuk Haru."
+  },
+  "title": {
+    "message": "Judul"
+  },
+  "text": {
+    "message": "Teks pilihan atau artikel"
+  },
+  "source": {
+    "message": "URL sumber"
+  },
+  "task": {
+    "message": "Tinjau di Haru Tasks"
+  },
+  "save": {
+    "message": "Simpan Markdown"
+  },
+  "instructions": {
+    "message": "Impor file di Haru melalui Capture and export → Choose files."
+  },
+  "selectText": {
+    "message": "Pilih teks lalu buka kembali ekstensi."
+  },
+  "unavailable": {
+    "message": "Halaman ini tidak dapat disimpan. Coba artikel web."
+  },
+  "invalidURL": {
+    "message": "Masukkan URL HTTP atau HTTPS tanpa kredensial."
+  },
+  "tooLarge": {
+    "message": "Pilih teks kurang dari 32 MiB."
+  },
+  "missingTitle": {
+    "message": "Masukkan judul."
+  },
+  "tooLong": {
+    "message": "Persingkat pilihan atau simpan sebagai Markdown."
+  }
+}

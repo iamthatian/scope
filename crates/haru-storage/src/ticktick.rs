@@ -29,7 +29,7 @@ impl Store {
                     .or_insert_with(|| {
                         let id =
                             format!("group:{}", uuid::Uuid::new_v4().to_string().to_uppercase());
-                        let mut v = json!({"kind":kind,"name":name,"id":id,"revision":1,"body":""});
+                        let mut v = json!({"kind":kind,"created":now,"name":name,"id":id,"revision":1,"body":""});
                         if let Some(p) = parent {
                             v["parentID"] = json!(p);
                         }
@@ -41,8 +41,14 @@ impl Store {
         };
         let mut items = vec![];
         for (i, input) in tasks.iter().enumerate() {
-            let area = group("area", field(input, "folder")?, None);
-            let project = group("project", field(input, "list")?, area.as_deref());
+            let folder = field(input, "folder")?;
+            let list = field(input, "list")?;
+            let project_name = match (folder, list) {
+                ("", l) => l.to_owned(),
+                (f, "") => f.to_owned(),
+                (f, l) => format!("{f} / {l}"),
+            };
+            let project = group("project", &project_name, None);
             let tags = field(input, "tags")?
                 .trim_matches(['[', ']'])
                 .split([',', ';'])

@@ -7,6 +7,7 @@ private final class ProtectionState: ObservableObject {
   @Published var message: String?
   @Published var available = false
   @Published var entering = false
+  @Published var authentication: LAContext?
 }
 
 struct ProtectionControls<Record: Entity>: View {
@@ -15,24 +16,27 @@ struct ProtectionControls<Record: Entity>: View {
   @Environment(\.scenePhase) private var phase
 
   var body: some View {
-    Section("Library encryption") {
+    VStack(alignment: .leading, spacing: 14) {
       if state.available {
-        Label(library.ready ? "Encrypted on this device" : "Key saved on this device",
-              systemImage: "lock.fill")
-        Text("Save this device’s recovery key in a password manager. The initial sync key uses iCloud Keychain. Keep encrypted backups and their recovery key separately. JSON exports are readable.")
-          .font(.caption)
+        Label(
+          library.ready ? "Encrypted on this device" : "Key saved on this device",
+          systemImage: "lock.fill")
+        Text(
+          "Save this device’s recovery key in a password manager. Keep it separate from encrypted backups."
+        )
+        .font(HaruTypography.supporting)
         if state.revealed.isEmpty {
-          Button("Show recovery key…") { reveal() }
+          HaruButton("Show recovery key…") { reveal() }
         } else {
-          Text(state.revealed).font(.system(.caption, design: .monospaced))
+          Text(state.revealed).font(HaruTypography.supporting.monospaced())
             .textSelection(.enabled).privacySensitive()
-          Button("Hide recovery key") { state.revealed = "" }
+          HaruButton("Hide recovery key") { state.revealed = "" }
         }
       }
       if state.entering || !state.available {
-        SecureField("Recovery key", text: $state.input)
-        Button(state.available ? "Add sync key from another device" : "Restore local key") {
-          do {
+        HaruSecureField(title: "Recovery key", text: $state.input, variant: .form)
+        HaruButton(state.available ? "Add sync key from another device" : "Restore local key") {
+          authenticate("Use a recovery key for this library.") {
             let key = try LibraryProtection(library.kind, recovery: state.input)
             if state.available {
               try key.publish()
@@ -44,20 +48,30 @@ struct ProtectionControls<Record: Entity>: View {
             }
             state.input = ""
             state.entering = false
-          } catch { state.message = error.localizedDescription }
+          }
         }.disabled(state.input.isEmpty)
         if state.available {
-          Button("Cancel") { state.input = ""; state.entering = false }
+          HaruButton("Cancel") {
+            state.input = ""
+            state.entering = false
+          }
         }
       } else {
-        Button("Enter another device’s key…") { state.entering = true }
+        HaruButton("Enter another device’s key…") { state.entering = true }
       }
-      if let message = state.message { Text(message).font(.caption) }
-    }.onAppear {
-      do { state.available = try LibraryProtection.current(library.kind) != nil }
-      catch { state.message = error.localizedDescription }
+      if let message = state.message { Text(message).font(HaruTypography.supporting) }
+    }.disabled(state.authentication != nil).onAppear {
+      do { state.available = try LibraryProtection.current(library.kind) != nil } catch {
+        state.message = error.localizedDescription
+      }
     }.onDisappear { clear() }
-      .onChange(of: phase) { if phase != .active { clear() } }
+      .onChange(of: phase) {
+        if phase == .background || (phase == .inactive && state.authentication == nil) {
+          clear()
+        } else if phase == .inactive {
+          state.revealed = ""
+        }
+      }
       .task(id: state.revealed.isEmpty) {
         guard !state.revealed.isEmpty else { return }
         try? await Task.sleep(for: .seconds(60))
@@ -65,13 +79,31 @@ struct ProtectionControls<Record: Entity>: View {
       }
   }
 
-  private func clear() { state.revealed = ""; state.input = "" }
+  private func clear() {
+    state.authentication?.invalidate()
+    state.authentication = nil
+    state.revealed = ""
+    state.input = ""
+  }
   private func reveal() {
-    Task {
+    authenticate("Show the Haru recovery key for this device.") {
+      state.revealed = try LibraryProtection.current(library.kind)?.recovery ?? ""
+    }
+  }
+
+  private func authenticate(_ reason: String, perform: @escaping @MainActor () throws -> Void) {
+    let context = LAContext()
+    state.authentication = context
+    state.message = nil
+    Task { @MainActor in
+      defer { if state.authentication === context { state.authentication = nil } }
       do {
-        guard try await LAContext().evaluatePolicy(.deviceOwnerAuthentication,
-          localizedReason: "Show the Haru recovery key for this device.") else { return }
-        state.revealed = try LibraryProtection.current(library.kind)?.recovery ?? ""
+        guard
+          try await context.evaluatePolicy(
+            .deviceOwnerAuthentication,
+            localizedReason: reason), state.authentication === context
+        else { return }
+        try perform()
       } catch { state.message = error.localizedDescription }
     }
   }

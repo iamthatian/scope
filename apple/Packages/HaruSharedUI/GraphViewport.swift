@@ -16,6 +16,9 @@ struct GraphViewport<Card: View>: View {
   let highlight: [String: String]
   let tint: Color
   let select: (String) -> Void
+  var initialPoint: UnitPoint?
+  var savePoint: ((UnitPoint) -> Void)?
+  @GraphState private var hasPositioned = false
   var boardMode = false
   var minimap = false
   var jump = 0
@@ -102,6 +105,12 @@ struct GraphViewport<Card: View>: View {
           }
         }
         .onChange(of: ScrollTarget(key: anchor, jump: jump, scene: boardMode ? nil : graph.sceneID), initial: true) {
+          if !hasPositioned, let initialPoint {
+            hasPositioned = true
+            reader.scrollTo("graph-content", anchor: initialPoint)
+            return
+          }
+          hasPositioned = true
           guard let anchor, let index = geometry.byKey[anchor] else { return }
           let box = graph.box(graph.nodes[index])
           // Scroll to a fraction of the entire document. A positioned child can
@@ -110,6 +119,10 @@ struct GraphViewport<Card: View>: View {
           let y = (padding.y + box.midY * zoom - size.height / 2) / max(1, height - size.height)
           reader.scrollTo(
             "graph-content", anchor: UnitPoint(x: min(1, max(0, x)), y: min(1, max(0, y))))
+        }
+        .onDisappear {
+          savePoint?(UnitPoint(x: min(1, max(0, -origin.x / max(1, width - size.width))),
+                               y: min(1, max(0, -origin.y / max(1, height - size.height)))))
         }
         .background {
           // The canvas is always viewport-sized, even for very long chains.
@@ -163,7 +176,7 @@ private struct GraphEdgeCanvas: View {
           highlight.isEmpty
           ? edge.blocking || edge.source == selection || edge.target == selection
           : highlight[edge.source] == edge.target
-        let color: Color = active ? tint : .secondary.opacity(selection == nil ? 0.6 : 0.32)
+        let color: Color = active ? tint : HaruColors.secondaryTone(opacity: selection == nil ? 0.6 : 0.32)
         let style = StrokeStyle(
           lineWidth: active ? 2.4 : 1.5, lineCap: .round, lineJoin: .round,
           dash: edge.kind == "blocks" ? [] : [5, 4])

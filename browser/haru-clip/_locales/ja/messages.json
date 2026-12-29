@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "Haru クリッパー"
+  },
+  "description": {
+    "message": "選択したテキストや記事を出典付きの Markdown として Haru 用に保存します。"
+  },
+  "title": {
+    "message": "タイトル"
+  },
+  "text": {
+    "message": "選択したテキストまたは記事"
+  },
+  "source": {
+    "message": "出典のURL"
+  },
+  "task": {
+    "message": "Haru Tasks で確認"
+  },
+  "save": {
+    "message": "Markdown を保存"
+  },
+  "instructions": {
+    "message": "Haru の「Capture and export」→「Choose files」で保存したファイルを読み込んでください。"
+  },
+  "selectText": {
+    "message": "ページでテキストを選択し、クリッパーを開き直してください。"
+  },
+  "unavailable": {
+    "message": "このページは保存できません。ウェブ記事でお試しください。"
+  },
+  "invalidURL": {
+    "message": "認証情報を含まない HTTP または HTTPS の URL を入力してください。"
+  },
+  "tooLarge": {
+    "message": "32 MiB 未満のテキストを選択してください。"
+  },
+  "missingTitle": {
+    "message": "タイトルを入力してください。"
+  },
+  "tooLong": {
+    "message": "選択範囲を短くするか、Markdown で保存してください。"
+  }
+}

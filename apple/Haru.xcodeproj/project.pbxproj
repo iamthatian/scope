@@ -33,6 +33,9 @@
 		AC0000000000000000000041 /* Share/Share.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000000000000000000000 /* Share/Share.swift */; };
 		AC0000000000000000000042 /* Packages/HaruPlatform/ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000000000000000000001 /* Packages/HaruPlatform/ShareInbox.swift */; };
 		AC0000000000000000000043 /* HaruJournalCaptureShare.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AC000000000000000000003D /* HaruJournalCaptureShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AC000000000000000000FF01 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC000000000000000000FF00 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift */; };
+		AC000000000000000000FF02 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC000000000000000000FF00 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift */; };
+		AC000000000000000000FF03 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC000000000000000000FF00 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift */; };
 		AD0000000000000000000019 /* Widgets/CaptureWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000000 /* Widgets/CaptureWidget.swift */; };
 		AD000000000000000000001A /* Packages/HaruPlatform/OpenCaptureIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000001 /* Packages/HaruPlatform/OpenCaptureIntent.swift */; };
 		AD000000000000000000001B /* HaruNotesCaptureWidget.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000015 /* HaruNotesCaptureWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -42,6 +45,26 @@
 		AD0000000000000000000041 /* Widgets/CaptureWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000000 /* Widgets/CaptureWidget.swift */; };
 		AD0000000000000000000042 /* Packages/HaruPlatform/OpenCaptureIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000001 /* Packages/HaruPlatform/OpenCaptureIntent.swift */; };
 		AD0000000000000000000043 /* HaruJournalCaptureWidget.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AD000000000000000000003D /* HaruJournalCaptureWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AE5100000000000000000001 /* Packages/HaruPlatform/HabitWidgetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE5100000000000000000000 /* Packages/HaruPlatform/HabitWidgetStore.swift */; };
+		AE5100000000000000000002 /* Packages/HaruPlatform/ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000000000000000000001 /* Packages/HaruPlatform/ShareInbox.swift */; };
+		CA1100000000000000000001 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000002 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000003 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000004 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000005 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000006 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000007 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000008 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000009 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1400000000000000000010 /* Localization/Mac/InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1300000000000000000000 /* Localization/Mac/InfoPlist.xcstrings */; };
+		CA1400000000000000000011 /* Localization/Tasks/AppShortcuts.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1300000000000000000001 /* Localization/Tasks/AppShortcuts.xcstrings */; };
+		CA1400000000000000000020 /* Localization/Mac/InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1300000000000000000000 /* Localization/Mac/InfoPlist.xcstrings */; };
+		CA1400000000000000000021 /* Localization/Writing/AppShortcuts.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1300000000000000000002 /* Localization/Writing/AppShortcuts.xcstrings */; };
+		CA1400000000000000000030 /* Localization/Mac/InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1300000000000000000000 /* Localization/Mac/InfoPlist.xcstrings */; };
+		CA1400000000000000000031 /* Localization/Writing/AppShortcuts.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1300000000000000000002 /* Localization/Writing/AppShortcuts.xcstrings */; };
+		D9B200000000000000000001 /* InlineRender in Resources */ = {isa = PBXBuildFile; fileRef = D9B200000000000000000000 /* InlineRender */; };
+		D9B200000000000000000002 /* InlineRender in Resources */ = {isa = PBXBuildFile; fileRef = D9B200000000000000000000 /* InlineRender */; };
+		D9B200000000000000000003 /* InlineRender in Resources */ = {isa = PBXBuildFile; fileRef = D9B200000000000000000000 /* InlineRender */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -165,11 +188,18 @@
 		AC0000000000000000000015 /* HaruNotesCaptureShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruNotesCaptureShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		AC0000000000000000000029 /* HaruTasksCaptureShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruTasksCaptureShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		AC000000000000000000003D /* HaruJournalCaptureShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruJournalCaptureShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		AC000000000000000000FF00 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Packages/HaruSharedUI/HaruKeyboardFocus.swift; sourceTree = SOURCE_ROOT; };
 		AD0000000000000000000000 /* Widgets/CaptureWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Widgets/CaptureWidget.swift; sourceTree = SOURCE_ROOT; };
 		AD0000000000000000000001 /* Packages/HaruPlatform/OpenCaptureIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Packages/HaruPlatform/OpenCaptureIntent.swift; sourceTree = SOURCE_ROOT; };
 		AD0000000000000000000015 /* HaruNotesCaptureWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruNotesCaptureWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		AD0000000000000000000029 /* HaruTasksCaptureWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruTasksCaptureWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		AD000000000000000000003D /* HaruJournalCaptureWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruJournalCaptureWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		AE5100000000000000000000 /* Packages/HaruPlatform/HabitWidgetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Packages/HaruPlatform/HabitWidgetStore.swift; sourceTree = SOURCE_ROOT; };
+		CA1100000000000000000000 /* Localization/Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localization/Localizable.xcstrings; sourceTree = "<group>"; };
+		CA1300000000000000000000 /* Localization/Mac/InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localization/Mac/InfoPlist.xcstrings; sourceTree = "<group>"; };
+		CA1300000000000000000001 /* Localization/Tasks/AppShortcuts.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localization/Tasks/AppShortcuts.xcstrings; sourceTree = "<group>"; };
+		CA1300000000000000000002 /* Localization/Writing/AppShortcuts.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localization/Writing/AppShortcuts.xcstrings; sourceTree = "<group>"; };
+		D9B200000000000000000000 /* InlineRender */ = {isa = PBXFileReference; lastKnownFileType = folder; path = InlineRender; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -223,7 +253,13 @@
 		000000000000000000000002 = {
 			isa = PBXGroup;
 			children = (
+				CA1100000000000000000000 /* Localization/Localizable.xcstrings */,
+				D9B200000000000000000000 /* InlineRender */,
+				CA1300000000000000000002 /* Localization/Writing/AppShortcuts.xcstrings */,
+				CA1300000000000000000001 /* Localization/Tasks/AppShortcuts.xcstrings */,
+				CA1300000000000000000000 /* Localization/Mac/InfoPlist.xcstrings */,
 				AC0000000000000000000000 /* Share/Share.swift */,
+				AC000000000000000000FF00 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift */,
 				AD0000000000000000000000 /* Widgets/CaptureWidget.swift */,
 				000000000000000000000019 /* Apps/Tasks */,
 				000000000000000000000023 /* Apps/Notes */,
@@ -270,6 +306,7 @@
 			children = (
 				AC0000000000000000000001 /* Packages/HaruPlatform/ShareInbox.swift */,
 				AD0000000000000000000001 /* Packages/HaruPlatform/OpenCaptureIntent.swift */,
+				AE5100000000000000000000 /* Packages/HaruPlatform/HabitWidgetStore.swift */,
 			);
 			name = "Recovered References";
 			sourceTree = "<group>";
@@ -285,6 +322,7 @@
 				00000000000000000000001A /* Sources */,
 				0000000000000000000000DC /* Frameworks */,
 				00000000000000000000001C /* ShellScript */,
+				CA1200000000000000000001 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -310,6 +348,7 @@
 				000000000000000000000024 /* Sources */,
 				0000000000000000000000E6 /* Frameworks */,
 				000000000000000000000026 /* ShellScript */,
+				CA1200000000000000000002 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -335,6 +374,7 @@
 				00000000000000000000002E /* Sources */,
 				0000000000000000000000F0 /* Frameworks */,
 				000000000000000000000030 /* ShellScript */,
+				CA1200000000000000000003 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -357,6 +397,7 @@
 			buildConfigurationList = AC000000000000000000001C /* Build configuration list for PBXNativeTarget "HaruNotesCaptureShare" */;
 			buildPhases = (
 				AC0000000000000000000016 /* Sources */,
+				CA1200000000000000000004 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -372,6 +413,7 @@
 			buildConfigurationList = AC0000000000000000000030 /* Build configuration list for PBXNativeTarget "HaruTasksCaptureShare" */;
 			buildPhases = (
 				AC000000000000000000002A /* Sources */,
+				CA1200000000000000000005 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -387,6 +429,7 @@
 			buildConfigurationList = AC0000000000000000000044 /* Build configuration list for PBXNativeTarget "HaruJournalCaptureShare" */;
 			buildPhases = (
 				AC000000000000000000003E /* Sources */,
+				CA1200000000000000000006 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -402,6 +445,7 @@
 			buildConfigurationList = AD000000000000000000001C /* Build configuration list for PBXNativeTarget "HaruNotesCaptureWidget" */;
 			buildPhases = (
 				AD0000000000000000000016 /* Sources */,
+				CA1200000000000000000007 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -417,6 +461,7 @@
 			buildConfigurationList = AD0000000000000000000030 /* Build configuration list for PBXNativeTarget "HaruTasksCaptureWidget" */;
 			buildPhases = (
 				AD000000000000000000002A /* Sources */,
+				CA1200000000000000000008 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -432,6 +477,7 @@
 			buildConfigurationList = AD0000000000000000000044 /* Build configuration list for PBXNativeTarget "HaruJournalCaptureWidget" */;
 			buildPhases = (
 				AD000000000000000000003E /* Sources */,
+				CA1200000000000000000009 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -492,6 +538,24 @@
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				en,
+				ko,
+				ja,
+				"zh-Hans",
+				"zh-Hant",
+				es,
+				"pt-BR",
+				"pt-PT",
+				fr,
+				de,
+				it,
+				nl,
+				ru,
+				ar,
+				hi,
+				vi,
+				th,
+				tr,
+				id,
 				Base,
 			);
 			mainGroup = 000000000000000000000002;
@@ -514,6 +578,90 @@
 		};
 /* End PBXProject section */
 
+/* Begin PBXResourcesBuildPhase section */
+		CA1200000000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000001 /* Localization/Localizable.xcstrings in Resources */,
+				D9B200000000000000000001 /* InlineRender in Resources */,
+				CA1400000000000000000011 /* Localization/Tasks/AppShortcuts.xcstrings in Resources */,
+				CA1400000000000000000010 /* Localization/Mac/InfoPlist.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000002 /* Localization/Localizable.xcstrings in Resources */,
+				D9B200000000000000000002 /* InlineRender in Resources */,
+				CA1400000000000000000021 /* Localization/Writing/AppShortcuts.xcstrings in Resources */,
+				CA1400000000000000000020 /* Localization/Mac/InfoPlist.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000003 /* Localization/Localizable.xcstrings in Resources */,
+				D9B200000000000000000003 /* InlineRender in Resources */,
+				CA1400000000000000000031 /* Localization/Writing/AppShortcuts.xcstrings in Resources */,
+				CA1400000000000000000030 /* Localization/Mac/InfoPlist.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000004 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000004 /* Localization/Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000005 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000005 /* Localization/Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000006 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000006 /* Localization/Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000007 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000007 /* Localization/Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000008 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000008 /* Localization/Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000009 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000009 /* Localization/Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
 /* Begin PBXShellScriptBuildPhase section */
 		00000000000000000000001C /* ShellScript */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -522,15 +670,17 @@
 			);
 			inputPaths = (
 				"$(SRCROOT)/../scripts/Icon.swift",
-				"$(SRCROOT)/PhoneConfig/$(HARU_DOMAIN).xcassets/HaruScene.imageset/Scene.png",
+				"$(SRCROOT)/../scripts/build-preview-helper.sh",
+				"$(SRCROOT)/Packages/HaruSharedUI/InlineRenderer.swift",
+				"$(SRCROOT)/Config/Preview.entitlements",
 			);
 			outputPaths = (
 				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Haru.icns",
-				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/HaruScene.png",
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/HaruPreview",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/zsh;
-			shellScript = "set -eu\nmkdir -p \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\" \"$DERIVED_FILE_DIR/build/Haru.iconset\"\ncp \"$SCRIPT_INPUT_FILE_1\" \"$SCRIPT_OUTPUT_FILE_1\"\ncd \"$DERIVED_FILE_DIR\"\nxcrun swiftc -module-cache-path \"$MODULE_CACHE_DIR\" \"$SRCROOT/../scripts/Icon.swift\" -o icon\n./icon \"$SCRIPT_OUTPUT_FILE_0\" \"$HARU_DOMAIN\"";
+			shellScript = "set -eu\nmkdir -p \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\" \"$DERIVED_FILE_DIR/build/Haru.iconset\"\ncd \"$DERIVED_FILE_DIR\"\nxcrun swiftc -module-cache-path \"$MODULE_CACHE_DIR\" \"$SRCROOT/../scripts/Icon.swift\" -o icon\n./icon \"$SCRIPT_OUTPUT_FILE_0\" \"$HARU_DOMAIN\"\n\"$SRCROOT/../scripts/build-preview-helper.sh\" \"$SCRIPT_OUTPUT_FILE_1\"";
 		};
 		000000000000000000000026 /* ShellScript */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -539,15 +689,17 @@
 			);
 			inputPaths = (
 				"$(SRCROOT)/../scripts/Icon.swift",
-				"$(SRCROOT)/PhoneConfig/$(HARU_DOMAIN).xcassets/HaruScene.imageset/Scene.png",
+				"$(SRCROOT)/../scripts/build-preview-helper.sh",
+				"$(SRCROOT)/Packages/HaruSharedUI/InlineRenderer.swift",
+				"$(SRCROOT)/Config/Preview.entitlements",
 			);
 			outputPaths = (
 				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Haru.icns",
-				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/HaruScene.png",
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/HaruPreview",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/zsh;
-			shellScript = "set -eu\nmkdir -p \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\" \"$DERIVED_FILE_DIR/build/Haru.iconset\"\ncp \"$SCRIPT_INPUT_FILE_1\" \"$SCRIPT_OUTPUT_FILE_1\"\ncd \"$DERIVED_FILE_DIR\"\nxcrun swiftc -module-cache-path \"$MODULE_CACHE_DIR\" \"$SRCROOT/../scripts/Icon.swift\" -o icon\n./icon \"$SCRIPT_OUTPUT_FILE_0\" \"$HARU_DOMAIN\"";
+			shellScript = "set -eu\nmkdir -p \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\" \"$DERIVED_FILE_DIR/build/Haru.iconset\"\ncd \"$DERIVED_FILE_DIR\"\nxcrun swiftc -module-cache-path \"$MODULE_CACHE_DIR\" \"$SRCROOT/../scripts/Icon.swift\" -o icon\n./icon \"$SCRIPT_OUTPUT_FILE_0\" \"$HARU_DOMAIN\"\n\"$SRCROOT/../scripts/build-preview-helper.sh\" \"$SCRIPT_OUTPUT_FILE_1\"";
 		};
 		000000000000000000000030 /* ShellScript */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -556,15 +708,17 @@
 			);
 			inputPaths = (
 				"$(SRCROOT)/../scripts/Icon.swift",
-				"$(SRCROOT)/PhoneConfig/$(HARU_DOMAIN).xcassets/HaruScene.imageset/Scene.png",
+				"$(SRCROOT)/../scripts/build-preview-helper.sh",
+				"$(SRCROOT)/Packages/HaruSharedUI/InlineRenderer.swift",
+				"$(SRCROOT)/Config/Preview.entitlements",
 			);
 			outputPaths = (
 				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Haru.icns",
-				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/HaruScene.png",
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/HaruPreview",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/zsh;
-			shellScript = "set -eu\nmkdir -p \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\" \"$DERIVED_FILE_DIR/build/Haru.iconset\"\ncp \"$SCRIPT_INPUT_FILE_1\" \"$SCRIPT_OUTPUT_FILE_1\"\ncd \"$DERIVED_FILE_DIR\"\nxcrun swiftc -module-cache-path \"$MODULE_CACHE_DIR\" \"$SRCROOT/../scripts/Icon.swift\" -o icon\n./icon \"$SCRIPT_OUTPUT_FILE_0\" \"$HARU_DOMAIN\"";
+			shellScript = "set -eu\nmkdir -p \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\" \"$DERIVED_FILE_DIR/build/Haru.iconset\"\ncd \"$DERIVED_FILE_DIR\"\nxcrun swiftc -module-cache-path \"$MODULE_CACHE_DIR\" \"$SRCROOT/../scripts/Icon.swift\" -o icon\n./icon \"$SCRIPT_OUTPUT_FILE_0\" \"$HARU_DOMAIN\"\n\"$SRCROOT/../scripts/build-preview-helper.sh\" \"$SCRIPT_OUTPUT_FILE_1\"";
 		};
 		000000000000000000000036 /* ShellScript */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -616,6 +770,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AC0000000000000000000019 /* Share/Share.swift in Sources */,
+				AC000000000000000000FF01 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift in Sources */,
 				AC000000000000000000001A /* Packages/HaruPlatform/ShareInbox.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -625,6 +780,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AC000000000000000000002D /* Share/Share.swift in Sources */,
+				AC000000000000000000FF02 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift in Sources */,
 				AC000000000000000000002E /* Packages/HaruPlatform/ShareInbox.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -634,6 +790,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AC0000000000000000000041 /* Share/Share.swift in Sources */,
+				AC000000000000000000FF03 /* Packages/HaruSharedUI/HaruKeyboardFocus.swift in Sources */,
 				AC0000000000000000000042 /* Packages/HaruPlatform/ShareInbox.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -652,6 +809,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				AD000000000000000000002D /* Widgets/CaptureWidget.swift in Sources */,
+				AE5100000000000000000001 /* Packages/HaruPlatform/HabitWidgetStore.swift in Sources */,
+				AE5100000000000000000002 /* Packages/HaruPlatform/ShareInbox.swift in Sources */,
 				AD000000000000000000002E /* Packages/HaruPlatform/OpenCaptureIntent.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -719,7 +878,9 @@
 		00000000000000000000000B /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				SDKROOT = macosx;
+				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
 			name = Debug;
@@ -727,7 +888,9 @@
 		00000000000000000000000C /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				SDKROOT = macosx;
+				SWIFT_EMIT_LOC_STRINGS = YES;
 			};
 			name = Release;
 		};
@@ -798,6 +961,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
 			name = Debug;
@@ -806,6 +970,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 			};
 			name = Release;
 		};
@@ -1087,7 +1252,7 @@
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				APPLICATION_EXTENSION_API_ONLY = YES;
-				CODE_SIGN_ENTITLEMENTS = Widgets/Widget.entitlements;
+				CODE_SIGN_ENTITLEMENTS = Widgets/Tasks.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = NY5862KS94;
@@ -1100,6 +1265,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TASKS";
 				SWIFT_VERSION = 5.0;
 			};
 			name = Debug;
@@ -1109,7 +1275,7 @@
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				APPLICATION_EXTENSION_API_ONLY = YES;
-				CODE_SIGN_ENTITLEMENTS = Widgets/Widget.entitlements;
+				CODE_SIGN_ENTITLEMENTS = Widgets/Tasks.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = NY5862KS94;
@@ -1122,6 +1288,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TASKS";
 				SWIFT_VERSION = 5.0;
 			};
 			name = Release;
@@ -1131,7 +1298,7 @@
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				APPLICATION_EXTENSION_API_ONLY = YES;
-				CODE_SIGN_ENTITLEMENTS = Widgets/Widget.entitlements;
+				CODE_SIGN_ENTITLEMENTS = Widgets/Tasks.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = NY5862KS94;
@@ -1144,6 +1311,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TASKS";
 				SWIFT_VERSION = 5.0;
 			};
 			name = LiveTest;
@@ -1217,7 +1385,9 @@
 		D0000000000000000000000B /* LiveTest */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				SDKROOT = macosx;
+				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
 			name = LiveTest;
@@ -1265,6 +1435,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
 			name = LiveTest;

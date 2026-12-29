@@ -21,7 +21,7 @@ pub(crate) fn build(tx: &Transaction, table: &str) -> Result<()> {
     }
     Ok(())
 }
-// Schema 10 pins analyzer v2. Future analyzer changes must bump the database
+// Schema 11 pins analyzer v3. Future analyzer changes must bump the database
 // version too so an older writer cannot leave a partially updated index.
 pub(crate) fn migrate(tx: &Transaction) -> Result<()> {
     tx.execute_batch(
@@ -61,10 +61,37 @@ fn update_exact(tx: &Transaction, row: &Value) -> Result<Option<(i64, String, St
     if row.get("kind").is_some() {
         return Ok(None);
     }
+    if row["purged"] == true {
+        if let Some(n) = tx
+            .query_row("SELECT n FROM search_ids WHERE id=?", [row["id"].as_str()], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()?
+        {
+            tx.execute("DELETE FROM search_text WHERE rowid=?", [n])?;
+            tx.execute("DELETE FROM search_terms WHERE rowid=?", [n])?;
+        }
+        return Ok(None);
+    }
     let title = haru_model::notes::title_index(row);
     let source = row["body"].as_str().ok_or("Missing body")?;
     let mut body = normalize(source);
-    for key in crate::media::references(source).collect::<std::collections::BTreeSet<_>>() {
+    if let Some(attachments) = row["attachments"].as_object() {
+        for att in attachments.values() {
+            if let Some(name) = att["name"].as_str() {
+                body.push('\n');
+                body.push_str(&normalize(name));
+            }
+            if let Some(transcript) = att["transcript"].as_str().filter(|s| !s.is_empty()) {
+                body.push('\n');
+                body.push_str(&normalize(transcript));
+            }
+        }
+    }
+    for key in crate::media::references(source)
+        .chain(haru_model::attachments::blob_keys(row))
+        .collect::<std::collections::BTreeSet<_>>()
+    {
         if let Some(text) = tx
             .query_row("SELECT content FROM recognized WHERE file=?", [key], |r| {
                 r.get::<_, String>(0)
@@ -75,7 +102,7 @@ fn update_exact(tx: &Transaction, row: &Value) -> Result<Option<(i64, String, St
             body.push_str(&normalize(&text));
         }
     }
-    tx.execute(
+    let inserted = tx.execute(
         "INSERT OR IGNORE INTO search_ids(id) VALUES(?)",
         [row["id"].as_str()],
     )?;
@@ -84,6 +111,21 @@ fn update_exact(tx: &Transaction, row: &Value) -> Result<Option<(i64, String, St
         [row["id"].as_str()],
         |r| r.get(0),
     )?;
+    // Completion, ordering and other metadata edits often leave both index
+    // inputs untouched. Compare the full normalized projection, including
+    // transcripts and OCR, before invoking any language analyzer. During
+    // schema creation every ID is new and search_terms does not exist yet.
+    if inserted == 0
+        && tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM search_text
+             WHERE rowid=?1 AND title=?2 AND body=?3
+             AND EXISTS(SELECT 1 FROM search_terms WHERE rowid=?1))",
+            )?
+            .query_row(params![n, title, body], |r| r.get::<_, bool>(0))?
+    {
+        return Ok(None);
+    }
     tx.execute(
         "INSERT OR REPLACE INTO search_text(rowid,title,body) VALUES(?,?,?)",
         params![n, title, body],
@@ -145,12 +187,13 @@ impl Store {
         }
         {
             let mut stmt = tx.prepare(&format!(
-                "SELECT data FROM {} WHERE instr(json_extract(data,'$.body'),?)>0",
+                "SELECT data FROM {} WHERE instr(json_extract(data,'$.body'),?)>0 OR instr(coalesce(json_extract(data,'$.attachments'),''),?)>0",
                 self.table
             ))?;
-            for item in
-                stmt.query_map([format!("](haru-file:{key})")], |r| r.get::<_, String>(0))?
-            {
+            for item in stmt.query_map(
+                params![format!("](haru-file:{key})"), key],
+                |r| r.get::<_, String>(0),
+            )? {
                 update(&tx, &serde_json::from_str(&item?)?)?;
             }
         }
@@ -180,7 +223,9 @@ impl Store {
             || offset > i64::MAX as u64
             || (offset > 0 && filter["pageVersion"].as_i64() != Some(version))
         {
-            return Err("Search changed. Refresh your results.".into());
+            return Err(haru_model::Error::Conflict(
+                "Search changed. Refresh your results.",
+            ));
         }
         let mut ids = self.ranked_window(filter, size + 1, offset)?;
         let more = ids.len() > size as usize;
@@ -218,7 +263,9 @@ impl Store {
             }
         }
         if version != self.version()? {
-            return Err("Search changed. Refresh your results.".into());
+            return Err(haru_model::Error::Conflict(
+                "Search changed. Refresh your results.",
+            ));
         }
         Ok(serde_json::json!({"rows":ids,"version":version,"hasMore":more,"snippets":snippets}))
     }
@@ -256,7 +303,9 @@ impl Store {
         }
         let ids = self.select_matches(&criteria, Some((WINDOW, offset)))?;
         if stamp()? != changes {
-            return Err("Search changed. Refresh your results.".into());
+            return Err(haru_model::Error::Conflict(
+                "Search changed. Refresh your results.",
+            ));
         }
         let page = ids.iter().take(size as usize).cloned().collect();
         *self.ranked.borrow_mut() = Some(Ranking {
@@ -352,6 +401,10 @@ impl Store {
                 sources.push("SELECT rowid,rank FROM search_terms WHERE search_terms MATCH ? AND rank MATCH 'bm25(6.0,1.0)'");
             }
         }
+        for id in self.reference_matches(&query)? {
+            args.push(id.into());
+            sources.push("SELECT n,-1000000 FROM search_ids WHERE id=?");
+        }
         if sources.is_empty() {
             return Ok(vec![]);
         }
@@ -364,7 +417,7 @@ impl Store {
             });
         }
         if filter["filesOnly"] == true {
-            conditions.push("instr(body,'](haru-file:u1-')>0")
+            conditions.push("(instr(body,'](haru-file:u1-')>0 OR (json_type(e.data,'$.attachments')='object' AND EXISTS(SELECT 1 FROM json_each(e.data,'$.attachments'))))")
         }
         let date = if self.domain == Domain::Journal {
             "$.date"
@@ -477,6 +530,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn completion_reuses_only_an_unchanged_complete_index() -> Result<()> {
+        let mut store = Store::open(":memory:", Domain::Tasks)?;
+        let tx = store.db.transaction()?;
+        let mut task = json!({"id":"task","title":"meeting","body":"책을 읽었습니다."});
+        update(&tx, &task)?;
+        let writes = tx.total_changes();
+        task["completed"] = json!(100);
+        update(&tx, &task)?;
+        assert_eq!(writes, tx.total_changes());
+        tx.execute("DELETE FROM search_terms", [])?;
+        update(&tx, &task)?;
+        tx.commit()?;
+        assert_eq!(store.search("읽다")?, ["task"]);
+        let tx = store.db.transaction()?;
+        task["body"] = json!("서울에서 공부했습니다.");
+        update(&tx, &task)?;
+        task["title"] = json!("weekly");
+        update(&tx, &task)?;
+        task["attachments"] = json!({"voice":{"transcript":"microphone"}});
+        update(&tx, &task)?;
+        tx.commit()?;
+        for term in ["공부하다", "weekly", "microphone"] {
+            assert_eq!(store.search(term)?, ["task"]);
+        }
+        for term in ["읽다", "meeting"] {
+            assert!(store.search(term)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn retry_backfill() -> Result<()> {
         let mut db = Store::open(":memory:", Domain::Notes)?.db;
         db.execute_batch(
@@ -492,6 +576,31 @@ mod tests {
         assert_eq!(store.search("ㅅㅇ")?, ["old"]);
         assert_eq!(store.search("학교")?, ["old"]);
         assert!(store.search("서울학교")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_v10() -> Result<()> {
+        for domain in [Domain::Notes, Domain::Journal, Domain::Tasks] {
+            let db = Store::open(":memory:", domain)?.db;
+            db.execute_batch(
+                "PRAGMA user_version=10;
+                INSERT INTO search_ids VALUES(92,'v10');
+                INSERT INTO search_text(rowid,title,body) VALUES(92,'Straße','서울 대학교에서');",
+            )?;
+            let store = Store::from_connection(db, domain)?;
+            for query in ["STRASSE", "서울대학교", "ㅅㅇㄷ"] {
+                assert_eq!(store.search(query)?, ["v10"], "{domain:?} {query}");
+            }
+            assert_eq!(
+                store
+                    .db
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+                11
+            );
+            let reopened = Store::from_connection(store.db, domain)?;
+            assert_eq!(reopened.search("ㅅㅇㄷ")?, ["v10"]);
+        }
         Ok(())
     }
 
@@ -558,8 +667,8 @@ fn benchmark(mut output: impl FnMut(String)) -> Result<()> {
     use serde_json::json;
     use std::time::Instant;
     for domain in [Domain::Notes, Domain::Tasks, Domain::Journal] {
-        let path = std::env::temp_dir().join(format!("haru-search-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&path)?;
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path();
         let file = path.join("library.sqlite");
         let file = file.to_str().ok_or("Invalid benchmark directory")?;
         let mut key = [0u8; 32];
@@ -632,7 +741,6 @@ fn benchmark(mut output: impl FnMut(String)) -> Result<()> {
             assert_eq!(first["rows"], json!(&expected[..size.min(50)]));
         }
         drop(store);
-        std::fs::remove_dir_all(path)?;
     }
     Ok(())
 }
@@ -733,8 +841,8 @@ mod advanced_search {
 
     #[test]
     fn ranked_window_observes_other_connections() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("haru-rank-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&path)?;
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path();
         let file = path.join("test.sqlite");
         let file = file.to_str().unwrap();
         {
@@ -748,7 +856,6 @@ mod advanced_search {
             tx.commit()?;
             assert_eq!(reader.ranked_window(&filter, 50, 0)?, ["new"]);
         }
-        std::fs::remove_dir_all(path)?;
         Ok(())
     }
 

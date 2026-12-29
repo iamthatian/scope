@@ -11,6 +11,51 @@ import PDFKit
     let mode = CommandLine.arguments[1]
     let library = AppModel()
     precondition(library.ready)
+    #if NOTES
+      if mode == "suggestions" {
+        _ = NSApplication.shared
+        let note = Note(body: "🌱\n/제목")
+        library.save(note)
+        let editor = ListTextView(usingTextLayoutManager: true)
+        editor.isRichText = false
+        editor.allowsUndo = true
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 450, height: 320),
+          styleMask: [.titled], backing: .buffered, defer: false)
+        let container = NSView(frame: editor.frame)
+        window.contentView = container
+        editor.frame = container.bounds
+        container.addSubview(editor)
+        window.makeFirstResponder(editor)
+        editor.string = note.body
+        editor.setSelectedRange(NSRange(location: note.body.utf16.count, length: 0))
+        let picker = EditorSuggestions()
+        picker.configure(library, id: note.id)
+        picker.selection = { (editor.string, editor.selectedRange()) }
+        picker.position = { [weak picker] in picker?.present(editor) }
+        picker.apply = { _ = editor.applyEdit($0) }
+        picker.changed()
+        precondition(container.subviews.count == 2 && window.firstResponder === editor)
+        precondition(picker.handle(.cancel) && editor.string == note.body)
+        precondition(container.subviews.count == 1 && !picker.handle(.accept))
+        picker.changed()
+        precondition(picker.handle(.down))
+        let undo = editor.undoManager!
+        undo.beginUndoGrouping()
+        precondition(picker.handle(.accept))
+        undo.endUndoGrouping()
+        precondition(editor.string == "🌱\n## " && editor.selectedRange().location == 6)
+        undo.undo()
+        precondition(editor.string == note.body)
+        editor.setSelectedRange(NSRange(location: note.body.utf16.count, length: 0))
+        picker.changed()
+        var remote = library.item(note.id)!
+        remote.body = "Remote"
+        library.save(remote)
+        _ = picker.handle(.accept)
+        precondition(editor.string == note.body && library.item(note.id)?.body == "Remote")
+        return
+      }
+    #endif
     #if TASKS
       if mode == "intelligentInput" {
         #if DEBUG
@@ -162,6 +207,7 @@ import PDFKit
       precondition(library.selected == prompt.id && AppModel().items.count == savedCount)
       library.selected = next.id
       #elseif NOTES
+      precondition(Note(title: "Trip", body: "One walk.\n\n**Morning**").listPreview(matching: "") == "One walk.")
       precondition(Note(body: "Morning walk").listPreview(matching: "") == nil)
       precondition(Note(body: "\n산책\r\n\n공원").listPreview(matching: "") == "공원")
       precondition(Note(title: "Plan", body: "Plan\nLunch").listPreview(matching: "") == "Lunch")
@@ -182,7 +228,7 @@ import PDFKit
       library.splitID = library.items[0].id
       let kept = library.items[1].id
       library.selected = kept
-      library.archive(library.items[0])
+      library.trash(library.items[0])
       precondition(library.splitID == nil && library.selected == kept)
       library.reverseChange()
       #else
@@ -198,6 +244,17 @@ import PDFKit
       library.captureRows(library.proposed)
       precondition(library.visible.count == 3 && library.visible.allSatisfy { $0.planned == planned })
       precondition(library.sections.count == 1 && library.sections[0].day == Calendar.current.startOfDay(for: planned))
+      let upcomingIDs = library.visible.map(\.id)
+      for mode in [ReviewView.board, .timeline, .matrix, .dependencies] {
+        library.show(mode)
+        precondition(library.review == nil && library.visible.map(\.id) == upcomingIDs)
+      }
+      precondition(library.layout == .graph)
+      library.show(.matrix)
+      precondition(library.layout == .matrix)
+      precondition(Set(library.plan.matrix.flatMap { $0 }).isSuperset(of: upcomingIDs))
+      library.layout = .list
+
       library.browse()
       #endif
       let rows = library.visible
@@ -379,9 +436,15 @@ import PDFKit
         let beforeRecording = versions.first!
         let originalText = try library.preview(beforeRecording, of: recorded)
         precondition(originalText.body == appended.body)
-        let attachment = Writing.spans(recorded.body).last!
-        precondition(attachment.fileName(in: recorded.body) == "Voice.m4a")
-        let loadedAudio = try library.file(attachment.fileKey!, for: recorded.id)
+        let attachment = recorded.orderedAttachments.last!
+        precondition(attachment.name == "Voice.m4a" && attachment.kind == .audio)
+        precondition(!recorded.body.contains("](haru-file:"))
+        #if TASKS
+          precondition(recorded.embeds == nil)
+        #else
+          precondition(recorded.embeds?.contains { $0.id == attachment.id } == true)
+        #endif
+        let loadedAudio = try library.file(attachment.key, for: recorded.id)
         precondition(loadedAudio == audio)
         let preview = try AVAudioPlayer(data: loadedAudio)
         precondition(abs(preview.duration - 0.25) < 0.05)
@@ -444,11 +507,11 @@ import PDFKit
           precondition(library.visible.first?.id == row.id)
           precondition(library.visible.first?.properties?.first?.value == "3")
           // Metadata changed the revision. An old context menu must not overwrite it.
-          library.archive(row)
+          library.trash(row)
           precondition(library.error != nil && library.visible.first?.id == row.id)
-          library.archive(library.item(row.id)!)
+          library.trash(library.item(row.id)!)
           precondition(library.error == nil && library.visible.isEmpty)
-          library.browse(.archive)
+          library.browse(.trash)
           precondition(library.visible.first?.id == row.id)
           precondition(library.visible.first?.properties?.first?.value == "3")
         #elseif TASKS
@@ -492,12 +555,14 @@ import PDFKit
             library.change(
               [library.item(added.id)!], "dependencies", .dependencies([prerequisite.id.uuidString])
             ))
-          library.browse(.waiting)
+          library.browse(.all)
+          library.filter.rule = TaskRule(op: "all", children: [TaskRule(field: "blocked")])
           precondition(library.visible.map(\.id) == [added.id])
           library.toggle(prerequisite)
           precondition(library.visible.isEmpty)
           library.undoToggle()
           precondition(library.visible.count == 1)
+          library.filter = SearchFilter()
           library.browse(.today)
           let reminder = Date().addingTimeInterval(3600)
           library.binding(added, \.reminder).wrappedValue = reminder
@@ -528,11 +593,18 @@ import PDFKit
         #else
           library.history = true
           precondition(library.visible.first?.id == row.id)
-          library.binding(row, \.favorite).wrappedValue = true
-          library.favoritesOnly = true
-          library.binding(row, \.date).wrappedValue = Calendar.current.date(
-            byAdding: .year, value: -1, to: library.day)!
-          library.onThisDay = true
+          library.binding(row, \.title).wrappedValue = "Evening Walk"
+          library.setMoods(
+            [MoodObservation(mood: "Calm"), MoodObservation(mood: "Grateful")],
+            for: library.item(row.id)!)
+          library.setActivities(["Walking", "Coffee"], for: library.item(row.id)!)
+          library.setPlaces(
+            [PlaceEntry(name: "Seoul Forest", latitude: 37.5444, longitude: 127.0374)],
+            for: library.item(row.id)!)
+          let updated = library.item(row.id)!
+          precondition(updated.name == "Evening Walk")
+          precondition(updated.resolvedMoods.count == 2)
+          precondition(updated.primaryPlaceLabel == "Seoul Forest")
           precondition(library.visible.first?.id == row.id)
         #endif
         precondition(library.error == nil)
@@ -547,11 +619,7 @@ import PDFKit
         let nested = CollectionRecord(kind: .tag, name: "하루", parentID: tag.id)
         precondition(library.saveGroup(nested))
         var group = CollectionRecord(kind: library.kind.primary, name: "Work")
-        #if TASKS
-          let area = CollectionRecord(kind: .area, name: "Home")
-          precondition(library.saveGroup(area))
-          group.parentID = area.id
-        #elseif NOTES
+        #if NOTES
           let folder = CollectionRecord(kind: .folder, name: "Home")
           precondition(library.saveGroup(folder))
           group.parentID = folder.id
@@ -649,8 +717,7 @@ import PDFKit
         library.query = "한글"
         let note = library.visible[0]
         let task = try TaskAccess.previews(for: note.ref).rows![0]
-        var graph = try Storage.Request(.notes, "graph")
-        graph.focus = note.id.uuidString
+        let graph = try Storage.Request(.notes, .graph(projection: nil, focus: note.id.uuidString, depth: nil, direction: nil, flow: nil, hideCompleted: nil, projectId: nil, ids: nil, relations: nil, domains: nil))
         let view = try Storage.perform(graph, as: GraphSnapshot.self).rows!.first!
         precondition(view.edges.first?.source == "Tasks/" + task.id.uuidString)
         precondition(view.edges.first?.target == "Notes/" + note.id.uuidString)

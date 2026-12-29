@@ -163,7 +163,7 @@ import Foundation
             .appending(path: domain.rawValue).appending(path: "protection-v1")
           let otherID = try Data(contentsOf: other)
           precondition(otherID != local.identifier)
-          let database = try Storage.Request(domain, "load").path
+          let database = try Storage.Request(domain, .load(version: nil)).path
           let header = try Data(contentsOf: URL(fileURLWithPath: database)).prefix(16)
           precondition(header.count == 16 && !header.starts(with: Data("SQLite format 3".utf8)))
           let original = Data("cipher test".utf8)

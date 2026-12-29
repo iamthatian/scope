@@ -14,8 +14,12 @@ import UIKit
     if let message {
       problem = message
     } else {
-      library.reload()
-      library.refresh()
+      #if TASKS
+        library.refreshFromSync()
+      #else
+        library.reload()
+        library.refresh()
+      #endif
     }
   }
   func application(
@@ -32,7 +36,7 @@ import UIKit
       }
     #endif
     #if DEBUG && HARU_APP_GROUPS
-    if Live.active { return true }
+      if Live.active { return true }
     #endif
     guard Storage.benchmarkRoot == nil else { return true }
     #if DEBUG && !targetEnvironment(simulator)
@@ -42,7 +46,7 @@ import UIKit
       {
         let report: String
         do {
-          let request = try Storage.Request(library.kind, "libraryStatus")
+          let request = try Storage.Request(library.kind, .libraryStatus)
           let stats = try Storage.perform(request, as: String.self).dataStatus ?? "status=missing"
           report = "\(stats) ready=\(library.ready ? 1 : 0)"
         } catch {
@@ -80,12 +84,11 @@ import UIKit
     #if !targetEnvironment(simulator)
       busy = true
       defer { busy = false }
-      problem = nil
-      await cloud.syncNow()
-      if problem == nil, await cloud.isBound {
+      if await cloud.syncNow() {
+        problem = nil
         lastSync = Date()
         #if DEBUG
-          if let request = try? Storage.Request(library.kind, "libraryStatus"),
+          if let request = try? Storage.Request(library.kind, .libraryStatus),
             let stats = try? Storage.perform(request, as: String.self).dataStatus
           {
             try? Data(stats.utf8).write(
@@ -108,13 +111,13 @@ import UIKit
           DeviceBenchmark()
         } else {
           #if HARU_APP_GROUPS
-          if Live.active {
-            PhoneCloudCheck()
-          } else {
-            home
-          }
+            if Live.active {
+              PhoneCloudCheck()
+            } else {
+              home
+            }
           #else
-          home
+            home
           #endif
         }
       #else
@@ -125,6 +128,7 @@ import UIKit
   private var home: some View {
     PrivacyGate { PhoneHome(w: session.library, session: session) }
       .tint(session.library.kind.tint).haruTheme(appearance)
+      .haruTooltipHost()
       .task { await session.sync() }
       .onChange(of: phase) {
         if phase == .active { Task { await session.sync() } }
@@ -137,20 +141,20 @@ import UIKit
 }
 
 #if DEBUG && HARU_APP_GROUPS
-private struct PhoneCloudCheck: View {
-  private typealias ProbeState<Value> = SwiftUI.State<Value>
-  @ProbeState private var status = "Checking encrypted iCloud sync…"
-  @ProbeState private var started = false
-  var body: some View {
-    Text(status).padding().task {
-      guard !started else { return }
-      started = true
-      UIApplication.shared.isIdleTimerDisabled = true
-      defer { UIApplication.shared.isIdleTimerDisabled = false }
-      status = await Live.phone()
+  private struct PhoneCloudCheck: View {
+    private typealias ProbeState<Value> = SwiftUI.State<Value>
+    @ProbeState private var status = "Checking encrypted iCloud sync…"
+    @ProbeState private var started = false
+    var body: some View {
+      Text(status).padding().task {
+        guard !started else { return }
+        started = true
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer { UIApplication.shared.isIdleTimerDisabled = false }
+        status = await Live.phone()
+      }
     }
   }
-}
 #endif
 
 struct PhoneNavigation: View {
@@ -161,12 +165,12 @@ struct PhoneNavigation: View {
     if let id = w.selected { open(id) }
   }
   var body: some View {
-    Button("Back", systemImage: "chevron.backward") { w.travel(back: true, in: w.visible) }
+    HaruButton("Back", systemImage: "chevron.backward") { w.travel(back: true, in: w.visible) }
       .keyboardShortcut("[").disabled(!w.canGoBack)
-    Button("Forward", systemImage: "chevron.forward") { w.travel(back: false, in: w.visible) }
+    HaruButton("Forward", systemImage: "chevron.forward") { w.travel(back: false, in: w.visible) }
       .keyboardShortcut("]").disabled(!w.canGoForward)
-    Button("Previous item") { step(-1) }.keyboardShortcut(.upArrow, modifiers: [.command, .option])
-    Button("Next item") { step(1) }.keyboardShortcut(.downArrow, modifiers: [.command, .option])
+    HaruButton("Previous item") { step(-1) }.keyboardShortcut(.upArrow, modifiers: [.command, .option])
+    HaruButton("Next item") { step(1) }.keyboardShortcut(.downArrow, modifiers: [.command, .option])
     ChangeCommands(library: w)
   }
 }
@@ -177,313 +181,890 @@ struct PhoneHome: View {
   @ObservedObject var w: AppModel
   @ObservedObject var session: PhoneSession
   @ViewState private var path = [UUID]()
+  #if JOURNAL
+    @ViewState private var calendarPath = [UUID]()
+    @ViewState private var mediaPath = [UUID]()
+    @ViewState private var mapsPath = [UUID]()
+  #endif
+  @ViewState private var showingFilters = false
   @ViewState private var headingVisible = false
-  @ViewState private var searching = false
+  private enum Destination: Hashable {
+    case collection, directory, upcoming, calendar, media, maps, shortcut
+  }
+  @ViewState private var tab = Destination.collection
+  #if TASKS
+    @ViewState private var habitAnchor = Date()
+    @ViewState private var previousScope = Scope.today
+    @ViewState private var previousProject = ""
+    @ViewState private var previousFilter = SearchFilter()
+    @ViewState private var previousNamedView: String?
+  #endif
+  @AppStorage("FavoriteDestination") private var favorite = ""
   @ViewState private var extending = false
   @ViewState private var resumed = false
   @ViewState private var searchedFromDay = false
+  #if NOTES
+    @ViewState private var creatingFolder = false
+    @ViewState private var newFolderName = ""
+    @ViewState private var renamingFolderID: String?
+    @ViewState private var renameFolderText = ""
+    @ViewState private var deletingFolder: CollectionRecord?
+    @FocusState private var newFolderFocused: Bool
+    @FocusState private var renameFolderFocused: Bool
+  #endif
   #if TASKS
     @StateObject private var calendar = AppleCalendar()
-    @ViewState private var showCalendar = false
-    @FocusState private var capturing: Bool
+    @ViewState private var creatingProject = false
+    @ViewState private var newProjectName = ""
+    @ViewState private var showNewListSheet = false
+    @ViewState private var newListParentID: String?
+    @ViewState private var appearanceList: CollectionRecord?
+    @ViewState private var movingList: CollectionRecord?
+    @ViewState private var deletingParentList: CollectionRecord?
+    @ViewState private var renameTarget: ListRenameTarget?
+    @FocusState private var newProjectFocused: Bool
   #endif
+  private var showsInlineHeading: Bool {
+    #if TASKS
+      if w.layout == .board || w.layout == .matrix { return false }
+    #endif
+    return headingVisible && !w.selecting && w.query.isEmpty
+  }
+
+  private var showHeading: Bool {
+    #if TASKS
+      if let list = w.currentProject, renameTarget == .title(list.id) { return false }
+    #endif
+    return w.query.isEmpty
+  }
+
   private var itemList: some View {
-    List {
-      if searching && !w.query.isEmpty { SearchSuggestions(library: w) }
-      if !searching && !w.selecting && w.query.isEmpty {
+    typealias Item = PhoneListViewport.Item
+    var top: [Item] = []
+    var rows: [Item] = []
+    var tail: [Item] = []
+    var gallery = false
+    if showHeading {
+      top.append(Item(.heading) {
         CompactHeading(w: w, title: title)
           .onAppear { headingVisible = true }
           .onDisappear { headingVisible = false }
-          .listRowSeparator(.hidden).listRowBackground(Color.clear)
+      })
+    }
+    #if !TASKS
+      if w.filter.advanced || w.tagFilter != nil || w.filter.rule != nil || w.filter.grouping != nil
+        || w.filter.sort != nil
+      {
+        top.append(Item(.filters) { ActiveFilters(w: w) })
       }
-      if w.selecting {
-        #if TASKS
-          BatchBar(w: w)
-        #else
-          SelectionTools(library: w, rows: w.visible)
-        #endif
-        if !w.selection.isEmpty {
-          Button(
-            extending ? "Tap the last item in the range" : "Select a range",
-            systemImage: "arrow.up.and.down"
-          ) {
-            extending.toggle()
-          }
-        }
+    #endif
+    #if TASKS
+      if let list = w.currentProject, renameTarget == .title(list.id) {
+        top.append(Item(.titleEditor) {
+          ListRenameField(w: w, list: list, target: .title(list.id), selection: $renameTarget)
+            .font(.largeTitle.bold())
+        })
       }
-      #if TASKS
-        if w.canCapture {
-          HStack {
-            if let project = w.currentProject { ProjectOptions(w: w, group: project) }
-            QuickTaskField(w: w).lineLimit(1...4)
-              .focused($capturing).submitLabel(.done).onSubmit(add)
-              .onKeyPress(.return) {
-                add()
-                return .handled
-              }
-              .onChange(of: w.capture) {
-                if w.capture.hasSuffix("\n"),
-                  !w.capture.dropLast().contains(where: { $0.isNewline })
-                {
-                  add()
-                } else if w.capture.contains(where: { $0.isNewline }), !w.proposing {
-                  w.create(w.capture)
+      if w.scope != .trash && !w.isHistory {
+        top.append(Item(.controls) {
+          HStack(spacing: 8) {
+            TaskLayoutPicker(w: w)
+            TaskOrderMenu(w: w)
+            Spacer()
+            if let project = w.currentProject {
+              ProjectEllipsisButton(
+                w: w,
+                group: project,
+                onNewTask: { target in
+                  w.browse(.all, group: target.id)
+                  w.openComposer()
+                },
+                onNewChildList: { target in
+                  newListParentID = target.id
+                  showNewListSheet = true
+                },
+                onRename: { renameTarget = .title($0.id) },
+                onAppearance: { appearanceList = $0 },
+                onMove: { movingList = $0 },
+                onDelete: { target in
+                  if !w.catalog.listChildren(of: target.id).isEmpty {
+                    deletingParentList = target
+                  } else {
+                    _ = w.deleteProject(target)
+                  }
                 }
-              }
-            NewFromTemplate(w:w)
-            Button(action: add) { Image(systemName: "arrow.up.circle.fill").font(.title2) }
-              .accessibilityLabel("Add task")
-              .disabled(w.capture.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-              .buttonStyle(.borderless)
+              )
+            }
           }
-          .padding(.horizontal, 12).padding(.vertical, 6)
-          .background(Kind.tasks.tint.opacity(0.10), in: .rect(cornerRadius: 14))
-          .listRowSeparator(.hidden).listRowBackground(Color.clear)
-          if !w.capture.isEmpty {
-            CaptureSuggestions(w: w).listRowSeparator(.hidden).listRowBackground(Color.clear)
-          }
-          if w.scope == .upcoming { CaptureDate(w: w).listRowBackground(Color.clear) }
-        }
-      #endif
-      if w.visible.isEmpty && !w.hasMoreSearch && !w.searchLoading {
+        })
+      }
+    #endif
+    #if TASKS
+      let habits = w.listHabitRows
+      let noHabits = habits.isEmpty
+    #else
+      let noHabits = true
+    #endif
+    if noHabits && w.visible.isEmpty && !w.hasMoreSearch && !w.searchLoading {
+      top.append(Item(.empty) {
         ContentUnavailableView {
           Label(emptyTitle, systemImage: symbol)
+        } description: {
+          #if TASKS
+            if w.hasActiveFilter { Text("No tasks match the current filters.") }
+          #else
+            EmptyView()
+          #endif
         } actions: {
-          if w.filter != SearchFilter() {
-            Button("Clear filters") { w.filter = SearchFilter() }
+          if canClearFilters {
+            HaruButton("Clear filters") { w.clearViewFilters() }
           } else if w.scope == .trash {
-            Button("Back to " + (w.kind == .journal ? "entries" : w.kind.rawValue.lowercased())) {
+            HaruButton(verbatim: "Back to " + (w.kind == .journal ? "entries" : w.kind.rawValue.lowercased())) {
               w.browse()
             }
           }
-          #if NOTES
-            if w.scope == .archive && w.filter == SearchFilter() {
-              Button("Back to all notes") { w.browse() }
-            }
-          #endif
-        }.listRowSeparator(.hidden).listRowBackground(Color.clear)
+        }
+      })
+    }
+    #if TASKS
+      let grouped = w.listSections(with: habits)
+      // Distinct groups can have the same displayed title (e.g. a real
+      // “No label” tag alongside the untagged group).
+      var occurrences = [String: Int]()
+      for section in grouped.sections {
+        let index = occurrences[section.id, default: 0]
+        occurrences[section.id] = index + 1
+        let key = "\(index):\(section.id)"
+        if section.label != nil || section.day != nil {
+          rows.append(Item(.header(key), group: .section(section)))
+        }
+        if !w.isSectionFolded(section) {
+          for row in section.rows { rows.append(Item(.record(key, row.id))) }
+          for habit in section.habits {
+            rows.append(Item(.habit(key, habit.id), group: .habit(habit)))
+          }
+        }
       }
-      #if TASKS
-        ForEach(w.sections) { section in
-          if let label=section.label {Text(label).font(.headline).listRowBackground(Color.clear)}
-          if let day = section.day {
-            Text(day, format: .dateTime.weekday(.wide).month().day())
-              .font(.headline).accessibilityAddTraits(.isHeader).listRowBackground(Color.clear)
-          }
-          ForEach(section.rows) { row in
-            item(row).background(PhoneListViewport(library: w, visit: w.visitNumber))
+      if !grouped.remainder.isEmpty {
+        rows.append(Item(.remainder, group: .habits(grouped.remainder)))
+        if !w.habitsCollapsed {
+          for habit in grouped.remainder {
+            rows.append(Item(.habit(nil, habit.id), group: .habit(habit)))
           }
         }
-      #else
-        ForEach(w.visible) { row in
-          item(row).background(PhoneListViewport(library: w, visit: w.visitNumber))
-        }
+      }
+    #else
+      #if NOTES
+        gallery = w.gallery && !w.selecting
       #endif
-      SearchContinuation(library: w)
+      rows = w.visible.map { Item(.record("", $0.id)) }
+    #endif
+    if w.hasMoreSearch || w.searchLoading {
+      tail.append(Item(.continuation))
     }
-  }
-  @ViewBuilder private func item(_ row: Row) -> some View {
-    if w.selecting {
-      Button {
-        if extending {
-          w.selectRange(to: row.id, in: w.visible)
+    return PhoneListViewport(library: w, gallery: gallery, top: top, rows: rows, tail: tail,
+      refresh: { await session.sync() },
+      open: { id in
+        if !w.selecting { path.append(id) }
+        else if extending {
+          w.selectRange(to: id, in: w.visible)
           extending = false
-        } else {
-          w.choose(row.id)
-        }
-      } label: {
-        Label(
-          row.name, systemImage: w.selection.contains(row.id) ? "checkmark.circle.fill" : "circle")
-      }.listRowBackground(w.selection.contains(row.id) ? w.kind.tint.opacity(0.14) : Color.clear)
-        .accessibilityAddTraits(w.selection.contains(row.id) ? .isSelected : [])
-        .contextMenu {
-          Button("Select through here") { w.selectRange(to: row.id, in: w.visible) }
-        }
-    } else {
-      HStack(alignment: .center, spacing: 12) {
-        #if TASKS
-          Button {
-            w.toggle(row)
-          } label: {
-            Image(systemName: row.completed == nil ? "circle" : "checkmark.circle.fill").font(
-              .title2
-            )
-            .frame(minWidth: 44, minHeight: 44)
-          }.buttonStyle(.borderless).disabled(row.trashed || row.canceled != nil)
-            .accessibilityLabel(
-              row.completed == nil ? "Complete " + row.name : "Reopen " + row.name)
-        #endif
-        #if TASKS
-        TaskProgress(w:w,row:row)
-        #endif
-        NavigationLink(value: row.id) {
-          CompactItem(w: w, row: row)
-        }
-      }.referenceTarget(w, row)
-        #if TASKS
-        .padding(.leading,CGFloat(min(4,w.plan.depth[row.id.uuidString] ?? 0))*12)
-        .listRowBackground(w.highlighted==row.id ? Kind.tasks.tint.opacity(0.12):Color.clear)
-        #else
-        .listRowBackground(Color.clear)
-        #endif
-        .swipeActions(allowsFullSwipe: false)
-      {
-        Button(
-          row.trashed ? "Restore" : "Trash",
-          systemImage: row.trashed ? "arrow.uturn.backward" : "trash"
-        ) { w.trash(row) }.tint(row.trashed ? .green : .red)
-        #if NOTES
-          if !row.trashed {
-            Button(row.archived == true ? "Unarchive" : "Archive", systemImage: "archivebox") {
-              w.archive(row)
-            }.tint(.orange)
-          }
-        #endif
+        } else { w.toggleSelection(id, in: w.visible) }
+      },
+      menu: { row, presented in
+        AnyView(HaruActionList(close: { presented.wrappedValue = false }) { rowActions(row) })
+      })
+    .ignoresSafeArea(.container, edges: .vertical)
+  }
+
+  @ViewBuilder private func rowActions(_ row: Row) -> some View {
+    let isSelected = w.selection.contains(row.id)
+    if w.selecting {
+      HaruButton("Select through here", systemImage: "arrow.up.and.down") {
+        w.selectRange(to: row.id, in: w.visible)
       }
+      HaruButton(isSelected ? "Deselect" : "Select", systemImage: "checkmark.square") {
+        w.toggleSelection(row.id, in: w.visible)
+      }
+    } else if !row.trashed {
+      #if TASKS
+        HaruButton(
+          row.completed != nil || row.canceled != nil ? "Reopen" : "Complete",
+          systemImage: row.completed != nil || row.canceled != nil
+            ? "arrow.uturn.backward.circle" : "checkmark.circle"
+        ) { w.toggle(row) }
+        HaruActionGroup("Change status", systemImage: "circle.dashed") {
+          ForEach(w.availableStages(for: row)) { option in
+            HaruButton(verbatim: option.name) { w.change([row], "stage", .stage(option)) }
+          }
+        }
+        Divider()
+      #endif
+      HaruButton("Select", systemImage: "checkmark.square") {
+        w.toggleSelection(row.id, in: w.visible)
+      }
+      Divider()
+      HaruButton("Move to Trash", systemImage: "trash", role: .destructive) { w.trash(row) }
     }
   }
+
   @ToolbarContentBuilder private var libraryToolbar: some ToolbarContent {
     ToolbarItemGroup(placement: .topBarLeading) {
-      Menu {
-        filters
-      } label: {
-        Label("Browse", systemImage: "sidebar.left").labelStyle(.titleAndIcon)
-      }
-      Menu {
-        SearchActions(w: w)
-        if w.filter != SearchFilter() { Button("Clear filters") { w.filter = SearchFilter() } }
-      } label: {
-        Label(
-          "Search filters",
-          systemImage: (w.filter.advanced || w.tagFilter != nil)
-            ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-      }
+
+      #if TASKS
+        TaskViewSelector(w: w)
+        TaskFilterButton(w: w, showFilterPopover: $showingFilters)
+      #else
+        Button { showingFilters.toggle() } label: {
+          Label(
+            "Search filters",
+            systemImage: (w.filter.advanced || w.tagFilter != nil)
+              ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+        }
+        .haruTooltip(String(localized: "Search filters"))
+        .haruAnchoredPopover(id: "phone-filters", isPresented: $showingFilters) {
+          SearchActions(w: w) { showingFilters = false }
+        }
+      #endif
     }
     ToolbarItemGroup(placement: .topBarTrailing) {
-      Menu {
-        Button("Search", systemImage: "magnifyingglass") { searching = true }.keyboardShortcut("f")
-        if w.scope != .trash && !w.selecting {
-          Button("Select", systemImage: "checkmark.circle") { w.selecting = true }
+      if w.selecting {
+        HaruButton("Done") { w.endSelection() }
+          .fontWeight(.semibold)
+      }
+      #if TASKS
+        if !w.selecting {
+          Button {
+            w.show(.focus)
+          } label: {
+            if let active = w.activeFocusTask, let start = active.focusStart {
+              let phases = (try? FocusPhase.plan(active)) ?? []
+              TimelineView(.periodic(from: .now, by: 1)) { clock in
+                HStack(spacing: 4) {
+                  Circle().fill(Kind.tasks.tint).frame(width: 6, height: 6)
+                  if let phase = phases.first(where: { $0.end > clock.date }) {
+                    Text(phase.end, style: .timer).font(.caption.weight(.semibold).monospacedDigit())
+                  } else {
+                    Text(start, style: .timer).font(.caption.weight(.semibold).monospacedDigit())
+                  }
+                }
+                .foregroundStyle(Kind.tasks.tint)
+              }
+            } else if let session = w.standaloneFocus {
+              TimelineView(.periodic(from: .now, by: 1)) { clock in
+                HStack(spacing: 4) {
+                  Circle().fill(Kind.tasks.tint).frame(width: 6, height: 6)
+                  if let end = session.endDate, end > clock.date {
+                    Text(end, style: .timer).font(.caption.weight(.semibold).monospacedDigit())
+                  } else {
+                    Text(session.start, style: .timer).font(.caption.weight(.semibold).monospacedDigit())
+                  }
+                }
+                .foregroundStyle(Kind.tasks.tint)
+              }
+            } else {
+              Image(systemName: "timer")
+            }
+          }
+          .haruTooltip(String(localized: "Focus"))
+          .accessibilityLabel("Focus")
+
+          Button {
+            w.show(.review)
+          } label: {
+            Image(systemName: "chart.bar")
+          }
+          .haruTooltip(String(localized: "Review"))
+          .accessibilityLabel("Review")
         }
-        PhoneNavigation(w: w) { path = [$0] }
-        Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") {
+      #endif
+      if !w.selecting {
+        Button {
+          w.openPalette(.search)
+        } label: {
+          Image(systemName: "magnifyingglass")
+        }
+        .haruTooltip(String(localized: "Search"))
+        .accessibilityLabel("Search")
+        .keyboardShortcut("f", modifiers: [.command, .shift])
+      }
+      HaruActionPopover {
+        HaruButton("Commands", systemImage: "command") {
+          w.openPalette(.command)
+        }
+        .keyboardShortcut("k")
+        HaruButton("Search", systemImage: "magnifyingglass") {
+          w.openPalette(.search)
+        }
+        if w.scope != .trash && !w.selecting {
+          HaruButton("Select", systemImage: "checkmark.circle") { w.selecting = true }
+        }
+        HaruActionGroup("Navigate") { PhoneNavigation(w: w) { path = [$0] } }
+        HaruButton("Sync Now", systemImage: "arrow.triangle.2.circlepath") {
           Task { await session.sync() }
         }
         .disabled(session.busy)
         if let last = session.lastSync {
           Text("Synced \(last.formatted(date: .omitted, time: .standard))")
         }
-        #if TASKS
-          Button("Commands",systemImage:"command"){w.present(.commands)}.keyboardShortcut("k")
-          ForEach(ReviewView.allCases) { mode in Button(mode.rawValue) { w.review = mode } }
-          Button("Apple Calendar", systemImage: "calendar") { showCalendar = true }
-        #endif
-        #if JOURNAL
-          Button("Review and statistics", systemImage: "chart.bar") { w.reviewing = true }
-        #endif
         Divider()
-        LibraryActions(library: w)
-        Button("Settings", systemImage: "gearshape") { w.preferences = true }
+        HaruActionGroup("Library tools") { LibraryActions(library: w) }
+        HaruButton("Settings", systemImage: "gearshape") { w.preferences = true }
         #if JOURNAL
           if !Calendar.current.isDateInToday(w.displayedDay) && w.scope != .trash {
-            Button("New entry today", systemImage: "square.and.pencil") {
+            HaruButton("New entry today", systemImage: "square.and.pencil") {
               w.create(today: true)
               if let id = w.selected { path = [id] }
             }
           }
           if Privacy.shared.enabled {
-            Button("Lock Journal", systemImage: "lock") { Privacy.shared.lock() }
+            HaruButton("Lock Journal", systemImage: "lock") { Privacy.shared.lock() }
           }
         #endif
       } label: {
         Image(systemName: session.busy ? "icloud.and.arrow.down" : "ellipsis.circle")
       }.accessibilityLabel("More actions")
-      #if !TASKS
+      .haruTooltip(String(localized: "More actions"))
+      #if NOTES
+        NoteViewMenu(w: w)
+      #endif
+      #if TASKS
+        if !w.selecting {
+          HaruButton(verbatim: w.scope == .habits ? String(localized: "New habit") : String(localized: "New task"), systemImage: "plus") {
+            w.openComposer()
+          }.keyboardShortcut("n")
+        }
+      #else
         if w.scope == .all && !w.selecting {
-          Button("New " + w.kind.singular, systemImage: "square.and.pencil") {
+          HaruButton(verbatim: "New " + w.kind.singular, systemImage: "square.and.pencil") {
             w.query = ""
-            w.create()
+            #if JOURNAL
+              w.create(today: w.history)
+            #else
+              w.create()
+            #endif
             if let id = w.selected { path = [id] }
           }.keyboardShortcut("n")
         }
       #endif
     }
   }
-  var body: some View {
-    NavigationStack(path: $path) {
-      itemList
-        .onChange(of: w.selecting) { extending = false }
-        .onChange(of: path) {
-          w.selected = path.last
-          w.showingDetail = !path.isEmpty
-        }
-        .onChange(of: searching) { w.searchActive = searching }
-        #if JOURNAL
-          .onChange(of: w.day) {
-            if path.isEmpty && !w.history, let id = w.selected, w.item(id)?.revision == 0 {
-              path = [id]
-            }
+  #if JOURNAL
+    private var journalTab: Destination {
+      if w.scope == .trash { return .collection }
+      switch w.viewMode {
+      case .timeline: return .collection
+      case .calendar: return .calendar
+      case .media: return .media
+      case .maps: return .maps
+      }
+    }
+  #endif
+  private var activeList: Destination {
+    #if TASKS
+      if w.scope == .upcoming && w.group.isEmpty { return .upcoming }
+    #endif
+    return .collection
+  }
+  private var navigation: Binding<Destination> {
+    Binding(
+      get: { tab },
+      set: { next in
+        #if TASKS
+          if next != tab { w.selectedHabitID = nil }
+          if next == .upcoming && activeList != .upcoming {
+            previousScope = w.scope
+            previousProject = w.group
+            previousFilter = w.filter
+            previousNamedView = w.namedView
+            path = []
+            w.browse(.upcoming)
+          } else if next == .collection && activeList == .upcoming {
+            path = []
+            w.browse(previousScope == .upcoming ? .today : previousScope, group: previousProject,
+                     named: previousNamedView, criteria: previousFilter)
+          }
+        #elseif JOURNAL
+          switch next {
+          case .collection: if w.scope != .trash { w.chooseMode(.timeline) }
+          case .calendar: w.chooseMode(.calendar)
+          case .media: w.chooseMode(.media)
+          case .maps: w.chooseMode(.maps)
+          default: break
           }
         #endif
-        .scrollContentBackground(.hidden).background(Paper().ignoresSafeArea())
-        .listStyle(.plain).scrollDismissesKeyboard(.interactively)
-        .searchable(text: $w.searchText, isPresented: $searching, prompt: "Search " + w.kind.rawValue)
-        .refreshable { await session.sync() }
-        .navigationTitle(
-          headingVisible && !searching && !w.selecting && w.query.isEmpty ? "" : title
-        )
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: UUID.self) { id in
-          PhoneDetail(w: w, id: id) { path = [$0] }.id(id)
-        }
-        .toolbar { libraryToolbar }
+        tab = next
+      })
+  }
+
+  #if TASKS
+    private func habitDestination(calendar: Bool) -> Binding<String?> {
+      Binding(
+        get: { (tab == .calendar) == calendar ? w.selectedHabitID : nil },
+        set: { if (tab == .calendar) == calendar { w.selectedHabitID = $0 } }
+      )
+    }
+  #endif
+
+  private var collection: some View {
+    NavigationStack(path: $path) {
+      Group {
         #if TASKS
-          .onKeyPress(keys: ["n"]) { key in
-            guard key.modifiers == .command else { return .ignored }
-            w.create()
-            capturing = true
-            return .handled
-          }
-          .onChange(of: w.captureRequest) { capturing = true }
-          .onChange(of: w.notificationTarget, initial: true) {
-            if let id = w.notificationTarget {
-              path = [id]
-              w.notificationTarget = nil
+          if w.scope == .habits {
+            VStack {
+              HabitWeekControls(anchor: $habitAnchor, count: 3)
+              HabitTracker(w: w, anchor: $habitAnchor, count: 3)
             }
-          }
-          .sheet(item: $w.repeatProject) { group in RepeatEditor(w: w, group: group) }
-          .onKeyPress(phases:[.down,.repeat]){key in
-            guard path.isEmpty,!searching,!capturing else{return .ignored}
-            return w.handleKey(key)
-          }
-          .taskPanels(w)
-          .sheet(item: $w.review) { mode in TaskReview(w: w, mode: mode) }
-          .sheet(isPresented: $showCalendar) {
-            NavigationStack {
-              CalendarPanel(w: w, calendar: calendar).padding().toolbar {
-                Button("Done") { showCalendar = false }
+          } else if w.layout == .overview, let project = w.currentProject, !w.selecting && w.scope != .trash {
+            VStack(alignment: .leading, spacing: 12) {
+              TaskLayoutPicker(w: w)
+              ProjectOverviewCanvas(w: w, project: project)
+                .id(project.id)
+            }.padding(.horizontal)
+          } else if !w.isHistory && w.scope != .trash && [.list, .board, .matrix].contains(w.layout) {
+            TaskLayouts(w: w, layout: w.selecting ? .list : w.layout, list: { itemList },
+                        navigate: { path = [$0.id] })
+              .id(w.viewKey)
+          } else if let mode = w.layout.reviewMode, (!w.selecting || mode == .timeline) && w.scope != .trash && !w.isHistory {
+            VStack(alignment: .leading, spacing: 12) {
+              HStack { TaskLayoutPicker(w: w); if mode == .timeline { ScheduleDisplay(w: w) } }
+              TaskReview(
+                w: w,
+                mode: mode,
+                embeddedOpen: { path = [$0.id] }
+              ).id(w.viewKey + "." + w.layout.rawValue)
+            }.padding(.horizontal)
+          } else {
+            VStack(spacing: 0) {
+              if w.isHistory {
+                HStack(spacing: 8) {
+                  HaruSegmentedControl(
+                    segments: [
+                      .init(Scope.done, title: "Completed"),
+                      .init(Scope.canceled, title: "Canceled"),
+                      .init(Scope.habitHistory, title: "Habits"),
+                      .init(Scope.sessionHistory, title: "Sessions"),
+                    ],
+                    selection: Binding(
+                      get: { w.scope },
+                      set: { w.browse($0) }
+                    ),
+                    expand: true
+                  )
+                  .accessibilityElement(children: .contain)
+                  .accessibilityLabel("History")
+                  Button {
+                    w.show(.review)
+                  } label: {
+                    Image(systemName: "chart.bar.doc.horizontal")
+                      .font(.system(size: 14, weight: .medium))
+                      .foregroundStyle(.secondary)
+                      .frame(width: 32, height: 32)
+                      .background(HaruColors.primaryTone(opacity: 0.06), in: RoundedRectangle(cornerRadius: 8))
+                  }
+                  .buttonStyle(.plain)
+                  .accessibilityLabel("Weekly review")
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+              }
+              if w.scope == .habitHistory {
+                HabitHistory(w: w)
+              } else if w.scope == .sessionHistory {
+                SessionHistory(w: w)
+              } else {
+                itemList
               }
             }
           }
-          .confirmationDialog("Add these tasks?", isPresented: $w.proposing) {
-            Button("Add \(w.proposed.count) tasks") { w.captureRows(w.proposed) }
-            Button("Create one task") { w.captureRows([w.capture]) }
+        #else
+          itemList
+        #endif
+      }
+      .onChange(of: w.selecting) { extending = false }
+      .onChange(of: path) {
+        w.selected = path.last
+        w.showingDetail = !path.isEmpty
+        #if JOURNAL
+          if path.isEmpty && !w.history && w.scope == .all {
+            w.history = true
+            w.focusBody = nil
           }
         #endif
+      }
+      #if JOURNAL
+        .onChange(of: w.day) {
+          if path.isEmpty && !w.history, let id = w.selected, w.item(id)?.revision == 0 {
+            path = [id]
+          }
+        }
+      #endif
+      .scrollContentBackground(.hidden).background(Paper().ignoresSafeArea())
+      .listStyle(.plain).scrollDismissesKeyboard(.interactively)
+      .refreshable { await session.sync() }
+      .navigationTitle(
+        showsInlineHeading ? "" : title
+      )
+      .navigationBarTitleDisplayMode(.inline)
+      #if TASKS
+      .navigationDestination(item: habitDestination(calendar: false)) { id in
+        if let habit = w.selectedHabit { HabitPhonePage(w: w, record: habit).id(id) }
+      }
+      #endif
+      .navigationDestination(for: UUID.self) { id in
+        PhoneDetail(w: w, id: id) { path = [$0] }.id(id)
+      }
+      .safeAreaInset(edge: .bottom) {
+        VStack(spacing: 8) {
+          #if TASKS
+            if w.scope != .trash {
+              BatchBar(w: w)
+                .animation(.snappy(duration: 0.22), value: w.selecting)
+            }
+          #else
+            if w.scope != .trash {
+              SuiteFloatingSelectionBar(library: w, rows: w.visible)
+                .animation(.snappy(duration: 0.22), value: w.selecting)
+            }
+          #endif
+        }
+      }
+      .toolbar { libraryToolbar }
     }
+  }
+
+  private var directory: some View {
+    NavigationStack {
+      List {
+        filters
+        #if TASKS
+          Section {
+            destination(String(localized: "History"), icon: "book.closed", selected: w.isHistory) {
+              w.browse(.done)
+            }
+            destination(String(localized: "Trash"), icon: "trash", selected: w.scope == .trash) {
+              w.browse(.trash)
+            }
+          }
+        #endif
+        #if !JOURNAL
+          Section("Tab bar") {
+            LabeledContent("Extra tab") {
+              HaruSelect(
+                label: "Extra tab", selection: favorite, options: extraTabOptions,
+                searchable: extraTabOptions.count > 10
+              ) { favorite = $0 }
+            }
+          }
+        #endif
+        Section("Library") {
+          if w.kind != .journal {
+            HaruButton("Attachments", systemImage: "paperclip") { w.filesVisible = true }
+          }
+          #if !NOTES
+            HaruButton(verbatim:
+              "Manage " + w.kind.primary.label.lowercased() + "s", systemImage: "folder.badge.plus"
+            ) { w.managing = w.kind.primary }
+          #endif
+          HaruButton(verbatim: w.kind.tagPluralTitle, systemImage: "number") { w.managing = .tag }
+          HaruButton("Templates", systemImage: "doc.on.doc") { w.managing = .template }
+        }
+        Section {
+          HaruButton("Import and export", systemImage: "arrow.up.arrow.down") { w.transferring = true }
+          #if TASKS
+            HaruButton("Import TickTick", systemImage: "tray.and.arrow.down") { w.show(.migrate) }
+          #endif
+          HaruButton("Settings", systemImage: "gearshape") { w.preferences = true }
+        }
+      }.navigationTitle(w.kind == .tasks ? "Browse" : w.kind == .notes ? "Library" : "Journals")
+    }
+  }
+
+  private var extraTabOptions: [HaruSelectionOption<String>] {
+    var options = [HaruSelectionOption(id: "", title: "None")]
+    #if TASKS
+      options.append(.init(id: "Focus", title: "Focus"))
+      options.append(.init(id: "Matrix", title: "Matrix"))
+    #elseif NOTES
+      options.append(.init(id: "Pinned", title: "Pinned"))
+    #endif
+    return options + w.catalog.groups(w.kind.primary).map {
+      .init(id: $0.id, title: w.catalog.label($0.id))
+    }
+  }
+
+  private var favoriteGroup: CollectionRecord? {
+    w.catalog.groups(w.kind.primary).first { $0.id == favorite }
+  }
+  private var extraLabel: String { favoriteGroup?.name ?? favorite }
+
+  @ViewBuilder private var extraTab: some View {
+    #if TASKS
+      if favorite == "Focus" {
+        NavigationStack { FocusSessions(w: w).navigationTitle("Focus") }
+      } else if favorite == "Matrix" {
+        NavigationStack {
+          PriorityMatrix(
+            w: w,
+            open: {
+              path = [$0.id]
+              tab = activeList
+            }
+          )
+          .padding(.horizontal).navigationTitle("Matrix · " + title)
+        }
+      } else {
+        shortcuts
+      }
+    #else
+      shortcuts
+    #endif
+  }
+  private var shortcuts: some View {
+    NavigationStack {
+      List(shortcutItems) { row in
+        Button {
+          #if NOTES
+            w.reveal(row)
+          #elseif JOURNAL
+            w.journalID = row.collectionID
+            w.jump(row.date)
+          #else
+            w.jump(row)
+          #endif
+          path = [row.id]
+          tab = activeList
+        } label: {
+          #if JOURNAL
+            EntryPreview(w: w, entry: row)
+          #else
+            CompactItem(w: w, row: row)
+          #endif
+        }
+        .haruTooltip(row.name).buttonStyle(.plain)
+      }.listStyle(.plain).navigationTitle(extraLabel)
+        .overlay {
+          if shortcutItems.isEmpty { ContentUnavailableView("No items", systemImage: "star") }
+        }
+    }
+  }
+  private var shortcutItems: [Row] {
+    let id = favoriteGroup?.id
+    return w.items.filter { row in
+      guard !row.trashed else { return false }
+      #if TASKS
+        return row.collectionID == id && row.canceled == nil && row.completed == nil
+      #elseif JOURNAL
+        return id == nil ? false : row.collectionID == id
+      #else
+        return id == nil ? row.pinned : row.collectionID == id
+      #endif
+    }.sorted { $0.modified > $1.modified }
+  }
+
+  var body: some View {
+    TabView(selection: navigation) {
+      #if TASKS
+        ZStack { if tab != .upcoming { collection } }
+          .tabItem {
+            Label(
+              w.scope == .today || w.scope == .upcoming ? "Today" : "Tasks",
+              systemImage: "checkmark.circle")
+          }.tag(Destination.collection)
+        ZStack { if tab == .upcoming { collection } }
+          .tabItem { Label("Upcoming", systemImage: "calendar.badge.clock") }.tag(
+            Destination.upcoming)
+        NavigationStack {
+          CalendarPanel(w: w, calendar: calendar)
+            .navigationDestination(item: habitDestination(calendar: true)) { id in
+              if let habit = w.selectedHabit { HabitPhonePage(w: w, record: habit).id(id) }
+            }
+        }
+          .tabItem { Label("Calendar", systemImage: "calendar") }.tag(Destination.calendar)
+        directory.tabItem { Label("Browse", systemImage: "square.grid.2x2") }.tag(
+          Destination.directory)
+      #elseif NOTES
+        directory.tabItem { Label("Library", systemImage: "books.vertical") }.tag(
+          Destination.directory)
+        collection.tabItem { Label("Notes", systemImage: "note.text") }.tag(Destination.collection)
+      #else
+        collection.tabItem { Label("Timeline", systemImage: "list.bullet.rectangle") }.tag(Destination.collection)
+        NavigationStack(path: $calendarPath) {
+          JournalCalendar(
+            w: w,
+            open: { entry in
+              w.selectEntry(entry)
+              calendarPath = [entry.id]
+            },
+            write: { date in
+              w.create(on: date)
+              if let id = w.selected { calendarPath = [id] }
+            }
+          )
+          .navigationTitle("Calendar")
+          .navigationDestination(for: UUID.self) { id in
+            PhoneDetail(w: w, id: id) { calendarPath.append($0) }
+          }
+        }.tabItem { Label("Calendar", systemImage: "calendar") }.tag(Destination.calendar)
+        NavigationStack(path: $mediaPath) {
+          JournalMedia(w: w) { entry in
+            w.selectEntry(entry)
+            mediaPath = [entry.id]
+          }
+          .navigationTitle("Media")
+          .navigationDestination(for: UUID.self) { id in
+            PhoneDetail(w: w, id: id) { mediaPath.append($0) }
+          }
+        }.tabItem { Label("Media", systemImage: "photo.on.rectangle") }.tag(Destination.media)
+        NavigationStack(path: $mapsPath) {
+          JournalMaps(w: w) { entry in
+            w.selectEntry(entry)
+            mapsPath = [entry.id]
+          }
+          .navigationTitle("Maps")
+          .navigationDestination(for: UUID.self) { id in
+            PhoneDetail(w: w, id: id) { mapsPath.append($0) }
+          }
+        }.tabItem { Label("Maps", systemImage: "map") }.tag(Destination.maps)
+        directory.tabItem { Label("Journals", systemImage: "books.vertical") }.tag(
+          Destination.directory)
+      #endif
+      if !favorite.isEmpty
+        && (favoriteGroup != nil || ["Matrix", "Focus", "Pinned", "Favorites"].contains(favorite))
+      {
+        extraTab.tabItem { Label(extraLabel, systemImage: "star") }.tag(Destination.shortcut)
+      }
+    }
+    .onChange(of: path) { if !path.isEmpty { tab = activeList } }
+    .paletteHost(
+      mode: $w.paletteMode,
+      commandProvider: {
+        #if NOTES
+          NotesCommandProvider(w: w) { id in
+            tab = .collection
+            path = [id]
+          }
+        #elseif TASKS
+          TasksCommandProvider(
+            w: w,
+            onOpenTask: { id in
+              tab = activeList
+              path = [id]
+            },
+            onFocusCapture: {
+              w.openComposer()
+            }
+          )
+        #else
+          JournalCommandProvider(
+            w: w,
+            onOpenEntry: { id in
+              tab = .collection
+              path = [id]
+            },
+            onSelectMode: { mode in
+              switch mode {
+              case .timeline: tab = .collection
+              case .calendar: tab = .calendar
+              case .media: tab = .media
+              case .maps: tab = .maps
+              }
+            }
+          )
+        #endif
+      },
+      searchProvider: {
+        #if NOTES
+          NotesSearchProvider(w: w) { id in
+            tab = .collection
+            path = [id]
+          }
+        #elseif TASKS
+          TasksSearchProvider(w: w) { id in
+            tab = activeList
+            path = [id]
+          }
+        #else
+          JournalSearchProvider(
+            w: w,
+            onOpenEntry: { id in
+              tab = .collection
+              path = [id]
+            },
+            onSelectMode: { mode in
+              switch mode {
+              case .timeline: tab = .collection
+              case .calendar: tab = .calendar
+              case .media: tab = .media
+              case .maps: tab = .maps
+              }
+            }
+          )
+        #endif
+      }
+    )
+    #if NOTES
+      .sheet(item: $w.openBoardTarget) { NoteBoard(w: w, id: $0.id).haruTooltipHost() }
+      .sheet(
+        isPresented: Binding(
+          get: { w.openGraphTarget != nil },
+          set: { if !$0 { w.openGraphTarget = nil } }
+        )
+      ) {
+        if let target = w.openGraphTarget {
+          GraphSheet(w: w, focus: target, projection: .backlinks).haruTooltipHost()
+        }
+      }
+    #endif
+
+    #if TASKS
+      .taskComposerHost(w)
+      .onKeyPress(keys: ["n"]) { key in
+        guard key.modifiers == .command else { return .ignored }
+        w.openComposer()
+        return .handled
+      }
+      .onChange(of: w.notificationTarget, initial: true) {
+        if let id = w.notificationTarget {
+          path = [id]
+          w.notificationTarget = nil
+        }
+      }
+      .sheet(item: $w.repeatProject) { group in RepeatEditor(w: w, group: group).haruTooltipHost() }
+      .onKeyPress(phases: [.down, .repeat]) { key in
+        guard path.isEmpty, w.paletteMode == nil, !w.composer.isPresented else { return .ignored }
+        return w.handleKey(key)
+      }
+      .taskPanels(w)
+      .sheet(item: $w.review) { mode in TaskReview(w: w, mode: mode).haruTooltipHost() }
+    #endif
     .transaction { if reduceMotion { $0.disablesAnimations = true } }
     .onChange(of: w.visitNumber) {
-      path = w.returningToList ? [] : (w.selected.map { [$0] } ?? [])
-      searching = path.isEmpty && w.searchActive
+      let restored = w.returningToList ? [] : (w.selected.map { [$0] } ?? [])
+      #if JOURNAL
+        tab = journalTab
+        switch tab {
+        case .calendar: calendarPath = restored
+        case .media: mediaPath = restored
+        case .maps: mapsPath = restored
+        default: path = restored
+        }
+      #else
+        tab = activeList
+        path = restored
+      #endif
     }
+    .modifier(LibraryPlaces(w: w))
     .dailyBackups(w)
-    .sheet(item: $w.editingSearch) { record in SearchFilters(library: w, record: record) }
+    .sheet(item: $w.editingSearch) { record in SearchFilters(library: w, record: record).haruTooltipHost() }
     #if JOURNAL
       .onAppear {
         guard !resumed, path.isEmpty, w.ready else { return }
         resumed = true
-        w.resumeDay()
-        if let id = w.selected { path = [id] }
+        tab = journalTab
+        w.history = true
+        w.focusBody = nil
+        w.selected = nil
       }
       .onChange(of: w.query) { old, new in
         if old.isEmpty && !new.isEmpty {
@@ -495,41 +1076,60 @@ struct PhoneHome: View {
           searchedFromDay = false
         }
       }
-      .sheet(isPresented: $w.reviewing) { JournalReview(w: w) }
+      .onChange(of: calendarPath) { if tab == .calendar { w.showingDetail = !calendarPath.isEmpty } }
+      .onChange(of: mediaPath) { if tab == .media { w.showingDetail = !mediaPath.isEmpty } }
+      .onChange(of: mapsPath) { if tab == .maps { w.showingDetail = !mapsPath.isEmpty } }
       .onChange(of: w.reviewTarget) {
         if let id = w.reviewTarget {
-          path = [id]
+          switch tab {
+          case .calendar: calendarPath = [id]
+          case .media: mediaPath = [id]
+          case .maps: mapsPath = [id]
+          default: path = [id]
+          }
           w.reviewTarget = nil
         }
       }
     #endif
     .captureShortcuts(w)
     #if TASKS
-      .onAppear { WatchCompanion.shared.start(w) }
+      .onAppear {
+        if !resumed && w.scope == .all && w.group.isEmpty && w.selected == nil
+          && !w.filter.hasCriteria && w.namedView == nil
+        {
+          w.browse(.today)
+        }
+        resumed = true
+        WatchCompanion.shared.start(w)
+      }
     #endif
     .sheet(isPresented: $w.exchanging) {
-      CaptureComposer(w: w) { row in path = [row.id] }
+      CaptureComposer(w: w) { row in path = [row.id] }.haruTooltipHost()
     }
     .sheet(isPresented: $w.preferences) {
       NavigationStack {
         LibrarySettings(library: w) {
-          Button("Sync now") { Task { await session.sync() } }.disabled(session.busy)
-          if let last = session.lastSync { Text("Last synced " + last.formatted()) }
-          if let problem = session.problem { Text(problem).foregroundStyle(.red) }
-        }.navigationTitle("Settings").toolbar { Button("Done") { w.preferences = false } }
-      }
+          #if targetEnvironment(simulator)
+            Text("iCloud sync is unavailable in the simulator.")
+          #else
+            SyncStatusRow(busy: session.busy, lastSync: session.lastSync, problem: session.problem) {
+              Task { await session.sync() }
+            }.disabled(!w.ready)
+          #endif
+        }.navigationTitle("Settings").toolbar { HaruButton("Done") { w.preferences = false } }
+      }.haruTooltipHost()
     }
     .sheet(isPresented: $w.transferring) {
       TextExchange(
-        w: w, 
+        w: w,
         rows: w.visible.filter { !$0.trashed && (!w.selecting || w.selection.contains($0.id)) }
-      ) { row in path = [row.id] }
+      ) { row in path = [row.id] }.haruTooltipHost()
     }
     .sheet(isPresented: $w.filesVisible) {
-      AttachmentBrowser(library: w) { row in path = [row.id] }
+      AttachmentBrowser(library: w) { row in path = [row.id] }.haruTooltipHost()
     }
     .sheet(item: $w.managing) { kind in
-      CollectionEditor(kind: kind, catalog: w.catalog, error: w.error, save: w.saveGroup)
+      CollectionEditor(domain: w.kind, kind: kind, catalog: w.catalog, error: w.error, save: w.saveGroup).haruTooltipHost()
     }
     #if NOTES
       .onChange(of: w.selected) {
@@ -542,138 +1142,464 @@ struct PhoneHome: View {
         }
       }
     #elseif TASKS
+      .onChange(of: w.graphFocus) {
+        if w.graphFocus != nil { path = [] }
+      }
       .onChange(of: w.selected) {
         if let id = w.selected, !w.returningToList, id != path.last {
-          showCalendar = false
+          tab = activeList
           path = [id]
         }
       }
     #endif
     .onOpenURL { url in
       resumed = true
-      if url.host == "capture", url.scheme == w.kind.scheme { w.exchanging = true; return }
-      w.receive(url)
-      if let id = w.selected, id != path.last { path.append(id) }
-    }
-    #if TASKS
-      .safeAreaInset(edge: .bottom) {
-        if let previous = w.lastToggle, w.actionName == "toggle", !w.redoing {
-          HStack {
-            Text(previous.name).lineLimit(1)
-            Spacer()
-            Button("Undo") { w.undoToggle() }
-            Button("Dismiss", systemImage: "xmark") { w.lastToggle = nil }.labelStyle(.iconOnly)
-          }.padding().background(.regularMaterial)
-        }
+      if url.host == "capture", url.scheme == w.kind.scheme {
+        w.exchanging = true
+        return
       }
-    #endif
-    .safeAreaInset(edge: .top) {
-      if let message = w.error ?? session.problem {
-        HStack {
-          Text(message).font(.footnote)
-          Spacer()
-          Button("Retry") {
-            w.retry()
-            Task { await session.sync() }
+      #if TASKS
+        if url.host == "habits", url.scheme == w.kind.scheme { tab = .collection; path = [] }
+      #endif
+      w.receive(url)
+      #if JOURNAL
+        if let id = w.selected {
+          tab = .collection
+          switch tab {
+          case .calendar: calendarPath = [id]
+          case .media: mediaPath = [id]
+          case .maps: mapsPath = [id]
+          default: path = [id]
           }
+          w.reviewTarget = nil
         }
-        .padding().background(.regularMaterial)
+      #else
+        if let id = w.selected, id != path.last { path.append(id) }
+      #endif
+    }
+    .environment(w.feedback)
+    .haruFeedbackHost(w.feedback, bottomOffset: w.selecting ? 64 : 8)
+    .onAppear {
+      w.feedback.onErrorDismissed = { [weak library = w, weak phoneSession = session] in
+        library?.error = nil
+        phoneSession?.problem = nil
+      }
+    }
+    .onChange(of: session.problem) { _, problem in
+      if let problem, !problem.isEmpty {
+        w.feedback.post(
+          .rawSystemError(problem) { [weak library = w, weak phoneSession = session] in
+            library?.retry()
+            Task { await phoneSession?.sync() }
+          })
+      } else if w.error == nil {
+        w.feedback.clearError()
       }
     }
   }
-  #if TASKS
-    func add() {
-      let title = w.capture.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !title.isEmpty { w.create(title) }
-    }
-  #endif
   var title: String {
     #if TASKS
+      if w.isHistory { return String(localized: "History") }
+      if let project = w.currentProject { return project.name }
       return w.group.isEmpty
-        ? (w.scope == .all ? "Tasks" : w.scope.rawValue) : w.catalog.label(w.group)
+        ? (w.scope == .all ? String(localized: "Tasks") : w.scope.label) : w.catalog.label(w.group)
     #elseif NOTES
       return w.group.isEmpty
-        ? (w.scope == .all ? "Notes" : w.scope == .trash ? "Trash" : "Archive")
+        ? (w.scope == .trash ? String(localized: "Trash") : String(localized: "Notes"))
         : w.catalog.label(w.group)
     #else
-      if w.scope == .trash { return "Trash" }
+      if w.scope == .trash { return String(localized: "Recently Deleted") }
       if let id = w.journalID { return w.catalog.label(id) }
-      if w.history && w.favoritesOnly { return "Favorites" }
-      return w.history ? "Entries" : "Journal"
+      return String(localized: "Timeline")
     #endif
   }
+  private var canClearFilters: Bool {
+    #if TASKS
+      w.hasActiveFilter
+    #else
+      w.filter != SearchFilter()
+    #endif
+  }
+
   var emptyTitle: String {
     #if NOTES
       return w.emptyTitle
     #else
-      if w.filter != SearchFilter() { return "No matches" }
-      if w.scope == .trash { return "Trash is empty" }
+      #if !TASKS
+        if w.filter != SearchFilter() { return "No matches" }
+      #endif
+      if w.scope == .trash { return "Recently Deleted is empty" }
       #if TASKS
         return w.emptyTitle
       #else
-        return w.history && w.favoritesOnly ? "No favorite entries" : "No entries"
+        return "No entries"
       #endif
     #endif
   }
   var symbol: String {
     w.kind == .tasks ? "checkmark.circle" : w.kind == .notes ? "note.text" : "book"
   }
-  private func destination(_ name: String, selected: Bool, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      if selected { Label(name, systemImage: "checkmark") } else { Text(name) }
-    }.accessibilityAddTraits(selected ? .isSelected : [])
+
+  private func destination(
+    _ name: String, icon: String, selected: Bool, action: @escaping () -> Void
+  ) -> some View {
+    PhoneBrowseRow(title: name, icon: icon, tint: w.kind.tint, selected: selected) {
+      path = []
+      action()
+      #if JOURNAL
+        calendarPath = []
+        mediaPath = []
+        mapsPath = []
+        tab = journalTab
+      #else
+        tab = activeList
+      #endif
+    }
+    .alignmentGuide(.listRowSeparatorLeading) { _ in 36 }
   }
+  #if TASKS
+    private func destinationIcon(_ scope: Scope) -> String {
+      switch scope {
+      case .habits, .habitHistory: "repeat.circle"
+      case .sessionHistory: "timer"
+      case .all: "square.stack"
+      case .inbox: "tray"
+      case .today: "sun.max"
+      case .upcoming: "calendar"
+      case .canceled: "xmark.circle"
+      case .done: "checkmark.circle"
+      case .trash: "trash"
+      }
+    }
+  #endif
 
   #if JOURNAL
-    private func entries(in journal: String? = nil, favorites: Bool = false, trash: Bool = false) {
-      w.history = true
-      w.journalID = journal
-      w.favoritesOnly = favorites
-      w.onThisDay = false
-      w.browse(trash ? .trash : .all)
+    private func entries(in journal: String? = nil, trash: Bool = false) {
+      if trash {
+        w.history = true
+        w.journalID = nil
+        w.browse(.trash)
+      } else {
+        w.selectJournal(journal)
+      }
     }
   #endif
 
   @ViewBuilder var filters: some View {
-    #if TASKS
-      ForEach(Scope.allCases, id: \.rawValue) { scope in
-        destination(scope.rawValue, selected: w.group.isEmpty && w.area == nil && w.scope == scope) {
-          w.browse(scope)
+    Section(w.kind.rawValue) {
+      #if TASKS
+        ForEach(
+          [Scope.inbox, .today, .upcoming, .all, .habits], id: \.rawValue
+        ) { scope in
+          destination(
+            scope.label, icon: destinationIcon(scope),
+            selected: w.namedView == nil && w.group.isEmpty && w.scope == scope
+          ) {
+            w.browse(scope)
+          }
         }
-      }
-    #elseif NOTES
-      destination("All Notes", selected: w.scope == .all && w.group.isEmpty) { w.browse() }
-      destination("Archive", selected: w.scope == .archive) { w.browse(.archive) }
-      destination("Trash", selected: w.scope == .trash) { w.browse(.trash) }
-    #else
-      let allJournals = w.scope == .all && w.journalID == nil
-      destination("Today", selected: allJournals && !w.history && Calendar.current.isDateInToday(w.day)) {
-        w.journalID = nil
-        w.favoritesOnly = false
-        w.onThisDay = false
-        w.jump(Date())
-      }
-      destination("All Entries", selected: allJournals && w.history && !w.favoritesOnly && !w.onThisDay) {
-        entries()
-      }
-      destination("Favorites", selected: allJournals && w.history && w.favoritesOnly) {
-        entries(favorites: true)
-      }
-      destination("Trash", selected: w.scope == .trash) { entries(trash: true) }
-    #endif
-    Divider()
-    ForEach(w.catalog.groups(w.kind.primary)) { group in
-      #if JOURNAL
-        destination(w.catalog.label(group.id), selected: w.journalID == group.id && w.scope == .all) {
-          entries(in: group.id)
+      #elseif NOTES
+        destination(
+          String(localized: "All Notes"), icon: "note.text",
+          selected: w.scope == .all && w.group.isEmpty && w.filter == SearchFilter()
+        ) {
+          w.browse()
         }
+        destination("Pinned", icon: "pin", selected: w.namedView == "pinned") {
+          w.openNamedView("pinned", criteria: SearchFilter(starred: true))
+        }
+        destination(String(localized: "Trash"), icon: "trash", selected: w.scope == .trash) { w.browse(.trash) }
       #else
-        destination(w.catalog.label(group.id), selected: w.group == group.id) {
-          w.browse(.all, group: group.id)
+        let allJournals = w.scope == .all && w.journalID == nil && w.namedView == nil
+        destination(
+          "All Journals", icon: "books.vertical",
+          selected: allJournals
+        ) {
+          entries()
         }
       #endif
     }
+    #if !TASKS
+      let saved = w.catalog.groups(.search)
+      if !saved.isEmpty {
+        Section("Saved views") {
+          ForEach(saved) { record in
+            destination(record.name, icon: "star", selected: w.namedView == "search." + record.id) {
+              guard let f = record.filter else { return }
+              w.openNamedView("search." + record.id, criteria: f)
+            }
+          }
+        }
+      }
+      let tags = w.catalog.groups(.tag)
+      if !tags.isEmpty {
+        Section("Tags") {
+          ForEach(tags) { tag in
+            destination(tag.name, icon: "number", selected: w.namedView == "tag." + tag.id) {
+              w.openNamedView("tag." + tag.id, criteria: SearchFilter(tag: tag.id))
+            }
+          }
+        }
+      }
+    #endif
+    #if NOTES
+      let groups = w.folderRecords
+      Section {
+        if creatingFolder {
+          HStack(spacing: 10) {
+            Image(systemName: "folder").foregroundStyle(.tint)
+            TextField("Folder name", text: $newFolderName)
+              .focused($newFolderFocused)
+              .submitLabel(.done)
+              .onSubmit {
+                let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                creatingFolder = false
+                newFolderName = ""
+                if !trimmed.isEmpty, let created = w.createFolder(named: trimmed) {
+                  path = []
+                  w.tagFilter = nil
+                  w.browse(.all, group: created.id)
+                  tab = activeList
+                }
+              }
+            HaruButton("Cancel", systemImage: "xmark.circle.fill") {
+              creatingFolder = false
+              newFolderName = ""
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+          }
+        }
+        ForEach(groups) { group in
+          if renamingFolderID == group.id {
+            HStack(spacing: 10) {
+              Image(systemName: "folder").foregroundStyle(.tint)
+              TextField("Folder name", text: $renameFolderText)
+                .focused($renameFolderFocused)
+                .submitLabel(.done)
+                .onSubmit {
+                  let trimmed = renameFolderText.trimmingCharacters(in: .whitespacesAndNewlines)
+                  renamingFolderID = nil
+                  renameFolderText = ""
+                  if !trimmed.isEmpty { _ = w.renameFolder(group, to: trimmed) }
+                }
+              HaruButton("Cancel", systemImage: "xmark.circle.fill") {
+                renamingFolderID = nil
+                renameFolderText = ""
+              }
+              .labelStyle(.iconOnly)
+              .buttonStyle(.plain)
+              .foregroundStyle(.secondary)
+            }
+          } else {
+            destination(w.catalog.label(group.id), icon: "folder", selected: w.group == group.id) {
+              w.browse(.all, group: group.id)
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+              Button("Delete", systemImage: "trash", role: .destructive) {
+                deletingFolder = group
+              }
+              Button("Rename", systemImage: "pencil") {
+                creatingFolder = false
+                renameFolderText = group.name
+                renamingFolderID = group.id
+                DispatchQueue.main.async { renameFolderFocused = true }
+              }
+              .tint(HaruColors.statusWaiting)
+            }
+            .haruContextMenu {
+              HaruButton("Rename", systemImage: "pencil") {
+                creatingFolder = false
+                renameFolderText = group.name
+                renamingFolderID = group.id
+                DispatchQueue.main.async { renameFolderFocused = true }
+              }
+              HaruButton("Delete Folder", systemImage: "trash", role: .destructive) {
+                deletingFolder = group
+              }
+            }
+          }
+        }
+      } header: {
+        HStack {
+          Text("Folders")
+          Spacer()
+          Button {
+            renamingFolderID = nil
+            newFolderName = ""
+            withAnimation(.snappy(duration: 0.16)) { creatingFolder = true }
+            DispatchQueue.main.async { newFolderFocused = true }
+          } label: {
+            Image(systemName: "plus")
+              .font(.callout.weight(.semibold))
+          }
+          .haruTooltip(String(localized: "New folder"))
+          .buttonStyle(.plain)
+          .accessibilityLabel("New folder")
+        }
+      }
+      .confirmationDialog(
+        "Delete “\(deletingFolder?.name ?? "Folder")”?",
+        isPresented: Binding(
+          get: { deletingFolder != nil },
+          set: { if !$0 { deletingFolder = nil } }
+        ),
+        titleVisibility: .visible
+      ) {
+        Button("Delete Folder", role: .destructive) {
+          if let folder = deletingFolder { _ = w.deleteFolder(folder) }
+          deletingFolder = nil
+        }
+        Button("Cancel", role: .cancel) { deletingFolder = nil }
+      } message: {
+        Text("Notes inside this folder will remain in All Notes.")
+      }
+    #elseif JOURNAL
+      if w.scope != .trash {
+        Section("Display options") {
+          Button("Use as Default for Journals") { w.useViewAsDefault() }
+          Button("Reset View to Default") {
+            w.resetView()
+            tab = journalTab
+          }
+        }
+      }
+      let groups = w.catalog.groups(.journal)
+      if !groups.isEmpty {
+        Section("Journals") {
+          ForEach(groups) { group in
+            destination(
+              w.catalog.label(group.id), icon: "folder",
+              selected: w.journalID == group.id && w.scope == .all
+            ) {
+              entries(in: group.id)
+            }
+          }
+        }
+      }
+    #else
+      Section {
+        if creatingProject {
+          phoneProjectField()
+        }
+        phoneListOutline
+      } header: {
+        HStack {
+          Text("Lists")
+          Spacer()
+          Button {
+            newListParentID = nil
+            showNewListSheet = true
+          } label: {
+            Image(systemName: "plus")
+              .font(.callout.weight(.semibold))
+          }
+          .haruTooltip(String(localized: "New list"))
+          .buttonStyle(.plain)
+          .accessibilityLabel("New list")
+        }
+      }
+      .sheet(isPresented: $showNewListSheet) {
+        NewListSheet(w: w, initialParentID: newListParentID) { created in
+          path = []
+          w.tagFilter = nil
+          w.browse(.all, group: created.id)
+          tab = activeList
+        }.haruTooltipHost()
+      }
+      .sheet(item: $appearanceList) { list in
+        ListAppearanceSheet(w: w, list: list).haruTooltipHost()
+      }
+      .sheet(item: $movingList) { list in
+        MoveListSheet(w: w, list: list).haruTooltipHost()
+      }
+      .sheet(item: $deletingParentList) { list in
+        ListSubtreeDispositionSheet(w: w, list: list).haruTooltipHost()
+      }
+      .sheet(item: $w.listSettingsTarget) { list in
+        ListSettingsSheet(w: w, list: list).haruTooltipHost()
+      }
+    #endif
   }
+  #if TASKS
+    private var phoneListOutline: some View {
+      ForEach(PhoneListEntry.visible(in: w)) { entry in
+        let list = entry.list
+        let editing = renameTarget == .sidebar(list.id)
+        HStack(spacing: 6) {
+          PhoneBrowseRow(
+            title: list.name, icon: list.listIconName, tint: list.listTintColor, selected: w.group == list.id,
+            expanded: entry.expanded,
+            toggle: entry.hasChildren ? {
+              withAnimation(.snappy(duration: 0.16)) { w.toggleListExpanded(list.id) }
+            } : nil,
+            editIcon: { appearanceList = list }, editing: editing
+          ) {
+            path = []
+            w.tagFilter = nil
+            w.browse(.all, group: list.id)
+            tab = activeList
+          }
+          .frame(width: editing ? 52 : nil)
+          if editing {
+            ListRenameField(w: w, list: list, target: .sidebar(list.id), selection: $renameTarget)
+          }
+        }
+        .padding(.leading, CGFloat(entry.depth) * 14)
+        .haruContextMenu {
+          ProjectActionMenu(
+            w: w,
+            group: list,
+            onNewTask: { target in
+              w.browse(.all, group: target.id)
+              w.openComposer()
+            },
+            onNewChildList: { target in
+              newListParentID = target.id
+              showNewListSheet = true
+            },
+            onRename: { renameTarget = .sidebar($0.id) },
+            onAppearance: { appearanceList = $0 },
+            onMove: { movingList = $0 },
+            onDelete: { target in
+              if !w.catalog.listChildren(of: target.id).isEmpty {
+                deletingParentList = target
+              } else {
+                _ = w.deleteProject(target)
+              }
+            }
+          )
+        }
+      }
+    }
+    private func phoneProjectField() -> some View {
+      HStack(spacing: 10) {
+        Image(systemName: "folder").foregroundStyle(.tint)
+        TextField("Project name", text: $newProjectName)
+          .focused($newProjectFocused)
+          .submitLabel(.done)
+          .onSubmit {
+            let trimmed = newProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            creatingProject = false
+            newProjectName = ""
+            if !trimmed.isEmpty, let created = w.createProject(named: trimmed) {
+              path = []
+              w.tagFilter = nil
+              w.browse(.all, group: created.id)
+              tab = activeList
+            }
+          }
+        HaruButton("Cancel", systemImage: "xmark.circle.fill") {
+          creatingProject = false
+          newProjectName = ""
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+      }
+    }
+  #endif
 }
 typealias ViewState<Value> = SwiftUI.State<Value>
 

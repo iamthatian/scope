@@ -21,11 +21,23 @@ for product in "$products[@]"; do
   fi
   app="$root/$name.app/Contents"
   mkdir -p "$app/MacOS" "$app/Resources"
-  cp "apple/PhoneConfig/$product.xcassets/HaruScene.imageset/Scene.png" "$app/Resources/HaruScene.png"
+  cp -R apple/InlineRender "$app/Resources/"
+  ./scripts/build-preview-helper.sh "$app/MacOS/HaruPreview"
+  xcrun xcstringstool compile apple/Localization/Localizable.xcstrings -o "$app/Resources"
+  phrases=Writing
+  if [[ "$product" == Tasks ]]; then phrases=Tasks; fi
+  xcrun xcstringstool compile "apple/Localization/$phrases/AppShortcuts.xcstrings" -o "$app/Resources"
+  # The ad hoc plist below has product-specific English calendar descriptions.
+  languages=()
+  for dir in "$app"/Resources/*.lproj(/); do
+    if [[ "${dir:t:r}" != en ]]; then languages+=(-l "${dir:t:r}"); fi
+  done
+  xcrun xcstringstool compile apple/Localization/Mac/InfoPlist.xcstrings "${languages[@]}" -o "$app/Resources"
   build/icon "$app/Resources/Haru.icns" "$product"
   cat > "$app/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleIdentifier</key><string>dev.ianpark.$scheme</string>
 <key>CFBundleExecutable</key><string>$name</string>
 <key>CFBundleName</key><string>Haru $product</string>
@@ -43,6 +55,7 @@ for product in "$products[@]"; do
 PLIST
   if [[ "$product" == Journal ]]; then
     plutil -insert NSCalendarsFullAccessUsageDescription -string "Show events on the day you review in Journal. Events are not saved to your entries." "$app/Info.plist"
+    plutil -insert NSLocationWhenInUseUsageDescription -string "Attach your current location to a journal entry when you choose Current Location." "$app/Info.plist"
   fi
   if [[ "$product" == Tasks ]]; then
     plutil -insert NSCalendarsFullAccessUsageDescription -string "Show your Apple Calendar events beside tasks and add time blocks you confirm." "$app/Info.plist"
@@ -50,7 +63,12 @@ PLIST
   if [[ -n "${HARU_TEST_DIR:-}" ]]; then plutil -replace CFBundleName -string "Haru $product ($suffix)" "$app/Info.plist"; plutil -replace CFBundleDisplayName -string "Haru $product ($suffix)" "$app/Info.plist"; plutil -replace HaruTestDirectory -string "$HARU_TEST_DIR" "$app/Info.plist"; fi
   ui=(apple/Packages/{HaruUI,HaruSharedUI}/*.swift)
   ui+=(apple/Packages/HaruEditor/*.swift)
-  swiftc -whole-module-optimization -num-threads 4 -D ${product:u} -module-cache-path build/modules -enable-bare-slash-regex -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I apple/Doodle -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit}/*.swift "${ui[@]}" apple/Apps/$product/*.swift target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore -lsqlite3 -o "$app/MacOS/$name"
+  # Use the same Swift optimization level as the Tasks interaction benchmark.
+  optimization=()
+  if [[ "$product" == Tasks && "${CONFIGURATION:-Release}" != Debug && "${HARU_DIAGNOSTIC:-0}" != 1 ]]; then
+    optimization=(-O)
+  fi
+  swiftc "${optimization[@]}" -whole-module-optimization -num-threads 4 -D ${product:u} -module-cache-path build/modules -enable-bare-slash-regex -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I apple/Doodle -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit}/*.swift "${ui[@]}" apple/Apps/$product/*.swift target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore -lsqlite3 -o "$app/MacOS/$name"
   codesign --force --sign - "$root/$name.app"
   codesign --verify --deep --strict "$root/$name.app"
 done

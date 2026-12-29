@@ -13,7 +13,7 @@ final class ShareController: ShareBase {
     let form = ShareForm(context: extensionContext)
     #if os(macOS)
       preferredContentSize = NSSize(width: 460, height: 330)
-      let host = NSHostingController(rootView: form)
+      let host = NSHostingController(rootView: form.haruKeyboardFocus(accent: .primary))
     #else
       let host = UIHostingController(rootView: form)
     #endif
@@ -130,8 +130,8 @@ private struct ShareForm: View {
           source = ""
         }
         text = parts.joined(separator: "\n\n")
-        if text.isEmpty && files.isEmpty { error = "Share text, a link, image, PDF or audio." }
-        if text.utf8.count > 1024 * 1024 { error = "Shorten the draft to 1 MiB." }
+        if text.isEmpty && files.isEmpty { error = String(localized: "Share text, a link, image, PDF or audio.") }
+        if text.utf8.count > 1024 * 1024 { error = String(localized: "Shorten the draft to 1 MiB.") }
       } catch { self.error = error.localizedDescription }
     }
   }

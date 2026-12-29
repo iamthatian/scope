@@ -1,31 +1,11 @@
 //! Platform-independent edits. Public offsets use UTF-16 for TextKit.
-use crate::{
-    field,
-    writing::{link, Fence},
-    Result,
-};
+use crate::{field, writing::link, Result};
 use serde_json::{json, Value};
 
 pub(crate) fn byte(text: &str, offset: usize) -> Result<usize> {
-    let mut n = 0;
-    for (i, c) in text.char_indices() {
-        if n == offset {
-            return Ok(i);
-        }
-        n += c.len_utf16();
-        if n > offset {
-            break;
-        }
-    }
-    if n == offset {
-        Ok(text.len())
-    } else {
-        Err("Invalid selection".into())
-    }
+    haru_text::byte_at_utf16(text, offset).ok_or_else(|| "Invalid selection".into())
 }
-fn size(s: &str) -> usize {
-    s.encode_utf16().count()
-}
+use haru_text::utf16_len as size;
 fn edit(s: &str, a: usize, b: usize, insert: &str, caret: usize, len: usize) -> Value {
     json!({"body":format!("{}{insert}{}",&s[..a],&s[b..]),"location":size(&s[..a])+caret,"length":len})
 }
@@ -37,16 +17,21 @@ fn cells(line: &str) -> Option<Vec<(usize, usize)>> {
     }
     let mut bars = vec![];
     let mut escaped = false;
-    let mut code = false;
+    let mut code = haru_text::markdown::code(line).peekable();
     for (i, c) in line.char_indices() {
+        while code.peek().is_some_and(|r| r.end <= i) {
+            code.next();
+        }
+        if code.peek().is_some_and(|r| r.contains(&i)) {
+            continue;
+        }
         if escaped {
             escaped = false;
             continue;
         }
         match c {
             '\\' => escaped = true,
-            '`' => code = !code,
-            '|' if !code => bars.push(i),
+            '|' => bars.push(i),
             _ => {}
         }
     }
@@ -71,7 +56,7 @@ fn table(s: &str, a: usize, cmd: &str) -> Option<Value> {
     let mut lines = vec![];
     let mut offset = 0;
     let mut current = 0;
-    let mut fence = Fence::default();
+    let mut fence = crate::markdown::fences(s);
     for line in s.split('\n') {
         if offset <= a {
             current = lines.len()
@@ -79,7 +64,11 @@ fn table(s: &str, a: usize, cmd: &str) -> Option<Value> {
         lines.push((
             offset,
             line,
-            if fence.code(line) { None } else { cells(line) },
+            if fence.next().unwrap_or(false) {
+                None
+            } else {
+                cells(line)
+            },
         ));
         offset += line.len() + 1;
     }
@@ -168,6 +157,93 @@ fn table(s: &str, a: usize, cmd: &str) -> Option<Value> {
     Some(edit(s, pos, pos, "", 0, size(&s[pos..lines[row].0 + end])))
 }
 
+// Map both ends through marker changes, including renumbering 9. to 10.
+fn paragraphs(s: &str, a: usize, b: usize, marker: &str) -> Result<Value> {
+    if !matches!(
+        marker,
+        "" | "# "
+            | "## "
+            | "### "
+            | "#### "
+            | "##### "
+            | "###### "
+            | "> "
+            | "• "
+            | "1. "
+            | "- [ ] "
+    ) {
+        return Err("Unsupported paragraph style".into());
+    }
+    fn prefix(line: &str) -> usize {
+        crate::lists::Block::parse(line)
+            .map(|p| p.1)
+            .or_else(|| crate::writing::prefix(line).map(str::len))
+            .unwrap_or(0)
+    }
+    let first = s[..a].matches('\n').count();
+    let last = s[..b].matches('\n').count() - usize::from(b > a && s[..b].ends_with('\n'));
+    let mut lines = Vec::new();
+    let mut number = 0;
+    for (i, (line, fenced)) in s.split('\n').zip(crate::markdown::fences(s)).enumerate() {
+        if !(first..=last).contains(&i) || fenced || (first != last && line.trim().is_empty()) {
+            number = 0;
+            lines.push(line.to_owned());
+            continue;
+        }
+        let item = crate::lists::Block::parse(line);
+        let indent = item.as_ref().map_or("", |(block, _)| block.indent.as_str());
+        let content = &line[prefix(line)..];
+        let same_list = item.as_ref().is_some_and(|(block, _)| {
+            matches!(
+                (marker, block.kind.as_str()),
+                ("1. ", "ordered") | ("• ", "bullet") | ("- [ ] ", "check")
+            )
+        });
+        let formatted =
+            if first == last && (same_list || (!marker.is_empty() && line.starts_with(marker))) {
+                content.to_owned()
+            } else if marker == "1. " {
+                number += 1;
+                format!("{indent}{number}. {content}")
+            } else if same_list {
+                line.to_owned()
+            } else if matches!(marker, "• " | "- [ ] ") {
+                format!("{indent}{marker}{content}")
+            } else {
+                format!("{marker}{content}")
+            };
+        lines.push(formatted);
+    }
+    let body = crate::lists::normalize(s, &lines.join("\n"));
+    let project = |pos: usize| {
+        let mut old = 0;
+        let mut new = 0;
+        for (before, after) in s.split('\n').zip(body.split('\n')) {
+            if pos <= old + before.len() {
+                let column = size(&before[..pos - old]);
+                return new
+                    + if before == after {
+                        column
+                    } else {
+                        // Removing a heading can expose literal list-like text. Measure
+                        // the actual replacement rather than parsing that text again.
+                        let previous = prefix(before);
+                        let inserted = after
+                            .strip_suffix(&before[previous..])
+                            .unwrap_or(&after[..prefix(after)]);
+                        (size(inserted) + column.saturating_sub(size(&before[..previous])))
+                            .min(size(after))
+                    };
+            }
+            old += before.len() + 1;
+            new += size(after) + 1;
+        }
+        size(&body)
+    };
+    let location = project(a);
+    Ok(json!({"body":body,"location":location,"length":project(b).saturating_sub(location)}))
+}
+
 fn list_action(s: &str, a: usize, cmd: &str) -> Option<Value> {
     let start = s[..a].rfind('\n').map_or(0, |i| i + 1);
     let end = s[a..].find('\n').map_or(s.len(), |i| a + i);
@@ -175,8 +251,7 @@ fn list_action(s: &str, a: usize, cmd: &str) -> Option<Value> {
     if cmd == "listSpace" && a - start > 128 {
         return None;
     }
-    let mut fence = Fence::default();
-    if s[..end].split('\n').map(|l| fence.code(l)).last()? {
+    if crate::markdown::fences(&s[..end]).last()? {
         return None;
     }
     let index = s[..start].bytes().filter(|&c| c == b'\n').count();
@@ -281,6 +356,21 @@ pub fn command(v: &Value) -> Result<Value> {
         loc.checked_add(v["length"].as_u64().unwrap_or(0) as usize)
             .ok_or("Invalid range")?,
     )?;
+    // Resolve the command against a virtual caret. Only the final projection
+    // crosses the bridge, so undo restores the entire typed trigger.
+    if let Some(action) = cmd.strip_prefix("slash.") {
+        if !matches!(action, "paragraph" | "code" | "divider" | "table")
+            || !s[a..b].starts_with('/')
+            || s[a + 1..b].contains(['/', '\n'])
+        {
+            return Err("Invalid block command".into());
+        }
+        return command(&json!({"body":format!("{}{}", &s[..a], &s[b..]),
+            "location":loc, "command":action, "label":v["label"]}));
+    }
+    if cmd == "paragraph" {
+        return paragraphs(s, a, b, field(v, "label")?);
+    }
     if matches!(cmd, "linkBlock" | "findBlock") {
         return block(v, s, a, b, cmd == "linkBlock");
     }
@@ -315,10 +405,16 @@ pub fn command(v: &Value) -> Result<Value> {
     let result = match cmd {
         "wrap" => {
             let token = field(v, "label")?;
-            if !matches!(token, "*" | "**" | "~~" | "`") {
+            if !matches!(token, "*" | "**" | "~~" | "`" | "==" | "++") {
                 return Err("Unsupported inline style".into());
             }
-            let surrounded = s[..a].ends_with(token) && s[b..].starts_with(token);
+            let surrounded = if token == "*" {
+                let left = s[..a].bytes().rev().take_while(|c| *c == b'*').count();
+                let right = s[b..].bytes().take_while(|c| *c == b'*').count();
+                left.min(right) % 2 == 1
+            } else {
+                s[..a].ends_with(token) && s[b..].starts_with(token)
+            };
             if surrounded {
                 edit(
                     s,
@@ -417,7 +513,7 @@ pub fn command(v: &Value) -> Result<Value> {
             };
             let label = label.replace(['[', ']', '\n', '\r'], " ");
             let token = if cmd == "embed" {
-                if !target.starts_with("haru-notes://note/") {
+                if !target.starts_with(crate::Domain::Notes.link_prefix()) {
                     return Err("Only note references can be embedded".into());
                 }
                 format!("{before}![{label}]({target}){after}")
@@ -440,79 +536,198 @@ pub fn command(v: &Value) -> Result<Value> {
     Ok(result)
 }
 
-pub fn decorations(text: &str) -> Value {
-    let mut fence = Fence::default();
+pub struct Span {
+    pub kind: &'static str,
+    pub start: usize,
+    pub length: usize,
+    pub target: Option<String>,
+    pub file_name: Option<String>,
+}
+
+impl Span {
+    fn new(kind: &'static str, start: usize, length: usize) -> Self {
+        Self {
+            kind,
+            start,
+            length,
+            target: None,
+            file_name: None,
+        }
+    }
+}
+
+pub fn spans(text: &str) -> Vec<Span> {
+    use pulldown_cmark::{CodeBlockKind, Event, LinkType, Tag};
     let mut spans = vec![];
-    let mut offset = 0;
-    for line in text.split('\n') {
-        let length = size(line);
-        if fence.code(line) {
-            spans.push(json!({"kind":"code","start":offset,"length":length}));
-            let mut pos = offset;
-            for token in line.split_inclusive(|c: char| !c.is_alphanumeric() && c != '_') {
-                let word = token.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
-                if matches!(
-                    word,
-                    "fn" | "pub"
-                        | "let"
-                        | "mut"
-                        | "func"
-                        | "var"
-                        | "struct"
-                        | "class"
-                        | "enum"
-                        | "if"
-                        | "else"
-                        | "while"
-                        | "for"
-                        | "in"
-                        | "match"
-                        | "return"
-                        | "def"
-                        | "import"
-                        | "from"
-                        | "const"
-                        | "function"
-                        | "async"
-                        | "await"
-                        | "true"
-                        | "false"
-                        | "nil"
-                        | "null"
-                        | "self"
-                        | "use"
-                        | "impl"
-                        | "switch"
-                        | "case"
-                ) {
-                    spans.push(json!({"kind":"keyword","start":pos,"length":size(word)}))
+    let mut blocks = vec![];
+    let mut fenced: Option<(String, std::ops::Range<usize>)> = None;
+    let mut tokens = Vec::new();
+    let (mut cursor, mut position) = (0, 0);
+    for (event, mut range) in crate::markdown::events(text) {
+        let mut target = None;
+        let mut file_name = None;
+        let raw = &text[range.clone()];
+        let kind = match event {
+            Event::Text(_) if fenced.is_some() => {
+                if let Some((_, content)) = &mut fenced {
+                    if content.start == content.end {
+                        content.start = range.start;
+                    }
+                    content.end = range.end;
                 }
-                pos += size(token)
+                continue;
             }
-        } else if line.trim() == "---" || cells(line).is_some() {
-            spans.push(json!({"kind":if line.trim()=="---"{"divider"}else{"table"},"start":offset,"length":length}))
-        } else {
-            let mut rest = line;
-            while let Some((_, tail)) = rest.split_once("](") {
-                let Some((url, end)) = tail.split_once(')') else {
-                    break;
-                };
-                if link(url) {
-                    let before = &line[..line.len() - tail.len() - 2];
-                    if let Some(i) = before.rfind('[') {
-                        spans.push(json!({"kind":"link","start":offset+size(&before[..i]),"length":size(&before[i..])+size(url)+3,"target":url}));
+            Event::End(pulldown_cmark::TagEnd::CodeBlock) => {
+                if let Some((info, content)) = fenced.take() {
+                    crate::highlight::tokens(text, &info, content, &mut tokens);
+                }
+                continue;
+            }
+            Event::Text(_) if raw.contains("==") || raw.contains("++") => {
+                position += size(&text[cursor..range.start]);
+                cursor = range.start;
+                for (token, kind) in [("==", "highlight"), ("++", "underline")] {
+                    let mut start = None;
+                    let mut offset = 0;
+                    let mut previous = 0;
+                    for (i, _) in raw.match_indices(token) {
+                        offset += size(&raw[previous..i]);
+                        previous = i;
+                        if let Some((at, loc)) = start {
+                            let value: &str = &raw[at..i];
+                            if !value.is_empty()
+                                && !value.ends_with(char::is_whitespace)
+                                && !value.contains('\n')
+                            {
+                                spans.push(Span::new(kind, position + loc, offset + 2 - loc));
+                                start = None;
+                                continue;
+                            }
+                        }
+                        start = (!raw[i + 2..].starts_with(char::is_whitespace))
+                            .then_some((i + 2, offset));
                     }
                 }
-                rest = end;
+                continue;
             }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                fenced = Some((info.into_string(), 0..0));
+                blocks.push(range);
+                continue;
+            }
+            Event::Start(Tag::Heading { .. })
+                if crate::writing::prefix(raw).is_some_and(|p| p.starts_with('#')) =>
+            {
+                "heading"
+            }
+            Event::Start(Tag::BlockQuote(_)) if raw.starts_with("> ") => "quote",
+            Event::Start(Tag::Strong) => "strong",
+            Event::Start(Tag::Emphasis) => "emphasis",
+            Event::Start(Tag::Strikethrough) => "strike",
+            Event::InlineMath(_) | Event::DisplayMath(_) => "math",
+            Event::FootnoteReference(_) => "footnote",
+            Event::Start(Tag::DefinitionListTitle) => "definition",
+            Event::Start(Tag::TableHead) => "tableHeader",
+            Event::Code(_) => "inlineCode",
+            Event::TaskListMarker(true) => "checked",
+            Event::TaskListMarker(false) => "unchecked",
+            Event::Start(
+                Tag::Link {
+                    dest_url,
+                    link_type: LinkType::Inline,
+                    ..
+                }
+                | Tag::Image {
+                    dest_url,
+                    link_type: LinkType::Inline,
+                    ..
+                },
+            ) if link(&dest_url) => {
+                if raw.starts_with('!') {
+                    range.start += 1;
+                }
+                if dest_url.starts_with("haru-file:") {
+                    let Some(label) =
+                        crate::markdown::inline_prefix(&text[range.clone()], &dest_url)
+                            .and_then(|s| s.strip_prefix('['))
+                    else {
+                        continue;
+                    };
+                    file_name = Some(label.to_owned());
+                }
+                target = Some(dest_url.into_string());
+                "link"
+            }
+            _ => continue,
+        };
+        position += size(&text[cursor..range.start]);
+        cursor = range.start;
+        spans.push(Span {
+            kind,
+            start: position,
+            length: size(&text[range]),
+            target,
+            file_name,
+        });
+    }
+    let mut tokens = tokens.into_iter().peekable();
+    let mut blocks = blocks.into_iter().peekable();
+    let mut offset = 0;
+    let mut byte = 0;
+    for line in text.split('\n') {
+        let length = size(line);
+        while blocks.peek().is_some_and(|b| b.end <= byte) {
+            blocks.next();
+        }
+        if blocks.peek().is_some_and(|b| b.start <= byte + line.len()) {
+            spans.push(Span::new("code", offset, length));
+            let (mut cursor, mut pos) = (byte, offset);
+            while let Some((r, kind)) = tokens.next_if(|(r, _)| r.start < byte + line.len()) {
+                pos += size(&text[cursor..r.start]);
+                cursor = r.start;
+                spans.push(Span::new(kind, pos, size(&text[r])));
+            }
+        } else if line.trim() == "---" || cells(line).is_some() {
+            spans.push(Span::new(
+                if line.trim() == "---" {
+                    "divider"
+                } else {
+                    "table"
+                },
+                offset,
+                length,
+            ));
         }
         offset += length + 1;
+        byte += line.len() + 1;
     }
-    Value::Array(spans)
+    // Apply a table line's base font before any coincident header or inline style.
+    spans.sort_by_key(|s| (s.start, s.kind != "table"));
+    spans
+}
+
+pub fn decorations(text: &str) -> Value {
+    Value::Array(
+        spans(text)
+            .into_iter()
+            .map(|s| {
+                let mut v = json!({"kind":s.kind,"start":s.start,"length":s.length});
+                if let Some(target) = s.target {
+                    v["target"] = json!(target);
+                }
+                v
+            })
+            .collect(),
+    )
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn table_code_pipes() {
+        assert_eq!(cells(r"| a | ``x`|y`` | a\|b |").unwrap().len(), 3);
+        assert_eq!(cells("| `open | next |").unwrap().len(), 2);
+    }
     #[test]
     fn table_navigation() {
         let s = "🌱\n| 이름 | 값 |\n| --- | --- |\n| a\\|b | 🍀 |";
@@ -567,14 +782,14 @@ fn block(v: &Value, s: &str, a: usize, b: usize, create: bool) -> Result<Value> 
     if !valid(requested) {
         return Err("Invalid block identifier".into());
     }
-    let mut fence = Fence::default();
+    let mut fence = crate::markdown::fences(s);
     let mut current = None;
     let mut position = 0;
     let mut anchors = std::collections::HashMap::new();
     for raw in s.split('\n') {
         let end = position + raw.len();
         let line = raw.trim_end();
-        if !fence.code(line) && !line.is_empty() {
+        if !fence.next().unwrap_or(false) && !line.is_empty() {
             let marker = line.rsplit_once(" ^haru-").filter(|(_, id)| valid(id));
             if let Some((content, id)) = marker {
                 let loc = (!content.trim().is_empty()).then_some((position, content.len()));
@@ -634,4 +849,117 @@ fn stable_block_moves_and_rejects_ambiguous_or_invalid_targets() {
     }
     assert!(run("a\nb", "linkBlock", 0, 3).is_err());
     assert!(run("🌱", "linkBlock", 1, 0).is_err());
+}
+
+#[test]
+fn source_ranges_in_utf16() {
+    let text = "🌱 **한글** `[fake](https://example.org)`\n- [x] done\n~~~\n**plain**\n~~~";
+    let spans = spans(text);
+    assert_eq!(
+        (spans[0].kind, spans[0].start, spans[0].length),
+        ("strong", 3, 6)
+    );
+    assert_eq!(spans[1].kind, "inlineCode");
+    assert_eq!(spans[2].kind, "checked");
+    assert!(spans[3..].iter().all(|s| s.kind == "code"));
+}
+
+#[test]
+fn slash_commands_replace_the_trigger_and_project_the_caret() {
+    let run = |text: &str, cmd: &str| {
+        command(
+            &json!({"command":cmd,"body":text,"location":3,"length":size(text)-3,"label":"## "}),
+        )
+    };
+    assert_eq!(
+        run("🌱\n/제목", "slash.paragraph").unwrap(),
+        json!({"body":"🌱\n## ","location":6,"length":0})
+    );
+    assert_eq!(
+        run("🌱\n/code", "slash.code").unwrap(),
+        json!({"body":"🌱\n```\n\n```\n","location":7,"length":0})
+    );
+    let table = run("🌱\n/table", "slash.table").unwrap();
+    assert_eq!(table["location"], 5);
+    assert_eq!(table["length"], 7);
+    assert!(run("🌱\n/usr/local", "slash.code").is_err());
+    assert!(run("🌱\nchanged", "slash.paragraph").is_err());
+}
+
+#[test]
+fn contextual_styles() {
+    assert_eq!(
+        paragraphs("🌱a\nb", 0, 7, "## ").unwrap(),
+        json!({"body":"## 🌱a\n## b","location":3,"length":8})
+    );
+    assert_eq!(
+        paragraphs("a\nb", 0, 3, "1. ").unwrap(),
+        json!({"body":"1. a\n2. b","location":3,"length":6})
+    );
+    assert_eq!(
+        paragraphs("• a", 4, 5, "• ").unwrap(),
+        json!({"body":"a","location":0,"length":1})
+    );
+    assert_eq!(
+        paragraphs("```\na\n```", 4, 5, "## ").unwrap()["body"],
+        "```\na\n```"
+    );
+    assert_eq!(
+        paragraphs("# - 🌱", 8, 8, "").unwrap(),
+        json!({"body":"- 🌱","location":4,"length":0})
+    );
+    let italic = |s: &str, at| {
+        command(&json!({"command":"wrap","label":"*","body":s,"location":at,"length":1})).unwrap()
+    };
+    assert_eq!(italic("**a**", 2)["body"], "***a***");
+    assert_eq!(italic("***a***", 3)["body"], "**a**");
+    let marks = spans("🌱==한== ++x++ `==literal==`\n```\n++literal++\n```");
+    let pairs: Vec<_> = marks
+        .iter()
+        .filter(|m| matches!(m.kind, "highlight" | "underline"))
+        .map(|m| (m.kind, m.start, m.length))
+        .collect();
+    assert_eq!(pairs, [("highlight", 2, 5), ("underline", 8, 5)]);
+}
+
+#[cfg(test)]
+proptest::proptest! {
+    #[test]
+    fn unicode_offsets(prefix in "[a-z한é🌱 ]{0,40}") {
+        let start = prefix.encode_utf16().count();
+        let text = format!("{prefix}🙂needle");
+        assert_eq!(byte(&text, start).unwrap(), prefix.len());
+        assert!(byte(&text, start + 1).is_err());
+        let ranges = haru_search::ranges(&text, "needle");
+        assert_eq!(ranges, [(start + 2, 6)]);
+        for (at, length) in ranges {
+            assert_eq!(&text[byte(&text, at).unwrap()..byte(&text, at + length).unwrap()], "needle");
+        }
+    }
+}
+
+#[test]
+fn shared_extensions_preserve_editable_source() {
+    let text = "# 한글 🌱 {#topic .blue}\n\nA | B\n---|---\n1 | 2\n\nTerm\n: definition\n\nSee [^note] and $x_1$.\n\n[^note]: detail";
+    let spans = spans(text);
+    let units: Vec<_> = text.encode_utf16().collect();
+    for (kind, value) in [
+        ("tableHeader", "A | B"),
+        ("definition", "Term"),
+        ("footnote", "[^note]"),
+        ("math", "$x_1$"),
+    ] {
+        assert!(
+            spans.iter().any(|s| s.kind == kind
+                && String::from_utf16(&units[s.start..s.start + s.length])
+                    .unwrap()
+                    .trim()
+                    == value),
+            "{kind}"
+        );
+    }
+    assert_eq!(crate::writing::outline(text)[0]["title"], "한글 🌱");
+    assert!(!self::spans("`$x$` and $unfinished")
+        .iter()
+        .any(|s| s.kind == "math"));
 }

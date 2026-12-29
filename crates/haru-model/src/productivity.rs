@@ -20,6 +20,8 @@ pub fn phases(start: f64, minutes: u64) -> Result<Vec<Value>> {
     Ok(out)
 }
 pub fn record(row: &mut Value, start: f64, now: f64) -> Result<()> {
+    let now = row["focusPausedAt"].as_f64().unwrap_or(now).min(now);
+    let now = row["countdownMinutes"].as_f64().map_or(now, |m| now.min(start + m * 60.));
     let slices = if let Some(n) = row["pomodoro"].as_u64() {
         phases(start, n)?
     } else {
@@ -36,9 +38,10 @@ pub fn record(row: &mut Value, start: f64, now: f64) -> Result<()> {
             sessions.push(json!({"start":a,"end":b}));
         }
     }
-    row.as_object_mut()
-        .ok_or("Invalid task")?
-        .remove("pomodoro");
+    let fields = row.as_object_mut().ok_or("Invalid task")?;
+    for key in ["pomodoro", "focusPausedAt", "countdownMinutes"] {
+        fields.remove(key);
+    }
     row["focusStart"] = Value::Null;
     Ok(())
 }
@@ -124,6 +127,17 @@ mod tests {
         record(&mut t, 0., 999999.).unwrap();
         assert_eq!(t["sessions"].as_array().unwrap().len(), 4);
         assert!(phases(0., 0).is_err());
+    }
+    #[test]
+    fn countdown_caps_sleep_and_paused_time() {
+        let mut task = json!({"focusStart": 10, "countdownMinutes": 2});
+        record(&mut task, 10., 2000.).unwrap();
+        assert_eq!(task["sessions"], json!([{"start":10.0,"end":130.0}]));
+        assert!(task["countdownMinutes"].is_null());
+        let mut paused = json!({"focusStart":10,"focusPausedAt":35,"countdownMinutes":2});
+        record(&mut paused, 10., 500.).unwrap();
+        assert_eq!(paused["sessions"], json!([{"start":10.0,"end":35.0}]));
+        assert!(paused["focusPausedAt"].is_null());
     }
     #[test]
     fn matrix() {

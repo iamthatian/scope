@@ -32,11 +32,13 @@ struct GraphNavigator: View {
     NavigationStack {
       VStack {
         if !graph.order.isEmpty {
-          Picker("Task sequence", selection: $scope) {
-            ForEach(Scope.allCases.filter { $0 != .critical || !graph.criticalPath.isEmpty }, id: \.self) {
-              Text($0.rawValue).tag($0)
-            }
-          }.pickerStyle(.segmented).padding(.horizontal)
+          HaruSegmentedControl(
+            segments: Scope.allCases.filter { $0 != .critical || !graph.criticalPath.isEmpty }.map { .init($0, title: $0.rawValue) },
+            selection: $scope,
+            expand: true
+          )
+          .accessibilityElement(children: .contain)
+          .accessibilityLabel("Task sequence").padding(.horizontal)
         }
         if scope == .order {
           Text("Prerequisites appear before the tasks they block.").font(.caption)
@@ -57,12 +59,13 @@ struct GraphNavigator: View {
                 .font(.caption).foregroundStyle(.secondary)
             }.contentShape(Rectangle())
           }.buttonStyle(.plain)
+          .haruTooltip(node.title)
         }
         .overlay { if nodes.isEmpty { ContentUnavailableView("No matches", systemImage: "magnifyingglass") } }
       }
       .navigationTitle(title)
       .searchable(text: $query, prompt: "Title, status or ID")
-      .toolbar { Button("Close") { dismiss() } }
+      .toolbar { HaruButton("Close") { dismiss() } }
     }
     #if os(macOS)
     .frame(minWidth: 460, minHeight: 420)

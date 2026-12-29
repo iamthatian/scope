@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "เครื่องมือตัดเว็บสำหรับ Haru"
+  },
+  "description": {
+    "message": "บันทึกข้อความหรือบทความพร้อมแหล่งที่มาเป็น Markdown สำหรับ Haru"
+  },
+  "title": {
+    "message": "ชื่อเรื่อง"
+  },
+  "text": {
+    "message": "ข้อความที่เลือกหรือบทความ"
+  },
+  "source": {
+    "message": "URL ต้นทาง"
+  },
+  "task": {
+    "message": "ตรวจสอบใน Haru Tasks"
+  },
+  "save": {
+    "message": "บันทึก Markdown"
+  },
+  "instructions": {
+    "message": "นำเข้าไฟล์ใน Haru ผ่าน Capture and export → Choose files"
+  },
+  "selectText": {
+    "message": "เลือกข้อความแล้วเปิดส่วนขยายอีกครั้ง"
+  },
+  "unavailable": {
+    "message": "บันทึกหน้านี้ไม่ได้ ลองใช้บทความบนเว็บ"
+  },
+  "invalidURL": {
+    "message": "ป้อน URL แบบ HTTP หรือ HTTPS ที่ไม่มีข้อมูลเข้าสู่ระบบ"
+  },
+  "tooLarge": {
+    "message": "เลือกข้อความน้อยกว่า 32 MiB"
+  },
+  "missingTitle": {
+    "message": "ป้อนชื่อเรื่อง"
+  },
+  "tooLong": {
+    "message": "ลดข้อความที่เลือกหรือบันทึกเป็น Markdown"
+  }
+}

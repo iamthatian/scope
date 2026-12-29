@@ -15,7 +15,7 @@ import SwiftUI
   defer { try? FileManager.default.removeItem(at: root) }
   var step = "save"
   do {
-    let file = try Storage.Request(Row.domain, "filter").path
+    let file = try Storage.Request(Row.domain, .load(version: nil)).path
     guard file.hasPrefix(root.path + "/"), try LibraryProtection.current(Row.domain) != nil
     else { throw CocoaError(.fileWriteNoPermission) }
     for i in 0..<110 {

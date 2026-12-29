@@ -1,26 +1,18 @@
 //! Resolve only paths enumerated by the system folder picker. Document strings
 //! are never used as filesystem paths, and remote links never trigger a fetch.
 use haru_model::{Domain, Result};
-use html5ever::tokenizer::{BufferQueue, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer};
-use regex::Regex;
-use serde_json::{Value, json};
-use std::{
-    cell::RefCell,
-    collections::{BTreeSet, HashMap},
-    sync::LazyLock,
-};
-use unicode_normalization::UnicodeNormalization;
+use haru_text::filename as folded;
+use lol_html::{element, html_content::ContentType, rewrite_str, RewriteStrSettings};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
 
-fn folded(name: &str) -> String {
-    name.nfc().collect::<String>().to_lowercase()
-}
 fn basename(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
 fn stem(name: &str) -> &str {
     name.rsplit_once('.').map_or(name, |p| p.0)
 }
-fn safe(name: &str) -> String {
+pub(crate) fn safe(name: &str) -> String {
     let label: String = basename(name)
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, '[' | ']' | '\\' | ':'))
@@ -91,90 +83,70 @@ impl Index {
             .transpose()
     }
 }
-#[derive(Default)]
-struct Html(RefCell<Vec<(String, bool)>>);
-impl TokenSink for Html {
-    type Handle = ();
-    fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
-        if let Token::TagToken(tag) = token {
-            if tag.kind == StartTag {
-                for attr in tag.attrs {
-                    let (name, key) = (tag.name.as_ref(), attr.name.local.as_ref());
-                    if (name, key) == ("en-media", "hash") {
-                        self.0
-                            .borrow_mut()
-                            .push((format!("en-media:{}", attr.value), true));
-                    } else if matches!(
-                        (name, key),
-                        ("img" | "video" | "audio" | "source" | "embed", "src")
-                            | ("object", "data")
-                            | ("a", "href")
-                            | ("video", "poster")
-                    ) {
-                        self.0
-                            .borrow_mut()
-                            .push((attr.value.to_string(), name != "a"));
-                    }
-                }
-            }
-        }
-        TokenSinkResult::Continue
-    }
-}
-fn html_links(text: &str) -> Vec<(String, bool)> {
-    let input = BufferQueue::default();
-    input.push_back(text.into());
-    let tokenizer = Tokenizer::new(Html::default(), Default::default());
-    let _ = tokenizer.feed(&input);
-    tokenizer.end();
-    tokenizer.sink.0.into_inner()
-}
 // Substitute short markers before text conversion so wrapping and HTML escaping
 // cannot damage attachment keys. Never use a source-controlled marker.
 pub(crate) fn render_html(
     html: &str,
     mut resolve: impl FnMut(&str, bool) -> Result<Option<String>>,
 ) -> Result<String> {
-    static TAG: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r#"(?is)<!--.*?-->|<(?:script|style)\b[^>]*>.*?</(?:script|style)\s*>|<(?:en-media|img|video|audio|source|embed|object|a)\b(?:[^>"']|"[^"]*"|'[^']*')*>"#
-    ).unwrap()
-    });
     let prefix = uuid::Uuid::new_v4().simple().to_string();
-    let mut marked = String::new();
     let mut links = Vec::new();
-    let mut last = 0;
-    for tag in TAG.find_iter(html) {
-        let raw = tag.as_str();
-        if raw.starts_with("<!--")
-            || raw
-                .get(..4)
-                .is_some_and(|s| s.eq_ignore_ascii_case("<scr") || s.eq_ignore_ascii_case("<sty"))
-        {
-            continue;
-        }
-        let mut replaced = false;
-        for (target, required) in html_links(raw) {
-            if target.starts_with('#')
-                || target.starts_with("//")
-                || target.starts_with("https:")
-                || target.starts_with("http:")
-            {
-                continue;
-            }
-            if let Some(link) = resolve(&target, required)? {
-                if !replaced {
-                    marked.push_str(&html[last..tag.start()]);
-                    last = tag.end();
-                    replaced = true;
+    let mut failure = None;
+    let marked = rewrite_str(
+        html,
+        RewriteStrSettings::new().append_element_content_handler(element!(
+            "en-media,img,video,audio,source,embed,object,a",
+            |el| {
+                let name = el.tag_name();
+                let mut markers = String::new();
+                for attr in el.attributes() {
+                    let hash = match (name.as_str(), attr.name().as_str()) {
+                        ("en-media", "hash") => true,
+                        ("img" | "video" | "audio" | "source" | "embed", "src")
+                        | ("object", "data")
+                        | ("a", "href")
+                        | ("video", "poster") => false,
+                        _ => continue,
+                    };
+                    let raw = attr.value();
+                    let decoded = html_escape::decode_html_entities(&raw);
+                    let target = if hash {
+                        format!("en-media:{decoded}").into()
+                    } else {
+                        decoded
+                    };
+                    if target.starts_with('#')
+                        || target.starts_with("//")
+                        || target.starts_with("https:")
+                        || target.starts_with("http:")
+                    {
+                        continue;
+                    }
+                    match resolve(&target, name != "a") {
+                        Ok(Some(link)) => {
+                            markers.push_str(&format!(" {prefix}{}X ", links.len()));
+                            links.push(link);
+                        }
+                        Ok(None) => (),
+                        Err(err) => {
+                            failure = Some(err);
+                            return Err("Media resolution failed".into());
+                        }
+                    }
                 }
-                marked.push_str(&format!(" {prefix}{}X ", links.len()));
-                links.push(link);
+                if !markers.is_empty() {
+                    el.before(&markers, ContentType::Text);
+                    el.remove_and_keep_content();
+                }
+                Ok(())
             }
-        }
+        )),
+    );
+    if let Some(err) = failure {
+        return Err(err);
     }
-    marked.push_str(&html[last..]);
-    let text = html2text::from_read(marked.as_bytes(), 10000)?;
+    let marked = marked.map_err(haru_model::Error::import)?;
+    let text = html2text::from_read(marked.as_bytes(), 10000).map_err(haru_model::Error::import)?;
     let mut out = String::new();
     let mut parts = text.split(&prefix);
     out.push_str(parts.next().unwrap_or(""));
@@ -191,11 +163,6 @@ pub(crate) fn render_html(
     }
     Ok(out)
 }
-
-static MARKDOWN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"!?\[\[([^\]|\n]+)(?:\|[^\]\n]*)?\]\]|!?\[[^\]\n]*\]\((<[^>\n]*>|[^)\n]+)\)"#)
-        .unwrap()
-});
 
 fn identifiers(item: &Value) -> Vec<&str> {
     if let Some(s) = item.as_str() {
@@ -223,20 +190,43 @@ fn identifiers(item: &Value) -> Vec<&str> {
     .filter_map(|k| item[k].as_str())
     .collect()
 }
+pub(crate) fn fallback(raw: &str) -> Option<String> {
+    let mime = raw.parse::<mime::Mime>().ok()?;
+    let kind = mime.essence_str();
+    let ext = match kind {
+        "image/jpeg" => "jpg",
+        "audio/mpeg" => "mp3",
+        "video/mp4" => "mp4",
+        _ => mime_guess::get_mime_extensions_str(kind)?.first()?,
+    };
+    Some(format!("Attachment.{ext}"))
+}
 fn data_uri(raw: &str) -> Result<(String, String)> {
-    let (meta, b64) = raw.split_once(',').ok_or("Invalid embedded file")?;
-    if !meta.ends_with(";base64") {
+    let url = data_url::DataUrl::process(raw).map_err(|_| "Invalid embedded file")?;
+    if !raw
+        .split_once(',')
+        .and_then(|(meta, _)| meta.rsplit_once(';'))
+        .is_some_and(|(_, enc)| enc.trim().eq_ignore_ascii_case("base64"))
+    {
         return Err("Expected a base64 data URL".into());
     }
-    let ext = meta
-        .split(';')
-        .next()
-        .and_then(|m| m.rsplit_once('/'))
-        .map_or("bin", |p| p.1);
-    Ok((
-        format!("Attachment.{ext}"),
-        b64.split_ascii_whitespace().collect(),
-    ))
+    let mut bytes = Vec::new();
+    let fragment = url
+        .decode(|part| {
+            if part.len() > haru_text::MAX_FILE_BYTES - bytes.len() {
+                return Err(());
+            }
+            bytes.extend_from_slice(part);
+            Ok(())
+        })
+        .map_err(|_| "Invalid or oversized embedded file")?;
+    if fragment.is_some() {
+        return Err("Unexpected embedded file fragment".into());
+    }
+    let mime = url.mime_type();
+    let name = fallback(&format!("{}/{}", mime.type_, mime.subtype))
+        .unwrap_or_else(|| "Attachment.bin".into());
+    Ok((name, haru_replica::encode(&bytes)))
 }
 struct Resources<'a> {
     domain: Domain,
@@ -257,12 +247,15 @@ impl Resources<'_> {
     ) -> Result<Option<String>> {
         let mut found = None;
         for raw in refs {
-            if raw.starts_with("data:") {
+            if raw
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+            {
                 let (name, data) = data_uri(raw)?;
                 let key = self.attach(&data)?;
-                return Ok(Some(format!(
-                    "[{}](haru-file:{key})",
-                    safe(preferred.unwrap_or(&name))
+                return Ok(Some(haru_model::markdown::attachment(
+                    &safe(preferred.unwrap_or(&name)),
+                    &key,
                 )));
             }
             if let Some(path) = self.index.find(base, raw)? {
@@ -294,7 +287,7 @@ impl Resources<'_> {
             key
         };
         let name = safe(preferred.filter(|s| s.contains('.')).unwrap_or(&path));
-        Ok(Some(format!("[{name}](haru-file:{key})")))
+        Ok(Some(haru_model::markdown::attachment(&name, &key)))
     }
     fn attach(&mut self, b64: &str) -> Result<String> {
         if self.plan {
@@ -314,50 +307,17 @@ impl Resources<'_> {
                 self.link(base, &[raw], required, None)
             })?
         } else {
-            let mut out = String::new();
-            let mut fence = None;
-            for line in original.split_inclusive('\n') {
-                let trimmed = line.trim_start();
-                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                    let marker = &trimmed[..3];
-                    if fence == Some(marker) {
-                        fence = None
-                    } else if fence.is_none() {
-                        fence = Some(marker)
-                    }
-                    out.push_str(line);
-                    continue;
+            haru_model::markdown::rewrite(original, |link| {
+                let target = link.target.trim();
+                if target.contains(':') && !target.starts_with("data:") {
+                    return Ok(None);
                 }
-                if fence.is_some() {
-                    out.push_str(line);
-                    continue;
-                }
-                let mut pos = 0;
-                for cap in MARKDOWN.captures_iter(line) {
-                    let full = cap.get(0).unwrap();
-                    let target = cap
-                        .get(1)
-                        .or_else(|| cap.get(2))
-                        .unwrap()
-                        .as_str()
-                        .trim()
-                        .trim_matches(['<', '>']);
-                    if target.contains(':') && !target.starts_with("data:") {
-                        continue;
-                    }
-                    let required = full.as_str().starts_with('!')
-                        && !target.ends_with(".md")
-                        && !target.starts_with("//")
-                        && basename(target).contains('.');
-                    if let Some(link) = self.link(base, &[target], required, None)? {
-                        out.push_str(&line[pos..full.start()]);
-                        out.push_str(&link);
-                        pos = full.end();
-                    }
-                }
-                out.push_str(&line[pos..]);
-            }
-            out
+                let required = link.image
+                    && !target.ends_with(".md")
+                    && !target.starts_with("//")
+                    && basename(target).contains('.');
+                self.link(base, &[target], required, None)
+            })?
         };
         if let Some(paths) = row["sidecars"].as_array() {
             for path in paths {
@@ -391,18 +351,19 @@ impl Resources<'_> {
                     .find_map(|k| item[*k].as_str())
                 {
                     let key = self.attach(&data.split_ascii_whitespace().collect::<String>())?;
-                    resolved = Some(format!(
-                        "[{}](haru-file:{key})",
-                        safe(preferred.unwrap_or("Attachment"))
+                    resolved = Some(haru_model::markdown::attachment(
+                        &safe(preferred.unwrap_or("Attachment")),
+                        &key,
                     ));
                 } else if let Some(link) = self.link(base, &refs, true, preferred)? {
                     resolved = Some(link)
                 }
                 if let Some(link) = resolved {
                     if let Some(hash) = digest.filter(|_| !self.plan) {
-                        let key = crate::media::references(&link)
+                        let attachment = haru_model::markdown::links(&link)
                             .next()
                             .ok_or("Invalid media link")?;
+                        let key = attachment.file_key().ok_or("Invalid media link")?;
                         let bytes =
                             haru_replica::decode(self.files[key].as_str().ok_or("Missing media")?)?;
                         if !format!("{:x}", md5::compute(bytes)).eq_ignore_ascii_case(hash) {
@@ -524,7 +485,7 @@ pub(crate) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Store, plan_import};
+    use crate::{plan_import, Store};
     fn input(rows: Value) -> Value {
         json!({"now":100.0,"data":rows.to_string(),"names":["photos/ab123.jpg","assets/하루 clip.mp4","unused.pdf"],"media":{"photos/ab123.jpg":"AAH/","assets/하루 clip.mp4":"BAUG"}})
     }
@@ -566,6 +527,24 @@ mod tests {
             let body = row["body"].as_str().unwrap();
             assert_eq!(crate::media::references(body).count(), 2, "{body}");
         }
+        Ok(())
+    }
+    #[test]
+    fn html_entities_and_data() -> Result<()> {
+        let text = render_html(
+            r#"<script>"<img src='ignore'>"</script><!-- <img src='ignore'> --><a title='a>b' href='a&amp;b'>label</a>"#,
+            |path, required| {
+                assert_eq!(path, "a&b");
+                assert!(!required);
+                Ok(Some("attached".into()))
+            },
+        )?;
+        assert!(text.contains("attached") && text.contains("label"));
+        assert_eq!(
+            data_uri("data:image/jpeg;charset=utf-8;BASE64,AAH%2F")?,
+            ("Attachment.jpg".into(), "AAH/".into())
+        );
+        assert!(data_uri("data:text/plain,hello").is_err());
         Ok(())
     }
     #[test]

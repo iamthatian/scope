@@ -1,6 +1,6 @@
 //! Text exchange creates ordinary documents, including in cloud-bound libraries.
 //! An archive restore has different identity and synchronization rules.
-use crate::{media, Store};
+use crate::Store;
 use haru_model::{field, Domain, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -25,7 +25,8 @@ pub fn capture(
     v: &Value,
 ) -> Result<(Vec<Value>, Value)> {
     let now = v["now"].as_f64().ok_or("Missing time")?;
-    let sources: Vec<Value> = serde_json::from_str(field(v, "data")?)?;
+    let sources: Vec<Value> = crate::imports::sources(field(v, "data")?)?;
+    let rich_input = sources.iter().any(|source| source["richInput"] == true);
     let mut files = Value::Null;
     let mut sources = crate::imports::expand(domain, sources, &mut files)?;
     crate::import_media::apply(domain, &mut sources, v, &mut files, false)?;
@@ -39,7 +40,7 @@ pub fn capture(
             .replace("\r\n", "\n")
             .replace('\r', "\n");
         let mut text = if source["html"] == true {
-            html2text::from_read(text.as_bytes(), 120)?
+            html2text::from_read(text.as_bytes(), 120).map_err(haru_model::Error::import)?
         } else {
             text
         };
@@ -56,12 +57,15 @@ pub fn capture(
             text.push_str(&format!("\n\n[Source]({url})"));
         }
         // A blank body can still represent a valid record in a structured export.
-        let titled = source["title"].as_str().is_some_and(|t| !t.trim().is_empty());
-        let allow_blank = existing.is_none() && match domain {
-            Domain::Notes => source["format"] == "enex" && titled,
-            Domain::Journal => source["journalEntry"] == true && source["date"].is_number(),
-            Domain::Tasks => titled,
-        };
+        let titled = source["title"]
+            .as_str()
+            .is_some_and(|t| !t.trim().is_empty());
+        let allow_blank = existing.is_none()
+            && match domain {
+                Domain::Notes => source["format"] == "enex" && titled,
+                Domain::Journal => source["journalEntry"] == true && source["date"].is_number(),
+                Domain::Tasks => titled,
+            };
         if (text.trim().is_empty() && !allow_blank) || text.contains('\0') {
             return Err("Choose nonempty text files".into());
         }
@@ -70,20 +74,38 @@ pub fn capture(
                 || current["trashed"] != false
                 || current.get("kind").is_some()
             {
-                return Err("Destination changed".into());
+                return Err(haru_model::Error::Conflict("Destination changed"));
             }
-            let old = field(&current, "body")?;
-            let (old, text) = if v["prepend"] == true { (text.as_str(), old) } else { (old, text.as_str()) };
-            current["body"] = json!(format!(
-                "{}{}{}",
-                old,
-                if old.is_empty() || old.ends_with('\n') {
-                    ""
+            if rich_input || current["richVersion"] == 1 {
+                use haru_model::rich::Fragment;
+                let mut prior = Fragment::from_row(&current)?;
+                let mut added = Fragment::from_row(&json!({"body":text}))?;
+                if v["prepend"] == true {
+                    std::mem::swap(&mut prior, &mut added);
+                }
+                if !prior.body.is_empty() && !prior.body.ends_with('\n') {
+                    prior.push("\n", None);
+                }
+                prior.append(&added);
+                prior.write(&mut current);
+            } else {
+                let old = field(&current, "body")?;
+                let (old, text) = if v["prepend"] == true {
+                    (text.as_str(), old)
                 } else {
-                    "\n"
-                },
-                text
-            ));
+                    (old, text.as_str())
+                };
+                current["body"] = json!(format!(
+                    "{}{}{}",
+                    old,
+                    if old.is_empty() || old.ends_with('\n') {
+                        ""
+                    } else {
+                        "\n"
+                    },
+                    text
+                ));
+            }
             current["revision"] = json!(current["revision"]
                 .as_i64()
                 .and_then(|n| n.checked_add(1))
@@ -110,6 +132,7 @@ pub fn capture(
                 row["pinned"] = json!(false);
                 row["title"] = json!(title);
                 if domain == Domain::Tasks {
+                    row["created"] = json!(source["created"].as_f64().unwrap_or(now));
                     row["project"] = json!("");
                     if title.is_empty() {
                         let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
@@ -136,6 +159,14 @@ pub fn capture(
                 row["place"] = json!(place);
             }
         }
+        if rich_input {
+            // Relative file links must be resolved by import_catalog before conversion.
+            if row.get("_import").is_some() {
+                row["_import"]["richInput"] = json!(true);
+            } else {
+                haru_model::rich::Fragment::from_row(&row)?.write(&mut row);
+            }
+        }
         rows.push(row)
     }
     Ok((rows, files))
@@ -156,7 +187,7 @@ impl Store {
                 || row.get("kind").is_some()
                 || row["trashed"] != false
             {
-                return Err("Selection changed. Try again.".into());
+                return Err(haru_model::Error::Conflict("Selection changed. Try again."));
             }
             let title = clean(row["title"].as_str().unwrap_or(self.domain().name()));
             let name = format!("{:04}-{}-{}.md", rows.len() + 1, title, clean(id));
@@ -166,39 +197,39 @@ impl Store {
         let mut documents = vec![];
         let mut files = BTreeMap::new();
         for row in &rows {
-            let raw = field(row, "body")?;
-            let mut body = raw.to_string();
-            for key in media::references(raw) {
-                let token = format!("](haru-file:{key})");
-                let ext = raw
-                    .split_once(&token)
-                    .and_then(|(before, _)| before.rsplit_once('['))
-                    .and_then(|(_, name)| name.rsplit_once('.'))
-                    .map(|(_, ext)| ext)
-                    .filter(|s| {
-                        !s.is_empty()
-                            && s.len() <= 12
-                            && s.bytes().all(|b| b.is_ascii_alphanumeric())
-                    })
-                    .unwrap_or("bin");
-                let path = format!("{key}.{ext}");
-                if !files.contains_key(&path) {
-                    files.insert(path.clone(), self.file(key)?);
+            let raw = haru_model::attachments::export_markdown(row);
+            let raw = raw.as_str();
+            let body = haru_model::markdown::rewrite(raw, |link| {
+                let Some(label) = link.inline_prefix(raw) else {
+                    return Ok(None);
+                };
+                let target = link.target.as_str();
+                if let Some(key) = link.file_key() {
+                    let ext = label
+                        .rsplit_once('.')
+                        .map(|(_, ext)| ext)
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 12
+                                && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                        })
+                        .unwrap_or("bin");
+                    let path = format!("{key}.{ext}");
+                    if !files.contains_key(&path) {
+                        files.insert(path.clone(), self.file(key)?);
+                    }
+                    return Ok(Some(format!("{label}](media/{path})")));
                 }
-                body = body.replace(&token, &format!("](media/{path})"));
-            }
-            if self.domain() == Domain::Notes {
-                for part in raw.split("](haru-notes://note/").skip(1) {
-                    if let Some((id, _)) = part.split_once(')') {
+                if self.domain() == Domain::Notes {
+                    if let Some((Domain::Notes, id)) = haru_api::links::entity(target) {
                         if let Some(path) = paths.get(id) {
-                            body = body.replace(
-                                &format!("](haru-notes://note/{id})"),
-                                &format!("]({path})"),
-                            )
+                            let suffix = &target[Domain::Notes.link_prefix().len() + id.len()..];
+                            return Ok(Some(format!("{label}]({path}{suffix})")));
                         }
                     }
                 }
-            }
+                Ok(None)
+            })?;
             let title = row["title"].as_str().unwrap_or_default();
             let heading = match self.domain() {
                 Domain::Tasks => format!(
@@ -215,8 +246,30 @@ impl Store {
             documents.push(json!({"name":paths[field(row,"id")?],"text":format!("{heading}{body}"),"date":row["date"]}));
         }
         if version != self.version()? {
-            return Err("Library changed during export".into());
+            return Err(haru_model::Error::Conflict("Library changed during export"));
         }
         Ok(json!({"rows":documents,"media":files}))
+    }
+}
+
+#[test]
+fn rich_capture_and_append() {
+    for domain in [Domain::Tasks, Domain::Notes, Domain::Journal] {
+        let mut db = Store::open(":memory:", domain).unwrap();
+        let data = json!([{"id":"one","title":"Task","body":"**Hello** 🌱","richInput":true}]);
+        let rows = db
+            .capture(&json!({"now":1,"data":data.to_string()}))
+            .unwrap();
+        let row = &rows[0];
+        assert_eq!(row["body"], "Hello 🌱");
+        assert_eq!(row["richVersion"], 1);
+        let more = json!([{"id":"two","title":"","body":"=={blue}OK==","richInput":true}]);
+        db.capture(&json!({"now":2,"id":"one","revision":row["revision"],"data":more.to_string(),"prepend":true})).unwrap();
+        let result = db.get("one").unwrap();
+        assert_eq!(result["body"], "OK\nHello 🌱");
+        assert_eq!(
+            haru_model::attachments::export_markdown(&result),
+            "=={blue}OK==\n**Hello** 🌱"
+        );
     }
 }

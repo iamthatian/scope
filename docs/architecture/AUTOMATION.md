@@ -103,7 +103,9 @@ haru tasks graph --input '{"projection":"all","focus":"UUID","relations":["refer
 haru tasks taskChange --input '{"targets":[{"id":"DEPENDENT","revision":2}],"command":"require","value":"PREREQUISITE"}'
 ```
 
-Use the existing `release` command to remove a prerequisite. Pass unqualified local IDs as inputs. Join output nodes and edges by their domain-qualified keys. The graph includes up to 500 nodes, nearest first when focused. Check `truncated` before interpreting results. Direction is `incoming`, `outgoing` or `both`. Depth accepts 0 through 12. A project or `ids` selects the starting set. Use depth zero for the induced subgraph. A single `focus` overrides the starting set.
+Use the existing `release` command to remove a prerequisite. Pass unqualified local IDs as inputs. Join output nodes and edges by their domain-qualified keys. The default graph includes up to 500 nodes, nearest first when focused. Check `truncated` before interpreting results. Direction is `incoming`, `outgoing` or `both`. Depth accepts 0 through 12. A project or `ids` selects the starting set. Use depth zero for the induced subgraph. A single `focus` overrides the starting set.
+
+Clients that supply their own layout can request `"flow":"spatial"` for up to 2,000 nodes. This skips server-side placement and routing. Ignore the geometry fields and use the domain-qualified keys to build a scene. In this flow, the `all` projection omits project membership edges and project nodes, so a focused traversal cannot reach siblings through their shared project. Task parent edges are still available through `parentOf`.
 
 The dependencies projection orders prerequisites before dependents. The `ready` array describes unblocked, open tasks outside Someday and active work. It does not apply a calendar window. The critical path is the longest duration-weighted chain in the displayed DAG, including completed work. Missing estimates or truncation suppress the estimate. Synced cycles are reported in `conflicts`. The planner ignores back edges from a depth-first walk ordered by stable IDs. Removing a conflict is an explicit, revision-checked edit.
 

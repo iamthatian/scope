@@ -13,11 +13,11 @@
           )
           .foregroundStyle(Kind.tasks.tint)
           LineMark(x: .value("Week", week.start, unit: .weekOfYear), y: .value("Added", week.added))
-            .foregroundStyle(.orange).symbol(.circle)
+            .foregroundStyle(HaruColors.statusWaiting).symbol(.circle)
         }.frame(height: 124)
         HStack {
           Label("Completed", systemImage: "square.fill").foregroundStyle(Kind.tasks.tint)
-          Label("Added", systemImage: "circle.fill").foregroundStyle(.orange)
+          Label("Added", systemImage: "circle.fill").foregroundStyle(HaruColors.statusWaiting)
         }.font(.caption)
         LabeledContent("Open estimates", value: "\(info.workload) min")
         LabeledContent("No changes in 14 days", value: String(info.stale))

@@ -4,10 +4,13 @@ use haru_storage::Store;
 use serde_json::{json, Value};
 use std::{cell::RefCell, collections::HashMap};
 pub(crate) fn creation_inverse(rows: &[Value]) -> Result<String> {
-    let inverse: Vec<_> = rows.iter().map(|row| json!({
+    Ok(serde_json::to_string(&creation_patches(rows))?)
+}
+
+fn creation_patches(rows: &[Value]) -> Vec<Value> {
+    rows.iter().map(|row| json!({
         "id":row["id"],"revision":row["revision"],"base":0,"values":{"trashed":{"prior":true}}
-    })).collect();
-    Ok(serde_json::to_string(&inverse)?)
+    })).collect()
 }
 
 pub fn run(store: &mut Store, v: &Value) -> Result<Value> {
@@ -19,13 +22,16 @@ fn decode_native(v: &Value) -> Result<Command> {
     let mut arguments = v.clone();
     let obj = arguments.as_object_mut().ok_or("Invalid request")?;
     // These values are supplied by the native host, never tool arguments.
-    for key in ["domain", "path", "index", "now"] {
+    for key in ["domain", "path", "index", "now", "autoCompleteParent"] {
         obj.remove(key);
     }
-    Ok(serde_json::from_value(arguments)?)
+    obj.remove("action");
+    Ok(Command::parse(field(v, "action")?, arguments)?)
 }
 
 pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Result<Value> {
+    // Stores are cached across requests. Always replace the host preference.
+    store.set_auto_complete_parent(v["autoCompleteParent"].as_bool());
     let action = command.action();
     if action.starts_with("sync") {
         return store.sync(v);
@@ -70,7 +76,7 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
                 .collect::<Vec<_>>();
             let media = store.export_files(&bodies)?;
             if store.version()? != version {
-                return Err("Library changed during backup. Try again.".into());
+                return Err(haru_model::Error::Conflict("Library changed during backup. Try again."));
             }
             Ok(json!({"rows":items,"groups":groups,"media":media}))
         }
@@ -143,10 +149,18 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
                 return Ok(json!({"rows":rows,"version":version}));
             }
             let paths = haru_model::organization::paths(&groups);
+            if store.domain() == Domain::Tasks {
+                let list_tree = haru_model::hierarchy::ListTree::from_rows(&groups).to_json();
+                return Ok(json!({"rows":rows,"groups":groups,"paths":paths,"listTree":list_tree,"version":version}));
+            }
             Ok(json!({"rows":rows,"groups":groups,"paths":paths,"version":version}))
         }
         Command::JournalReview(_) if store.domain() == Domain::Journal => {
-            Ok(json!({"rows":[haru_model::journal::review(&store.rows()?,v)?]}))
+            let edges = v["boundaries"].as_array().ok_or("Missing date range")?;
+            let start = edges.first().and_then(Value::as_f64).ok_or("Missing date range")?;
+            let end = edges.last().and_then(Value::as_f64).ok_or("Missing date range")?;
+            let entries = store.journal_candidates(start, end)?;
+            Ok(json!({"rows":[haru_model::journal::review(&entries, v)?]}))
         }
         Command::Review(_) if store.domain() == Domain::Tasks => {
             Ok(json!({"rows":[haru_model::review::review(&store.rows()?,v)?]}))
@@ -169,7 +183,22 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
             let token = store.change_selection(v, false)?;
             if matches!(
                 v["command"].as_str(),
-                Some("link" | "unlink" | "trash" | "restore")
+                Some(
+                    "link"
+                        | "unlink"
+                        | "trash"
+                        | "restore"
+                        | "purge"
+                        | "trashCollection"
+                        | "restoreCollection"
+                        | "purgeCollection"
+                        | "archiveCollection"
+                        | "unarchiveCollection"
+                        | "moveCollection"
+                        | "reorderCollections"
+                        | "trackHabit"
+                        | "resumeTask"
+                )
             ) {
                 if let Some(path) = index {
                     let _ = store.index(path, None);
@@ -206,30 +235,39 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
             refresh(store);
             Ok(json!({"changed":true,"name":count.to_string()}))
         }
-        Command::CreateTasks(_) => {
-            let rows: Vec<Value> = serde_json::from_str(field(v, "data")?)?;
-            let token = creation_inverse(&rows)?;
-            store.create_tasks(&rows)?;
-            if rows
-                .iter()
-                .any(|r| !haru_model::graph::references(r).is_empty())
+        Command::CreateTasks(q) => {
+            // Legacy clients send a bare array. The envelope commits media in the same receipt.
+            let payload: Value = serde_json::from_str(field(v, "data")?)?;
+            let rows = payload.as_array().or_else(|| payload["tasks"].as_array())
+                .ok_or("Missing tasks")?;
+            let mut inverse = creation_patches(rows);
+            let created = store.create_tasks_with_media(
+                rows, q.requestID.as_deref(), &mut inverse, &payload["media"],
+            )?;
+            let token = serde_json::to_string(&inverse)?;
+            if created
+                && rows
+                    .iter()
+                    .any(|r| !haru_model::graph::references(r).is_empty())
             {
                 refresh(store);
             }
-            Ok(json!({"name":token}))
+            Ok(json!({"name":token,"changed":created}))
         }
         Command::Duplicate(_) if store.domain() == Domain::Tasks => {
             let original = store.get(field(v, "id")?)?;
             if original["revision"] != v["revision"] {
-                return Err("Task changed. Try again.".into());
+                return Err(haru_model::Error::Conflict("Task changed. Try again."));
             }
             let copy = haru_model::tasks::duplicate(
                 &original,
                 field(v, "data")?,
                 v["now"].as_f64().ok_or("Missing timestamp")?,
             )?;
-            let token = creation_inverse(std::slice::from_ref(&copy))?;
-            store.save(&copy)?;
+            let rows = std::slice::from_ref(&copy);
+            let mut inverse = creation_patches(rows);
+            store.create_tasks_with_undo(rows, None, &mut inverse)?;
+            let token = serde_json::to_string(&inverse)?;
             if let Some(path) = index {
                 let _ = store.index(path, Some(&copy));
             }
@@ -252,7 +290,8 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
             if let Some(path) = index {
                 let _ = store.index(path, Some(&row));
             }
-            if token.is_some() && store.domain() == Domain::Tasks {
+            if store.domain() == Domain::Tasks && (token.is_some() ||
+                (row.get("kind").is_none() && row["taskReference"].is_null() && row["collectionID"].is_string())) {
                 return Ok(json!({"name":token,"rows":[store.get(field(&row,"id")?)?]}));
             }
             Ok(json!({"name": token}))
@@ -264,7 +303,7 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
                 || row["trashed"] != false
                 || row["revision"] != v["revision"]
             {
-                return Err("Task changed. Try again.".into());
+                return Err(haru_model::Error::Conflict("Task changed. Try again."));
             }
             let now = v["now"].as_f64().ok_or("Missing timestamp")?;
             store.change_tasks(&json!({"now":now,"targets":[{"id":row["id"],"revision":row["revision"]}],"command":"toggle"}))?;
@@ -278,8 +317,12 @@ pub fn request(input: &str) -> Result<Value> {
     request_with_key(input, None)
 }
 pub fn request_with_key(input: &str, key: Option<&[u8]>) -> Result<Value> {
-    let v: Value = serde_json::from_str(input)?;
+    request_value(haru_api::decode_json(input)?,key)
+}
+pub fn request_value(v:Value,key:Option<&[u8]>)->Result<Value> {
     let command = decode_native(&v)?;
+    // Only fixed schema identifiers are allowed in diagnostics.
+    let _span = tracing::debug_span!(target:"haru.operations","request", action=command.action()).entered();
     if let Some(reply) = pure(&command, &v) {
         return reply;
     }
@@ -293,6 +336,23 @@ pub fn request_with_key(input: &str, key: Option<&[u8]>) -> Result<Value> {
         )?;
         return Ok(json!({}));
     }
+    // A detached preparation can resume on any worker. Give local plan reads
+    // a single bounded connection so they reuse the generation-checked catalog.
+    // Keep writes and private in-memory databases on their original connections.
+    if matches!(command, Command::LocalSchedule(_)) && std::path::Path::new(path).is_absolute() {
+        use std::sync::Mutex;
+        static SCHEDULER: Mutex<Option<(String, Store)>> = Mutex::new(None);
+        let mut slot = SCHEDULER.lock().map_err(|_| "Scheduler unavailable")?;
+        if slot.as_ref().is_none_or(|(name, _)| name != path) {
+            let store = match key {
+                Some(bytes) => Store::open_encrypted(path, domain, bytes)?,
+                None => Store::open(path, domain)?,
+            };
+            *slot = Some((path.to_owned(), store));
+        }
+        let (_, store) = slot.as_mut().ok_or("Store unavailable")?;
+        return checked_dispatch(store, key, domain, &command, &v);
+    }
     STORES.with(|slot| {
         let mut stores = slot.borrow_mut();
         if !stores.contains_key(path) {
@@ -303,14 +363,18 @@ pub fn request_with_key(input: &str, key: Option<&[u8]>) -> Result<Value> {
             stores.insert(path.to_string(), store);
         }
         let store = stores.get_mut(path).ok_or("Store unavailable")?;
-        if !store.accepts_key(key) {
-            return Err("Library protection changed. Quit all Haru apps and reopen.".into());
-        }
-        if store.domain() != domain {
-            return Err("Wrong database owner".into());
-        }
-        dispatch(store, &command, &v)
+        checked_dispatch(store, key, domain, &command, &v)
     })
+}
+
+fn checked_dispatch(store: &mut Store, key: Option<&[u8]>, domain: Domain, command: &Command, v: &Value) -> Result<Value> {
+    if !store.accepts_key(key) {
+        return Err(haru_model::Error::Conflict("Library protection changed. Quit all Haru apps and reopen."));
+    }
+    if store.domain() != domain {
+        return Err(haru_model::Error::Denied("Wrong database owner"));
+    }
+    dispatch(store, command, v)
 }
 
 pub(crate) fn pure(command: &Command, v: &Value) -> Option<Result<Value>> {

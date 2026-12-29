@@ -74,26 +74,21 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
         let state = row["status"].as_str().unwrap_or_default().trim();
         board.entry(state.into()).or_default().push(id);
         let deps: Vec<_> = dag.effective(row).filter(|d| !done.contains(d)).collect();
-        if let Some(at) = row["planned"]
-            .as_f64()
-            .or_else(|| row["start"].as_f64())
-            .or_else(|| row["date"].as_f64())
-        {
-            let begin = at.max(row["start"].as_f64().unwrap_or(at));
-            let finish = row["date"]
-                .as_f64()
-                .unwrap_or_else(|| begin + 60. * row["duration"].as_f64().unwrap_or(0.));
-            timeline.push(json!({"id":id,"start":begin,"end":finish.max(begin),"deadline":row["date"],"prerequisites":deps}));
+        // Availability and deadline constrain planning but neither allocates work.
+        let begin = row["planned"].as_f64();
+        if begin.is_some() || row["date"].is_number() {
+            let finish = begin.map(|at| at + 60. * row["duration"].as_f64().unwrap_or(0.));
+            timeline.push(json!({"id":id,"start":begin,"end":finish,"deadline":row["date"],"prerequisites":deps}));
         }
         if !deps.is_empty() || row["waiting"] == true {
             dependencies.push(json!({"id":id,"prerequisites":deps,"at":row["planned"].as_f64().or_else(||row["date"].as_f64())}));
         }
     }
+    let placement = |item: &Value| {
+        item["start"].as_f64().or_else(|| item["deadline"].as_f64()).unwrap_or(f64::INFINITY)
+    };
     timeline.sort_by(|a, b| {
-        a["start"]
-            .as_f64()
-            .unwrap()
-            .total_cmp(&b["start"].as_f64().unwrap())
+        placement(a).total_cmp(&placement(b))
             .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
     });
     dependencies.sort_by(|a, b| {
@@ -106,6 +101,20 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
         json!({"insights":insights(rows,v),"timeline":timeline,"board":board,"done":finished,"planned":upcoming,"dependencies":dependencies,"focus":focus,"count":completions,"sessionCount":sessions,"longest":longest,"skips":skipped}),
     )
 }
+#[test]
+fn deadline_does_not_allocate_work() {
+    let rows = json!([
+        {"id":"a","trashed":false,"planned":30,"duration":5,"date":800},
+        {"id":"b","trashed":false,"date":20},
+        {"id":"c","trashed":false,"start":10}
+    ]);
+    let report = review(rows.as_array().unwrap(), &json!({"dayStart":5,"dayEnd":12})).unwrap();
+    assert_eq!(report["timeline"], json!([
+        {"id":"b","start":null,"end":null,"deadline":20,"prerequisites":[]},
+        {"id":"a","start":30.0,"end":330.0,"deadline":800,"prerequisites":[]}
+    ]));
+}
+
 #[test]
 fn week_and_dependencies() {
     let rows = json!([{"id":"a","trashed":false,"completed":10,"history":[{"at":10,"skipped":false},{"at":6,"skipped":false}],"sessions":[{"start":1,"end":8}]},

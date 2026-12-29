@@ -46,7 +46,7 @@ impl Origin {
         }
         if let Some(scope) = &self.collection {
             if row["collectionID"] != scope.as_str() {
-                return Err("Outside collection grant".into());
+                return Err(haru_model::Error::Denied("Outside collection grant"));
             }
             if rev > 1 {
                 let old: Option<String> = tx.query_row(
@@ -55,7 +55,7 @@ impl Origin {
                     |r| r.get(0),
                 )?;
                 if old.as_ref() != Some(scope) {
-                    return Err("Outside collection grant".into());
+                    return Err(haru_model::Error::Denied("Outside collection grant"));
                 }
             }
         }

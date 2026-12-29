@@ -3,6 +3,17 @@ import SwiftUI
 
 @MainActor final class Privacy: ObservableObject {
   static let shared = Privacy()
+  private static let sharedLockKey = "HaruJournalLockEnabled"
+  private static var sharedDefaults: UserDefaults {
+    UserDefaults(suiteName: "group.haru.integration") ?? .standard
+  }
+  static var isJournalLockEnabled: Bool {
+    #if JOURNAL
+      return shared.enabled
+    #else
+      return sharedDefaults.bool(forKey: sharedLockKey)
+    #endif
+  }
   @Published private(set) var enabled = false
   @Published private(set) var locked = false
   @Published var message: String?
@@ -49,6 +60,7 @@ import SwiftUI
       verifier = defaults.data(forKey: "JournalAlternateUnlock")
       enabled = defaults.bool(forKey: "RequireJournalAuthentication")
       locked = enabled
+      Self.sharedDefaults.set(enabled, forKey: Self.sharedLockKey)
     #endif
   }
   func lock() {
@@ -77,6 +89,7 @@ import SwiftUI
         #endif
         enabled.toggle()
         defaults.set(enabled, forKey: "RequireJournalAuthentication")
+        Self.sharedDefaults.set(enabled, forKey: Self.sharedLockKey)
       }
       locked = false
       message = nil
@@ -95,8 +108,8 @@ struct PrivacyGate<Content: View>: View {
           #if JOURNAL
             if privacy.verifier != nil { AlternateUnlock(create: false).frame(maxWidth: 280) }
           #endif
-          Button("Unlock Journal") { Task { await privacy.authenticate() } }
-          if let error = privacy.message { Text(error).font(.caption) }
+          HaruButton("Unlock Journal") { Task { await privacy.authenticate() } }.buttonStyle(.haru(.primary, scale: .compact))
+          if let error = privacy.message { Text(error).font(HaruTypography.supporting).foregroundStyle(HaruColors.textSecondary) }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         content()
@@ -128,39 +141,50 @@ struct PrivacyGate<Content: View>: View {
     @SecretState private var password = ""
     @SecretState private var confirmation = ""
     var body: some View {
-      SecureField(
-        create ? "Separate passphrase (12+ characters)" : "Journal passphrase", text: $password)
-      if create { SecureField("Confirm passphrase", text: $confirmation) }
-      Button(create ? "Set alternate passphrase" : "Use passphrase") {
+      HaruSecureField(
+        title: create ? "Separate passphrase (12+ characters)" : "Journal passphrase",
+        text: $password,
+        variant: .form,
+        allowReveal: false
+      )
+      if create {
+        HaruSecureField(
+          title: "Confirm passphrase",
+          text: $confirmation,
+          variant: .form,
+          allowReveal: false
+        )
+      }
+      HaruButton(create ? "Set alternate passphrase" : "Use passphrase") {
         let pass = password
         password = ""
         confirmation = ""
         Task { await privacy.check(pass, create: create) }
-      }.disabled(privacy.checking || password.count < 12 || (create && password != confirmation))
+      }.buttonStyle(.haru(.secondary, scale: .compact, isPending: privacy.checking)).disabled(privacy.checking || password.count < 12 || (create && password != confirmation))
     }
   }
   struct JournalLockSettings: View {
     @ObservedObject var privacy = Privacy.shared
     var body: some View {
-      Section("Privacy") {
+      SettingsSection(title: "Journal lock") {
         Text(
-          "Require device authentication when returning to Journal on this device. This hides the interface. Ordinary entries and backups remain readable in storage."
-        ).font(.caption)
-        Button(privacy.enabled ? "Disable lock" : "Enable lock") {
+          "Require device authentication when returning to Journal on this device. This hides the interface. It does not change how entries or backups are encrypted."
+        ).font(HaruTypography.supporting).foregroundStyle(HaruColors.textSecondary)
+        HaruButton(privacy.enabled ? "Disable lock" : "Enable lock") {
           Task { await privacy.authenticate(toggle: true) }
         }
         if privacy.enabled {
-          Button("Lock Journal") { privacy.lock() }
+          HaruButton("Lock Journal") { privacy.lock() }
           Text(
             "An optional separate passphrase can also unlock this device. Device authentication remains available."
-          ).font(.caption)
+          ).font(HaruTypography.supporting).foregroundStyle(HaruColors.textSecondary)
           if privacy.verifier == nil {
             AlternateUnlock(create: true)
           } else {
-            Button("Remove alternate passphrase") { privacy.clearPassphrase() }
+            HaruButton("Remove alternate passphrase", role: .destructive) { privacy.clearPassphrase() }
           }
         }
-        if let message = privacy.message { Text(message).foregroundStyle(.red) }
+        if let message = privacy.message { Text(message).foregroundStyle(HaruColors.destructive) }
       }
     }
   }
@@ -186,23 +210,33 @@ struct PrivacyGate<Content: View>: View {
           "Only this attachment is encrypted. Keep your passphrase. There is no recovery. Dates and the rest of the entry remain visible."
         ).font(.caption)
         if draft.encrypted == nil || !text.isEmpty {
-          TextEditor(text: $text).disabled(draft.encrypted != nil).autocorrectionDisabled().frame(
-            minHeight: 130)
+          HaruTextArea(
+            title: "Secret note",
+            text: $text,
+            variant: .form,
+            minHeight: 130
+          )
+          .disabled(draft.encrypted != nil)
+          .autocorrectionDisabled()
         }
         if draft.encrypted == nil || text.isEmpty {
-          SecureField("Passphrase", text: $password)
+          HaruSecureField(title: "Passphrase", text: $password, variant: .form)
           if draft.encrypted == nil {
-            SecureField("Confirm passphrase (12+ characters)", text: $repeatPassword)
+            HaruSecureField(
+              title: "Confirm passphrase (12+ characters)",
+              text: $repeatPassword,
+              variant: .form
+            )
           }
-          Button(draft.encrypted == nil ? "Encrypt and attach" : "Decrypt") { run() }
+          HaruButton(draft.encrypted == nil ? "Encrypt and attach" : "Decrypt") { run() }
             .disabled(
               busy || password.isEmpty
                 || (draft.encrypted == nil
                   && (text.isEmpty || password.count < 12 || password != repeatPassword))
             )
         }
-        if let message { Text(message).foregroundStyle(.red) }
-        Button("Close") { dismiss() }
+        if let message { Text(message).foregroundStyle(HaruColors.validationError) }
+        HaruButton("Close") { dismiss() }
       }.padding().frame(idealWidth: 430, idealHeight: 440).interactiveDismissDisabled()
         .onDisappear {
           active = false

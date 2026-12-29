@@ -31,11 +31,10 @@
             samples[37] < limit ? "PASS" : "OVER TARGET"))
       }
       for term in ["읽다", "食べる", "台湾电脑", "run", "world"] {
-        var request = try Storage.Request(w.kind, "filter")
         var filter = SearchFilter()
         filter.text = term
         filter.pageSize = 50
-        request.filter = filter
+        let request = try Storage.Request(w.kind, .filter(filter: JSONEncoder().encode(filter)))
         var times = [Double]()
         for _ in 0..<20 {
           let start = CACurrentMediaTime()
@@ -98,14 +97,13 @@
       let domain = w.kind
       let peer = try Storage.directory("BenchmarkPeer").appending(path: domain.rawValue)
       try FileManager.default.createDirectory(at: peer, withIntermediateDirectories: true)
-      func remote(_ action: String) -> Storage.Request {
-        Storage.Request(benchmark: domain, action: action, directory: peer)
+      func remote(_ operation: HaruOperation) -> Storage.Request {
+        Storage.Request(benchmark: domain, operation: operation, directory: peer)
       }
       let account = "synthetic"
-      var bind = try Storage.Request(domain, "syncBind")
-      bind.account = account
+      let bind = try Storage.Request(domain, .syncBind(account: account))
       _ = try Storage.perform(bind, as: String.self)
-      _ = try Storage.perform(remote("syncBind"), as: String.self)
+      _ = try Storage.perform(remote(.syncBind(account: account)), as: String.self)
       for i in 0..<40 {
         #if TASKS
           let row = Todo(title: "Remote \(i)", body: "동기화", revision: 1)
@@ -114,11 +112,11 @@
         #else
           let row = Entry(date: Date(), body: "동기화 \(i)", revision: 1)
         #endif
-        var save = remote("save")
-        save.data = String(decoding: try JSONEncoder().encode(row), as: UTF8.self)
+        let data = String(decoding: try JSONEncoder().encode(row), as: UTF8.self)
+        let save = remote(.save(data: data, media: nil))
         _ = try Storage.perform(save, as: String.self)
       }
-      let packets = try Storage.perform(remote("syncPending"), as: String.self).records ?? []
+      let packets = try Storage.perform(remote(.syncPending(account: account)), as: String.self).records ?? []
       precondition(packets.count == 40)
       let initial = w.items.count
       let worker = DispatchQueue(label: "Haru benchmark replication")
@@ -127,10 +125,7 @@
       measure("Search during import", 100) { i in
         let packet = packets[i]
         worker.async(group: finished) {
-          var request = try! Storage.Request(domain, "syncImport")
-          request.account = account
-          request.name = packet.name
-          request.payload = packet.payload
+          let request = try! Storage.Request(domain, .syncImport(account: account, name: packet.name, payload: packet.payload.base64EncodedString()))
           begin.signal()
           let reply = try! Storage.perform(request, as: String.self)
           precondition(reply.changed == true)

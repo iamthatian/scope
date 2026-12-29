@@ -37,5 +37,8 @@ else
   echo "Doodle unavailable, using native Canvas" >&2
 fi
 clang $flags -c "$root/apple/Doodle/"{Scene,Index}.c
-libtool -static -o libHaruScene.a *.o
-mv libHaruScene.a "$out/"
+# Preserve active linker inputs when repeated builds produce the same library.
+ZERO_AR_DATE=1 libtool -static -o libHaruScene.a *.o
+if ! cmp -s libHaruScene.a "$out/libHaruScene.a"; then
+  mv libHaruScene.a "$out/"
+fi

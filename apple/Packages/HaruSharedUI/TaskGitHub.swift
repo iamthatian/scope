@@ -142,9 +142,9 @@
         if let ref = GitHubReference(address) {
           Link(ref.label, destination: ref.url)
           if current.githubURL != ref.url.absoluteString {
-            Button("Save link") { save(ref.url.absoluteString) }.buttonStyle(.borderedProminent)
+            HaruButton("Save link") { save(ref.url.absoluteString) }.buttonStyle(.borderedProminent)
           } else {
-            Button(busy ? "Checking…" : "Refresh status") { refresh(ref) }
+            HaruButton(busy ? "Checking…" : "Refresh status") { refresh(ref) }
               .disabled(busy)
               .task(id: ref.url) {
                 do {
@@ -156,7 +156,7 @@
               connected ? "Connected to " + ref.repository : "Private repository access"
             ) {
               if connected {
-                Button("Disconnect repository", role: .destructive) {
+                HaruButton("Disconnect repository", role: .destructive) {
                   do {
                     try GitHubAccess.set(nil, for: ref.repository)
                     watcher.invalidate()
@@ -170,8 +170,16 @@
                   "Use a fine-grained token with read access to Issues or Pull requests for this repository. It stays in this device’s Keychain."
                 )
                 .font(.caption).foregroundStyle(.secondary)
-                SecureField("GitHub token", text: $token).autocorrectionDisabled()
-                Button("Verify and connect") { refresh(ref, connecting: true) }
+                HaruSecureField(
+                  title: "GitHub token",
+                  text: $token,
+                  placeholder: "ghp_…",
+                  variant: .form,
+                  allowReveal: true
+                )
+                .autocorrectionDisabled()
+                HaruButton("Verify and connect") { refresh(ref, connecting: true) }
+                  .buttonStyle(.haru(.primary, scale: .compact, isPending: busy))
                   .disabled(busy || token.isEmpty)
               }
             }
@@ -206,7 +214,7 @@
               Text(result.title).font(.headline)
               Text(result.merged == true ? "Merged" : result.state.capitalized)
               if result.resolved && current.completed == nil && current.canceled == nil {
-                Button("Complete linked task") { if w.change([current], "toggle") { dismiss() } }
+                HaruButton("Complete linked task") { if w.change([current], "toggle") { dismiss() } }
                   .buttonStyle(.borderedProminent)
               }
             }
@@ -214,8 +222,8 @@
         } else if !address.isEmpty {
           Text("Use a github.com issue or pull request link.").foregroundStyle(.secondary)
         }
-        if let message { Text(message).foregroundStyle(.red) }
-        if row.githubURL != nil { Button("Remove link", role: .destructive) { save(nil) } }
+        if let message { Text(message).foregroundStyle(HaruColors.validationError) }
+        if row.githubURL != nil { HaruButton("Remove link", role: .destructive) { save(nil) } }
       } footer: {
         Text("Connected repositories refresh when you open this link. The task body stays private.")
       }

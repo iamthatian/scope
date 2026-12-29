@@ -91,7 +91,7 @@ fn import_is_atomic_and_replay_safe() {
     assert_eq!(a.version().unwrap(), v);
     sync(&mut a, &mut b);
     let rows = b.rows().unwrap();
-    assert_eq!(rows.len(), 6, "{rows:?}");
+    assert_eq!(rows.len(), 5, "{rows:?}");
     let parent = rows.iter().find(|r| r["title"] == "Parent").unwrap();
     let child = rows.iter().find(|r| r["title"] == "Child").unwrap();
     assert_eq!(child["parentID"], parent["id"]);
@@ -101,4 +101,278 @@ fn import_is_atomic_and_replay_safe() {
         parent["planned"].as_i64().unwrap() - parent["reminder"].as_i64().unwrap(),
         600
     );
+}
+
+fn step(id: &str, parent: Option<&str>) -> Value {
+    let mut row = json!({"id":id,"revision":1,"modified":0,"body":"","title":id,"project":"","trashed":false,"pinned":false});
+    if let Some(parent) = parent {
+        row["parentID"] = json!(parent);
+    }
+    row
+}
+
+fn change(db: &mut Store, id: &str, command: &str, now: f64) -> String {
+    let rev = db.get(id).unwrap()["revision"].clone();
+    run(db, &json!({"action":"taskChange","command":command,"now":now,"targets":[{"id":id,"revision":rev}]}))
+        .unwrap()["name"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn global_parent_completion_overrides_task_flags_and_tracks_preference_changes() {
+    let mut db = replica(Domain::Tasks);
+    let mut parent = step("p", Some("root"));
+    parent["autoFinish"] = json!(true);
+    db.create_tasks(&[
+        step("root", None),
+        parent,
+        step("a", Some("p")),
+        step("b", Some("p")),
+    ])
+    .unwrap();
+    let complete = |db: &mut Store, id: &str, enabled: bool, now: f64| {
+        let revision = db.get(id).unwrap()["revision"].clone();
+        run(db, &json!({
+            "action":"taskChange", "command":"complete", "now":now,
+            "autoCompleteParent":enabled, "targets":[{"id":id,"revision":revision}]
+        })).unwrap()
+    };
+    complete(&mut db, "a", true, 1.);
+    assert!(db.get("p").unwrap()["completed"].is_null());
+    complete(&mut db, "b", false, 2.);
+    assert!(db.get("p").unwrap()["completed"].is_null());
+    change(&mut db, "b", "reopen", 3.);
+    let undo = complete(&mut db, "b", true, 4.);
+    assert_eq!(db.get("root").unwrap()["completed"], 4.);
+    db.reverse_selection(undo["name"].as_str().unwrap(), 5.).unwrap();
+    for id in ["root", "p", "b"] {
+        assert!(db.get(id).unwrap()["completed"].is_null());
+    }
+}
+
+#[test]
+fn manual_and_automatic_completion_are_separate_and_reversible() {
+    let mut db = replica(Domain::Tasks);
+    let mut parent = step("p", None);
+    let child = step("c", Some("p"));
+    db.create_tasks(&[parent.clone(), child.clone()]).unwrap();
+    change(&mut db, "c", "complete", 1.);
+    assert!(db.get("p").unwrap()["completed"].is_null());
+    change(&mut db, "c", "reopen", 2.);
+    let undo = change(&mut db, "p", "completeAll", 3.);
+    assert_eq!(db.get("c").unwrap()["completed"], 3.);
+    let redo = db.reverse_selection(&undo, 4.).unwrap();
+    for id in ["c", "p"] {
+        assert!(db.get(id).unwrap()["completed"].is_null());
+    }
+    db.reverse_selection(&redo, 5.).unwrap();
+    change(&mut db, "c", "reopen", 6.);
+    assert_eq!(db.get("p").unwrap()["completed"], 3.);
+
+    let mut db = replica(Domain::Tasks);
+    parent["autoFinish"] = json!(true);
+    db.create_tasks(&[parent, child]).unwrap();
+    let undo = change(&mut db, "c", "complete", 7.);
+    assert_eq!(db.get("p").unwrap()["completed"], 7.);
+    let redo = db.reverse_selection(&undo, 8.).unwrap();
+    for id in ["c", "p"] {
+        assert!(db.get(id).unwrap()["completed"].is_null());
+    }
+    db.reverse_selection(&redo, 9.).unwrap();
+    change(&mut db, "c", "reopen", 10.);
+    assert!(db.get("p").unwrap()["completed"].is_null());
+    change(&mut db, "c", "trash", 11.);
+    assert!(db.get("p").unwrap()["completed"].is_null());
+}
+
+#[test]
+fn concurrent_child_prevents_stale_rollup_on_both_replicas() {
+    let mut a = replica(Domain::Tasks);
+    let mut b = replica(Domain::Tasks);
+    let mut parent = step("p", None);
+    parent["autoFinish"] = json!(true);
+    a.create_tasks(&[parent, step("c", Some("p"))]).unwrap();
+    sync(&mut a, &mut b);
+    change(&mut a, "c", "complete", 1.);
+    b.create_tasks(&[step("new", Some("p"))]).unwrap();
+    sync(&mut a, &mut b);
+    sync(&mut b, &mut a);
+    for db in [&a, &b] {
+        assert!(db.get("p").unwrap()["completed"].is_null());
+    }
+    change(&mut b, "new", "complete", 2.);
+    sync(&mut b, &mut a);
+    assert_eq!(a.get("p").unwrap()["completed"], 2.);
+    let new = step("later", Some("p"));
+    let result = run(
+        &mut a,
+        &json!({"action":"createTasks","data":json!([new]).to_string()}),
+    )
+    .unwrap();
+    assert!(a.get("p").unwrap()["completed"].is_null());
+    a.reverse_selection(result["name"].as_str().unwrap(), 3.)
+        .unwrap();
+    assert_eq!(a.get("p").unwrap()["completed"], 2.);
+}
+
+#[test]
+fn repeating_parent_resets_steps_and_undo_restores_occurrence() {
+    let mut db = replica(Domain::Tasks);
+    let mut parent = step("p", None);
+    parent["body"] = json!("- [x] First");
+    parent["recurrence"] = json!({"anchor":0,"cursor":0,"zone":"UTC","unit":"day","index":0,"days":21,"after":false,"interval":1,"reset":true});
+    db.create_tasks(&[parent, step("c", Some("p"))]).unwrap();
+    let undo = change(&mut db, "p", "completeAll", 1.);
+    assert_eq!(db.get("p").unwrap()["recurrence"]["index"], 1);
+    assert!(db.get("c").unwrap()["completed"].is_null());
+    assert_eq!(db.get("p").unwrap()["body"], "- [ ] First");
+    let redo = db.reverse_selection(&undo, 2.).unwrap();
+    assert_eq!(db.get("p").unwrap()["recurrence"]["index"], 0);
+    assert_eq!(db.get("p").unwrap()["body"], "- [x] First");
+    db.reverse_selection(&redo, 3.).unwrap();
+    assert_eq!(db.get("p").unwrap()["body"], "- [ ] First");
+}
+
+#[test]
+fn task_connections_reject_reverse_duplicates_self_links_and_cycles() {
+    let mut db = replica(Domain::Tasks);
+    let other = "A37995F8-F00A-442F-9CF4-933611B27E00";
+    db.create_tasks(&[step(ID, None), step(other, None)])
+        .unwrap();
+    let relate = |source: &str, target: &str| {
+        json!({
+            "action":"organize", "command":"link", "now":1.,
+            "targets":[{"id":source,"revision":1}],
+            "data":json!({"domain":"Tasks","id":target}).to_string()
+        })
+    };
+    assert!(run(&mut db, &relate(ID, ID)).is_err());
+    run(&mut db, &relate(ID, other)).unwrap();
+    assert!(run(&mut db, &relate(other, ID)).is_err());
+    let require = |source: &str, rev: i64, target: &str| {
+        json!({
+            "action":"taskChange","command":"require","now":2.,"value":target,
+            "targets":[{"id":source,"revision":rev}]
+        })
+    };
+    run(&mut db, &require(ID, 2, other)).unwrap();
+    assert!(run(&mut db, &require(other, 1, ID)).is_err());
+    assert!(run(&mut db, &require(other, 1, other)).is_err());
+    assert_eq!(db.get(ID).unwrap()["dependencies"], json!([other]));
+}
+
+#[test]
+fn habit_days_replicate_without_task_occurrences() {
+    let mut a = replica(Domain::Tasks);
+    let mut b = replica(Domain::Tasks);
+    let mut habit = json!({"id":"group:read","kind":"habit","name":"Read","body":"","revision":1,
+        "habit":{"details":"","paused":false,"goals":[{"from":"2026-12-28","target":0,
+        "schedule":"weekly","weekdays":[],"firstWeekday":2,"unit":"minutes"}]}});
+    assert!(a.save(&habit).is_err());
+    habit["habit"]["goals"][0]["target"] = json!(150);
+    a.save(&habit).unwrap();
+    sync(&mut a, &mut b);
+    let entry = |day: &str| {
+        json!({"id":format!("group:read:{day}"),"kind":"habitDay","name":day,"body":"","revision":1,
+        "checkIn":{"habitID":"group:read","day":day,"zone":"Asia/Seoul","amount":30,"recorded":42}})
+    };
+    assert!(a.save(&entry("2026-12-32")).is_err());
+    a.save(&entry("2026-12-28")).unwrap();
+    b.save(&entry("2026-12-29")).unwrap();
+    sync(&mut a, &mut b);
+    sync(&mut b, &mut a);
+    for db in [&mut a, &mut b] {
+        for day in ["28", "29"] {
+            assert_eq!(
+                db.get(&format!("group:read:2026-12-{day}")).unwrap()["checkIn"]["amount"],
+                30
+            );
+        }
+        let plan = db
+            .local_schedule(db.version().unwrap(), &json!({"scope":"All","dayEnd":800}))
+            .unwrap();
+        assert!(!plan.to_string().contains("group:read"), "{plan}");
+    }
+
+    let change = |command: &str, revision: i64| {
+        json!({
+            "action":"organize","command":command,"now":100.,
+            "targets":[{"id":"group:read","revision":revision}]
+        })
+    };
+    run(&mut a, &change("trashCollection", 1)).unwrap();
+    run(&mut a, &change("restoreCollection", 2)).unwrap();
+    assert_eq!(
+        a.get("group:read:2026-12-28").unwrap()["checkIn"]["amount"],
+        30
+    );
+    run(&mut a, &change("trashCollection", 3)).unwrap();
+    run(&mut a, &change("purgeCollection", 4)).unwrap();
+    sync(&mut a, &mut b);
+    for id in [
+        "group:read",
+        "group:read:2026-12-28",
+        "group:read:2026-12-29",
+    ] {
+        let row = b.get(id).unwrap();
+        assert_eq!(row["purged"], true);
+        assert!(row["habit"].is_null() && row["checkIn"].is_null());
+    }
+}
+
+#[test]
+fn habit_conversion_preserves_task_and_checks_revisions() {
+    let mut db = replica(Domain::Tasks);
+    let mut task = step(ID, None);
+    let rule = json!({"anchor":0,"cursor":0,"zone":"UTC","unit":"day","days":1,
+        "interval":1,"index":1,"after":false,"reset":true});
+    task["recurrence"] = rule.clone();
+    task["planned"] = json!(0);
+    task["history"] = json!([{"scheduled":-86400,"at":-86400,"skipped":false}]);
+    db.create_tasks(&[task.clone()]).unwrap();
+    let habit = json!({"id":"group:read","kind":"habit","name":"Read","body":"","revision":1,
+        "habit":{"sourceTask":ID,"details":"","paused":false,"goals":[{"from":"2026-12-28",
+        "target":1,"schedule":"daily","weekdays":[],"firstWeekday":2,"unit":"count"}]}});
+    let start = json!({"action":"organize","command":"trackHabit","now":10.,
+        "targets":[{"id":ID,"revision":1}],"data":habit.to_string()});
+    run(&mut db, &start).unwrap();
+    assert!(run(&mut db, &start).is_err());
+    let plan = db.local_schedule(db.version().unwrap(), &json!({"scope":"All","dayEnd":800})).unwrap();
+    assert!(!plan.to_string().contains(ID));
+    let stop = json!({"action":"organize","command":"resumeTask","now":20.,
+        "targets":[{"id":"group:read","revision":1}],
+        "data":json!({"planned":3600,"recurrence":rule}).to_string()});
+    run(&mut db, &stop).unwrap();
+    let restored = db.get(ID).unwrap();
+    assert_eq!(restored["title"], "Read");
+    assert_eq!(restored["history"], task["history"]);
+    assert!(restored["habitOwner"].is_null());
+    assert_eq!(db.get("group:read").unwrap()["habit"]["stopped"], true);
+}
+
+#[test]
+fn board_worker_reads_only_the_requested_library_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tasks.sqlite");
+    let mut writer = Store::open(path.to_str().unwrap(), Domain::Tasks).unwrap();
+    let read = |generation: i64, board: bool| {
+        let data = json!({"scope":"All", "dayEnd":800, "boardOnly":board});
+        query(json!({"domain":"Tasks", "path":path, "action":"localSchedule",
+            "version":generation, "data":data.to_string()}))
+    };
+    let prior = writer.version().unwrap();
+    assert_eq!(read(prior, false)["rows"][0]["order"], json!([]));
+    writer.create_tasks(&[json!({"id":ID,"revision":1,"modified":0,"body":"",
+        "project":"","title":"Review","trashed":false,"pinned":true})]).unwrap();
+    let current = writer.version().unwrap();
+    assert_ne!(current, prior);
+    let list = read(current, false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            assert_eq!(read(prior, true), json!({}));
+            let board = read(current, true);
+            assert_eq!(board["rows"][0]["order"], json!([ID]));
+            assert_eq!(board["rows"][0]["order"], list["rows"][0]["order"]);
+            assert!(board["rows"][0].get("matrix").is_none());
+        });
+    });
 }

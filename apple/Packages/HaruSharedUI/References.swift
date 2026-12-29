@@ -1,11 +1,11 @@
 import SwiftUI
 
 extension EntityRef {
-  var address: String { domain.scheme + "://" + domain.singular + "/" + id.uuidString }
+  var address: String { domain.entityURL(id).absoluteString }
 
   static func parse(_ text: String) -> Self? {
-    guard let url = URL(string: text), let id = UUID(uuidString: url.lastPathComponent),
-      let domain = Kind.allCases.first(where: { $0.scheme == url.scheme })
+    guard let url = URL(string: text), let domain = Kind.allCases.first(where: { $0.scheme == url.scheme }),
+      let id = domain.entityID(url)
     else { return nil }
     let ref = Self(domain: domain, id: id)
     return ref.address.caseInsensitiveCompare(text) == .orderedSame ? ref : nil
@@ -38,25 +38,39 @@ struct References<R: Entity>: View {
   @GraphState private var graph = false
   @GraphState private var board = false
   var body: some View {
-    Menu {
+    HaruActionPopover {
       #if NOTES
-      Button("Whiteboard", systemImage: "rectangle.on.rectangle.angled") { board = true }
-      #endif
-      Button("Show backlinks", systemImage: "point.3.connected.trianglepath.dotted") { graph = true }
-      ShareLink(item: row.referenceText) {
-        Label("Share item link", systemImage: "square.and.arrow.up")
+      HaruButton("Whiteboard", systemImage: "rectangle.on.rectangle.angled") {
+        if let owner = library as? Notebook, let note = owner.item(row.id), owner.selected == row.id {
+          owner.openBoard(note)
+        } else {
+          board = true
+        }
       }
+      #endif
+      #if TASKS
+      HaruButton("Show in graph", systemImage: "arrow.triangle.branch") {
+        (library as? TaskList)?.showGraph(row.id)
+      }
+      #else
+      HaruButton("Show backlinks", systemImage: "point.3.connected.trianglepath.dotted") { graph = true }
+      #endif
+      ShareLink(item: row.referenceText) {
+        Label("Copy link", systemImage: "square.and.arrow.up")
+      }
+      .buttonStyle(.haru(.ghost, expand: true))
+      .haruTooltip(String(localized: "Copy link"))
       if row.links.isEmpty { Text("Drop an item here to link it") }
       ForEach(row.links) { link in
         let target = link.target
         let name = target.domain.singular.capitalized + " " + target.id.uuidString.prefix(8)
         #if os(macOS)
-          Button("Open " + name) { library.follow(target) }
+          HaruButton(verbatim: "Open " + name) { library.follow(target) }
         #else
           if let url = URL(string: target.address) { Link("Open " + name, destination: url) }
         #endif
         if link.relation == .related {
-          Button("Unlink " + name) { library.organize([row], "unlink", name: link.id.uuidString) }
+          HaruButton(verbatim: "Unlink " + name) { library.organize([row], "unlink", name: link.id.uuidString) }
         }
       }
     } label: {
@@ -66,19 +80,24 @@ struct References<R: Entity>: View {
       )
       .labelStyle(.iconOnly)
     }
+    .haruTooltip(
+      String(localized: "Related items (\(row.links.count))"),
+      description: String(localized: "Drop a Haru item to link it")
+    )
     #if NOTES
     .sheet(isPresented: $board) {
       if let owner = library as? Notebook {
-        NoteBoard(w: owner, id: row.id)
+        NoteBoard(w: owner, id: row.id).haruTooltipHost()
       }
     }
     #endif
+    #if !TASKS
     .sheet(isPresented: $graph) {
       if let owner = library as? AppModel {
-        GraphSheet(w: owner, focus: row.id, projection: .backlinks)
+        GraphSheet(w: owner, focus: row.id, projection: .backlinks).haruTooltipHost()
       }
     }
-    .help("Drop a Haru item to link it")
+    #endif
     .referenceTarget(library, row)
     .disabled(row.revision == 0 || row.trashed)
   }

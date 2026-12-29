@@ -21,7 +21,6 @@
 /* End PBXAggregateTarget section */
 
 /* Begin PBXBuildFile section */
-		BE0000000000000000000013 = {isa = PBXBuildFile; fileRef = BE0000000000000000000014; };
 		AC0000000000000000000019 /* Share/Share.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000000000000000000000 /* Share/Share.swift */; };
 		AC000000000000000000001A /* Packages/HaruPlatform/ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000000000000000000001 /* Packages/HaruPlatform/ShareInbox.swift */; };
 		AC000000000000000000001B /* HaruNotesCaptureShare.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AC0000000000000000000015 /* HaruNotesCaptureShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -40,6 +39,30 @@
 		AD0000000000000000000041 /* Widgets/CaptureWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000000 /* Widgets/CaptureWidget.swift */; };
 		AD0000000000000000000042 /* Packages/HaruPlatform/OpenCaptureIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD0000000000000000000001 /* Packages/HaruPlatform/OpenCaptureIntent.swift */; };
 		AD0000000000000000000043 /* HaruJournalCaptureWidget.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AD000000000000000000003D /* HaruJournalCaptureWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AE5100000000000000000001 /* Packages/HaruPlatform/HabitWidgetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE5100000000000000000000 /* Packages/HaruPlatform/HabitWidgetStore.swift */; };
+		AE5100000000000000000002 /* Packages/HaruPlatform/ShareInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000000000000000000001 /* Packages/HaruPlatform/ShareInbox.swift */; };
+		BE0000000000000000000003 /* Watch/HaruWatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE0000000000000000000001 /* Watch/HaruWatch.swift */; };
+		BE0000000000000000000004 /* HaruWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = BE0000000000000000000002 /* HaruWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		BE0000000000000000000013 /* Watch/Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BE0000000000000000000014 /* Watch/Assets.xcassets */; };
+		CA1100000000000000000001 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000002 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000003 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000004 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000005 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000006 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000007 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000008 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1100000000000000000009 /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA110000000000000000000A /* Localization/Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1100000000000000000000 /* Localization/Localizable.xcstrings */; };
+		CA1400000000000000000010 /* Localization/Tasks/InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1300000000000000000000 /* Localization/Tasks/InfoPlist.xcstrings */; };
+		CA1400000000000000000011 /* Localization/Tasks/AppShortcuts.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1300000000000000000001 /* Localization/Tasks/AppShortcuts.xcstrings */; };
+		CA1400000000000000000020 /* Localization/Notes/InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1300000000000000000002 /* Localization/Notes/InfoPlist.xcstrings */; };
+		CA1400000000000000000021 /* Localization/Writing/AppShortcuts.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1300000000000000000003 /* Localization/Writing/AppShortcuts.xcstrings */; };
+		CA1400000000000000000030 /* Localization/Journal/InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1300000000000000000004 /* Localization/Journal/InfoPlist.xcstrings */; };
+		CA1400000000000000000031 /* Localization/Writing/AppShortcuts.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = CA1300000000000000000003 /* Localization/Writing/AppShortcuts.xcstrings */; };
+		D9B200000000000000000008 /* InlineRender in Resources */ = {isa = PBXBuildFile; fileRef = D9B200000000000000000000 /* InlineRender */; };
+		D9B200000000000000000009 /* InlineRender in Resources */ = {isa = PBXBuildFile; fileRef = D9B200000000000000000000 /* InlineRender */; };
+		D9B20000000000000000000A /* InlineRender in Resources */ = {isa = PBXBuildFile; fileRef = D9B200000000000000000000 /* InlineRender */; };
 		F0000000000000000000006B /* ../build/bindings/haru_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000005 /* ../build/bindings/haru_ffi.swift */; };
 		F0000000000000000000006C /* Apps/Tasks/Model.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000069 /* Apps/Tasks/Model.swift */; };
 		F00000000000000000000070 /* PhoneConfig/Tasks.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000006E /* PhoneConfig/Tasks.xcassets */; };
@@ -49,9 +72,6 @@
 		F00000000000000000000133 /* ../build/bindings/haru_ffi.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000005 /* ../build/bindings/haru_ffi.swift */; };
 		F00000000000000000000134 /* Apps/Journal/Model.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000131 /* Apps/Journal/Model.swift */; };
 		F00000000000000000000138 /* PhoneConfig/Journal.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000136 /* PhoneConfig/Journal.xcassets */; };
-		BE0000000000000000000003 = {isa = PBXBuildFile; fileRef = BE0000000000000000000001; };
-		BE0000000000000000000004 = {isa = PBXBuildFile; fileRef = BE0000000000000000000002; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
-
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -118,8 +138,13 @@
 			remoteGlobalIDString = AD000000000000000000003C;
 			remoteInfo = HaruJournalCaptureWidget;
 		};
-		BE0000000000000000000011 = {isa = PBXContainerItemProxy; containerPortal = F00000000000000000000001; proxyType = 1; remoteGlobalIDString = BE0000000000000000000007; remoteInfo = HaruWatch; };
-
+		BE0000000000000000000011 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F00000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = BE0000000000000000000007;
+			remoteInfo = HaruWatch;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -159,12 +184,20 @@
 			name = "Embed App Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		BE0000000000000000000006 = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = "$(CONTENTS_FOLDER_PATH)/Watch"; dstSubfolderSpec = 16; files = (BE0000000000000000000004, ); name = "Embed Watch Content"; runOnlyForDeploymentPostprocessing = 0; };
-
+		BE0000000000000000000006 /* Embed Watch Content */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
+			dstSubfolderSpec = 16;
+			files = (
+				BE0000000000000000000004 /* HaruWatch.app in Embed Watch Content */,
+			);
+			name = "Embed Watch Content";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
-		BE0000000000000000000014 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Watch/Assets.xcassets; sourceTree = SOURCE_ROOT; };
 		AC0000000000000000000000 /* Share/Share.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Share/Share.swift; sourceTree = SOURCE_ROOT; };
 		AC0000000000000000000001 /* Packages/HaruPlatform/ShareInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Packages/HaruPlatform/ShareInbox.swift; sourceTree = SOURCE_ROOT; };
 		AC0000000000000000000015 /* HaruNotesCaptureShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruNotesCaptureShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -175,6 +208,17 @@
 		AD0000000000000000000015 /* HaruNotesCaptureWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruNotesCaptureWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		AD0000000000000000000029 /* HaruTasksCaptureWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruTasksCaptureWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		AD000000000000000000003D /* HaruJournalCaptureWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = HaruJournalCaptureWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		AE5100000000000000000000 /* Packages/HaruPlatform/HabitWidgetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Packages/HaruPlatform/HabitWidgetStore.swift; sourceTree = SOURCE_ROOT; };
+		BE0000000000000000000001 /* Watch/HaruWatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Watch/HaruWatch.swift; sourceTree = SOURCE_ROOT; };
+		BE0000000000000000000002 /* HaruWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = HaruWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BE0000000000000000000014 /* Watch/Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Watch/Assets.xcassets; sourceTree = SOURCE_ROOT; };
+		CA1100000000000000000000 /* Localization/Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localization/Localizable.xcstrings; sourceTree = "<group>"; };
+		CA1300000000000000000000 /* Localization/Tasks/InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localization/Tasks/InfoPlist.xcstrings; sourceTree = "<group>"; };
+		CA1300000000000000000001 /* Localization/Tasks/AppShortcuts.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localization/Tasks/AppShortcuts.xcstrings; sourceTree = "<group>"; };
+		CA1300000000000000000002 /* Localization/Notes/InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localization/Notes/InfoPlist.xcstrings; sourceTree = "<group>"; };
+		CA1300000000000000000003 /* Localization/Writing/AppShortcuts.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localization/Writing/AppShortcuts.xcstrings; sourceTree = "<group>"; };
+		CA1300000000000000000004 /* Localization/Journal/InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localization/Journal/InfoPlist.xcstrings; sourceTree = "<group>"; };
+		D9B200000000000000000000 /* InlineRender */ = {isa = PBXFileReference; lastKnownFileType = folder; path = InlineRender; sourceTree = "<group>"; };
 		F00000000000000000000005 /* ../build/bindings/haru_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../build/bindings/haru_ffi.swift; sourceTree = "<group>"; };
 		F00000000000000000000006 /* PhoneConfig/Phone.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = PhoneConfig/Phone.xcconfig; sourceTree = "<group>"; };
 		F00000000000000000000068 /* HaruTasks.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = HaruTasks.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -186,9 +230,6 @@
 		F00000000000000000000130 /* HaruJournal.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = HaruJournal.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F00000000000000000000131 /* Apps/Journal/Model.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Apps/Journal/Model.swift; sourceTree = "<group>"; };
 		F00000000000000000000136 /* PhoneConfig/Journal.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = PhoneConfig/Journal.xcassets; sourceTree = "<group>"; };
-		BE0000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Watch/HaruWatch.swift; sourceTree = SOURCE_ROOT; };
-		BE0000000000000000000002 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = HaruWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
-
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -225,6 +266,7 @@
 			children = (
 				AC0000000000000000000001 /* Packages/HaruPlatform/ShareInbox.swift */,
 				AD0000000000000000000001 /* Packages/HaruPlatform/OpenCaptureIntent.swift */,
+				AE5100000000000000000000 /* Packages/HaruPlatform/HabitWidgetStore.swift */,
 			);
 			name = "Recovered References";
 			sourceTree = "<group>";
@@ -232,8 +274,15 @@
 		F00000000000000000000002 = {
 			isa = PBXGroup;
 			children = (
-				BE0000000000000000000001,
-				BE0000000000000000000014,
+				CA1100000000000000000000 /* Localization/Localizable.xcstrings */,
+				D9B200000000000000000000 /* InlineRender */,
+				CA1300000000000000000004 /* Localization/Journal/InfoPlist.xcstrings */,
+				CA1300000000000000000003 /* Localization/Writing/AppShortcuts.xcstrings */,
+				CA1300000000000000000002 /* Localization/Notes/InfoPlist.xcstrings */,
+				CA1300000000000000000001 /* Localization/Tasks/AppShortcuts.xcstrings */,
+				CA1300000000000000000000 /* Localization/Tasks/InfoPlist.xcstrings */,
+				BE0000000000000000000001 /* Watch/HaruWatch.swift */,
+				BE0000000000000000000014 /* Watch/Assets.xcassets */,
 				AC0000000000000000000000 /* Share/Share.swift */,
 				AD0000000000000000000000 /* Widgets/CaptureWidget.swift */,
 				F0000000000000000000001E /* Phone */,
@@ -257,7 +306,7 @@
 		F00000000000000000000003 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				BE0000000000000000000002,
+				BE0000000000000000000002 /* HaruWatch.app */,
 				AC000000000000000000003D /* HaruJournalCaptureShare.appex */,
 				AD000000000000000000003D /* HaruJournalCaptureWidget.appex */,
 				AC0000000000000000000029 /* HaruTasksCaptureShare.appex */,
@@ -279,6 +328,7 @@
 			buildConfigurationList = AC000000000000000000001C /* Build configuration list for PBXNativeTarget "HaruNotesCaptureShare" */;
 			buildPhases = (
 				AC0000000000000000000016 /* Sources */,
+				CA1200000000000000000001 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -294,6 +344,7 @@
 			buildConfigurationList = AC0000000000000000000030 /* Build configuration list for PBXNativeTarget "HaruTasksCaptureShare" */;
 			buildPhases = (
 				AC000000000000000000002A /* Sources */,
+				CA1200000000000000000002 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -309,6 +360,7 @@
 			buildConfigurationList = AC0000000000000000000044 /* Build configuration list for PBXNativeTarget "HaruJournalCaptureShare" */;
 			buildPhases = (
 				AC000000000000000000003E /* Sources */,
+				CA1200000000000000000003 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -324,6 +376,7 @@
 			buildConfigurationList = AD000000000000000000001C /* Build configuration list for PBXNativeTarget "HaruNotesCaptureWidget" */;
 			buildPhases = (
 				AD0000000000000000000016 /* Sources */,
+				CA1200000000000000000004 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -339,6 +392,7 @@
 			buildConfigurationList = AD0000000000000000000030 /* Build configuration list for PBXNativeTarget "HaruTasksCaptureWidget" */;
 			buildPhases = (
 				AD000000000000000000002A /* Sources */,
+				CA1200000000000000000005 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -354,6 +408,7 @@
 			buildConfigurationList = AD0000000000000000000044 /* Build configuration list for PBXNativeTarget "HaruJournalCaptureWidget" */;
 			buildPhases = (
 				AD000000000000000000003E /* Sources */,
+				CA1200000000000000000006 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -364,11 +419,27 @@
 			productReference = AD000000000000000000003D /* HaruJournalCaptureWidget.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		BE0000000000000000000007 /* HaruWatch */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BE0000000000000000000008 /* Build configuration list for PBXNativeTarget "HaruWatch" */;
+			buildPhases = (
+				BE0000000000000000000005 /* Sources */,
+				BE0000000000000000000015 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = HaruWatch;
+			productName = HaruWatch;
+			productReference = BE0000000000000000000002 /* HaruWatch.app */;
+			productType = "com.apple.product-type.application";
+		};
 		F00000000000000000000064 /* HaruTasksPhone */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = F00000000000000000000065 /* Build configuration list for PBXNativeTarget "HaruTasksPhone" */;
 			buildPhases = (
-				BE0000000000000000000006,
+				BE0000000000000000000006 /* Embed Watch Content */,
 				AC000000000000000000002B /* Embed App Extensions */,
 				F0000000000000000000006A /* Sources */,
 				F0000000000000000000006F /* Resources */,
@@ -376,7 +447,7 @@
 			buildRules = (
 			);
 			dependencies = (
-				BE0000000000000000000012,
+				BE0000000000000000000012 /* PBXTargetDependency */,
 				AC000000000000000000002C /* PBXTargetDependency */,
 				AD000000000000000000002C /* PBXTargetDependency */,
 				F0000000000000000000006D /* PBXTargetDependency */,
@@ -447,8 +518,6 @@
 			productReference = F00000000000000000000130 /* HaruJournal.app */;
 			productType = "com.apple.product-type.application";
 		};
-		BE0000000000000000000007 = {isa = PBXNativeTarget; buildConfigurationList = BE0000000000000000000008; buildPhases = (BE0000000000000000000005, BE0000000000000000000015, ); buildRules = (); dependencies = (); name = HaruWatch; productName = HaruWatch; productReference = BE0000000000000000000002; productType = "com.apple.product-type.application"; };
-
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -475,6 +544,24 @@
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				en,
+				ko,
+				ja,
+				"zh-Hans",
+				"zh-Hant",
+				es,
+				"pt-BR",
+				"pt-PT",
+				fr,
+				de,
+				it,
+				nl,
+				ru,
+				ar,
+				hi,
+				vi,
+				th,
+				tr,
+				id,
 				Base,
 			);
 			mainGroup = F00000000000000000000002;
@@ -483,7 +570,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				BE0000000000000000000007,
+				BE0000000000000000000007 /* HaruWatch */,
 				AC000000000000000000003C /* HaruJournalCaptureShare */,
 				AD000000000000000000003C /* HaruJournalCaptureWidget */,
 				AC0000000000000000000028 /* HaruTasksCaptureShare */,
@@ -499,11 +586,71 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		BE0000000000000000000015 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (BE0000000000000000000013, ); runOnlyForDeploymentPostprocessing = 0; };
+		BE0000000000000000000015 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000007 /* Localization/Localizable.xcstrings in Resources */,
+				BE0000000000000000000013 /* Watch/Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000001 /* Localization/Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000002 /* Localization/Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000003 /* Localization/Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000004 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000004 /* Localization/Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000005 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000005 /* Localization/Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		CA1200000000000000000006 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CA1100000000000000000006 /* Localization/Localizable.xcstrings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		F0000000000000000000006F /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				CA1100000000000000000008 /* Localization/Localizable.xcstrings in Resources */,
+				D9B200000000000000000008 /* InlineRender in Resources */,
+				CA1400000000000000000011 /* Localization/Tasks/AppShortcuts.xcstrings in Resources */,
+				CA1400000000000000000010 /* Localization/Tasks/InfoPlist.xcstrings in Resources */,
 				F00000000000000000000070 /* PhoneConfig/Tasks.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -512,6 +659,10 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				CA1100000000000000000009 /* Localization/Localizable.xcstrings in Resources */,
+				D9B200000000000000000009 /* InlineRender in Resources */,
+				CA1400000000000000000021 /* Localization/Writing/AppShortcuts.xcstrings in Resources */,
+				CA1400000000000000000020 /* Localization/Notes/InfoPlist.xcstrings in Resources */,
 				F000000000000000000000D4 /* PhoneConfig/Notes.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -520,6 +671,10 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				CA110000000000000000000A /* Localization/Localizable.xcstrings in Resources */,
+				D9B20000000000000000000A /* InlineRender in Resources */,
+				CA1400000000000000000031 /* Localization/Writing/AppShortcuts.xcstrings in Resources */,
+				CA1400000000000000000030 /* Localization/Journal/InfoPlist.xcstrings in Resources */,
 				F00000000000000000000138 /* PhoneConfig/Journal.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -588,6 +743,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				AD000000000000000000002D /* Widgets/CaptureWidget.swift in Sources */,
+				AE5100000000000000000001 /* Packages/HaruPlatform/HabitWidgetStore.swift in Sources */,
+				AE5100000000000000000002 /* Packages/HaruPlatform/ShareInbox.swift in Sources */,
 				AD000000000000000000002E /* Packages/HaruPlatform/OpenCaptureIntent.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -598,6 +755,14 @@
 			files = (
 				AD0000000000000000000041 /* Widgets/CaptureWidget.swift in Sources */,
 				AD0000000000000000000042 /* Packages/HaruPlatform/OpenCaptureIntent.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BE0000000000000000000005 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BE0000000000000000000003 /* Watch/HaruWatch.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -628,8 +793,6 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		BE0000000000000000000005 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (BE0000000000000000000003, ); runOnlyForDeploymentPostprocessing = 0; };
-
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -663,6 +826,11 @@
 			target = AD000000000000000000003C /* HaruJournalCaptureWidget */;
 			targetProxy = AD0000000000000000000048 /* PBXContainerItemProxy */;
 		};
+		BE0000000000000000000012 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = BE0000000000000000000007 /* HaruWatch */;
+			targetProxy = BE0000000000000000000011 /* PBXContainerItemProxy */;
+		};
 		F0000000000000000000006D /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = F00000000000000000000014 /* PhoneRust */;
@@ -678,8 +846,6 @@
 			target = F00000000000000000000014 /* PhoneRust */;
 			targetProxy = 1BB83B7530E0C00500F812E5 /* PBXContainerItemProxy */;
 		};
-		BE0000000000000000000012 = {isa = PBXTargetDependency; target = BE0000000000000000000007; targetProxy = BE0000000000000000000011; };
-
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -876,6 +1042,7 @@
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Widgets/TasksPhone.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = NY5862KS94;
@@ -884,11 +1051,11 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MARKETING_VERSION = 0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "dev.ianpark.haru-tasks.widget";
-                SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TASKS";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TASKS";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
@@ -899,6 +1066,7 @@
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Widgets/TasksPhone.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = NY5862KS94;
@@ -907,11 +1075,11 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				MARKETING_VERSION = 0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "dev.ianpark.haru-tasks.widget";
-                SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TASKS";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TASKS";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
@@ -961,11 +1129,55 @@
 			};
 			name = Release;
 		};
+		BE0000000000000000000009 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 3;
+				DEVELOPMENT_TEAM = NY5862KS94;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Watch/Info.plist;
+				MARKETING_VERSION = 0.2;
+				PRODUCT_BUNDLE_IDENTIFIER = "dev.ianpark.haru-tasks.watchkitapp";
+				PRODUCT_NAME = HaruWatch;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "watchos watchsimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Debug;
+		};
+		BE0000000000000000000010 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 3;
+				DEVELOPMENT_TEAM = NY5862KS94;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Watch/Info.plist;
+				MARKETING_VERSION = 0.2;
+				PRODUCT_BUNDLE_IDENTIFIER = "dev.ianpark.haru-tasks.watchkitapp";
+				PRODUCT_NAME = HaruWatch;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "watchos watchsimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
 		F0000000000000000000000B /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				SDKROOT = iphoneos;
+				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
 			name = Debug;
@@ -974,7 +1186,9 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				SDKROOT = iphoneos;
+				SWIFT_EMIT_LOC_STRINGS = YES;
 			};
 			name = Release;
 		};
@@ -1005,6 +1219,7 @@
 				HARU_SCHEME = "haru-tasks";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) HARU_APP_GROUPS TASKS";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
@@ -1015,6 +1230,7 @@
 				HARU_DOMAIN = Tasks;
 				HARU_SCHEME = "haru-tasks";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) HARU_APP_GROUPS TASKS";
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -1023,10 +1239,10 @@
 			baseConfigurationReference = F00000000000000000000006 /* PhoneConfig/Phone.xcconfig */;
 			buildSettings = {
 				HARU_DOMAIN = Notes;
-				TARGETED_DEVICE_FAMILY = "1,2";
 				HARU_SCHEME = "haru-notes";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) HARU_APP_GROUPS NOTES";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
@@ -1035,9 +1251,9 @@
 			baseConfigurationReference = F00000000000000000000006 /* PhoneConfig/Phone.xcconfig */;
 			buildSettings = {
 				HARU_DOMAIN = Notes;
-				TARGETED_DEVICE_FAMILY = "1,2";
 				HARU_SCHEME = "haru-notes";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) HARU_APP_GROUPS NOTES";
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -1062,10 +1278,6 @@
 			};
 			name = Release;
 		};
-		BE0000000000000000000009 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 3; DEVELOPMENT_TEAM = NY5862KS94; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = Watch/Info.plist; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; MARKETING_VERSION = 0.2; PRODUCT_BUNDLE_IDENTIFIER = "dev.ianpark.haru-tasks.watchkitapp"; PRODUCT_NAME = HaruWatch; SDKROOT = watchos; SKIP_INSTALL = YES; SUPPORTED_PLATFORMS = "watchos watchsimulator"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 4; WATCHOS_DEPLOYMENT_TARGET = 10.0; }; name = Debug; };
-
-		BE0000000000000000000010 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 3; DEVELOPMENT_TEAM = NY5862KS94; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = Watch/Info.plist; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; MARKETING_VERSION = 0.2; PRODUCT_BUNDLE_IDENTIFIER = "dev.ianpark.haru-tasks.watchkitapp"; PRODUCT_NAME = HaruWatch; SDKROOT = watchos; SKIP_INSTALL = YES; SUPPORTED_PLATFORMS = "watchos watchsimulator"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 4; WATCHOS_DEPLOYMENT_TARGET = 10.0; }; name = Release; };
-
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1123,6 +1335,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		BE0000000000000000000008 /* Build configuration list for PBXNativeTarget "HaruWatch" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BE0000000000000000000009 /* Debug */,
+				BE0000000000000000000010 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 		F0000000000000000000000A /* Build configuration list for PBXProject "HaruPhone" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
@@ -1168,8 +1389,6 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
-		BE0000000000000000000008 = {isa = XCConfigurationList; buildConfigurations = (BE0000000000000000000009, BE0000000000000000000010, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-
 /* End XCConfigurationList section */
 	};
 	rootObject = F00000000000000000000001 /* Project object */;

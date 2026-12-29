@@ -5,36 +5,63 @@ use std::collections::{BTreeSet, HashSet};
 pub fn validate(row: &Value) -> Result<()> {
     if let Some(board) = row.get("board").filter(|v| !v.is_null()) {
         for (key, card) in board.as_object().ok_or("Invalid board")? {
-            let valid_id = |s: &str| !s.is_empty() && s.len() <= 64 &&
-                s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-            if !card["image"].is_null() {
-                let digest = field(card, "image")?.strip_prefix("u1-").ok_or("Invalid board image")?;
-                if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) ||
-                    !card["note"].is_null() || !card["ink"].is_null() {
-                    return Err("Invalid board image".into());
-                }
+            let valid_id = |s: &str| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            };
+            if !card["image"].is_null()
+                && (!crate::markdown::valid_key(field(card, "image")?)
+                    || !card["note"].is_null()
+                    || !card["ink"].is_null())
+            {
+                return Err("Invalid board image".into());
             }
             if !card["pressure"].is_null() {
                 let pressure = card["pressure"].as_array().ok_or("Invalid pressure")?;
-                if !card["ink"].as_array().is_some_and(|points| points.len() == pressure.len())
-                    || pressure.iter().any(|v| !v.as_f64().is_some_and(|f| (0.0..=1.0).contains(&f))) {
+                if !card["ink"]
+                    .as_array()
+                    .is_some_and(|points| points.len() == pressure.len())
+                    || pressure
+                        .iter()
+                        .any(|v| !v.as_f64().is_some_and(|f| (0.0..=1.0).contains(&f)))
+                {
                     return Err("Pressure must match stroke samples".into());
                 }
             }
             if !card["ink"].is_null() {
                 let points = card["ink"].as_array().ok_or("Invalid stroke")?;
-                if !card["note"].is_null() || !(2..=32768).contains(&points.len())
-                    || !card["weight"].as_f64().is_some_and(|w| (0.5..=32.).contains(&w))
-                    || !matches!(card["pigment"].as_str(), Some("ink" | "blue" | "red" | "green"))
-                    || points.iter().any(|p| !p.as_array().is_some_and(|xy| xy.len() == 2 &&
-                        xy.iter().all(|c| c.as_f64().is_some_and(|v| (0.0..=100000.).contains(&v))))) {
+                if !card["note"].is_null()
+                    || !(2..=32768).contains(&points.len())
+                    || !card["weight"]
+                        .as_f64()
+                        .is_some_and(|w| (0.5..=32.).contains(&w))
+                    || !matches!(
+                        card["pigment"].as_str(),
+                        Some("ink" | "blue" | "red" | "green")
+                    )
+                    || points.iter().any(|p| {
+                        !p.as_array().is_some_and(|xy| {
+                            xy.len() == 2
+                                && xy.iter().all(|c| {
+                                    c.as_f64().is_some_and(|v| (0.0..=100000.).contains(&v))
+                                })
+                        })
+                    })
+                {
                     return Err("Invalid whiteboard stroke".into());
                 }
             }
-            if !valid_id(key) || field(card, "text")?.len() > 65536
-                || ["x", "y"].iter().any(|k| !card[*k].as_f64().is_some_and(|v| (0.0..=100000.0).contains(&v)))
-                || ["note", "target"].iter().any(|k| !card[*k].is_null() &&
-                    !card[*k].as_str().is_some_and(valid_id))
+            if !valid_id(key)
+                || field(card, "text")?.len() > 65536
+                || ["x", "y"].iter().any(|k| {
+                    !card[*k]
+                        .as_f64()
+                        .is_some_and(|v| (0.0..=100000.0).contains(&v))
+                })
+                || ["note", "target"]
+                    .iter()
+                    .any(|k| !card[*k].is_null() && !card[*k].as_str().is_some_and(valid_id))
                 || card["target"] == key.as_str()
             {
                 return Err("Invalid whiteboard card".into());
@@ -86,9 +113,11 @@ pub fn title_index(row: &Value) -> String {
     normalize(&title)
 }
 fn references(row: &Value) -> BTreeSet<String> {
-    crate::graph::references(row).into_iter()
+    crate::graph::references(row)
+        .into_iter()
         .filter(|r| r.domain == crate::Domain::Notes)
-        .map(|r| r.id.to_uppercase()).collect()
+        .map(|r| r.id.to_uppercase())
+        .collect()
 }
 pub fn related(row: &Value, rows: &[Value]) -> Result<Value> {
     let id = field(row, "id")?.to_uppercase();
@@ -114,10 +143,11 @@ pub fn related(row: &Value, rows: &[Value]) -> Result<Value> {
         if references(other).contains(&id) {
             incoming.push(key)
         } else {
-            let mut fence = crate::writing::Fence::default();
-            if field(other, "body")?
+            let source = field(other, "body")?;
+            if source
                 .lines()
-                .filter(|line| !fence.code(line))
+                .zip(crate::markdown::fences(source))
+                .filter_map(|(line, code)| (!code).then_some(line))
                 .any(|line| {
                     let text = normalize(line);
                     terms.iter().any(|term| {
@@ -179,7 +209,7 @@ pub fn order(v: &Value) -> Result<Value> {
 /// Body offsets come from TextKit; a split surrogate is an invalid selection.
 pub fn extract(mut row: Value, v: &Value) -> Result<[Value; 2]> {
     if row.get("kind").is_some() || row["trashed"] != false || row["revision"] != v["revision"] {
-        return Err("This note has changed".into());
+        return Err(crate::Error::Conflict("This note has changed"));
     }
     let start = v["location"].as_u64().ok_or("Missing offset")? as usize;
     let end = start
@@ -210,11 +240,30 @@ pub fn extract(mut row: Value, v: &Value) -> Result<[Value; 2]> {
         note["tagIDs"] = row["tagIDs"].clone();
     }
     let label = title.replace(['[', ']'], " ");
-    row["body"] = json!(format!(
-        "{}[{label}](haru-notes://note/{dest}){}",
-        &body[..a],
-        &body[b..]
-    ));
+    if row["richVersion"] == 1 {
+        use crate::rich::Fragment;
+        let doc = Fragment::from_row(&row)?;
+        let mut selected = Fragment::default();
+        selected.extend(&doc, start, end, text);
+        for (_, id) in &selected.embeds {
+            if let Some(file) = row["attachments"].get(id) {
+                note["attachments"][id] = file.clone();
+            }
+        }
+        selected.write(&mut note);
+        let mut rest = Fragment::default();
+        rest.extend(&doc, 0, start, &body[..a]);
+        rest.push(&label, Some(("url", &crate::Domain::Notes.link(dest))));
+        rest.extend(&doc, end, usize::MAX, &body[b..]);
+        rest.write(&mut row);
+    } else {
+        row["body"] = json!(format!(
+            "{}[{label}]({}){}",
+            &body[..a],
+            crate::Domain::Notes.link(dest),
+            &body[b..]
+        ));
+    }
     row["modified"] = json!(now);
     row["revision"] = json!(row["revision"]
         .as_i64()

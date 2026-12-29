@@ -19,7 +19,7 @@ trait GraphLayoutEngine {
 pub(super) fn arrange(
     g: &mut Snapshot,
     layered: bool,
-    vertical: bool,
+    flow: Option<Flow>,
     focus: Option<String>,
     durations: BTreeMap<String, u64>,
 ) -> Result<()> {
@@ -95,12 +95,17 @@ pub(super) fn arrange(
             }
             g.critical_path.reverse();
         }
+        if flow == Some(Flow::Spatial) {
+            return Ok(());
+        }
         Dagre {
-            vertical,
+            vertical: flow == Some(Flow::Vertical),
             order: &order,
             network: &network,
         }
         .layout(g, edges)
+    } else if flow == Some(Flow::Spatial) {
+        Ok(())
     } else {
         Radial {
             root: root.unwrap_or(0),

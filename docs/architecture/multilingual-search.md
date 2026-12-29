@@ -27,7 +27,7 @@ ICU4X supplies NFKC and segmentation. Rust routes Hangul runs to Lindera ko-dic,
 
 ## Index and paging
 
-Schema 10 rebuilds search_terms and search_vocab from search_text inside the migration transaction. Opening a large library can take extra time and space. Update all binaries sharing the database together. Older writers reject the new schema. Any change to stored token generation requires a schema bump and rebuild.
+Schema 11 uses ICU full case folding and Unicode script properties. It rebuilds search_terms and search_vocab from search_text inside the migration transaction. Opening a large library can take extra time and space. Update all binaries sharing the database together. Older writers reject the new schema. Any change to stored token generation requires a schema bump and rebuild.
 
 BM25 weights title matches six times as heavily as body matches. Each document keeps its best score with a one-point bonus for literal matches. A stable row ID breaks ties. Native filter requests can include pageSize (1–100), pageOffset and pageVersion. Use the returned version for subsequent pages. A version mismatch rejects stale navigation. Typed searches request 50 rows with source excerpts, relative UTF-16 highlights and hasMore. View-specific scope filtering happens after retrieval, so a page may have fewer visible rows. Saved filters and automation callers retain the full ID contract. The actor suppresses stale responses. Cancellation does not interrupt SQLite calls already in flight.
 

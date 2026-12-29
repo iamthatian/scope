@@ -28,6 +28,8 @@ def capabilities(domain, phone, ent, extension, distribution=False):
     bundle = "dev.ianpark.haru-" + domain.lower()
     channel = "group.haru.capture." + domain.lower()
     groups = {"group.haru.tasks", "group.haru.integration", channel}
+    if domain == "Tasks":
+        groups.add("group.haru.widget.tasks")
     if domain == "Notes":
         groups.add("group.haru.notes")
     require(set(ent.get(GROUPS, ())) == groups, f"Wrong app groups for {bundle}")
@@ -56,8 +58,10 @@ def capabilities(domain, phone, ent, extension, distribution=False):
                     "Distribution build permits debugging")
 
 
-def check_widget(phone, ent, distribution=False):
-    require(not any(ent.get(k) for k in (GROUPS, CLOUD, SERVICES)), "Widget has access to private storage")
+def check_widget(domain, phone, ent, distribution=False):
+    expected = ["group.haru.widget.tasks"] if domain == "Tasks" else []
+    require(ent.get(GROUPS, []) == expected, "Unexpected widget group")
+    require(not any(ent.get(k) for k in (CLOUD, SERVICES)), "Widget has access to private storage")
     if not phone:
         require(ent.get("com.apple.security.app-sandbox"), "Widget missing sandbox")
         require(not any(k.startswith("com.apple.security.temporary-exception.") for k in ent),
@@ -75,6 +79,8 @@ def signed(app):
 def check_bundle(app, unsigned, distribution):
     domain = app.stem.removeprefix("Haru")
     require(domain in DOMAINS, "Unexpected application name")
+    # Incremental builds can retain resources removed from the target.
+    require(not any(app.rglob("HaruTikZ.html")), f"Obsolete TeX runtime in {app}. Rebuild from a clean product directory.")
     phone = not (app / "Contents").is_dir()
     sub = "" if phone else "Contents"
     meta = read(app / sub / "Info.plist")
@@ -118,7 +124,7 @@ def check_bundle(app, unsigned, distribution):
                 require(not ent.get("get-task-allow"), "Companion permits debugging")
     if not unsigned:
         capabilities(domain, phone, signed(app), signed(found[".capture"]), distribution)
-        check_widget(phone, signed(found[".widget"]), distribution)
+        check_widget(domain, phone, signed(found[".widget"]), distribution)
     print("PASS", "unsigned structure" if unsigned else "signed capabilities", app)
 
 
@@ -146,21 +152,40 @@ def collect(directory):
             if phone and domain == "Tasks":
                 targets.add("watchkitapp")
             require(len(embedded) == len(targets), f"Unexpected embedded target count for {scheme}")
-            embedded = {row["entitlements"][key].split(".")[-1]: row for row in embedded}
+            def identity(row):
+                ent = row["entitlements"]
+                if key in ent:
+                    return ent[key]
+                # Sandbox-only Mac widgets can omit the application identifier
+                # entitlement. Check the signed executable in the expanded export.
+                widget = f"Haru{domain}CaptureWidget.appex"
+                require(not phone and row.get("name") == widget, f"Missing identity for {scheme}")
+                (path,) = (folder.parent / "expanded").glob(
+                    f"**/Haru{domain}.app/Contents/PlugIns/{widget}")
+                require(signed(path) == ent, f"Widget entitlements mismatch for {scheme}")
+                details = subprocess.run(["codesign", "-dv", str(path)], check=True,
+                                         capture_output=True, text=True).stderr.splitlines()
+                identifier = f"dev.ianpark.haru-{domain.lower()}.widget"
+                require(f"Identifier={identifier}" in details and f"TeamIdentifier={props['Team']}" in details,
+                        f"Widget signing identity mismatch for {scheme}")
+                return props["Team"] + "." + identifier
+
+            identities = [(host, host["entitlements"][key])]
+            identities.extend((row, identity(row)) for row in embedded)
+            embedded = {identifier.split(".")[-1]: row for row, identifier in identities[1:]}
             require(set(embedded) == targets, "Unexpected embedded targets")
             extension = embedded["capture"]
             widget = embedded["widget"]
-            check_widget(phone, widget["entitlements"], True)
+            check_widget(domain, phone, widget["entitlements"], True)
             suffix = ".ipa" if phone else ".pkg"
             require(name == "Haru " + domain + suffix, f"Unexpected package for {scheme}")
             bundle = "dev.ianpark.haru-" + domain.lower()
             require(props["CFBundleIdentifier"] == bundle, "Archive identity mismatch")
-            identities = [(host, bundle)] + [(row, bundle + "." + name) for name, row in embedded.items()]
-            for row, identifier in identities:
-                key = "application-identifier" if phone else "com.apple.application-identifier"
+            for row, actual in identities:
+                identifier = bundle if row is host else bundle + "." + actual.split(".")[-1]
                 require(row["certificate"]["type"] == "Apple Distribution"
                         and row["team"]["id"] == props["Team"]
-                        and row["entitlements"][key] == props["Team"] + "." + identifier,
+                        and actual == props["Team"] + "." + identifier,
                         f"Distribution identity mismatch for {identifier}")
                 require(row["versionNumber"] == props["CFBundleShortVersionString"]
                         and row["buildNumber"] == props["CFBundleVersion"], f"Version mismatch for {identifier}")
@@ -202,7 +227,9 @@ def main():
             suffix = "Phone" if phone else ""
             capabilities(domain, phone, read(config / (domain + ".entitlements")),
                          read(ROOT / "Share" / (domain + suffix + ".entitlements")))
-    check_widget(False, read(ROOT / "Widgets" / "Widget.entitlements"))
+    check_widget("Notes", False, read(ROOT / "Widgets" / "Widget.entitlements"))
+    for phone, name in [(False, "Tasks"), (True, "TasksPhone")]:
+        check_widget("Tasks", phone, read(ROOT / "Widgets" / (name + ".entitlements")))
     print("PASS app, share extension and widget source capabilities")
     require(options.apps or not (options.unsigned or options.distribution), "Supply built app paths")
     if options.collect:

@@ -7,6 +7,7 @@ private final class BackupCopy: ObservableObject {
   @Published var code = ""
   @Published var encrypted = true
   @Published var exporting = false
+  @Published var readableFile: URL?
   var document: BackupFile?
   var name = ""
 }
@@ -32,22 +33,23 @@ struct BackupControls<Record: Entity>: View {
   @Environment(\.scenePhase) private var phase
   @StateObject private var copy = BackupCopy()
   var body: some View {
-    Section("Encrypted on-device snapshots") {
-      Toggle(
-        "Daily backup on this device", isOn: Binding(get: { state.enabled }, set: state.enable)
-      ).disabled(state.busy)
+    VStack(alignment: .leading, spacing: 14) {
       Text(
-        "Keeps up to seven encrypted daily snapshots on this device, including attachments and Trash. They are excluded from device backups, so save a copy elsewhere before removing Haru or this device. Encrypted copies require this device’s recovery key. JSON copies are readable. Import a snapshot only into an empty local library. Haru cannot replace or restore a synced library from this screen yet."
-      ).font(.caption)
-      if state.busy { ProgressView() }
+        "Keeps up to seven encrypted daily snapshots on this device, including attachments and Trash. They are excluded from device backups, so save a copy elsewhere before removing Haru or this device. Encrypted copies require this device’s recovery key. Import a snapshot only into an empty local library. Haru cannot replace or restore a synced library from this screen yet."
+      ).font(HaruTypography.supporting)
+      if state.busy { ProgressView().controlSize(.small) }
       if let message = state.message {
-        Text(message).foregroundStyle(.red)
-        Button("Retry") { state.refresh() }
+        Text(message).foregroundStyle(HaruColors.destructive)
+        HaruButton("Retry") { state.refresh() }
       }
-      Button("Restore encrypted backup…") { copy.selecting = true }
+      HaruButton("Restore encrypted backup…") { copy.selecting = true }
       if let archive = copy.restoreFile {
-        SecureField("Original device recovery key", text: $copy.code)
-        Button("Import into empty library") {
+        HaruSecureField(
+          title: "Original device recovery key",
+          text: $copy.code,
+          variant: .form
+        )
+        HaruButton("Import into empty library") {
           do {
             let key = try LibraryProtection(Record.domain, recovery: copy.code)
             let clear = try key.envelope(false, archive, purpose: "backup", name: "archive-v1")
@@ -57,65 +59,73 @@ struct BackupControls<Record: Entity>: View {
             state.message = nil
           } catch { state.message = error.localizedDescription }
         }.disabled(copy.code.isEmpty || state.busy)
-        Button("Cancel") {
+        HaruButton("Cancel") {
           copy.restoreFile = nil
           copy.code = ""
         }
       }
       ForEach(state.files, id: \.self) { file in
         if let stamp = TimeInterval(file.deletingPathExtension().lastPathComponent.dropFirst(6)) {
-          Button(
-            "Save encrypted copy · "
-              + Date(timeIntervalSince1970: stamp).formatted(date: .abbreviated, time: .omitted)
+          SettingsSection(
+            title:
+              "\(Date(timeIntervalSince1970: stamp).formatted(date: .abbreviated, time: .omitted))"
           ) {
-            do {
-              copy.encrypted = true
-              copy.name =
-                Record.domain.rawValue + "-" + file.deletingPathExtension().lastPathComponent
-                + ".harubackup"
-              copy.document = try BackupFile(encrypting: file, kind: Record.domain)
-              copy.exporting = true
-            } catch { state.message = error.localizedDescription }
-          }
-          Button(
-            "Export readable JSON · "
-              + Date(timeIntervalSince1970: stamp).formatted(date: .abbreviated, time: .omitted)
-              + "…"
-          ) {
-            do {
-              copy.encrypted = false
-              copy.name = Record.domain.rawValue + "-" + file.lastPathComponent
-              copy.document = try BackupFile(url: file, kind: Record.domain)
-              copy.exporting = true
-            } catch { state.message = error.localizedDescription }
+            HaruButton("Save encrypted copy…") { export(file, encrypted: true) }
+            HaruButton("Export readable JSON…") { copy.readableFile = file }
           }
         }
       }
-    }.onAppear { state.refresh() }
-      .onDisappear {
-        copy.code = ""
-        copy.restoreFile = nil
-      }
-      .onChange(of: phase) { if phase != .active { copy.code = "" } }
-      .fileImporter(isPresented: $copy.selecting, allowedContentTypes: [.data]) { result in
-        do {
-          let url = try result.get()
-          let access = url.startAccessingSecurityScopedResource()
-          defer { if access { url.stopAccessingSecurityScopedResource() } }
-          let data = try Data(contentsOf: url, options: .mappedIfSafe)
-          guard data.starts(with: LibraryProtection.v3) else {
-            throw CocoaError(.fileReadCorruptFile)
-          }
-          copy.restoreFile = data
-        } catch { state.message = error.localizedDescription }
-      }.fileExporter(
-        isPresented: $copy.exporting, document: copy.document,
-        contentType: copy.encrypted ? .data : .json,
-        defaultFilename: copy.name
-      ) { result in
-        copy.document = nil
-        if case .failure(let error) = result { state.message = error.localizedDescription }
-      }
+    }
+    .haruConfirmation(
+      "Export unencrypted JSON?",
+      isPresented: Binding(
+        get: { copy.readableFile != nil }, set: { if !$0 { copy.readableFile = nil } }),
+      message:
+        "Anyone with this file can read the snapshot, including attachments and Trash. Save an encrypted copy to keep it private.",
+      confirm: "Export JSON"
+    ) { [file = copy.readableFile] in
+      if let file { export(file, encrypted: false) }
+    }
+    .onAppear { state.refresh() }
+    .onDisappear {
+      copy.code = ""
+      copy.restoreFile = nil
+    }
+    .onChange(of: phase) { if phase != .active { copy.code = "" } }
+    .fileImporter(isPresented: $copy.selecting, allowedContentTypes: [.data]) { result in
+      do {
+        let url = try result.get()
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard data.starts(with: LibraryProtection.v3) else {
+          throw CocoaError(.fileReadCorruptFile)
+        }
+        copy.restoreFile = data
+      } catch { state.message = error.localizedDescription }
+    }.fileExporter(
+      isPresented: $copy.exporting, document: copy.document,
+      contentType: copy.encrypted ? .data : .json,
+      defaultFilename: copy.name
+    ) { result in
+      copy.document = nil
+      if case .failure(let error) = result { state.message = error.localizedDescription }
+    }
+  }
+
+  private func export(_ file: URL, encrypted: Bool) {
+    do {
+      copy.encrypted = encrypted
+      let filename =
+        encrypted
+        ? file.deletingPathExtension().lastPathComponent + ".harubackup" : file.lastPathComponent
+      copy.name = Record.domain.rawValue + "-" + filename
+      copy.document =
+        try encrypted
+        ? BackupFile(encrypting: file, kind: Record.domain)
+        : BackupFile(url: file, kind: Record.domain)
+      copy.exporting = true
+    } catch { state.message = error.localizedDescription }
   }
 }
 

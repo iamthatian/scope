@@ -327,7 +327,7 @@ Things Support+1
 | Upcoming                              | P0       |
 | Anytime                               | P0       |
 | Someday                               | P0       |
-| Completed/logbook                     | P0       |
+| Completed/history                     | P0       |
 | Project view                          | P0       |
 | Calendar agenda alongside tasks       | P0       |
 | Search and filtering                  | P0       |

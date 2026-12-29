@@ -9,3 +9,4 @@ DerivedData/
 /generated_images/
 
 /.haru-dictionaries/
+/.cargo/cache.local.toml

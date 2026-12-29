@@ -33,14 +33,16 @@
     private var pending: Task<Void, Never>?
     private struct Plan: Equatable {
       let dates: [UUID: [Date]]
+      let habits: [String: [Date]]
       let phases: [UUID: [FocusPhase]]
       let places: [String: PlaceAlert]
       let revisions: [String: Int]
     }
     private var last: Plan?
     func reconcile(
-      _ dates: [UUID: [Date]], phases: [UUID: [FocusPhase]] = [:], places: [String: PlaceAlert],
+      _ dates: [UUID: [Date]], habits: [String: [Date]] = [:], phases: [UUID: [FocusPhase]] = [:], places: [String: PlaceAlert],
       revisions: [String: Int],
+      onAuthorizationDenied: ((Bool) -> Void)? = nil,
       report: @escaping (String) -> Void
     ) {
       guard Bundle.main.bundleIdentifier != nil,
@@ -54,9 +56,9 @@
           regions = places
         }
       #endif
-      let keys = Set(dates.keys.map(\.uuidString)).union(regions.keys)
+      let keys = Set(dates.keys.map(\.uuidString)).union(regions.keys).union(habits.keys)
       let plan = Plan(
-        dates: dates, phases: phases, places: regions,
+        dates: dates, habits: habits, phases: phases, places: regions,
         revisions: revisions.filter { keys.contains($0.key) })
       guard plan != last else { return }
       last = plan
@@ -81,7 +83,7 @@
             guard let key = info["task"] as? String, info["revision"] as? Int == revisions[key]
             else { return true }
             if notification.request.identifier.hasPrefix(prefix + "place.") { return regions[key] == nil }
-            guard let id = UUID(uuidString: key), let times = dates[id] else { return true }
+            guard let times = habits[key] ?? UUID(uuidString: key).flatMap({ dates[$0] }) else { return true }
             return !times.contains { notification.request.identifier == prefix + "\($0.timeIntervalSinceReferenceDate.bitPattern)." + key && $0.timeIntervalSince(notification.date) <= 1 }
           }
           if !stale.isEmpty {
@@ -91,9 +93,9 @@
           func add(_ key: String, _ suffix: String, _ trigger: UNNotificationTrigger) {
             let content = UNMutableNotificationContent()
             content.title = "Haru Tasks"
-            content.body = "You have a task reminder."
+            content.body = habits[key] == nil ? "You have a task reminder." : String(localized: "You have a habit reminder.")
             content.sound = .default
-            content.categoryIdentifier = "haru.task"
+            if habits[key] == nil { content.categoryIdentifier = "haru.task" }
             content.userInfo = ["task": key, "revision": revisions[key] ?? -1]
             requests.append(
               UNNotificationRequest(
@@ -114,9 +116,10 @@
           var calendar = Calendar(identifier: .gregorian)
           calendar.timeZone = TimeZone(secondsFromGMT: 0)!
           let now = Date()
-          let upcoming = dates.flatMap { id, times in
+          let timedAlerts = Dictionary(uniqueKeysWithValues: dates.map { ($0.key.uuidString, $0.value) }).merging(habits) { a, _ in a }
+          let upcoming = timedAlerts.flatMap { id, times in
             times.filter { $0 > now }.map { (id, $0) }
-          }.sorted { ($0.1, $0.0.uuidString) < ($1.1, $1.0.uuidString) }
+          }.sorted { ($0.1, $0.0) < ($1.1, $1.0) }
           for (id, date) in upcoming {
             // Schedule an absolute instant, including during DST folds. UN triggers
             // have second precision. Rounding down can make a near-term date past.
@@ -125,7 +128,7 @@
             components.calendar = calendar
             components.timeZone = calendar.timeZone
             add(
-              id.uuidString, "\(date.timeIntervalSinceReferenceDate.bitPattern).",
+              id, "\(date.timeIntervalSinceReferenceDate.bitPattern).",
               UNCalendarNotificationTrigger(dateMatching: components, repeats: false))
           }
           for (id, phase) in phases.flatMap({ id, list in list.map { (id, $0) } }).sorted(by: {
@@ -177,9 +180,14 @@
           ])
           guard try await center.requestAuthorization(options: [.alert, .sound]) else {
             self?.last = nil
-            report("Allow notifications for Haru Tasks to receive reminders.")
+            if let onAuthorizationDenied {
+              onAuthorizationDenied(true)
+            } else {
+              report("Allow notifications for Haru Tasks to receive reminders.")
+            }
             return
           }
+          onAuthorizationDenied?(false)
           for request in requests.prefix(64) where !unchanged.contains(request.identifier) {
             try Task.checkCancellation()
             if let trigger = request.trigger as? UNCalendarNotificationTrigger, trigger.nextTriggerDate() == nil {
@@ -193,7 +201,15 @@
         } catch is CancellationError {} catch {
           guard !Task.isCancelled else { return }
           self?.last = nil
-          report(error.localizedDescription)
+          let isDenied =
+            (error as? UNError)?.code == .notificationsNotAllowed
+            || error.localizedDescription.localizedCaseInsensitiveContains(
+              "notifications are not allowed")
+          if isDenied, let onAuthorizationDenied {
+            onAuthorizationDenied(true)
+          } else {
+            report(error.localizedDescription)
+          }
         }
       }
     }

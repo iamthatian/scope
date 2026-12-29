@@ -1,0 +1,391 @@
+app,variant,order,action,n,median_ms,p95_ms,max_ms,cpu_ms_per_action,peak_MiB,delta_MiB
+Tasks,before,1,mount,1,203.04,203.04,203.04,217.59,69.8,+42.5
+Tasks,before,1,list scroll,32,18.37,24.47,25.04,18.22,124.0,+54.2
+Tasks,before,1,visible x10,5,26.39,27.00,27.00,26.49,124.9,+0.9
+Tasks,before,1,open,12,44.30,135.82,135.82,55.04,124.9,-11.8
+Tasks,before,1,return,1,96.96,96.96,96.96,99.59,116.5,+3.3
+Tasks,before,1,selection,10,53.93,79.93,79.93,66.66,202.0,+81.2
+Tasks,before,1,palette,4,37.84,62.24,62.24,60.30,200.0,+2.1
+Tasks,before,1,search,6,52.80,69.81,69.81,72.84,203.1,+0.7
+Tasks,before,1,complete,6,34.43,142.49,142.49,59.76,286.9,+86.2
+Tasks,before,1,fold,8,40.96,54.89,54.89,50.16,287.2,-82.2
+Tasks,before,1,Board,1,112.09,112.09,112.09,136.01,205.1,-4.0
+Tasks,before,1,board scroll,32,7.26,9.37,9.37,25.39,244.6,+28.9
+Tasks,before,1,Matrix,1,1020.32,1020.32,1020.32,1040.40,647.0,+408.4
+Tasks,before,1,matrix scroll,32,59.33,72.52,77.40,60.68,662.9,+16.1
+Tasks,before,1,Calendar,1,599.44,599.44,599.44,776.01,662.9,-376.6
+Tasks,before,1,Timeline,1,38.71,38.71,38.71,42.28,377.3,+91.0
+Tasks,before,1,List,1,65.26,65.26,65.26,66.46,387.9,+10.6
+Tasks,before,1,Habits,1,52.23,52.23,52.23,56.12,387.9,-11.0
+Tasks,before,1,Habit history,1,33.20,33.20,33.20,34.63,376.9,-0.1
+Tasks,before,1,All,1,81.75,81.75,81.75,82.93,384.8,+8.0
+Tasks,before,1,Inbox,1,53.36,53.36,53.36,53.55,385.1,+0.3
+Tasks,before,1,Today,1,43.18,43.18,43.18,47.08,385.1,-7.8
+Tasks,before,1,Upcoming,1,24.10,24.10,24.10,24.70,377.3,+0.0
+Tasks,before,1,Canceled,1,28.65,28.65,28.65,29.71,377.3,-7.6
+Tasks,before,1,Done,1,23.52,23.52,23.52,24.06,369.8,+0.0
+Tasks,before,1,Trash,1,27.17,27.17,27.17,28.29,369.8,-0.4
+Tasks,before,1,trash/back,6,67.53,86.63,86.63,63.45,377.5,-74.3
+Tasks,after,2,mount,1,185.92,185.92,185.92,197.05,72.3,+43.7
+Tasks,after,2,list scroll,32,19.29,24.38,31.98,18.62,148.8,+76.5
+Tasks,after,2,visible x10,5,0.21,0.28,0.28,0.32,148.8,+0.0
+Tasks,after,2,open,12,31.34,141.85,141.85,44.09,148.8,-24.7
+Tasks,after,2,return,1,69.32,69.32,69.32,71.81,129.3,+3.0
+Tasks,after,2,selection,10,25.98,40.28,40.28,38.71,213.1,+74.7
+Tasks,after,2,palette,4,16.61,28.46,28.46,37.62,203.8,+2.1
+Tasks,after,2,search,6,48.91,55.65,55.65,65.96,208.1,+3.1
+Tasks,after,2,complete,6,35.32,154.78,154.78,60.75,297.8,+90.9
+Tasks,after,2,fold,8,39.79,52.25,52.25,49.20,298.5,-78.2
+Tasks,after,2,Board,1,92.06,92.06,92.06,115.56,220.4,-4.4
+Tasks,after,2,board scroll,32,7.33,10.12,11.38,25.17,268.3,+44.2
+Tasks,after,2,Matrix,1,1137.99,1137.99,1137.99,1145.54,715.2,+446.6
+Tasks,after,2,matrix scroll,32,32.37,78.11,93.77,35.96,733.3,+18.3
+Tasks,after,2,Calendar,1,707.88,707.88,707.88,884.53,733.3,-386.2
+Tasks,after,2,Timeline,1,63.72,63.72,63.72,51.91,438.6,+91.5
+Tasks,after,2,List,1,86.90,86.90,86.90,84.71,449.1,+10.5
+Tasks,after,2,Habits,1,56.72,56.72,56.72,60.32,449.1,-10.6
+Tasks,after,2,Habit history,1,34.69,34.69,34.69,36.12,438.5,+0.0
+Tasks,after,2,All,1,84.61,84.61,84.61,85.41,447.9,+9.3
+Tasks,after,2,Inbox,1,54.96,54.96,54.96,55.04,448.2,+0.3
+Tasks,after,2,Today,1,50.83,50.83,50.83,55.55,448.2,-9.0
+Tasks,after,2,Upcoming,1,24.29,24.29,24.29,24.96,439.1,+0.0
+Tasks,after,2,Canceled,1,28.51,28.51,28.51,29.55,439.1,-7.6
+Tasks,after,2,Done,1,22.54,22.54,22.54,23.05,431.6,+0.0
+Tasks,after,2,Trash,1,25.36,25.36,25.36,26.43,431.6,-0.4
+Tasks,after,2,trash/back,6,62.24,84.47,84.47,60.93,438.7,-74.1
+Tasks,after,3,mount,1,180.07,180.07,180.07,197.41,72.3,+44.0
+Tasks,after,3,list scroll,32,20.39,46.46,51.12,24.11,149.9,+77.6
+Tasks,after,3,visible x10,5,0.20,0.24,0.24,0.30,149.9,+0.0
+Tasks,after,3,open,12,32.30,149.00,149.00,44.48,149.9,-25.2
+Tasks,after,3,return,1,73.30,73.30,73.30,77.05,127.7,+3.0
+Tasks,after,3,selection,10,27.59,41.39,41.39,39.03,214.2,+74.8
+Tasks,after,3,palette,4,22.04,30.05,30.05,37.54,204.6,+2.1
+Tasks,after,3,search,6,53.22,63.82,63.82,70.69,208.9,+3.3
+Tasks,after,3,complete,6,42.71,180.54,180.54,68.55,307.7,+99.8
+Tasks,after,3,fold,8,44.75,59.58,59.58,53.04,309.9,-84.0
+Tasks,after,3,Board,1,94.14,94.14,94.14,118.16,225.9,-2.2
+Tasks,after,3,board scroll,32,7.19,9.35,9.61,25.00,273.2,+41.0
+Tasks,after,3,Matrix,1,1093.73,1093.73,1093.73,1109.25,709.8,+436.4
+Tasks,after,3,matrix scroll,32,32.81,40.87,52.17,33.88,725.6,+16.0
+Tasks,after,3,Calendar,1,614.92,614.92,614.92,797.07,725.5,-381.5
+Tasks,after,3,Timeline,1,37.64,37.64,37.64,40.91,435.2,+91.1
+Tasks,after,3,List,1,62.05,62.05,62.05,63.30,442.6,+7.5
+Tasks,after,3,Habits,1,51.12,51.12,51.12,54.70,442.6,-7.6
+Tasks,after,3,Habit history,1,32.40,32.40,32.40,33.88,435.1,-0.0
+Tasks,after,3,All,1,81.91,81.91,81.91,82.80,443.1,+8.0
+Tasks,after,3,Inbox,1,52.15,52.15,52.15,52.42,443.4,+0.3
+Tasks,after,3,Today,1,43.30,43.30,43.30,47.45,443.4,-7.8
+Tasks,after,3,Upcoming,1,22.42,22.42,22.42,23.03,435.5,+0.0
+Tasks,after,3,Canceled,1,25.31,25.31,25.31,26.38,435.5,-7.5
+Tasks,after,3,Done,1,22.49,22.49,22.49,23.03,428.1,+0.0
+Tasks,after,3,Trash,1,24.86,24.86,24.86,25.89,428.1,-0.3
+Tasks,after,3,trash/back,6,61.26,80.37,80.37,59.55,436.1,+8.3
+Tasks,before,4,mount,1,200.58,200.58,200.58,206.81,70.1,+42.6
+Tasks,before,4,list scroll,32,18.58,22.25,22.84,17.87,123.8,+53.6
+Tasks,before,4,visible x10,5,27.53,28.35,28.35,27.63,124.7,+0.9
+Tasks,before,4,open,12,44.36,136.92,136.92,55.09,124.7,-12.0
+Tasks,before,4,return,1,89.61,89.61,89.61,91.27,116.2,+3.6
+Tasks,before,4,selection,10,44.15,66.48,66.48,54.33,203.9,+78.6
+Tasks,before,4,palette,4,28.64,40.69,40.69,50.03,197.1,+2.2
+Tasks,before,4,search,6,54.99,58.86,58.86,69.15,200.5,+0.9
+Tasks,before,4,complete,6,34.87,245.95,245.95,64.27,284.3,+86.0
+Tasks,before,4,fold,8,40.73,53.94,53.94,50.86,284.7,-81.6
+Tasks,before,4,Board,1,106.66,106.66,106.66,130.24,203.3,-3.7
+Tasks,before,4,board scroll,32,7.25,9.79,9.97,24.75,252.5,+44.0
+Tasks,before,4,Matrix,1,1115.79,1115.79,1115.79,1121.25,660.9,+408.1
+Tasks,before,4,matrix scroll,32,57.41,74.88,83.80,60.06,676.7,+16.0
+Tasks,before,4,Calendar,1,723.51,723.51,723.51,888.20,676.6,-385.7
+Tasks,before,4,Timeline,1,67.04,67.04,67.04,52.72,384.4,+93.5
+Tasks,before,4,List,1,75.04,75.04,75.04,76.21,395.2,+10.8
+Tasks,before,4,Habits,1,55.71,55.71,55.71,59.18,395.2,-9.3
+Tasks,before,4,Habit history,1,38.23,38.23,38.23,37.69,385.9,-0.1
+Tasks,before,4,All,1,92.21,92.21,92.21,92.92,393.9,+8.0
+Tasks,before,4,Inbox,1,55.43,55.43,55.43,55.71,394.2,+0.3
+Tasks,before,4,Today,1,44.73,44.73,44.73,49.20,394.2,-7.8
+Tasks,before,4,Upcoming,1,23.42,23.42,23.42,23.91,386.3,-7.3
+Tasks,before,4,Canceled,1,26.89,26.89,26.89,27.79,379.0,-0.2
+Tasks,before,4,Done,1,23.23,23.23,23.23,23.72,378.8,+0.0
+Tasks,before,4,Trash,1,28.32,28.32,28.32,28.80,378.8,-0.5
+Tasks,before,4,trash/back,6,66.24,87.72,87.72,63.95,386.5,-74.2
+Tasks,current,5,mount,1,187.78,187.78,187.78,198.63,76.3,+43.3
+Tasks,current,5,list scroll,32,20.93,29.84,34.94,20.36,153.5,+77.1
+Tasks,current,5,visible x10,5,0.19,0.20,0.20,0.29,153.5,+0.0
+Tasks,current,5,open,12,34.18,134.09,134.09,45.14,153.5,-27.1
+Tasks,current,5,return,1,81.12,81.12,81.12,84.62,129.5,+3.0
+Tasks,current,5,selection,10,36.30,71.65,71.65,48.70,215.9,+74.7
+Tasks,current,5,type to results,5,116.96,127.84,127.84,70.24,204.2,-4.7
+Tasks,current,5,palette,4,32.27,89.60,89.60,56.93,210.6,+11.1
+Tasks,current,5,search,6,54.80,76.96,76.96,77.72,210.6,-84.5
+Tasks,current,5,complete,6,36.83,196.91,196.91,69.08,202.3,+76.3
+Tasks,current,5,fold,8,42.71,67.93,67.93,52.29,205.2,-0.7
+Tasks,current,5,Board,1,94.43,94.43,94.43,118.58,202.3,-2.8
+Tasks,current,5,board scroll,32,7.25,12.22,19.68,24.47,255.1,+47.0
+Tasks,current,5,Matrix,1,60.14,60.14,60.14,64.06,255.1,-5.7
+Tasks,current,5,matrix scroll,32,6.16,7.73,8.54,5.90,269.2,+19.8
+Tasks,current,5,Calendar,1,107.29,107.29,107.29,83.89,269.2,-9.7
+Tasks,current,5,Timeline,1,50.62,50.62,50.62,43.22,350.5,+91.0
+Tasks,current,5,List,1,65.73,65.73,65.73,67.06,354.4,+3.9
+Tasks,current,5,Habits,1,54.16,54.16,54.16,57.72,354.4,-3.7
+Tasks,current,5,Habit history,1,32.03,32.03,32.03,33.25,350.7,-0.1
+Tasks,current,5,All,1,76.60,76.60,76.60,77.74,354.7,+4.0
+Tasks,current,5,Inbox,1,49.77,49.77,49.77,49.95,355.0,+0.3
+Tasks,current,5,Today,1,42.86,42.86,42.86,46.66,355.0,-11.4
+Tasks,current,5,Upcoming,1,22.31,22.31,22.31,22.95,343.7,+0.0
+Tasks,current,5,Canceled,1,26.35,26.35,26.35,27.35,343.7,-0.0
+Tasks,current,5,Done,1,22.78,22.78,22.78,23.33,343.7,+0.0
+Tasks,current,5,Trash,1,25.89,25.89,25.89,26.85,343.7,-0.2
+Tasks,current,5,trash/back,6,64.34,84.03,84.03,61.50,350.9,+4.5
+Tasks,current,5,visible cold,11,2.7038,,,,,
+Tasks,current,5,visible warm,11,0.0085,,,,,
+Tasks,current,5,paint full,11,33.9828,,,,,
+Tasks,current,5,paint local,11,0.0440,,,,,
+Tasks,current,5,calendar scan,11,45.2050,,,,,
+Tasks,current,5,calendar index,11,2.9473,,,,,
+Notes,before,1,mount,1,132.98,132.98,132.98,139.81,47.5,+24.7
+Notes,before,1,list scroll,32,5.76,8.18,9.39,6.08,62.2,+14.7
+Notes,before,1,visible x10,5,1.73,2.06,2.06,3.60,63.3,+1.1
+Notes,before,1,open,12,28.99,38.89,38.89,30.09,78.9,+15.6
+Notes,before,1,selection,10,16.65,31.10,31.10,36.63,78.9,-17.7
+Notes,before,1,palette,4,12.68,26.88,26.88,31.64,62.8,+1.6
+Notes,before,1,search,6,19.03,31.61,31.61,29.32,62.8,-4.8
+Notes,before,1,gallery,1,16.82,16.82,16.82,18.39,58.0,-0.1
+Notes,before,1,gallery scroll,32,3.79,6.32,7.19,4.55,67.0,+9.1
+Notes,before,1,sort,6,13.56,20.73,20.73,15.08,67.0,-6.9
+Notes,before,1,list,1,21.03,21.03,21.03,21.29,60.1,-2.1
+Notes,before,1,whiteboard,4,21.83,78.32,78.32,27.23,65.8,+7.7
+Notes,before,1,trash/back,6,31.22,42.40,42.40,29.54,70.0,+4.2
+Notes,after,2,mount,1,144.41,144.41,144.41,156.77,49.4,+25.5
+Notes,after,2,list scroll,32,6.25,8.38,8.63,6.79,65.6,+16.2
+Notes,after,2,visible x10,5,0.08,0.11,0.11,1.01,66.0,+0.4
+Notes,after,2,open,12,31.54,41.75,41.75,34.01,75.4,+8.2
+Notes,after,2,selection,10,15.90,31.92,31.92,35.06,74.2,-15.8
+Notes,after,2,palette,4,9.15,22.33,22.33,28.76,59.8,+1.4
+Notes,after,2,search,6,22.39,36.16,36.16,34.16,59.8,-0.7
+Notes,after,2,gallery,1,18.64,18.64,18.64,21.57,59.1,+0.0
+Notes,after,2,gallery scroll,32,4.16,5.69,7.10,7.66,68.1,+8.9
+Notes,after,2,sort,6,15.19,24.18,24.18,16.39,68.1,-6.5
+Notes,after,2,list,1,23.99,23.99,23.99,24.20,61.5,-0.4
+Notes,after,2,whiteboard,4,19.94,97.21,97.21,36.29,68.8,+7.7
+Notes,after,2,trash/back,6,26.83,44.06,44.06,31.92,72.3,+3.2
+Notes,after,3,mount,1,130.07,130.07,130.07,147.59,49.5,+25.3
+Notes,after,3,list scroll,32,6.89,12.11,14.75,11.64,66.7,+17.2
+Notes,after,3,visible x10,5,0.09,0.11,0.11,0.18,66.7,+0.0
+Notes,after,3,open,12,27.14,36.15,36.15,28.49,81.6,+15.0
+Notes,after,3,selection,10,14.56,28.94,28.94,34.89,81.6,-18.3
+Notes,after,3,palette,4,10.62,22.86,22.86,22.14,64.7,+1.4
+Notes,after,3,search,6,21.56,31.28,31.28,33.49,64.7,-0.6
+Notes,after,3,gallery,1,18.39,18.39,18.39,39.10,64.1,-0.2
+Notes,after,3,gallery scroll,32,4.09,6.10,6.10,6.32,72.7,+8.8
+Notes,after,3,sort,6,14.09,20.21,20.21,14.88,72.7,-6.5
+Notes,after,3,list,1,21.81,21.81,21.81,22.01,66.2,-0.2
+Notes,after,3,whiteboard,4,19.71,88.08,88.08,25.17,73.3,+7.3
+Notes,after,3,trash/back,6,24.82,38.35,38.35,26.03,76.8,+3.4
+Notes,before,4,mount,1,134.68,134.68,134.68,142.04,47.9,+24.8
+Notes,before,4,list scroll,32,6.11,7.95,9.01,10.42,63.5,+15.6
+Notes,before,4,visible x10,5,1.64,1.82,1.82,2.56,64.1,+0.5
+Notes,before,4,open,12,31.94,44.71,44.71,33.66,84.4,+20.3
+Notes,before,4,selection,10,21.53,111.64,111.64,40.49,84.4,-24.3
+Notes,before,4,palette,4,19.75,28.64,28.64,26.11,60.1,-0.8
+Notes,before,4,search,6,22.15,55.08,55.08,32.98,59.3,-1.1
+Notes,before,4,gallery,1,21.75,21.75,21.75,41.10,58.2,-0.1
+Notes,before,4,gallery scroll,32,4.38,6.19,6.54,6.71,67.1,+9.0
+Notes,before,4,sort,6,14.93,19.60,19.60,15.50,68.0,-5.9
+Notes,before,4,list,1,21.63,21.63,21.63,21.82,61.2,-0.1
+Notes,before,4,whiteboard,4,24.03,79.09,79.09,32.48,68.7,+7.6
+Notes,before,4,trash/back,6,26.03,37.76,37.76,26.73,74.5,+5.8
+Notes,current,5,mount,1,145.28,145.28,145.28,146.29,50.1,+24.6
+Notes,current,5,list scroll,32,7.39,19.59,27.30,8.30,62.3,+12.0
+Notes,current,5,visible x10,5,0.08,0.15,0.15,0.17,62.1,+0.0
+Notes,current,5,open,12,26.07,42.15,42.15,26.98,84.0,+21.9
+Notes,current,5,selection,10,14.18,29.15,29.15,34.05,84.0,-15.4
+Notes,current,5,type to results,5,111.62,115.20,115.20,67.54,68.6,-10.6
+Notes,current,5,palette,4,11.63,30.75,30.75,32.64,63.8,+5.0
+Notes,current,5,search,6,22.24,25.22,25.22,29.85,63.0,-2.2
+Notes,current,5,gallery,1,18.48,18.48,18.48,19.97,60.8,-0.1
+Notes,current,5,gallery scroll,32,4.04,5.40,5.64,4.09,69.2,+8.6
+Notes,current,5,sort,6,14.35,20.60,20.60,15.20,69.6,-5.6
+Notes,current,5,list,1,19.66,19.66,19.66,19.82,63.7,-0.3
+Notes,current,5,whiteboard,4,22.47,73.21,73.21,26.67,71.1,+7.8
+Notes,current,5,trash/back,6,25.29,41.00,41.00,27.24,77.2,+6.1
+Notes,current,5,visible cold,11,0.1735,,,,,
+Notes,current,5,visible warm,11,0.0058,,,,,
+Notes,current,5,paint full,11,42.9080,,,,,
+Notes,current,5,paint local,11,0.0443,,,,,
+Journal,before,1,mount,1,106.27,106.27,106.27,114.41,42.2,+22.3
+Journal,before,1,list scroll,32,22.56,29.67,30.27,21.86,64.5,+22.3
+Journal,before,1,visible x10,5,2.87,3.02,3.02,2.88,64.5,+0.0
+Journal,before,1,open,12,29.80,88.88,88.88,41.94,99.8,+35.3
+Journal,before,1,return,1,34.82,34.82,34.82,36.82,99.8,-3.3
+Journal,before,1,selection,10,21.70,36.59,36.59,44.06,96.5,-20.6
+Journal,before,1,palette,4,19.06,30.23,30.23,38.88,75.9,-4.6
+Journal,before,1,search,6,29.67,35.27,35.27,34.83,71.4,-1.2
+Journal,before,1,Calendar,1,97.63,97.63,97.63,102.18,72.6,+2.4
+Journal,before,1,Media,1,51.77,51.77,51.77,53.37,72.6,-1.6
+Journal,before,1,Maps,1,23.00,23.00,23.00,26.23,71.1,+0.1
+Journal,before,1,Timeline,1,42.89,42.89,42.89,42.56,73.6,+2.4
+Journal,before,1,trash/back,6,30.59,49.72,49.72,31.66,74.0,+0.1
+Journal,after,2,mount,1,104.61,104.61,104.61,110.91,42.2,+22.4
+Journal,after,2,list scroll,32,16.64,20.91,21.40,16.51,65.4,+23.1
+Journal,after,2,visible x10,5,0.06,0.08,0.08,0.12,65.4,+0.0
+Journal,after,2,open,12,20.34,70.86,70.86,30.77,98.5,+33.1
+Journal,after,2,return,1,31.40,31.40,31.40,32.91,101.0,+2.6
+Journal,after,2,selection,10,18.46,31.15,31.15,40.75,104.3,-23.1
+Journal,after,2,palette,4,13.60,26.05,26.05,34.23,77.9,-7.3
+Journal,after,2,search,6,24.28,35.83,35.83,32.34,70.6,-1.7
+Journal,after,2,Calendar,1,93.73,93.73,93.73,97.90,71.7,+2.7
+Journal,after,2,Media,1,40.98,40.98,40.98,42.89,71.7,-1.1
+Journal,after,2,Maps,1,21.28,21.28,21.28,23.81,70.7,+0.1
+Journal,after,2,Timeline,1,26.44,26.44,26.44,27.03,72.7,+2.0
+Journal,after,2,trash/back,6,23.73,34.92,34.92,24.50,73.1,+0.2
+Journal,after,3,mount,1,113.35,113.35,113.35,128.53,43.1,+22.5
+Journal,after,3,list scroll,32,18.13,21.99,22.25,17.46,66.2,+23.1
+Journal,after,3,visible x10,5,0.07,0.10,0.10,0.16,66.2,+0.0
+Journal,after,3,open,12,20.39,70.37,70.37,31.03,101.0,+34.8
+Journal,after,3,return,1,35.72,35.72,35.72,37.07,103.6,+2.5
+Journal,after,3,selection,10,18.69,33.81,33.81,41.23,104.0,-23.0
+Journal,after,3,palette,4,15.57,27.94,27.94,35.65,80.6,-5.8
+Journal,after,3,search,6,25.06,29.83,29.83,32.51,74.8,-3.4
+Journal,after,3,Calendar,1,87.11,87.11,87.11,92.67,74.3,+2.9
+Journal,after,3,Media,1,38.85,38.85,38.85,40.68,74.3,-1.2
+Journal,after,3,Maps,1,22.47,22.47,22.47,25.06,73.1,+0.1
+Journal,after,3,Timeline,1,28.42,28.42,28.42,29.30,75.2,+2.0
+Journal,after,3,trash/back,6,24.11,34.78,34.78,24.78,75.6,-3.5
+Journal,before,4,mount,1,104.79,104.79,104.79,115.10,42.2,+22.2
+Journal,before,4,list scroll,32,16.98,25.71,28.06,17.28,64.7,+22.4
+Journal,before,4,visible x10,5,2.96,3.00,3.00,2.93,64.7,+0.0
+Journal,before,4,open,12,18.44,77.90,77.90,29.42,99.6,+34.9
+Journal,before,4,return,1,31.32,31.32,31.32,32.74,102.1,+2.6
+Journal,before,4,selection,10,21.12,35.70,35.70,42.91,105.1,-23.2
+Journal,before,4,palette,4,14.77,30.50,30.50,35.69,78.9,-5.8
+Journal,before,4,search,6,25.17,30.45,30.45,33.01,73.2,-6.0
+Journal,before,4,Calendar,1,88.07,88.07,88.07,92.94,69.5,+2.2
+Journal,before,4,Media,1,47.81,47.81,47.81,50.11,69.4,-1.2
+Journal,before,4,Maps,1,21.08,21.08,21.08,23.71,68.3,+0.1
+Journal,before,4,Timeline,1,28.33,28.33,28.33,28.97,70.3,+2.0
+Journal,before,4,trash/back,6,23.17,36.08,36.08,24.14,70.9,+0.2
+Journal,current,5,mount,1,131.35,131.35,131.35,126.13,44.3,+22.5
+Journal,current,5,list scroll,32,22.68,63.90,73.38,24.46,65.6,+20.6
+Journal,current,5,visible x10,5,0.06,0.07,0.07,0.12,65.0,+0.0
+Journal,current,5,open,12,24.90,82.48,82.48,35.88,92.5,+27.5
+Journal,current,5,return,1,32.81,32.81,32.81,33.44,92.5,-0.4
+Journal,current,5,selection,10,26.26,35.91,35.91,43.87,92.6,-20.1
+Journal,current,5,type to results,5,114.21,117.46,117.46,64.73,72.0,-2.3
+Journal,current,5,palette,4,15.12,38.05,38.05,40.15,78.1,+8.3
+Journal,current,5,search,6,26.04,27.89,27.89,32.55,78.1,-4.9
+Journal,current,5,Calendar,1,102.08,102.08,102.08,104.19,76.4,+3.2
+Journal,current,5,Media,1,42.86,42.86,42.86,45.04,76.4,-0.6
+Journal,current,5,Maps,1,23.96,23.96,23.96,26.48,75.8,-0.1
+Journal,current,5,Timeline,1,28.85,28.85,28.85,29.57,77.8,+2.0
+Journal,current,5,trash/back,6,28.40,42.00,42.00,28.49,78.2,+0.4
+Journal,current,5,visible cold,11,0.3123,,,,,
+Journal,current,5,visible warm,11,0.0055,,,,,
+Journal,current,5,paint full,11,34.5471,,,,,
+Journal,current,5,paint local,11,0.0444,,,,,
+Tasks,hover only,1,mount,1,198.69,198.69,198.69,207.37,72.4,+43.8
+Tasks,hover only,1,list scroll,32,22.42,25.85,25.96,30.76,110.3,+37.5
+Tasks,hover only,1,visible x10,5,0.12,0.16,0.16,4.45,109.9,-0.0
+Tasks,hover only,1,open,12,36.31,153.32,153.32,47.51,109.8,-10.9
+Tasks,hover only,1,return,1,86.40,86.40,86.40,90.35,99.0,-0.1
+Tasks,hover only,1,selection,10,31.59,48.43,48.43,42.87,182.7,+74.5
+Tasks,hover only,1,palette,4,19.11,38.18,38.18,34.02,174.8,+1.4
+Tasks,hover only,1,search,6,58.73,75.73,75.73,77.75,183.0,+7.9
+Tasks,hover only,1,complete,6,35.04,161.51,161.51,63.47,272.5,+89.7
+Tasks,hover only,1,fold,8,40.51,62.10,62.10,49.61,273.5,-79.3
+Tasks,hover only,1,Board,1,97.57,97.57,97.57,121.11,194.5,-2.0
+Tasks,hover only,1,board scroll,32,8.19,16.51,19.28,25.57,232.5,+31.8
+Tasks,hover only,1,Matrix,1,1139.50,1139.50,1139.50,1156.56,697.7,+464.9
+Tasks,hover only,1,matrix scroll,32,32.00,43.40,59.76,33.54,713.6,+16.2
+Tasks,hover only,1,Calendar,1,747.46,747.46,747.46,924.81,713.6,-241.9
+Tasks,hover only,1,Timeline,1,102.25,102.25,102.25,92.77,471.7,-38.5
+Tasks,hover only,1,List,1,70.15,70.15,70.15,71.39,444.5,+11.3
+Tasks,hover only,1,Habits,1,53.44,53.44,53.44,56.53,444.5,-11.2
+Tasks,hover only,1,Habit history,1,36.58,36.58,36.58,38.08,433.4,+0.1
+Tasks,hover only,1,All,1,85.03,85.03,85.03,86.12,442.8,+9.4
+Tasks,hover only,1,Inbox,1,55.07,55.07,55.07,73.44,443.1,+0.3
+Tasks,hover only,1,Today,1,48.17,48.17,48.17,69.59,443.1,-16.6
+Tasks,hover only,1,Upcoming,1,28.20,28.20,28.20,35.88,426.5,-0.0
+Tasks,hover only,1,Canceled,1,27.73,27.73,27.73,28.68,426.5,-0.2
+Tasks,hover only,1,Done,1,23.50,23.50,23.50,24.18,426.3,+0.0
+Tasks,hover only,1,Trash,1,29.83,29.83,29.83,47.84,426.3,-0.4
+Tasks,hover only,1,trash/back,6,67.42,89.67,89.67,70.79,434.8,+8.8
+Tasks,all anchors,2,mount,1,200.86,200.86,200.86,224.35,70.0,+41.3
+Tasks,all anchors,2,list scroll,32,24.24,82.69,94.10,28.51,140.9,+70.8
+Tasks,all anchors,2,visible x10,5,0.28,0.33,0.33,0.43,140.9,-3.5
+Tasks,all anchors,2,open,12,55.08,221.83,221.83,79.48,137.4,-28.6
+Tasks,all anchors,2,return,1,135.49,135.49,135.49,139.24,111.7,+2.9
+Tasks,all anchors,2,selection,10,59.23,96.70,96.70,68.96,195.7,+82.3
+Tasks,all anchors,2,palette,4,29.08,79.11,79.11,60.37,195.5,+1.2
+Tasks,all anchors,2,search,6,92.60,108.06,108.06,109.18,197.6,+2.4
+Tasks,all anchors,2,complete,6,63.14,269.34,269.34,106.41,284.9,+9.8
+Tasks,all anchors,2,fold,8,69.38,101.45,101.45,77.72,209.6,-1.1
+Tasks,all anchors,2,Board,1,167.98,167.98,167.98,195.59,209.8,+1.1
+Tasks,all anchors,2,board scroll,32,13.49,21.97,24.90,28.77,236.5,+22.6
+Tasks,all anchors,2,Matrix,1,2027.08,2027.08,2027.08,2022.61,650.2,+413.7
+Tasks,all anchors,2,matrix scroll,32,59.28,107.57,137.91,75.25,666.3,+16.4
+Tasks,all anchors,2,Calendar,1,653.99,653.99,653.99,832.02,666.3,-254.3
+Tasks,all anchors,2,Timeline,1,88.97,88.97,88.97,104.38,412.0,-39.1
+Tasks,all anchors,2,List,1,69.31,69.31,69.31,88.49,380.5,+7.5
+Tasks,all anchors,2,Habits,1,56.49,56.49,56.49,79.14,380.5,-7.5
+Tasks,all anchors,2,Habit history,1,38.72,38.72,38.72,54.79,373.0,-0.2
+Tasks,all anchors,2,All,1,85.82,85.82,85.82,87.04,380.8,+8.0
+Tasks,all anchors,2,Inbox,1,59.68,59.68,59.68,68.54,381.2,+0.4
+Tasks,all anchors,2,Today,1,49.84,49.84,49.84,55.01,381.2,-15.2
+Tasks,all anchors,2,Upcoming,1,35.51,35.51,35.51,33.91,366.0,+0.0
+Tasks,all anchors,2,Canceled,1,60.74,60.74,60.74,47.95,366.2,+0.2
+Tasks,all anchors,2,Done,1,33.61,33.61,33.61,32.71,367.0,+0.7
+Tasks,all anchors,2,Trash,1,44.20,44.20,44.20,58.59,369.1,+2.1
+Tasks,all anchors,2,trash/back,6,75.07,110.15,110.15,76.14,377.7,-73.8
+Tasks,all anchors,3,mount,1,182.89,182.89,182.89,201.42,70.4,+41.2
+Tasks,all anchors,3,list scroll,32,21.26,24.38,24.68,30.31,104.2,+33.2
+Tasks,all anchors,3,visible x10,5,0.12,0.16,0.16,4.36,103.6,-0.0
+Tasks,all anchors,3,open,12,37.21,115.40,115.40,46.71,103.6,-11.0
+Tasks,all anchors,3,return,1,81.19,81.19,81.19,84.02,94.9,+2.3
+Tasks,all anchors,3,selection,10,29.71,45.24,45.24,43.28,178.8,+74.7
+Tasks,all anchors,3,palette,4,20.67,35.84,35.84,31.61,171.1,+1.5
+Tasks,all anchors,3,search,6,56.52,61.77,61.77,68.54,174.8,+1.4
+Tasks,all anchors,3,complete,6,41.95,155.48,155.48,74.18,260.8,+88.3
+Tasks,all anchors,3,fold,8,43.37,59.94,59.94,52.62,261.3,-80.5
+Tasks,all anchors,3,Board,1,105.60,105.60,105.60,129.23,181.0,-3.1
+Tasks,all anchors,3,board scroll,32,8.72,12.09,13.94,25.88,225.1,+38.9
+Tasks,all anchors,3,Matrix,1,1166.51,1166.51,1166.51,1193.18,658.8,+433.8
+Tasks,all anchors,3,matrix scroll,32,67.66,91.18,104.60,76.82,674.9,+16.3
+Tasks,all anchors,3,Calendar,1,666.42,666.42,666.42,841.31,674.9,-252.6
+Tasks,all anchors,3,Timeline,1,84.21,84.21,84.21,82.46,422.2,-37.3
+Tasks,all anchors,3,List,1,69.36,69.36,69.36,70.31,392.7,+7.8
+Tasks,all anchors,3,Habits,1,54.16,54.16,54.16,57.61,392.7,-8.2
+Tasks,all anchors,3,Habit history,1,35.19,35.19,35.19,36.55,384.6,-0.1
+Tasks,all anchors,3,All,1,82.20,82.20,82.20,83.24,394.9,+10.4
+Tasks,all anchors,3,Inbox,1,55.59,55.59,55.59,63.97,395.2,+0.3
+Tasks,all anchors,3,Today,1,46.86,46.86,46.86,50.99,395.2,-17.5
+Tasks,all anchors,3,Upcoming,1,26.43,26.43,26.43,26.97,377.8,+0.0
+Tasks,all anchors,3,Canceled,1,27.71,27.71,27.71,28.94,377.8,-0.2
+Tasks,all anchors,3,Done,1,24.74,24.74,24.74,25.32,377.7,+0.0
+Tasks,all anchors,3,Trash,1,27.26,27.26,27.26,28.44,377.7,-0.5
+Tasks,all anchors,3,trash/back,6,70.71,105.97,105.97,69.82,387.3,+8.4
+Tasks,hover only,4,mount,1,202.17,202.17,202.17,206.90,72.4,+44.0
+Tasks,hover only,4,list scroll,32,26.20,32.72,32.86,34.31,110.5,+37.6
+Tasks,hover only,4,visible x10,5,0.14,0.18,0.18,4.03,110.0,-0.0
+Tasks,hover only,4,open,12,51.12,174.20,174.20,63.48,110.0,-12.5
+Tasks,hover only,4,return,1,113.94,113.94,113.94,117.40,97.5,-0.3
+Tasks,hover only,4,selection,10,39.96,61.81,61.81,56.53,183.4,+79.2
+Tasks,hover only,4,palette,4,22.08,44.24,44.24,44.02,177.8,+1.2
+Tasks,hover only,4,search,6,62.26,79.03,79.03,81.06,182.5,+2.8
+Tasks,hover only,4,complete,6,46.47,236.60,236.60,80.49,269.6,+9.4
+Tasks,hover only,4,fold,8,75.02,158.68,158.68,86.59,199.8,+7.6
+Tasks,hover only,4,Board,1,149.64,149.64,149.64,171.87,200.2,-0.5
+Tasks,hover only,4,board scroll,32,9.54,14.36,15.05,25.66,232.8,+28.9
+Tasks,hover only,4,Matrix,1,1327.06,1327.06,1327.06,1334.92,701.7,+468.9
+Tasks,hover only,4,matrix scroll,32,65.69,80.76,86.76,66.68,723.6,+22.2
+Tasks,hover only,4,Calendar,1,835.88,835.88,835.88,1053.39,723.6,-262.9
+Tasks,hover only,4,Timeline,1,116.08,116.08,116.08,118.23,460.7,-39.7
+Tasks,hover only,4,List,1,94.04,94.04,94.04,95.67,427.8,+6.9
+Tasks,hover only,4,Habits,1,96.72,96.72,96.72,97.92,427.8,-6.6
+Tasks,hover only,4,Habit history,1,51.66,51.66,51.66,53.10,421.2,+0.0
+Tasks,hover only,4,All,1,122.95,122.95,122.95,123.87,425.4,+4.2
+Tasks,hover only,4,Inbox,1,71.58,71.58,71.58,78.80,425.7,+0.3
+Tasks,hover only,4,Today,1,55.95,55.95,55.95,60.39,425.7,-11.2
+Tasks,hover only,4,Upcoming,1,29.69,29.69,29.69,30.34,414.5,+0.0
+Tasks,hover only,4,Canceled,1,32.95,32.95,32.95,33.90,414.5,-0.1
+Tasks,hover only,4,Done,1,26.76,26.76,26.76,27.26,414.4,+0.1
+Tasks,hover only,4,Trash,1,30.79,30.79,30.79,31.70,414.4,-0.5
+Tasks,hover only,4,trash/back,6,81.61,148.74,148.74,85.86,422.6,-73.6

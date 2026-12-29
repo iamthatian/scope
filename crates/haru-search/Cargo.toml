@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+icu_casemap = "2.4"
+haru-text.workspace = true
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
 unicode-normalization = "0.1"
@@ -12,7 +14,9 @@ strsim = "0.11"
 rust-stemmers = "2"
 jieba-rs = "0.12.1"
 lindera-segmenter = { version = "=7.4.3", default-features = false }
-lindera-dictionary = { version = "=7.4.3", default-features = false }
+lindera-dictionary = { version = "=7.4.3", default-features = false, features = ["mmap"] }
+memmap2 = "0.9.11"
+tempfile.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 core-foundation = "0.10.1"

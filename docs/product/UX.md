@@ -2,12 +2,26 @@
 
 ## Using the controls
 
+- In Tasks on Mac, press F outside a text field to open Filters. Use the arrow keys and Return to choose values. Escape goes back or closes the popover. Shift-F clears the filters. Check that typing either shortcut in a task title enters text.
+- Select Todo and In progress, then High priority. The button should count two conditions. Only high-priority tasks in either status should appear. Check that the composer stays in place, switching layouts keeps the filters, and returning to a list restores its conditions during the session.
+- Filter out all tasks and add a task that does not match. Check the creation notice, then choose **Clear filters** and verify that the task appears with the previous sorting and grouping.
 - On Mac, use Command-N for capture, Command-F for library search, Option-Command-F for editor find and replace, and Command-G or Shift-Command-G for matches. Option-Command-Up and Down move between items. Command-[ and Command-] revisit previous scopes, filters and items. Visits retain the selection anchor, selected rows, search focus and scroll position. Restoring the text range requires unchanged editor content. The iPhone actions menu exposes the same navigation commands and hardware shortcuts.
 - On Mac, Command-click adds an individual item and Shift-click extends a selection. On iPhone, open More actions, choose Select, then touch and hold the last item for **Select through here**. Tasks includes bulk planning. Tag and move actions apply to the selected rows.
 - Use native text undo for typing. Option-Command-Z undoes a library action and Shift-Option-Command-Z redoes it. The iPhone actions menu also exposes Undo and Redo. Up to 100 changes are kept in memory, including tag and folder changes, pinning, favorites, task capture, completion, duplication, scheduling, trash, restore and linking. If another edit changes a participant, the reversal fails as a unit. The reversal itself syncs as an ordinary edit.
 - Drag a saved item onto a row or its Related items menu. Haru stores the app and item ID, without copying text or attachments. The menu opens a linked item or removes the relationship. Task drops on planning targets still schedule or move the task.
-- Journal starts on today's entry. On an empty day, the launch draft only becomes a stored entry after an edit. Day review can include completed tasks and Apple Calendar events. Those previews stay out of the journal text.
+- Journal opens on the timeline. Choose Write to start today's entry or open Calendar, select a date and choose Write. An empty draft only becomes a stored entry after an edit. Day review can include completed tasks and Apple Calendar events. Those previews stay out of the journal text.
 - Click or tap an image to expand it. The context menu offers widths and shows original EXIF capture time when available. Preview size is local to the view. The original file stays intact. A sender or photo provider can omit metadata.
+
+## Navigation checks
+
+Use a sample library with an earlier entry, a note, a saved filter and a project containing open tasks.
+
+- On Mac, expand the first, middle and last tasks. Check that no line crosses the rounded background. Open the same project as a list, board, timeline and matrix. Check that the project and filter stay selected.
+- In Matrix, create a task in Do first. Confirm that the same item appears in List and that completing it removes it from the matrix. Drag a pinned, overdue task over Delegate and cancel the drag. Check that nothing changed. Drop it on Delegate and verify it moves immediately, loses its pin and keeps its overdue deadline. Undo once to restore it. Dropping in the same quadrant should do nothing.
+- On iPhone, complete a task and immediately switch to Upcoming, Calendar and Browse while Undo is visible. Check that each tab responds. In Browse, open Focus and try the Extra tab picker.
+- With Apple Calendar disconnected, verify that planned tasks and deadlines still appear on their dates. Check a month beginning midweek, the first and last dates, and the transition to the next month.
+- In Notes, open Library, select a folder and open a note. Open Whiteboard, return and switch between Connections and Properties in Note details. On Mac, use Shift-Command-F to enter and leave focus mode without losing the note.
+- In Journal, open an entry from the timeline and go back. Choose a day with no entries in Calendar and verify it offers Write. Check Review and return to the timeline without creating an empty entry.
 
 ## Automated verification
 

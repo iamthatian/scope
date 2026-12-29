@@ -11,24 +11,105 @@ pub fn primary(domain: Domain) -> &'static str {
     }
 }
 
+pub fn valid_prefix(prefix: &str) -> bool {
+    (1..=10).contains(&prefix.len()) && prefix.as_bytes()[0].is_ascii_uppercase()
+        && prefix.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
 pub fn check(domain: Domain, row: &Value) -> Result<()> {
     let id = field(row, "id")?;
     for (key, owner) in [("archived", Domain::Notes), ("favorite", Domain::Journal)] {
-        if !row[key].is_null()
-            && (domain != owner || !row[key].is_boolean() || row.get("kind").is_some())
-        {
-            return Err(format!("Invalid {key}").into());
+        if !row[key].is_null() {
+            let task_list_archive =
+                key == "archived" && domain == Domain::Tasks && row["kind"] == "project";
+            if !row[key].is_boolean() || (!task_list_archive && (domain != owner || row.get("kind").is_some())) {
+                return Err(format!("Invalid {key}").into());
+            }
         }
     }
     let kind = row.get("kind").map(|_| field(row, "kind")).transpose()?;
+    if !row["taskReference"].is_null() {
+        let reference = &row["taskReference"];
+        if domain != Domain::Tasks || kind.is_some()
+            || !["group:", "legacy:"].iter().any(|p| reference["namespace"].as_str().is_some_and(|id| id.starts_with(p)))
+            || reference["number"].as_i64().is_none_or(|n| n < 1)
+        {
+            return Err("Invalid task reference".into());
+        }
+    }
+    if !row["retiredTaskNumbers"].is_null()
+        && (row["identifierPrefixes"].is_null()
+            || row["retiredTaskNumbers"].as_array().is_none_or(|numbers|
+                numbers.iter().any(|n| n.as_i64().is_none_or(|n| n < 1))))
+    {
+        return Err("Invalid retired task numbers".into());
+    }
+    if !row["identifierPrefixes"].is_null() || !row["identifiersDisabled"].is_null()
+        || !row["showIdentifiers"].is_null()
+    {
+        if domain != Domain::Tasks || kind != Some("project")
+            || row["identifierPrefixes"].as_array().is_none_or(|names| names.is_empty()
+                || names.iter().any(|n| !n.as_str().is_some_and(valid_prefix)))
+            || ["identifiersDisabled", "showIdentifiers"].iter().any(|k| !row[*k].is_null() && !row[*k].is_boolean())
+        {
+            return Err("Use 1–10 uppercase letters or digits, starting with a letter".into());
+        }
+    }
+    if !row["archivedWith"].is_null() {
+        let with = field(row, "archivedWith")?;
+        if domain != Domain::Tasks
+            || kind != Some("project")
+            || !(with.starts_with("group:") || with.starts_with("legacy:"))
+            || with == id
+        {
+            return Err("Invalid archive container".into());
+        }
+    }
+    if kind.is_some() && !row["created"].is_null() && !row["created"].is_number() {
+        return Err("Invalid collection creation date".into());
+    }
+    if !row["deletedAt"].is_null() && !row["deletedAt"].is_number() {
+        return Err("Invalid deletion timestamp".into());
+    }
+    if !row["purged"].is_null() && !row["purged"].is_boolean() {
+        return Err("Invalid purge marker".into());
+    }
+    if !row["trashedWith"].is_null() {
+        let with = field(row, "trashedWith")?;
+        if !(with.starts_with("group:") || with.starts_with("legacy:")) || with == id {
+            return Err("Invalid trash container".into());
+        }
+    }
+    if let Some(k) = kind {
+        if !row["trashed"].is_null() && (!row["trashed"].is_boolean() || (k != primary(domain) && k != "habit")) {
+            return Err("Invalid collection trash state".into());
+        }
+    }
     if !row["removed"].is_null()
         && (!(kind == Some("search")
+            || kind == Some("tag")
             || (kind == Some("template")
                 && domain == Domain::Tasks
                 && row["blueprint"].is_string()))
             || !row["removed"].is_boolean())
     {
         return Err("Invalid search deletion".into());
+    }
+    if !row["color"].is_null()
+        && (!(kind == Some("tag") || (domain == Domain::Tasks && kind == Some("project")))
+            || row["color"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty() || s.len() > 32))
+    {
+        return Err("Invalid color".into());
+    }
+    if !row["icon"].is_null()
+        && (!(domain == Domain::Tasks && kind == Some("project"))
+            || row["icon"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty() || s.len() > 64))
+    {
+        return Err("Invalid list icon".into());
     }
     if domain == Domain::Tasks && kind == Some("project") {
         crate::recurrence::check(row)?;
@@ -41,6 +122,7 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
         "status",
         "effort",
         "position",
+        "listRank",
         "boardRank",
     ] {
         if row[key].is_null() {
@@ -51,6 +133,7 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
             "milestone" => kind.is_none() && row[key].is_boolean(),
             "section" | "status" => kind.is_none() && row[key].is_string(),
             "effort" => kind.is_none() && row[key].as_u64().is_some_and(|v| (1..=13).contains(&v)),
+            "position" => (kind.is_none() || kind == Some("project")) && row[key].as_u64().is_some(),
             _ => kind.is_none() && row[key].as_u64().is_some(),
         };
         if domain != Domain::Tasks || !ok {
@@ -70,6 +153,7 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
             return Err("Invalid tag options".into());
         }
     }
+    crate::habits::validate(row, kind)?;
     if kind == Some("search") {
         crate::filters::validate(domain, &row["filter"])?
     } else if !row["filter"].is_null() {
@@ -80,7 +164,7 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
             || k == "tag"
             || k == "template"
             || k == "search"
-            || (domain == Domain::Tasks && k == "area"))
+            || (domain == Domain::Tasks && matches!(k, "area" | "habit" | "habitDay")))
         {
             return Err("Collection does not belong to this app".into());
         }
@@ -142,9 +226,9 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
 
 pub fn parent_kind(row: &Value) -> Result<Option<&'static str>> {
     match row["kind"].as_str() {
-        Some("project") => Ok(Some("area")),
         Some("tag") => Ok(Some("tag")),
         Some("folder") => Ok(Some("folder")),
+        Some("project") => Ok(Some("project")),
         None => Ok(None),
         _ => Err("This collection cannot have a parent".into()),
     }
@@ -156,7 +240,17 @@ pub fn catalog(domain: Domain, input: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
     let mut groups = BTreeMap::new();
     let mut rows = vec![];
     let key = primary(domain);
+    // Archives omit tombstones. Carry their reserved numbers without any task content.
+    let mut retired = BTreeMap::<String, BTreeSet<i64>>::new();
     for mut r in input {
+        if r["purged"] == true {
+            if let (Some(namespace), Some(number)) = (
+                r["taskReference"]["namespace"].as_str(), r["taskReference"]["number"].as_i64()
+            ) {
+                retired.entry(namespace.to_owned()).or_default().insert(number);
+            }
+            continue;
+        }
         if r.get("kind").is_some() {
             groups.insert(r["id"].as_str().unwrap().to_owned(), r);
             continue;
@@ -174,6 +268,12 @@ pub fn catalog(domain: Domain, input: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
             }
         }
         rows.push(r);
+    }
+    for (namespace, mut numbers) in retired {
+        if let Some(group) = groups.get_mut(&namespace).filter(|g| g["identifierPrefixes"].is_array()) {
+            numbers.extend(group["retiredTaskNumbers"].as_array().into_iter().flatten().filter_map(Value::as_i64));
+            group["retiredTaskNumbers"] = json!(numbers);
+        }
     }
     (rows, groups.into_values().collect())
 }
@@ -253,12 +353,88 @@ fn independent_dates() {
     assert_eq!(schedule(&json!({"planned":2,"date":10}), 5.), Some(2.));
 }
 
+pub fn purge_entity(row: &mut Value) {
+    row["trashed"] = json!(true);
+    row["purged"] = json!(true);
+    row["deletedAt"] = Value::Null;
+    row["trashedWith"] = Value::Null;
+    row["body"] = json!("");
+    if row.get("title").is_some() {
+        row["title"] = json!("");
+    }
+    row["links"] = json!([]);
+    for key in [
+        "attachments",
+        "embeds",
+        "board",
+        "comments",
+        "activity",
+        "tagIDs",
+        "aliases",
+        "properties",
+        "mood",
+        "moods",
+        "activities",
+        "place",
+        "places",
+        "reminder",
+        "snoozedUntil",
+        "placeAlert",
+        "focusStart",
+        "focusPausedAt",
+        "countdownMinutes",
+        "sessions",
+    ] {
+        if let Some(obj) = row.as_object_mut() {
+            obj.remove(key);
+        }
+    }
+}
+
+pub fn purge_collection(row: &mut Value) {
+    row["trashed"] = json!(true);
+    row["purged"] = json!(true);
+    row["deletedAt"] = Value::Null;
+    row["trashedWith"] = Value::Null;
+    row["name"] = json!("Deleted");
+    row["body"] = json!("");
+}
+
 pub fn apply(domain: Domain, row: &mut Value, v: &Value, now: f64, rank: usize) -> Result<()> {
-    if row.get("kind").is_some() || (row["trashed"] != false && v["command"] != "restore") {
+    let cmd = field(v, "command")?;
+    if row.get("kind").is_some()
+        || row["purged"] == true
+        || (row["trashed"] != false && !matches!(cmd, "restore" | "purge"))
+    {
         return Err("Item is unavailable".into());
     }
-    match field(v, "command")? {
-        "trash" | "restore" => row["trashed"] = json!(v["command"] == "trash"),
+    match cmd {
+        "trash" => {
+            row["trashed"] = json!(true);
+            row["deletedAt"] = json!(now);
+            row["trashedWith"] = Value::Null;
+        }
+        "restore" => {
+            row["trashed"] = json!(false);
+            row["deletedAt"] = Value::Null;
+            row["trashedWith"] = Value::Null;
+            if let Some(dest) = v["name"].as_str() {
+                if dest.is_empty() {
+                    row["collectionID"] = Value::Null;
+                } else {
+                    row["collectionID"] = json!(dest);
+                }
+                if domain != Domain::Journal {
+                    row[primary(domain)] = json!("");
+                }
+            }
+        }
+        "purge" => {
+            if row["trashed"] != true {
+                return Err("Move the item to Trash before permanently deleting it".into());
+            }
+            purge_entity(row);
+        }
         "link" => {
             if row["links"].is_null() {
                 row["links"] = json!([]);
@@ -340,6 +516,7 @@ pub fn export_groups(domain: Domain, input: Vec<Value>, ids: &Value) -> Result<V
     for item in &items {
         if selected.contains(field(item, "id")?) {
             stack.extend(item["collectionID"].as_str());
+            stack.extend(item["taskReference"]["namespace"].as_str());
             stack.extend(
                 item["tagIDs"]
                     .as_array()

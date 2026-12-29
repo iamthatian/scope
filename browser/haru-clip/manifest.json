@@ -1,8 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "Clip for Haru",
+  "name": "__MSG_clipName__",
   "version": "1.0.0",
-  "description": "Save selected text or an article as Markdown with its source for Haru.",
-  "permissions": ["activeTab", "scripting"],
-  "action": { "default_popup": "clip.html", "default_title": "Clip for Haru" }
+  "description": "__MSG_description__",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "action": {
+    "default_popup": "clip.html",
+    "default_title": "__MSG_clipName__"
+  },
+  "default_locale": "en"
 }

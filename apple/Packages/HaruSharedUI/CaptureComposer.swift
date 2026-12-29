@@ -100,7 +100,7 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
   }
   @ViewBuilder private var header: some View {
     HStack {
-      Button("Close") {
+      HaruButton("Close") {
         attempt {
           try persist()
           finish()
@@ -110,33 +110,35 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
       if current != nil && saved == draft {
         Text("Draft saved").font(.caption).foregroundStyle(.secondary)
       }
-      Menu {
+      HaruActionPopover {
         Section("Unfinished") { entries(rows, editing) }
         Section(w.kind == .journal ? "Private inbox" : "Inbox") { entries(inbox, pending) }
         Section("Sent to " + w.kind.rawValue) { entries(incoming, routed) }
-        if !draft.empty { Button("Discard draft", role: .destructive) { confirm = true } }
+        if !draft.empty { HaruButton("Discard draft", role: .destructive) { confirm = true } }
       } label: {
         Label("Drafts (\(rows.count+inbox.count+incoming.count))", systemImage: "tray")
       }
+      .haruTooltip(String(localized: "Drafts (\(rows.count+inbox.count+incoming.count))"))
     }
-    Picker("Save to", selection: $draft.destination) {
-      Text(w.kind == .journal ? "Private inbox" : "Inbox").tag(nil as Kind?)
-      if w.kind != .journal {
-        Text("Task").tag(Optional(Kind.tasks))
-        Text("Note").tag(Optional(Kind.notes))
+    HaruSegmentedControl<Kind?>(
+      segments: [.init(nil, title: w.kind == .journal ? "Private inbox" : "Inbox")]
+        + (w.kind == .journal ? [] : [.init(Kind.tasks, title: "Task"), .init(Kind.notes, title: "Note")])
+        + [.init(Kind.journal, title: "Journal")],
+      selection: $draft.destination,
+      expand: true
+    )
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("Save to")
+    .onChange(of: draft.destination) { _, target in
+      if target != w.kind {
+        draft.append = nil
+        draft.revision = nil
       }
-      Text("Journal").tag(Optional(Kind.journal))
-    }.pickerStyle(.segmented).labelsHidden()
-      .onChange(of: draft.destination) { _, target in
-        if target != w.kind {
-          draft.append = nil
-          draft.revision = nil
-        }
-        if target != .tasks {
-          draft.parse = false
-          draft.batch = nil
-        }
+      if target != .tasks {
+        draft.parse = false
+        draft.batch = nil
       }
+    }
   }
   @ViewBuilder private var writer: some View {
     TextEditor(text: $draft.body).focused($focused).accessibilityLabel("Text to capture")
@@ -150,7 +152,7 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
   }
   @ViewBuilder private var suggestions: some View {
     if let preview, w.kind != .journal, draft.destination == nil {
-      Button("Suggested · " + preview.suggestion.rawValue) {
+      HaruButton(verbatim: "Suggested · " + preview.suggestion.rawValue) {
         draft.destination = preview.suggestion
       }.font(.caption)
     }
@@ -181,10 +183,13 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
       ScrollView(.horizontal) {
         HStack {
           ForEach(draft.files.keys.sorted(), id: \.self) { name in
-            Menu(name) {
-              Button("Extract text") { extract(name) }
-              Button("Remove", role: .destructive) { draft.files[name] = nil }
+            HaruActionPopover {
+              HaruButton("Extract text") { extract(name) }
+              HaruButton("Remove", role: .destructive) { draft.files[name] = nil }
+            } label: {
+              Label(name, systemImage: "paperclip")
             }
+            .haruTooltip(name)
           }
         }
       }.fixedSize(horizontal: false, vertical: true)
@@ -203,18 +208,35 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
             }))
       }
       if draft.destination == w.kind {
-        Picker("Append to", selection: $draft.append) {
-          Text("New " + w.kind.singular).tag(nil as UUID?)
-          ForEach(w.items.filter { !$0.trashed }) { item in
-            Text(item.name + " " + item.body.prefix(22)).tag(Optional(item.id))
+        let appendOptions: [HaruSelectionOption<UUID?>] =
+          [HaruSelectionOption(id: nil, title: "New " + w.kind.singular, systemImage: "plus")]
+          + w.items.filter { !$0.trashed }.map { item in
+            let snippet = String(item.body.prefix(22)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return HaruSelectionOption(
+              id: Optional(item.id),
+              title: item.name.isEmpty ? "Untitled" : item.name,
+              subtitle: snippet.isEmpty ? nil : snippet
+            )
           }
-        }.onChange(of: draft.append) { _, id in
-          draft.revision = w.item(id)?.revision
-          if id != nil {
-            draft.parse = false
-            draft.batch = nil
-          } else {
-            draft.prepend = nil
+        HaruPropertyRow(label: "Append to", labelWidth: 80) {
+          HaruSelect(
+            label: "Append to",
+            selection: draft.append,
+            options: appendOptions,
+            variant: .subtle,
+            scale: .compact,
+            searchable: appendOptions.count > 6,
+            popoverID: "capture-append-to",
+            expand: true
+          ) { id in
+            draft.append = id
+            draft.revision = w.item(id)?.revision
+            if id != nil {
+              draft.parse = false
+              draft.batch = nil
+            } else {
+              draft.prepend = nil
+            }
           }
         }
       }
@@ -229,7 +251,7 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
       }
       TextField("Source URL", text: $draft.url)
     }
-    if let problem { Text(problem).foregroundStyle(.red).font(.caption).textSelection(.enabled) }
+    if let problem { Text(problem).foregroundStyle(HaruColors.validationError).font(.caption).textSelection(.enabled) }
   }
   @ViewBuilder private var actions: some View {
     HStack {
@@ -237,34 +259,34 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
         try draft.attach(bytes, "Voice.m4a")
         if !transcript.isEmpty { draft.body += (draft.body.isEmpty ? "" : "\n") + transcript }
       }.labelStyle(.iconOnly)
-      Button("Attach", systemImage: "paperclip") { importing = true }.labelStyle(.iconOnly)
+      HaruButton("Attach", systemImage: "paperclip") { importing = true }.labelStyle(.iconOnly)
       #if os(iOS)
         MobileCapture(
           insert: { data, name in attempt { try draft.attach(data, name) } },
           failed: { problem = $0 }
         ).labelStyle(.iconOnly)
       #endif
-      Menu {
-        Button("Quick thought") { draft.destination = nil }
-        Button("New draft") {
+      HaruActionPopover {
+        HaruButton("Quick thought") { draft.destination = nil }
+        HaruButton("New draft") {
           attempt {
             try persist()
             try clear(remove: false)
           }
         }
-        Button("Meeting notes") {
+        HaruButton("Meeting notes") {
           draft.destination = w.kind == .journal ? .journal : .notes
           draft.body += "Meeting\n\nDecisions\n\nNext steps\n"
         }
         if w.kind != .journal {
-          Button("Follow up tomorrow") {
+          HaruButton("Follow up tomorrow") {
             draft.destination = .tasks
             draft.body += "Tomorrow "
             draft.parse = true
           }
         }
         if w.kind == .journal {
-          Button("Add a moment today") {
+          HaruButton("Add a moment today") {
             let today = w.items.compactMap { $0 as? Entry }.filter {
               !$0.trashed && Calendar.current.isDateInToday($0.date)
             }.max { $0.modified < $1.modified }
@@ -274,26 +296,27 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
             draft.body = Date().formatted(date: .omitted, time: .shortened) + "  " + draft.body
           }
         }
-        Button("Reflection") {
+        HaruButton("Reflection") {
           draft.destination = .journal
           draft.body += "What stood out today?\n"
         }
         #if os(macOS)
-          Button("Insert clipboard text") {
+          HaruButton("Insert clipboard text") {
             if let text = NSPasteboard.general.string(forType: .string) { draft.body += text }
           }
         #endif
       } label: {
         Label("Presets", systemImage: "wand.and.stars").labelStyle(.iconOnly)
       }
+      .haruTooltip(String(localized: "Presets"))
       Spacer()
-      Button("Save & New", systemImage: "plus.square.on.square") { save(true) }
+      HaruButton("Save & New", systemImage: "plus.square.on.square") { save(true) }
         #if os(iOS)
           .labelStyle(.iconOnly)
         #endif
         .keyboardShortcut(.return, modifiers: [.command, .shift])
         .disabled(!draft.valid)
-      Button(
+      HaruButton(
         draft.destination != nil && draft.destination != w.kind
           ? "Continue" : draft.append == nil ? "Save" : "Append"
       ) { save(false) }
@@ -303,7 +326,7 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
   }
   private func entries(_ items: [CaptureRow], _ queue: CaptureQueue) -> some View {
     ForEach(items) { item in
-      Button(item.preview.isEmpty ? "Attachment or untitled draft" : item.preview) {
+      HaruButton(verbatim: item.preview.isEmpty ? "Attachment or untitled draft" : item.preview) {
         attempt { try load(item, queue) }
       }
     }

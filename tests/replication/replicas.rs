@@ -87,7 +87,8 @@ fn convergence() {
 }
 #[test]
 fn durable_gaps_and_account_fence() {
-    let path = std::env::temp_dir().join(format!("haru-replica-{}.sqlite", std::process::id()));
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("library.sqlite");
     let p = path.to_str().unwrap();
     let mut a = open(":memory:", Domain::Notes);
     let mut v = row(Domain::Notes);
@@ -126,11 +127,11 @@ fn durable_gaps_and_account_fence() {
     );
     drop(b);
     drop(db);
-    std::fs::remove_file(path).unwrap();
 }
 #[test]
 fn migrate_and_reopen() {
-    let path = std::env::temp_dir().join(format!("haru-migrate-{}.sqlite", std::process::id()));
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("library.sqlite");
     let p = path.to_str().unwrap();
     let db = Connection::open(p).unwrap();
     db.execute_batch("PRAGMA user_version=1; PRAGMA application_id=102; CREATE TABLE notes(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,data TEXT NOT NULL);").unwrap();
@@ -146,7 +147,6 @@ fn migrate_and_reopen() {
     let mut other = open(":memory:", Domain::Notes);
     receive(&mut other, &batch[0]).unwrap();
     assert_eq!(other.get("e").unwrap(), value);
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -348,7 +348,8 @@ fn tag_removal_does_not_erase_a_concurrent_addition() {
 
 #[test]
 fn upgrade_v2_preserves_history_and_indexes_existing_text() {
-    let path = std::env::temp_dir().join(format!("haru-v2-{}.sqlite", std::process::id()));
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("library.sqlite");
     let p = path.to_str().unwrap();
     let mut note = row(Domain::Notes);
     note["folder"] = json!("Old project");
@@ -373,7 +374,6 @@ fn upgrade_v2_preserves_history_and_indexes_existing_text() {
     assert_eq!(pending(&mut reopened), before);
     assert_eq!(reopened.search("한글").unwrap(), vec!["e"]);
     drop(reopened);
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -506,7 +506,8 @@ fn concurrent_dependencies_and_repeat() {
 
 #[test]
 fn v5_upgrade_keeps_outbound_history() {
-    let path = std::env::temp_dir().join(format!("haru-upgrade-{}.sqlite", std::process::id()));
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("library.sqlite");
     let mut db = open(path.to_str().unwrap(), Domain::Tasks);
     db.save(&row(Domain::Tasks)).unwrap();
     let batch = pending(&mut db);
@@ -522,10 +523,9 @@ fn v5_upgrade_keeps_outbound_history() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        10
+        11
     );
     drop(conn);
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -693,7 +693,8 @@ fn dependency_cycle_is_projected_identically_after_offline_edits() {
 
 #[test]
 fn graph_index_only_exposes_public_identities() {
-    let path = std::env::temp_dir().join(format!("haru-graph-{}.sqlite", uuid::Uuid::new_v4()));
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("library.sqlite");
     let index = path.to_str().unwrap();
     let mut notes = Store::open(":memory:", Domain::Notes).unwrap();
     let tasks = Store::open(":memory:", Domain::Tasks).unwrap();
@@ -738,5 +739,51 @@ fn graph_index_only_exposes_public_identities() {
         0
     );
     drop(db);
-    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn schedule_batch_replicates_and_rejects_a_stale_drag() {
+    let mut local = open(":memory:", Domain::Tasks);
+    let mut remote = open(":memory:", Domain::Tasks);
+    let send = |from: &mut Store, to: &mut Store| {
+        let records = pending(from);
+        for record in &records {
+            receive(to, record).unwrap();
+        }
+        ack(from, &records);
+    };
+    for (id, at) in [("a", 100.), ("b", 500.)] {
+        let mut task = row(Domain::Tasks);
+        task["id"] = json!(id);
+        task["planned"] = json!(at);
+        task["duration"] = json!(45);
+        task["date"] = json!(900.);
+        local.save(&task).unwrap();
+    }
+    send(&mut local, &mut remote);
+    let movement = json!({
+        "targets":[{"id":"a","revision":1},{"id":"b","revision":1}],
+        "command":"schedule","value":{"edge":"move","days":1,"zone":"UTC"},"now":2.
+    });
+    let undo = local.change_selection(&movement, true).unwrap();
+    send(&mut local, &mut remote);
+    assert_eq!(remote.get("a").unwrap()["planned"], 86500.);
+    assert_eq!(remote.get("b").unwrap()["planned"], 86900.);
+    assert_eq!(remote.get("b").unwrap()["date"], 900.);
+    local.reverse_selection(&undo, 3.).unwrap();
+    send(&mut local, &mut remote);
+    assert_eq!(remote.get("a").unwrap()["planned"], 100.);
+    assert_eq!(remote.get("b").unwrap()["planned"], 500.);
+    let mut pending_drag = movement;
+    for target in pending_drag["targets"].as_array_mut().unwrap() {
+        target["revision"] = local.get(target["id"].as_str().unwrap()).unwrap()["revision"].clone();
+    }
+    let mut changed = remote.get("b").unwrap();
+    changed["revision"] = json!(changed["revision"].as_u64().unwrap() + 1);
+    changed["planned"] = json!(600.);
+    remote.save(&changed).unwrap();
+    send(&mut remote, &mut local);
+    assert!(local.change_selection(&pending_drag, true).is_err());
+    assert_eq!(local.get("a").unwrap()["planned"], 100.);
+    assert_eq!(local.get("b").unwrap()["planned"], 600.);
 }

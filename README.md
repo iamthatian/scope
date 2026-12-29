@@ -16,6 +16,12 @@ The three independent app schemes depend on HaruRust for Cargo and UniFFI. The *
 
 ## Task workflows
 
+In **List settings → Task identifiers**, enable a prefix such as `HR`. Existing and new tasks get references. Choose whether to show them in lists and boards. Click the reference above a task title to copy it. **Copy link** keeps the UUID, so the link survives moves and prefix changes.
+
+Search for `HR-104` in Tasks or use the task embed picker in Notes and Journal. The CLI and MCP accept the reference in place of the task ID, including `haru tasks complete HR-104`. Old prefixes remain searchable even when display is disabled.
+
+Local libraries allocate sequential numbers. Once bound to sync, new tasks use seven-digit numbers derived from their UUIDs and checked against known assignments. If offline changes produce an ambiguous reference, search shows the matches and automation requires a UUID.
+
 [Connect a GitHub issue or pull request and configure project rules](docs/product/TASK_RULES.md) on Mac or iPhone.
 
 ## CLI and MCP
@@ -40,10 +46,11 @@ Build with `cargo build --release --locked -p haru-cli`. Run `target/release/har
 | `tests/multiprocess` | Cross-app creation, completion, privacy, rebuild and reopen checks |
 | `scripts` | Builds, icon generation, tests and isolated GUI builds |
 
-Run `./scripts/check.sh` to build and verify all Mac products. Run `./scripts/check-shared-ui.sh` to type-check the shared SwiftUI controls, bridge, library and each app model against the iOS Simulator SDK. This does not build an iOS app. Use `cargo test --workspace --locked` for Rust tests alone. GUI test builds use temporary data. Use the signed apps in `build/cloud/` for daily work.
+Run `./scripts/check.sh` to build and verify all Mac products. Run `./scripts/check-shared-ui.sh` to type-check the shared SwiftUI controls, bridge, library and each app model against the iOS Simulator SDK. This does not build an iOS app. Use `cargo test --workspace --locked` for Rust tests alone. Run `swift test --package-path tests/interaction` for the [shared drag and toast timing tests and macOS visual baselines](docs/architecture/SHARED_PARSERS.md#native-interaction-tests). GUI test builds use temporary data. Use the signed apps in `build/cloud/` for daily work.
 
 ## Documentation
 
+- [Localization workflow and checks](docs/architecture/localization.md)
 - [Dogfood build and V1 decisions](docs/decisions/V1.md)
 - [Target architecture](docs/architecture/ARCHITECTURE.md)
 - [Library candidates](docs/architecture/POTENTIAL_LIBRARIES.md)

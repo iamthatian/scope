@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "Clip for Haru"
+  },
+  "description": {
+    "message": "Save text or an article with its source as Markdown for Haru."
+  },
+  "title": {
+    "message": "Title"
+  },
+  "text": {
+    "message": "Selected text or article"
+  },
+  "source": {
+    "message": "Source URL"
+  },
+  "task": {
+    "message": "Review in Haru Tasks"
+  },
+  "save": {
+    "message": "Save Markdown"
+  },
+  "instructions": {
+    "message": "Import the saved file in Haru under Capture and export → Choose files."
+  },
+  "selectText": {
+    "message": "Select text on the page and reopen the clipper."
+  },
+  "unavailable": {
+    "message": "This page cannot be clipped. Try a web article."
+  },
+  "invalidURL": {
+    "message": "Enter an HTTP or HTTPS URL without credentials."
+  },
+  "tooLarge": {
+    "message": "Select less than 32 MiB of text."
+  },
+  "missingTitle": {
+    "message": "Enter a title."
+  },
+  "tooLong": {
+    "message": "Shorten the selection or save Markdown."
+  }
+}

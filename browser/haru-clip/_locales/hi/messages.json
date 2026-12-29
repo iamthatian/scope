@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "Haru क्लिपर"
+  },
+  "description": {
+    "message": "टेक्स्ट या लेख को स्रोत सहित Haru के लिए Markdown में सहेजें।"
+  },
+  "title": {
+    "message": "शीर्षक"
+  },
+  "text": {
+    "message": "चुना हुआ टेक्स्ट या लेख"
+  },
+  "source": {
+    "message": "स्रोत का URL"
+  },
+  "task": {
+    "message": "Haru Tasks में देखें"
+  },
+  "save": {
+    "message": "Markdown सहेजें"
+  },
+  "instructions": {
+    "message": "Haru में Capture and export → Choose files से फ़ाइल इंपोर्ट करें।"
+  },
+  "selectText": {
+    "message": "टेक्स्ट चुनें और एक्सटेंशन फिर से खोलें।"
+  },
+  "unavailable": {
+    "message": "यह पेज सहेजा नहीं जा सकता। कोई वेब लेख आज़माएँ।"
+  },
+  "invalidURL": {
+    "message": "बिना लॉगिन जानकारी वाला HTTP या HTTPS URL डालें।"
+  },
+  "tooLarge": {
+    "message": "32 MiB से कम टेक्स्ट चुनें।"
+  },
+  "missingTitle": {
+    "message": "शीर्षक डालें।"
+  },
+  "tooLong": {
+    "message": "कम टेक्स्ट चुनें या Markdown में सहेजें।"
+  }
+}

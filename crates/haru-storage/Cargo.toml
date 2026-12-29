@@ -4,6 +4,18 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_path_to_error = "0.1"
+lol_html = "3"
+html-escape = "0.2"
+data-url = "0.3"
+mime = "0.3"
+mime_guess = "2"
+similar = "2.7"
+haru-text.workspace = true
+tempfile = { workspace = true, optional = true }
+haru-calendar = { path = "../haru-calendar" }
+haru-api = { workspace = true, features = ["database"] }
 haru-input = {path="../haru-input"}
 haru-search.workspace = true
 haru-model.workspace = true
@@ -13,14 +25,15 @@ haru-replica.workspace = true
 html2text = "0.15.5"
 roxmltree = "0.21.3"
 chrono = { version = "0.4.46", default-features = false, features = ["std"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4","serde"] }
 zeroize = "1"
-html5ever = "0.35"
 percent-encoding = "2"
-unicode-normalization = "0.1"
-regex = "1"
 # ENEX and Day One use MD5 as a legacy resource identifier.
 md5 = "0.7"
 
 [features]
-search-bench = []
+search-bench = ["dep:tempfile"]
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

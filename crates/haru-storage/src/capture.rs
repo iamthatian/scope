@@ -9,7 +9,7 @@ impl Store {
         let queue = field(v, "name")?;
         let private = self.domain == haru_model::Domain::Journal;
         match queue {
-            "editing" | "inbox" => (),
+            "editing" | "inbox" | "composer" | "habitComposer" => (),
             "Notes" | "Journal" | "Tasks" if !private => (),
             _ => return Err("Invalid capture queue".into()),
         }
@@ -42,7 +42,7 @@ impl Store {
                         }
                         let draft: Value = serde_json::from_str(data)?;
                         if draft["id"] != id {
-                            return Err("Draft identity changed".into());
+                            return Err(haru_model::Error::Conflict("Draft identity changed"));
                         }
                         let preview = field(&draft, "body")?
                             .trim()
@@ -58,7 +58,7 @@ impl Store {
                             tx.execute("UPDATE capture_drafts SET queue=?,revision=revision+1,preview=?,data=? WHERE id=? AND revision=?",params![queue,preview,data,id,rev])?
                         };
                         if count != 1 {
-                            return Err("Draft changed elsewhere. Reopen it before saving.".into());
+                            return Err(haru_model::Error::Conflict("Draft changed elsewhere. Reopen it before saving."));
                         }
                         json!({"version":rev+1})
                     }
@@ -68,7 +68,7 @@ impl Store {
                             params![id, queue, rev],
                         )? != 1
                         {
-                            return Err("Draft changed elsewhere".into());
+                            return Err(haru_model::Error::Conflict("Draft changed elsewhere"));
                         }
                         json!({})
                     }
@@ -126,7 +126,7 @@ impl Store {
             let (items, groups) = haru_model::organization::catalog(self.domain, self.rows()?);
             let instant = chrono::DateTime::from_timestamp(
                 (v["now"].as_f64().ok_or("Missing time")? as i64)
-                    .checked_add(978307200)
+                    .checked_add(haru_calendar::APPLE_EPOCH)
                     .ok_or("Invalid time")?,
                 0,
             )
@@ -201,8 +201,8 @@ impl Store {
                     self.domain,
                     &crate::media::decode_input(value.as_str().ok_or("Invalid attachment")?)?,
                 )?;
-                let label = name.replace(['[', ']', '\n', '\r', '\\'], "_");
-                body.push_str(&format!("\n\n[{label}](haru-file:{key})"));
+                body.push_str("\n\n");
+                body.push_str(&haru_model::markdown::attachment(name, &key));
                 files[key] = value.clone();
             }
         }

@@ -19,6 +19,8 @@ signed = plistlib.loads(data)
 profile = plistlib.loads(subprocess.check_output(['security', 'cms', '-D', '-i', app + '/Contents/embedded.provisionprofile']))
 groups = {'group.haru.tasks', 'group.haru.integration'}
 groups.add('group.haru.capture.' + product.lower())
+if product == 'Tasks':
+    groups.add('group.haru.widget.tasks')
 if product == 'Notes':
     groups.add('group.haru.notes')
 assert signed['com.apple.security.app-sandbox']

@@ -6,7 +6,7 @@ mod eras;
 mod holidays;
 mod lexer;
 mod repeat;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 use clock::{clock, default_time};
 use date::date;
@@ -15,7 +15,7 @@ use repeat::{repeat, Rule};
 use serde_json::{json, Value};
 
 type Edit = (usize, usize, &'static str);
-const APPLE_EPOCH: i64 = 978307200;
+use haru_calendar::{wall_time, Gap, APPLE_EPOCH};
 
 #[derive(Default)]
 struct When {
@@ -319,23 +319,21 @@ impl Plan {
 }
 
 pub fn parse(
-    s: &str,
+    input: &haru_api::Input,
     words: &[(usize, usize)],
     now: DateTime<Utc>,
-    zone: &str,
-    locale: Option<&str>,
     search: bool,
     fields: &mut Value,
     edits: &mut Vec<Edit>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), haru_api::Error> {
+    let s = input.body.as_str();
+    let zone = input.zone.as_deref().unwrap_or("UTC");
+    let locale = input.locale.as_deref();
     let tz: Tz = zone.parse()?;
     let local = now.with_timezone(&tz);
     let today = local.date_naive();
     let stamp = |d: NaiveDate, t: NaiveTime| {
-        tz.from_local_datetime(&d.and_time(t))
-            .earliest()
-            .map(|dt| dt.timestamp() - APPLE_EPOCH)
-            .ok_or("Nonexistent local time")
+        wall_time(&tz, d.and_time(t), Gap::Reject)
     };
     let mut plan = Plan::default();
     // No phrase may bridge a dismissed token, code span or newline.

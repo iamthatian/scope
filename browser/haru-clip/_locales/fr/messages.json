@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "Capture pour Haru"
+  },
+  "description": {
+    "message": "Enregistrez du texte ou un article avec sa source au format Markdown pour Haru."
+  },
+  "title": {
+    "message": "Titre"
+  },
+  "text": {
+    "message": "Texte sélectionné ou article"
+  },
+  "source": {
+    "message": "URL source"
+  },
+  "task": {
+    "message": "Vérifier dans Haru Tasks"
+  },
+  "save": {
+    "message": "Enregistrer en Markdown"
+  },
+  "instructions": {
+    "message": "Importez le fichier dans Haru via Capture and export → Choose files."
+  },
+  "selectText": {
+    "message": "Sélectionnez du texte et rouvrez l’extension."
+  },
+  "unavailable": {
+    "message": "Impossible de capturer cette page. Essayez un article en ligne."
+  },
+  "invalidURL": {
+    "message": "Saisissez une URL HTTP ou HTTPS sans identifiants."
+  },
+  "tooLarge": {
+    "message": "Sélectionnez moins de 32 Mio de texte."
+  },
+  "missingTitle": {
+    "message": "Saisissez un titre."
+  },
+  "tooLong": {
+    "message": "Réduisez la sélection ou enregistrez en Markdown."
+  }
+}

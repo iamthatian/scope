@@ -3,26 +3,23 @@ import Foundation
 enum Writing {
   struct Fold: Decodable { let header, start, end: Int }
   static func fold(_ body: String, caret: Int) -> Fold? {
-    run(["action": "fold", "body": body, "caret": caret], as: Fold.self)
+    run(.fold(body: body, caret: UInt32(clamping: caret)), as: Fold.self)
   }
   struct Statistics: Decodable {
     let words, characters: Int
   }
   static func statistics(_ text: String) -> Statistics? {
-    run(["action": "statistics", "body": text], as: Statistics.self)
+    run(.statistics(body: text), as: Statistics.self)
   }
-  struct Span: Decodable {
+  struct Span {
     let kind: String
     let start, length: Int
     let target: String?
-    var fileKey: String? {
-      guard let target, target.hasPrefix("haru-file:") else { return nil }
-      return String(target.dropFirst("haru-file:".count))
-    }
+    let fileKey: String?
+    let label: String?
     func fileName(in text: String) -> String? {
-      guard fileKey != nil, let target, NSMaxRange(range) <= text.utf16.count else { return nil }
-      return (text as NSString).substring(
-        with: NSRange(location: start + 1, length: max(0, length - target.utf16.count - 4)))
+      guard fileKey != nil, NSMaxRange(range) <= text.utf16.count else { return nil }
+      return label
     }
     var range: NSRange { NSRange(location: start, length: length) }
   }
@@ -32,27 +29,23 @@ enum Writing {
     let location, length: Int
     var selection: NSRange { NSRange(location: location, length: length) }
   }
-  private static func run<T: Decodable>(_ input: [String: Any], as type: T.Type) -> T? {
-    guard let message = try? JSONSerialization.data(withJSONObject: input) else { return nil }
-    let reply = haruCommand(input: String(decoding: message, as: UTF8.self))
-    return try? JSONDecoder().decode(type, from: Data(reply.utf8))
+  static func run<T: Decodable>(_ operation: HaruOperation, as type: T.Type) -> T? {
+    try? JSONDecoder().decode(type, from: haruExecute(operation: operation, context: nil, key: nil))
   }
   static func pasteHTML(_ html: String) -> String? {
-    run(["action": "pasteHtml", "body": html], as: String.self)
+    run(.pasteHtml(body: html), as: String.self)
   }
   static func spans(_ text: String) -> [Span] {
-    run(["action": "decorations", "body": text], as: [Span].self) ?? []
+    haruSpans(body: text).map {
+      Span(kind: $0.kind, start: Int($0.start), length: Int($0.length), target: $0.target,
+           fileKey: $0.fileKey, label: $0.fileName)
+    }
   }
   static func edit(
     _ command: String, text: String, selection: NSRange, target: String? = nil, label: String? = nil
   ) -> Edit? {
-    var input: [String: Any] = [
-      "action": "editText", "command": command, "body": text, "location": selection.location,
-      "length": selection.length,
-    ]
-    input["target"] = target
-    input["label"] = label
-    return run(input, as: Edit.self)
+    guard let start = UInt32(exactly: selection.location), let length = UInt32(exactly: selection.length) else { return nil }
+    return run(.editText(body: text, command: command, location: start, length: length, label: label, target: target), as: Edit.self)
   }
 }
 
@@ -65,17 +58,14 @@ extension Writing {
     let parts: [Part]
   }
   static func sections(_ body: String) -> [Section] {
-    run(["action": "sections", "body": body], as: [Section].self) ?? []
+    run(.sections(body: body), as: [Section].self) ?? []
   }
   static func occurrence(
     _ query: String, in body: String, from cursor: Int = 0, backward: Bool = false
   ) -> NSRange? {
     guard !query.isEmpty,
-      let hit = run(
-        [
-          "action": "occurrence", "body": body, "cursor": cursor, "query": query,
-          "backward": backward,
-        ], as: [Int].self), hit.count == 2
+      let hit = run(.occurrence(body: body, query: query, cursor: UInt32(clamping: cursor),
+        backward: backward), as: [Int].self), hit.count == 2
     else { return nil }
     return NSRange(location: hit[0], length: hit[1])
   }

@@ -1,4 +1,24 @@
 uniffi::setup_scaffolding!();
+mod archive;
+pub use archive::ImportArchive;
+
+#[derive(uniffi::Record)]
+pub struct HaruImportLimits {
+    pub file_bytes: u32,
+    pub media_bytes: u32,
+    pub items: u32,
+    pub files: u32,
+}
+
+#[uniffi::export]
+pub fn haru_import_limits() -> HaruImportLimits {
+    HaruImportLimits {
+        file_bytes: haru_text::MAX_FILE_BYTES as u32,
+        media_bytes: haru_text::MAX_MEDIA_BYTES as u32,
+        items: haru_text::MAX_IMPORT_ITEMS as u32,
+        files: haru_text::MAX_IMPORT_FILES as u32,
+    }
+}
 
 #[uniffi::export]
 pub fn haru_command(input: String) -> String {
@@ -28,7 +48,7 @@ pub fn haru_automation(
     command: String,
 ) -> String {
     let key = key.map(zeroize::Zeroizing::new);
-    let perform = || -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let perform = || -> Result<serde_json::Value, haru_api::Error> {
         let grant: haru_api::Grant = serde_json::from_str(&grant)?;
         let domain = haru_api::Domain::parse(&domain)?;
         let command: haru_api::Command = serde_json::from_str(&command)?;
@@ -36,7 +56,7 @@ pub fn haru_automation(
             || !command.spec().allowed(&grant)
             || command.required() > grant.access
         {
-            return Err("Not authorized".into());
+            return Err(haru_model::Error::Denied("Not authorized"));
         }
         let mut store = match key.as_ref() {
             Some(key) => haru_core::Store::open_encrypted(&path, domain, key)?,
@@ -86,9 +106,8 @@ mod tests {
     #[test]
     fn encrypted_automation_and_native_clients_share_revisions_and_outbox() {
         for d in haru_api::Domain::ALL {
-            let temp =
-                std::env::temp_dir().join(format!("haru-ffi-{}-{}", std::process::id(), d.name()));
-            std::fs::create_dir(&temp).unwrap();
+            let scratch = tempfile::tempdir().unwrap();
+            let temp = scratch.path();
             let path = temp.join("data.sqlite").to_str().unwrap().to_string();
             let key = vec![23; 32];
             let call = |grant, command: Value| {
@@ -172,7 +191,6 @@ mod tests {
                 );
                 assert_eq!(block["data"]["rows"][0]["title"], "test");
             }
-            std::fs::remove_dir_all(temp).unwrap();
         }
     }
 }
@@ -223,4 +241,232 @@ pub fn haru_advance_policy(
     close: bool,
 ) -> Option<String> {
     haru_crypto::policy::advance(&current, rotate, removed, verified, close)
+}
+
+#[derive(uniffi::Record)]
+pub struct HaruSpan {
+    pub kind: String,
+    pub start: u64,
+    pub length: u64,
+    pub target: Option<String>,
+    pub file_name: Option<String>,
+    pub file_key: Option<String>,
+}
+
+#[uniffi::export]
+pub fn haru_spans(body: String) -> Vec<HaruSpan> {
+    haru_model::editor::spans(&body)
+        .into_iter()
+        .map(|s| HaruSpan {
+            kind: s.kind.into(),
+            start: s.start as u64,
+            length: s.length as u64,
+            file_key: s
+                .target
+                .as_deref()
+                .and_then(haru_model::markdown::file_key)
+                .map(str::to_owned),
+            file_name: s.file_name,
+            target: s.target,
+        })
+        .collect()
+}
+
+#[uniffi::export]
+pub fn haru_highlight_code(language: String, source: String) -> Vec<HaruSpan> {
+    haru_model::highlight::highlight_utf16(&language, &source)
+        .into_iter()
+        .map(|(start, length, kind)| HaruSpan {
+            kind: kind.into(),
+            start: start as u64,
+            length: length as u64,
+            file_key: None,
+            file_name: None,
+            target: None,
+        })
+        .collect()
+}
+
+#[derive(uniffi::Record)]
+pub struct HaruHeading {
+    pub title: String,
+    pub level: u64,
+    pub offset: u64,
+}
+
+#[uniffi::export]
+pub fn haru_outline(body: String) -> Vec<HaruHeading> {
+    haru_model::writing::headings(&body)
+        .into_iter()
+        .map(|h| HaruHeading {
+            title: h.title,
+            level: h.level as u64,
+            offset: h.offset as u64,
+        })
+        .collect()
+}
+
+#[uniffi::export]
+pub fn haru_capture_titles(body: String) -> Vec<String> {
+    haru_model::tasks::capture_titles(&body)
+}
+
+#[uniffi::export]
+pub fn haru_plan_paste(request_json: String) -> String {
+    let request: haru_model::clipboard::PastePlanRequest = match serde_json::from_str(&request_json)
+    {
+        Ok(req) => req,
+        Err(err) => return serde_json::json!({"error": err.to_string()}).to_string(),
+    };
+    match haru_model::clipboard::plan_paste(&request) {
+        Ok(plan) => serde_json::to_string(&plan)
+            .unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}).to_string()),
+        Err(err) => serde_json::json!({"error": err.to_string()}).to_string(),
+    }
+}
+
+#[uniffi::export]
+pub fn haru_table_to_tsv(markdown: String) -> Option<String> {
+    haru_model::clipboard::markdown_table_to_tsv(&markdown)
+}
+
+#[uniffi::export]
+pub fn haru_smart_link_paste(url: String, selected: String) -> Option<String> {
+    haru_model::clipboard::smart_link_paste(&url, &selected)
+}
+
+#[uniffi::export]
+pub fn haru_sanitize_filename(name: String) -> String {
+    haru_model::clipboard::sanitize_filename(&name)
+}
+
+#[uniffi::export]
+pub fn haru_validate_clipboard_fragment(fragment_json: String) -> bool {
+    haru_model::clipboard::ClipboardFragment::parse_and_validate(&fragment_json).is_ok()
+}
+
+#[uniffi::export]
+pub fn haru_resolve_task_context(context_json: String, catalog_json: String, now: f64) -> String {
+    let context: haru_model::composer::TaskCreationContext =
+        serde_json::from_str(&context_json).unwrap_or_default();
+    let catalog: haru_model::composer::CatalogSnapshot =
+        serde_json::from_str(&catalog_json).unwrap_or_default();
+    let resolved = haru_model::composer::resolve_context(&context, &catalog, now);
+    serde_json::to_string(&resolved).unwrap_or_else(|_| "{}".into())
+}
+
+#[uniffi::export]
+pub fn haru_revalidate_task_destination(
+    draft_json: String,
+    project_id: Option<String>,
+    catalog_json: String,
+) -> String {
+    let draft: haru_model::composer::TaskDraftInput =
+        serde_json::from_str(&draft_json).unwrap_or_default();
+    let catalog: haru_model::composer::CatalogSnapshot =
+        serde_json::from_str(&catalog_json).unwrap_or_default();
+    let revalidated =
+        haru_model::composer::revalidate_destination(&draft, project_id.as_deref(), &catalog);
+    serde_json::to_string(&revalidated).unwrap_or_else(|_| "{}".into())
+}
+
+#[uniffi::export]
+pub fn haru_validate_task_draft(draft_json: String, catalog_json: String) -> String {
+    let draft: haru_model::composer::TaskDraftInput =
+        serde_json::from_str(&draft_json).unwrap_or_default();
+    let catalog: haru_model::composer::CatalogSnapshot =
+        serde_json::from_str(&catalog_json).unwrap_or_default();
+    let validation = haru_model::composer::validate_draft(&draft, &catalog);
+    serde_json::to_string(&validation).unwrap_or_else(|_| r#"{"valid":false,"errors":["Invalid draft"]}"#.into())
+}
+
+include!(concat!(env!("OUT_DIR"), "/operations.rs"));
+
+#[derive(uniffi::Record)]
+pub struct HaruContext {
+    pub domain: String,
+    pub path: String,
+    pub index: Option<String>,
+    pub now: Option<f64>,
+    #[uniffi(default = None)]
+    pub auto_complete_parent: Option<bool>,
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum HaruFailure {
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("{message}")]
+    Conflict { message: String },
+    #[error("{message}")]
+    Denied { message: String },
+    #[error("{message}")]
+    Storage { message: String },
+}
+impl From<haru_api::Error> for HaruFailure {
+    fn from(error: haru_api::Error) -> Self {
+        use haru_api::Error;
+        let message = error.to_string();
+        match error {
+            Error::Conflict(_) => Self::Conflict { message },
+            Error::Denied(_) => Self::Denied { message },
+            Error::Database(_) | Error::Io(_) | Error::Replica(_) => Self::Storage { message },
+            _ => Self::Invalid { message },
+        }
+    }
+}
+
+/// The caller supplies host context and key separately. Only the native API
+/// can supply a storage path. Pure commands run without an open database.
+#[uniffi::export]
+pub fn haru_execute(
+    operation: HaruOperation,
+    context: Option<HaruContext>,
+    key: Option<Vec<u8>>,
+) -> Result<Vec<u8>, HaruFailure> {
+    let key = key.map(zeroize::Zeroizing::new);
+    let mut args = operation.arguments()?;
+    if let Some(ctx) = context {
+        args.insert("domain".into(), ctx.domain.into());
+        args.insert("path".into(), ctx.path.into());
+        if let Some(index) = ctx.index {
+            args.insert("index".into(), index.into());
+        }
+        if let Some(enabled) = ctx.auto_complete_parent {
+            args.insert("autoCompleteParent".into(), enabled.into());
+        }
+        if let Some(now) = ctx.now {
+            args.insert("now".into(), now.into());
+        }
+    }
+    let result = haru_core::request_value(args.into(), key.as_ref().map(|k| k.as_slice()))?;
+    serde_json::to_vec(&result)
+        .map_err(haru_api::Error::from)
+        .map_err(Into::into)
+}
+
+#[uniffi::export]
+pub fn haru_entity_url(domain: String, id: String) -> Option<String> {
+    Some(haru_api::Domain::parse(&domain).ok()?.link(&id))
+}
+
+#[uniffi::export]
+pub fn haru_entity_id(domain: String, target: String) -> Option<String> {
+    let (kind, id) = haru_api::links::entity(&target)?;
+    (kind.name() == domain).then(|| id.to_owned())
+}
+
+#[uniffi::export]
+pub fn haru_import_rich(body: String, offsets: Vec<u64>) -> String {
+    haru_model::rich::input(&body, &offsets).to_string()
+}
+
+#[uniffi::export]
+pub fn haru_formula_mathml(source: String) -> Option<String> {
+    haru_model::notation::render(&source).ok()
+}
+
+#[uniffi::export]
+pub fn haru_expand_tex(source: String) -> Option<String> {
+    haru_model::tex::expand(&source).ok()
 }

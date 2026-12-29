@@ -4,10 +4,13 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+nucleo-matcher = { version = "0.3", default-features = false, features = ["unicode-normalization", "unicode-casefold"] }
+haru-text.workspace = true
+aho-corasick = "1"
 haru-calendar = { path = "../haru-calendar" }
-haru-api.workspace = true
+haru-api = {workspace = true, features = ["dates"]}
 serde.workspace = true
 serde_json.workspace = true
 chrono = "0.4"
-chrono-tz = "0.9"
+chrono-tz.workspace = true
 unicode-normalization = "0.1"

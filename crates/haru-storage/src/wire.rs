@@ -1,116 +1,161 @@
 //! Additional Foundation decoding constraints for untrusted external writes.
+//! These projections validate borrowed JSON without rewriting unknown fields.
 //! Domain rules still live in haru-model and apply to every writer.
-use haru_model::{field, Domain, Result};
+use haru_model::{Domain, Result};
+use serde::Deserialize;
 use serde_json::Value;
 
-fn shape(v: &Value, strings: &str, numbers: &str, booleans: &str, integers: &str) -> Result<()> {
-    for (names, kind) in [(strings, 0), (numbers, 1), (booleans, 2), (integers, 3)] {
-        for key in names.split_whitespace() {
-            let optional = key.ends_with('?');
-            let key = key.trim_end_matches('?');
-            let x = &v[key];
-            if optional && x.is_null() {
-                continue;
-            }
-            if !match kind {
-                0 => x.is_string(),
-                1 => x.is_number(),
-                2 => x.is_boolean(),
-                _ => x.is_i64(),
-            } {
-                return Err(format!("Invalid or missing field {key}").into());
-            }
-        }
+#[allow(dead_code)]
+mod shape {
+    use serde::Deserialize;
+    use uuid::Uuid;
+
+    #[derive(Deserialize)]
+    pub(super) struct Common {
+        filter: Option<Filter>,
+        planning: Option<Planning>,
+        recurrence: Option<Recurrence>,
     }
+    #[derive(Deserialize)]
+    struct Rule {
+        id: Uuid,
+        field: String,
+        op: String,
+        value: String,
+        exclude: bool,
+        children: Option<Vec<Rule>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Filter {
+        text: String,
+        tag: Option<String>,
+        collection: Option<String>,
+        sort: Option<String>,
+        grouping: Option<String>,
+        layout: Option<String>,
+        start: Option<f64>,
+        end: Option<f64>,
+        title_only: bool,
+        files_only: bool,
+        starred: bool,
+        descendants: Option<bool>,
+        favorite: Option<bool>,
+        rule: Option<Rule>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Planning {
+        summary: String,
+        status: String,
+        health: String,
+        labels: String,
+        note: String,
+        start: Option<f64>,
+        target: Option<f64>,
+        start_focus: bool,
+        ready_on_unblock: bool,
+        priority: i64,
+        archive_days: i64,
+        requires: Vec<String>,
+        stages: Vec<Stage>,
+        milestones: Vec<Milestone>,
+    }
+    #[derive(Deserialize)]
+    struct Stage {
+        id: String,
+        name: String,
+        category: String,
+        color: String,
+        hidden: bool,
+    }
+    #[derive(Deserialize)]
+    struct Milestone {
+        id: String,
+        name: String,
+        target: Option<f64>,
+    }
+    #[derive(Deserialize)]
+    struct Recurrence {
+        zone: String,
+        unit: String,
+        anchor: f64,
+        cursor: f64,
+        until: Option<f64>,
+        after: bool,
+        reset: bool,
+        days: i64,
+        interval: i64,
+        index: i64,
+        limit: Option<i64>,
+    }
+    #[derive(Deserialize)]
+    pub(super) struct Note {
+        properties: Option<Vec<Property>>,
+    }
+    #[derive(Deserialize)]
+    struct Property {
+        id: Uuid,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(super) struct Task {
+        #[serde(rename = "milestoneID")]
+        milestone_id: Option<String>,
+        duplicate_of: Option<String>,
+        completed: Option<f64>,
+        reminder: Option<f64>,
+        snoozed_until: Option<f64>,
+        canceled: Option<f64>,
+        auto_finish: Option<bool>,
+        today_rank: Option<i64>,
+        place_alert: Option<PlaceAlert>,
+        activity: Option<Vec<Activity>>,
+    }
+    #[derive(Deserialize)]
+    struct PlaceAlert {
+        leaving: bool,
+        radius: i64,
+    }
+    #[derive(Deserialize)]
+    struct Activity {
+        key: String,
+        from: String,
+        to: String,
+        at: f64,
+    }
+}
+
+fn validate<'a, T: Deserialize<'a>>(v: &'a Value) -> Result<()> {
+    serde_path_to_error::deserialize::<_, T>(v).map_err(haru_model::Error::import)?;
     Ok(())
 }
-fn list<'a>(v: &'a Value, key: &str) -> Result<&'a [Value]> {
-    Ok(v[key]
-        .as_array()
-        .ok_or_else(|| format!("Expected array {key}"))?)
-}
-fn rule(v: &Value) -> Result<()> {
-    shape(v, "id field op value", "", "exclude", "")?;
-    uuid::Uuid::parse_str(field(v, "id")?)?;
-    if !v["children"].is_null() {
-        for child in list(v, "children")? {
-            rule(child)?
-        }
-    }
-    Ok(())
-}
+
 pub fn check(domain: Domain, v: &Value) -> Result<()> {
-    if !v["filter"].is_null() {
-        let f = &v["filter"];
-        shape(
-            f,
-            "text tag? collection? sort? grouping? layout?",
-            "start? end?",
-            "titleOnly filesOnly starred descendants? favorite?",
-            "",
-        )?;
-        if !f["rule"].is_null() {
-            rule(&f["rule"])?
-        }
+    if !v["planning"].is_null() && v["kind"] != "project" {
+        return Err("Expected project".into());
     }
-    let p = &v["planning"];
-    if !p.is_null() {
-        if v["kind"] != "project" {
-            return Err("Expected project".into());
-        }
-        shape(
-            p,
-            "summary status health labels note",
-            "start? target?",
-            "startFocus readyOnUnblock",
-            "priority archiveDays",
-        )?;
-        if !list(p, "requires")?.iter().all(Value::is_string) {
-            return Err("Invalid project prerequisites".into());
-        }
-        for x in list(p, "stages")? {
-            shape(x, "id name category color", "", "hidden", "")?
-        }
-        for x in list(p, "milestones")? {
-            shape(x, "id name", "target?", "", "")?
-        }
-    }
-    if !v["recurrence"].is_null() {
-        shape(
-            &v["recurrence"],
-            "zone unit",
-            "anchor cursor until?",
-            "after reset",
-            "days interval index limit?",
-        )?;
-    }
+    validate::<shape::Common>(v)?;
     if v.get("kind").is_some() {
         return Ok(());
     }
     match domain {
-        Domain::Notes => {
-            for prop in v["properties"].as_array().into_iter().flatten() {
-                uuid::Uuid::parse_str(field(prop, "id")?)?;
-            }
-        }
-        Domain::Tasks => {
-            shape(
-                v,
-                "milestoneID? duplicateOf?",
-                "completed? reminder? snoozedUntil? canceled?",
-                "autoFinish?",
-                "todayRank?",
-            )?;
-            if !v["placeAlert"].is_null() {
-                shape(&v["placeAlert"], "", "", "leaving", "radius")?
-            }
-            if !v["activity"].is_null() {
-                for x in list(v, "activity")? {
-                    shape(x, "key from to", "at", "", "")?
-                }
-            }
-        }
-        Domain::Journal => {}
+        Domain::Notes => validate::<shape::Note>(v),
+        Domain::Tasks => validate::<shape::Task>(v),
+        Domain::Journal => Ok(()),
     }
-    Ok(())
+}
+
+#[test]
+fn nested_paths_and_forward_compatibility() {
+    use serde_json::json;
+    assert!(check(Domain::Tasks, &json!({"milestoneID":null,"future":{}})).is_ok());
+    let error = check(
+        Domain::Tasks,
+        &json!({"activity":[{"key":"k","from":"a","to":"b","at":"yesterday"}]}),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("activity[0].at"));
+    assert!(check(Domain::Notes, &json!({"properties":[{"id":"bad"}]})).is_err());
+    assert!(check(Domain::Tasks, &json!({"todayRank":0.5})).is_err());
 }

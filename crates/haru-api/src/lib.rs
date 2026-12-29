@@ -1,9 +1,24 @@
 //! Shared wire contract. Storage paths, keys and authority are never command arguments.
+mod error;
+pub use error::Error;
+pub mod links;
 pub mod graph;
 pub mod input;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+pub fn decode_value<T:serde::de::DeserializeOwned>(value:Value)->serde_json::Result<T>{
+    serde_path_to_error::deserialize(value).map_err(serde::de::Error::custom)
+}
+
+pub fn decode_json<T:serde::de::DeserializeOwned>(text:&str)->serde_json::Result<T>{
+    let mut decoder=serde_json::Deserializer::from_str(text);
+    let value=serde_path_to_error::deserialize(&mut decoder)
+        .map_err(<serde_json::Error as serde::de::Error>::custom)?;
+    decoder.end()?;
+    Ok(value)
+}
+
 type Map = BTreeMap<String, Value>;
 type Media = BTreeMap<String, String>;
 // Preserve the difference between an omitted field and a request to clear one.
@@ -37,11 +52,11 @@ patch! {
     archived:bool, aliases:Vec<String>, properties:Vec<Map>, manualRank:u64, board:Map,
     date:DateInput, activities:Vec<String>, mood:String, place:String, favorite:bool,
     planned:DateInput, start:DateInput, priority:u8, duration:u32, parentID:String,
-    reminder:DateInput, alertMinutes:Vec<u32>, tracking:String, placeAlert:Map, waiting:bool, someday:bool, todayRank:i64,
+    reminder:DateInput, alertMinutes:Vec<u32>, tracking:String, placeAlert:Map, waiting:bool, someday:bool, todayRank:i64, listRank:i64,
     section:String, effort:u8, position:u64, milestone:bool, milestoneID:String,
     autoFinish:bool, dependencies:Vec<String>, recurrence:Map,
     name:String, removed:bool, filter:Map, planning:Map, sequential:bool,
-    exclusiveChildren:bool, retired:bool, mergedInto:String,
+    exclusiveChildren:bool, retired:bool, mergedInto:String, color:String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +68,7 @@ pub enum Domain {
 }
 impl Domain {
     pub const ALL: [Self; 3] = [Self::Notes, Self::Tasks, Self::Journal];
-    pub fn parse(s: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn parse(s: &str) -> Result<Self, Error> {
         Self::ALL
             .into_iter()
             .find(|d| d.name() == s)
@@ -110,6 +125,9 @@ pub enum TaskChangeKind {
     Stop,
     Snooze,
     Toggle,
+    Complete,
+    CompleteAll,
+    Reopen,
     Skip,
     Schedule,
     Dependencies,
@@ -122,6 +140,7 @@ pub enum TaskChangeKind {
     Trash,
     Project,
     Repeat,
+    Move,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -129,6 +148,16 @@ pub enum TaskChangeKind {
 pub enum Organization {
     Trash,
     Restore,
+    Purge,
+    TrashCollection,
+    RestoreCollection,
+    PurgeCollection,
+    ArchiveCollection,
+    UnarchiveCollection,
+    MoveCollection,
+    ReorderCollections,
+    TrackHabit,
+    ResumeTask,
     Link,
     Unlink,
     Move,
@@ -165,12 +194,16 @@ impl Fields {
     pub fn accepts(d: Domain, kind: Option<&str>, key: &str) -> bool {
         if let Some(kind) = kind {
             matches!(key, "name" | "parentID" | "body" | "removed" | "filter")
+                || (kind == "tag" && key == "color")
                 || (d == Domain::Tasks
                     && kind == "tag"
                     && matches!(key, "exclusiveChildren" | "retired" | "mergedInto"))
                 || (d == Domain::Tasks
                     && kind == "project"
-                    && matches!(key, "planning" | "sequential" | "recurrence"))
+                    && matches!(
+                        key,
+                        "planning" | "sequential" | "recurrence" | "icon" | "color" | "position" | "archived"
+                    ))
         } else {
             matches!(key, "body" | "collectionID" | "tagIDs")
                 || (d != Domain::Journal && matches!(key, "title" | "pinned"))
@@ -194,6 +227,7 @@ impl Fields {
                             | "waiting"
                             | "someday"
                             | "todayRank"
+                            | "listRank"
                             | "section"
                             | "effort"
                             | "position"
@@ -245,9 +279,14 @@ impl Spec {
             .and_then(Value::as_array_mut)
         {
             values.retain(|x| match x.as_str() {
-                Some("trash" | "merge") => access >= Access::Destructive,
+                Some("trash" | "purge" | "trashCollection" | "purgeCollection" | "merge") => {
+                    access >= Access::Destructive
+                }
                 Some("reflect") => d == Domain::Journal,
                 Some("archive" | "unarchive" | "metadata" | "manual") => d == Domain::Notes,
+                Some("archiveCollection" | "unarchiveCollection" | "moveCollection" | "reorderCollections" | "trackHabit" | "resumeTask") => {
+                    d == Domain::Tasks
+                }
                 _ => true,
             });
         }
@@ -283,6 +322,11 @@ const CAL: &[Domain] = &[Tasks, Journal];
 const PRIVATE: &[Domain] = &[];
 // Each declaration produces a strict argument type, a dispatch variant and a
 // discovery entry. There is no second MCP schema or CLI allowlist.
+pub struct NativeCommand {
+    pub variant: &'static str,
+    pub action: &'static str,
+    pub fields: &'static [(&'static str, &'static str)],
+}
 macro_rules! commands {
     ($( $variant:ident $name:literal $apps:ident $access:ident $scope:literal
       $doc:literal {$( $field:ident : $ty:ty ),*} )*) => {
@@ -294,6 +338,11 @@ macro_rules! commands {
         #[derive(Debug,Clone,Serialize,Deserialize)]
         #[serde(tag="action")]
         pub enum Command { $(#[serde(rename=$name)] $variant($variant)),* }
+        /// Generate the native operation enum from the same field list as serde.
+        pub fn native_commands() -> impl Iterator<Item = NativeCommand> {
+            [$(NativeCommand { variant:stringify!($variant), action:$name,
+                fields:&[$((stringify!($field),stringify!($ty))),*] }),*].into_iter()
+        }
         pub static SPECS:&[Spec]=&[$(Spec{action:$name,description:$doc,access:Access::$access,
              domains:$apps,scoped:$scope,
              #[cfg(feature="schema")]
@@ -308,6 +357,12 @@ macro_rules! commands {
              }
         }),*];
         impl Command {
+            fn decode_fields(action:&str, args:Value)->serde_json::Result<Self> {
+                match action {
+                    $($name => decode_value(args).map(Self::$variant),)*
+                    _ => Err(serde::de::Error::custom("Unknown action")),
+                }
+            }
             pub fn action(&self)->&'static str { match self {$(Self::$variant(_)=>$name),*} }
             pub fn spec(&self)->Spec { *SPECS.iter().find(|s|s.action==self.action()).unwrap() }
         }
@@ -318,12 +373,12 @@ commands! {
     List "list" ALL Read true "List items in native order. Tasks views include Today, Upcoming, Waiting, Done and Inbox. Dates use YYYY-MM-DD or today." {include_closed:Option<bool>,view:Option<String>, date:Option<String>, filter:Option<Map>, sort:Option<String>, limit:Option<u32>, offset:Option<u32>}
     DailySummary "dailySummary" ALL Read true "Day activity with IDs and counts. Includes modified items and task completions." {date:Option<String>}
     AppendDay "appendDay" J Write true "Append to a single entry on a day, creating an entry if absent. Multiple matches require an explicit ID." {date:Option<String>,body:String}
-    Get "get" ALL Read true "Fetch a full item or collection by id." {id:String}
+    Get "get" ALL Read true "Fetch a full item or collection by id. Tasks also accept short references such as HR-104." {id:String}
     Create "create" ALL Write true "Create an item. Optional fields include collectionID, tagIDs, planned, priority, mood, favorite and aliases as applicable. Times are Apple reference seconds or ISO dates." {title:Option<String>,body:Option<String>,fields:Option<Box<Fields>>,media:Option<Media>}
     Update "update" ALL Write true "Patch an item or group at its observed revision. Null removes optional fields." {id:String,revision:i64,fields:Box<Fields>,media:Option<Media>}
     Append "append" ALL Write true "Append text to a specific revision." {id:String,revision:i64,body:String}
     Group "group" ALL Write false "Create a folder, project, area, journal, tag, template or saved search." {kind:String,name:String,fields:Option<Box<Fields>>}
-    Complete "complete" T Write true "Complete the observed task occurrence. Never reopens a completed task." {id:String,revision:i64}
+    Complete "complete" T Write true "Complete the observed task occurrence by UUID or short reference (HR-104). Never reopens a completed task." {id:String,revision:i64}
     Audit "audit" ALL Read false "Recent external writes, with actor, operation and committed revisions." {limit:Option<u32>}
     Generation "generation" ALL Read false "Local change counter for subscriptions." {}
     LibraryStatus "libraryStatus" ALL Read false "Check integrity and pending replication." {}
@@ -359,7 +414,7 @@ commands! {
     Extract "extract" N Write false "Extract a UTF-16 range into a linked note." {id:String,revision:i64,location:u32,length:u32,destination:Option<String>}
     Related "related" N Read false "Find incoming and outgoing note references, mentions and duplicates." {id:String}
     TaskChange "taskChange" T Write true "Apply a task command atomically to all targets. value carries its date, priority, recurrence, stage or dependencies." {targets:Vec<Target>,command:TaskChangeKind,value:Option<Value>}
-    CreateTasks "createTasks" T Write false "Create a batch of tasks. data is a JSON array of task records encoded as a string." {data:String}
+    CreateTasks "createTasks" T Write false "Create a batch of tasks. data is a JSON array of task records encoded as a string." {data:String,requestID:Option<String>}
     Duplicate "duplicate" T Write false "Duplicate a task at revision. Optional data is the new UUID." {id:String,revision:i64,data:Option<String>}
     ImportArchive "importArchive" ALL Destructive false "Restore a Haru archive encoded as a JSON string into local storage." {data:String}
     Toggle "toggle" T Write false "Toggle an inline task linked to a source." {id:String,revision:i64,source:Map,day_start:Option<f64>,day_end:Option<f64>}
@@ -400,11 +455,11 @@ commands! {
 }
 impl Command {
     pub fn parse(action: &str, args: Value) -> serde_json::Result<Self> {
-        let mut obj = serde_json::from_value::<Map>(args)?;
-        if obj.insert("action".into(), action.into()).is_some() {
+        let obj = serde_json::from_value::<Map>(args)?;
+        if obj.contains_key("action") {
             return Err(serde::de::Error::custom("Reserved argument: action"));
         }
-        serde_json::from_value(Value::Object(obj.into_iter().collect()))
+        Self::decode_fields(action, Value::Object(obj.into_iter().collect()))
     }
     pub fn required(&self) -> Access {
         match self {
@@ -422,7 +477,11 @@ impl Command {
                 Access::Destructive
             }
             Self::Organize(Organize {
-                command: Organization::Trash,
+                command:
+                    Organization::Trash
+                    | Organization::Purge
+                    | Organization::TrashCollection
+                    | Organization::PurgeCollection,
                 ..
             })
             | Self::TaskChange(TaskChange {
@@ -432,4 +491,11 @@ impl Command {
             _ => self.spec().access,
         }
     }
+}
+
+#[test]
+fn command_error_identifies_index() {
+    let err=Command::parse("graph",serde_json::json!({"ids":["a",false]})).unwrap_err();
+    assert!(err.to_string().contains("ids[1]"));
+    assert!(decode_json::<Value>("{} {}").is_err());
 }

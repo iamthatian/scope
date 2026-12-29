@@ -1,0 +1,710 @@
+#if TASKS
+  import SwiftUI
+
+  // MARK: - Task Row Geometry & Hierarchy Guides
+
+  /// Single source of truth for the permanent leading-edge geometry of task list rows.
+  /// Selection stays pinned to the leading lane independently of nesting depth, while
+  /// disclosure, completion, and title shift strictly by `depth * indentation`.
+  enum TaskRowMetrics {
+    static let rowHighlightInset: CGFloat = 14
+    static let leadingInset: CGFloat = 8
+    static let rowLeading: CGFloat = rowHighlightInset + leadingInset
+    static let selectionLane: CGFloat = 24
+    static let selectionGlyph: CGFloat = 14
+    static let disclosureLane: CGFloat = 18
+    static let disclosureGlyph: CGFloat = 9.5
+    static let completionLane: CGFloat = 22
+    static let completionGlyph: CGFloat = 16
+    static var indentation: CGFloat { DragDropTuning.indentStep }
+    static let titleSpacing: CGFloat = 6
+    static let propertySpacing: CGFloat = 5
+    static let rowHeight: CGFloat = 34
+    static let maxVisualDepth: Int = 6
+    static let maxGuideDepth: Int = 63
+
+    static func clampedDepth(_ depth: Int) -> Int {
+      min(max(0, depth), maxVisualDepth)
+    }
+
+    static var selectionCenterX: CGFloat {
+      rowLeading + selectionLane / 2
+    }
+
+    static func outlineX(depth: Int) -> CGFloat {
+      rowLeading + selectionLane + CGFloat(clampedDepth(depth)) * indentation
+    }
+
+    static func disclosureCenterX(depth: Int) -> CGFloat {
+      outlineX(depth: depth) + disclosureLane / 2
+    }
+
+    static func completionCenterX(depth: Int) -> CGFloat {
+      outlineX(depth: depth) + disclosureLane + completionLane / 2
+    }
+
+    static func titleX(depth: Int) -> CGFloat {
+      outlineX(depth: depth) + disclosureLane + completionLane + titleSpacing
+    }
+
+    static func guideX(level: Int) -> CGFloat {
+      outlineX(depth: level) + disclosureLane / 2
+    }
+  }
+
+  /// Precomputed per-row outline guide state for a flat virtualized section projection.
+  struct OutlineGuide: Equatable, Sendable {
+    let depth: Int
+    /// Bit L (0 <= L < depth) is set when this row draws a vertical guide for ancestor level L.
+    let visibleMask: UInt64
+    /// Bit L (0 <= L < depth) is set when ancestor level L continues to a later visible row in the section.
+    let continuationMask: UInt64
+    let isLastSibling: Bool
+
+    static let root = OutlineGuide(depth: 0, visibleMask: 0, continuationMask: 0, isLastSibling: false)
+
+    /// Computes outline guide continuation masks in a single O(N) reverse pass.
+    /// Guides continue through every visible descendant of an ancestor and terminate
+    /// cleanly at its last visible descendant without crossing unrelated sibling tasks.
+    static func compute(depths: [Int]) -> [OutlineGuide] {
+      guard !depths.isEmpty else { return [] }
+      var result = Array(repeating: OutlineGuide.root, count: depths.count)
+      var openMask: UInt64 = 0
+      for i in depths.indices.reversed() {
+        let d = min(max(0, depths[i]), TaskRowMetrics.maxGuideDepth)
+        let ancestorMask: UInt64 = d == 0 ? 0 : ((d >= 64) ? ~0 : ((UInt64(1) << d) - 1))
+        let continuing = openMask & ancestorMask
+        let isLast = d > 0 && ((openMask & (UInt64(1) << (d - 1))) == 0)
+        result[i] = OutlineGuide(
+          depth: d,
+          visibleMask: ancestorMask,
+          continuationMask: continuing,
+          isLastSibling: isLast
+        )
+        openMask = ancestorMask
+      }
+      return result
+    }
+  }
+
+  // MARK: - Subtree Selection Normalization
+
+  /// Removes any task whose ancestor is also present in `tasks`, preserving relative order.
+  /// Prevents duplicating or flattening subtrees during multi-selection drags.
+  func normalizeTaskSelection(_ tasks: [Todo], all: [UUID: Todo]) -> [Todo] {
+    let selectedIDs = Set(tasks.map { $0.id.uuidString })
+    return tasks.filter { row in
+      var currentParent = row.parentID
+      var guardCount = 0
+      while let pid = currentParent, !pid.isEmpty {
+        if selectedIDs.contains(pid) { return false }
+        guardCount += 1
+        if guardCount > 64 { break }
+        currentParent = UUID(uuidString: pid).flatMap { all[$0]?.parentID }
+      }
+      return true
+    }
+  }
+
+  /// Returns true if `candidateID` is `ancestorID` or a descendant of `ancestorID`.
+  func isTaskDescendant(_ candidateID: UUID, ofAny ancestorIDs: Set<UUID>, all: [UUID: Todo]) -> Bool {
+    if ancestorIDs.contains(candidateID) { return true }
+    var current = all[candidateID]?.parentID
+    var guardCount = 0
+    while let pid = current, !pid.isEmpty {
+      if let uuid = UUID(uuidString: pid), ancestorIDs.contains(uuid) {
+        return true
+      }
+      guardCount += 1
+      if guardCount > 64 { break }
+      current = UUID(uuidString: pid).flatMap { all[$0]?.parentID }
+    }
+    return false
+  }
+
+  // MARK: - Task List Spatial Drop Resolver
+
+  struct TaskListDropDecision: Equatable {
+    let proposal: DropProposal
+    let targetParentID: String?
+    let anchorID: UUID?
+    let after: Bool
+    let isValid: Bool
+    let isNestingIntoTarget: Bool
+    let resolvedIndentLevel: Int
+  }
+
+  enum TaskListDropResolver {
+    static func resolve(
+      draggedIDs: Set<UUID>,
+      targetRow: Todo,
+      targetDepth: Int,
+      rowHeight: CGFloat,
+      location: CGPoint,
+      allByID: [UUID: Todo],
+      isManuallySorted: Bool,
+      isGrouped: Bool,
+      sectionID: String?,
+      previousIndent: Int?,
+      previousProposal: DropProposal = .none
+    ) -> TaskListDropDecision {
+      // Reject dropping onto self or any descendant of a dragged task.
+      if !draggedIDs.isEmpty && isTaskDescendant(targetRow.id, ofAny: draggedIDs, all: allByID) {
+        return TaskListDropDecision(
+          proposal: .invalid,
+          targetParentID: nil,
+          anchorID: nil,
+          after: false,
+          isValid: false,
+          isNestingIntoTarget: false,
+          resolvedIndentLevel: targetDepth
+        )
+      }
+
+      // Linear sorting/grouping rule:
+      // - Auto-sorted + ungrouped: disallow arbitrary reordering.
+      // - Auto-sorted + grouped: allow cross-group move (highlight section, auto-position).
+      if !isManuallySorted {
+        if isGrouped, let sectionID {
+          return TaskListDropDecision(
+            proposal: .containerHighlight(targetID: sectionID),
+            targetParentID: targetRow.parentID,
+            anchorID: nil,
+            after: false,
+            isValid: true,
+            isNestingIntoTarget: false,
+            resolvedIndentLevel: targetDepth
+          )
+        }
+        return TaskListDropDecision(
+          proposal: .invalid,
+          targetParentID: nil,
+          anchorID: nil,
+          after: false,
+          isValid: false,
+          isNestingIntoTarget: false,
+          resolvedIndentLevel: targetDepth
+        )
+      }
+
+      let safeHeight = max(24, rowHeight)
+      // Only retain the edge while still over the same row. Fresh entries
+      // and ordinary clicks never inherit the previous target's deadband.
+      var threshold = safeHeight * 0.5
+      if case .insertionGap(let id, let edge, _, _) = previousProposal,
+        id == targetRow.id.uuidString {
+        let margin = min(5, safeHeight * 0.1)
+        threshold += edge == .before ? margin : -margin
+      }
+      let placeAfter = location.y >= threshold
+      let edge: DropEdge = placeAfter ? .after : .before
+
+      // Horizontal nesting / outdenting with hysteresis:
+      // Base x aligns with the row's outline lane (`outlineX(depth:)`).
+      let baseIndentX = TaskRowMetrics.outlineX(depth: targetDepth)
+      let nestThreshold = baseIndentX + DragDropTuning.indentStep + DragDropTuning.nestingHysteresis
+      let nestReleaseThreshold = baseIndentX + DragDropTuning.indentStep - DragDropTuning.nestingHysteresis * 0.5
+      let outdentThreshold = baseIndentX - DragDropTuning.nestingHysteresis
+
+      let wasNesting = previousIndent == targetDepth + 1
+      let wantsNest = placeAfter && (
+        wasNesting ? (location.x >= nestReleaseThreshold) : (location.x >= nestThreshold)
+      )
+
+      if wantsNest && targetDepth < TaskRowMetrics.maxVisualDepth {
+        let nestedIndent = targetDepth + 1
+        return TaskListDropDecision(
+          proposal: .insertionGap(
+            targetID: targetRow.id.uuidString,
+            edge: .after,
+            indentLevel: nestedIndent,
+            parentID: targetRow.id.uuidString
+          ),
+          targetParentID: targetRow.id.uuidString,
+          anchorID: nil,
+          after: false,
+          isValid: true,
+          isNestingIntoTarget: true,
+          resolvedIndentLevel: nestedIndent
+        )
+      }
+
+      // Outdent to parent's parent when dragging left across the indentation boundary on a nested row.
+      if targetDepth > 0 && placeAfter && location.x <= outdentThreshold {
+        let currentParentRow = targetRow.parentID.flatMap { UUID(uuidString: $0) }.flatMap { allByID[$0] }
+        let promotedParentID = currentParentRow?.parentID
+        let anchorForPromotion = currentParentRow?.id ?? targetRow.id
+        let promotedIndent = max(0, targetDepth - 1)
+        return TaskListDropDecision(
+          proposal: .insertionGap(
+            targetID: targetRow.id.uuidString,
+            edge: .after,
+            indentLevel: promotedIndent,
+            parentID: promotedParentID
+          ),
+          targetParentID: promotedParentID,
+          anchorID: anchorForPromotion,
+          after: true,
+          isValid: true,
+          isNestingIntoTarget: false,
+          resolvedIndentLevel: promotedIndent
+        )
+      }
+
+      // Standard sibling reorder at the target row's hierarchy level.
+      return TaskListDropDecision(
+        proposal: .insertionGap(
+          targetID: targetRow.id.uuidString,
+          edge: edge,
+          indentLevel: targetDepth,
+          parentID: targetRow.parentID
+        ),
+        targetParentID: targetRow.parentID,
+        anchorID: targetRow.id,
+        after: placeAfter,
+        isValid: true,
+        isNestingIntoTarget: false,
+        resolvedIndentLevel: targetDepth
+      )
+    }
+  }
+
+  // MARK: - Faithful Drag Previews
+
+  /// Row-faithful task drag preview that preserves the task's completion indicator,
+  /// title, priority tint, and compact metadata while clamping wide rows cleanly.
+  struct TaskRowDragPreview: View {
+    let row: Todo
+    var count: Int = 1
+    var width: CGFloat? = nil
+
+    private var isCompleted: Bool { row.completed != nil }
+    private var isCanceled: Bool { row.canceled != nil }
+
+    private var circleColor: Color {
+      if isCompleted { return Kind.tasks.tint }
+      if isCanceled { return .secondary }
+      switch row.priority {
+      case 3: return HaruColors.priorityHigh
+      case 2: return HaruColors.priorityMedium
+      case 1: return HaruColors.priorityLow
+      default: return HaruColors.secondaryTone(opacity: 0.6)
+      }
+    }
+
+    private var maxPreviewWidth: CGFloat {
+      if let width {
+        return min(max(width, 180), 300)
+      }
+      return 280
+    }
+
+    var body: some View {
+      HStack(spacing: 8) {
+        Image(
+          systemName: isCanceled
+            ? "xmark.circle"
+            : isCompleted ? "checkmark.circle.fill" : "circle"
+        )
+        .font(.system(size: 14, weight: .medium))
+        .foregroundStyle(circleColor)
+
+        Text(row.name)
+          .font(.system(size: 13.5, weight: .medium))
+          .foregroundStyle(isCompleted || isCanceled || row.title.isEmpty ? .secondary : .primary)
+          .strikethrough(isCompleted || isCanceled, color: .secondary)
+          .lineLimit(1)
+
+        if let duration = row.duration {
+          Text("\(duration)m")
+            .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+
+        if count > 1 {
+          Text("\(count)")
+            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+            .foregroundStyle(HaruColors.onPrimaryAction)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 2)
+            .background(Kind.tasks.tint, in: Capsule())
+        }
+      }
+      .padding(.horizontal, 11)
+      .padding(.vertical, 7)
+      .frame(minWidth: 120, maxWidth: maxPreviewWidth, alignment: .leading)
+      .fixedSize(horizontal: true, vertical: true)
+      .background(Paper(), in: .rect(cornerRadius: DragDropTuning.previewCornerRadius))
+      .overlay(
+        RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
+          .stroke(HaruColors.primaryTone(opacity: 0.14), lineWidth: 0.8)
+      )
+      .background {
+        if count > 1 {
+          RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
+            .fill(Paper(sidebar: true))
+            .overlay(
+              RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
+                .stroke(HaruColors.primaryTone(opacity: 0.1), lineWidth: 0.75)
+            )
+            .offset(x: 4, y: 4)
+            .opacity(0.85)
+        }
+      }
+      .shadow(color: HaruColors.blackOverlay(opacity: 0.22), radius: 8, y: 3)
+      .opacity(DragDropTuning.previewOpacity)
+      .padding(10)
+    }
+  }
+
+  /// Faithful calendar event drag preview preserving calendar accent color,
+  /// title, and time/duration identity.
+  struct CalendarEventDragPreview: View {
+    let title: String
+    let timeText: String?
+    let durationMinutes: Int?
+    let tint: Color
+
+    var body: some View {
+      HStack(spacing: 8) {
+        RoundedRectangle(cornerRadius: 1.5)
+          .fill(tint)
+          .frame(width: 3, height: 24)
+
+        VStack(alignment: .leading, spacing: 1) {
+          Text(title)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+          if let timeText {
+            HStack(spacing: 5) {
+              Text(timeText)
+              if let durationMinutes {
+                Text("· \(durationMinutes)m")
+              }
+            }
+            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+            .foregroundStyle(.secondary)
+          }
+        }
+        Spacer(minLength: 4)
+      }
+      .padding(.horizontal, 9)
+      .padding(.vertical, 6)
+      .frame(width: 220, alignment: .leading)
+      .background {
+        ZStack {
+          Paper()
+          tint.opacity(0.12)
+        }
+      }
+      .clipShape(.rect(cornerRadius: DragDropTuning.previewCornerRadius))
+      .overlay(
+        RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
+          .stroke(tint.opacity(0.4), lineWidth: 0.9)
+      )
+      .shadow(color: HaruColors.blackOverlay(opacity: 0.16), radius: 8, y: 3)
+      .opacity(DragDropTuning.previewOpacity)
+    }
+  }
+
+  // MARK: - Atomic TaskList Move Entry Point
+
+  extension TaskList {
+    var tasksByID: [UUID: Todo] {
+      let drag = DragSessionCoordinator.shared
+      guard drag.isDragging else { return Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) }) }
+      if let cached = drag.taskSnapshot, cached.version == libraryRevision { return cached.rows }
+      let rows = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+      drag.taskSnapshot = (libraryRevision, rows)
+      return rows
+    }
+    private var manualOrderField: String {
+      group.isEmpty ? (scope == .today ? "rank" : "listRank") : "position"
+    }
+
+    /// Atomically moves, reparents, updates section/group metadata, and/or reorders tasks
+    /// in one Rust transaction with one undo entry, posting an undoable toast only when
+    /// `toastDestination` is provided (for cross-container / off-view moves).
+    @discardableResult
+    func commitTaskDrop(_ rows: [Todo], spec: TaskMoveSpec, actionLabel: String = "move",
+      toastDestination: String? = nil, finish: @escaping (Bool) -> Void = { _ in }) -> Bool {
+      commitTaskMove(rows, spec: spec, actionLabel: actionLabel, toastDestination: toastDestination,
+        dropCompletion: finish)
+    }
+
+    private func previewDrop(_ moving: [Todo], _ spec: TaskMoveSpec) {
+      guard layout == .list, spec.orderField != "boardRank", let anchor = spec.anchorID,
+        let id = UUID(uuidString: anchor), case .unchanged = spec.parent else { return }
+      let ids = Set(moving.map(\.id))
+      var groups = sections
+      guard let index = groups.firstIndex(where: { $0.rows.contains { $0.id == id } }),
+        groups[index].rows.filter({ ids.contains($0.id) }).count == ids.count,
+        !groups[index].rows.contains(where: { row in
+          row.parentID.flatMap(UUID.init(uuidString:)).map(ids.contains) == true
+        }) else { return }
+      let section = groups[index]
+      var rows = section.rows.filter { !ids.contains($0.id) }
+      guard let offset = rows.firstIndex(where: { $0.id == id }) else { return }
+      rows.insert(contentsOf: moving, at: offset + (spec.after ? 1 : 0))
+      groups[index] = TaskSection(day: section.day, label: section.label, stage: section.stage,
+        listID: section.listID, rows: rows, habits: section.habits)
+      dropSections = groups
+    }
+
+    @discardableResult
+    func commitTaskMove(
+      _ rawTasks: [Todo],
+      spec: TaskMoveSpec,
+      actionLabel: String = "move",
+      toastDestination: String? = nil, confirmed: Bool = false,
+      dropCompletion: ((Bool) -> Void)? = nil
+    ) -> Bool {
+      guard !hasDrafts else {
+        error = "Save your drafts before moving tasks."
+        return false
+      }
+      let normalized = normalizeTaskSelection(rawTasks, all: tasksByID)
+      guard !normalized.isEmpty else { return false }
+      if !confirmed && spec.stage?.category == "done"
+        && confirmCompletion(normalized, resolve: { [weak self] normalized, all in
+          var resolved = spec
+          resolved.completeAll = all
+          self?.commitTaskMove(normalized, spec: resolved, actionLabel: actionLabel,
+            toastDestination: toastDestination, confirmed: true, dropCompletion: dropCompletion)
+        }) { return false }
+      func didMove() {
+        lastToggle = nil
+        reconcileSelection(visibleIDs: Set(visible.map(\.id)))
+        if let toastDestination {
+          feedback.post(
+            .itemsMoved(
+              count: normalized.count,
+              singular: "task",
+              plural: "tasks",
+              destination: toastDestination,
+              undo: { [weak self] in self?.reverseChange() }
+            )
+          )
+        }
+      }
+      if let dropCompletion {
+        return submitDrop(action: actionLabel, preview: { previewDrop(normalized, spec) },
+          write: { try TaskAccess.move(normalized, spec: spec) }) { [self] success in
+            if dropSections != nil { dropSections = nil }
+            if success { didMove() }
+            dropCompletion(success)
+          }
+      }
+      do {
+        remember(try TaskAccess.move(normalized, spec: spec), action: actionLabel)
+        error = nil
+        reload()
+        didMove()
+        return true
+      } catch {
+        self.error = error.localizedDescription
+        return false
+      }
+    }
+
+    /// Builds a `TaskMoveSpec` reflecting the grouping/section properties of `section`,
+    /// combined with optional reparenting and anchor-based ordering.
+    func makeMoveSpec(
+      for tasks: [Todo],
+      to section: TaskSection?,
+      parentID: String?? = nil,
+      anchorID: UUID? = nil,
+      after: Bool = false,
+      includeOrdering: Bool = false
+    ) -> (spec: TaskMoveSpec, toastDestination: String?) {
+      var spec = TaskMoveSpec()
+      var destinationLabel: String? = nil
+
+      if let section {
+        if let stage = section.stage {
+          let compatible = tasks.allSatisfy { row in
+            (project(row)?.stages ?? Stage.standard).contains(where: { $0.id == stage.id })
+          }
+          if compatible && tasks.contains(where: { self.stage($0).id != stage.id }) {
+            spec.stage = stage
+            destinationLabel = stage.name
+          }
+        } else if let day = section.day {
+          if tasks.contains(where: { row in
+            guard let planned = row.planned else { return true }
+            return !Calendar.current.isDate(planned, inSameDayAs: day)
+          }) {
+            spec.schedule = .set(day)
+            destinationLabel = day.formatted(date: .abbreviated, time: .omitted)
+          }
+        } else if let listID = section.listID {
+          if tasks.contains(where: { $0.collectionID != listID }) {
+            spec.project = .set(listID)
+            destinationLabel = catalog.activeGroup(listID)?.name ?? catalog.label(listID)
+          }
+        } else if let mode = filter.grouping, mode != "None", let label = section.label {
+          switch mode {
+          case "Priority":
+            let level: Int? = ["High": 3, "Medium": 2, "Low": 1][label]
+            if tasks.contains(where: { $0.priority != level }) {
+              spec.priority = level.map { .set($0) } ?? .clear
+              destinationLabel = label
+            }
+          case "Project":
+            if label == "Inbox" {
+              if tasks.contains(where: { $0.collectionID != nil }) {
+                spec.project = .clear
+                destinationLabel = "Inbox"
+              }
+            } else if let proj = catalog.groups(.project).first(where: { catalog.label($0.id) == label }),
+              tasks.contains(where: { $0.collectionID != proj.id })
+            {
+              spec.project = .set(proj.id)
+              destinationLabel = label
+            }
+          case "Section":
+            let targetSection = label == "No section" ? nil : label
+            if tasks.contains(where: { ($0.section?.isEmpty == false ? $0.section : nil) != targetSection }) {
+              spec.section = targetSection.map { .set($0) } ?? .clear
+              destinationLabel = label
+            }
+          case "Milestone":
+            if label == "No milestone" {
+              if tasks.contains(where: { $0.milestoneID != nil }) {
+                spec.milestone = .clear
+                destinationLabel = "No milestone"
+              }
+            } else if let first = tasks.first,
+              let milestone = project(first)?.milestones.first(where: { $0.name == label })
+            {
+              spec.milestone = .set(milestone.id)
+              destinationLabel = label
+            }
+          default:
+            break
+          }
+        } else if scope == .today, section.label == "Today" {
+          let today = Date()
+          if tasks.contains(where: { row in
+            guard let planned = row.planned else { return true }
+            return !Calendar.current.isDateInToday(planned)
+          }) {
+            spec.schedule = .set(today)
+            destinationLabel = "Today"
+          }
+        }
+      }
+
+      if let parentOverride = parentID {
+        if let pid = parentOverride {
+          spec.parent = .set(pid)
+        } else {
+          spec.parent = .clear
+        }
+      }
+
+      if includeOrdering && filter.sort == nil {
+        let effectiveParent: String? = parentID ?? tasks.first?.parentID
+        let siblings = visible.filter { $0.parentID == effectiveParent }.map { $0.id.uuidString }
+        spec.orderField = manualOrderField
+        spec.anchorID = anchorID?.uuidString
+        spec.after = after
+        spec.siblingIDs = siblings
+      }
+
+      return (spec, destinationLabel)
+    }
+
+    /// Moves `tasks` one step up/down or to the top/bottom of their sibling group via atomic `taskMove`.
+    @discardableResult
+    func moveTasksInSiblings(_ tasks: [Todo], direction: Int, toBoundary: Bool = false) -> Bool {
+      guard filter.sort == nil, let lead = tasks.first else { return false }
+      let normalized = normalizeTaskSelection(tasks, all: tasksByID)
+      guard !normalized.isEmpty else { return false }
+      let movingIDs = Set(normalized.map(\.id))
+      let siblings = visible.filter { $0.parentID == lead.parentID }
+      let remaining = siblings.filter { !movingIDs.contains($0.id) }
+      guard !remaining.isEmpty else { return false }
+
+      var spec = TaskMoveSpec()
+      spec.orderField = manualOrderField
+      spec.siblingIDs = remaining.map { $0.id.uuidString }
+
+      if toBoundary {
+        if direction < 0 {
+          spec.anchorID = remaining.first?.id.uuidString
+          spec.after = false
+        } else {
+          spec.anchorID = remaining.last?.id.uuidString
+          spec.after = true
+        }
+      } else {
+        guard let leadIdx = siblings.firstIndex(where: { $0.id == lead.id }) else { return false }
+        if direction < 0 {
+          guard leadIdx > 0 else { return false }
+          let prev = siblings[leadIdx - 1]
+          spec.anchorID = prev.id.uuidString
+          spec.after = false
+        } else {
+          guard let lastMoving = normalized.last,
+            let lastIdx = siblings.firstIndex(where: { $0.id == lastMoving.id }),
+            lastIdx + 1 < siblings.count
+          else { return false }
+          let next = siblings[lastIdx + 1]
+          spec.anchorID = next.id.uuidString
+          spec.after = true
+        }
+      }
+
+      return commitTaskMove(normalized, spec: spec, actionLabel: "reorder")
+    }
+
+    /// Indents `tasks` under the immediately preceding sibling (⌘]).
+    @discardableResult
+    func indentTasks(_ tasks: [Todo]) -> Bool {
+      let normalized = normalizeTaskSelection(tasks, all: tasksByID)
+      guard let lead = normalized.first else { return false }
+      let movingIDs = Set(normalized.map(\.id))
+      let siblings = visible.filter { $0.parentID == lead.parentID }
+      guard let leadIdx = siblings.firstIndex(where: { $0.id == lead.id }), leadIdx > 0 else {
+        return false
+      }
+      guard let newParent = siblings[..<leadIdx].last(where: { !movingIDs.contains($0.id) }) else {
+        return false
+      }
+      var spec = TaskMoveSpec()
+      spec.parent = .set(newParent.id.uuidString)
+      if filter.sort == nil {
+        spec.orderField = manualOrderField
+        spec.after = true
+      }
+      return commitTaskMove(normalized, spec: spec, actionLabel: "indent")
+    }
+
+    /// Outdents `tasks` to their parent's sibling level right after their current parent (⌘[).
+    @discardableResult
+    func outdentTasks(_ tasks: [Todo]) -> Bool {
+      let normalized = normalizeTaskSelection(tasks, all: tasksByID)
+      guard let lead = normalized.first,
+        let parentIDStr = lead.parentID,
+        let parentUUID = UUID(uuidString: parentIDStr),
+        let parentRow = tasksByID[parentUUID]
+      else { return false }
+      var spec = TaskMoveSpec()
+      if let grandParent = parentRow.parentID {
+        spec.parent = .set(grandParent)
+      } else {
+        spec.parent = .clear
+      }
+      if filter.sort == nil {
+        let targetSiblings = visible.filter { $0.parentID == parentRow.parentID }
+        spec.orderField = manualOrderField
+        spec.anchorID = parentRow.id.uuidString
+        spec.after = true
+        spec.siblingIDs = targetSiblings.map { $0.id.uuidString }
+      }
+      return commitTaskMove(normalized, spec: spec, actionLabel: "outdent")
+    }
+  }
+#endif

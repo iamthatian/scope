@@ -55,12 +55,26 @@ import SwiftUI
   }
   private var recorder: AVAudioRecorder?
   private var player: AVAudioPlayer?
-  func preview() {
+  @Published var playing = false
+  func togglePreview() {
+    if playing {
+      player?.stop()
+      playing = false
+      return
+    }
     do {
       player?.stop()
       let audio = try AVAudioPlayer(data: data())
       player = audio
       guard audio.play() else { throw CocoaError(.fileReadUnknown) }
+      playing = true
+      let length = audio.duration
+      let ticket = generation
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .seconds(length + 0.1))
+        guard let self, self.generation == ticket else { return }
+        if self.player?.isPlaying != true { self.playing = false }
+      }
     } catch { message = error.localizedDescription }
   }
   private var folder: URL?
@@ -152,6 +166,7 @@ import SwiftUI
     transcript = ""
     player?.stop()
     player = nil
+    playing = false
     recorder?.delegate = nil
     recorder?.stop()
     recorder = nil
@@ -167,69 +182,217 @@ struct VoiceAttachment: View {
   @StateObject private var draft = VoiceDraft()
   @Environment(\.scenePhase) private var phase
   var body: some View {
-    Button("Record audio", systemImage: "mic") { draft.showing = true }
+    HaruButton("Record audio", systemImage: "mic") { draft.showing = true }
       .sheet(isPresented: $draft.showing, onDismiss: { draft.clear() }) {
-        VStack(spacing: 18) {
-          Text("Voice recording").font(.headline)
-          switch draft.stage {
-          case .idle:
-            Text("Record up to 30 minutes. Attach saves the audio in this item.").font(.caption)
-            Button("Start recording") { Task { await draft.begin() } }
-          case .authorizing: ProgressView()
-          case .recording:
-            Text(draft.started, style: .timer).monospacedDigit()
-            Button("Stop", systemImage: "stop.circle.fill") { draft.stop() }.tint(.red)
-          case .ready:
-            Button("Play recording") { draft.preview() }
-            if draft.recognizing {
-              ProgressView("Transcribing on device…")
-            } else if draft.transcript.isEmpty {
-              Button("Transcribe on device") { Task { await draft.transcribe() } }
-            } else {
-              Text("This transcript will be added as ordinary searchable text.").font(.caption)
-              TextEditor(text: $draft.transcript).frame(height: 95)
+        VStack(spacing: 0) {
+          HStack {
+            Label("Voice Memo", systemImage: "waveform")
+              .font(.headline)
+            Spacer()
+            Button {
+              draft.clear()
+              draft.showing = false
+            } label: {
+              Image(systemName: "xmark.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.secondary)
             }
-            #if TASKS
-              if !draft.transcript.isEmpty {
-                Button("Review as separate tasks") {
-                  do {
-                    let input = try JSONEncoder().encode(["action":"spokenTasks","body":draft.transcript])
-                    let result = haruCommand(input: String(decoding: input, as: UTF8.self))
-                    let lines = try JSONDecoder().decode([String].self, from: Data(result.utf8))
-                    guard !lines.isEmpty else { return }
-                    draft.transcript = lines.joined(separator: "\n")
-                    draft.review = true
-                  } catch { draft.message = error.localizedDescription }
-                }
-                if draft.review {
-                  Text("One task per line. The audio stays out of these tasks.").font(.caption)
-                  Button("Save as task drafts") {
-                    do {
-                      _ = try CaptureQueue(kind: .tasks, name: "editing").save(
-                        CaptureDraft(body: draft.transcript, destination: .tasks, batch: true))
-                      draft.message = "Saved in Quick Capture → Drafts."
-                      draft.review = false
-                    } catch { draft.message = error.localizedDescription }
+            .buttonStyle(.plain)
+            .haruTooltip(String(localized: "Close"))
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("Close")
+          }
+          .padding(.horizontal, 20)
+          .padding(.vertical, 14)
+
+          Divider()
+
+          VStack(spacing: 18) {
+            switch draft.stage {
+            case .idle:
+              VStack(spacing: 14) {
+                Button {
+                  Task { await draft.begin() }
+                } label: {
+                  ZStack {
+                    Circle()
+                      .fill(HaruColors.recording.opacity(0.14))
+                      .frame(width: 78, height: 78)
+                    Circle()
+                      .fill(HaruColors.recording)
+                      .frame(width: 56, height: 56)
+                    Image(systemName: "mic.fill")
+                      .font(.title2)
+                      .foregroundStyle(HaruColors.onPrimaryAction)
                   }
                 }
+                .buttonStyle(.plain)
+                .haruTooltip(String(localized: "Start recording"))
+                .accessibilityLabel("Start recording")
+                Text("Click to start recording (up to 30 min)")
+                  .font(.callout)
+                  .foregroundStyle(.secondary)
               }
-            #endif
-            Button(draft.transcript.isEmpty ? "Attach recording" : "Attach recording and text") {
-              do {
-                let data = try draft.data()
-                try insert(data, draft.transcript)
+              .padding(.vertical, 12)
+
+            case .authorizing:
+              VStack(spacing: 10) {
+                ProgressView()
+                Text("Requesting microphone access…").font(.callout).foregroundStyle(.secondary)
+              }
+              .padding(.vertical, 24)
+
+            case .recording:
+              VStack(spacing: 14) {
+                HStack(spacing: 8) {
+                  Circle().fill(HaruColors.recording).frame(width: 9, height: 9)
+                  Text(draft.started, style: .timer)
+                    .font(.system(size: 30, weight: .semibold, design: .rounded).monospacedDigit())
+                }
+                Button {
+                  draft.stop()
+                } label: {
+                  ZStack {
+                    Circle()
+                      .stroke(HaruColors.recording.opacity(0.3), lineWidth: 3)
+                      .frame(width: 66, height: 66)
+                    RoundedRectangle(cornerRadius: 6)
+                      .fill(HaruColors.recording)
+                      .frame(width: 24, height: 24)
+                  }
+                }
+                .buttonStyle(.plain)
+                .haruTooltip(String(localized: "Stop recording"))
+                .accessibilityLabel("Stop recording")
+                Text("Recording… Click to stop")
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+              }
+              .padding(.vertical, 8)
+
+            case .ready:
+              VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                  Button {
+                    draft.togglePreview()
+                  } label: {
+                    Label(
+                      draft.playing ? "Stop" : "Play",
+                      systemImage: draft.playing ? "stop.fill" : "play.fill"
+                    )
+                    .frame(minWidth: 74)
+                  }
+                  .buttonStyle(.bordered)
+                  .haruTooltip(draft.playing ? "Stop" : "Play")
+
+                  if draft.recognizing {
+                    HStack(spacing: 6) {
+                      ProgressView().controlSize(.small)
+                      Text("Transcribing…").font(.callout).foregroundStyle(.secondary)
+                    }
+                  } else if draft.transcript.isEmpty {
+                    HaruButton("Transcribe", systemImage: "text.bubble") {
+                      Task { await draft.transcribe() }
+                    }
+                    .buttonStyle(.bordered)
+                  }
+
+                  Spacer()
+
+                  HaruButton("Re-record", systemImage: "arrow.counterclockwise") {
+                    draft.clear()
+                  }
+                  .buttonStyle(.borderless)
+                  .font(.callout)
+                  .foregroundStyle(.secondary)
+                }
+
+                if !draft.transcript.isEmpty {
+                  VStack(alignment: .leading, spacing: 6) {
+                    Text("Transcript")
+                      .font(.caption.weight(.semibold))
+                      .foregroundStyle(.secondary)
+                    TextEditor(text: $draft.transcript)
+                      .font(.body)
+                      .frame(height: 104)
+                      .padding(6)
+                      .background(Paper(), in: .rect(cornerRadius: 8))
+                      .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                          .stroke(HaruColors.primaryTone(opacity: 0.1), lineWidth: 1)
+                      )
+                  }
+                }
+
+                #if TASKS
+                  if !draft.transcript.isEmpty {
+                    HStack(spacing: 8) {
+                      HaruButton("Split into tasks", systemImage: "checklist") {
+                        do {
+                          let result = try haruExecute(
+                            operation: .spokenTasks(body: draft.transcript), context: nil, key: nil)
+                          let lines = try JSONDecoder().decode([String].self, from: result)
+                          guard !lines.isEmpty else { return }
+                          draft.transcript = lines.joined(separator: "\n")
+                          draft.review = true
+                        } catch { draft.message = error.localizedDescription }
+                      }
+                      .buttonStyle(.bordered).controlSize(.small)
+                      if draft.review {
+                        HaruButton("Save to Drafts") {
+                          do {
+                            _ = try CaptureQueue(kind: .tasks, name: "editing").save(
+                              CaptureDraft(body: draft.transcript, destination: .tasks, batch: true))
+                            draft.message = "Saved in Quick Capture → Drafts."
+                            draft.review = false
+                          } catch { draft.message = error.localizedDescription }
+                        }
+                        .buttonStyle(.borderedProminent).controlSize(.small)
+                      }
+                    }
+                  }
+                #endif
+              }
+            }
+
+            if let message = draft.message {
+              Text(message)
+                .font(.caption)
+                .foregroundStyle(
+                  message.hasPrefix("Saved") ? Color.secondary : HaruColors.validationError)
+                .multilineTextAlignment(.center)
+            }
+          }
+          .padding(20)
+          .frame(maxWidth: .infinity)
+
+          if draft.stage == .ready {
+            Divider()
+            HStack {
+              HaruButton("Discard", role: .destructive) {
+                draft.clear()
                 draft.showing = false
-              } catch { draft.message = error.localizedDescription }
-            }.disabled(draft.recognizing)
+              }
+              .buttonStyle(.bordered)
+              Spacer()
+              HaruButton(draft.transcript.isEmpty ? "Attach Audio" : "Attach Audio & Text") {
+                do {
+                  let data = try draft.data()
+                  try insert(data, draft.transcript)
+                  draft.showing = false
+                } catch { draft.message = error.localizedDescription }
+              }
+              .buttonStyle(.borderedProminent)
+              .disabled(draft.recognizing)
+              .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
           }
-          if let message = draft.message { Text(message).foregroundStyle(.red) }
-          Button(draft.stage == .idle ? "Cancel" : "Discard", role: .cancel) {
-            draft.clear()
-            draft.showing = false
-          }
-        }.padding(28).frame(idealWidth: 320, idealHeight: 240)
-          .interactiveDismissDisabled(draft.stage != .idle)
-          .onDisappear { draft.clear() }
+        }
+        .frame(width: 380)
+        .interactiveDismissDisabled(draft.stage != .idle)
+        .onDisappear { draft.clear() }.haruTooltipHost()
       }
       .onChange(of: phase) { if phase != .active { draft.stop() } }
       .onDisappear { draft.clear() }
@@ -249,15 +412,10 @@ extension Library {
     guard !bytes.isEmpty, bytes.count <= 32 * 1024 * 1024 else {
       throw CocoaError(.fileReadTooLarge)
     }
-    let target = try stageFile(bytes, for: id)
-    let text = current.body + (current.body.isEmpty || current.body.hasSuffix("\n") ? "" : "\n")
-    guard
-      let result = Writing.edit(
-        "link", text: text, selection: NSRange(location: text.utf16.count, length: 0),
-        target: target, label: name)
-    else { throw CocoaError(.fileWriteUnknown) }
-    let body = result.body + (transcript.isEmpty ? "" : "\n" + transcript)
-    binding(current, \.body).wrappedValue = body
-    guard !hasDrafts, item(id)?.body == body else { throw CocoaError(.fileWriteUnknown) }
+    let embedAt: Int? = Record.domain == .tasks ? nil : current.body.utf16.count
+    _ = try addAttachment(
+      bytes, named: name, to: id, embedAt: embedAt,
+      transcript: transcript.isEmpty ? nil : transcript)
+    guard !hasDrafts else { throw CocoaError(.fileWriteUnknown) }
   }
 }

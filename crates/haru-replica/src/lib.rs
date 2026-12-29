@@ -11,7 +11,7 @@ pub fn encode(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
 pub fn decode(encoded: &str) -> Result<Vec<u8>> {
-    Ok(STANDARD.decode(encoded)?)
+    STANDARD.decode(encoded).map_err(haru_model::Error::replica)
 }
 pub fn key(bytes: &[u8]) -> String {
     format!("u1-{:x}", Sha256::digest(bytes))
@@ -25,11 +25,15 @@ pub struct Document(LoroDoc);
 impl Document {
     pub fn restore(snapshot: Option<&[u8]>) -> Result<Self> {
         let doc = match snapshot {
-            Some(bytes) => LoroDoc::from_snapshot(bytes)?,
+            Some(bytes) => LoroDoc::from_snapshot(bytes).map_err(haru_model::Error::replica)?,
             None => LoroDoc::new(),
         };
         let mut styles = loro::StyleConfigMap::new();
-        for key in body::STYLES.into_iter().chain(inline::KEYS) {
+        for key in body::STYLES
+            .into_iter()
+            .chain(std::iter::once(body::EMBED))
+            .chain(inline::KEYS)
+        {
             styles.insert(
                 key.into(),
                 loro::StyleConfig {
@@ -39,6 +43,9 @@ impl Document {
         }
         doc.config_text_style(styles);
         Ok(Self(doc))
+    }
+    pub fn is_rich(&self) -> bool {
+        self.0.get_map("fields").get_deep_value().to_json_value()["v:richVersion"] == "1"
     }
     pub fn frontier_is_empty(&self) -> bool {
         self.0.oplog_frontiers().is_empty()
@@ -53,14 +60,21 @@ impl Document {
         revision: i64,
         bytes: &[u8],
     ) -> Result<Value> {
-        let frontier = loro::Frontiers::decode(bytes)?;
-        Self(self.0.fork_at(&frontier)?).project(domain, id, revision)
+        let frontier = loro::Frontiers::decode(bytes).map_err(haru_model::Error::replica)?;
+        Self(
+            self.0
+                .fork_at(&frontier)
+                .map_err(haru_model::Error::replica)?,
+        )
+        .project(domain, id, revision)
     }
     pub fn snapshot(&self) -> Result<Vec<u8>> {
-        Ok(self.0.export(ExportMode::Snapshot)?)
+        self.0
+            .export(ExportMode::Snapshot)
+            .map_err(haru_model::Error::replica)
     }
     pub fn import(&self, update: &[u8]) -> Result<bool> {
-        let status = self.0.import(update)?;
+        let status = self.0.import(update).map_err(haru_model::Error::replica)?;
         Ok(status.pending.is_none())
     }
     pub fn project(&self, domain: Domain, id: &str, revision: i64) -> Result<Value> {
@@ -68,11 +82,28 @@ impl Document {
         if map["domain"] != domain.name() || map["id"] != id {
             return Err("Loro identity mismatch".into());
         }
-        let mut row =
-            json!({"id":id,"revision":revision,"body":body::project(&self.0.get_text("body"))?});
+        let text = self.0.get_text("body");
+        let rich = map["v:richVersion"] == "1";
+        let (body, embeds) = if rich {
+            body::rich_project(&text)
+        } else {
+            body::project(&text)?
+        };
+        let mut row = json!({"id":id,"revision":revision,"body":body});
+        if rich {
+            row["richRuns"] = json!(inline::Runs::rich(&text));
+        }
+        if !embeds.is_empty() {
+            row["embeds"] = json!(embeds);
+        }
         let mut tags = Vec::new();
         let mut dependencies = Vec::new();
+        let mut lifecycle_blob: Option<Value> = None;
         for (k, v) in map.as_object().ok_or("Invalid Loro fields")? {
+            if let Some(att) = k.strip_prefix("a:") {
+                row["attachments"][att] =
+                    serde_json::from_str(v.as_str().ok_or("Invalid attachment")?)?;
+            }
             if let Some(card) = k.strip_prefix("b:") {
                 row["board"][card] = serde_json::from_str(v.as_str().ok_or("Invalid card")?)?;
             }
@@ -83,10 +114,42 @@ impl Document {
                 tags.push(tag);
             }
             if let Some(name) = k.strip_prefix("v:") {
-                if matches!(name, "id" | "revision" | "body") {
+                if matches!(name, "id" | "revision" | "body" | "embeds" | "attachments") {
                     return Err("Invalid field".into());
                 }
-                row[name] = serde_json::from_str(v.as_str().ok_or("Invalid field value")?)?;
+                if name == "lifecycle" {
+                    lifecycle_blob = Some(serde_json::from_str(
+                        v.as_str().ok_or("Invalid lifecycle value")?,
+                    )?);
+                } else {
+                    row[name] = serde_json::from_str(v.as_str().ok_or("Invalid field value")?)?;
+                }
+            }
+        }
+        // Concurrent prefix changes choose one display name, but every
+        // previously published prefix must still resolve.
+        if let Some(names) = row
+            .get_mut("identifierPrefixes")
+            .and_then(Value::as_array_mut)
+        {
+            for prefix in map
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter_map(|k| k.strip_prefix("prefix:"))
+            {
+                if !names.iter().any(|name| name == prefix) {
+                    names.push(json!(prefix));
+                }
+            }
+        }
+        if let Some(lc) = lifecycle_blob.and_then(|v| v.as_object().cloned()) {
+            for k in ["status", "previousActiveStatus", "completed", "canceled"] {
+                if let Some(val) = lc.get(k) {
+                    row[k] = val.clone();
+                } else if let Some(obj) = row.as_object_mut() {
+                    obj.remove(k);
+                }
             }
         }
         if !tags.is_empty() {
@@ -100,16 +163,35 @@ impl Document {
         Ok(row)
     }
     pub fn edit(&self, domain: Domain, row: &Value, peer: u64) -> Result<Change> {
-        self.0.set_peer_id(peer)?;
+        self.0
+            .set_peer_id(peer)
+            .map_err(haru_model::Error::replica)?;
         let before = self.0.oplog_vv();
         let fields = self.0.get_map("fields");
         let old = fields.get_deep_value().to_json_value();
         let id = field(row, "id")?;
         if old.get("id").is_none() {
-            fields.insert("id", id)?;
-            fields.insert("domain", domain.name())?;
+            fields
+                .insert("id", id)
+                .map_err(haru_model::Error::replica)?;
+            fields
+                .insert("domain", domain.name())
+                .map_err(haru_model::Error::replica)?;
         } else if old["id"] != id || old["domain"] != domain.name() {
             return Err("Mismatched document".into());
+        }
+        for prefix in row["identifierPrefixes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let key = format!("prefix:{prefix}");
+            if old.get(&key).is_none() {
+                fields
+                    .insert(&key, true)
+                    .map_err(haru_model::Error::replica)?;
+            }
         }
         // Memberships are separate keys so concurrent additions survive a merge.
         let tags: std::collections::BTreeSet<_> = row["tagIDs"]
@@ -129,7 +211,21 @@ impl Document {
             .collect();
         for key in &tags {
             if old.get(key).is_none() {
-                fields.insert(key, true)?;
+                fields
+                    .insert(key, true)
+                    .map_err(haru_model::Error::replica)?;
+            }
+        }
+        // Attachment metadata merges independently per attachment ID.
+        if let Some(attachments) = row["attachments"].as_object() {
+            for (id, att) in attachments {
+                let key = format!("a:{id}");
+                let encoded = att.to_string();
+                if old[&key] != encoded {
+                    fields
+                        .insert(&key, encoded)
+                        .map_err(haru_model::Error::replica)?;
+                }
             }
         }
         // A position and its card move atomically. Different cards merge independently.
@@ -138,7 +234,44 @@ impl Document {
                 let key = format!("b:{id}");
                 let encoded = card.to_string();
                 if old[&key] != encoded {
-                    fields.insert(&key, encoded)?;
+                    fields
+                        .insert(&key, encoded)
+                        .map_err(haru_model::Error::replica)?;
+                }
+            }
+        }
+        // For tasks, lifecycle fields travel together under one atomic LWW key so
+        // concurrent offline edits cannot produce a completed + In Progress split.
+        let atomic_lifecycle = domain == Domain::Tasks && row.get("kind").is_none();
+        if atomic_lifecycle {
+            let mut lc = serde_json::Map::new();
+            for k in ["status", "previousActiveStatus", "completed", "canceled"] {
+                if let Some(v) = row.get(k).filter(|v| !v.is_null()) {
+                    lc.insert(k.into(), v.clone());
+                }
+            }
+            if lc.is_empty() {
+                if old.get("v:lifecycle").is_some() {
+                    fields
+                        .delete("v:lifecycle")
+                        .map_err(haru_model::Error::replica)?;
+                }
+            } else {
+                let encoded = Value::Object(lc).to_string();
+                if old["v:lifecycle"] != encoded {
+                    fields
+                        .insert("v:lifecycle", encoded)
+                        .map_err(haru_model::Error::replica)?;
+                }
+            }
+            for legacy in [
+                "v:status",
+                "v:previousActiveStatus",
+                "v:completed",
+                "v:canceled",
+            ] {
+                if old.get(legacy).is_some() {
+                    fields.delete(legacy).map_err(haru_model::Error::replica)?;
                 }
             }
         }
@@ -146,36 +279,67 @@ impl Document {
         for (k, value) in row.as_object().ok_or("Invalid entity")? {
             if matches!(
                 k.as_str(),
-                "board" | "tagIDs" | "dependencies" | "id" | "revision" | "body"
-            ) {
+                "attachments"
+                    | "embeds"
+                    | "richRuns"
+                    | "board"
+                    | "tagIDs"
+                    | "dependencies"
+                    | "id"
+                    | "revision"
+                    | "body"
+            ) || (atomic_lifecycle
+                && matches!(
+                    k.as_str(),
+                    "status" | "previousActiveStatus" | "completed" | "canceled"
+                ))
+            {
                 continue;
             }
             let name = format!("v:{k}");
             let encoded = value.to_string();
             if old[&name] != encoded {
-                fields.insert(&name, encoded)?;
+                fields
+                    .insert(&name, encoded)
+                    .map_err(haru_model::Error::replica)?;
             }
         }
         for key in old.as_object().ok_or("Invalid attributes")?.keys() {
+            if let Some(id) = key.strip_prefix("a:") {
+                if row["attachments"].get(id).is_none() {
+                    fields.delete(key).map_err(haru_model::Error::replica)?;
+                }
+            }
             if let Some(id) = key.strip_prefix("b:") {
                 if row["board"].get(id).is_none() {
-                    fields.delete(key)?;
+                    fields.delete(key).map_err(haru_model::Error::replica)?;
                 }
             }
             if (key.starts_with("t:") || key.starts_with("d:")) && !tags.contains(key) {
-                fields.delete(key)?;
+                fields.delete(key).map_err(haru_model::Error::replica)?;
             }
             if let Some(name) = key.strip_prefix("v:") {
+                if name == "lifecycle" && atomic_lifecycle {
+                    continue;
+                }
                 if row.get(name).is_none() {
-                    fields.delete(key)?;
+                    fields.delete(key).map_err(haru_model::Error::replica)?;
                 }
             }
         }
-        body::edit(&self.0.get_text("body"), field(row, "body")?)?;
+        let embeds = haru_model::attachments::embeds(row);
+        if row.get("richVersion").is_some() {
+            inline::Runs::rich_edit(&self.0.get_text("body"), row)?;
+        } else {
+            body::edit(&self.0.get_text("body"), field(row, "body")?, &embeds)?;
+        }
         self.0.commit();
-        let delta = self.0.export(ExportMode::updates(&before))?;
+        let delta = self
+            .0
+            .export(ExportMode::updates(&before))
+            .map_err(haru_model::Error::replica)?;
         let payload = serde_json::to_vec(
-            &json!({"format":7,"domain":domain.name(),"id":id,"delta":encode(&delta)}),
+            &json!({"format":if row["richVersion"] == 1 || old["v:richVersion"] == "1" {10} else {7},"domain":domain.name(),"id":id,"delta":encode(&delta)}),
         )?;
         Ok(Change {
             snapshot: self.snapshot()?,
@@ -195,7 +359,10 @@ pub fn unpack(domain: Domain, record: &str, bytes: &[u8]) -> Result<(String, Vec
         && packet["format"] != 4
         && packet["format"] != 5
         && packet["format"] != 6
-        && packet["format"] != 7)
+        && packet["format"] != 7
+        && packet["format"] != 8
+        && packet["format"] != 9
+        && packet["format"] != 10)
         || packet["domain"] != domain.name()
     {
         return Err("Unexpected update format or domain".into());
@@ -218,6 +385,99 @@ mod tests {
         assert!(a.import(&delta).unwrap());
         assert!(a.import(&delta).unwrap());
     }
+    #[test]
+    fn rich_migration_merge() {
+        for domain in [Domain::Tasks, Domain::Notes, Domain::Journal] {
+            let a = Document::restore(None).unwrap();
+            let old = save(&a, domain, "**Hello** 🌱", 1);
+            let mut row = json!({"body":"Hello 🌱","id":"abc","richVersion":1,
+                "richRuns":[{"kind":"bold","start":0,"length":5,"value":"1"}]});
+            let change = a.edit(domain, &row, 1).unwrap();
+            let b = Document::restore(Some(&change.snapshot)).unwrap();
+            assert_eq!(
+                b.project(domain, "abc", 2).unwrap()["richRuns"],
+                row["richRuns"]
+            );
+            assert_eq!(
+                Document::restore(Some(&old.snapshot))
+                    .unwrap()
+                    .project(domain, "abc", 1)
+                    .unwrap()["body"],
+                "**Hello** 🌱"
+            );
+            row["richRuns"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"kind":"highlight","start":6,"length":2,"value":"green"}));
+            let mark = a.edit(domain, &row, 1).unwrap();
+            row["richRuns"].as_array_mut().unwrap().pop();
+            row["body"] = json!("Hello 🌱!");
+            let text = b.edit(domain, &row, 2).unwrap();
+            merge(&a, &text, domain);
+            merge(&b, &mark, domain);
+            let merged = a.project(domain, "abc", 4).unwrap();
+            assert_eq!(merged, b.project(domain, "abc", 4).unwrap());
+            assert_eq!(merged["body"], "Hello 🌱!");
+            assert_eq!(merged["richRuns"].as_array().unwrap().len(), 2);
+        }
+    }
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+        #[test]
+        fn concurrent_delivery(left in "[a-z한🌱]{1,12}", right in "[A-Z界🙂]{1,12}") {
+            let domain = Domain::Notes;
+            let base = save(&Document::restore(None).unwrap(), domain, "seed", 1);
+            let fork = || Document::restore(Some(&base.snapshot)).unwrap();
+            let a = save(&fork(), domain, &left, 2);
+            let b = save(&fork(), domain, &right, 3);
+            let project = |first, second| {
+                let doc = fork();
+                merge(&doc, first, domain);
+                merge(&doc, second, domain);
+                doc.project(domain, "abc", 3).unwrap()
+            };
+            assert_eq!(project(&a, &b), project(&b, &a));
+        }
+    }
+
+    #[test]
+    fn atomic_task_lifecycle_never_splits_across_concurrent_edits() {
+        let domain = Domain::Tasks;
+        let base_row =
+            json!({"id":"t1","body":"","title":"Search","status":"started","trashed":false});
+        let base = Document::restore(None)
+            .unwrap()
+            .edit(domain, &base_row, 1)
+            .unwrap();
+        let peer_a = Document::restore(Some(&base.snapshot)).unwrap();
+        let peer_b = Document::restore(Some(&base.snapshot)).unwrap();
+
+        // Peer A completes the task; Peer B moves it to In review offline.
+        let mut completed_row = base_row.clone();
+        completed_row["completed"] = json!(100.);
+        completed_row["status"] = json!("done");
+        completed_row["previousActiveStatus"] = json!("started");
+        let ca = peer_a.edit(domain, &completed_row, 2).unwrap();
+
+        let mut review_row = base_row.clone();
+        review_row["status"] = json!("review");
+        let cb = peer_b.edit(domain, &review_row, 3).unwrap();
+
+        merge(&peer_a, &cb, domain);
+        merge(&peer_b, &ca, domain);
+
+        let pa = peer_a.project(domain, "t1", 3).unwrap();
+        let pb = peer_b.project(domain, "t1", 3).unwrap();
+        assert_eq!(pa, pb);
+        // Must be either cleanly completed ("done") OR cleanly active ("review"), never both.
+        if pa["completed"].is_number() {
+            assert_eq!(pa["status"], "done");
+        } else {
+            assert_eq!(pa["status"], "review");
+            assert!(pa["completed"].is_null());
+        }
+    }
+
     #[test]
     fn heading_and_body_merge() {
         let domain = Domain::Notes;
@@ -373,10 +633,34 @@ fn semantic_inline_merges() {
     }
 }
 #[test]
+fn concurrent_highlight_and_underline() {
+    let d = Domain::Notes;
+    let base = Document::restore(None)
+        .unwrap()
+        .edit(d, &json!({"id":"e","body":"한글 🌱"}), 1)
+        .unwrap();
+    let a = Document::restore(Some(&base.snapshot)).unwrap();
+    let b = Document::restore(Some(&base.snapshot)).unwrap();
+    let ca = a
+        .edit(d, &json!({"id":"e","body":"==한글== 🌱"}), 2)
+        .unwrap();
+    let cb = b
+        .edit(d, &json!({"id":"e","body":"한글 ++🌱++"}), 3)
+        .unwrap();
+    for (doc, other) in [(a, cb), (b, ca)] {
+        doc.import(&unpack(d, &key(&other.payload), &other.payload).unwrap().1)
+            .unwrap();
+        assert_eq!(doc.0.get_text("body").to_string(), "한글 🌱");
+        assert_eq!(doc.project(d, "e", 2).unwrap()["body"], "==한글== ++🌱++");
+    }
+}
+
+#[test]
 fn inline_round_trip() {
     let doc = Document::restore(None).unwrap();
     for (i, line) in [
         "**한글🌱** and *italics* ~~strike~~ `code`",
+        "==한글🌱== and ++underline++",
         "[site](https://example.org)",
         "## **one *two* three**",
         "• *한글*",
@@ -499,4 +783,78 @@ fn board_merges_independent_moves_and_deletes() -> Result<()> {
     assert_eq!(merged["board"], json!({"a":{"x":42,"y":0,"text":"one"}}));
     assert_eq!(merged["body"], "body");
     Ok(())
+}
+
+#[test]
+fn attachments_and_embeds_merge_without_mark_expansion() -> Result<()> {
+    let key_a = format!("u1-{}", "a".repeat(64));
+    let key_b = format!("u1-{}", "b".repeat(64));
+    let att_a = json!({"id":"att-1","key":key_a,"name":"photo.png","kind":"image","uti":"public.png","bytes":1024});
+    let att_b = json!({"id":"att-2","key":key_b,"name":"spec.pdf","kind":"pdf","uti":"com.adobe.pdf","bytes":2048});
+    // "🌱 " is 3 UTF-16 code units (surrogate pair + space).
+    let base_body = "🌱 \u{fffc} end";
+    let mut row = json!({
+        "id": "n",
+        "body": base_body,
+        "embeds": [{"offset": 3, "id": "att-1"}],
+        "attachments": {"att-1": att_a}
+    });
+    let a = Document::restore(None)?;
+    let start = a.edit(Domain::Notes, &row, 1)?;
+    let b = Document::restore(Some(&start.snapshot))?;
+
+    // Peer A inserts bold text before the embed and renames att-1.
+    let mut left_row = row.clone();
+    left_row["body"] = json!("**hi** 🌱 \u{fffc} end");
+    left_row["embeds"] = json!([{"offset": 10, "id": "att-1"}]);
+    left_row["attachments"]["att-1"]["name"] = json!("renamed.png");
+
+    // Peer B appends text after the embed and adds att-2 to the shelf + inline.
+    let mut right_row = row.clone();
+    right_row["body"] = json!("🌱 \u{fffc} end\n\u{fffc}");
+    right_row["embeds"] = json!([{"offset": 3, "id": "att-1"}, {"offset": 9, "id": "att-2"}]);
+    right_row["attachments"]["att-2"] = att_b.clone();
+
+    let left = a.edit(Domain::Notes, &left_row, 1)?;
+    let right = b.edit(Domain::Notes, &right_row, 2)?;
+    a.import(&right.snapshot)?;
+    b.import(&left.snapshot)?;
+    let merged = a.project(Domain::Notes, "n", 3)?;
+    assert_eq!(merged, b.project(Domain::Notes, "n", 3)?);
+    assert_eq!(merged["body"], "**hi** 🌱 \u{fffc} end\n\u{fffc}");
+    assert_eq!(
+        merged["embeds"],
+        json!([{"offset": 10, "id": "att-1"}, {"offset": 16, "id": "att-2"}])
+    );
+    assert_eq!(merged["attachments"]["att-1"]["name"], "renamed.png");
+    assert_eq!(merged["attachments"]["att-2"], att_b);
+
+    // Removing the inline embed leaves att-1 intact in attachments.
+    row = merged.clone();
+    row["body"] = json!("**hi** 🌱  end\n\u{fffc}");
+    row["embeds"] = json!([{"offset": 15, "id": "att-2"}]);
+    a.edit(Domain::Notes, &row, 1)?;
+    let after = a.project(Domain::Notes, "n", 4)?;
+    assert_eq!(after["embeds"], json!([{"offset": 15, "id": "att-2"}]));
+    assert!(after["attachments"].get("att-1").is_some());
+    assert!(after["attachments"].get("att-2").is_some());
+    Ok(())
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn markdown_snapshot_roundtrip(title in "[a-z한글🌱]{1,30}", done in any::<bool>()) {
+            let check=if done {"x"} else {" "};
+            let body=format!("## {title}\n- [{check}] **{title}**\n[링크](haru-notes://note/a)");
+            let change=Document::restore(None).unwrap().edit(Domain::Notes,&json!({"id":"a","body":body}),1).unwrap();
+            let doc=Document::restore(Some(&change.snapshot)).unwrap();
+            let row=doc.project(Domain::Notes,"a",1).unwrap();
+            prop_assert_eq!(row["body"].as_str(),Some(body.as_str()));
+        }
+    }
 }

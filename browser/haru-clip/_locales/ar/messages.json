@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "مقتطفات Haru"
+  },
+  "description": {
+    "message": "احفظ النص أو المقال مع المصدر بتنسيق Markdown لاستخدامه في Haru."
+  },
+  "title": {
+    "message": "العنوان"
+  },
+  "text": {
+    "message": "النص المحدد أو المقال"
+  },
+  "source": {
+    "message": "رابط المصدر"
+  },
+  "task": {
+    "message": "مراجعة في Haru Tasks"
+  },
+  "save": {
+    "message": "حفظ بتنسيق Markdown"
+  },
+  "instructions": {
+    "message": "استورد الملف في Haru عبر ⁦Capture and export → Choose files⁩."
+  },
+  "selectText": {
+    "message": "حدد نصًا ثم أعد فتح الإضافة."
+  },
+  "unavailable": {
+    "message": "لا يمكن حفظ هذه الصفحة. جرّب مقالة على الويب."
+  },
+  "invalidURL": {
+    "message": "أدخل رابط HTTP أو HTTPS بدون بيانات اعتماد."
+  },
+  "tooLarge": {
+    "message": "حدد نصًا حجمه أقل من 32 MiB."
+  },
+  "missingTitle": {
+    "message": "أدخل عنوانًا."
+  },
+  "tooLong": {
+    "message": "قلّل النص المحدد أو احفظه بتنسيق Markdown."
+  }
+}

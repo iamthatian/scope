@@ -7,47 +7,56 @@ pub fn prefix(line: &str) -> Option<&str> {
         .then(|| &line[..marker.len() + 1])
 }
 
-#[derive(Default)]
-pub struct Fence(Option<(char, usize)>);
-impl Fence {
-    pub fn code(&mut self, line: &str) -> bool {
-        let trimmed = line.trim_start();
-        if let Some((symbol, count)) = self.0 {
-            if trimmed.starts_with(symbol)
-                && trimmed.trim_end().len() >= count
-                && trimmed.trim_end().chars().all(|c| c == symbol)
-            {
-                self.0 = None;
-            }
-            return true;
+pub struct Heading {
+    pub title: String,
+    pub level: usize,
+    pub offset: usize,
+}
+
+// Haru stores ATX markers at the start of a paragraph. Other CommonMark
+// headings (e.g. setext, quoted) are not fold boundaries in the editor.
+pub fn headings(body: &str) -> Vec<Heading> {
+    let mut headings = Vec::new();
+    let (mut cursor, mut offset) = (0, 0);
+    for (event, range) in crate::markdown::events(body) {
+        let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Heading {
+            id, classes, attrs, ..
+        }) = event
+        else {
+            continue;
+        };
+        if range.start > 0 && body.as_bytes()[range.start - 1] != b'\n' {
+            continue;
         }
-        if let Some(symbol @ ('`' | '~')) = trimmed.chars().next() {
-            let count = trimmed.chars().take_while(|c| *c == symbol).count();
-            if count >= 3 {
-                self.0 = Some((symbol, count));
-                return true;
+        let line = body[range.clone()].lines().next().unwrap_or_default();
+        if let Some(marker) = prefix(line).filter(|s| s.starts_with('#')) {
+            let mut title = line[marker.len()..].trim();
+            if id.is_some() || !classes.is_empty() || !attrs.is_empty() {
+                if let Some((label, _)) = title.rsplit_once('{') {
+                    title = label.trim_end();
+                }
+            }
+            if !title.is_empty() {
+                offset += haru_text::utf16_len(&body[cursor..range.start]);
+                cursor = range.start;
+                headings.push(Heading {
+                    title: title.into(),
+                    level: marker.len() - 1,
+                    offset,
+                });
             }
         }
-        false
     }
+    headings
 }
 
 pub fn outline(body: &str) -> Value {
-    let mut headings = Vec::new();
-    let mut offset = 0;
-    let mut fence = Fence::default();
-    for line in body.split('\n') {
-        if !fence.code(line) {
-            if let Some(marker) = prefix(line).filter(|s| s.starts_with('#')) {
-                let title = line[marker.len()..].trim();
-                if !title.is_empty() {
-                    headings.push(json!({"title":title,"level":marker.len()-1,"offset":offset}));
-                }
-            }
-        }
-        offset += line.encode_utf16().count() + 1;
-    }
-    Value::Array(headings)
+    Value::Array(
+        headings(body)
+            .into_iter()
+            .map(|h| json!({"title":h.title,"level":h.level,"offset":h.offset}))
+            .collect(),
+    )
 }
 #[test]
 fn utf16_offsets_and_fences() {
@@ -55,58 +64,41 @@ fn utf16_offsets_and_fences() {
     assert_eq!(result, json!([{"title":"제목","level":2,"offset":4}]));
 }
 
-pub fn link(target: &str) -> bool {
-    !target.contains(['(', ')', '<', '>', '"'])
-        && !target.contains(char::is_whitespace)
-        && !target.contains(char::is_control)
-        && [
-            "https://",
-            "http://",
-            "mailto:",
-            "haru-notes://note/",
-            "haru-tasks://task/",
-            "haru-journal://entry/",
-            "haru-file:",
-        ]
-        .iter()
-        .any(|prefix| target.strip_prefix(prefix).is_some_and(|s| !s.is_empty()))
-}
+pub use haru_api::links::editable as link;
 
 /// Count user-visible text, excluding list prefixes and link destinations.
 pub fn statistics(body: &str) -> Value {
+    use pulldown_cmark::{Event, TagEnd};
     use unicode_segmentation::UnicodeSegmentation;
-    let mut words = 0;
-    let mut graphemes = 0;
-    let mut fence = Fence::default();
-    for line in body.split('\n') {
-        let code = fence.code(line);
-        let mut content = line;
-        if !code {
-            if let Some(marker) = prefix(line) {
-                content = &line[marker.len()..]
-            } else if let Some((_, n)) = crate::lists::Block::parse(line) {
-                content = &line[n..]
-            }
+    let mut visible = String::new();
+    for (event, _) in crate::markdown::events(body) {
+        match event {
+            Event::InlineMath(s)
+            | Event::DisplayMath(s)
+            | Event::Text(s)
+            | Event::Code(s)
+            | Event::Html(s)
+            | Event::InlineHtml(s) => visible.push_str(&s),
+            Event::End(
+                TagEnd::TableCell
+                | TagEnd::DefinitionListTitle
+                | TagEnd::DefinitionListDefinition
+                | TagEnd::Paragraph
+                | TagEnd::Item
+                | TagEnd::Heading(_)
+                | TagEnd::CodeBlock,
+            )
+            | Event::HardBreak
+            | Event::SoftBreak => visible.push(' '),
+            _ => {}
         }
-        let mut visible = String::new();
-        if !code {
-            while let Some((label, tail)) = content.split_once("](") {
-                let Some((target, end)) = tail.split_once(')') else {
-                    break;
-                };
-                if !link(target) {
-                    break;
-                }
-                visible.push_str(label);
-                visible.push(' ');
-                content = end;
-            }
-        }
-        visible.push_str(content);
-        words += visible.unicode_words().count();
-        graphemes += line.graphemes(true).count();
     }
-    json!({"words":words,"characters":graphemes+body.matches('\n').count()})
+    let characters = body
+        .split('\n')
+        .map(|line| line.graphemes(true).count())
+        .sum::<usize>()
+        + body.matches('\n').count();
+    json!({"words":visible.unicode_words().count(),"characters":characters})
 }
 #[test]
 fn statistics_excludes_markup() {
@@ -160,7 +152,7 @@ pub fn occurrence(body: &str, query: &str, cursor: usize, backward: bool) -> Val
         } else {
             normalize(g).len()
         };
-        let end = offset + g.encode_utf16().count();
+        let end = offset + haru_text::utf16_len(g);
         while let Some(&(pos, _)) = hits.peek() {
             if pos >= byte {
                 break;
@@ -193,32 +185,27 @@ pub fn occurrence(body: &str, query: &str, cursor: usize, backward: bool) -> Val
 pub fn sections(body: &str) -> Value {
     let mut rows: Vec<Value> = vec![];
     let mut stack: Vec<(usize, usize)> = vec![];
-    let mut fence = Fence::default();
+    let mut headings = headings(body).into_iter().peekable();
     let mut content = String::new();
     let mut offset = 0;
     for line in body.split_inclusive('\n') {
-        let code = fence.code(line);
-        if let Some(marker) = prefix(line).filter(|s| s.starts_with('#') && !code) {
-            let title = line[marker.len()..].trim();
-            if !title.is_empty() {
-                if let Some(last) = rows.last_mut() {
-                    last["body"] = json!(content);
-                } else if !content.is_empty() {
-                    rows.push(json!({"title":"","level":0,"offset":0,"body":content,"parents":[]}));
-                }
-                content.clear();
-                let level = marker.len() - 1;
-                while stack.last().is_some_and(|(l, _)| *l >= level) {
-                    stack.pop();
-                }
-                rows.push(json!({"title":title,"level":level,"offset":offset,"parents":stack.iter().map(|(_,p)|p).collect::<Vec<_>>()}));
-                stack.push((level, offset));
-                offset += line.encode_utf16().count();
-                continue;
+        if let Some(Heading { title, level, .. }) = headings.next_if(|h| h.offset == offset) {
+            if let Some(last) = rows.last_mut() {
+                last["body"] = json!(content);
+            } else if !content.is_empty() {
+                rows.push(json!({"title":"","level":0,"offset":0,"body":content,"parents":[]}));
             }
+            content.clear();
+            while stack.last().is_some_and(|(l, _)| *l >= level) {
+                stack.pop();
+            }
+            rows.push(json!({"title":title,"level":level,"offset":offset,"parents":stack.iter().map(|(_,p)|p).collect::<Vec<_>>()}));
+            stack.push((level, offset));
+            offset += haru_text::utf16_len(line);
+            continue;
         }
         content.push_str(line);
-        offset += line.encode_utf16().count();
+        offset += haru_text::utf16_len(line);
     }
     if let Some(last) = rows.last_mut() {
         last["body"] = json!(content);
@@ -227,14 +214,14 @@ pub fn sections(body: &str) -> Value {
     }
     for row in &mut rows {
         let mut parts = vec![];
-        let mut fence = Fence::default();
+        let mut fence = crate::markdown::fences(row["body"].as_str().unwrap_or_default());
         let mut plain = String::new();
         for line in row["body"]
             .as_str()
             .unwrap_or_default()
             .split_inclusive('\n')
         {
-            if !fence.code(line) {
+            if !fence.next().unwrap_or(false) {
                 if let Some(math) = line
                     .trim()
                     .strip_prefix("$$")
@@ -248,11 +235,20 @@ pub fn sections(body: &str) -> Value {
                     parts.push(json!({"math":math}));
                     continue;
                 }
-                if let Some((_, id)) = line
-                    .trim()
-                    .strip_prefix("![")
-                    .and_then(|s| s.strip_suffix(')'))
-                    .and_then(|s| s.split_once("](haru-notes://note/"))
+                let trimmed = line.trim();
+                let embed = trimmed
+                    .starts_with("![")
+                    .then(|| {
+                        crate::markdown::links(trimmed).find(|link| {
+                            link.image
+                                && link.range == (0..trimmed.len())
+                                && link.inline_prefix(trimmed).is_some()
+                        })
+                    })
+                    .flatten();
+                if let Some((crate::Domain::Notes, id)) = embed
+                    .as_ref()
+                    .and_then(|link| haru_api::links::entity(&link.target))
                 {
                     if !plain.is_empty() {
                         parts.push(json!({"text":plain}));
@@ -267,6 +263,7 @@ pub fn sections(body: &str) -> Value {
         if !plain.is_empty() {
             parts.push(json!({"text":plain}));
         }
+        drop(fence);
         row["parts"] = Value::Array(parts);
     }
     Value::Array(rows)
@@ -307,7 +304,7 @@ pub fn fold(body: &str, caret: usize) -> Value {
         .iter()
         .find(|x| x["level"].as_u64() <= level)
         .map(|x| x["offset"].as_u64().unwrap() as usize)
-        .unwrap_or_else(|| body.encode_utf16().count());
+        .unwrap_or_else(|| haru_text::utf16_len(body));
     let Some(start) = body
         .encode_utf16()
         .enumerate()

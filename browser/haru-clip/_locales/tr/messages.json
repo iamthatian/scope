@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "Haru için web kırpıcı"
+  },
+  "description": {
+    "message": "Metni veya makaleyi kaynağıyla birlikte Haru için Markdown olarak kaydedin."
+  },
+  "title": {
+    "message": "Başlık"
+  },
+  "text": {
+    "message": "Seçili metin veya makale"
+  },
+  "source": {
+    "message": "Kaynak URL’si"
+  },
+  "task": {
+    "message": "Haru Tasks’ta incele"
+  },
+  "save": {
+    "message": "Markdown kaydet"
+  },
+  "instructions": {
+    "message": "Dosyayı Haru’da Capture and export → Choose files ile içe aktarın."
+  },
+  "selectText": {
+    "message": "Metni seçip uzantıyı yeniden açın."
+  },
+  "unavailable": {
+    "message": "Bu sayfa kaydedilemiyor. Bir web makalesi deneyin."
+  },
+  "invalidURL": {
+    "message": "Kimlik bilgisi içermeyen bir HTTP veya HTTPS URL’si girin."
+  },
+  "tooLarge": {
+    "message": "32 MiB’den az metin seçin."
+  },
+  "missingTitle": {
+    "message": "Başlık girin."
+  },
+  "tooLong": {
+    "message": "Seçimi kısaltın veya Markdown olarak kaydedin."
+  }
+}

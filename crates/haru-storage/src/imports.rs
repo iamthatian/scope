@@ -1,38 +1,83 @@
 //! Text migrations produce the same inputs as interactive capture. Never resolve
 //! external XML entities or follow links outside a user-selected folder.
 use chrono::{DateTime, NaiveDateTime};
-use haru_model::{Domain, Result, field};
-use serde_json::{Value, json};
+use haru_model::{field, Domain, Result};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 fn id() -> String {
     Uuid::new_v4().to_string().to_uppercase()
 }
 
+// Backups can contain both spellings in one entry. Preserve the vendor
+// precedence instead of rejecting such entries as duplicate Serde aliases.
+#[derive(serde::Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct JournalEntry<'a> {
+    creation_date: Option<&'a str>,
+    date: Option<&'a str>,
+    #[serde(rename = "Date")]
+    alt_date: Option<&'a str>,
+    timestamp: Option<&'a str>,
+    #[serde(rename = "DateTime")]
+    date_time: Option<&'a str>,
+    title: Option<&'a str>,
+    #[serde(rename = "Title")]
+    alt_title: Option<&'a str>,
+    heading: Option<&'a str>,
+    text: Option<&'a str>,
+    #[serde(rename = "Text")]
+    alt_text: Option<&'a str>,
+    content: Option<&'a str>,
+    #[serde(rename = "Content")]
+    alt_content: Option<&'a str>,
+    body: Option<&'a str>,
+    html: Option<&'a str>,
+    starred: Option<bool>,
+    favorite: Option<bool>,
+}
+
 fn journal(text: &str, rows: &mut Vec<Value>) -> Result<()> {
-    let data: Value = serde_json::from_str(text)?;
+    let data: Value = haru_api::decode_json(text)?;
     let entries = data
         .as_array()
         .or_else(|| data["entries"].as_array())
         .or_else(|| data["Entries"].as_array())
         .ok_or("Expected a journal entries array")?;
-    for entry in entries {
-        let get = |names: &[&str]| names.iter().find_map(|key| entry[*key].as_str());
-        let date = get(&["creationDate", "date", "Date", "timestamp", "DateTime"])
-            .ok_or("Missing entry date")?;
+    for (index, entry) in entries.iter().enumerate() {
+        let item: JournalEntry = serde_path_to_error::deserialize(entry)
+            .map_err(|err| format!("entries[{index}].{err}"))?;
+        let date = item
+            .creation_date
+            .or(item.date)
+            .or(item.alt_date)
+            .or(item.timestamp)
+            .or(item.date_time)
+            .ok_or_else(|| format!("entries[{index}]: Missing entry date"))?;
         let seconds = DateTime::parse_from_rfc3339(date)
             .map(|dt| dt.timestamp_millis())
             .or_else(|_| {
                 NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%S%.f")
                     .map(|dt| dt.and_utc().timestamp_millis())
             })
-            .map_err(|_| "Expected an ISO journal date")?;
-        let title = get(&["title", "Title", "heading"]).unwrap_or_default();
-        let body = get(&["text", "Text", "content", "Content", "body"]).unwrap_or_default();
-        let diarium = entry["html"].as_str();
+            .map_err(|_| format!("entries[{index}].date: Expected an ISO journal date"))?;
+        let title = item
+            .title
+            .or(item.alt_title)
+            .or(item.heading)
+            .unwrap_or_default();
+        let body = item
+            .text
+            .or(item.alt_text)
+            .or(item.content)
+            .or(item.alt_content)
+            .or(item.body)
+            .unwrap_or_default();
+        let diarium = item.html;
         let html_text;
         let body = if let Some(html) = diarium {
-            html_text = html2text::from_read(html.as_bytes(), 10000)?;
+            html_text =
+                html2text::from_read(html.as_bytes(), 10000).map_err(haru_model::Error::import)?;
             html_text.as_str()
         } else {
             body
@@ -74,9 +119,20 @@ fn journal(text: &str, rows: &mut Vec<Value>) -> Result<()> {
         } else {
             None
         };
-        rows.push(json!({"id":id(),"title":"","body":body,"journalEntry":true,"diarium":folder,"resources":resources,"importTags":entry.get("tags").or_else(||entry.get("Tags")),"importPlace":entry["location"]["placeName"].as_str().or_else(||entry["Location"]["Name"].as_str()),"date": seconds as f64/1000.0-978307200.0,"favorite":entry["starred"]==true || entry["favorite"]==true}));
+        rows.push(json!({"id":id(),"title":"","body":body,"journalEntry":true,"diarium":folder,"resources":resources,"importTags":entry.get("tags").or_else(||entry.get("Tags")),"importPlace":entry["location"]["placeName"].as_str().or_else(||entry["Location"]["Name"].as_str()),"date": seconds as f64/1000.0-haru_calendar::APPLE_EPOCH as f64,"favorite":item.starred==Some(true) || item.favorite==Some(true)}));
     }
     Ok(())
+}
+
+#[test]
+fn vendor_fields() {
+    let mut rows = Vec::new();
+    journal(r#"[{"creationDate":"2001-01-01T00:00:00Z","Date":"invalid","title":"first","Title":"other","Text":"body"}]"#,&mut rows).unwrap();
+    assert_eq!(rows[0]["body"], "# first\n\nbody");
+    assert!(journal(r#"[{"text":123}]"#, &mut rows)
+        .unwrap_err()
+        .to_string()
+        .contains("entries[0].text"));
 }
 
 fn evernote(text: &str, rows: &mut Vec<Value>, files: &mut Value) -> Result<()> {
@@ -87,7 +143,8 @@ fn evernote(text: &str, rows: &mut Vec<Value>, files: &mut Value) -> Result<()> 
             nodes_limit: 150_000,
             ..Default::default()
         },
-    )?;
+    )
+    .map_err(haru_model::Error::import)?;
     let root = doc.root_element();
     if !root.has_tag_name("en-export") {
         return Err("Expected Evernote ENEX".into());
@@ -120,32 +177,16 @@ fn evernote(text: &str, rows: &mut Vec<Value>, files: &mut Value) -> Result<()> 
                 .children()
                 .find(|n| n.has_tag_name("mime"))
                 .and_then(|n| n.text());
-            let fallback = match mime {
-                Some("image/jpeg") => "Attachment.jpg",
-                Some("image/png") => "Attachment.png",
-                Some("application/pdf") => "Attachment.pdf",
-                Some("audio/mpeg") => "Attachment.mp3",
-                Some("video/mp4") => "Attachment.mp4",
-                _ => "Attachment",
-            };
+            let fallback = mime.and_then(crate::import_media::fallback);
             let name = resource
                 .descendants()
                 .find(|n| n.has_tag_name("file-name"))
                 .and_then(|n| n.text())
-                .unwrap_or(fallback);
-            let safe: String = name
-                .chars()
-                .filter(|c| c.is_alphanumeric() || " ._-".contains(*c))
-                .take(100)
-                .collect();
-            let label = safe.trim().trim_start_matches('.');
-            let label = if label.is_empty() {
-                "Attachment"
-            } else {
-                label
-            };
+                .or(fallback.as_deref())
+                .unwrap_or("Attachment");
+            let label = crate::import_media::safe(name);
             let digest = format!("{:x}", md5::compute(&bytes));
-            let link = format!("[{label}](haru-file:{key})");
+            let link = haru_model::markdown::attachment(&label, &key);
             if let Some((existing, _)) = attachments.insert(digest, (key.clone(), link)) {
                 if existing != key {
                     return Err("Conflicting ENEX resources".into());
@@ -180,8 +221,15 @@ fn evernote(text: &str, rows: &mut Vec<Value>, files: &mut Value) -> Result<()> 
             };
             let label = value("title").trim();
             if !label.is_empty() {
-                let mark = if value("taskStatus") == "completed" { 'x' } else { ' ' };
-                body.push_str(&format!("\n- [{mark}] {}", label.replace(['\r', '\n'], " ")));
+                let mark = if value("taskStatus") == "completed" {
+                    'x'
+                } else {
+                    ' '
+                };
+                body.push_str(&format!(
+                    "\n- [{mark}] {}",
+                    label.replace(['\r', '\n'], " ")
+                ));
             }
         }
         let source = child("note-attributes")
@@ -210,15 +258,20 @@ pub fn expand(domain: Domain, sources: Vec<Value>, files: &mut Value) -> Result<
         if start == rows.len() {
             return Err("No entries found in export".into());
         }
-        if rows.len() > 5000 {
+        if rows.len() > haru_text::MAX_IMPORT_ITEMS {
             return Err("Import up to 5000 items at once".into());
         }
     }
     Ok(rows)
 }
 
+pub(crate) fn sources(text: &str) -> Result<Vec<Value>> {
+    let sources: Vec<serde_json::Map<String, Value>> = haru_api::decode_json(text)?;
+    Ok(sources.into_iter().map(Value::Object).collect())
+}
+
 pub fn plan(domain: Domain, v: &Value) -> Result<Value> {
-    let sources = serde_json::from_str(field(v, "data")?)?;
+    let sources = sources(field(v, "data")?)?;
     let mut rows = expand(domain, sources, &mut Value::Null)?;
     Ok(json!({"names":crate::import_media::apply(domain,&mut rows,v,&mut Value::Null,true)?}))
 }
@@ -237,26 +290,25 @@ mod tests {
         assert_eq!(rows[1]["resources"], json!([{}]));
         assert_ne!(rows[0]["id"], rows[1]["id"]);
         assert!(expand(Domain::Notes, vec![source], &mut Value::Null).is_err());
-        assert!(
-            expand(
-                Domain::Journal,
-                vec![json!({"format":"journalJSON","body":"[{}]"})],
-                &mut Value::Null
-            )
-            .is_err()
-        );
+        assert!(expand(
+            Domain::Journal,
+            vec![json!({"format":"journalJSON","body":"[{}]"})],
+            &mut Value::Null
+        )
+        .is_err());
     }
     #[test]
     fn preserve_title_only_notes_and_empty_dated_entries() {
-        let batch = |format: &str, body: &str| {
-            json!({"now": 42, "data": json!([{"format":format,"body":body}]).to_string()})
-        };
+        let batch = |format: &str, body: &str| json!({"now": 42, "data": json!([{"format":format,"body":body}]).to_string()});
         let notes = batch("enex", "<en-export><note><title>Empty</title><content><![CDATA[<en-note><div/></en-note>]]></content></note><note><title>Next</title><content><![CDATA[<en-note>Body</en-note>]]></content></note></en-export>");
         let (rows, _) = crate::portable::capture(Domain::Notes, None, &notes).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["title"], "Empty");
         assert_eq!(rows[1]["body"].as_str().unwrap().trim(), "Body");
-        let journal = batch("journalJSON", r#"{"entries":[{"creationDate":"2001-01-01T00:00:00Z","starred":true}]}"#);
+        let journal = batch(
+            "journalJSON",
+            r#"{"entries":[{"creationDate":"2001-01-01T00:00:00Z","starred":true}]}"#,
+        );
         let (rows, _) = crate::portable::capture(Domain::Journal, None, &journal).unwrap();
         assert_eq!(rows[0]["date"], 0.0);
         assert_eq!(rows[0]["favorite"], true);

@@ -2,8 +2,11 @@
 set -eu
 cd "${0:A:h:h}"
 export PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
-# Match the host deployment target even when invoked by the phone build.
-export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-26.0}"
+# Xcode can supply the SDK version when building an aggregate target. Read
+# the app minimum for every producer of the shared host archive.
+MACOSX_DEPLOYMENT_TARGET=$(awk '$1 == "MACOSX_DEPLOYMENT_TARGET" {print $3; exit}' apple/Config/Haru.xcconfig)
+: "${MACOSX_DEPLOYMENT_TARGET:?Missing Haru macOS deployment target}"
+export MACOSX_DEPLOYMENT_TARGET
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 cargo build -p haru-ffi --locked --offline --release --lib
 cargo build -p haru-ffi --locked --offline --features bindgen --bin haru-bindgen

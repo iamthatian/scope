@@ -1,0 +1,9571 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "" : {
+
+    },
+    "–" : {
+
+    },
+    "—" : {
+
+    },
+    ":" : {
+
+    },
+    "·" : {
+
+    },
+    "· %lldm" : {
+
+    },
+    "· Select multiple" : {
+
+    },
+    "“%@”" : {
+
+    },
+    "%@" : {
+
+    },
+    "%@ · %lldm" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ · %2$lldm"
+          }
+        }
+      }
+    },
+    "%@ active" : {
+
+    },
+    "%@ insights" : {
+
+    },
+    "%@ min" : {
+
+    },
+    "%@ per day" : {
+
+    },
+    "%@ per week" : {
+
+    },
+    "%@ this week" : {
+
+    },
+    "%@, %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@, %2$@"
+          }
+        }
+      }
+    },
+    "%lld" : {
+
+    },
+    "%lld / %lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld / %2$lld"
+          }
+        }
+      }
+    },
+    "%lld / %lld pts" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld / %2$lld pts"
+          }
+        }
+      }
+    },
+    "%lld %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld %2$@"
+          }
+        }
+      }
+    },
+    "%lld × %lld px" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld × %2$lld px"
+          }
+        }
+      }
+    },
+    "%lld attachments" : {
+
+    },
+    "%lld characters" : {
+
+    },
+    "%lld check-ins" : {
+
+    },
+    "%lld day streak · %lld days total" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld day streak · %2$lld days total"
+          }
+        }
+      }
+    },
+    "%lld days ago" : {
+
+    },
+    "%lld entries" : {
+      "comment" : "Count of entries visible in the current view.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld تدوينات"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld تدوينةً"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "تدوينة واحدة"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld تدوينة"
+                }
+              },
+              "two" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "تدوينتان"
+                }
+              },
+              "zero" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "لا تدوينات"
+                }
+              }
+            }
+          }
+        },
+        "de" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld Eintrag"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld Einträge"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld entry"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld entries"
+                }
+              }
+            }
+          }
+        },
+        "es" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld entradas"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld entrada"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld entradas"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld entrées"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld entrée"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld entrées"
+                }
+              }
+            }
+          }
+        },
+        "hi" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld प्रविष्टि"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld प्रविष्टियाँ"
+                }
+              }
+            }
+          }
+        },
+        "id" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld entri"
+                }
+              }
+            }
+          }
+        },
+        "it" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld voci"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld voce"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld voci"
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "日記%lld件"
+                }
+              }
+            }
+          }
+        },
+        "ko" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "일기 %lld편"
+                }
+              }
+            }
+          }
+        },
+        "nl" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld dagboekfragment"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld dagboekfragmenten"
+                }
+              }
+            }
+          }
+        },
+        "pt-BR" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld registros"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld registro"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld registros"
+                }
+              }
+            }
+          }
+        },
+        "pt-PT" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld entradas"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld entrada"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld entradas"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld записи"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld записей"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld запись"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld записи"
+                }
+              }
+            }
+          }
+        },
+        "th" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "บันทึก %lld รายการ"
+                }
+              }
+            }
+          }
+        },
+        "tr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld günlük kaydı"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld günlük kaydı"
+                }
+              }
+            }
+          }
+        },
+        "vi" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld mục nhật ký"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld 篇日记"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hant" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld 篇日記"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld entries nearby" : {
+
+    },
+    "%lld items" : {
+
+    },
+    "%lld matches" : {
+
+    },
+    "%lld min" : {
+
+    },
+    "%lld min × 4" : {
+
+    },
+    "%lld min before" : {
+
+    },
+    "%lld minutes" : {
+
+    },
+    "%lld more messages" : {
+
+    },
+    "%lld notes" : {
+      "comment" : "Count of notes visible in the current view.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld ملاحظات"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld ملاحظةً"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ملاحظة واحدة"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld ملاحظة"
+                }
+              },
+              "two" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ملاحظتان"
+                }
+              },
+              "zero" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "لا ملاحظات"
+                }
+              }
+            }
+          }
+        },
+        "de" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld Notiz"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld Notizen"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld note"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld notes"
+                }
+              }
+            }
+          }
+        },
+        "es" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld notas"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld nota"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld notas"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld notes"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld note"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld notes"
+                }
+              }
+            }
+          }
+        },
+        "hi" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld नोट"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld नोट"
+                }
+              }
+            }
+          }
+        },
+        "id" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld catatan"
+                }
+              }
+            }
+          }
+        },
+        "it" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld note"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld nota"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld note"
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "メモ%lld件"
+                }
+              }
+            }
+          }
+        },
+        "ko" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "메모 %lld개"
+                }
+              }
+            }
+          }
+        },
+        "nl" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld notitie"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld notities"
+                }
+              }
+            }
+          }
+        },
+        "pt-BR" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld notas"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld nota"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld notas"
+                }
+              }
+            }
+          }
+        },
+        "pt-PT" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld notas"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld nota"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld notas"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld заметки"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld заметок"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld заметка"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld заметки"
+                }
+              }
+            }
+          }
+        },
+        "th" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld โน้ต"
+                }
+              }
+            }
+          }
+        },
+        "tr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld not"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld not"
+                }
+              }
+            }
+          }
+        },
+        "vi" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld ghi chú"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld 篇笔记"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hant" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld 則筆記"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld of %lld direct subtasks complete" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld of %2$lld direct subtasks complete"
+          }
+        }
+      }
+    },
+    "%lld of %lld direct subtasks complete. Toggle subtasks" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld of %2$lld direct subtasks complete. Toggle subtasks"
+          }
+        }
+      }
+    },
+    "%lld of %lld done" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld of %2$lld done"
+          }
+        }
+      }
+    },
+    "%lld of %lld subtasks complete" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld of %2$lld subtasks complete"
+          }
+        }
+      }
+    },
+    "%lld of %lld subtasks complete. Toggle subtasks" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld of %2$lld subtasks complete. Toggle subtasks"
+          }
+        }
+      }
+    },
+    "%lld of seven days" : {
+
+    },
+    "%lld open" : {
+
+    },
+    "%lld percent" : {
+
+    },
+    "%lld pinned entries" : {
+
+    },
+    "%lld points" : {
+
+    },
+    "%lld pt" : {
+
+    },
+    "%lld scheduled" : {
+
+    },
+    "%lld selected" : {
+
+    },
+    "%lld subtasks are unfinished." : {
+
+    },
+    "%lld subtasks belong to this task." : {
+
+    },
+    "%lld tasks" : {
+      "comment" : "Count of tasks visible in the current view.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld مهام"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld مهمةً"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "مهمة واحدة"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld مهمة"
+                }
+              },
+              "two" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "مهمتان"
+                }
+              },
+              "zero" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "لا مهام"
+                }
+              }
+            }
+          }
+        },
+        "de" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld Aufgabe"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld Aufgaben"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld task"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tasks"
+                }
+              }
+            }
+          }
+        },
+        "es" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tareas"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tarea"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tareas"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tâches"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tâche"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tâches"
+                }
+              }
+            }
+          }
+        },
+        "hi" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld कार्य"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld कार्य"
+                }
+              }
+            }
+          }
+        },
+        "id" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tugas"
+                }
+              }
+            }
+          }
+        },
+        "it" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld attività"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld attività"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld attività"
+                }
+              }
+            }
+          }
+        },
+        "ja" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "タスク%lld件"
+                }
+              }
+            }
+          }
+        },
+        "ko" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "할 일 %lld개"
+                }
+              }
+            }
+          }
+        },
+        "nl" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld taak"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld taken"
+                }
+              }
+            }
+          }
+        },
+        "pt-BR" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tarefas"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tarefa"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tarefas"
+                }
+              }
+            }
+          }
+        },
+        "pt-PT" : {
+          "variations" : {
+            "plural" : {
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tarefas"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tarefa"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tarefas"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld задачи"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld задач"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld задача"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld задачи"
+                }
+              }
+            }
+          }
+        },
+        "th" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld งาน"
+                }
+              }
+            }
+          }
+        },
+        "tr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld görev"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld görev"
+                }
+              }
+            }
+          }
+        },
+        "vi" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld công việc"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld 个任务"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hant" : {
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld 個任務"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld tasks · %lld notes or empty rows skipped" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld tasks · %2$lld notes or empty rows skipped"
+          }
+        }
+      }
+    },
+    "%lld tasks · %lld other items · %lld links" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld tasks · %2$lld other items · %3$lld links"
+          }
+        }
+      }
+    },
+    "%lld tasks selected" : {
+
+    },
+    "%lld visible stages" : {
+
+    },
+    "%lld words" : {
+
+    },
+    "%lld, %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld, %2$@"
+          }
+        }
+      }
+    },
+    "%lld/%lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld/%2$lld"
+          }
+        }
+      }
+    },
+    "%lld%%" : {
+
+    },
+    "%lldd" : {
+
+    },
+    "%lldh %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lldh %2$@"
+          }
+        }
+      }
+    },
+    "%lldm" : {
+
+    },
+    "%lldpt" : {
+
+    },
+    "↑ ↓ Navigate · ↵ Insert · Esc Close" : {
+
+    },
+    "+%lld" : {
+
+    },
+    "+%lld more" : {
+
+    },
+    "+%lld queued" : {
+
+    },
+    "+5" : {
+
+    },
+    "− Selected version    + Current version" : {
+
+    },
+    "−5" : {
+
+    },
+    "00:00" : {
+
+    },
+    "1 attachment" : {
+
+    },
+    "1 day before" : {
+
+    },
+    "1 entry" : {
+
+    },
+    "1 item" : {
+
+    },
+    "1 more message" : {
+
+    },
+    "1 note" : {
+
+    },
+    "1 pinned entry" : {
+
+    },
+    "1 subtask belongs to this task." : {
+
+    },
+    "1 subtask is unfinished." : {
+
+    },
+    "1 word" : {
+
+    },
+    "2 days before" : {
+
+    },
+    "A habit changed since the widget refreshed. Review its check-in in Tasks." : {
+
+    },
+    "A task changed during the drag. Please try again." : {
+
+    },
+    "Account and sync details" : {
+
+    },
+    "Actions" : {
+
+    },
+    "Actions for %@" : {
+
+    },
+    "Active only" : {
+
+    },
+    "Activities" : {
+
+    },
+    "Activity" : {
+
+    },
+    "Actual size (100%)" : {
+
+    },
+    "Add" : {
+
+    },
+    "Add \"%@\"" : {
+
+    },
+    "Add %@" : {
+
+    },
+    "Add %lld to %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Add %1$lld to %2$@"
+          }
+        }
+      }
+    },
+    "Add a card, pin another note, or switch to Draw to sketch freely." : {
+
+    },
+    "Add a journal entry" : {
+
+    },
+    "Add a location to any entry using the Location dropdown. Haru never tracks your location in the background." : {
+
+    },
+    "Add a moment today" : {
+
+    },
+    "Add action" : {
+
+    },
+    "Add card" : {
+
+    },
+    "Add column" : {
+
+    },
+    "Add connection" : {
+
+    },
+    "Add connection…" : {
+
+    },
+    "Add custom condition" : {
+
+    },
+    "Add dependency…" : {
+
+    },
+    "Add description" : {
+
+    },
+    "Add details…" : {
+
+    },
+    "Add document" : {
+
+    },
+    "Add encrypted text" : {
+
+    },
+    "Add event" : {
+
+    },
+    "Add label" : {
+
+    },
+    "Add Markdown headings (#, ##, ###) to build a document outline." : {
+
+    },
+    "Add or remove labels" : {
+
+    },
+    "Add private text" : {
+
+    },
+    "Add property" : {
+
+    },
+    "Add pull request…" : {
+
+    },
+    "Add routine step" : {
+
+    },
+    "Add row" : {
+
+    },
+    "Add rule" : {
+
+    },
+    "Add stage" : {
+
+    },
+    "Add step" : {
+
+    },
+    "Add subtask" : {
+
+    },
+    "Add subtask…" : {
+
+    },
+    "Add sync key from another device" : {
+
+    },
+    "Add task" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "إضافة مهمة"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufgabe hinzufügen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add task"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Añadir tarea"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ajouter une tâche"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कार्य जोड़ें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tambah tugas"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aggiungi attività"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "タスクを追加"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "할 일 추가"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Voeg taak toe"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adicionar tarefa"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adicionar tarefa"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить задачу"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "เพิ่มงาน"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Görev ekle"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Thêm công việc"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加任务"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加入任務"
+          }
+        }
+      }
+    },
+    "Add Task" : {
+
+    },
+    "Add task on %@" : {
+
+    },
+    "Add task on this day" : {
+
+    },
+    "Add text card" : {
+
+    },
+    "Add time" : {
+
+    },
+    "Add title" : {
+
+    },
+    "Add to Inbox" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "إضافة إلى الوارد"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zum Eingang hinzufügen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add to Inbox"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Añadir a la bandeja de entrada"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ajouter à la boîte de réception"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "इनबॉक्स में जोड़ें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tambahkan ke kotak masuk"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aggiungi a In arrivo"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "受信トレイに追加"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "받은 편지함에 추가"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Voeg toe aan Postvak IN"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adicionar à caixa de entrada"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adicionar à caixa de entrada"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить во входящие"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "เพิ่มไปยังกล่องเข้า"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gelen kutusuna ekle"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Thêm vào hộp thư đến"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加到收件箱"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加入收件匣"
+          }
+        }
+      }
+    },
+    "Add to overview" : {
+
+    },
+    "Added" : {
+
+    },
+    "Adjust duration…" : {
+
+    },
+    "Adjust focus duration" : {
+
+    },
+    "Advanced…" : {
+
+    },
+    "After" : {
+
+    },
+    "After 30 days" : {
+
+    },
+    "After 60 days" : {
+
+    },
+    "After 90 days" : {
+
+    },
+    "Aliases" : {
+
+    },
+    "All" : {
+
+    },
+    "All day" : {
+
+    },
+    "All filters…" : {
+
+    },
+    "All Notes" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "كل الملاحظات"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle Notizen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "All Notes"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Todas las notas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Toutes les notes"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "सभी नोट्स"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Semua catatan"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tutte le note"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "すべてのメモ"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모든 메모"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle notities"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Todas as notas"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Todas as notas"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все заметки"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "โน้ตทั้งหมด"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tüm notlar"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tất cả ghi chú"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有笔记"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有筆記"
+          }
+        }
+      }
+    },
+    "All tasks" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "كل المهام"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle Aufgaben"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "All tasks"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Todas las tareas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Toutes les tâches"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "सभी कार्य"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Semua tugas"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tutte le attività"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "すべてのタスク"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모든 할 일"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle taken"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Todas as tarefas"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Todas as tarefas"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все задачи"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "งานทั้งหมด"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tüm görevler"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tất cả công việc"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有任务"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有任務"
+          }
+        }
+      }
+    },
+    "Allow only one child label per task" : {
+
+    },
+    "Allow place reminders" : {
+
+    },
+    "Amount" : {
+
+    },
+    "An optional separate passphrase can also unlock this device. Device authentication remains available." : {
+
+    },
+    "Anniversary" : {
+
+    },
+    "Any" : {
+
+    },
+    "Any %@" : {
+
+    },
+    "Anyone with the file can read your library, including Trash and attachments. For an encrypted copy, use Manage backups." : {
+
+    },
+    "Anyone with this file can read the snapshot, including attachments and Trash. Save an encrypted copy to keep it private." : {
+
+    },
+    "Append" : {
+
+    },
+    "Append the description, transfer subtasks and redirect dependents. The duplicate stays in Canceled." : {
+
+    },
+    "Append to" : {
+
+    },
+    "Apple Calendar" : {
+
+    },
+    "Apply" : {
+
+    },
+    "Apply Crop" : {
+
+    },
+    "Apply details" : {
+
+    },
+    "Apply filters" : {
+
+    },
+    "Apply parsed date %@" : {
+
+    },
+    "Apply task details" : {
+
+    },
+    "Arrange graph" : {
+
+    },
+    "Arrange selection" : {
+
+    },
+    "Arriving" : {
+
+    },
+    "Aspect" : {
+
+    },
+    "At least" : {
+
+    },
+    "At most" : {
+
+    },
+    "Attach" : {
+
+    },
+    "Attach Audio" : {
+
+    },
+    "Attach Audio & Text" : {
+
+    },
+    "Attach file" : {
+
+    },
+    "Attach files" : {
+
+    },
+    "Attach photo" : {
+
+    },
+    "Attached places" : {
+
+    },
+    "Attachment actions" : {
+
+    },
+    "Attachment unavailable · waiting for sync" : {
+
+    },
+    "Attachments" : {
+
+    },
+    "Attachments & history" : {
+
+    },
+    "Attachments and history" : {
+
+    },
+    "Audio & Files" : {
+
+    },
+    "Authenticate to browse and embed journal entries." : {
+
+    },
+    "Auto-complete parent" : {
+
+    },
+    "Automatic local backups" : {
+
+    },
+    "Automatically empty Trash" : {
+
+    },
+    "Available" : {
+
+    },
+    "Back" : {
+
+    },
+    "Back to all notes" : {
+
+    },
+    "Back to current month" : {
+
+    },
+    "Back to journals" : {
+
+    },
+    "Back to task" : {
+
+    },
+    "Backups" : {
+
+    },
+    "Based on effort finished over the last four full weeks, assuming no new work." : {
+
+    },
+    "Before" : {
+
+    },
+    "Block time" : {
+
+    },
+    "Block time for %@" : {
+
+    },
+    "Blocked" : {
+
+    },
+    "Blocked by" : {
+
+    },
+    "Blocked by…" : {
+
+    },
+    "Blocked issue…" : {
+
+    },
+    "Blocking issue…" : {
+
+    },
+    "Blocking others" : {
+
+    },
+    "Blocking…" : {
+
+    },
+    "Blocks" : {
+
+    },
+    "Blocks…" : {
+
+    },
+    "Board" : {
+
+    },
+    "Book" : {
+
+    },
+    "Both changed. Choose which version to keep." : {
+
+    },
+    "Break · round %lld" : {
+
+    },
+    "Briefcase" : {
+
+    },
+    "Browse" : {
+
+    },
+    "Browse attachments…" : {
+
+    },
+    "Calendar" : {
+
+    },
+    "Calendar filter & sources" : {
+
+    },
+    "Calendar scale" : {
+
+    },
+    "Cancel" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "إلغاء"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abbrechen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancel"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancelar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Annuler"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "रद्द करें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Batal"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Annulla"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "キャンセル"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "취소"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Annuleer"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancelar"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancelar"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отменить"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ยกเลิก"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "İptal"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hủy"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取消"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取消"
+          }
+        }
+      }
+    },
+    "Cancel %lld tasks (%lld hidden)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Cancel %1$lld tasks (%2$lld hidden)"
+          }
+        }
+      }
+    },
+    "Cancel snooze (%@)" : {
+
+    },
+    "Cancel subtask creation" : {
+
+    },
+    "Cancel task" : {
+
+    },
+    "Cancel tasks" : {
+
+    },
+    "Canceled" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "الملغاة"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abgebrochen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Canceled"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Canceladas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Annulées"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "रद्द किए गए"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dibatalkan"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Annullate"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "キャンセル済み"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "취소됨"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geannuleerd"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Canceladas"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Canceladas"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отменённые"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ยกเลิกแล้ว"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "İptal edilenler"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Đã hủy"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已取消"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已取消"
+          }
+        }
+      }
+    },
+    "Capture" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تدوين"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erfassen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Capture"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Capturar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saisir"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "दर्ज करें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Catat"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inserisci"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "入力"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기록하기"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leg vast"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Capturar"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Capturar"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Записать"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "จดบันทึก"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kaydet"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ghi lại"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "记录"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "記錄"
+          }
+        }
+      }
+    },
+    "Capture in %@" : {
+      "comment" : "Widget text. The placeholder is the full app name, e.g. Haru Tasks.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تدوين في %@"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In %@ erfassen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Capture in %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Capturar en %@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saisir dans %@"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ में दर्ज करें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Catat di %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inserisci in %@"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@で入力"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@에서 기록하기"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leg vast in %@"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Capturar no %@"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Capturar no %@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Записать в %@"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "จดบันทึกใน %@"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ ile kaydet"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ghi lại trong %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 %@ 中记录"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 %@ 中記錄"
+          }
+        }
+      }
+    },
+    "Card" : {
+
+    },
+    "Card changed elsewhere. Copy your text before closing." : {
+
+    },
+    "Card properties" : {
+
+    },
+    "Change deadline" : {
+
+    },
+    "Change entry date and time" : {
+
+    },
+    "Change parent…" : {
+
+    },
+    "Change schedule" : {
+
+    },
+    "Change status" : {
+
+    },
+    "Changes since then" : {
+
+    },
+    "Check in %@" : {
+
+    },
+    "Check in on habits you choose in Tasks." : {
+
+    },
+    "Check security and device access" : {
+
+    },
+    "Check status" : {
+
+    },
+    "Check-ins" : {
+
+    },
+    "Checked in" : {
+
+    },
+    "Checking…" : {
+
+    },
+    "Checklist" : {
+
+    },
+    "Choose a date that keeps the schedule and existing check-ins intact." : {
+
+    },
+    "Choose a Day One or Apple Journal ZIP or folder, including its media. For Diarium, export JSON with separate attachments and choose the folder containing both the JSON and media. Dates without time zones in JSON use UTC." : {
+
+    },
+    "Choose an end date on or after the start date." : {
+
+    },
+    "Choose another note" : {
+
+    },
+    "Choose date & time…" : {
+
+    },
+    "Choose date…" : {
+
+    },
+    "Choose Evernote ENEX or a folder or ZIP of Apple Notes, Obsidian or Notion Markdown and HTML exports." : {
+
+    },
+    "Choose export…" : {
+
+    },
+    "Choose file…" : {
+
+    },
+    "Choose files…" : {
+
+    },
+    "Choose fixed days before switching to a recurring task." : {
+
+    },
+    "Choose Haru JSON…" : {
+
+    },
+    "Choose labels…" : {
+
+    },
+    "Choose month and year" : {
+
+    },
+    "Choose Show in widget in habit properties." : {
+
+    },
+    "Choose TickTick backup CSV" : {
+
+    },
+    "Choose where to restore %@." : {
+
+    },
+    "Choose which maps app opens when viewing an entry location externally (including Naver Map and KakaoMap in Korea)." : {
+
+    },
+    "Choose…" : {
+
+    },
+    "Clear" : {
+
+    },
+    "Clear %@" : {
+
+    },
+    "Clear all" : {
+
+    },
+    "Clear all conditions" : {
+
+    },
+    "Clear date" : {
+
+    },
+    "Clear date input" : {
+
+    },
+    "Clear dates" : {
+
+    },
+    "Clear deadline" : {
+
+    },
+    "Clear due date" : {
+
+    },
+    "Clear duration" : {
+
+    },
+    "Clear estimate" : {
+
+    },
+    "Clear filter" : {
+
+    },
+    "Clear filters" : {
+
+    },
+    "Clear parent task" : {
+
+    },
+    "Clear planned date" : {
+
+    },
+    "Clear priority" : {
+
+    },
+    "Clear recurrence" : {
+
+    },
+    "Clear reminder" : {
+
+    },
+    "Clear schedule" : {
+
+    },
+    "Clear search" : {
+
+    },
+    "Clear selection" : {
+
+    },
+    "Click a card to select, double-click to edit, or drag its top bar to move." : {
+
+    },
+    "Click a destination card to connect." : {
+
+    },
+    "Click to start recording (up to 30 min)" : {
+
+    },
+    "Close" : {
+
+    },
+    "Close Find" : {
+
+    },
+    "Close month and year picker" : {
+
+    },
+    "Close split" : {
+
+    },
+    "Close Split" : {
+
+    },
+    "Collapse" : {
+
+    },
+    "Collapse %@" : {
+
+    },
+    "Collapse all subtasks" : {
+
+    },
+    "Collapse subtasks" : {
+
+    },
+    "Collapse subtasks of %@" : {
+
+    },
+    "Collapsed" : {
+
+    },
+    "Color" : {
+
+    },
+    "Color by list" : {
+
+    },
+    "Column options" : {
+
+    },
+    "Columns" : {
+
+    },
+    "Commands" : {
+
+    },
+    "Commands…" : {
+
+    },
+    "Compact agenda view" : {
+
+    },
+    "Compare" : {
+
+    },
+    "Compare the fingerprint on the other device before granting access to history." : {
+
+    },
+    "Complete" : {
+
+    },
+    "Complete " : {
+
+    },
+    "Complete “%@”?" : {
+
+    },
+    "Complete %@" : {
+
+    },
+    "Complete %lld tasks?" : {
+
+    },
+    "Complete all" : {
+
+    },
+    "Complete linked task" : {
+
+    },
+    "Complete parent only" : {
+
+    },
+    "Complete selected tasks" : {
+
+    },
+    "Complete task" : {
+
+    },
+    "Complete the parent task when you finish its last subtask." : {
+
+    },
+    "Completed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "المكتملة"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erledigt"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Completed"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Completadas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Terminées"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "पूरे हुए"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Selesai"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Completate"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完了済み"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "완료됨"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Voltooid"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Concluídas"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Concluídas"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Завершённые"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "เสร็จแล้ว"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tamamlananlar"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Đã hoàn thành"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已完成"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已完成"
+          }
+        }
+      }
+    },
+    "Completed tasks" : {
+
+    },
+    "Completed tasks with both a time estimate and focus sessions." : {
+
+    },
+    "Condition" : {
+
+    },
+    "Condition options" : {
+
+    },
+    "Conditions" : {
+
+    },
+    "Configure workflow…" : {
+
+    },
+    "Confirm passphrase" : {
+
+    },
+    "Confirm passphrase (12+ characters)" : {
+
+    },
+    "Confirm rename" : {
+
+    },
+    "Connect" : {
+
+    },
+    "Connect Apple Calendar…" : {
+
+    },
+    "Connect task" : {
+
+    },
+    "Connect to an existing task…" : {
+
+    },
+    "Connected" : {
+
+    },
+    "Connected repositories refresh when you open this link. The task body stays private." : {
+
+    },
+    "Connection" : {
+
+    },
+    "Connection lost. Refresh before retrying." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "انقطع الاتصال. حدّث البيانات قبل إعادة المحاولة."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbindung verloren. Aktualisiere die Ansicht und versuche es erneut."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connection lost. Refresh before retrying."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se perdió la conexión. Actualiza antes de volver a intentarlo."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connexion perdue. Actualisez avant de réessayer."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कनेक्शन टूट गया। फिर से कोशिश करने से पहले रीफ़्रेश करें।"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Koneksi terputus. Segarkan sebelum mencoba lagi."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connessione persa. Aggiorna prima di riprovare."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "接続が切れました。更新してからやり直してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "연결이 끊어졌습니다. 새로 고침 후 다시 시도하세요."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbinding verbroken. Vernieuw en probeer opnieuw."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conexão perdida. Atualize antes de tentar novamente."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ligação perdida. Atualize antes de tentar novamente."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Соединение потеряно. Обновите данные и повторите попытку."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "การเชื่อมต่อขาดหาย รีเฟรชก่อนลองอีกครั้ง"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bağlantı kesildi. Tekrar denemeden önce yenileyin."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mất kết nối. Hãy làm mới trước khi thử lại."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "连接已断开。请刷新后重试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "連線中斷。請重新整理後再試一次。"
+          }
+        }
+      }
+    },
+    "Connections" : {
+
+    },
+    "Continue" : {
+
+    },
+    "Convert checklist to subtasks…" : {
+
+    },
+    "Convert selection to Unicode math" : {
+
+    },
+    "Convert to" : {
+
+    },
+    "Convert to project…" : {
+
+    },
+    "Copied" : {
+
+    },
+    "Copy" : {
+
+    },
+    "Copy as Markdown" : {
+
+    },
+    "Copy ID" : {
+
+    },
+    "Copy identifier" : {
+
+    },
+    "Copy identifier with title" : {
+
+    },
+    "Copy image" : {
+
+    },
+    "Copy link" : {
+
+    },
+    "Copy paragraph link" : {
+
+    },
+    "Copy public enrollment key" : {
+
+    },
+    "Copy Selected Tasks" : {
+
+    },
+    "Copy task links" : {
+
+    },
+    "Copy title" : {
+
+    },
+    "Could not save habit." : {
+
+    },
+    "Count from completion" : {
+
+    },
+    "Countdown" : {
+
+    },
+    "Create" : {
+
+    },
+    "Create \"%@\"" : {
+
+    },
+    "Create “%@”" : {
+
+    },
+    "Create %lld" : {
+
+    },
+    "Create %lld subtasks?" : {
+
+    },
+    "Create a connected task…" : {
+
+    },
+    "Create a project with this task and its subtasks. Their links and history stay intact." : {
+
+    },
+    "Create habit" : {
+
+    },
+    "Create list" : {
+
+    },
+    "Create note" : {
+
+    },
+    "Create related" : {
+
+    },
+    "Create sublist" : {
+
+    },
+    "Create tag" : {
+
+    },
+    "Create task" : {
+
+    },
+    "Create Task from Email" : {
+
+    },
+    "Created" : {
+
+    },
+    "Created %@" : {
+
+    },
+    "Created date" : {
+
+    },
+    "Creates new areas, projects and labels. Original repeat and alert text stays in the description. Unsupported patterns remain text. Missing completion dates use the import date." : {
+
+    },
+    "Credit card" : {
+
+    },
+    "Critical path · %lld min" : {
+
+    },
+    "Crop Image" : {
+
+    },
+    "Crop image…" : {
+
+    },
+    "Current amount" : {
+
+    },
+    "Custom color…" : {
+
+    },
+    "Custom date & time…" : {
+
+    },
+    "Daily" : {
+
+    },
+    "Dark" : {
+
+    },
+    "Data portability" : {
+
+    },
+    "Date" : {
+
+    },
+    "Date range" : {
+
+    },
+    "Day" : {
+
+    },
+    "Days" : {
+
+    },
+    "Deadline" : {
+
+    },
+    "Deadline lead in Today" : {
+
+    },
+    "Deadline: %@" : {
+
+    },
+    "Deadline…" : {
+
+    },
+    "Decrypt" : {
+
+    },
+    "Default" : {
+
+    },
+    "Defaults on this device" : {
+
+    },
+    "Delete" : {
+
+    },
+    "Delete \"%@\"?" : {
+
+    },
+    "Delete “%@”?" : {
+
+    },
+    "Delete %@" : {
+
+    },
+    "Delete %lld tasks (%lld hidden)" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Delete %1$lld tasks (%2$lld hidden)"
+          }
+        }
+      }
+    },
+    "Delete %lld tasks?" : {
+
+    },
+    "Delete all" : {
+
+    },
+    "Delete attachment" : {
+
+    },
+    "Delete Attachment" : {
+
+    },
+    "Delete comment" : {
+
+    },
+    "Delete filter" : {
+
+    },
+    "Delete Folder" : {
+
+    },
+    "Delete Journal" : {
+
+    },
+    "Delete Journal…" : {
+
+    },
+    "Delete Permanently" : {
+
+    },
+    "Delete Permanently…" : {
+
+    },
+    "Delete rule" : {
+
+    },
+    "Delete saved search" : {
+
+    },
+    "Delete view" : {
+
+    },
+    "Delete…" : {
+
+    },
+    "Deleted items are kept indefinitely." : {
+
+    },
+    "Deleted items can be restored to their original location." : {
+
+    },
+    "Deleted items will appear here until they are permanently removed." : {
+
+    },
+    "Dependencies" : {
+
+    },
+    "Dependency" : {
+
+    },
+    "Derived from" : {
+
+    },
+    "Description" : {
+
+    },
+    "Description…" : {
+
+    },
+    "Deselect" : {
+
+    },
+    "Deselect %@" : {
+
+    },
+    "Deselect all" : {
+
+    },
+    "Destination" : {
+
+    },
+    "Destination: %@" : {
+
+    },
+    "Detach subtasks" : {
+
+    },
+    "Details" : {
+
+    },
+    "Disable lock" : {
+
+    },
+    "Discard" : {
+
+    },
+    "Discard & Start New" : {
+
+    },
+    "Discard draft" : {
+
+    },
+    "Discard this draft?" : {
+
+    },
+    "Disconnect" : {
+
+    },
+    "Disconnect Apple Calendar" : {
+
+    },
+    "Disconnect repository" : {
+
+    },
+    "Dismiss" : {
+
+    },
+    "Dismiss suggestions" : {
+
+    },
+    "Display" : {
+
+    },
+    "Display · %@" : {
+
+    },
+    "Display options" : {
+
+    },
+    "Display properties" : {
+
+    },
+    "Document" : {
+
+    },
+    "Done" : {
+
+    },
+    "Done Selecting" : {
+
+    },
+    "Draft saved" : {
+
+    },
+    "Drafts (%lld)" : {
+
+    },
+    "Drag a box around objects to select them." : {
+
+    },
+    "Drag over ink strokes to erase." : {
+
+    },
+    "Draw" : {
+
+    },
+    "Draw freely on the canvas." : {
+
+    },
+    "Drop a Haru item to link it" : {
+
+    },
+    "Drop a scheduled task here to unschedule it" : {
+
+    },
+    "Drop an item here to link it" : {
+
+    },
+    "Due" : {
+
+    },
+    "Due %@" : {
+
+    },
+    "Due date" : {
+
+    },
+    "Due today" : {
+
+    },
+    "Duplicate" : {
+
+    },
+    "Duplicate IDs cancel the entire import. Use an empty iCloud zone if you later enable sync." : {
+
+    },
+    "Duplicate of" : {
+
+    },
+    "Duplicate of…" : {
+
+    },
+    "Each Haru library stays linked to the Apple Account it first synced with. If sync pauses after an account change, switch back to the original account and choose Sync now." : {
+
+    },
+    "Earlier" : {
+
+    },
+    "Early alerts" : {
+
+    },
+    "Edit" : {
+
+    },
+    "Edit filters" : {
+
+    },
+    "Edit icon and color for %@" : {
+
+    },
+    "Edit indexed text" : {
+
+    },
+    "Edit labels" : {
+
+    },
+    "Edit list appearance" : {
+
+    },
+    "Edit place reminder" : {
+
+    },
+    "Edit recurrence…" : {
+
+    },
+    "Edit saved views" : {
+
+    },
+    "Edit section" : {
+
+    },
+    "Edit task title" : {
+
+    },
+    "Edit…" : {
+
+    },
+    "Editor" : {
+
+    },
+    "Edits on this device create local checkpoints." : {
+
+    },
+    "Education" : {
+
+    },
+    "Effort" : {
+
+    },
+    "Email to Task" : {
+
+    },
+    "Embed item" : {
+
+    },
+    "Embed note" : {
+
+    },
+    "Empty column" : {
+
+    },
+    "Empty Trash?" : {
+
+    },
+    "Empty Trash…" : {
+
+    },
+    "Empty whiteboard" : {
+
+    },
+    "Enable iCloud sync for Haru %@?" : {
+
+    },
+    "Enable iCloud sync…" : {
+
+    },
+    "Enable iCloud Sync…" : {
+
+    },
+    "Enable lock" : {
+
+    },
+    "Enable Sync" : {
+
+    },
+    "Enable task identifiers" : {
+
+    },
+    "Enabled" : {
+
+    },
+    "Encrypt and attach" : {
+
+    },
+    "Encrypted on this device" : {
+
+    },
+    "End selection" : {
+
+    },
+    "End: %@" : {
+
+    },
+    "Enter a full URL (https://…) to insert a web link." : {
+
+    },
+    "Enter another device’s key…" : {
+
+    },
+    "Entries (%lld)" : {
+
+    },
+    "Entry date" : {
+
+    },
+    "Entry date and time" : {
+
+    },
+    "Entry title" : {
+
+    },
+    "Eraser" : {
+
+    },
+    "Error: %@" : {
+
+    },
+    "Estimate" : {
+
+    },
+    "Estimate scale" : {
+
+    },
+    "Estimate: %lld minutes" : {
+
+    },
+    "Estimated / focused" : {
+
+    },
+    "Estimates" : {
+
+    },
+    "Event options" : {
+
+    },
+    "Event removed, unavailable or no longer a supported time block. The task is unchanged." : {
+
+    },
+    "Exclude" : {
+
+    },
+    "Execution order" : {
+
+    },
+    "Expand %@" : {
+
+    },
+    "Expand all sections" : {
+
+    },
+    "Expand all subtasks" : {
+
+    },
+    "Expand composer" : {
+
+    },
+    "Expand stack, %lld more messages" : {
+
+    },
+    "Expand stack, 1 more message" : {
+
+    },
+    "Expand subtask composer" : {
+
+    },
+    "Expand subtasks" : {
+
+    },
+    "Expand subtasks of %@" : {
+
+    },
+    "Expand video" : {
+
+    },
+    "Expanded" : {
+
+    },
+    "Export" : {
+
+    },
+    "Export %lld with attachments…" : {
+
+    },
+    "Export data" : {
+
+    },
+    "Export JSON" : {
+
+    },
+    "Export library as JSON…" : {
+
+    },
+    "Export Markdown…" : {
+
+    },
+    "Export PDF…" : {
+
+    },
+    "Export readable JSON…" : {
+
+    },
+    "Export text PDF…" : {
+
+    },
+    "Export unencrypted JSON?" : {
+
+    },
+    "Extend by one day" : {
+
+    },
+    "Extra large" : {
+
+    },
+    "Extra tab" : {
+
+    },
+    "Extract selection into a note" : {
+
+    },
+    "Extract text" : {
+
+    },
+    "Favorite" : {
+
+    },
+    "Favorite / Pin" : {
+
+    },
+    "Favorites only" : {
+
+    },
+    "Feelings" : {
+
+    },
+    "Fibonacci (1–13)" : {
+
+    },
+    "Field" : {
+
+    },
+    "Filenames" : {
+
+    },
+    "Files" : {
+
+    },
+    "Filter" : {
+
+    },
+    "Filter name" : {
+
+    },
+    "Filters" : {
+
+    },
+    "Find" : {
+
+    },
+    "Find a note" : {
+
+    },
+    "Find and replace" : {
+
+    },
+    "Find and Replace…" : {
+
+    },
+    "Find in graph" : {
+
+    },
+    "Find Next" : {
+
+    },
+    "Find on board" : {
+
+    },
+    "Find Previous" : {
+
+    },
+    "Find…" : {
+
+    },
+    "Finish each condition or remove it." : {
+
+    },
+    "Finish session" : {
+
+    },
+    "First occurrence" : {
+
+    },
+    "Flag" : {
+
+    },
+    "Focus" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "التركيز"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fokus"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Focus"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Concentración"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Concentration"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "फ़ोकस"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fokus"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Concentrazione"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "集中"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "집중"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Focus"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Foco"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Concentração"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Фокусирование"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "โฟกัส"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Odak"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tập trung"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "专注"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "專注"
+          }
+        }
+      }
+    },
+    "Focus · round %lld of 4" : {
+
+    },
+    "Focus here" : {
+
+    },
+    "Focus in menu bar" : {
+
+    },
+    "Focus sessions" : {
+
+    },
+    "Focus…" : {
+
+    },
+    "Focusing on %@" : {
+
+    },
+    "Fold or unfold section" : {
+
+    },
+    "Folder" : {
+
+    },
+    "Folder name" : {
+
+    },
+    "Folders" : {
+
+    },
+    "Follow up tomorrow" : {
+
+    },
+    "Footnote" : {
+
+    },
+    "Format" : {
+
+    },
+    "Formatting" : {
+
+    },
+    "Forward" : {
+
+    },
+    "Four rounds · includes breaks" : {
+
+    },
+    "From" : {
+
+    },
+    "General" : {
+
+    },
+    "Getting current location…" : {
+
+    },
+    "GitHub issue or pull request URL" : {
+
+    },
+    "GitHub link…" : {
+
+    },
+    "GitHub token" : {
+
+    },
+    "Goal" : {
+
+    },
+    "Graph overview" : {
+
+    },
+    "Group" : {
+
+    },
+    "Group cards" : {
+
+    },
+    "Group related items with tags." : {
+
+    },
+    "Group settings" : {
+
+    },
+    "Habit" : {
+
+    },
+    "Habit check-in" : {
+
+    },
+    "Habit name" : {
+
+    },
+    "Habits" : {
+
+    },
+    "Habits and dates" : {
+
+    },
+    "Hammer" : {
+
+    },
+    "Haru" : {
+
+    },
+    "Haru · Focus" : {
+
+    },
+    "Haru %@ library unavailable" : {
+
+    },
+    "Haru JSON" : {
+
+    },
+    "Haru Tasks" : {
+
+    },
+    "Has attachments" : {
+
+    },
+    "Has events" : {
+
+    },
+    "Health" : {
+
+    },
+    "Heart" : {
+
+    },
+    "Hidden columns" : {
+
+    },
+    "Hide" : {
+
+    },
+    "Hide %@" : {
+
+    },
+    "Hide column" : {
+
+    },
+    "Hide completed" : {
+
+    },
+    "Hide details" : {
+
+    },
+    "Hide empty properties" : {
+
+    },
+    "Hide map" : {
+
+    },
+    "Hide menu bar icon" : {
+
+    },
+    "Hide recovery key" : {
+
+    },
+    "Hide Sidebar" : {
+
+    },
+    "Hide stage from board" : {
+
+    },
+    "High" : {
+
+    },
+    "Highlight color" : {
+
+    },
+    "Highlighter" : {
+
+    },
+    "History" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "السجل"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verlauf"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "History"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Historial"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Historique"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "इतिहास"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riwayat"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Storico"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "履歴"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "기록"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geschiedenis"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Histórico"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Histórico"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "История"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ประวัติ"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geçmiş"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lịch sử"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "历史记录"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "歷史記錄"
+          }
+        }
+      }
+    },
+    "Home" : {
+
+    },
+    "Hourly timeline view" : {
+
+    },
+    "iCloud Keychain enrollment is open. The first rotation limits access to the owner and explicitly authorized devices." : {
+
+    },
+    "iCloud Sync" : {
+
+    },
+    "iCloud sync is unavailable in this build." : {
+
+    },
+    "Icon" : {
+
+    },
+    "Icon & color" : {
+
+    },
+    "Identifier" : {
+
+    },
+    "If stage is" : {
+
+    },
+    "Image" : {
+
+    },
+    "Import & Export…" : {
+
+    },
+    "Import %lld tasks" : {
+
+    },
+    "Import and export" : {
+
+    },
+    "Import and export…" : {
+
+    },
+    "Import data" : {
+
+    },
+    "Import files" : {
+
+    },
+    "Import from another app" : {
+
+    },
+    "Import Haru JSON…" : {
+
+    },
+    "Import into empty library" : {
+
+    },
+    "Import Markdown, text or HTML. Files become separate items unless you choose an existing destination. Up to 32 MiB per batch." : {
+
+    },
+    "Import TickTick" : {
+
+    },
+    "Import TickTick…" : {
+
+    },
+    "Important dates" : {
+
+    },
+    "Imports create new items. Choose the whole ZIP or export folder for linked media. Keep the original for tags, layout and cross-links. Up to 32 MiB of text and 64 MiB of linked media, with 32 MiB per file." : {
+
+    },
+    "In %lld days" : {
+
+    },
+    "In 1 hour" : {
+
+    },
+    "In 3 hours" : {
+
+    },
+    "In Trash" : {
+
+    },
+    "Inactive" : {
+
+    },
+    "Inbox" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "الوارد"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eingang"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inbox"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bandeja de entrada"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Boîte de réception"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "इनबॉक्स"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kotak masuk"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In arrivo"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "受信トレイ"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "받은 편지함"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Postvak IN"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caixa de entrada"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Caixa de entrada"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Входящие"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "กล่องเข้า"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gelen kutusu"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hộp thư đến"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "收件箱"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "收件匣"
+          }
+        }
+      }
+    },
+    "Include nested groups and %@" : {
+
+    },
+    "Include sublists" : {
+
+    },
+    "Includes linked files. Anyone with the exported folder can read them." : {
+
+    },
+    "Incomplete first" : {
+
+    },
+    "Indent" : {
+
+    },
+    "Indexed text" : {
+
+    },
+    "Ink" : {
+
+    },
+    "Ink stroke" : {
+
+    },
+    "Insert" : {
+
+    },
+    "Insert at beginning" : {
+
+    },
+    "Insert clipboard text" : {
+
+    },
+    "Insert display equation" : {
+
+    },
+    "Insert drawing" : {
+
+    },
+    "Insert embed" : {
+
+    },
+    "Insert inline" : {
+
+    },
+    "Insert inline in document" : {
+
+    },
+    "Insert link" : {
+
+    },
+    "Insert table" : {
+
+    },
+    "Insert URL" : {
+
+    },
+    "Insert, find and navigate" : {
+
+    },
+    "Inside" : {
+
+    },
+    "Invert selection" : {
+
+    },
+    "Is" : {
+
+    },
+    "Issue…" : {
+
+    },
+    "Item actions" : {
+
+    },
+    "Items in Trash are permanently deleted after %lld days." : {
+
+    },
+    "Journal" : {
+
+    },
+    "Journal is locked" : {
+
+    },
+    "Journal name" : {
+
+    },
+    "Journal passphrase" : {
+
+    },
+    "Journals" : {
+
+    },
+    "Jump calendar to this task's scheduled date" : {
+
+    },
+    "Jump to date" : {
+
+    },
+    "Keep \"%@\" as literal title text" : {
+
+    },
+    "Keep %@ as literal text" : {
+
+    },
+    "Keep %@ as text" : {
+
+    },
+    "Keep as one" : {
+
+    },
+    "Keep Editing" : {
+
+    },
+    "Keep separate" : {
+
+    },
+    "Keep the original owner’s recovery key. It restores access to the library keyring." : {
+
+    },
+    "Keep up to seven encrypted daily snapshots on this device." : {
+
+    },
+    "Keeps up to seven encrypted daily snapshots on this device, including attachments and Trash. They are excluded from device backups, so save a copy elsewhere before removing Haru or this device. Encrypted copies require this device’s recovery key. Import a snapshot only into an empty local library. Haru cannot replace or restore a synced library from this screen yet." : {
+
+    },
+    "Key generation %llu · Policy %llu" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Key generation %1$llu · Policy %2$llu"
+          }
+        }
+      }
+    },
+    "Key saved on this device" : {
+
+    },
+    "Labels" : {
+
+    },
+    "Labels: %@" : {
+
+    },
+    "Laptop" : {
+
+    },
+    "Large" : {
+
+    },
+    "Last 30 days" : {
+
+    },
+    "Last eight weeks" : {
+
+    },
+    "Last modified" : {
+
+    },
+    "Last seven days" : {
+
+    },
+    "Last synced %@ ago" : {
+
+    },
+    "Later" : {
+
+    },
+    "Latest scheduled" : {
+
+    },
+    "Layout" : {
+
+    },
+    "Layout: %@" : {
+
+    },
+    "Leaf" : {
+
+    },
+    "Leaving" : {
+
+    },
+    "Library" : {
+
+    },
+    "Library encryption" : {
+
+    },
+    "Library encryption could not be verified. Check your recovery key before continuing." : {
+
+    },
+    "Library tools" : {
+
+    },
+    "Light" : {
+
+    },
+    "Limit occurrences" : {
+
+    },
+    "Linear (1–5)" : {
+
+    },
+    "Link dependency…" : {
+
+    },
+    "Link notes with [[ to see backlinks and references here." : {
+
+    },
+    "Link task or note" : {
+
+    },
+    "Linked note" : {
+
+    },
+    "Linked notes" : {
+
+    },
+    "List" : {
+
+    },
+    "List actions" : {
+
+    },
+    "List name" : {
+
+    },
+    "List properties" : {
+
+    },
+    "List settings" : {
+
+    },
+    "List settings…" : {
+
+    },
+    "Lists" : {
+
+    },
+    "Location" : {
+
+    },
+    "Lock Journal" : {
+
+    },
+    "Log today" : {
+
+    },
+    "Logged" : {
+
+    },
+    "Longest focus interval" : {
+
+    },
+    "Low" : {
+
+    },
+    "Make a copy…" : {
+
+    },
+    "Make an encrypted backup and update every device first. Verified legacy records will be deleted. Later edits from old versions will not sync." : {
+
+    },
+    "Manage" : {
+
+    },
+    "Manage backups" : {
+
+    },
+    "Manage Labels…" : {
+
+    },
+    "Manage Projects…" : {
+
+    },
+    "Manage templates" : {
+
+    },
+    "Manage templates…" : {
+
+    },
+    "Manage…" : {
+
+    },
+    "Manual" : {
+
+    },
+    "Maps" : {
+
+    },
+    "Mark as" : {
+
+    },
+    "Markdown" : {
+
+    },
+    "Match" : {
+
+    },
+    "Matrix" : {
+
+    },
+    "Media" : {
+
+    },
+    "Medium" : {
+
+    },
+    "Meeting notes" : {
+
+    },
+    "Merge" : {
+
+    },
+    "Merge %@" : {
+
+    },
+    "Merge into" : {
+
+    },
+    "Merge into %@?" : {
+
+    },
+    "Merge into another task…" : {
+
+    },
+    "Merge into…" : {
+
+    },
+    "Message" : {
+
+    },
+    "Milestone" : {
+
+    },
+    "Milestone name" : {
+
+    },
+    "Milestones" : {
+
+    },
+    "min" : {
+
+    },
+    "Min" : {
+
+    },
+    "Minimap" : {
+
+    },
+    "Minimum priority" : {
+
+    },
+    "Minutes" : {
+
+    },
+    "Modified" : {
+
+    },
+    "Month" : {
+
+    },
+    "Months" : {
+
+    },
+    "More actions" : {
+
+    },
+    "More habit actions" : {
+
+    },
+    "More properties" : {
+
+    },
+    "More task actions" : {
+
+    },
+    "Move" : {
+
+    },
+    "Move “%@”" : {
+
+    },
+    "Move “%@” to Trash" : {
+
+    },
+    "Move / extend selection" : {
+
+    },
+    "Move %@ to Trash?" : {
+
+    },
+    "Move down" : {
+
+    },
+    "Move List to Trash" : {
+
+    },
+    "Move one day earlier" : {
+
+    },
+    "Move one day later" : {
+
+    },
+    "Move selected tasks to a project" : {
+
+    },
+    "Move task to Todo when blockers finish" : {
+
+    },
+    "Move to" : {
+
+    },
+    "Move to Folder" : {
+
+    },
+    "Move to Journal" : {
+
+    },
+    "Move to project or Inbox" : {
+
+    },
+    "Move to Trash" : {
+
+    },
+    "Move to…" : {
+
+    },
+    "Move unchecked list items into subtasks. Checked items and other text stay in the description." : {
+
+    },
+    "Move up" : {
+
+    },
+    "Multiple timestamped observations can belong to one entry." : {
+
+    },
+    "Music" : {
+
+    },
+    "Name" : {
+
+    },
+    "Naver, Kakao, Google, or Apple Maps URL…" : {
+
+    },
+    "Navigate" : {
+
+    },
+    "Nested subtasks" : {
+
+    },
+    "Never" : {
+
+    },
+    "New %@" : {
+
+    },
+    "New %@ name…" : {
+
+    },
+    "New document in Notes" : {
+
+    },
+    "New draft" : {
+
+    },
+    "New entry" : {
+
+    },
+    "New Entry" : {
+
+    },
+    "New entry today" : {
+
+    },
+    "New Entry Today" : {
+
+    },
+    "New folder" : {
+
+    },
+    "New from template" : {
+
+    },
+    "New habit" : {
+
+    },
+    "New Journal" : {
+
+    },
+    "New journal entry" : {
+
+    },
+    "New linked task" : {
+
+    },
+    "New list" : {
+
+    },
+    "New list…" : {
+
+    },
+    "New note" : {
+
+    },
+    "New reminder early alert" : {
+
+    },
+    "New subtask…" : {
+
+    },
+    "New task" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "مهمة جديدة"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neue Aufgabe"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "New task"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nueva tarea"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nouvelle tâche"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "नया कार्य"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tugas baru"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nuova attività"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新規タスク"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "새 할 일"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nieuwe taak"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nova tarefa"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nova tarefa"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Новая задача"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "งานใหม่"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Yeni görev"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Công việc mới"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新建任务"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "新增任務"
+          }
+        }
+      }
+    },
+    "New task estimate" : {
+
+    },
+    "New task priority" : {
+
+    },
+    "New view…" : {
+
+    },
+    "Next" : {
+
+    },
+    "Next %@" : {
+
+    },
+    "Next dates" : {
+
+    },
+    "Next item" : {
+
+    },
+    "Next match" : {
+
+    },
+    "Next task" : {
+
+    },
+    "Next week" : {
+
+    },
+    "Next week (Mon 9:00 AM)" : {
+
+    },
+    "No %@ to show" : {
+
+    },
+    "No %@ yet" : {
+
+    },
+    "No %@ yet." : {
+
+    },
+    "No active projects" : {
+
+    },
+    "No changes in 14 days" : {
+
+    },
+    "No color" : {
+
+    },
+    "No custom properties yet." : {
+
+    },
+    "No earlier versions" : {
+
+    },
+    "No entries match the selected filters." : {
+
+    },
+    "No entries on this day." : {
+
+    },
+    "No entries yet" : {
+
+    },
+    "No entry selected" : {
+
+    },
+    "No events" : {
+
+    },
+    "No events or planned tasks" : {
+
+    },
+    "No habit check-ins" : {
+
+    },
+    "No habits today" : {
+
+    },
+    "No items" : {
+
+    },
+    "No items available" : {
+
+    },
+    "No Journal" : {
+
+    },
+    "No labels yet" : {
+
+    },
+    "No linkable items yet." : {
+
+    },
+    "No list" : {
+
+    },
+    "No Mapped Entries" : {
+
+    },
+    "No matches" : {
+
+    },
+    "No matching %@" : {
+
+    },
+    "No matching entries" : {
+
+    },
+    "No matching icons" : {
+
+    },
+    "No matching items" : {
+
+    },
+    "No matching items in Trash" : {
+
+    },
+    "No matching items." : {
+
+    },
+    "No Matching Media" : {
+
+    },
+    "No matching tasks" : {
+
+    },
+    "No Media" : {
+
+    },
+    "No other notes in this view" : {
+
+    },
+    "No parent (Root)" : {
+
+    },
+    "No priority" : {
+
+    },
+    "No project dates yet" : {
+
+    },
+    "No projects yet" : {
+
+    },
+    "No property changes recorded." : {
+
+    },
+    "No results" : {
+
+    },
+    "No section" : {
+
+    },
+    "No task selected" : {
+
+    },
+    "No tasks" : {
+
+    },
+    "No tasks match the current filters." : {
+
+    },
+    "No upcoming date is available for this schedule." : {
+
+    },
+    "No visible connections" : {
+
+    },
+    "Non-recurring" : {
+
+    },
+    "None" : {
+
+    },
+    "Not" : {
+
+    },
+    "Not scheduled" : {
+
+    },
+    "Not selected" : {
+
+    },
+    "Note" : {
+
+    },
+    "Note details" : {
+
+    },
+    "Notes" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "الملاحظات"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notizen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notes"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notes"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "नोट्स"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Catatan"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Note"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "メモ"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "메모"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notities"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notas"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notas"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Заметки"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "โน้ต"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notlar"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ghi chú"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "笔记"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "筆記"
+          }
+        }
+      }
+    },
+    "Notes inside this folder will remain in All Notes." : {
+
+    },
+    "Nothing scheduled yet" : {
+
+    },
+    "Occurrence" : {
+
+    },
+    "Occurrence history" : {
+
+    },
+    "Off" : {
+
+    },
+    "Oldest first" : {
+
+    },
+    "On" : {
+
+    },
+    "On or before" : {
+
+    },
+    "One task per line" : {
+
+    },
+    "Only show task blocks" : {
+
+    },
+    "Only the owner and authorized devices can receive new sync keys." : {
+
+    },
+    "Only this attachment is encrypted. Keep your passphrase. There is no recovery. Dates and the rest of the entry remain visible." : {
+
+    },
+    "Open" : {
+
+    },
+    "Open / close" : {
+
+    },
+    "Open %@" : {
+
+    },
+    "Open Calendar" : {
+
+    },
+    "Open connection graph" : {
+
+    },
+    "Open description" : {
+
+    },
+    "Open details" : {
+
+    },
+    "Open duration" : {
+
+    },
+    "Open Entry" : {
+
+    },
+    "Open estimates" : {
+
+    },
+    "Open Focus" : {
+
+    },
+    "Open habit" : {
+
+    },
+    "Open Haru %@ once to prepare its local library." : {
+
+    },
+    "Open Haru Tasks on iPhone." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "افتح Haru Tasks على iPhone."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Öffne Haru Tasks auf dem iPhone."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Haru Tasks on iPhone."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abre Haru Tasks en el iPhone."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ouvrez Haru Tasks sur l’iPhone."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iPhone पर Haru Tasks खोलें।"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Buka Haru Tasks di iPhone."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apri Haru Tasks su iPhone."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iPhoneでHaru Tasksを開いてください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iPhone에서 Haru Tasks를 여세요."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Haru Tasks op de iPhone."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abra o Haru Tasks no iPhone."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abra o Haru Tasks no iPhone."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Откройте Haru Tasks на iPhone."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "เปิด Haru Tasks บน iPhone"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iPhone’da Haru Tasks’ı açın."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mở Haru Tasks trên iPhone."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请在 iPhone 上打开 Haru Tasks。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "請在 iPhone 上開啟 Haru Tasks。"
+          }
+        }
+      }
+    },
+    "Open in %@" : {
+
+    },
+    "Open in new window" : {
+
+    },
+    "Open in Split View" : {
+
+    },
+    "Open note" : {
+
+    },
+    "Open note %@" : {
+
+    },
+    "Open note in Notes" : {
+
+    },
+    "Open on GitHub" : {
+
+    },
+    "Open overview" : {
+
+    },
+    "Open project" : {
+
+    },
+    "Open Quick Capture" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "فتح التدوين السريع"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schnellerfassung öffnen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open Quick Capture"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abrir captura rápida"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ouvrir la saisie rapide"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "त्वरित प्रविष्टि खोलें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Buka catat cepat"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apri inserimento rapido"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "クイック入力を開く"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "빠른 기록 열기"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open snel vastleggen"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abrir captura rápida"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abrir captura rápida"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Открыть быструю запись"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "เปิดจดด่วน"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hızlı kaydı aç"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mở ghi nhanh"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开快速记录"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "開啟快速記錄"
+          }
+        }
+      }
+    },
+    "Open Settings" : {
+
+    },
+    "Open tasks" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "المهام المفتوحة"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Offene Aufgaben"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open tasks"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tareas pendientes"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tâches en cours"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "अधूरे कार्य"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tugas terbuka"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Attività aperte"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未完了のタスク"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "미완료 할 일"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Openstaande taken"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tarefas pendentes"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tarefas pendentes"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Открытые задачи"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "งานที่ยังไม่เสร็จ"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Açık görevler"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Công việc chưa hoàn thành"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未完成的任务"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未完成的任務"
+          }
+        }
+      }
+    },
+    "Open Tasks to refresh" : {
+
+    },
+    "Open to view nested subtasks" : {
+
+    },
+    "Open video" : {
+
+    },
+    "Optional title" : {
+
+    },
+    "Order" : {
+
+    },
+    "Organize and link" : {
+
+    },
+    "Organize tasks across your lists." : {
+
+    },
+    "Original device recovery key" : {
+
+    },
+    "Original location no longer exists" : {
+
+    },
+    "Original owner recovery key" : {
+
+    },
+    "Other Haru apps" : {
+
+    },
+    "Outdent" : {
+
+    },
+    "Outline" : {
+
+    },
+    "Overview" : {
+
+    },
+    "Paragraph" : {
+
+    },
+    "Parent “%@” is still completed." : {
+
+    },
+    "Parent %@" : {
+
+    },
+    "Parent issue…" : {
+
+    },
+    "Parent of" : {
+
+    },
+    "Parent of…" : {
+
+    },
+    "Parent task" : {
+
+    },
+    "Parent task: %@" : {
+
+    },
+    "Parent task…" : {
+
+    },
+    "Parent: %@" : {
+
+    },
+    "Passphrase" : {
+
+    },
+    "Paste and Match Style" : {
+
+    },
+    "Paste as Tasks" : {
+
+    },
+    "Paste map link" : {
+
+    },
+    "Paste plain text" : {
+
+    },
+    "Pause" : {
+
+    },
+    "Pause audio" : {
+
+    },
+    "Pen" : {
+
+    },
+    "Permanently delete “%@”?" : {
+
+    },
+    "Permanently Delete %lld %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Permanently Delete %1$lld %2$@"
+          }
+        }
+      }
+    },
+    "Permanently delete %lld items?" : {
+
+    },
+    "Photo Library" : {
+
+    },
+    "Photos, PDFs, recordings, and files you add will appear here." : {
+
+    },
+    "Photos, videos, recordings, and files from your entries appear here." : {
+
+    },
+    "Pick on map" : {
+
+    },
+    "Pin" : {
+
+    },
+    "Pin note" : {
+
+    },
+    "Pin to top" : {
+
+    },
+    "Pinned" : {
+
+    },
+    "Pinned only" : {
+
+    },
+    "Place reminder" : {
+
+    },
+    "Plan %@" : {
+
+    },
+    "Planned %@" : {
+
+    },
+    "Planned date" : {
+
+    },
+    "Planned or due" : {
+
+    },
+    "Play" : {
+
+    },
+    "Play audio" : {
+
+    },
+    "Playback position" : {
+
+    },
+    "Points" : {
+
+    },
+    "Preferred external maps app" : {
+
+    },
+    "Prefix" : {
+
+    },
+    "Prerequisites appear before the tasks they block." : {
+
+    },
+    "Presets" : {
+
+    },
+    "Press ⇧⌘Return to add another." : {
+
+    },
+    "Preview" : {
+
+    },
+    "Preview at %lld pt" : {
+
+    },
+    "Preview attachment" : {
+
+    },
+    "Preview attachments" : {
+
+    },
+    "Preview only. Health and Photos data stay out of your entries and exports." : {
+
+    },
+    "Previous" : {
+
+    },
+    "Previous %@" : {
+
+    },
+    "Previous dates" : {
+
+    },
+    "Previous item" : {
+
+    },
+    "Previous match" : {
+
+    },
+    "Previous task" : {
+
+    },
+    "Print and PDF" : {
+
+    },
+    "Print…" : {
+
+    },
+    "Priority" : {
+
+    },
+    "Priority %@" : {
+
+    },
+    "Priority %lld" : {
+
+    },
+    "Priority: %@" : {
+
+    },
+    "Privacy" : {
+
+    },
+    "Private inbox" : {
+
+    },
+    "Private text" : {
+
+    },
+    "Project" : {
+
+    },
+    "Project name" : {
+
+    },
+    "Project rules" : {
+
+    },
+    "Project…" : {
+
+    },
+    "Projected finish" : {
+
+    },
+    "Projects" : {
+
+    },
+    "Projects appear here when a list has a status, health, dates, milestones or dependencies." : {
+
+    },
+    "Properties" : {
+
+    },
+    "Public enrollment key" : {
+
+    },
+    "Quarter" : {
+
+    },
+    "Quick Capture" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تدوين سريع"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schnellerfassung"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quick Capture"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Captura rápida"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saisie rapide"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "तुरंत दर्ज करें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Catat cepat"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inserimento rapido"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "クイック入力"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "빠른 기록"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Snel vastleggen"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Captura rápida"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Captura rápida"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Быстрая запись"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "จดด่วน"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hızlı kayıt"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ghi nhanh"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "快速记录"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "快速記錄"
+          }
+        }
+      }
+    },
+    "Quick Capture in menu bar" : {
+
+    },
+    "Quick capture…" : {
+
+    },
+    "Quick Look" : {
+
+    },
+    "Quick plan" : {
+
+    },
+    "Quick preview" : {
+
+    },
+    "Quick thought" : {
+
+    },
+    "Re-encrypt and verify cloud history…" : {
+
+    },
+    "Re-record" : {
+
+    },
+    "Recent places" : {
+
+    },
+    "Recently Deleted" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "المحذوفة مؤخرًا"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zuletzt gelöscht"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recently Deleted"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminados recientemente"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suppressions récentes"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "हाल में डिलीट किए गए"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Baru dihapus"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminati di recente"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最近削除した項目"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "최근 삭제된 항목"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recent verwijderd"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apagados recentemente"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apagados recentemente"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Недавно удалённые"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ที่ลบล่าสุด"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Son silinenler"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Đã xóa gần đây"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最近删除"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最近刪除"
+          }
+        }
+      }
+    },
+    "Recently Deleted is empty" : {
+
+    },
+    "Recently edited" : {
+
+    },
+    "Recognize text (OCR)" : {
+
+    },
+    "Record audio" : {
+
+    },
+    "Record moods for this entry" : {
+
+    },
+    "Recorded observations" : {
+
+    },
+    "Recorded status" : {
+
+    },
+    "Recording… Click to stop" : {
+
+    },
+    "Recover older iCloud edits" : {
+
+    },
+    "Recover owner access" : {
+
+    },
+    "Recovery key" : {
+
+    },
+    "Recurrence" : {
+
+    },
+    "Recurrence: %@" : {
+
+    },
+    "Recurring" : {
+
+    },
+    "Recurring task…" : {
+
+    },
+    "Redo" : {
+
+    },
+    "References" : {
+
+    },
+    "References and related items" : {
+
+    },
+    "Reflection" : {
+
+    },
+    "Refresh" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تحديث"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aktualisieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Refresh"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Actualizar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Actualiser"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "रीफ़्रेश करें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Segarkan"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aggiorna"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "새로 고침"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vernieuw"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Atualizar"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Atualizar"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Обновить"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "รีเฟรช"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Yenile"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Làm mới"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "刷新"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新整理"
+          }
+        }
+      }
+    },
+    "Refresh events" : {
+
+    },
+    "Refresh status" : {
+
+    },
+    "Refresh watched links on this device" : {
+
+    },
+    "Refreshes about every 15 minutes while Tasks is active. Set merge and issue actions in Project overview → Workflow." : {
+
+    },
+    "Related habits" : {
+
+    },
+    "Related items (%lld)" : {
+
+    },
+    "Related to" : {
+
+    },
+    "Related to…" : {
+
+    },
+    "Relationships" : {
+
+    },
+    "Remind me" : {
+
+    },
+    "Reminder" : {
+
+    },
+    "Reminder set" : {
+
+    },
+    "Reminder: %@" : {
+
+    },
+    "Remove" : {
+
+    },
+    "Remove %@" : {
+
+    },
+    "Remove action" : {
+
+    },
+    "Remove alternate passphrase" : {
+
+    },
+    "Remove count limit" : {
+
+    },
+    "Remove dependency" : {
+
+    },
+    "Remove favorite" : {
+
+    },
+    "Remove highlight" : {
+
+    },
+    "Remove icon" : {
+
+    },
+    "Remove indexed text" : {
+
+    },
+    "Remove link" : {
+
+    },
+    "Remove milestone" : {
+
+    },
+    "Remove milestone %@" : {
+
+    },
+    "Remove parent" : {
+
+    },
+    "Remove reference" : {
+
+    },
+    "Remove reminder" : {
+
+    },
+    "Remove schedule" : {
+
+    },
+    "Remove step" : {
+
+    },
+    "Remove subtask %@" : {
+
+    },
+    "Remove template" : {
+
+    },
+    "Remove time" : {
+
+    },
+    "Remove verified legacy records…" : {
+
+    },
+    "Rename" : {
+
+    },
+    "Rename Journal" : {
+
+    },
+    "Rename view" : {
+
+    },
+    "Rename…" : {
+
+    },
+    "Reopen" : {
+
+    },
+    "Reopen " : {
+
+    },
+    "Reopen %@" : {
+
+    },
+    "Reopen parent" : {
+
+    },
+    "Reopen selected tasks" : {
+
+    },
+    "Reopen task" : {
+
+    },
+    "Reopened “%@”" : {
+
+    },
+    "Repeat" : {
+
+    },
+    "Repeat project" : {
+
+    },
+    "Repeat task" : {
+
+    },
+    "Repeat…" : {
+
+    },
+    "Repeating" : {
+
+    },
+    "Replace" : {
+
+    },
+    "Replace today's count or minutes with a measured total. Zero clears today." : {
+
+    },
+    "Requesting microphone access…" : {
+
+    },
+    "Reschedule" : {
+
+    },
+    "Reset" : {
+
+    },
+    "Reset checklist" : {
+
+    },
+    "Reset color" : {
+
+    },
+    "Reset layout" : {
+
+    },
+    "Reset position" : {
+
+    },
+    "Reset to default" : {
+
+    },
+    "Reset View to Default" : {
+
+    },
+    "Resize media" : {
+
+    },
+    "Resize panes" : {
+
+    },
+    "Restore" : {
+
+    },
+    "Restore encrypted backup…" : {
+
+    },
+    "Restore Entry" : {
+
+    },
+    "Restore label" : {
+
+    },
+    "Restore local key" : {
+
+    },
+    "Restore selected items to their original location" : {
+
+    },
+    "Restore this version" : {
+
+    },
+    "Restore this version?" : {
+
+    },
+    "Restore to %@" : {
+
+    },
+    "Restore writes a new revision of the title and text. All other fields stay as they are." : {
+
+    },
+    "Resume" : {
+
+    },
+    "Resume Draft" : {
+
+    },
+    "Retry" : {
+
+    },
+    "Retry image" : {
+
+    },
+    "Return to today" : {
+
+    },
+    "Reveal %@" : {
+
+    },
+    "Revert changes" : {
+
+    },
+    "Review" : {
+
+    },
+    "Review changes" : {
+
+    },
+    "Review this encrypted draft in Quick Capture before adding it to your library." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "راجع المسودة المشفرة في «تدوين سريع» قبل إضافتها إلى مكتبتك."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prüfe diesen verschlüsselten Entwurf in der Schnellerfassung, bevor du ihn zur Mediathek hinzufügst."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Review this encrypted draft in Quick Capture before adding it to your library."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revisa el borrador cifrado en Captura rápida antes de añadirlo a la biblioteca."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vérifiez ce brouillon chiffré dans Saisie rapide avant de l’ajouter à votre bibliothèque."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "लाइब्रेरी में जोड़ने से पहले त्वरित प्रविष्टि में एन्क्रिप्ट किया गया ड्राफ़्ट देखें।"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tinjau draf terenkripsi di Catat cepat sebelum menambahkannya ke perpustakaan."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controlla la bozza crittografata in Inserimento rapido prima di aggiungerla alla libreria."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ライブラリに追加する前に、クイック入力で暗号化された下書きを確認してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "보관함에 추가하기 전에 빠른 기록에서 암호화된 초안을 검토하세요."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controleer dit versleutelde concept in ‘Snel vastleggen’ voordat je het aan je bibliotheek toevoegt."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Revise o rascunho criptografado na Captura rápida antes de adicioná-lo à biblioteca."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reveja o rascunho cifrado na Captura rápida antes de o adicionar à biblioteca."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверьте зашифрованный черновик в разделе «Быстрая запись», прежде чем добавлять его в библиотеку."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ตรวจสอบฉบับร่างที่เข้ารหัสในจดด่วนก่อนเพิ่มไปยังคลัง"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kitaplığınıza eklemeden önce şifrelenmiş taslağı Hızlı kayıt bölümünde inceleyin."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Xem lại bản nháp đã mã hóa trong Ghi nhanh trước khi thêm vào thư viện."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加到资料库前，请在快速记录中查看这份加密草稿。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加入資料庫前，請在快速記錄中檢視此加密草稿。"
+          }
+        }
+      }
+    },
+    "Review…" : {
+
+    },
+    "Rotate sync keys…" : {
+
+    },
+    "Routine" : {
+
+    },
+    "Rules run from top to bottom. Later rules can override earlier actions. GitHub events require a watched link." : {
+
+    },
+    "Running" : {
+
+    },
+    "Save" : {
+
+    },
+    "Save & New" : {
+
+    },
+    "Save a capture draft" : {
+
+    },
+    "Save a copy…" : {
+
+    },
+    "Save a Copy…" : {
+
+    },
+    "Save as a view" : {
+
+    },
+    "Save as filter" : {
+
+    },
+    "Save as new view…" : {
+
+    },
+    "Save as template" : {
+
+    },
+    "Save as view…" : {
+
+    },
+    "Save changes" : {
+
+    },
+    "Save draft" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "حفظ المسودة"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entwurf sichern"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save draft"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Guardar borrador"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enregistrer le brouillon"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ड्राफ़्ट सहेजें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Simpan draf"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salva bozza"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下書きを保存"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "임시 저장"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bewaar concept"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salvar rascunho"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Guardar rascunho"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранить черновик"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "บันทึกฉบับร่าง"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Taslağı kaydet"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lưu bản nháp"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存草稿"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "儲存草稿"
+          }
+        }
+      }
+    },
+    "Save Draft" : {
+
+    },
+    "Save drafts first." : {
+
+    },
+    "Save encrypted copy…" : {
+
+    },
+    "Save link" : {
+
+    },
+    "Save text on this device for review in Quick Capture." : {
+
+    },
+    "Save the current configuration in %@." : {
+
+    },
+    "Save this device’s recovery key in a password manager. Keep it separate from encrypted backups." : {
+
+    },
+    "Save to" : {
+
+    },
+    "Save to Drafts" : {
+
+    },
+    "Save view" : {
+
+    },
+    "Save view…" : {
+
+    },
+    "Save your recovery key and authorize all remaining devices first. Devices without access keep local data but cannot sync." : {
+
+    },
+    "Saved views" : {
+
+    },
+    "Saving will replace this label on all tasks and in saved searches. This cannot be undone." : {
+
+    },
+    "Scan document" : {
+
+    },
+    "Scan or draw" : {
+
+    },
+    "Schedule" : {
+
+    },
+    "Schedule date" : {
+
+    },
+    "Schedule existing tasks or choose a date to create one." : {
+
+    },
+    "Schedule for %@" : {
+
+    },
+    "Schedule selected tasks" : {
+
+    },
+    "Schedule time block" : {
+
+    },
+    "Scheduled" : {
+
+    },
+    "Scheduled %@" : {
+
+    },
+    "Scheduled after deadline" : {
+
+    },
+    "Scope" : {
+
+    },
+    "Search" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "بحث"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suchen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Buscar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rechercher"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "खोजें"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cari"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cerca"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "検索"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "검색"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zoek"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Buscar"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pesquisar"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Поиск"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ค้นหา"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ara"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tìm kiếm"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜索"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜尋"
+          }
+        }
+      }
+    },
+    "Search filters" : {
+
+    },
+    "Search journal" : {
+
+    },
+    "Search journal entries…" : {
+
+    },
+    "Search media or text in images" : {
+
+    },
+    "Search media…" : {
+
+    },
+    "Search notes…" : {
+
+    },
+    "Search or create a task…" : {
+
+    },
+    "Search place or address…" : {
+
+    },
+    "Search tasks" : {
+
+    },
+    "Search Trash" : {
+
+    },
+    "Searching…" : {
+
+    },
+    "Section…" : {
+
+    },
+    "Security" : {
+
+    },
+    "Select" : {
+
+    },
+    "Select %@" : {
+
+    },
+    "Select a journal entry to see its details." : {
+
+    },
+    "Select a task to inspect its properties." : {
+
+    },
+    "Select activities for this entry" : {
+
+    },
+    "Select all" : {
+
+    },
+    "Select multiple" : {
+
+    },
+    "Select or search a location" : {
+
+    },
+    "Select parent and all descendants" : {
+
+    },
+    "Select start date" : {
+
+    },
+    "Select subtree" : {
+
+    },
+    "Select Tasks" : {
+
+    },
+    "Select through here" : {
+
+    },
+    "Selected" : {
+
+    },
+    "Selected version" : {
+
+    },
+    "Selected weekdays" : {
+
+    },
+    "Send comment" : {
+
+    },
+    "Separate items" : {
+
+    },
+    "Separate passphrase (12+ characters)" : {
+
+    },
+    "Sequential" : {
+
+    },
+    "Session history" : {
+
+    },
+    "Set alternate passphrase" : {
+
+    },
+    "Set as parent" : {
+
+    },
+    "Set end date" : {
+
+    },
+    "Set Habit Amount" : {
+
+    },
+    "Set place reminder" : {
+
+    },
+    "Set priority" : {
+
+    },
+    "Set reminder" : {
+
+    },
+    "Set Today's Habit Amount" : {
+
+    },
+    "Set up recurrence…" : {
+
+    },
+    "Settings" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "الإعدادات"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einstellungen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Settings"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ajustes"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Réglages"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "सेटिंग्स"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pengaturan"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impostazioni"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "設定"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "설정"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Instellingen"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ajustes"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Definições"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Настройки"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "การตั้งค่า"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ayarlar"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cài đặt"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "設定"
+          }
+        }
+      }
+    },
+    "Shade weekends" : {
+
+    },
+    "Share habit link" : {
+
+    },
+    "Share text, a link, image, PDF or audio." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "شارك نصًا أو رابطًا أو صورة أو ملف PDF أو مقطعًا صوتيًا."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teile Text, einen Link, ein Bild, eine PDF- oder Audiodatei."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share text, a link, image, PDF or audio."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Comparte texto, un enlace, una imagen, un PDF o audio."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Partagez du texte, un lien, une image, un PDF ou du son."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "टेक्स्ट, लिंक, इमेज, PDF या ऑडियो शेयर करें।"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bagikan teks, tautan, gambar, PDF, atau audio."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Condividi testo, un link, un’immagine, un PDF o un audio."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "テキスト、リンク、画像、PDF、または音声を共有してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "텍스트, 링크, 이미지, PDF 또는 오디오를 공유하세요."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deel tekst, een link, een afbeelding, een pdf of audio."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compartilhe texto, link, imagem, PDF ou áudio."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Partilhe texto, uma ligação, uma imagem, um PDF ou áudio."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Поделитесь текстом, ссылкой, изображением, PDF или аудио."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "แชร์ข้อความ ลิงก์ รูปภาพ PDF หรือเสียง"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Metin, bağlantı, resim, PDF veya ses paylaşın."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chia sẻ văn bản, liên kết, hình ảnh, PDF hoặc âm thanh."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请分享文本、链接、图片、PDF 或音频。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "請分享文字、連結、圖片、PDF 或音訊。"
+          }
+        }
+      }
+    },
+    "Shopping" : {
+
+    },
+    "Shorten the draft to 1 MiB." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "قلّل حجم المسودة إلى 1 MiB."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kürze den Entwurf auf 1 MiB."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shorten the draft to 1 MiB."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reduce el borrador a 1 MiB."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Réduisez le brouillon à 1 Mio."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ड्राफ़्ट का आकार 1 MiB तक कम करें।"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kurangi ukuran draf menjadi 1 MiB."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riduci la bozza a 1 MiB."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下書きを1 MiB以下にしてください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "초안 크기를 1 MiB 이하로 줄이세요."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verklein het concept tot 1 MiB."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reduza o rascunho para 1 MiB."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reduza o rascunho para 1 MiB."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Уменьшите размер черновика до 1 МиБ."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ลดขนาดฉบับร่างให้เหลือ 1 MiB"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Taslağı 1 MiB boyutuna düşürün."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Giảm kích thước bản nháp xuống 1 MiB."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请将草稿缩减至 1 MiB 以内。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "請將草稿縮減至 1 MiB 以內。"
+          }
+        }
+      }
+    },
+    "Show %@" : {
+
+    },
+    "Show actions" : {
+
+    },
+    "Show all" : {
+
+    },
+    "Show ancestors" : {
+
+    },
+    "Show backlinks" : {
+
+    },
+    "Show column" : {
+
+    },
+    "Show completed" : {
+
+    },
+    "Show deadlines" : {
+
+    },
+    "Show details" : {
+
+    },
+    "Show habits" : {
+
+    },
+    "Show hidden and archived" : {
+
+    },
+    "Show in graph" : {
+
+    },
+    "Show in widget" : {
+
+    },
+    "Show more" : {
+
+    },
+    "Show more messages" : {
+
+    },
+    "Show more results" : {
+
+    },
+    "Show photos taken this day" : {
+
+    },
+    "Show recovery key…" : {
+
+    },
+    "Show security details" : {
+
+    },
+    "Show Sidebar" : {
+
+    },
+    "Show steps from Health" : {
+
+    },
+    "Show subtasks" : {
+
+    },
+    "Show task IDs in lists and boards" : {
+
+    },
+    "Show unconnected" : {
+
+    },
+    "Sketch" : {
+
+    },
+    "Skip occurrence" : {
+
+    },
+    "Skipped occurrences" : {
+
+    },
+    "Snooze" : {
+
+    },
+    "Snooze 1 hour" : {
+
+    },
+    "Snooze 10 min" : {
+
+    },
+    "Sort notes" : {
+
+    },
+    "Source URL" : {
+
+    },
+    "Sparkles" : {
+
+    },
+    "Specific days" : {
+
+    },
+    "Split Editor" : {
+
+    },
+    "Split into tasks" : {
+
+    },
+    "Stage" : {
+
+    },
+    "Stage name" : {
+
+    },
+    "Star" : {
+
+    },
+    "Start" : {
+
+    },
+    "Start date" : {
+
+    },
+    "Start focus" : {
+
+    },
+    "Start focus timer" : {
+
+    },
+    "Start focus timer when entering In progress" : {
+
+    },
+    "Start Pomodoro" : {
+
+    },
+    "Start recording" : {
+
+    },
+    "Start writing in %@." : {
+      "comment" : "Widget text. The placeholder is the full app name, e.g. Haru Tasks.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ابدأ الكتابة في %@."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Beginne in %@ zu schreiben."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start writing in %@."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Empieza a escribir en %@."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Commencez à écrire dans %@."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ में लिखना शुरू करें।"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mulai menulis di %@."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inizia a scrivere in %@."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@で書き始めましょう。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@에서 작성을 시작하세요."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Begin met schrijven in %@."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Comece a escrever no %@."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Comece a escrever no %@."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Начните писать в %@."
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "เริ่มเขียนใน %@"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ ile yazmaya başlayın."
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bắt đầu viết trong %@."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 %@ 中开始书写。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 %@ 中開始書寫。"
+          }
+        }
+      }
+    },
+    "Start writing…" : {
+
+    },
+    "Start: %@" : {
+
+    },
+    "Status" : {
+
+    },
+    "Status: %@" : {
+
+    },
+    "Step name" : {
+
+    },
+    "Stop" : {
+
+    },
+    "Stop focus timer" : {
+
+    },
+    "Stop recording" : {
+
+    },
+    "Stop repeating" : {
+
+    },
+    "Stroke width" : {
+
+    },
+    "Sub-issue of…" : {
+
+    },
+    "Sub-issue…" : {
+
+    },
+    "Subject" : {
+
+    },
+    "Sublists" : {
+
+    },
+    "Subscribe" : {
+
+    },
+    "Subscribe / Unsubscribe" : {
+
+    },
+    "Subscribe to task reminders" : {
+
+    },
+    "Subscribed" : {
+
+    },
+    "Subtask display options" : {
+
+    },
+    "Subtask of %@" : {
+
+    },
+    "Subtask title" : {
+
+    },
+    "Subtasks" : {
+
+    },
+    "Subtract" : {
+
+    },
+    "Subtract %lld from %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Subtract %1$lld from %2$@"
+          }
+        }
+      }
+    },
+    "Suggestions" : {
+
+    },
+    "Switch or manage saved views" : {
+
+    },
+    "Switch to compact agenda" : {
+
+    },
+    "Switch to hourly timeline" : {
+
+    },
+    "Switch to recurring task" : {
+
+    },
+    "Sync & Data" : {
+
+    },
+    "Sync needs attention" : {
+
+    },
+    "Sync now" : {
+
+    },
+    "Sync Now" : {
+
+    },
+    "Sync security" : {
+
+    },
+    "Synced %@" : {
+
+    },
+    "Syncing…" : {
+
+    },
+    "System" : {
+
+    },
+    "Tab bar" : {
+
+    },
+    "Table" : {
+
+    },
+    "Tags" : {
+
+    },
+    "Tap the map to choose a place" : {
+
+    },
+    "Target" : {
+
+    },
+    "Target date" : {
+
+    },
+    "Task" : {
+
+    },
+    "Task closed or occurrence ended. The event is unchanged." : {
+
+    },
+    "Task created in %@" : {
+
+    },
+    "Task description" : {
+
+    },
+    "Task hierarchy" : {
+
+    },
+    "Task sequence" : {
+
+    },
+    "Task shortcuts…" : {
+
+    },
+    "Task title" : {
+
+    },
+    "Tasks" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "المهام"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufgaben"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tasks"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tareas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tâches"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कार्य"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tugas"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Attività"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "タスク"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "할 일"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Taken"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tarefas"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tarefas"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Задачи"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "งาน"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Görevler"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Công việc"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任务"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任務"
+          }
+        }
+      }
+    },
+    "Tasks completed over the last eight weeks" : {
+
+    },
+    "Template…" : {
+
+    },
+    "Templates" : {
+
+    },
+    "Templates…" : {
+
+    },
+    "Text" : {
+
+    },
+    "Text size" : {
+
+    },
+    "Text styles" : {
+
+    },
+    "Text to capture" : {
+
+    },
+    "The board changed. Try again." : {
+
+    },
+    "The event shares the task title and link. Review later edits here before applying them to either app." : {
+
+    },
+    "The initial sync key uses iCloud Keychain. Keep encrypted backups and their recovery key separately." : {
+
+    },
+    "The selected place syncs with this task. iOS checks the region on authorized devices until you close the task or remove the reminder. Haru does not record visits." : {
+
+    },
+    "Theme" : {
+
+    },
+    "Then" : {
+
+    },
+    "This block can’t be updated. Unlink it to keep the event unchanged." : {
+
+    },
+    "This cannot be undone." : {
+
+    },
+    "This check-in is unavailable or has changed." : {
+
+    },
+    "This folder and its %lld %@ will be moved to Trash." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "This folder and its %1$lld %2$@ will be moved to Trash."
+          }
+        }
+      }
+    },
+    "This folder will be moved to Trash." : {
+
+    },
+    "This habit changed on another device. Review your edits before leaving." : {
+
+    },
+    "This journal and its %lld %@ will be moved to Trash." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "This journal and its %1$lld %2$@ will be moved to Trash."
+          }
+        }
+      }
+    },
+    "This journal will be moved to Trash." : {
+
+    },
+    "This library, including Trash, will sync with the current iCloud account. The other Haru apps have their own settings." : {
+
+    },
+    "This list and its %lld %@ will be moved to Trash." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "This list and its %1$lld %2$@ will be moved to Trash."
+          }
+        }
+      }
+    },
+    "This list contains %lld %@ and %lld %@." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "This list contains %1$lld %2$@ and %3$lld %4$@."
+          }
+        }
+      }
+    },
+    "This list only" : {
+
+    },
+    "This list will be moved to Trash." : {
+
+    },
+    "This note is unavailable." : {
+
+    },
+    "This removes the %@ from all items and saved views. The items themselves are kept." : {
+
+    },
+    "This replaces the label on all tasks and saved views. This cannot be undone." : {
+
+    },
+    "This task is in Trash." : {
+
+    },
+    "This text is searchable on this device wherever the attachment appears." : {
+
+    },
+    "This will permanently remove %lld %@ from Trash. This cannot be undone." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "This will permanently remove %1$lld %2$@ from Trash. This cannot be undone."
+          }
+        }
+      }
+    },
+    "Through" : {
+
+    },
+    "Thumbnail size" : {
+
+    },
+    "Time" : {
+
+    },
+    "Time in stage" : {
+
+    },
+    "Timeline" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "المخطط الزمني"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zeitleiste"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Timeline"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cronología"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chronologie"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "टाइमलाइन"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linimasa"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cronologia"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "タイムライン"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "타임라인"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tijdlijn"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linha do tempo"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cronologia"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Хронология"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ไทม์ไลน์"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zaman çizelgesi"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dòng thời gian"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "时间线"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "時間軸"
+          }
+        }
+      }
+    },
+    "Title" : {
+
+    },
+    "Title and text are unchanged." : {
+
+    },
+    "Title only" : {
+
+    },
+    "Title, status or ID" : {
+
+    },
+    "Today" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اليوم"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Heute"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Today"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hoy"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aujourd’hui"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "आज"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hari ini"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oggi"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "今日"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "오늘"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vandaag"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hoje"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hoje"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сегодня"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "วันนี้"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bugün"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hôm nay"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "今天"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "今天"
+          }
+        }
+      }
+    },
+    "Toggle completed" : {
+
+    },
+    "Toggle Markdown source" : {
+
+    },
+    "Toggle selected task" : {
+
+    },
+    "Tomorrow" : {
+
+    },
+    "Tomorrow at 9:00 AM" : {
+
+    },
+    "Too large to compare. View the selected version to read the full text." : {
+
+    },
+    "Tools" : {
+
+    },
+    "Total entries" : {
+
+    },
+    "Total today" : {
+
+    },
+    "Track" : {
+
+    },
+    "Track as habit" : {
+
+    },
+    "Track edits on this device" : {
+
+    },
+    "Tracked blocks (%lld)" : {
+
+    },
+    "Tracking supports fixed daily or weekly tasks without subtasks, embedded content or a repeat count." : {
+
+    },
+    "Transcribe" : {
+
+    },
+    "Transcribing…" : {
+
+    },
+    "Transcript" : {
+
+    },
+    "Trash" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "سلة المهملات"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Papierkorb"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trash"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Papelera"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Corbeille"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कूड़ेदान"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tong sampah"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cestino"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ゴミ箱"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "휴지통"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prullenmand"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lixo"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lixo"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Корзина"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ถังขยะ"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Çöp sepeti"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Thùng rác"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "废纸篓"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "垃圾桶"
+          }
+        }
+      }
+    },
+    "Trash is empty" : {
+
+    },
+    "Travel" : {
+
+    },
+    "Try a different filename or indexed text query." : {
+
+    },
+    "Try a different search query or media filter." : {
+
+    },
+    "Type a date…" : {
+
+    },
+    "Type a name above and press Return to create one." : {
+
+    },
+    "Type a title above to create and embed a new task." : {
+
+    },
+    "Unable to update the Habits widget. Open Tasks to retry." : {
+
+    },
+    "Unavailable" : {
+
+    },
+    "Unavailable note" : {
+
+    },
+    "Undo" : {
+
+    },
+    "Undo %@" : {
+
+    },
+    "Unestimated" : {
+
+    },
+    "Unfiled" : {
+
+    },
+    "Unfinished" : {
+
+    },
+    "Unlink" : {
+
+    },
+    "Unlink block" : {
+
+    },
+    "Unlinking stops tracking edits and keeps both items." : {
+
+    },
+    "Unlock Journal" : {
+
+    },
+    "Unlock private text" : {
+
+    },
+    "Unlock private text…" : {
+
+    },
+    "Unpin" : {
+
+    },
+    "Unsaved changes" : {
+
+    },
+    "Unscheduled" : {
+
+    },
+    "Unscheduled %lld" : {
+
+    },
+    "Unscheduled tasks" : {
+
+    },
+    "Unset" : {
+
+    },
+    "Unsubscribe" : {
+
+    },
+    "Unsubscribe from task reminders" : {
+
+    },
+    "Upcoming" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "القادمة"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Demnächst"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Upcoming"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Próximas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "À venir"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "आगामी"
+          }
+        },
+        "id" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mendatang"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In programma"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "近日中"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "예정"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Binnenkort"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Próximas"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Próximas"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Предстоящие"
+          }
+        },
+        "th" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "เร็ว ๆ นี้"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Yaklaşanlar"
+          }
+        },
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sắp tới"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "即将到来"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "即將到來"
+          }
+        }
+      }
+    },
+    "Update %@" : {
+
+    },
+    "Update calendar event" : {
+
+    },
+    "Update habit" : {
+
+    },
+    "Use \"%@\"" : {
+
+    },
+    "Use a fine-grained token with read access to Issues or Pull requests for this repository. It stays in this device’s Keychain." : {
+
+    },
+    "Use a github.com issue or pull request link." : {
+
+    },
+    "Use as Default for Projects" : {
+
+    },
+    "Use as Default for Task Views" : {
+
+    },
+    "Use Current Location" : {
+
+    },
+    "Use event title, time and duration" : {
+
+    },
+    "Use Full Width" : {
+
+    },
+    "Use passphrase" : {
+
+    },
+    "Use quotes for an exact phrase, ㅅㅇ for 서울, or a trailing ~ for a typo, like meetign~." : {
+
+    },
+    "Use Reading Width" : {
+
+    },
+    "Use Selection for Find" : {
+
+    },
+    "Use the selection bar to edit selected tasks." : {
+
+    },
+    "Verify and connect" : {
+
+    },
+    "Version" : {
+
+    },
+    "Version history" : {
+
+    },
+    "View actions" : {
+
+    },
+    "View connections" : {
+
+    },
+    "View name" : {
+
+    },
+    "Views in %@" : {
+
+    },
+    "Voice Memo" : {
+
+    },
+    "Warning" : {
+
+    },
+    "Warning: %@" : {
+
+    },
+    "Watch status changes" : {
+
+    },
+    "Week" : {
+
+    },
+    "Week containing" : {
+
+    },
+    "Week of %@ · %lld completed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Week of %1$@ · %2$lld completed"
+          }
+        }
+      }
+    },
+    "Weekly goal" : {
+
+    },
+    "Weeks" : {
+
+    },
+    "What needs to be done?" : {
+
+    },
+    "What’s on your mind?" : {
+
+    },
+    "When" : {
+
+    },
+    "Whiteboard" : {
+
+    },
+    "Width" : {
+
+    },
+    "With attachments" : {
+
+    },
+    "Work sessions" : {
+
+    },
+    "Workflow stage" : {
+
+    },
+    "Workflow stages" : {
+
+    },
+    "Write a comment…" : {
+
+    },
+    "Writing tools" : {
+
+    },
+    "Year" : {
+
+    },
+    "Years" : {
+
+    },
+    "Yesterday" : {
+
+    },
+    "You have a habit reminder." : {
+
+    },
+    "Your library is encrypted on this device." : {
+
+    },
+    "Zoom in" : {
+
+    },
+    "Zoom out" : {
+
+    },
+    "Zoom to selection" : {
+
+    }
+  },
+  "version" : "1.0"
+}

@@ -1,4 +1,6 @@
 //! Offline civil calendars shared by capture and task recurrence.
+mod local;
+pub use local::{region, wall_time, Gap, LocalError, APPLE_EPOCH};
 use chrono::{Datelike, Days, NaiveDate};
 fn table(kind: &str) -> Option<&'static [u8]> {
     Some(match kind {

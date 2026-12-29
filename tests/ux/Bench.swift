@@ -27,7 +27,11 @@ import SwiftUI
         fflush(stdout)
         if CommandLine.arguments.contains("--layout") {
           _ = NSApplication.shared
+          #if TASKS
+          let host = taskDesktop(w)
+          #else
           let host = NSHostingView(rootView: Root(w: w))
+          #endif
           host.frame = NSRect(x: 0, y: 0, width: Product.width, height: 730)
           host.layoutSubtreeIfNeeded()
           precondition(!host.subviews.isEmpty || host.fittingSize.width > 0)

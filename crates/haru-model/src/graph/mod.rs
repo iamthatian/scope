@@ -102,6 +102,8 @@ pub fn snapshot(
     incoming: Vec<Incoming>,
 ) -> Result<Snapshot> {
     let tasks = domain == Domain::Tasks;
+    // Native spatial clients measure their own labels and place components locally.
+    let spatial = query.flow == Some(Flow::Spatial);
     let mode = query.projection.unwrap_or(if tasks {
         Projection::Dependencies
     } else {
@@ -163,8 +165,11 @@ pub fn snapshot(
         let Some(id) = row["id"].as_str() else {
             continue;
         };
-        let project =
-            tasks && row["kind"] == "project" && mode == Projection::All && row["removed"] != true;
+        let project = tasks
+            && !spatial
+            && row["kind"] == "project"
+            && mode == Projection::All
+            && row["removed"] != true;
         if !project && !active.contains_key(id) {
             continue;
         }
@@ -257,7 +262,7 @@ pub fn snapshot(
                     edges.insert((key(domain, parent), k.clone(), Relation::ParentOf), None);
                 }
                 if tasks {
-                    if let Some(p) = row["collectionID"].as_str() {
+                    if let Some(p) = row["collectionID"].as_str().filter(|_| !spatial) {
                         edges.insert((key(domain, p), k.clone(), Relation::ParentOf), None);
                     }
                     if let Some(orig) = row["duplicateOf"].as_str() {
@@ -327,8 +332,9 @@ pub fn snapshot(
     };
     let mut chosen: Vec<_> = distances.iter().map(|(id, d)| (*d, id)).collect();
     chosen.sort_unstable();
-    let truncated = chosen.len() > LIMIT;
-    let selected: BTreeSet<_> = chosen.into_iter().take(LIMIT).map(|(_, k)| k).collect();
+    let limit = if spatial { 2000 } else { LIMIT };
+    let truncated = chosen.len() > limit;
+    let selected: BTreeSet<_> = chosen.into_iter().take(limit).map(|(_, k)| k).collect();
     nodes.retain(|k, _| selected.contains(k));
     conflicts.retain(|e| nodes.contains_key(&e.target));
     conflicts.sort_by(|a, b| (&a.source, &a.target).cmp(&(&b.source, &b.target)));
@@ -361,7 +367,7 @@ pub fn snapshot(
     layout::arrange(
         &mut graph,
         layered,
-        query.flow == Some(Flow::Vertical),
+        query.flow,
         query.focus.as_ref().map(|s| key(domain, s)),
         durations,
     )?;

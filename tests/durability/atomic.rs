@@ -4,7 +4,8 @@ use haru_storage::Store;
 use serde_json::json;
 #[test]
 fn atomic_inline_completion() {
-    let path = std::env::temp_dir().join(format!("haru-atomic-{}.sqlite", std::process::id()));
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("library.sqlite");
     let path = path.to_str().unwrap();
     let mut db = Store::open(path, Domain::Tasks).unwrap();
     assert!(Store::open(path, Domain::Journal).is_err());
@@ -45,7 +46,6 @@ fn atomic_inline_completion() {
     assert_eq!(checkpoint(), committed);
     drop(before);
     drop(db);
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -442,4 +442,123 @@ fn native_planner_matches_committed_changes_and_rejects_stale_versions() {
     let plan = run(&mut db, &q).unwrap();
     assert_eq!(plan["rows"][0]["order"], json!([]));
     assert_eq!(plan["rows"][0]["stages"]["x"], "done");
+}
+
+#[test]
+fn trash_lifecycle_collections_restore_and_purge_tombstones() {
+    let mut db = Store::open(":memory:", Domain::Tasks).unwrap();
+    let project = json!({"id":"group:p1","kind":"project","name":"Old website","body":"","revision":1});
+    let t1 = json!({"id":"t1","title":"Redesign nav","body":"details","project":"","collectionID":"group:p1","trashed":false,"modified":10,"revision":1});
+    let t2 = json!({"id":"t2","title":"Standalone","body":"solo","project":"","collectionID":"group:p1","trashed":false,"modified":11,"revision":1});
+    db.save(&project).unwrap();
+    db.save(&t1).unwrap();
+    db.save(&t2).unwrap();
+
+    // 1. Delete standalone task -> records deletedAt and preserves original collectionID.
+    let undo_t2 = run(
+        &mut db,
+        &json!({"action":"taskChange","targets":[{"id":"t2","revision":1}],"now":100,"command":"trash"}),
+    )
+    .unwrap()["name"]
+        .clone();
+    let trashed_t2 = db.get("t2").unwrap();
+    assert_eq!(trashed_t2["trashed"], true);
+    assert_eq!(trashed_t2["deletedAt"], 100.0);
+    assert_eq!(trashed_t2["collectionID"], "group:p1");
+
+    // Undo restores immediately.
+    run(
+        &mut db,
+        &json!({"action":"reverseSelection","data":undo_t2,"now":101}),
+    )
+    .unwrap();
+    let restored_t2 = db.get("t2").unwrap();
+    assert_eq!(restored_t2["trashed"], false);
+    assert!(restored_t2["deletedAt"].is_null());
+
+    // 2. Delete project -> moves project and its active tasks to Trash together.
+    let undo_proj = run(
+        &mut db,
+        &json!({"action":"organize","targets":[{"id":"group:p1","revision":1}],"now":200,"command":"trashCollection"}),
+    )
+    .unwrap()["name"]
+        .clone();
+    assert_eq!(db.get("group:p1").unwrap()["trashed"], true);
+    assert_eq!(db.get("group:p1").unwrap()["deletedAt"], 200.0);
+    assert_eq!(db.get("t1").unwrap()["trashed"], true);
+    assert_eq!(db.get("t1").unwrap()["trashedWith"], "group:p1");
+    assert_eq!(db.get("t2").unwrap()["trashed"], true);
+    assert_eq!(db.get("t2").unwrap()["trashedWith"], "group:p1");
+
+    // Undo collection trash restores both project and tasks atomically.
+    run(
+        &mut db,
+        &json!({"action":"reverseSelection","data":undo_proj,"now":201}),
+    )
+    .unwrap();
+    assert_ne!(db.get("group:p1").unwrap()["trashed"], true);
+    assert_eq!(db.get("t1").unwrap()["trashed"], false);
+    assert_eq!(db.get("t2").unwrap()["trashed"], false);
+
+    // 3. Re-trash project, then restore via restoreCollection.
+    let rev_p1 = db.get("group:p1").unwrap()["revision"].as_i64().unwrap();
+    run(
+        &mut db,
+        &json!({"action":"organize","targets":[{"id":"group:p1","revision":rev_p1}],"now":300,"command":"trashCollection"}),
+    )
+    .unwrap();
+    let rev_p1 = db.get("group:p1").unwrap()["revision"].as_i64().unwrap();
+    run(
+        &mut db,
+        &json!({"action":"organize","targets":[{"id":"group:p1","revision":rev_p1}],"now":301,"command":"restoreCollection"}),
+    )
+    .unwrap();
+    assert_ne!(db.get("group:p1").unwrap()["trashed"], true);
+    assert_eq!(db.get("t1").unwrap()["trashed"], false);
+    assert_eq!(db.get("t1").unwrap()["collectionID"], "group:p1");
+
+    // 4. Trash t2 individually, purge project, then restore t2 to explicit recovery location (Inbox = "").
+    let rev_t2 = db.get("t2").unwrap()["revision"].as_i64().unwrap();
+    run(
+        &mut db,
+        &json!({"action":"organize","targets":[{"id":"t2","revision":rev_t2}],"now":400,"command":"trash"}),
+    )
+    .unwrap();
+    let rev_p1 = db.get("group:p1").unwrap()["revision"].as_i64().unwrap();
+    run(
+        &mut db,
+        &json!({"action":"organize","targets":[{"id":"group:p1","revision":rev_p1}],"now":401,"command":"trashCollection"}),
+    )
+    .unwrap();
+    let rev_p1 = db.get("group:p1").unwrap()["revision"].as_i64().unwrap();
+    run(
+        &mut db,
+        &json!({"action":"organize","targets":[{"id":"group:p1","revision":rev_p1}],"now":402,"command":"purgeCollection"}),
+    )
+    .unwrap();
+
+    // Purged project & t1 remain tombstones in SQLite for sync, but are hidden from catalog/load.
+    assert_eq!(db.get("group:p1").unwrap()["purged"], true);
+    assert_eq!(db.get("t1").unwrap()["purged"], true);
+    assert_eq!(db.get("t1").unwrap()["body"], "");
+    let loaded = run(&mut db, &json!({"action":"load"})).unwrap();
+    assert_eq!(loaded["groups"].as_array().unwrap().len(), 0);
+    assert_eq!(loaded["rows"].as_array().unwrap().len(), 0);
+
+    // Wait: t2 had collectionID = "group:p1" so purgeCollection also purged trashed items in group:p1.
+    // Test standalone item purge + explicit recovery on a fresh task.
+    let t3 = json!({"id":"t3","title":"Recoverable","body":"keep me","project":"","trashed":false,"modified":405,"revision":1});
+    db.save(&t3).unwrap();
+    run(
+        &mut db,
+        &json!({"action":"organize","targets":[{"id":"t3","revision":1}],"now":406,"command":"trash"}),
+    )
+    .unwrap();
+    run(
+        &mut db,
+        &json!({"action":"organize","targets":[{"id":"t3","revision":2}],"now":407,"command":"restore","name":""}),
+    )
+    .unwrap();
+    assert_eq!(db.get("t3").unwrap()["trashed"], false);
+    assert!(db.get("t3").unwrap()["collectionID"].is_null());
 }

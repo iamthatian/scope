@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "Trình cắt nội dung Haru"
+  },
+  "description": {
+    "message": "Lưu văn bản hoặc bài viết kèm nguồn dưới dạng Markdown cho Haru."
+  },
+  "title": {
+    "message": "Tiêu đề"
+  },
+  "text": {
+    "message": "Văn bản đã chọn hoặc bài viết"
+  },
+  "source": {
+    "message": "URL nguồn"
+  },
+  "task": {
+    "message": "Xem lại trong Haru Tasks"
+  },
+  "save": {
+    "message": "Lưu Markdown"
+  },
+  "instructions": {
+    "message": "Nhập tệp trong Haru qua Capture and export → Choose files."
+  },
+  "selectText": {
+    "message": "Chọn văn bản rồi mở lại tiện ích."
+  },
+  "unavailable": {
+    "message": "Không thể lưu trang này. Hãy thử một bài viết trên web."
+  },
+  "invalidURL": {
+    "message": "Nhập URL HTTP hoặc HTTPS không chứa thông tin đăng nhập."
+  },
+  "tooLarge": {
+    "message": "Chọn dưới 32 MiB văn bản."
+  },
+  "missingTitle": {
+    "message": "Nhập tiêu đề."
+  },
+  "tooLong": {
+    "message": "Chọn ít hơn hoặc lưu dưới dạng Markdown."
+  }
+}

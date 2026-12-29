@@ -2,9 +2,10 @@ use haru_model::{Domain, Result};
 use rusqlite::Connection;
 use serde_json::Value;
 
-pub(crate) const SCHEMA_VERSION: i64 = 10;
+pub(crate) const SCHEMA_VERSION: i64 = 11;
 
 pub struct Store {
+    pub(crate) auto_complete_parent: Option<bool>,
     pub(crate) ranked: std::cell::RefCell<Option<crate::search::Ranking>>,
     pub(crate) task_cache: Option<crate::schedule::Cache>,
     pub(crate) automation: Option<crate::automation::Origin>,
@@ -15,6 +16,10 @@ pub struct Store {
     pub(crate) domain: Domain,
 }
 impl Store {
+    pub fn set_auto_complete_parent(&mut self, enabled: Option<bool>) {
+        self.auto_complete_parent = enabled;
+    }
+
     pub fn domain(&self) -> Domain {
         self.domain
     }
@@ -75,7 +80,7 @@ impl Store {
         if version > SCHEMA_VERSION || (version != 0 && owner != tag) {
             return Err("Incompatible Haru database".into());
         }
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS history(entity TEXT NOT NULL,rev INTEGER NOT NULL,at INTEGER NOT NULL,frontier BLOB NOT NULL,PRIMARY KEY(entity,rev)) WITHOUT ROWID")?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS rich_original(entity TEXT PRIMARY KEY,rev INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS history(entity TEXT NOT NULL,rev INTEGER NOT NULL,at INTEGER NOT NULL,frontier BLOB NOT NULL,PRIMARY KEY(entity,rev)) WITHOUT ROWID")?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS recent_changes(generation INTEGER PRIMARY KEY, entity TEXT NOT NULL)")?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS capture_drafts(id TEXT PRIMARY KEY,queue TEXT NOT NULL,revision INTEGER NOT NULL,preview TEXT NOT NULL,data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS capture_receipts(id TEXT PRIMARY KEY,digest TEXT NOT NULL,entity TEXT NOT NULL) WITHOUT ROWID;")?;
@@ -83,8 +88,13 @@ impl Store {
             tx.execute_batch(&format!("
         CREATE TABLE IF NOT EXISTS {table}(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY REFERENCES {table}(id), revision INTEGER NOT NULL);
-        PRAGMA application_id={tag}; PRAGMA user_version=2;"))?;
+        PRAGMA application_id={tag};"))?;
             crate::replication::migrate(&tx, domain, table, peer as u64)?;
+        }
+        if domain == Domain::Tasks {
+            tx.execute_batch("CREATE INDEX IF NOT EXISTS task_reference_numbers
+                ON tasks(json_extract(data,'$.taskReference.namespace'), json_extract(data,'$.taskReference.number'))
+                WHERE json_extract(data,'$.taskReference.namespace') IS NOT NULL")?;
         }
         // Older clients would drop collection references on the next text edit.
         tx.execute_batch(
@@ -92,35 +102,30 @@ impl Store {
         )?;
         if version < 4 {
             crate::search::build(&tx, table)?;
-            tx.execute_batch("PRAGMA user_version=4;")?;
         }
         if version < 5 {
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,payload BLOB NOT NULL); PRAGMA user_version=5;")?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY,payload BLOB NOT NULL);",
+            )?;
         }
-        // Version 5 writers would erase recurrence and search tombstones
-        // when encoding a document edited after the upgrade.
-        if version < 6 {
-            tx.execute_batch("PRAGMA user_version=6;")?;
-        }
-        if version < 7 {
-            // Older clients drop project settings, aliases and properties on save.
-            tx.execute_batch("PRAGMA user_version=7;")?;
-        }
-        if version < 8 {
-            // Older writers omit place alerts and journal reflection fields.
-            tx.execute_batch("PRAGMA user_version=8;")?;
-        }
-        if version < 10 {
+        // Publish the writer compatibility floor only after rebuilding all derived terms.
+        if version < SCHEMA_VERSION {
             crate::search::migrate(&tx)?;
-            tx.execute_batch("PRAGMA user_version=10;")?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS automation_log(
             seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL,
             operation TEXT NOT NULL, entity TEXT NOT NULL, revision INTEGER NOT NULL)",
         )?;
+        if domain == Domain::Journal {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS journal_entry_date ON entries(json_extract(data,'$.date'))",
+            )?;
+        }
         tx.commit()?;
         Ok(Self {
+            auto_complete_parent: None,
             ranked: Default::default(),
             task_cache: None,
             key_id: None,
@@ -130,6 +135,22 @@ impl Store {
             domain,
             peer: peer as u64,
         })
+    }
+
+    /// Keep row order and let the model apply the exact local-day boundaries.
+    /// A small margin covers floating-point conversion differences in SQLite.
+    pub fn journal_candidates(&self, start: f64, end: f64) -> Result<Vec<Value>> {
+        if self.domain != Domain::Journal {
+            return Err("Expected a journal".into());
+        }
+        let mut query = self.db.prepare(
+            "SELECT data FROM entries WHERE json_extract(data,'$.date') BETWEEN ? AND ? ORDER BY rowid",
+        )?;
+        let mut entries = Vec::new();
+        for data in query.query_map([start - 1.0, end + 1.0], |r| r.get::<_, String>(0))? {
+            entries.push(serde_json::from_str(&data?)?);
+        }
+        Ok(entries)
     }
 
     pub fn rows(&self) -> Result<Vec<Value>> {
@@ -165,6 +186,7 @@ impl Store {
         for result in q.query_map([since], |r| r.get::<_, String>(0))? {
             let row: Value = serde_json::from_str(&result?)?;
             if row.get("kind").is_some()
+                || row["purged"] == true
                 || row["collectionID"]
                     .as_str()
                     .is_some_and(|s| s.starts_with("legacy:"))
@@ -177,5 +199,41 @@ impl Store {
             rows.push(row);
         }
         Ok(Some(rows))
+    }
+}
+
+#[cfg(test)]
+mod journal_range_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn indexed_review_matches_full_scan_at_day_boundaries_and_after_edits() {
+        let store = Store::open(":memory:", Domain::Journal).unwrap();
+        let request = json!({"boundaries":[0.0, 82800.0, 172800.0]});
+        let verify = || {
+            let candidates = store.journal_candidates(0.0, 172800.0).unwrap();
+            let all = store.rows().unwrap();
+            assert!(candidates.len() < all.len());
+            assert_eq!(
+                haru_model::journal::review(&candidates, &request).unwrap(),
+                haru_model::journal::review(&all, &request).unwrap()
+            );
+        };
+        for (id, date) in [172800.0, 82800.0, 0.0, -0.01, 82799.99, 500000.0, -100.0]
+            .into_iter()
+            .enumerate()
+        {
+            let entry = json!({"id":id.to_string(),"date":date,"trashed":false,"body":"test"});
+            store.db.execute(
+                "INSERT INTO entries VALUES(?,1,?)",
+                [id.to_string(), entry.to_string()],
+            ).unwrap();
+        }
+        verify();
+        store.db.execute(
+            "UPDATE entries SET data=json_set(data,'$.date',1.0) WHERE id='5'", [],
+        ).unwrap();
+        verify();
     }
 }

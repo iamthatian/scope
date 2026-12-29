@@ -28,7 +28,7 @@
       do {
         let kind = Product.kind
         guard CloudSync.provisioned(kind) else { throw CocoaError(.fileReadNoPermission) }
-        let request = try Storage.Request(kind, "libraryStatus")
+        let request = try Storage.Request(kind, .libraryStatus)
         let result = try Storage.perform(request, as: String.self)
         guard let stats = result.dataStatus else { throw CocoaError(.fileReadCorruptFile) }
         print(
@@ -119,7 +119,7 @@
     }
     static func perform(_ grant: String, _ command: String) throws -> String {
       let kind = Product.kind
-      let request = try Storage.Request(kind, "libraryStatus")
+      let request = try Storage.Request(kind, .libraryStatus)
       let protection = try LibraryProtection.current(kind)
       func invoke(_ input: String) -> String {
         haruAutomation(

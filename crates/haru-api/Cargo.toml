@@ -4,9 +4,21 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+serde_path_to_error = "0.1"
+uuid.workspace = true
+csv = { version="1.4", optional = true }
+chrono = { version="0.4", default-features=false, features=["std"], optional = true }
+chrono-tz = { workspace=true, optional = true }
+haru-calendar = { path="../haru-calendar", optional = true }
+thiserror = "2"
+rusqlite = {workspace = true, optional = true}
+url = "2"
 serde.workspace = true
 serde_json.workspace = true
 schemars = { version = "1.2", optional = true }
 
 [features]
+csv-import = ["dep:csv"]
+dates = ["dep:chrono", "dep:chrono-tz", "dep:haru-calendar"]
+database = ["dep:rusqlite"]
 schema = ["dep:schemars"]

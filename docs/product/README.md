@@ -156,7 +156,7 @@ Completion history: Retain previous occurrences and their completion dates
 - Upcoming
 - Anytime
 - Someday
-- Completed/logbook
+- Completed/history
 - Project view
 - Calendar agenda alongside tasks
 - Search and filtering

@@ -20,6 +20,16 @@ struct Lists {
         view.string == text,
         "Line \(line) got \(view.string.debugDescription), expected \(text.debugDescription)")
     }
+    reset("")
+    precondition(view.isEmptyLine(at: 0))
+    reset("🌱abc\n\n \n", after: "🌱abc\n")
+    for offset in 0...9 {
+      precondition(view.isEmptyLine(at: offset) == (offset == 6 || offset == 9))
+    }
+    type("x")
+    precondition(!view.isEmptyLine(at: 6))
+    view.deleteBackward(nil)
+    precondition(view.isEmptyLine(at: 6))
     reset("🌱e\u{301} É")
     view.navigate("é", first: true)
     precondition(view.selectedRange() == NSRange(location: 2, length: 2))
@@ -141,7 +151,7 @@ struct Lists {
         as! NSFont
     }
     let original = view.string
-    let markers = Formatting.CaretMarkers()
+    let markers = Formatting.CaretMarkers(for: .notes)!
     let base = NSFont.systemFont(ofSize: 16)
     markers.update(storage, base: base, caret: 3)
     precondition(font("##").pointSize == 16)
@@ -170,6 +180,14 @@ struct Lists {
       guard let text = Formatting.read(board) else { fatalError("failed \(type) \(data.count)") }
       precondition(text.contains("**Bold**"), text)
     }
+    let fenced = "🌱\n~~~typescript\nconst hello: string = \"한글\";\n~~~"
+    reset(fenced)
+    view.refreshFormatting()
+    expect(fenced)
+    for (word, color) in [("const", HaruSyntaxTheme.color(for: "keyword")), ("한글", HaruSyntaxTheme.color(for: "codeString"))] {
+      let index = (fenced as NSString).range(of: word).location
+      precondition(storage.attribute(.foregroundColor, at: index, effectiveRange: nil) as? NSColor == color)
+    }
     reset("한글🌱")
     view.setParagraph("## ")
     expect("## 한글🌱")
@@ -181,6 +199,19 @@ struct Lists {
     expect("**한글🌱**")
     view.wrapSelection("**")
     expect("한글🌱")
+    for action in WritingAction.inline where action.command == "wrap" {
+      reset("한글🌱 tail")
+      view.setSelectedRange(NSRange(location: 0, length: 4))
+      precondition(view.performEdit("wrap", label: action.marker))
+      expect(action.marker + "한글🌱" + action.marker + " tail")
+      let selected = view.selectedRange()
+      precondition(selected.length == 4)
+      precondition(action.state(in: view.textStorage!, selection: selected) == .on, action.title)
+      let all = NSRange(location: 0, length: view.textStorage!.length)
+      precondition(action.state(in: view.textStorage!, selection: all) == .mixed)
+      precondition(view.performEdit("wrap", label: action.marker))
+      expect("한글🌱 tail")
+    }
     reset("1. a")
     view.doCommand(by: #selector(NSResponder.insertLineBreak(_:)))
     type("b")
@@ -242,7 +273,8 @@ struct Lists {
     let expected = "[~~**공유 & 🌱**~~](https://example.org)"
     precondition(Formatting.markdown(styled) == expected)
     precondition(Formatting.markdown(html: Formatting.html(styled)) == expected)
-    precondition(Formatting.markdown(html: Data("<i>한글</i><br>👩🏽‍💻".utf8)) == "*한글*\n👩🏽‍💻")
+    precondition(Formatting.markdown(html: Data("<i>한글</i><br>👩🏽‍💻".utf8)) == "*한글*\u{2028}👩🏽‍💻")
+    precondition(Formatting.markdown(html: Data("<p>한글</p><p>👩🏽‍💻</p>".utf8)) == "한글\n👩🏽‍💻")
     let linkedHTML = Formatting.html(view.textStorage!)
     precondition(
       Formatting.markdown(html: linkedHTML) == view.string,
@@ -268,6 +300,352 @@ struct Lists {
     let shifted = Writing.project(selection, from: mixed, to: updated)
     precondition((updated as NSString).substring(with: shifted) == "مرحبا")
     precondition(Writing.project(shifted, from: updated, to: "").length == 0)
-    print("PASS AppKit list shortcuts, IME composition, bidi selection and commands")
+    // Native TextKit 2 inline embeds: insert, track offsets, copy/paste, and delete atomically.
+    view.isRichText = true
+    view.makeAttachment = { id in HaruEmbedAttachment(embedID: id, title: "Test.png", kindRaw: "image") }
+    reset("hello world", after: "hello ")
+    view.insertEmbed(HaruEmbedAttachment(embedID: "att-1", title: "Test.png", kindRaw: "image"))
+    precondition(view.string == "hello \n\u{fffc}\nworld")
+    precondition(view.currentEmbeds().count == 1 && view.currentEmbeds()[0].0 == 7 && view.currentEmbeds()[0].1 == "att-1")
+    // Typing before an embed shifts its offset automatically without expanding or corrupting it.
+    view.setSelectedRange(NSRange(location: 0, length: 0))
+    type("🌱 ")
+    precondition(view.currentEmbeds().count == 1 && view.currentEmbeds()[0].0 == 10 && view.currentEmbeds()[0].1 == "att-1")
+    // Copy and paste preserves the embed atomically.
+    view.setSelectedRange(NSRange(location: 10, length: 1))
+    // Exercise the production pasteboard item without replacing the user's clipboard.
+    let copied = Formatting.clipboardItem(storage.attributedSubstring(from: view.selectedRange()))
+    view.setSelectedRange(NSRange(location: (view.string as NSString).length, length: 0))
+    view.pasteText(Formatting.read(copied)!, from: copied)
+    precondition(view.currentEmbeds().count == 2 && view.currentEmbeds()[1].1 == "att-1")
+    // Deleting the embed removes only the single anchor character.
+    view.setSelectedRange(NSRange(location: 10, length: 1))
+    view.deleteBackward(nil)
+    precondition(view.currentEmbeds().count == 1 && view.currentEmbeds()[0].1 == "att-1")
+
+    // Smart URL paste over selected ordinary text turns selection into a link.
+    let urlItem = NSPasteboardItem()
+    urlItem.setString("https://developer.apple.com/documentation", forType: .string)
+    precondition(
+      Formatting.read(urlItem, selectedText: "Apple Docs")
+        == "[Apple Docs](https://developer.apple.com/documentation)")
+    // Inside a fenced code block, URLs and HTML paste as literal plain text.
+    precondition(
+      Formatting.read(urlItem, selectedText: "Apple Docs", insideCodeBlock: true)
+        == "https://developer.apple.com/documentation")
+
+    // Spreadsheet TSV paste converts to a Markdown table, and copying a table publishes TSV.
+    let tsvItem = NSPasteboardItem()
+    tsvItem.setString("Milestone\tStatus\nPrototype\tDone", forType: .string)
+    let tableMD = Formatting.read(tsvItem)!
+    precondition(tableMD == "| Milestone | Status |\n| --- | --- |\n| Prototype | Done |", tableMD)
+    let tableBoard = Formatting.clipboardItem(NSAttributedString(string: tableMD))
+    precondition(
+      tableBoard.string(forType: Formatting.tsvType) == "Milestone\tStatus\nPrototype\tDone")
+
+    // Cross-app Haru task fragment pastes into Notes editor as structured Markdown checklist.
+    let taskFragJSON = #"{"version":1,"kind":"task-selection","projectName":"Release","tasks":[{"localId":"t1","title":"Ship build","completed":false,"children":[{"localId":"t2","title":"Run tests","completed":true}]}]}"#
+    let fragItem = NSPasteboardItem()
+    fragItem.setData(Data(taskFragJSON.utf8), forType: Formatting.fragmentType)
+    let pastedTasks = Formatting.read(fragItem)!
+    precondition(pastedTasks.contains("# Release") && pastedTasks.contains("- [ ] Ship build") && pastedTasks.contains("  - [x] Run tests"), pastedTasks)
+
+    // Exercise the same edit and clipboard paths as a focused body editor.
+    view.isRichText = true
+    for kind in [Kind.tasks, .journal] {
+      view.caretMarkers = Formatting.CaretMarkers(for: kind)
+      func checkHidden(_ expected: String) {
+        view.updateMarkers(focused: true, force: true)
+        var visible = ""
+        storage.enumerateAttributes(in: NSRange(location: 0, length: storage.length)) { attrs, range, _ in
+          if attrs[Formatting.syntax] as? Bool == true {
+            precondition((attrs[.foregroundColor] as? NSColor)?.alphaComponent == 0)
+            precondition((attrs[.font] as! NSFont).pointSize < 1)
+          } else {
+            visible += (view.string as NSString).substring(with: range)
+          }
+        }
+        precondition(visible == expected, visible)
+      }
+      reset("")
+      for char in "**things**" { type(String(char)) }
+      expect("**things**")
+      checkHidden("things")
+      precondition(font("things").fontDescriptor.symbolicTraits.contains(.bold))
+      type(" after")
+      checkHidden("things after")
+      for (data, format) in [(rtf, NSPasteboard.PasteboardType.rtf), (html, .html)] {
+        reset("")
+        let item = NSPasteboardItem()
+        item.setData(data, forType: format)
+        view.pasteText(Formatting.read(item)!, from: item)
+        view.setSelectedRange((view.string as NSString).range(of: "Bold"))
+        view.updateMarkers(focused: true)
+        precondition(font("**").pointSize < 1)
+        precondition(font("Bold").fontDescriptor.symbolicTraits.contains(.bold))
+      }
+      let pasted = "## Title\n**things** *italic* [link](https://example.com)"
+      for format in [NSPasteboard.PasteboardType.string, Formatting.standardMarkdown] {
+        reset("🌱 old")
+        view.setSelectedRange((view.string as NSString).range(of: "old"))
+        let item = NSPasteboardItem()
+        item.setString("\n" + pasted, forType: format)
+        view.pasteText(Formatting.read(item)!, from: item)
+        expect("🌱 \n" + pasted)
+        for word in ["Title", "things", "link"] {
+          view.setSelectedRange((view.string as NSString).range(of: word))
+          checkHidden("🌱 \nTitle\nthings italic link")
+        }
+        precondition(font("Title").pointSize > 16)
+        precondition(font("things").fontDescriptor.symbolicTraits.contains(.bold))
+        precondition(font("italic").fontDescriptor.symbolicTraits.contains(.italic))
+      }
+    }
+
+    // Link icons stay inside the text view bounds (never negative X) and do not underline the hidden `[` marker.
+    view.frame = NSRect(x: 0, y: 0, width: 400, height: 200)
+    view.textContainer?.lineFragmentPadding = 0
+    view.baseFont = .systemFont(ofSize: 15)
+    view.string = "[Todoist](https://todoist.com)\nHello [Linear](https://linear.app)"
+    view.refreshFormatting()
+    view.textLayoutManager?.ensureLayout(for: view.textLayoutManager!.documentRange)
+    let linkStorage = view.textStorage!
+    let linkKern = Formatting.linkIconKern(for: view.baseFont!)
+    let firstIcon = view.linkIconRect(at: 0, kern: linkKern, font: view.baseFont!)!
+    precondition(firstIcon.minX >= 0, "Start-of-line link icon clipped off left edge: \(firstIcon)")
+    precondition(firstIcon.maxX <= linkKern, "Link icon overflows kern gap: \(firstIcon) > \(linkKern)")
+    precondition(linkStorage.attribute(.link, at: 0, effectiveRange: nil) == nil, "Hidden `[` should not carry .link underline")
+    precondition((linkStorage.attribute(.link, at: 1, effectiveRange: nil) as? URL)?.absoluteString == "https://todoist.com")
+    let secondIndex = (view.string as NSString).range(of: "[Linear]").location
+    let secondIcon = view.linkIconRect(at: secondIndex, kern: linkKern, font: view.baseFont!)!
+    precondition(secondIcon.minX > 30, "Mid-line link icon overlaps preceding text: \(secondIcon)")
+    let exportedHTML = String(data: Formatting.html(linkStorage.attributedSubstring(from: NSRange(location: 0, length: 30))), encoding: .utf8)!
+    precondition(exportedHTML.contains("<a href=\"https://todoist.com\">Todoist</a>"), exportedHTML)
+
+    // Regression: HTML is preferred over RTF when both are present on the pasteboard,
+    // tables use proportional fonts + tab stops, typography hierarchy is calibrated,
+    // block spacing is non-doubled, and monospace never leaks into subsequent paragraphs.
+    do {
+      let richView = ListTextView(usingTextLayoutManager: true)
+      richView.frame = NSRect(x: 0, y: 0, width: 680, height: 600)
+      richView.baseFont = HaruDocumentTypography.bodyFont()
+      richView.loadRich("", runs: [], embeds: [])
+
+      let richHTML = """
+        <h1>Planning</h1>
+        <h2>Details</h2>
+        <p>Body with <code>inline</code> code.</p>
+        <table>
+          <thead><tr><th>Concept</th><th>Implementation</th></tr></thead>
+          <tbody>
+            <tr><td>Anytime</td><td>Active tasks</td></tr>
+            <tr><td>Tomorrow</td><td>Date shortcut</td></tr>
+          </tbody>
+        </table>
+        <pre><button>Copy code</button><code class="language-swift">let value = 42</code></pre>
+        <p>Following paragraph must not be monospaced.</p>
+        """
+      let conflictingRTF = NSAttributedString(
+        string: "RTF fallback that should NOT win over HTML",
+        attributes: [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)]
+      ).rtf(from: NSRange(location: 0, length: 42), documentAttributes: [:])!
+      let clip = NSPasteboardItem()
+      clip.setData(conflictingRTF, forType: .rtf)
+      clip.setData(Data(richHTML.utf8), forType: .html)
+
+      let decoded = Formatting.read(clip)!
+      precondition(!decoded.contains("RTF fallback"), "RTF improperly won over HTML: \(decoded)")
+      precondition(!decoded.contains("Copy code"), "Button chrome leaked: \(decoded)")
+
+      richView.pasteText(decoded, from: clip)
+      let st = richView.textStorage!
+      let ns = st.string as NSString
+
+      func attrFont(_ needle: String) -> NSFont {
+        let r = ns.range(of: needle)
+        precondition(r.location != NSNotFound, "Missing '\(needle)' in '\(st.string)'")
+        return st.attribute(.font, at: r.location, effectiveRange: nil) as! NSFont
+      }
+      func paraStyle(_ needle: String) -> NSParagraphStyle {
+        let r = ns.range(of: needle)
+        precondition(r.location != NSNotFound, "Missing '\(needle)'")
+        return st.attribute(.paragraphStyle, at: r.location, effectiveRange: nil) as! NSParagraphStyle
+      }
+
+      // Typography hierarchy: H1 (21) > H2 (18) > Body (14.5) > Code (12)
+      let h1Font = attrFont("Planning")
+      let h2Font = attrFont("Details")
+      let bodyFont = attrFont("Following paragraph")
+      let codeFont = attrFont("let value = 42")
+      let inlineCodeFont = attrFont("inline")
+
+      precondition(h1Font.pointSize == 21, "H1 size \(h1Font.pointSize)")
+      precondition(h2Font.pointSize == 18, "H2 size \(h2Font.pointSize)")
+      precondition(bodyFont.pointSize == 14.5, "Body size \(bodyFont.pointSize)")
+      precondition(codeFont.pointSize == 12, "Code block size \(codeFont.pointSize)")
+      precondition(inlineCodeFont.pointSize == 12.5, "Inline code size \(inlineCodeFont.pointSize)")
+
+      // First-class native HaruTableAttachment was installed for the pasted HTML table
+      var pastedTableAttachment: HaruTableAttachment?
+      st.enumerateAttribute(.attachment, in: NSRange(location: 0, length: st.length)) { val, _, _ in
+        if let t = val as? HaruTableAttachment { pastedTableAttachment = t }
+      }
+      let tableAtt = pastedTableAttachment!
+      precondition(tableAtt.table.columnCount == 2 && tableAtt.table.totalRowCount == 3)
+      precondition(tableAtt.table.header.cells.map(\.markdown) == ["Concept", "Implementation"])
+      precondition(tableAtt.table.cell(row: 1, col: 0).markdown == "Anytime")
+      precondition(tableAtt.table.cell(row: 2, col: 1).markdown == "Date shortcut")
+
+      // Two-pass layout: proportional column widths (narrow "Yes/No" column stays compact) &
+      // wrapped rows expand uniformly across all cells in the row.
+      let threeColGFM = """
+        | Task | Condition | Actionable? |
+        | :--- | :--- | :---: |
+        | Implement feature | No blockers, active workflow with a long wrapped condition | **Yes** |
+        | Publish release | Waiting for `testing` and [docs](https://example.com) | No |
+        | 한글 작업 | 조건 확인 \\| 파이프 테스트 | Yes |
+        """
+      let parsed3 = HaruTableBlock.fromMarkdown(threeColGFM)!
+      precondition(parsed3.columnCount == 3 && parsed3.totalRowCount == 4)
+      precondition(parsed3.alignments == [.left, .left, .center])
+      precondition(parsed3.cell(row: 3, col: 1).markdown == "조건 확인 | 파이프 테스트")
+      // Semantic GFM round-trip invariant: parse(serialize(table)) == table
+      precondition(HaruTableBlock.fromMarkdown(parsed3.toMarkdown()) == parsed3, "GFM round-trip mismatch")
+
+      // Layout check at 588 pt width: narrow "Actionable?" column < wide "Condition" column
+      let layoutEngine = HaruTableLayout()
+      layoutEngine.compute(table: parsed3, availableWidth: 588, baseFont: HaruDocumentTypography.bodyFont())
+      precondition(layoutEngine.columnWidths.count == 3)
+      precondition(layoutEngine.columnWidths[1] > layoutEngine.columnWidths[2], "Proportional sizing failed: \(layoutEngine.columnWidths)")
+      precondition(layoutEngine.rowHeights[1] >= HaruTableLayout.minRowHeight)
+      // Resizing to narrower width reflows without misaligning rows
+      let wideHeight = layoutEngine.totalHeight
+      layoutEngine.compute(table: parsed3, availableWidth: 320, baseFont: HaruDocumentTypography.bodyFont())
+      precondition(layoutEngine.totalHeight >= wideHeight, "Narrower width should wrap and expand row heights")
+
+      // Structural operations: insert/delete/move row & column, align, rectangular TSV paste
+      let mutated = parsed3
+        .insertingRow(at: 4)
+        .updatingCell(row: 4, col: 0, markdown: "New task")
+        .movingRow(from: 4, to: 1)
+        .insertingColumn(at: 3)
+        .settingAlignment(.right, forColumn: 3)
+        .deletingColumn(at: 3)
+        .deletingRow(at: 1)
+      precondition(mutated == parsed3, "Row/column insert+move+delete should restore original table")
+
+      let tsvGrid = HaruTableBlock.fromTSV("Alpha\tBeta\nGamma\tDelta")!
+      let expanded = parsed3.pastingGrid(tsvGrid, atRow: 3, col: 2)
+      precondition(expanded.columnCount == 4 && expanded.totalRowCount == 5, "Rectangular paste did not expand table")
+      precondition(expanded.cell(row: 4, col: 3).markdown == "Delta")
+
+      // 1,000-row x 10-column stress test
+      let stressHeader = HaruTableRow(strings: (1...10).map { "Col \($0)" })
+      let stressRows = (1...1000).map { r in HaruTableRow(strings: (1...10).map { c in "R\(r)C\(c)" }) }
+      let stressTable = HaruTableBlock(
+        alignments: Array(repeating: .left, count: 10),
+        header: stressHeader,
+        rows: stressRows
+      )
+      let stressLayout = HaruTableLayout()
+      stressLayout.compute(table: stressTable, availableWidth: 680, baseFont: HaruDocumentTypography.bodyFont())
+      precondition(stressLayout.rowHeights.count == 1001 && stressLayout.columnWidths.count == 10)
+      let vis = stressLayout.visibleRowRange(minY: 1000, maxY: 1600)
+      precondition(vis.count > 0 && vis.count < 40, "Visible row binary search failed: \(vis)")
+
+      // Multi-format clipboard copy from Haru preserves GFM Markdown, HTML, and TSV
+      var tableLoc = NSNotFound
+      st.enumerateAttribute(.attachment, in: NSRange(location: 0, length: st.length)) { val, range, _ in
+        if val is HaruTableAttachment { tableLoc = range.location }
+      }
+      precondition(tableLoc != NSNotFound)
+      let tableClip = Formatting.clipboardItem(st.attributedSubstring(from: NSRange(location: tableLoc, length: 1)))
+      precondition(tableClip.string(forType: .string)?.contains("| Concept | Implementation |") == true)
+      precondition(tableClip.string(forType: Formatting.tsvType)?.contains("Anytime\tActive tasks") == true)
+      precondition(String(data: tableClip.data(forType: .html) ?? Data(), encoding: .utf8)?.contains("<th>Concept</th>") == true)
+
+      // Tree-sitter syntax highlighting applies foreground colors to Swift code blocks
+      // without adding any persisted RichRun or changing font/background.
+      let kwLoc = ns.range(of: "let value = 42").location
+      let numLoc = ns.range(of: "42").location
+      let kwColor = st.attribute(.foregroundColor, at: kwLoc, effectiveRange: nil) as? NSColor
+      let numColor = st.attribute(.foregroundColor, at: numLoc, effectiveRange: nil) as? NSColor
+      precondition(kwColor == HaruSyntaxTheme.color(for: "keyword"), "Swift keyword not highlighted")
+      precondition(numColor == HaruSyntaxTheme.color(for: "codeNumber"), "Swift number not highlighted")
+      precondition(st.attribute(.backgroundColor, at: kwLoc, effectiveRange: nil) == nil, "Code block must not use per-glyph .backgroundColor")
+
+      // Dynamic gutter indent & 4-column tab stops
+      let codeStyle = paraStyle("let value = 42")
+      precondition(codeStyle.firstLineHeadIndent >= 48, "Code block missing gutter indent: \(codeStyle.firstLineHeadIndent)")
+      precondition(!codeStyle.tabStops.isEmpty, "Code block missing 4-column tab stops")
+
+      // Switching language to plain text clears obsolete syntax highlights without altering source text.
+      let codeRange = ns.range(of: "let value = 42")
+      richView.setCodeBlockLanguage("", in: codeRange)
+      let plainColor = st.attribute(.foregroundColor, at: codeRange.location, effectiveRange: nil) as? NSColor
+      precondition(plainColor == NSColor.labelColor, "Plain text code block should clear syntax highlights")
+      richView.setCodeBlockLanguage("swift", in: codeRange)
+
+      // No monospace contamination on trailing prose
+      precondition(!bodyFont.fontDescriptor.symbolicTraits.contains(.monoSpace), "Monospace leaked into trailing paragraph!")
+      precondition(codeFont.fontDescriptor.symbolicTraits.contains(.monoSpace), "Code block must be monospace!")
+      precondition(inlineCodeFont.fontDescriptor.symbolicTraits.contains(.monoSpace), "Inline code must be monospace!")
+
+      // Block vertical rhythm: first block has 0 space before, body has 12 pt space after,
+      // and adjacent heading avoids additive gap doubling (H1 after=10, H2 before=24 -> H2 effective before=14).
+      precondition(paraStyle("Planning").paragraphSpacingBefore == 0, "First block should have 0 spaceBefore")
+      precondition(paraStyle("Planning").paragraphSpacing == 10, "H1 spaceAfter")
+      precondition(paraStyle("Details").paragraphSpacingBefore == 14, "H2 spaceBefore should subtract H1 spaceAfter (24-10=14), got \(paraStyle("Details").paragraphSpacingBefore)")
+      precondition(paraStyle("Following paragraph").paragraphSpacing == 12, "Body spaceAfter should be 12")
+
+      // Semantic HTML clipboard round-trip preserves headings, code blocks, and tables
+      let roundTripHTML = String(data: Formatting.html(st), encoding: .utf8)!
+      precondition(roundTripHTML.contains("<h1>Planning</h1>"), roundTripHTML)
+      precondition(roundTripHTML.contains("<table>"), roundTripHTML)
+      precondition(roundTripHTML.contains("<th>Concept</th>"), roundTripHTML)
+      precondition(roundTripHTML.contains("<pre><code class=\"language-swift\">let value = 42</code></pre>"), roundTripHTML)
+      precondition(roundTripHTML.contains("<code>inline</code>"), roundTripHTML)
+
+      // Code-block Tab / Return / Shift+Tab preserve and adjust indentation
+      richView.setSelectedRange(NSRange(location: codeRange.location, length: 0))
+      richView.doCommand(by: #selector(NSResponder.insertTab(_:)))
+      precondition(richView.string.contains("    let value = 42"), "Tab did not indent code block")
+      let indentedEnd = (richView.string as NSString).range(of: "    let value = 42")
+      richView.setSelectedRange(NSRange(location: NSMaxRange(indentedEnd), length: 0))
+      richView.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      precondition(richView.string.contains("    let value = 42\n    "), "Return did not preserve code indentation")
+      richView.doCommand(by: #selector(NSResponder.insertBacktab(_:)))
+      precondition(!richView.string.contains("    let value = 42\n    "), "Shift+Tab did not unindent code line")
+
+      // VS Code clipboard metadata preserves language identifier
+      let vsClip = NSPasteboardItem()
+      vsClip.setData(Data("{\"mode\":\"rust\"}".utf8), forType: Formatting.vscodeDataType)
+      vsClip.setString("fn demo() -> i32 { 1 }", forType: .string)
+      precondition(Formatting.read(vsClip) == "```rust\nfn demo() -> i32 { 1 }\n```")
+
+      // Cmd+A inside a code block selects code block source first, then entire document
+      let updatedCodeRange = (richView.string as NSString).range(of: "    let value = 42")
+      richView.setSelectedRange(NSRange(location: updatedCodeRange.location + 4, length: 0))
+      richView.selectAll(nil)
+      precondition(richView.selectedRange().length < (richView.string as NSString).length, "First Cmd+A should select only the code block")
+      richView.selectAll(nil)
+      precondition(richView.selectedRange().length == (richView.string as NSString).length, "Second Cmd+A should select whole document")
+
+      // Toggling line numbers updates code-block gutter indent without altering source text
+      HaruCodePresentation.showLineNumbers = false
+      richView.refreshFormatting()
+      let noGutterIndent = (st.attribute(.paragraphStyle, at: updatedCodeRange.location, effectiveRange: nil) as? NSParagraphStyle)?.firstLineHeadIndent ?? 0
+      precondition(noGutterIndent == 14, "Expected 14 pt indent when line numbers are hidden, got \(noGutterIndent)")
+      HaruCodePresentation.showLineNumbers = true
+      richView.refreshFormatting()
+
+      // GFM Callout (> [!NOTE]) tags Formatting.calloutKind without losing text
+      let calloutDoc = RichDocument(body: "> [!NOTE]\n> Keep source literal.", runs: nil, embeds: [])
+      let calloutAttr = calloutDoc.attributed()
+      Formatting.paint(calloutAttr, base: HaruDocumentTypography.bodyFont())
+      precondition(calloutAttr.attribute(Formatting.calloutKind, at: 0, effectiveRange: nil) as? String == "NOTE")
+    }
+
+    print("PASS AppKit list shortcuts, IME composition, bidi selection, native embeds and commands")
   }
 }

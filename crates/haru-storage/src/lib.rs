@@ -9,6 +9,7 @@ mod transaction;
 mod ticktick;
 pub use database::Store;
 mod history;
+mod identifiers;
 mod import_catalog;
 mod import_media;
 mod imports;

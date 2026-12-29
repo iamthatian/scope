@@ -13,34 +13,35 @@ pub fn phrase(query: &str) -> Option<&str> {
         .filter(|q| !q.is_empty() && !q.contains('"'))
 }
 
-pub fn normalize(s: &str) -> String {
-    s.nfc().flat_map(char::to_lowercase).collect()
-}
+pub use haru_text::normalize;
 
 fn fold(s: &str) -> String {
     let normalized = ComposingNormalizer::new_nfkc().normalize(s);
-    normalized
+    icu_casemap::CaseMapper::new()
+        .fold_string(&normalized)
         .chars()
-        .flat_map(char::to_lowercase)
         .map(|c| match c {
             'ァ'..='ヶ' => char::from_u32(c as u32 - 96).unwrap(),
-            'ς' => 'σ',
             _ => c,
         })
         .collect::<String>()
-        .replace('ß', "ss")
 }
 
 fn initial(c: char) -> Option<char> {
-    match c {
-        '가'..='힣' => char::from_u32(0x1100 + (c as u32 - 0xac00) / 588),
-        'ᄀ'..='ᄒ' => Some(c),
-        _ => None,
+    if ('ᄀ'..='ᄒ').contains(&c) {
+        return Some(c);
     }
+    char::from_u32(0x1100 + haru_text::hangul_initial_index(c)? as u32)
 }
 
 fn cjk(c: char) -> bool {
-    matches!(c,'가'..='힣'|'ᄀ'..='ᄒ'|'ぁ'..='ヿ'|'㐀'..='鿿'|'\u{20000}'..='\u{323af}')
+    haru_text::han(c) || haru_text::kana(c) || haru_text::hangul(c)
+}
+
+#[test]
+fn full_fold() {
+    assert_eq!(fold("ᾲ"), fold("ὰι"));
+    assert_eq!(fold("Σς"), "σσ");
 }
 
 fn words(s: &str, mut emit: impl FnMut(&str)) {
@@ -206,7 +207,7 @@ pub fn ranges(source: &str, query: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut offset = 0;
     for g in source.graphemes(true) {
-        let end = offset + g.encode_utf16().count();
+        let end = offset + haru_text::utf16_len(g);
         for c in loose(&fold(g)).chars() {
             if compact && c.is_whitespace() {
                 continue;
@@ -333,12 +334,12 @@ pub fn snippet(source: &str, query: &str) -> Option<(String, usize, usize)> {
         "…".to_owned()
     };
     text.push_str(&source[start..a]);
-    let pos = text.encode_utf16().count();
+    let pos = haru_text::utf16_len(&text);
     let marked = source[a..b]
         .grapheme_indices(true)
         .nth(96)
         .map_or(b, |x| a + x.0);
-    let len = source[a..marked].encode_utf16().count();
+    let len = haru_text::utf16_len(&source[a..marked]);
     let end = if marked < b { marked } else { end };
     text.push_str(&source[a..end]);
     if end < source.len() {

@@ -3,58 +3,19 @@
   struct TaskCriteria: View {
     @Binding var criteria: SearchFilter
     let catalog: Catalog
-    func preset(_ name: String, _ rules: [TaskRule]) -> some View {
-      Button(name) { criteria.rule = TaskRule(op: "all", children: rules) }
-    }
     var body: some View {
-      Section {
-        Menu("Start with a filter", systemImage: "line.3.horizontal.decrease.circle") {
-          preset("Quick wins", [TaskRule(), TaskRule(field: "duration", op: "max", value: "15")])
-          preset(
-            "Deep work",
-            [
-              TaskRule(), TaskRule(field: "duration", op: "min", value: "60"),
-              TaskRule(field: "priority", value: "3"),
-            ])
-          preset("Due within three days", [TaskRule(field: "date", op: "through", value: "3")])
-          preset("Unblock others", [TaskRule(field: "blocking")])
-          preset("Stale tasks", [TaskRule(field: "modified", op: "through", value: "-14")])
-          preset(
-            "Unplanned",
-            [TaskRule(field: "planned", op: "empty"), TaskRule(field: "someday", exclude: true)])
-        }
+      Section("Conditions") {
         if criteria.rule != nil {
           RuleGroup(
             rule: Binding(
               get: { criteria.rule ?? TaskRule(children: []) }, set: { criteria.rule = $0 }),
             catalog: catalog, depth: 0)
-          Button("Clear conditions") { criteria.rule = nil }
+          HaruButton("Clear all conditions", role: .destructive) { criteria.rule = nil }
         } else {
-          Button("Add condition", systemImage: "plus") {
+          HaruButton("Add custom condition", systemImage: "plus") {
             criteria.rule = TaskRule(op: "all", children: [TaskRule()])
           }
         }
-      }
-      Section("Display") {
-        Picker("Order", selection: $criteria.sort) {
-          Text("Default").tag(nil as String?)
-          ForEach(["priority", "date", "planned", "effort", "duration", "modified"], id: \.self) {
-            key in Text(key == "date" ? "Deadline" : key.capitalized).tag(Optional(key))
-          }
-        }
-        Picker("Group by", selection: $criteria.grouping) {
-          Text("Default").tag(nil as String?)
-          ForEach(["Status", "Priority", "Project", "Milestone"], id: \.self) {
-            Text($0).tag(Optional($0))
-          }
-        }
-        Picker("Open as", selection: $criteria.layout) {
-          Text("List").tag(nil as String?)
-          Text("Board").tag(Optional("Board"))
-        }
-        Toggle(
-          "Favorite view",
-          isOn: Binding(get: { criteria.favorite == true }, set: { criteria.favorite = $0 }))
       }
     }
   }
@@ -68,27 +29,34 @@
     var body: some View {
       VStack(alignment: .leading, spacing: 12) {
         HStack {
-          Text("Match").foregroundStyle(.secondary)
-          Picker("Match", selection: $rule.op) {
-            Text("All").tag("all")
-            Text("Any").tag("any")
-          }.pickerStyle(.segmented).labelsHidden().frame(width: 106)
+          Text("Match")
+            .font(HaruTypography.propertyLabel)
+            .foregroundStyle(HaruColors.textSecondary)
+          HaruSegmentedControl(
+            segments: [
+              .init("all", title: "All"),
+              .init("any", title: "Any"),
+            ],
+            selection: $rule.op,
+            scale: .compact
+          )
           Spacer()
-          Menu {
-            Button("Condition", systemImage: "plus") { rule.children?.append(TaskRule()) }
+          HaruActionPopover {
+            HaruButton("Condition", systemImage: "plus") { rule.children?.append(TaskRule()) }
             if depth < 3 {
-              Button("Group", systemImage: "rectangle.stack.badge.plus") {
+              HaruButton("Group", systemImage: "rectangle.stack.badge.plus") {
                 rule.children?.append(TaskRule(op: "any", children: [TaskRule()]))
               }
             }
           } label: {
             Label("Add", systemImage: "plus")
-          }.frame(width: 83)
+          }
+          .haruTooltip(String(localized: "Add")).frame(width: 83)
         }
         ForEach(members) { $child in
           HStack(alignment: .top, spacing: 6) {
             if child.exclude {
-              Text("Not").font(.caption.bold()).foregroundStyle(.orange).padding(.top, 4)
+              Text("Not").font(.caption.bold()).foregroundStyle(HaruColors.statusWaiting).padding(.top, 4)
             }
             if child.children != nil {
               AnyView(RuleGroup(rule: $child, catalog: catalog, depth: depth + 1))
@@ -99,18 +67,16 @@
               RuleField(rule: $child, catalog: catalog)
             }
             Spacer(minLength: 0)
-            Menu {
+            HaruActionPopover {
               Toggle("Exclude", isOn: $child.exclude)
-              Button("Remove", role: .destructive) {
+              HaruButton("Remove", role: .destructive) {
                 let id = child.id
                 rule.children?.removeAll { $0.id == id }
               }
             } label: {
               Image(systemName: "ellipsis.circle")
-            }.accessibilityLabel("Condition options").frame(width: 24)
-              #if os(macOS)
-                .menuStyle(.borderlessButton).menuIndicator(.hidden)
-              #endif
+            }
+            .haruTooltip(String(localized: "Condition options")).accessibilityLabel("Condition options").frame(width: 24)
           }
         }
       }.padding(.vertical, 6)
@@ -120,13 +86,13 @@
     @Binding var rule: TaskRule
     let catalog: Catalog
     let fields = [
-      "available", "blocked", "blocking", "parent", "subtask", "someday", "tag", "status",
+      "available", "blocked", "blocking", "waiting", "recurring", "parent", "subtask", "tag", "status",
       "collectionID", "milestoneID", "priority", "effort", "duration", "planned", "date", "start",
       "modified",
     ]
     let names = [
-      "Available", "Blocked", "Blocking others", "Has subtasks", "Is a subtask", "Someday", "Tag",
-      "Status", "Project", "Milestone", "Priority", "Effort", "Minutes", "Planned", "Deadline",
+      "Available", "Blocked", "Blocking others", "Waiting", "Recurring", "Has subtasks", "Is a subtask", "Label",
+      "Status", "List", "Milestone", "Priority", "Effort", "Minutes", "Planned", "Deadline",
       "Start", "Last modified",
     ]
     var stages: [Stage] {
@@ -136,17 +102,25 @@
     }
     var body: some View {
       ViewThatFits(in: .horizontal) {
-        HStack(spacing: 6) { fieldsView }.fixedSize(horizontal: true, vertical: false).pickerStyle(
-          .menu)
+        HStack(spacing: 6) { fieldsView }.fixedSize(horizontal: true, vertical: false)
         VStack(alignment: .leading, spacing: 6) { fieldsView }
       }.labelsHidden().frame(maxWidth: .infinity, alignment: .leading)
     }
     @ViewBuilder var fieldsView: some View {
-      Picker("Field", selection: $rule.field) {
-        ForEach(fields.indices, id: \.self) { i in Text(names[i]).tag(fields[i]) }
-      }.onChange(of: rule.field) {
+      let fieldOptions = fields.indices.map { i in
+        HaruSelectionOption(id: fields[i], title: names[i])
+      }
+      HaruSelect(
+        label: "Field",
+        selection: rule.field,
+        options: fieldOptions,
+        variant: .subtle,
+        scale: .compact,
+        popoverID: "rule-field-\(rule.id)"
+      ) { nextField in
+        rule.field = nextField
         rule.op = "is"
-        switch rule.field {
+        switch nextField {
         case "priority", "effort": rule.value = "3"
         case "duration": rule.value = "15"
         case "status": rule.value = "ready"
@@ -156,54 +130,119 @@
       }
       switch rule.field {
       case "priority", "duration", "effort":
-        Picker("Compare", selection: $rule.op) {
-          Text("Is").tag("is")
-          Text("At least").tag("min")
-          Text("At most").tag("max")
-          Text("Unset").tag("empty")
-        }
+        let compareOptions: [HaruSelectionOption<String>] = [
+          .init(id: "is", title: "Is"),
+          .init(id: "min", title: "At least"),
+          .init(id: "max", title: "At most"),
+          .init(id: "empty", title: "Unset"),
+        ]
+        HaruSelect(
+          label: "Compare",
+          selection: rule.op,
+          options: compareOptions,
+          variant: .subtle,
+          scale: .compact,
+          popoverID: "rule-cmp-\(rule.id)",
+          popoverWidth: 160
+        ) { rule.op = $0 }
         if rule.op != "empty" {
           if rule.field == "priority" {
-            Picker("Priority", selection: $rule.value) {
-              Text("High").tag("3")
-              Text("Medium").tag("2")
-              Text("Low").tag("1")
-            }
+            let prioOptions: [HaruSelectionOption<String>] = [
+              .init(id: "3", title: "High", systemImage: "flag.fill", color: HaruColors.statusOverdue),
+              .init(id: "2", title: "Medium", systemImage: "flag.fill", color: HaruColors.statusWaiting),
+              .init(id: "1", title: "Low", systemImage: "flag.fill", color: HaruColors.textPrimary),
+            ]
+            HaruSelect(
+              label: "Priority",
+              selection: rule.value,
+              options: prioOptions,
+              variant: .subtle,
+              scale: .compact,
+              popoverID: "rule-prio-\(rule.id)",
+              popoverWidth: 150
+            ) { rule.value = $0 }
           } else {
-            TextField(rule.field == "duration" ? "Minutes" : "Points", text: $rule.value)
-              .textFieldStyle(.roundedBorder).frame(width: 72)
+            HaruNumberField(
+              title: rule.field == "duration" ? "Minutes" : "Points",
+              value: Double(Int(rule.value) ?? 0),
+              range: 0...9999,
+              unit: rule.field == "duration" ? "m" : "pt",
+              variant: .subtle,
+              scale: .compact
+            ) { rule.value = String(Int($0)) }
+              .frame(width: 96)
           }
         }
       case "planned", "date", "start", "modified":
-        Picker("When", selection: $rule.op) {
-          Text("On").tag("is")
-          Text("Before").tag("before")
-          Text("On or before").tag("through")
-          Text("After").tag("after")
-          Text("Unset").tag("empty")
-        }
+        let whenOptions: [HaruSelectionOption<String>] = [
+          .init(id: "is", title: "On"),
+          .init(id: "before", title: "Before"),
+          .init(id: "through", title: "On or before"),
+          .init(id: "after", title: "After"),
+          .init(id: "empty", title: "Unset"),
+        ]
+        HaruSelect(
+          label: "When",
+          selection: rule.op,
+          options: whenOptions,
+          variant: .subtle,
+          scale: .compact,
+          popoverID: "rule-when-\(rule.id)",
+          popoverWidth: 170
+        ) { rule.op = $0 }
         if rule.op != "empty" {
           let n = Int(rule.value) ?? 0
-          Stepper(
-            n == 0 ? "Today" : n < 0 ? "\(-n) days ago" : "In \(n) days",
-            value: Binding(get: { n }, set: { rule.value = String($0) }), in: -365...365)
+          HaruNumberField(
+            title: "Days offset",
+            value: Double(n),
+            range: -365...365,
+            unit: "d",
+            showSteppers: true,
+            variant: .subtle,
+            scale: .compact
+          ) { rule.value = String(Int($0)) }
+            .frame(width: 140)
         }
       case "tag", "collectionID":
-        Picker("Choose", selection: $rule.value) {
-          Text("Choose…").tag("")
-          ForEach(catalog.groups(rule.field == "tag" ? .tag : .project)) { p in
-            Text(catalog.label(p.id)).tag(p.id)
-          }
+        let refOptions = catalog.groups(rule.field == "tag" ? .tag : .project).map { p in
+          HaruSelectionOption(id: p.id, title: catalog.label(p.id))
         }
+        HaruReferencePicker(
+          label: rule.field == "tag" ? "Label" : "Project",
+          selection: rule.value.isEmpty ? nil : rule.value,
+          options: refOptions,
+          placeholder: "Choose…",
+          variant: .subtle,
+          scale: .compact,
+          popoverID: "rule-ref-\(rule.id)"
+        ) { rule.value = $0 }
       case "status":
-        Picker("Stage", selection: $rule.value) { ForEach(stages) { s in Text(s.name).tag(s.id) } }
+        let stageOptions = stages.map { s in
+          HaruSelectionOption(id: s.id, title: s.name, systemImage: s.symbol, color: s.tint)
+        }
+        HaruSelect(
+          label: "Stage",
+          selection: rule.value,
+          options: stageOptions,
+          variant: .subtle,
+          scale: .compact,
+          popoverID: "rule-stage-\(rule.id)"
+        ) { rule.value = $0 }
       case "milestoneID":
-        Picker("Milestone", selection: $rule.value) {
-          Text("Choose…").tag("")
-          ForEach(catalog.groups(.project)) { p in
-            ForEach(p.planning?.milestones ?? []) { m in Text(p.name + " / " + m.name).tag(m.id) }
+        let milestoneOptions = catalog.groups(.project).flatMap { p in
+          (p.planning?.milestones ?? []).map { m in
+            HaruSelectionOption(id: m.id, title: p.name + " / " + m.name, systemImage: "diamond")
           }
         }
+        HaruReferencePicker(
+          label: "Milestone",
+          selection: rule.value.isEmpty ? nil : rule.value,
+          options: milestoneOptions,
+          placeholder: "Choose…",
+          variant: .subtle,
+          scale: .compact,
+          popoverID: "rule-milestone-\(rule.id)"
+        ) { rule.value = $0 }
       default: EmptyView()
       }
     }

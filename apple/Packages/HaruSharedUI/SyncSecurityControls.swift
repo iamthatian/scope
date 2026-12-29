@@ -28,11 +28,11 @@ struct SyncSecurityControls: View {
     SHA256.hash(data: key).prefix(10).map { String(format: "%02X", $0) }.joined()
   }
   var body: some View {
-    DisclosureGroup("Sync security") {
-      Button("Check security and device access") { run("read") }
+    HaruActionGroup(String(localized: "Sync security"), systemImage: "lock.icloud") {
+      HaruButton("Check security and device access") { run("read") }
       if !state.device.isEmpty, let key = Data(base64Encoded: state.device) {
-        Text("This device · " + fingerprint(key)).font(.caption.monospaced())
-        Button("Copy public enrollment key") {
+        Text("This device · " + fingerprint(key)).font(HaruTypography.supporting.monospaced())
+        HaruButton("Copy public enrollment key") {
           #if os(macOS)
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(state.device, forType: .string)
@@ -48,57 +48,65 @@ struct SyncSecurityControls: View {
             ? "iCloud Keychain enrollment is open. The first rotation limits access to the owner and explicitly authorized devices."
             : "Only the owner and authorized devices can receive new sync keys."
         )
-        .font(.caption)
+        .font(HaruTypography.supporting)
         if manifest.policy.phase < 2 {
-          Button("Recover older iCloud edits") { run("import") }
+          HaruButton("Recover older iCloud edits") { run("import") }
         }
         if state.owner {
           Text("Keep the original owner’s recovery key. It restores access to the library keyring.")
-            .font(.caption)
+            .font(HaruTypography.supporting)
           if #available(iOS 26, macOS 26, *) {
-            TextField("Public enrollment key", text: $state.incoming)
+            HaruTextField(
+              title: "Public enrollment key", text: $state.incoming,
+              placeholder: "Public enrollment key", variant: .form)
             if let bytes = Data(base64Encoded: state.incoming), !bytes.isEmpty {
-              Button("Authorize " + fingerprint(bytes)) { request("Authorize device") }
+              HaruButton(verbatim: "Authorize " + fingerprint(bytes)) {
+                request("Authorize device")
+              }
             }
             ForEach(manifest.recipients, id: \.device) { recipient in
-              Button("Revoke " + fingerprint(recipient.device), role: .destructive) {
+              HaruButton(verbatim: "Revoke " + fingerprint(recipient.device), role: .destructive) {
                 request("Revoke device and rotate keys", removing: recipient.device)
               }
             }
           }
-          Button("Rotate sync keys…") { request("Rotate sync keys") }
-          Button("Re-encrypt and verify cloud history…") {
+          HaruButton("Rotate sync keys…") { request("Rotate sync keys") }
+          HaruButton("Re-encrypt and verify cloud history…") {
             request("Re-encrypt and retire old keys")
           }
           if manifest.policy.phase == 1 {
-            Button("Remove verified legacy records…", role: .destructive) {
+            HaruButton("Remove verified legacy records…", role: .destructive) {
               request("Close legacy sync")
             }
           }
         }
       }
       if !state.owner {
-        SecureField("Original owner recovery key", text: $state.recovery)
-        Button("Recover owner access") { run("recover") }.disabled(state.recovery.isEmpty)
+        HaruSecureField(
+          title: "Original owner recovery key",
+          text: $state.recovery,
+          variant: .form
+        )
+        HaruButton("Recover owner access") { run("recover") }
+          .buttonStyle(.haru(.primary, scale: .compact, isPending: state.busy))
+          .disabled(state.recovery.isEmpty)
       }
-      if state.busy { ProgressView() }
-      if !state.message.isEmpty { Text(state.message).font(.caption) }
+      if state.busy { ProgressView().controlSize(.small) }
+      if !state.message.isEmpty { Text(state.message).font(HaruTypography.supporting) }
     }
     .disabled(state.busy)
     .onDisappear { state.recovery = "" }
     .onChange(of: phase) { if phase != .active { state.recovery = "" } }
-    .confirmationDialog(state.action, isPresented: $state.confirm, titleVisibility: .visible) {
-      Button(state.action, role: state.action == "Authorize device" ? nil : .destructive) {
-        run(state.action)
-      }
-    } message: {
-      Text(
-        state.action == "Authorize device"
-          ? "Compare the fingerprint on the other device before granting access to history."
-          : state.action == "Close legacy sync"
-            ? "Make an encrypted backup and update every device first. Verified legacy records will be deleted. Later edits from old versions will not sync."
-            : "Save your recovery key and authorize all remaining devices first. Devices without access keep local data but cannot sync."
-      )
+    .haruConfirmation(
+      "\(state.action)", isPresented: $state.confirm,
+      message: state.action == "Authorize device"
+        ? "Compare the fingerprint on the other device before granting access to history."
+        : state.action == "Close legacy sync"
+          ? "Make an encrypted backup and update every device first. Verified legacy records will be deleted. Later edits from old versions will not sync."
+          : "Save your recovery key and authorize all remaining devices first. Devices without access keep local data but cannot sync.",
+      confirm: "\(state.action)", destructive: state.action != "Authorize device"
+    ) { [action = state.action] in
+      run(action)
     }
   }
 

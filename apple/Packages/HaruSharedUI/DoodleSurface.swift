@@ -95,9 +95,9 @@
             guard let ink = node.ink else { continue }
             let color: Color
             switch node.pigment {
-            case "blue": color = .blue
-            case "red": color = .red
-            case "green": color = .green
+            case "blue": color = HaruColors.namedColor("blue") ?? .primary
+            case "red": color = HaruColors.namedColor("red") ?? .primary
+            case "green": color = HaruColors.namedColor("green") ?? .primary
             default: color = .primary
             }
             let c = HaruColor(color, in: environment)
@@ -126,7 +126,7 @@
       previous = input
       colors = (
         HaruColor(input.tint, in: environment),
-        HaruColor(.secondary.opacity(input.selection == nil ? 0.6 : 0.32), in: environment)
+        HaruColor(HaruColors.secondaryTone(opacity: input.selection == nil ? 0.6 : 0.32), in: environment)
       )
       render(preparation: CACurrentMediaTime() - started)
     }

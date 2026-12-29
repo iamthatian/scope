@@ -1,14 +1,20 @@
 import SwiftUI
 
 @MainActor final class Delegate: NSObject, NSApplicationDelegate {
+  let syncStatus = DesktopSyncStatus()
   @MainActor let workspace = AppModel()
   private lazy var cloud = CloudSync(domain: Product.kind) { [weak self] problem in
     guard let self else { return }
     if let problem {
+      self.syncStatus.problem = problem
       self.workspace.error = "iCloud: " + problem
     } else {
-      self.workspace.reload()
-      self.workspace.refresh()
+      #if TASKS
+        self.workspace.refreshFromSync()
+      #else
+        self.workspace.reload()
+        self.workspace.refresh()
+      #endif
     }
   }
 
@@ -16,13 +22,13 @@ import SwiftUI
     CloudSync.provisioned(Product.kind) && UserDefaults.standard.bool(forKey: "HaruCloudSync")
   }
 
-  func enableOrSync() {
+  func enableOrSync(confirmed: Bool = false) {
     guard CloudSync.provisioned(Product.kind) else {
       workspace.error =
         "Local build. This app needs an Apple signing profile with its iCloud container."
       return
     }
-    if !cloudEnabled {
+    if !cloudEnabled && !confirmed {
       let alert = NSAlert()
       alert.messageText = "Enable iCloud sync for Haru " + Product.kind.rawValue + "?"
       alert.informativeText =
@@ -32,16 +38,23 @@ import SwiftUI
       guard alert.runModal() == .alertFirstButtonReturn else { return }
 
     }
+    guard !syncStatus.busy else { return }
+    syncStatus.busy = true
     NSApp.registerForRemoteNotifications()
     Task {
-      await cloud.start()
-      guard await cloud.isBound else { return }
-      UserDefaults.standard.set(true, forKey: "HaruCloudSync")
-      await cloud.syncNow()
+      defer { syncStatus.busy = false }
+      if await cloud.syncNow() {
+        syncStatus.lastSync = Date()
+        syncStatus.problem = nil
+      }
+      if await cloud.isBound { UserDefaults.standard.set(true, forKey: "HaruCloudSync") }
     }
   }
 
   func applicationDidBecomeActive(_ notification: Notification) {
+    #if TASKS
+      workspace.refresh()
+    #endif
     guard cloudEnabled else { return }
     Task { await cloud.wake() }
   }
@@ -66,7 +79,7 @@ import SwiftUI
     panel.contentView=NSHostingView(rootView:CaptureComposer(w:workspace,open:{_ in},close:{[weak self] in
       self?.capturePanel?.close()
       self?.capturePanel=nil
-    }))
+    }).haruTooltipHost())
     capturePanel=panel
     panel.center()
     panel.makeKeyAndOrderFront(nil)
@@ -91,7 +104,70 @@ import SwiftUI
     } catch let failure {error.pointee=failure.localizedDescription as NSString}
   }
 
+  // SwiftUI and the editor both present NSPopovers. Keep AppKit's placement,
+  // focus and dismissal, clipping only the chrome outside the content area.
+  @objc private func stylePopover(_ notification: Notification) {
+    guard let popover = notification.object as? NSPopover,
+      let window = popover.contentViewController?.view.window,
+      let content = window.contentView, let frame = content.superview
+    else { return }
+
+    // SwiftUI extends into the arrow region. Plain AppKit content is already inset.
+    let rect = content.convert(content.safeAreaRect, to: frame)
+    guard !rect.isEmpty, rect != frame.bounds else { return }
+    frame.wantsLayer = true
+    guard let layer = frame.layer, layer.mask == nil else { return }
+    let mask = CALayer()
+    mask.frame = rect
+    mask.backgroundColor = NSColor(HaruColors.canvasInk).cgColor
+    mask.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+    layer.mask = mask
+    // The system shadow follows the original arrow even after clipping.
+    window.hasShadow = false
+    let outline = CALayer()
+    outline.frame = rect
+    outline.autoresizingMask = mask.autoresizingMask
+    outline.cornerRadius = 20
+    outline.cornerCurve = .continuous
+    outline.borderWidth = 1 / window.backingScaleFactor
+    outline.borderColor = NSColor.labelColor.withAlphaComponent(0.18).cgColor
+    outline.zPosition = 1
+    layer.addSublayer(outline)
+  }
+
+  #if TASKS
+    private var mainWindow: TaskWindowController?
+    private func showTasks() {
+      if mainWindow == nil {
+        mainWindow = TaskWindowController(content: taskDesktop(workspace), width: Product.width)
+      }
+      mainWindow?.showWindow(nil)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+      showTasks()
+      return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+      showTasks()
+      for url in urls {
+        if url.host == "capture", url.scheme == workspace.kind.scheme { workspace.exchanging = true }
+        else { workspace.receive(url) }
+      }
+    }
+  #endif
+
   func applicationDidFinishLaunching(_ notification: Notification) {
+    #if TASKS
+      showTasks()
+    #endif
+    #if GRAPH_PROFILE && TASKS
+      GraphAppProfile.shared.start(workspace)
+    #endif
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(stylePopover(_:)), name: NSPopover.willShowNotification, object: nil
+    )
     NSApp.servicesProvider = self
     if UserDefaults.standard.bool(forKey: "GlobalCapture") { quickCapture(true) }
     #if TASKS && !HARU_LIVE_TEST
@@ -99,7 +175,13 @@ import SwiftUI
     #endif
     var token: Int32 = 0
     notify_register_dispatch(Kind.tasks.scheme + ".changed", &token, .main) { [weak self] _ in
-      DispatchQueue.main.async { self?.workspace.refresh() }
+      DispatchQueue.main.async {
+        #if TASKS
+          self?.workspace.refreshFromSync()
+        #else
+          self?.workspace.refresh()
+        #endif
+      }
     }
     if cloudEnabled {
       NSApp.registerForRemoteNotifications()
@@ -116,7 +198,13 @@ import SwiftUI
     NSApp.setActivationPolicy(.regular)
     NSApp.activate(ignoringOtherApps: true)
   }
-  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    #if TASKS
+      !workspace.hasActiveFocus && !UserDefaults.standard.bool(forKey: "ShowFocusMenu")
+    #else
+      true
+    #endif
+  }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     workspace.retry()
     guard workspace.hasDrafts else { return .terminateNow }
@@ -134,26 +222,85 @@ import SwiftUI
 struct Application: App {
   @AppStorage("HaruAppearance") private var appearance = "system"
   @AppStorage("HaruCloudSync") private var cloudEnabled = false
+  #if TASKS
+    @AppStorage("ShowFocusMenu") private var showFocusMenu = false
+  #endif
   @AppStorage("ShowCaptureMenu") private var showCaptureMenu = false
   @AppStorage("GlobalCapture") private var globalCapture = false
   @ObservedObject private var privacy = Privacy.shared
   @NSApplicationDelegateAdaptor(Delegate.self) var delegate
-  var body: some Scene {
+  private var commandWorkspace: AppModel {
+    #if TASKS
+      delegate.workspace.activePane
+    #else
+      delegate.workspace
+    #endif
+  }
+  private var settingsScene: some Scene {
+    Settings {
+      PrivacyGate {
+        LibrarySettings(library: delegate.workspace) {
+          DesktopSyncRow(status: delegate.syncStatus, enabled: cloudEnabled, action: { delegate.enableOrSync(confirmed: true) })
+        }
+      }
+      .frame(width: 820)
+      .frame(minHeight: 520, idealHeight: 520, maxHeight: .infinity)
+      .background(SettingsWindowChrome())
+      .ignoresSafeArea(.container, edges: .top)
+      .haruTheme(appearance)
+    }
+  }
+  @SceneBuilder private var primaryScene: some Scene {
+    #if TASKS
+      settingsScene
+    #else
     Window("Haru " + Product.kind.rawValue, id: "main") {
       PrivacyGate { Root(w: delegate.workspace) }.haruTheme(appearance)
     }.windowStyle(.hiddenTitleBar).defaultSize(width: Product.width, height: 730)
+    #endif
+  }
+  var body: some Scene {
+    primaryScene
       .commands {
+        if !privacy.locked { WritingCommands() }
         CommandGroup(replacing: .newItem) {
           if !privacy.locked {
-            Button("New " + Product.kind.singular.capitalized) { delegate.workspace.create() }
+            Button("New " + Product.kind.singular.capitalized) {
+              #if TASKS
+                delegate.workspace.activePane.create()
+              #else
+                delegate.workspace.create()
+              #endif
+            }
               .keyboardShortcut("n")
             Button(delegate.cloudEnabled ? "Sync Now" : "Enable iCloud Sync…") {
               delegate.enableOrSync()
             }
             LibraryActions(library: delegate.workspace)
+            #if TASKS
+              Button("History", systemImage: "checkmark.circle") { delegate.workspace.activePane.browse(.done) }
+              Button("Trash", systemImage: "trash") { delegate.workspace.activePane.browse(.trash) }
+              Divider()
+              Button("Focus…", systemImage: "timer") { delegate.workspace.show(.focus) }
+              Button("Review…", systemImage: "chart.bar") { delegate.workspace.show(.review) }
+              Divider()
+              Button("Manage Projects…", systemImage: "folder") { delegate.workspace.managing = .project }
+              Button("Manage Labels…", systemImage: "number") { delegate.workspace.managing = .tag }
+              Button("Import & Export…", systemImage: "arrow.up.arrow.down") {
+                delegate.workspace.transferring = true
+              }
+              Button("Import TickTick…", systemImage: "tray.and.arrow.down") {
+                delegate.workspace.show(.migrate)
+              }
+              Divider()
+            #endif
             #if JOURNAL
               Button("New Entry Today") { delegate.workspace.create(today: true) }
+              Button("Trash", systemImage: "trash") { delegate.workspace.browse(.trash) }
               if privacy.enabled { Button("Lock Journal", systemImage: "lock") { privacy.lock() } }
+            #endif
+            #if TASKS
+              Toggle("Focus in menu bar", isOn: $showFocusMenu)
             #endif
             Toggle("Quick Capture in menu bar",isOn:$showCaptureMenu)
             Toggle(
@@ -176,67 +323,102 @@ struct Application: App {
               "z", modifiers: [.command, .shift])
           }
         }
+        ClipboardCommands(workspace: delegate.workspace, locked: privacy.locked)
         CommandGroup(after: .textEditing) {
           if !privacy.locked {
-            Button("Back") { delegate.workspace.travel(back: true, in: delegate.workspace.visible) }
+            Button("Back") { commandWorkspace.travel(back: true, in: commandWorkspace.visible) }
               .keyboardShortcut("[")
             Button("Forward") {
-              delegate.workspace.travel(back: false, in: delegate.workspace.visible)
+              commandWorkspace.travel(back: false, in: commandWorkspace.visible)
             }
             .keyboardShortcut("]")
-            ChangeCommands(library: delegate.workspace)
+            ChangeCommands(library: commandWorkspace)
             #if !TASKS
-              Button("Next item") { delegate.workspace.step(1, in: delegate.workspace.visible) }
+              Button("Next item") { commandWorkspace.step(1, in: commandWorkspace.visible) }
                 .keyboardShortcut(.downArrow, modifiers: [.command, .option])
               Button("Previous item") {
-                delegate.workspace.step(-1, in: delegate.workspace.visible)
+                commandWorkspace.step(-1, in: commandWorkspace.visible)
               }
               .keyboardShortcut(.upArrow, modifiers: [.command, .option])
             #endif
             #if TASKS
-              Button("Task commands…"){delegate.workspace.present(.commands)}.keyboardShortcut("k")
-            Button("Task shortcuts…"){delegate.workspace.present(.shortcuts)}
-            Button("Next task") { delegate.workspace.navigate(1) }.keyboardShortcut(
+              Button("Task shortcuts…") { commandWorkspace.present(.shortcuts) }
+              Button(commandWorkspace.selecting ? "Done Selecting" : "Select Tasks") {
+                if commandWorkspace.selecting {
+                  commandWorkspace.endSelection()
+                } else {
+                  commandWorkspace.enterSelectionMode()
+                }
+              }
+              Button("Next task") { commandWorkspace.navigate(1) }.keyboardShortcut(
                 .downArrow, modifiers: [.command, .option])
-              Button("Previous task") { delegate.workspace.navigate(-1) }.keyboardShortcut(
+              Button("Previous task") { commandWorkspace.navigate(-1) }.keyboardShortcut(
                 .upArrow, modifiers: [.command, .option])
               Button("Toggle selected task") {
-                if let row = delegate.workspace.item(delegate.workspace.selected) {
-                  delegate.workspace.toggle(row)
+                guard !commandWorkspace.composer.isPresented,
+                  delegate.workspace.paletteMode == nil
+                else { return }
+                if commandWorkspace.viewSearchActive {
+                  _ = commandWorkspace.handleViewSearchCommand(.submitInSplit)
+                  return
+                }
+                if let row = commandWorkspace.item(commandWorkspace.selected ?? commandWorkspace.highlighted) {
+                  commandWorkspace.toggle(row)
                 }
               }.keyboardShortcut(.return, modifiers: .command)
             #endif
-            Button("Find and Replace in Text…") {
-              guard let editor = NSApp.keyWindow?.firstResponder as? ListTextView else { return }
-              editor.showReplace()
-            }.keyboardShortcut("f", modifiers: [.command, .option])
-            Button("Search " + Product.kind.rawValue) { delegate.workspace.searchRequest += 1 }
-              .keyboardShortcut("f")
+            Divider()
+            Button("Commands…") { delegate.workspace.openPalette(.command) }
+              .keyboardShortcut("k")
+            Button("Search " + Product.kind.rawValue + "…") {
+              delegate.workspace.openPalette(.search)
+            }
+            .keyboardShortcut("f", modifiers: [.command, .shift])
+            Button("Find…") {
+              if !HaruSearchRouter.shared.openFind(showReplace: false) {
+                commandWorkspace.openViewSearch()
+              }
+            }
+            .keyboardShortcut("f")
+            Button("Find and Replace…") {
+              _ = HaruSearchRouter.shared.openFind(showReplace: true)
+            }
+            .keyboardShortcut("f", modifiers: [.command, .option])
+            Button("Find Next") {
+              _ = HaruSearchRouter.shared.stepMatch(backward: false)
+            }
+            .keyboardShortcut("g")
+            Button("Find Previous") {
+              _ = HaruSearchRouter.shared.stepMatch(backward: true)
+            }
+            .keyboardShortcut("g", modifiers: [.command, .shift])
+            Button("Use Selection for Find") {
+              _ = HaruSearchRouter.shared.useSelectionForFind()
+            }
+            .keyboardShortcut("e")
           }
         }
       }
-    MenuBarExtra("Haru " + Product.kind.rawValue, systemImage:Product.kind == .tasks ? "checkmark.circle" : Product.kind == .journal ? "book.closed" : "square.and.pencil", isInserted:$showCaptureMenu) {
-      Button("Capture in Haru " + Product.kind.rawValue) {delegate.presentCapture()}
-      Button("Hide menu bar icon") {showCaptureMenu=false}
-    }
-    Settings {
-      PrivacyGate {
-        LibrarySettings(library: delegate.workspace) {
-          VStack(alignment: .leading, spacing: 8) {
-            Button(cloudEnabled ? "Sync now" : "Enable iCloud sync…") { delegate.enableOrSync() }
-            if cloudEnabled {
-              Text("This library stays linked to the Apple Account it first synced with. If you change Apple Accounts, sync pauses. Switch back to the original account and choose Sync now to resume.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            } else {
-              Text("Each Haru app syncs its own library with the Apple Account currently signed in on this device.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-          }
+    #if TASKS
+      MenuBarExtra(isInserted: $showFocusMenu) {
+        PrivacyGate {
+          TaskFocusView(w: delegate.workspace).frame(width: 320, height: 410)
+            .haruDomainTheme(.tasks).haruTheme(appearance).haruTooltipHost()
         }
-      }.frame(width: 480, height: 540).haruTheme(appearance)
+      } label: {
+        FocusLabel(w: delegate.workspace)
+      }
+      .menuBarExtraStyle(.window)
+    #endif
+    MenuBarExtra("Haru " + Product.kind.rawValue, systemImage:Product.kind == .tasks ? "checkmark.circle" : Product.kind == .journal ? "book.closed" : "square.and.pencil", isInserted:$showCaptureMenu) {
+      CaptureMenuActions(showCaptureMenu: $showCaptureMenu) { delegate.presentCapture() }
+        .haruDomainTheme(Product.kind)
+        .haruTheme(appearance)
     }
+    .menuBarExtraStyle(.window)
+    #if !TASKS
+      settingsScene
+    #endif
     #if NOTES
       WindowGroup("Note", for: UUID.self) { id in
         NoteWindow(w: delegate.workspace, id: id.wrappedValue).haruTheme(appearance)
@@ -260,37 +442,51 @@ struct Application: App {
   }
 }
 
+#if TASKS
+private struct TaskChrome: View {
+  let w: TaskList
+  @AppStorage("HaruAppearance") private var appearance = "system"
+  var body: some View {
+    PrivacyGate { Root(w: w) }
+      .coordinateSpace(name: "taskWorkspace")
+      .ignoresSafeArea(.container, edges: .top)
+      .haruTheme(appearance)
+  }
+}
+
+@MainActor func taskDesktop(_ w: TaskList) -> TaskWindowContent {
+  let chrome = NSHostingView(rootView: TaskChrome(w: w))
+  chrome.sizingOptions = []
+  return TaskWindowContent(w, chrome: chrome)
+}
+#endif
+
 struct Root: View {
   @ObservedObject var w: AppModel
   var body: some View {
-    VStack(spacing: 0) {
-      if let error = w.error {
-        HStack {
-          Text(error).foregroundStyle(.red)
-          if w.hasDrafts {
-            Button("Retry") { w.retry() }
-          } else if w.ready {
-            Button("Dismiss") { w.error = nil }
-          }
-        }.padding()
-      }
-      Product(w: w).disabled(!w.ready)
-    }.frame(minWidth: 710, minHeight: 530)
+    Product(w: w)
+      .modifier(LibraryPlaces(w: w))
+      .disabled(!w.ready)
+      .frame(minWidth: 710, minHeight: 530)
+      #if !TASKS
       .background(Paper().ignoresSafeArea())
+      #endif
       .tint(w.kind.tint)
+      .environment(w.feedback)
+      .haruFeedbackHost(w.feedback, bottomOffset: (w.selecting && !w.selection.isEmpty) ? 68 : 0)
+      .haruTooltipHost()
+      .onAppear {
+        w.feedback.onErrorDismissed = { [weak library = w] in library?.error = nil }
+      }
       .dailyBackups(w)
       .sheet(item: $w.managing) { kind in
-        CollectionEditor(kind: kind, catalog: w.catalog, error: w.error, save: w.saveGroup)
+        CollectionEditor(domain: w.kind, kind: kind, catalog: w.catalog, error: w.error, save: w.saveGroup).haruTooltipHost()
       }
       .captureShortcuts(w)
     .sheet(isPresented: $w.exchanging) {
         CaptureComposer(w: w) { row in
-          if let url = URL(
-            string: w.kind.scheme + "://" + w.kind.singular + "/" + row.id.uuidString)
-          {
-            w.receive(url)
-          }
-        }
+          w.receive(w.kind.entityURL(row.id))
+        }.haruTooltipHost()
       }
       .sheet(isPresented: $w.transferring) {
         TextExchange(
@@ -298,19 +494,15 @@ struct Root: View {
           rows: w.visible.filter { !$0.trashed && (!w.selecting || w.selection.contains($0.id)) }
         ) { row in
           if let url = URL(string: row.ref.address) { w.receive(url) }
-        }
+        }.haruTooltipHost()
       }
       .sheet(isPresented: $w.filesVisible) {
         AttachmentBrowser(library: w) { row in
-          if let url = URL(
-            string: w.kind.scheme + "://" + w.kind.singular + "/" + row.id.uuidString)
-          {
-            w.receive(url)
-          }
-        }
+          w.receive(w.kind.entityURL(row.id))
+        }.haruTooltipHost()
       }
       .sheet(item: $w.editingSearch) { saved in
-        SearchFilters(library: w, record: saved)
+        SearchFilters(library: w, record: saved).haruTooltipHost()
       }
       .onOpenURL { url in if url.host == "capture", url.scheme == w.kind.scheme { w.exchanging = true } else { w.receive(url) } }
       .onAppear { w.refresh() }
@@ -320,79 +512,52 @@ struct Root: View {
       ) { _ in w.refresh() }
       .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in w.refresh()
       }
+      #if TASKS
+        .taskComposerHost(w)
+      #endif
+      .paletteHost(
+        mode: $w.paletteMode,
+        commandProvider: {
+          #if NOTES
+            NotesCommandProvider(w: w)
+          #elseif TASKS
+            TasksCommandProvider(w: w)
+          #else
+            JournalCommandProvider(w: w)
+          #endif
+        },
+        searchProvider: {
+          #if NOTES
+            NotesSearchProvider(w: w)
+          #elseif TASKS
+            TasksSearchProvider(w: w)
+          #else
+            JournalSearchProvider(w: w)
+          #endif
+        }
+      )
   }
 }
 
-struct Search: View {
-  @ObservedObject var w: AppModel
-  @FocusState private var focus: Bool
-  var body: some View {
-    HStack {
-      Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 0) {
-      TextField("Search " + w.kind.rawValue.lowercased(), text: $w.searchText).textFieldStyle(.plain)
-        .focused($focus)
-        .foregroundStyle(.primary)
-      if focus { SearchSuggestions(library: w) }
-      }
-      Menu {
-        SearchActions(w: w)
-        Divider()
-        Picker("Tag", selection: $w.tagFilter) {
-          Text("All tags").tag(nil as String?)
-          ForEach(w.catalog.groups(.tag)) { group in
-            Text(w.catalog.label(group.id)).tag(Optional(group.id))
-          }
-        }
-      } label: {
-        Image(
-          systemName: w.filter.advanced || w.tagFilter != nil
-            ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-      }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .accessibilityLabel("Search filters").help(
-          w.tagFilter.map { w.catalog.label($0) } ?? "Search filters")
-      if w.filter != SearchFilter() {
-        Button {
-          w.filter = SearchFilter()
-        } label: {
-          Image(systemName: "xmark.circle.fill")
-        }.buttonStyle(.plain).accessibilityLabel("Clear search and filters")
-      }
-    }.padding(8).background(.quaternary.opacity(0.48), in: .rect(cornerRadius: 9))
-      .onChange(of: w.searchRequest, initial: true) { if w.searchRequest > 0 { focus = true } }
-      .onChange(of: focus) { w.searchActive = focus }
-      .onChange(of: w.visitNumber) { focus = w.searchActive }
-      .onChange(of: w.filter) {
-        if let page = w.blankPage, w.selected == page.id, w.query.isEmpty,
-          !w.filter.advanced, w.matchesTag(page)
-        {
-          return
-        }
-        if !w.visible.contains(where: { $0.id == w.selected }) {
-          w.selected = w.kind == .tasks ? nil : w.visible.first?.id
-        }
-      }
-  }
-}
 struct ItemActions: View {
   @ObservedObject var w: AppModel
   let row: Row
   var body: some View {
     if row.trashed {
-      Button("Restore") { w.trash(row) }
+      HaruButton("Restore") { w.trash(row) }
     } else {
       #if !JOURNAL
         Button {
           w.binding(row, \.pinned).wrappedValue.toggle()
         } label: {
           Image(systemName: row.pinned ? "pin.fill" : "pin")
-        }.help(row.pinned ? "Unpin" : "Pin to top").accessibilityLabel(row.pinned ? "Unpin" : "Pin")
+        }.haruTooltip(row.pinned ? "Unpin" : "Pin to top").accessibilityLabel(row.pinned ? "Unpin" : "Pin")
       #endif
       Button {
         w.trash(row)
       } label: {
         Image(systemName: "trash")
-      }.help("Move to Trash").accessibilityLabel("Move " + row.name + " to Trash")
+      }.haruTooltip(String(localized: "Move to Trash")).accessibilityLabel("Move " + row.name + " to Trash")
     }
   }
 }
@@ -410,6 +575,96 @@ struct Organize: View {
   }
 }
 
+private struct ClipboardCommands: Commands {
+  let workspace: AppModel
+  let locked: Bool
+
+  var body: some Commands {
+    CommandGroup(after: .pasteboard) {
+      if !locked {
+        Button("Paste and Match Style") {
+          NSApp.sendAction(#selector(NSTextView.pasteAsPlainText(_:)), to: nil, from: nil)
+        }
+        .keyboardShortcut("v", modifiers: [.option, .shift, .command])
+        Divider()
+        #if TASKS
+          Button("Copy Selected Tasks") {
+            guard !HaruClipboard.isEditingTextInput else { return }
+            let rows = workspace.selection.isEmpty
+              ? (workspace.item(workspace.selected ?? workspace.highlighted).map { [$0] } ?? [])
+              : workspace.items.filter { workspace.selection.contains($0.id) }
+            workspace.copyTasks(rows)
+          }
+          Button("Paste as Tasks") {
+            guard !HaruClipboard.isEditingTextInput else { return }
+            _ = workspace.pasteTasks()
+          }
+          .keyboardShortcut("v", modifiers: [.command, .shift])
+          Button("Duplicate") {
+            guard !HaruClipboard.isEditingTextInput else { return }
+            let rows = workspace.selection.isEmpty
+              ? (workspace.item(workspace.selected ?? workspace.highlighted).map { [$0] } ?? [])
+              : workspace.items.filter { workspace.selection.contains($0.id) }
+            if rows.count == 1, let first = rows.first {
+              workspace.duplicate(first)
+            } else if !rows.isEmpty {
+              workspace.duplicateSelected(rows)
+            }
+          }
+          .keyboardShortcut("d", modifiers: .command)
+        #elseif NOTES
+          Button("Copy Selected Notes") {
+            guard !HaruClipboard.isEditingTextInput else { return }
+            let rows = workspace.selection.isEmpty
+              ? (workspace.item(workspace.selected).map { [$0] } ?? [])
+              : workspace.items.filter { workspace.selection.contains($0.id) }
+            workspace.copyNotes(rows)
+          }
+          Button("Paste as Note") {
+            guard !HaruClipboard.isEditingTextInput else { return }
+            _ = workspace.pasteNotes()
+          }
+          .keyboardShortcut("v", modifiers: [.command, .shift])
+          Button("Duplicate") {
+            guard !HaruClipboard.isEditingTextInput else { return }
+            if let row = workspace.item(workspace.selected) {
+              workspace.duplicate(row)
+            }
+          }
+          .keyboardShortcut("d", modifiers: .command)
+        #elseif JOURNAL
+          Button("Copy Selected Entry") {
+            guard !HaruClipboard.isEditingTextInput else { return }
+            let rows = workspace.selection.isEmpty
+              ? (workspace.item(workspace.selected).map { [$0] } ?? [])
+              : workspace.items.filter { workspace.selection.contains($0.id) }
+            workspace.copyEntries(rows)
+          }
+          Button("Copy Entry Privately") {
+            guard !HaruClipboard.isEditingTextInput else { return }
+            let rows = workspace.selection.isEmpty
+              ? (workspace.item(workspace.selected).map { [$0] } ?? [])
+              : workspace.items.filter { workspace.selection.contains($0.id) }
+            workspace.copyEntries(rows, privateCopy: true)
+          }
+          Button("Paste into Timeline") {
+            guard !HaruClipboard.isEditingTextInput else { return }
+            _ = workspace.pasteIntoTimeline()
+          }
+          .keyboardShortcut("v", modifiers: [.command, .shift])
+          Button("Duplicate") {
+            guard !HaruClipboard.isEditingTextInput else { return }
+            if let row = workspace.item(workspace.selected) {
+              workspace.duplicate(row)
+            }
+          }
+          .keyboardShortcut("d", modifiers: .command)
+        #endif
+      }
+    }
+  }
+}
+
 #if TASKS && !HARU_LIVE_TEST
   import UserNotifications
   extension Delegate: UNUserNotificationCenterDelegate {
@@ -424,3 +679,64 @@ struct Organize: View {
     }
   }
 #endif
+
+final class DesktopSyncStatus: ObservableObject {
+  @Published var busy = false
+  @Published var lastSync: Date?
+  @Published var problem: String?
+}
+
+private struct DesktopSyncRow: View {
+  @ObservedObject var status: DesktopSyncStatus
+  let enabled: Bool
+  let action: () -> Void
+
+  @SwiftUI.State private var confirm = false
+
+  var body: some View {
+    SyncStatusRow(enabled: enabled, available: CloudSync.provisioned(Product.kind),
+                  busy: status.busy, lastSync: status.lastSync, problem: status.problem) {
+      if enabled { action() } else { confirm = true }
+    }
+    .haruConfirmation(
+      "Enable iCloud sync for Haru \(Product.kind.rawValue)?", isPresented: $confirm,
+      message: "This library, including Trash, will sync with the current iCloud account. The other Haru apps have their own settings.",
+      confirm: "Enable Sync", action: action)
+  }
+}
+
+private struct CaptureMenuActions: View {
+  @Binding var showCaptureMenu: Bool
+  let capture: () -> Void
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    HaruActionList(close: { dismiss() }) {
+      Button("Capture in Haru " + Product.kind.rawValue, systemImage: "square.and.pencil", action: capture)
+      Button("Hide menu bar icon", systemImage: "menubar.arrow.up.rectangle") {
+        showCaptureMenu = false
+      }
+    }
+  }
+}
+
+/// SwiftUI's Settings scene keeps its system title even with hiddenTitleBar.
+private struct SettingsWindowChrome: NSViewRepresentable {
+  final class Anchor: NSView {
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      DispatchQueue.main.async { [weak self] in
+        guard let window = self?.window else { return }
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.styleMask.insert(.fullSizeContentView)
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        window.standardWindowButton(.zoomButton)?.isHidden = true
+      }
+    }
+  }
+
+  func makeNSView(context: Context) -> Anchor { Anchor() }
+  func updateNSView(_ view: Anchor, context: Context) {}
+}

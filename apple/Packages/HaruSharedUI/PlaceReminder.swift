@@ -22,7 +22,7 @@
     @StateObject private var draft = RegionDraft()
     @Environment(\.scenePhase) private var phase
     var body: some View {
-      Button(row.placeAlert == nil ? "Set place reminder" : "Edit place reminder") {
+      HaruButton(row.placeAlert == nil ? "Set place reminder" : "Edit place reminder") {
         draft.pin = row.placeAlert.map { .init(latitude: $0.latitude, longitude: $0.longitude) }
         draft.radius = row.placeAlert?.radius ?? 200
         draft.leaving = row.placeAlert?.leaving ?? false
@@ -36,21 +36,33 @@
                   if let point = draft.pin {
                     Marker("Reminder", coordinate: point)
                     MapCircle(center: point, radius: Double(draft.radius)).foregroundStyle(
-                      .blue.opacity(0.18))
+                      HaruColors.statusActive.opacity(0.18))
                   }
                 }.onTapGesture { point in draft.pin = reader.convert(point, from: .local) }
               }.frame(height: 280)
-              Picker("When", selection: $draft.leaving) {
-                Text("Arriving").tag(false)
-                Text("Leaving").tag(true)
+              LabeledContent("When") {
+                HaruSelect(
+                  label: "When",
+                  selection: draft.leaving,
+                  options: [
+                    HaruSelectionOption(id: false, title: "Arriving", systemImage: "arrow.down.to.line"),
+                    HaruSelectionOption(id: true, title: "Leaving", systemImage: "arrow.up.from.line"),
+                  ],
+                  variant: .subtle,
+                  scale: .compact,
+                  popoverID: "place-reminder-when"
+                ) { draft.leaving = $0 }
               }
-              Stepper("Within \(draft.radius) m", value: $draft.radius, in: 100...2000, step: 100)
+              HaruNumberField(
+                title: "Within", value: Double(draft.radius), range: 100...2000,
+                step: 100, unit: "m", showSteppers: true
+              ) { draft.radius = Int($0) }
             }
             Text(
               "The selected place syncs with this task. iOS checks the region on authorized devices until you close the task or remove the reminder. Haru does not record visits."
             )
             if !draft.authorized {
-              Button("Allow place reminders") {
+              HaruButton("Allow place reminders") {
                 if draft.manager.authorizationStatus == .notDetermined {
                   draft.manager.requestWhenInUseAuthorization()
                 } else if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -59,17 +71,17 @@
               }
             }
             if row.placeAlert != nil {
-              Button("Remove reminder", role: .destructive) {
+              HaruButton("Remove reminder", role: .destructive) {
                 w.binding(row, \.placeAlert).wrappedValue = nil
                 draft.showing = false
               }
             }
           }.navigationTitle("Place reminder").toolbar {
             ToolbarItem(placement: .cancellationAction) {
-              Button("Cancel") { draft.showing = false }
+              HaruButton("Cancel") { draft.showing = false }
             }
             ToolbarItem(placement: .confirmationAction) {
-              Button("Save") {
+              HaruButton("Save") {
                 if let pin = draft.pin {
                   w.binding(row, \.placeAlert).wrappedValue = PlaceAlert(
                     latitude: pin.latitude, longitude: pin.longitude, radius: draft.radius,
@@ -79,7 +91,7 @@
               }.disabled(!draft.authorized || draft.pin == nil)
             }
           }
-        }
+        }.haruTooltipHost()
       }
       .onChange(of: phase) { if phase == .active { w.recordsChanged() } }
     }

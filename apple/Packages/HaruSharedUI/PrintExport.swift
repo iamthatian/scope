@@ -58,13 +58,13 @@ struct PrintExport<Record: Entity>: View {
   @StateObject private var state = PrintState()
   var body: some View {
     HStack {
-      Button("Export text PDF…") {
+      HaruButton("Export text PDF…") {
         do {
           state.document = try make()
           state.exporting = true
         } catch { state.message = error.localizedDescription }
       }
-      Button("Print…") {
+      HaruButton("Print…") {
         do {
           let file = try make()
           #if os(macOS)
@@ -80,7 +80,7 @@ struct PrintExport<Record: Entity>: View {
           #endif
         } catch { state.message = error.localizedDescription }
       }
-    }.buttonStyle(.borderless).disabled(rows.isEmpty)
+    }.buttonStyle(.haru(.secondary, scale: .compact)).disabled(rows.isEmpty)
       .fileExporter(
         isPresented: $state.exporting, document: state.document, contentType: .pdf,
         defaultFilename: "Haru " + Record.domain.rawValue
@@ -88,7 +88,7 @@ struct PrintExport<Record: Entity>: View {
         state.document = nil
         if case .failure(let error) = result { state.message = error.localizedDescription }
       }
-    if let message = state.message { Text(message).foregroundStyle(.red) }
+    if let message = state.message { Text(message).foregroundStyle(HaruColors.destructive) }
   }
   func make() throws -> PrintDocument {
     try PrintDocument(
@@ -96,5 +96,30 @@ struct PrintExport<Record: Entity>: View {
         let title = (row as? Entry)?.date.formatted(date: .long, time: .shortened) ?? row.name
         return (title, row.body)
       })
+  }
+}
+
+extension PrintDocument {
+  static func pages<Record: Entity>(for rows: [Record]) -> [(String, String)] {
+    rows.map { row in
+      let title = (row as? Entry)?.date.formatted(date: .long, time: .shortened) ?? row.name
+      return (title, row.body)
+    }
+  }
+
+  @MainActor
+  static func printRows<Record: Entity>(_ rows: [Record]) throws {
+    let file = try PrintDocument(pages(for: rows))
+    #if os(macOS)
+      guard let pdf = PDFDocument(data: file.data),
+        let op = pdf.printOperation(
+          for: .shared, scalingMode: .pageScaleDownToFit, autoRotate: true)
+      else { throw CocoaError(.fileReadCorruptFile) }
+      op.run()
+    #else
+      let controller = UIPrintInteractionController.shared
+      controller.printingItem = file.data
+      controller.present(animated: true)
+    #endif
   }
 }

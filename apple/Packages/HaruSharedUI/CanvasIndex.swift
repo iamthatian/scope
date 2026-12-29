@@ -164,7 +164,7 @@ struct CanvasInput: View {
         var path = Path()
         path.addLines(points)
         context.stroke(
-          path, with: .color(tool.mode == .erase ? .red.opacity(0.4) : tool.color),
+          path, with: .color(tool.mode == .erase ? HaruColors.destructive.opacity(0.4) : tool.color),
           style: StrokeStyle(
             lineWidth: tool.mode == .erase ? 20 : tool.weight * zoom,
             lineCap: .round, lineJoin: .round))

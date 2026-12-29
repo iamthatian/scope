@@ -13,56 +13,79 @@ private final class ExchangeState: ObservableObject {
 struct TextExchange<Record: Entity>: View {
   @ObservedObject var w: Library<Record>
   let rows: [Record]
+  enum Mode { case both, importing, exporting }
+  var mode: Mode = .both
   let open: (Record) -> Void
   @StateObject private var state = ExchangeState()
   @Environment(\.dismiss) private var dismiss
   var body: some View {
     NavigationStack {
-      Form {
-        Section("Import files") {
-          Picker("Destination", selection: $state.destination) {
-            Text("Separate items").tag(nil as UUID?)
-            ForEach(w.items.filter { !$0.trashed }) { item in
-              Text(item.name).tag(Optional(item.id))
+      ScrollView {
+        VStack(alignment: .leading, spacing: 24) {
+          if mode != .exporting {
+            SettingsSection(title: "Import files") {
+              SettingsRow(title: "Destination") {
+                let destOptions: [HaruSelectionOption<UUID?>] =
+                  [HaruSelectionOption(id: nil, title: "Separate items", systemImage: "doc.on.doc")]
+                  + w.items.filter { !$0.trashed }.map { item in
+                    HaruSelectionOption(
+                      id: Optional(item.id), title: item.name.isEmpty ? "Untitled" : item.name)
+                  }
+                HaruSelect(
+                  label: "Destination",
+                  selection: state.destination,
+                  options: destOptions,
+                  variant: .subtle,
+                  scale: .compact,
+                  searchable: destOptions.count > 6,
+                  popoverID: "text-exchange-destination"
+                ) { state.destination = $0 }
+              }
+              Text(
+                "Import Markdown, text or HTML. Files become separate items unless you choose an existing destination. Up to 32 MiB per batch."
+              ).font(HaruTypography.supporting)
+              HaruButton("Choose files…") { state.importing = true }
+            }
+            if w.kind != .tasks {
+              SettingsSection(title: "Import from another app") {
+                Text(
+                  w.kind == .notes
+                    ? "Choose Evernote ENEX or a folder or ZIP of Apple Notes, Obsidian or Notion Markdown and HTML exports."
+                    : "Choose a Day One or Apple Journal ZIP or folder, including its media. For Diarium, export JSON with separate attachments and choose the folder containing both the JSON and media. Dates without time zones in JSON use UTC."
+                ).font(HaruTypography.supporting)
+                Text(
+                  "Imports create new items. Choose the whole ZIP or export folder for linked media. Keep the original for tags, layout and cross-links. Up to 32 MiB of text and 64 MiB of linked media, with 32 MiB per file."
+                ).font(HaruTypography.supporting)
+                HaruButton("Choose export…") { state.migrating = true }
+              }
             }
           }
-          Text(
-            "Import Markdown, text or HTML. Files become separate items unless you choose an existing destination. Up to 32 MiB per batch."
-          ).font(.caption)
-          Button("Choose files…") { state.importing = true }
-        }
-        if w.kind != .tasks {
-          Section("Import from another app") {
-            Text(
-              w.kind == .notes
-                ? "Choose an Evernote ENEX file or a folder of Apple Notes exports or Obsidian Markdown. Folder paths become titles."
-                : "Choose the extracted Day One or Apple Journal folder, including its media. For Diarium, export JSON with separate attachments and choose the folder containing both the JSON and media. Dates without time zones in JSON use UTC."
-            ).font(.caption)
-            Text(
-              "Imports create new items. Choose the whole export folder for linked media. Keep the original for tags, layout and cross-links. Up to 32 MiB of text and 64 MiB of linked media, with 32 MiB per file."
-            ).font(.caption)
-            Button("Choose export…") { state.migrating = true }
+          if mode != .importing {
+            SettingsSection(title: "Markdown") {
+              Text("Includes linked files. Anyone with the exported folder can read them.").font(
+                HaruTypography.supporting)
+              HaruButton("Export \(rows.count) with attachments…") {
+                do {
+                  state.document = try w.markdown(rows)
+                  state.exporting = true
+                } catch { state.message = error.localizedDescription }
+              }.disabled(rows.isEmpty)
+            }
+            SettingsSection(title: "Print and PDF") { PrintExport(rows: rows) }
           }
-        }
-        Section("Markdown") {
-          Text("Includes linked files. Anyone with the exported folder can read them.").font(
-            .caption)
-          Button("Export \(rows.count) with attachments…") {
-            do {
-              state.document = try w.markdown(rows)
-              state.exporting = true
-            } catch { state.message = error.localizedDescription }
-          }.disabled(rows.isEmpty)
-        }
-        Section("Print and PDF") { PrintExport(rows: rows) }
-        if let message = state.message { Text(message).foregroundStyle(.red) }
-      }.formStyle(.grouped).disabled(state.busy).navigationTitle(
-        "Import and export"
+          if mode != .both {
+            ArchiveExchange(library: w, exporting: mode == .exporting)
+          }
+          if let message = state.message { Text(message).foregroundStyle(HaruColors.destructive) }
+        }.padding(24).buttonStyle(.haru(.secondary, scale: .compact))
+      }.background(Paper()).font(HaruTypography.input).disabled(state.busy).navigationTitle(
+        mode == .importing
+          ? "Import data" : mode == .exporting ? "Export data" : "Import and export"
       )
-      .toolbar { Button("Done") { dismiss() } }
+      .toolbar { HaruButton("Done") { dismiss() }.buttonStyle(.haru(.primary, scale: .compact)) }
     }
     #if os(macOS)
-      .frame(width: 500, height: 560)
+      .frame(width: 500, height: 440)
     #endif
     .fileImporter(
       isPresented: $state.importing,
@@ -82,7 +105,7 @@ struct TextExchange<Record: Entity>: View {
     .fileImporter(
       isPresented: $state.migrating,
       allowedContentTypes: [
-        .folder, w.kind == .journal ? .json : UTType(filenameExtension: "enex") ?? .data,
+        .folder, .zip, w.kind == .journal ? .json : UTType(filenameExtension: "enex") ?? .data,
       ]
     ) { result in
       state.busy = true
@@ -103,7 +126,19 @@ struct TextExchange<Record: Entity>: View {
       defaultFilename: "Haru " + w.kind.rawValue
     ) { result in
       state.document = nil
-      if case .failure(let error) = result { state.message = error.localizedDescription }
+      switch result {
+      case .success(let url):
+        #if os(macOS)
+          w.feedback.post(
+            .documentExported(title: "\(w.kind.rawValue) exported") {
+              NSWorkspace.shared.activateFileViewerSelecting([url])
+            })
+        #else
+          w.feedback.post(.documentExported(title: "\(w.kind.rawValue) exported"))
+        #endif
+      case .failure(let error):
+        state.message = error.localizedDescription
+      }
     }
     .interactiveDismissDisabled(state.busy)
   }

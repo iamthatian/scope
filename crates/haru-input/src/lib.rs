@@ -7,13 +7,10 @@ use haru_api::{
     input::{Candidate, Kind, Surface},
     Domain, Input,
 };
+use haru_text::normalize as key;
 use serde_json::{json, Value};
-use unicode_normalization::UnicodeNormalization;
 use Kind::*;
 
-fn key(s: &str) -> String {
-    s.nfc().flat_map(char::to_lowercase).collect()
-}
 fn initials(s: &str) -> String {
     const JAMO: [char; 19] = [
         'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ',
@@ -21,13 +18,7 @@ fn initials(s: &str) -> String {
     ];
     s.chars()
         .filter(|c| !c.is_whitespace())
-        .map(|c| {
-            if ('가'..='힣').contains(&c) {
-                JAMO[(c as usize - 0xac00) / 588]
-            } else {
-                c
-            }
-        })
+        .map(|c| haru_text::hangul_initial_index(c).map_or(c, |i| JAMO[i]))
         .collect()
 }
 fn score(s: &str, q: &str) -> u8 {
@@ -40,8 +31,26 @@ fn score(s: &str, q: &str) -> u8 {
     } else if s.contains(q) {
         2
     } else {
-        let mut it = s.chars();
-        u8::from(q.chars().all(|c| it.any(|v| v == c)))
+        // Reuse the matcher scratch space across a picker pass. The query
+        // and candidate have already been normalized by Haru.
+        use nucleo_matcher::{Config, Matcher, Utf32Str};
+        thread_local! {
+            static MATCHER: std::cell::RefCell<Matcher> = std::cell::RefCell::new({
+                let mut config = Config::DEFAULT;
+                config.ignore_case = false;
+                config.normalize = false;
+                Matcher::new(config)
+            });
+        }
+        MATCHER.with(|matcher| {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            u8::from(
+                matcher
+                    .borrow_mut()
+                    .fuzzy_match_greedy(Utf32Str::new(s, &mut a), Utf32Str::new(q, &mut b))
+                    .is_some(),
+            )
+        })
     }
 }
 const PRIORITIES: [(&str, &str, &str, i32); 4] = [
@@ -80,33 +89,24 @@ fn words(s: &str) -> Vec<(usize, usize)> {
     let mut result = vec![];
     let mut start = None;
     let mut quote = false;
-    let mut fence = None;
-    let mut inline = false;
+    let mut code = haru_text::markdown::code(s).peekable();
     for (i, c) in s.char_indices() {
-        if i == 0 || s.as_bytes()[i - 1] == b'\n' {
-            inline = false;
-            let line = s[i..].split('\n').next().unwrap().trim_start();
-            if let Some(marker) = ["```", "~~~"].into_iter().find(|m| line.starts_with(m)) {
-                fence = if fence == Some(marker) {
-                    None
-                } else {
-                    Some(marker)
-                };
-                inline = true;
+        while code.peek().is_some_and(|range| range.end <= i) {
+            code.next();
+        }
+        if code.peek().is_some_and(|range| range.contains(&i)) {
+            if let Some(a) = start.take() {
+                result.push((a, i));
             }
-        }
-        if fence.is_some() {
+            quote = false;
             continue;
-        }
-        if c == '`' {
-            inline = !inline
         }
         if c == '\n' || (c.is_whitespace() && !quote) {
             if let Some(a) = start.take() {
                 result.push((a, i))
             }
             quote = false;
-        } else if !inline {
+        } else {
             let a = *start.get_or_insert(i);
             if c == '"' && (quote || matches!(&s[a..i], "#" | "~" | "@" | "/blocked:")) {
                 quote = !quote
@@ -120,8 +120,8 @@ fn words(s: &str) -> Vec<(usize, usize)> {
 }
 fn span(s: &str, a: usize, b: usize) -> (usize, usize) {
     (
-        s[..a].encode_utf16().count(),
-        s[a..b].encode_utf16().count(),
+        haru_text::utf16_len(&s[..a]),
+        haru_text::utf16_len(&s[a..b]),
     )
 }
 fn token(k: Kind, name: &str) -> String {
@@ -139,7 +139,13 @@ fn token(k: Kind, name: &str) -> String {
         format!("{prefix}{name}")
     }
 }
-fn complete(d: Domain, q: &Input, active: &str, options: &[&Candidate]) -> Vec<Value> {
+fn complete(
+    now: DateTime<Utc>,
+    d: Domain,
+    q: &Input,
+    active: &str,
+    options: &[&Candidate],
+) -> Vec<Value> {
     let task = d == Domain::Tasks && q.surface != Surface::Body;
     let Some((kind, query)) = trigger(active, task) else {
         return vec![];
@@ -150,9 +156,14 @@ fn complete(d: Domain, q: &Input, active: &str, options: &[&Candidate]) -> Vec<V
         if rank == 0 {
             return;
         }
-        // Keep only the best eight, preserving catalog order for equal scores.
+        // The block picker scrolls through the full catalog.
+        let limit = if kind == Command && q.surface == Surface::Body {
+            usize::MAX
+        } else {
+            8
+        };
         let position = matches.partition_point(|(r, _)| *r >= rank);
-        if position < 8 {
+        if position < limit {
             matches.insert(
                 position,
                 (
@@ -160,7 +171,7 @@ fn complete(d: Domain, q: &Input, active: &str, options: &[&Candidate]) -> Vec<V
                     json!({"kind":kind,"name":name,"id":id,"insert":insert,"domain":domain}),
                 ),
             );
-            matches.truncate(8);
+            matches.truncate(limit);
         }
     };
     if kind == Priority {
@@ -178,21 +189,82 @@ fn complete(d: Domain, q: &Input, active: &str, options: &[&Candidate]) -> Vec<V
             )
         }
     } else if kind == Command {
-        for (name, insert) in [
-            ("heading", "# "),
-            ("checklist", "- [ ] "),
-            ("bullet", "- "),
-            ("quote", "> "),
-            ("code", "```\n\n```"),
-            ("blocked", "/blocked:"),
-            ("tomorrow", "tomorrow "),
-            ("priority", "!"),
-        ] {
-            if (task && matches!(name, "blocked" | "tomorrow" | "priority"))
-                || (!task
-                    && q.surface == Surface::Body
-                    && !matches!(name, "blocked" | "tomorrow" | "priority"))
-            {
+        if q.surface == Surface::Body {
+            let mut block = |name: &str, alias: &str, ko: &str, insert: &str| {
+                let rank = score(&key(name), &query)
+                    .max(score(alias, &query))
+                    .max(score(ko, &query));
+                offer(alias, name, insert.into(), rank, d);
+            };
+            block("Text", "body", "본문", "");
+            for level in 1..=3 {
+                block(
+                    &format!("Heading {level}"),
+                    &format!("h{level}"),
+                    &format!("제목{level}"),
+                    &format!("{} ", "#".repeat(level)),
+                );
+            }
+            block("Checklist", "todo", "체크리스트", "- [ ] ");
+            block("Bulleted list", "ul", "글머리", "• ");
+            block("Numbered list", "ol", "번호", "1. ");
+            block("Quote", "blockquote", "인용", "> ");
+            block("Divider", "hr", "구분선", "---\n");
+            let zone = q
+                .zone
+                .as_deref()
+                .and_then(|z| z.parse().ok())
+                .unwrap_or(chrono_tz::UTC);
+            block(
+                "Date",
+                "date",
+                "날짜",
+                &now.with_timezone(&zone).date_naive().to_string(),
+            );
+            block("Embed task", "task", "작업", "");
+            block("Embed note", "note", "노트", "");
+            block("Embed journal entry", "journal", "일기", "");
+            match d {
+                Domain::Notes => {
+                    block("Code block", "fence", "코드", "```\n\n```");
+                    block(
+                        "Table",
+                        "table",
+                        "표",
+                        "| Heading | Heading |\n| --- | --- |\n|   |   |",
+                    );
+                    block("Link to note", "reference", "노트", "[[");
+                }
+                Domain::Journal => {
+                    block("Prompt", "prompt", "질문", "What stayed with me today?\n");
+                    block("Gratitude", "gratitude", "감사", "I’m grateful for ");
+                    block(
+                        "Reflection",
+                        "reflection",
+                        "회고",
+                        "What did I learn today?\n",
+                    );
+                    block("Mood", "mood", "기분", "Today I feel ");
+                }
+                Domain::Tasks => {
+                    block("Task reference", "reference", "작업", "[[");
+                    block("Label", "label", "태그", "#");
+                }
+            }
+            for level in 4..=6 {
+                block(
+                    &format!("Heading {level}"),
+                    &format!("h{level}"),
+                    &format!("제목{level}"),
+                    &format!("{} ", "#".repeat(level)),
+                );
+            }
+        } else if task {
+            for (name, insert) in [
+                ("blocked", "/blocked:"),
+                ("tomorrow", "tomorrow "),
+                ("priority", "!"),
+            ] {
                 offer(name, name, insert.into(), score(name, &query), d)
             }
         }
@@ -213,7 +285,7 @@ fn complete(d: Domain, q: &Input, active: &str, options: &[&Candidate]) -> Vec<V
             {
                 4
             } else if best.len() == 8 && best[7].0 >= 4 {
-                if c.name.nfc().flat_map(char::to_lowercase).eq(query.chars()) {
+                if haru_text::key_chars(&c.name).eq(query.chars()) {
                     5
                 } else {
                     continue;
@@ -244,30 +316,14 @@ fn complete(d: Domain, q: &Input, active: &str, options: &[&Candidate]) -> Vec<V
     matches.into_iter().map(|(_, v)| v).collect()
 }
 
-pub fn analyze(
-    d: Domain,
-    q: &Input,
-    now: DateTime<Utc>,
-) -> Result<Value, Box<dyn std::error::Error>> {
+pub fn analyze(d: Domain, q: &Input, now: DateTime<Utc>) -> Result<Value, haru_api::Error> {
     let s = q.body.as_str();
     let empty = json!({"title":s,"fields":{},"matches":[],"spans":[],"suggestions":[]});
     if q.marked == Some(true) || s.is_empty() {
         return Ok(empty);
     }
     let caret = if let Some(n) = q.caret {
-        let mut len = 0;
-        let mut i = 0;
-        for c in s.chars() {
-            if len >= n {
-                break;
-            }
-            len += c.len_utf16() as u32;
-            i += c.len_utf8()
-        }
-        if len != n {
-            return Err("Invalid UTF-16 caret".into());
-        }
-        i
+        haru_text::byte_at_utf16(s, n as usize).ok_or("Invalid UTF-16 caret")?
     } else {
         s.len()
     };
@@ -284,18 +340,10 @@ pub fn analyze(
         // Only tokenize the caret line. Fence state is the sole dependency on preceding lines.
         let start = s[..caret].rfind('\n').map_or(0, |at| at + 1);
         let end = s[caret..].find('\n').map_or(s.len(), |n| caret + n);
-        let mut fence = None;
-        for line in s[..start].lines() {
-            let value = line.trim_start();
-            if let Some(marker) = ["```", "~~~"].into_iter().find(|m| value.starts_with(m)) {
-                if fence == Some(marker) {
-                    fence = None
-                } else if fence.is_none() {
-                    fence = Some(marker)
-                }
-            }
-        }
-        if fence.is_some() {
+        if haru_text::markdown::fences(&s[..end])
+            .last()
+            .unwrap_or(false)
+        {
             return Ok(empty);
         }
         words(&s[start..end])
@@ -323,7 +371,7 @@ pub fn analyze(
                 })
                 .collect();
             words.retain(|&(a, _)| {
-                let pos = s[..a].encode_utf16().count() as u32;
+                let pos = haru_text::utf16_len(&s[..a]) as u32;
                 !ranges.iter().any(|r| r.contains(&pos))
             });
         }
@@ -331,10 +379,22 @@ pub fn analyze(
     let mut out = empty;
     if let Some(&(a, b)) = words.iter().find(|&&(a, b)| a < caret && caret <= b) {
         let active = &s[a..caret];
+        if q.surface == Surface::Body
+            && active.starts_with('/')
+            && (caret != b
+                || !s[..a]
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty())
+        {
+            return Ok(out);
+        }
         let (start, length) = span(s, a, b);
         out["start"] = json!(start);
         out["length"] = json!(length);
-        out["matches"] = json!(complete(d, q, active, &options));
+        out["matches"] = json!(complete(now, d, q, active, &options));
     }
     if q.surface == Surface::Body {
         return Ok(out);
@@ -409,25 +469,16 @@ pub fn analyze(
         fields["tagIDs"] = json!(tags)
     }
     if task || search {
-        time::parse(
-            s,
-            &words,
-            now,
-            q.zone.as_deref().unwrap_or("UTC"),
-            q.locale.as_deref(),
-            search,
-            &mut fields,
-            &mut edits,
-        )?;
+        time::parse(q, &words, now, search, &mut fields, &mut edits)?;
     }
     let mut title = String::new();
     let mut cursor = 0;
     let (mut last, mut units) = (0, 0);
     edits.sort_unstable();
     for (a, b, k) in edits {
-        units += s[last..a].encode_utf16().count();
+        units += haru_text::utf16_len(&s[last..a]);
         last = a;
-        let (start, length) = (units, s[a..b].encode_utf16().count());
+        let (start, length) = (units, haru_text::utf16_len(&s[a..b]));
         out["spans"]
             .as_array_mut()
             .unwrap()
@@ -489,7 +540,7 @@ pub fn task(
     groups: &[Value],
     dismissed: Option<Vec<u32>>,
     now: DateTime<Utc>,
-) -> Result<Value, Box<dyn std::error::Error>> {
+) -> Result<Value, haru_api::Error> {
     let mut candidates: Vec<_> = groups
         .iter()
         .filter_map(|group| {
@@ -522,7 +573,7 @@ pub fn task(
                 Some(Candidate {
                     kind: Kind::Reference,
                     domain: Domain::Tasks,
-                    id: format!("haru-tasks://task/{}", r["id"].as_str()?),
+                    id: haru_api::Domain::Tasks.link(r["id"].as_str()?),
                     name: r["title"].as_str()?.into(),
                     tags: serde_json::from_value(r["tagIDs"].clone()).ok(),
                     destination: r["collectionID"].as_str().map(String::from),

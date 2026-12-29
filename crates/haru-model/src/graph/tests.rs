@@ -420,3 +420,58 @@ fn optimized_geometry_matches_full_dagre() {
         }
     }
 }
+
+proptest::proptest! {
+    #[test]
+    fn dependency_cycle_order(size in 2usize..10, shift in 0usize..10) {
+        let mut rows: Vec<_> = (0..size).map(|i| json!({
+            "id": i.to_string(), "dependencies": [((i+1)%size).to_string()]
+        })).collect();
+        let project = |items: &[Value]| serde_json::to_value(run(Domain::Tasks, items, json!({}))).unwrap();
+        let expected = project(&rows);
+        rows.rotate_left(shift % size);
+        rows.reverse();
+        assert_eq!(project(&rows), expected);
+    }
+}
+
+#[test]
+fn dependency_projection_snapshot() {
+    let view = run(Domain::Tasks, &[
+        json!({"id":"a","duration":10,"completed":1}),
+        json!({"id":"b","duration":5,"dependencies":["a"]}),
+        json!({"id":"c","duration":20,"dependencies":["a"]}),
+        json!({"id":"d","duration":15,"dependencies":["c","b","a"]}),
+    ], json!({}));
+    insta::assert_snapshot!(format!("ready {}\npath {}\nminutes {}", view.ready.join(", "),
+        view.critical_path.join(" -> "), view.critical_minutes.unwrap()), @r"
+    ready Tasks/b, Tasks/c
+    path Tasks/a -> Tasks/c -> Tasks/d
+    minutes 45
+    ");
+}
+
+#[test]
+fn spatial_clients_get_semantics_without_project_stars_or_routes() {
+    let rows = vec![
+        json!({"id":"p","kind":"project","name":"Ship"}),
+        json!({"id":"a","collectionID":"p","duration":5}),
+        json!({"id":"b","collectionID":"p","duration":10,"dependencies":["a"],"parentID":"a"}),
+        json!({"id":"c","collectionID":"p"}),
+    ];
+    let graph = run(
+        Domain::Tasks,
+        &rows,
+        json!({"flow":"spatial","focus":"b","projection":"all"}),
+    );
+    assert_eq!(graph.nodes.len(), 2);
+    assert_eq!(graph.edges.len(), 2);
+    assert!(graph.edges.iter().all(|edge| edge.points.is_empty()));
+    let dag = run(
+        Domain::Tasks,
+        &rows,
+        json!({"flow":"spatial","focus":"b","projection":"dependencies"}),
+    );
+    assert_eq!(dag.order, ["Tasks/a", "Tasks/b"]);
+    assert_eq!(dag.critical_minutes, Some(15));
+}

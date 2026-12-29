@@ -1,13 +1,6 @@
 use chrono::{Datelike, Days, Months, NaiveDate};
 use haru_calendar::{convert, status, NAMES};
-fn region(locale: Option<&str>) -> Option<String> {
-    let mut parts = locale?.split('@').next()?.split(['-', '_']);
-    parts.next()?;
-    parts
-        .take_while(|s| s.len() > 1)
-        .find(|s| s.len() == 2)
-        .map(str::to_ascii_uppercase)
-}
+use haru_calendar::region;
 
 pub(super) fn resolve(
     w: &[&str],

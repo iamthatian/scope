@@ -3,11 +3,32 @@ use lindera_segmenter::{mode::Mode, segmenter::Segmenter};
 use rust_stemmers::{Algorithm, Stemmer};
 use std::{borrow::Cow, sync::LazyLock};
 
-// Lindera owns the expanded buffers. Compressed data stays in the binary,
-// and each script pays the expansion cost just once on first use.
-fn unpack(data: &[u8]) -> Vec<u8> {
+// Keep the bundled assets compressed. Stream the large Korean tables into
+// anonymous files so the OS can evict clean pages without pinning the entire
+// dictionary in the heap. No query, document or user data goes into these files.
+fn map_table(compressed: &[u8], size: usize) -> std::io::Result<memmap2::Mmap> {
+    let mut file = tempfile::tempfile()?;
+    zstd::stream::copy_decode(compressed, &mut file)?;
+    if file.metadata()?.len() != size as u64 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: the anonymous file is private to this call. The only writable
+    // handle is dropped on return and the read-only mapping keeps it alive.
+    unsafe { memmap2::Mmap::map(&file) }
+}
+
+fn unpack(language: &str, data: &[u8]) -> lindera_dictionary::util::Data {
     let size = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
-    zstd::bulk::decompress(&data[4..], size).expect("invalid bundled dictionary")
+    let compressed = &data[4..];
+    if language == "lindera-ko-dic" && size >= 1024 * 1024 {
+        if let Ok(table) = map_table(compressed, size) {
+            return table.into();
+        }
+    }
+    // A full disk or an unavailable temporary directory must not disable search.
+    zstd::bulk::decompress(compressed, size)
+        .expect("invalid bundled dictionary")
+        .into()
 }
 macro_rules! dictionary {
     ($name:literal) => {{
@@ -18,13 +39,10 @@ macro_rules! dictionary {
         };
         macro_rules! data {
             ($file:literal) => {
-                unpack(include_bytes!(concat!(
-                    env!("OUT_DIR"),
-                    "/",
+                unpack(
                     $name,
-                    "/",
-                    $file
-                )))
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $name, "/", $file)),
+                )
             };
         }
         let metadata = Metadata::load(&data!("metadata.json")).expect("dictionary metadata");
@@ -89,15 +107,8 @@ pub fn simplified(text: &str) -> String {
     text.to_owned()
 }
 
-pub fn han(c: char) -> bool {
-    matches!(c,'㐀'..='鿿'|'\u{20000}'..='\u{323af}')
-}
-fn kana(c: char) -> bool {
-    matches!(c,'ぁ'..='ヿ'|'ｦ'..='ﾟ')
-}
-fn hangul(c: char) -> bool {
-    matches!(c, '가'..='힣')
-}
+pub use haru_text::han;
+use haru_text::{hangul, kana};
 fn ko_content(pos: &str) -> bool {
     pos.starts_with('N')
         || pos.starts_with('V')
@@ -222,5 +233,47 @@ fn stems(word: &str, mut emit: impl FnMut(String)) {
         if stem.chars().count() >= 3 && valid(&stem) {
             emit(format!("s{lang}{stem}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn korean_tables_match_the_owned_decoder() {
+        for table in [
+            "dict.trie",
+            "dict.valsidx",
+            "dict.vals",
+            "dict.wordsidx",
+            "dict.words",
+            "matrix.mtx",
+        ] {
+            let packed = std::fs::read(
+                std::path::Path::new(env!("OUT_DIR"))
+                    .join("lindera-ko-dic")
+                    .join(table),
+            )
+            .unwrap();
+            let size = u32::from_le_bytes(packed[..4].try_into().unwrap()) as usize;
+            let expected = zstd::bulk::decompress(&packed[4..], size).unwrap();
+            let actual = unpack("lindera-ko-dic", &packed);
+            assert!(
+                matches!(actual, lindera_dictionary::util::Data::Map(_)),
+                "{table}"
+            );
+            assert!(
+                *actual == expected[..],
+                "dictionary bytes changed in {table}"
+            );
+        }
+    }
+
+    #[test]
+    fn reject_wrong_mapped_length() {
+        let packed = zstd::bulk::compress(b"table", 1).unwrap();
+        let error = map_table(&packed, 6).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 }

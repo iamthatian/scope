@@ -23,6 +23,9 @@ fn retry_and_append() {
         run(&mut db, &append).unwrap();
         assert_eq!(run(&mut db, &append).unwrap()["changed"], false);
         assert_eq!(db.get(ID).unwrap()["revision"], 2);
+        if domain == Domain::Tasks {
+            assert_eq!(db.get(ID).unwrap()["created"], 60.0);
+        }
     }
 }
 #[test]
@@ -75,8 +78,8 @@ fn batch_replays_and_metadata_survives() {
 
 #[test]
 fn encrypted_reopen_and_prepend() {
-    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir(&root).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let file = root.join("journal.sqlite");
     let path = file.to_str().unwrap();
     let open = || Store::open_encrypted(path, Domain::Journal, &[8; 32]).unwrap();
@@ -97,7 +100,6 @@ fn encrypted_reopen_and_prepend() {
         "before\nhush-private-moment"
     );
     assert!(!String::from_utf8_lossy(&std::fs::read(file).unwrap()).contains("hush-private-moment"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

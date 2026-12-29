@@ -27,7 +27,8 @@ struct Reading: View {
                       ? "chevron.right" : "chevron.down"
                   )
                   .font(section.level == 1 ? .title2.bold() : .headline)
-                }.accessibilityValue(
+                }
+                .haruTooltip(section.title).accessibilityValue(
                   folds.closed.contains(section.offset) ? "Collapsed" : "Expanded")
                 Spacer()
                 Button {
@@ -35,6 +36,7 @@ struct Reading: View {
                 } label: {
                   Label("Edit section", systemImage: "pencil").labelStyle(.iconOnly)
                 }
+                .haruTooltip(String(localized: "Edit section"))
               }.buttonStyle(.plain)
             }
             if !folds.closed.contains(section.offset), !section.body.isEmpty {
@@ -74,12 +76,14 @@ struct OccurrenceControls: View {
       } label: {
         Label("Previous match", systemImage: "chevron.up")
       }
+      .haruTooltip(String(localized: "Previous match"))
       .keyboardShortcut("g", modifiers: [.command, .shift])
       Button {
         move(false)
       } label: {
         Label("Next match", systemImage: "chevron.down")
       }
+      .haruTooltip(String(localized: "Next match"))
       .keyboardShortcut("g", modifiers: .command)
     }.labelStyle(.iconOnly).buttonStyle(.plain)
   }

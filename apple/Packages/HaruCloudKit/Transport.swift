@@ -18,23 +18,17 @@ struct DomainTransport: Sendable {
   static let recordType = "UpdateBatch"
   static let inlineLimit = 700_000
 
-  private func send(_ action: String, _ configure: (inout Storage.Request) -> Void = { _ in })
-    throws -> Storage.Reply<String>
-  {
-    var request = try Storage.Request(domain, action)
-    request.account = account
-    configure(&request)
-    return try Storage.perform(request, as: String.self)
+  private func send(_ operation: HaruOperation) throws -> Storage.Reply<String> {
+    try Storage.perform(Storage.Request(domain, operation), as: String.self)
   }
-  func bind() throws -> Data? { try send("syncBind").state }
-  func persist(_ state: Data) throws { _ = try send("syncState") { $0.state = state } }
-  func pending() throws -> [Storage.Packet] { try send("syncPending").records ?? [] }
-  func acknowledge(_ names: [String]) throws { _ = try send("syncAck") { $0.names = names } }
+  func bind() throws -> Data? { try send(.syncBind(account: account)).state }
+  func persist(_ state: Data) throws {
+    _ = try send(.syncState(account: account, state: state.base64EncodedString()))
+  }
+  func pending() throws -> [Storage.Packet] { try send(.syncPending(account: account)).records ?? [] }
+  func acknowledge(_ names: [String]) throws { _ = try send(.syncAck(account: account, names: names)) }
   func receive(_ packet: Storage.Packet) throws -> Bool {
-    try send("syncImport") {
-      $0.name = packet.name
-      $0.payload = packet.payload
-    }.changed == true
+    try send(.syncImport(account: account, name: packet.name, payload: packet.payload.base64EncodedString())).changed == true
   }
   static func id(_ name: String) -> CKRecord.ID { .init(recordName: name, zoneID: zone) }
   func record(_ packet: Storage.Packet) throws -> CKRecord {

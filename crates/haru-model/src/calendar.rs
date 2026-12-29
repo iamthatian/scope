@@ -10,7 +10,7 @@ pub fn block(row: &Value, request: &Value) -> Result<Value> {
         || row["canceled"].is_number()
         || row.get("kind").is_some()
     {
-        return Err("Task changed or is no longer open".into());
+        return Err(crate::Error::Conflict("Task changed or is no longer open"));
     }
     let id = field(row, "id")?;
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
@@ -29,7 +29,7 @@ pub fn block(row: &Value, request: &Value) -> Result<Value> {
     }
     let title = field(row, "title")?.trim();
     Ok(
-        json!({"title":if title.is_empty(){"Untitled task"}else{title},"start":start,"end":start+(minutes*60) as f64,"url":format!("haru-tasks://task/{id}")}),
+        json!({"title":if title.is_empty(){"Untitled task"}else{title},"start":start,"end":start+(minutes*60) as f64,"url":crate::Domain::Tasks.link(id)}),
     )
 }
 #[test]

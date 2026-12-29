@@ -1,55 +1,118 @@
 import SwiftUI
-
-private struct InsertTools<Content: View>: View {
-  private typealias PopoverState<Value> = SwiftUI.State<Value>
-  @PopoverState private var visible = false
-  @ViewBuilder let content: () -> Content
-  var body: some View {
-    Button("Files, recording and history", systemImage: "paperclip") { visible.toggle() }
-      .labelStyle(.iconOnly).help("Files, recording and history")
-      .popover(isPresented: $visible) {
-        content().labelStyle(.titleAndIcon).buttonStyle(.borderless).controlSize(.regular).padding(
-          18)
-      }
-  }
-}
+import UniformTypeIdentifiers
 
 struct WritingView: NSViewRepresentable {
   let view: ListTextView
+  @State private var mediaRevision = 0
   @Binding var bodyText: String
+  var embeds: [DocumentEmbed] = []
   let focus: Bool
+  var fitsContent = false
   var journal = false
   var query = ""
+  var makeEmbed: ((String) -> HaruEmbedAttachment?)?
+  var documentChanged: ((String, [DocumentEmbed]) -> Void)?
+  var onTextDidChange: ((String, UInt64) -> Void)?
+  var onAttachFile: (() -> Void)? = nil
+  var onRecordAudio: (() -> Void)? = nil
   @AppStorage("HaruEditorScale") private var scale = 1.0
-  @AppStorage("HaruShowSyntax") private var syntax = false
+  var draftRuns: [RichRun]?
   private var writingFont: NSFont {
-    let size = (journal ? 19 : 16) * CGFloat(scale)
-    return (journal ? NSFont(name: "Georgia", size: size) : nil) ?? .systemFont(ofSize: size)
+    let baseSize = journal ? HaruDocumentTypography.journalBodySize : HaruDocumentTypography.bodySize
+    return .systemFont(ofSize: ((baseSize * CGFloat(scale)) * 2).rounded() / 2)
   }
-  var inputOwner: EditorOwner?
-  func makeCoordinator() -> Coordinator {
-    let coordinator = Coordinator($bodyText)
-    coordinator.owner = inputOwner
-    return coordinator
-  }
+  let library: AppModel
+  let record: UUID?
+  let presenter: AttachmentPresenter<Row>
+  func makeCoordinator() -> Coordinator { Coordinator($bodyText, library: library, record: record) }
   func makeNSView(context: Context) -> NSScrollView {
-    let scroll = NSScrollView()
+    HaruAttachmentViewProvider.register()
+    let scroll = WritingScrollView()
+    scroll.tooltipCoordinator = context.environment.haruTooltipCoordinator
+    scroll.toolbarTint = library.kind.tint
+    view.showContextActions = { [weak view] point, commands in
+      view?.presentContextActions(at: point, commands: commands)
+    }
+    let suggestions = context.coordinator.suggestions
+    suggestions.selection = { [weak view] in
+      guard let view, view.window?.firstResponder === view, !view.hasMarkedText(),
+        view.isEditable, !view.sourceMode, view.selectedRanges.count == 1 else { return nil }
+      return (view.string, view.selectedRange())
+    }
+    suggestions.position = { [weak suggestions, weak view] in
+      if let view { suggestions?.present(view) }
+    }
+    suggestions.apply = { [weak view] result in _ = view?.applyEdit(result) }
+    suggestions.embedRequest = { [weak view, weak library, record] kind, range in
+      guard let view, let library, let record else { return }
+      view.presentEmbedPicker(
+        kind: kind,
+        source: EntityRef(domain: library.kind, id: record),
+        replacing: range)
+    }
+    suggestions.insertRich = { [weak view] range, style, insert in
+      guard let view else { return }
+      if let style {
+        view.replaceRich(range, with: NSAttributedString(string: ""))
+        view.applyStyle(style)
+      } else {
+        view.replaceRich(range, with: RichDocument(body: insert, runs: nil, embeds: []).attributed())
+      }
+    }
+    suggestions.insertCommand = { [weak view] command, range in
+      guard let view else { return }
+      view.setSelectedRange(range)
+      view.insertText("", replacementRange: range)
+      if !view.performEdit(command) { NSSound.beep() }
+    }
+    suggestions.attachFileRequest = { [weak view] range in
+      guard let view else { return }
+      view.setSelectedRange(range)
+      view.insertText("", replacementRange: range)
+      onAttachFile?()
+    }
+    suggestions.recordAudioRequest = { [weak view] range in
+      guard let view else { return }
+      view.setSelectedRange(range)
+      view.insertText("", replacementRange: range)
+      onRecordAudio?()
+    }
+    view.suggestionKey = { [weak suggestions] in suggestions?.handle($0) ?? false }
+    scroll.reposition = suggestions.position
+    view.selectionChanged = { [weak scroll, weak suggestions] in
+      suggestions?.validate()
+      scroll?.refreshSelection()
+    }
+    context.coordinator.documentChanged = documentChanged
+    context.coordinator.onTextDidChange = onTextDidChange
+    view.inlineFile = { [weak library, record] target in
+      guard let library, let record else { return nil }
+      return InlineObjects.file(target, library: library, record: record)
+    }
+    view.makeAttachment = makeEmbed ?? { [weak view, weak library, weak presenter, record] id in
+      guard let library, let presenter, let record else { return nil }
+      return AttachmentFactory.makeEmbed(
+        id: id, library: library, rowID: record, presenter: presenter,
+        onSelect: { [weak view] in view?.selectEmbed(id: id) })
+    }
+    view.linkTargets = { [weak library, record] in library?.linkTargets(excluding: record) ?? [] }
+    view.linkPlaceholder = library.kind.linkPlaceholder
     scroll.drawsBackground = false
-    scroll.hasVerticalScroller = true
-    view.setAccessibilityLabel(journal ? "Journal entry" : "Body")
-    view.isRichText = false
+    scroll.hasVerticalScroller = !fitsContent
+    view.setAccessibilityLabel(record == nil ? "Description" : (journal ? "Journal entry" : "Body"))
+    view.isRichText = true
+    view.importsGraphics = false
     view.registerForDraggedTypes(view.registeredDraggedTypes + [.fileURL])
     view.allowsUndo = true
-    view.usesFindBar = true
-    view.isIncrementalSearchingEnabled = true
+    view.usesFindBar = false
+    view.usesFindPanel = false
+    view.isIncrementalSearchingEnabled = false
     view.drawsBackground = false
     view.isAutomaticQuoteSubstitutionEnabled = false
     view.isAutomaticDashSubstitutionEnabled = false
+    view.caretMarkers = Formatting.CaretMarkers(for: library.kind)
     view.font = writingFont
-    context.coordinator.showMarkers = syntax
-    let style = NSMutableParagraphStyle()
-    style.lineSpacing = journal ? 8 : 5
-    view.defaultParagraphStyle = style
+    view.defaultParagraphStyle = HaruDocumentTypography.defaultBodyStyle(base: writingFont)
     view.textColor = .labelColor
     view.textContainer?.lineFragmentPadding = 0
     view.textContainer?.widthTracksTextView = true
@@ -57,68 +120,240 @@ struct WritingView: NSViewRepresentable {
     view.autoresizingMask = [.width]
     view.maxSize = NSSize(
       width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-    view.string = bodyText
-    view.baseFont = view.baseFont ?? view.font ?? .systemFont(ofSize: 16)
+    view.loadRich(bodyText, runs: record.flatMap { library.item($0)?.richRuns } ?? draftRuns, embeds: embeds)
+    view.baseFont = view.baseFont ?? view.font ?? HaruDocumentTypography.bodyFont()
     view.refreshFormatting()
     view.delegate = context.coordinator
     scroll.documentView = view
     if focus { DispatchQueue.main.async { view.window?.makeFirstResponder(view) } }
     return scroll
   }
+  func sizeThatFits(
+    _ proposal: ProposedViewSize, nsView: NSScrollView, context: Context
+  ) -> CGSize? {
+    guard fitsContent, let width = proposal.width, width.isFinite, width > 0,
+      let container = view.textContainer, let layout = view.textLayoutManager
+    else { return nil }
+
+    // Measure with the editor's own formatting and inline attachments at the proposed width.
+    let inset = view.textContainerInset
+    let lineWidth = max(1, width - 2 * inset.width)
+    if container.size.width != lineWidth {
+      container.size = CGSize(width: lineWidth, height: .greatestFiniteMagnitude)
+    }
+    layout.ensureLayout(for: layout.documentRange)
+    let height = ceil(layout.usageBoundsForTextContainer.maxY + 2 * inset.height)
+    return CGSize(width: width, height: max(28, height))
+  }
+
   func updateNSView(_ scroll: NSScrollView, context: Context) {
+    _ = mediaRevision
+    view.onMediaLayout = { [binding = $mediaRevision] in binding.wrappedValue &+= 1 }
+    context.coordinator.text = $bodyText
+    context.coordinator.library = library
+    context.coordinator.record = record
+    context.coordinator.suggestions.configure(library, id: record)
+    context.coordinator.documentChanged = documentChanged
+    context.coordinator.onTextDidChange = onTextDidChange
+    view.inlineFile = { [weak library, record] target in
+      guard let library, let record else { return nil }
+      return InlineObjects.file(target, library: library, record: record)
+    }
+    view.makeAttachment = makeEmbed ?? { [weak view, weak library, weak presenter, record] id in
+      guard let library, let presenter, let record else { return nil }
+      return AttachmentFactory.makeEmbed(
+        id: id, library: library, rowID: record, presenter: presenter,
+        onSelect: { [weak view] in view?.selectEmbed(id: id) })
+    }
+    view.linkTargets = { [weak library, record] in library?.linkTargets(excluding: record) ?? [] }
+    view.linkPlaceholder = library.kind.linkPlaceholder
     view.isEditable = context.environment.isEnabled
+    if !view.isEditable || view.string != bodyText { context.coordinator.suggestions.dismiss() }
     if !view.hasMarkedText(),
-      view.baseFont != writingFont || context.coordinator.showMarkers != syntax
+      view.baseFont != writingFont
     {
       view.baseFont = writingFont
-      context.coordinator.showMarkers = syntax
       view.refreshFormatting()
     }
-    view.loadProjection(bodyText)
+    if view.string != bodyText {
+      view.bumpDocumentRevision()
+    }
+    view.loadRich(bodyText, runs: record.flatMap { library.item($0)?.richRuns } ?? draftRuns, embeds: embeds)
     if context.coordinator.lastQuery != query && !view.hasMarkedText() {
       context.coordinator.lastQuery = query
       view.navigate(query, first: true)
     }
   }
-  final class Coordinator: NSObject, NSTextViewDelegate {
-    weak var owner: EditorOwner?
+  static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+    coordinator.suggestions.dismiss()
+    (scroll.documentView as? ListTextView)?.linkPopover?.close()
+  }
+  @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+    let suggestions = EditorSuggestions()
     var lastQuery = ""
-    var showMarkers = false
+    var documentChanged: ((String, [DocumentEmbed]) -> Void)?
+    var onTextDidChange: ((String, UInt64) -> Void)?
     var text: Binding<String>
-    init(_ text: Binding<String>) { self.text = text }
+    weak var library: AppModel?
+    var record: UUID?
+    init(_ text: Binding<String>, library: AppModel? = nil, record: UUID? = nil) {
+      self.text = text
+      self.library = library
+      self.record = record
+    }
     func textViewDidChangeSelection(_ notification: Notification) {
       guard let view = notification.object as? ListTextView, view.window?.firstResponder === view
       else { return }
-      let range = view.selectedRange()
-      let location = view.hasMarkedText() || range.length != 0 ? nil : range.location
-      DispatchQueue.main.async { [weak owner] in owner?.inputCaret = location }
+      view.selectionChanged?()
       view.updateMarkers(focused: true)
     }
     func textDidChange(_ notification: Notification) {
-      if let view = notification.object as? NSTextView, !view.hasMarkedText() {
-        text.wrappedValue = view.string
+      if let view = notification.object as? ListTextView, !view.hasMarkedText() {
+        view.bumpDocumentRevision()
+        let currentEmbeds = view.currentEmbeds().map { DocumentEmbed(offset: $0.0, id: $0.1) }
+        if let documentChanged {
+          documentChanged(view.string, currentEmbeds)
+        } else if let library, let record {
+          library.updateBodyAndEmbeds(view.string, embeds: currentEmbeds, for: record, runs: view.textStorage.map(RichDocument.runs))
+        } else {
+          text.wrappedValue = view.string
+        }
+        onTextDidChange?(view.string, view.documentRevision)
       }
+      suggestions.changed()
     }
   }
 }
 
 @MainActor final class EditorOwner: ObservableObject {
-  @Published var reading = false
   @Published var focused = false
-  @Published var inputCaret: Int?
-  @ViewBuilder func suggestions(_ w: AppModel, _ row: Row) -> some View {
-    if focused && !reading {
-      InputStrip(library: w, row: row, text: row.body, surface: "body", caret: inputCaret) { [weak view] range, replacement in
-        guard let view, !view.hasMarkedText(), view.string == row.body,
-          Range(range, in: row.body) != nil else { return }
-        view.insertText(replacement, replacementRange: range)
-      }
-    }
-  }
+  @Published var pickingFile = false
+  @Published var recordingAudio = false
+  @Published var drawing = false
   let view = ListTextView(usingTextLayoutManager: true)
-  init() {
+  let presenter = AttachmentPresenter<Row>()
+  let findSession: DocumentFindSession
+  private var routerID: UUID?
+
+  init(findSession: DocumentFindSession? = nil) {
+    self.findSession = findSession ?? DocumentFindSession()
     view.focusChanged = { [weak self] active in
       DispatchQueue.main.async { self?.focused = active }
+    }
+    wireFindSession()
+  }
+
+  deinit {
+    let id = routerID
+    if let id {
+      Task { @MainActor in HaruSearchRouter.shared.unregister(id) }
+    }
+  }
+
+  private func wireFindSession() {
+    findSession.currentTextProvider = { [weak view] in
+      guard let view else { return ("", 0, nil) }
+      let cursor = view.selectedRange().location
+      return (view.string, view.documentRevision, cursor == NSNotFound ? nil : cursor)
+    }
+    findSession.onMatchesUpdated = { [weak view, weak findSession] in
+      guard let view, let findSession else { return }
+      if findSession.isPresented && !findSession.matches.isEmpty {
+        view.applySearchHighlights(findSession.matches, activeIndex: findSession.activeIndex)
+      } else {
+        view.clearSearchHighlights()
+      }
+    }
+    findSession.onNavigateToMatch = { [weak view] range in
+      view?.scrollSearchMatchToVisible(range)
+    }
+    findSession.onReplaceCurrent = { [weak view, weak findSession] range, replacement in
+      guard let view, let findSession else { return }
+      if view.replaceSearchMatch(range, with: replacement) {
+        view.bumpDocumentRevision()
+        findSession.refreshMatches(immediate: true, preserveIndex: true)
+      }
+    }
+    findSession.onReplaceAll = { [weak view, weak findSession] matches, replacement, expectedRev in
+      guard let view, let findSession else { return }
+      if view.replaceAllSearchMatches(matches, with: replacement, expectedRevision: expectedRev) {
+        view.bumpDocumentRevision()
+        findSession.refreshMatches(immediate: true, preserveIndex: false)
+      }
+    }
+    findSession.onDismiss = { [weak view] navigatedRange in
+      guard let view else { return }
+      view.clearSearchHighlights()
+      view.window?.makeFirstResponder(view)
+      if let navigatedRange, view.isEditable,
+        NSMaxRange(navigatedRange) <= (view.string as NSString).length
+      {
+        view.setSelectedRange(NSRange(location: navigatedRange.location, length: 0))
+      }
+    }
+    view.onDocumentFindAction = { [weak self] showReplace in
+      guard let self else { return }
+      self.findSession.canReplace = self.view.isEditable
+      self.findSession.open(showReplace: showReplace)
+    }
+    view.onSearchStep = { [weak self] backward in
+      guard let self else { return }
+      if self.findSession.isPresented {
+        self.findSession.step(backward ? -1 : 1)
+      } else if !self.findSession.query.isEmpty {
+        self.findSession.open(showReplace: false)
+        self.findSession.step(backward ? -1 : 1)
+      }
+    }
+    view.onUseSelectionForFind = { [weak self] in
+      guard let self, let selected = self.view.selectedFindText() else { return }
+      self.findSession.canReplace = self.view.isEditable
+      self.findSession.open(initialQuery: selected, showReplace: false)
+    }
+  }
+
+  func registerSearch(library: AppModel, isPaneActive: @escaping () -> Bool = { true }) {
+    if let existing = routerID {
+      HaruSearchRouter.shared.unregister(existing)
+    }
+    let reg = HaruSearchRouter.Registration(
+      priority: 100,
+      isActive: { [weak self] in
+        guard let self, let window = self.view.window, window.isKeyWindow,
+          !self.view.isHiddenOrHasHiddenAncestor
+        else { return false }
+        return isPaneActive()
+      },
+      openFind: { [weak self] initialQuery, showReplace in
+        guard let self else { return false }
+        self.findSession.canReplace = self.view.isEditable
+        self.findSession.open(initialQuery: initialQuery, showReplace: showReplace)
+        return true
+      },
+      stepMatch: { [weak self] backward in
+        guard let self, self.findSession.isPresented || !self.findSession.query.isEmpty else { return false }
+        if !self.findSession.isPresented {
+          self.findSession.open(showReplace: false)
+        }
+        self.findSession.step(backward ? -1 : 1)
+        return true
+      },
+      useSelectionForFind: { [weak self] in
+        guard let self, let selected = self.view.selectedFindText() else { return false }
+        self.findSession.canReplace = self.view.isEditable
+        self.findSession.open(initialQuery: selected, showReplace: false)
+        return true
+      }
+    )
+    routerID = reg.id
+    HaruSearchRouter.shared.register(reg)
+  }
+
+  func unregisterSearch() {
+    findSession.close()
+    if let id = routerID {
+      HaruSearchRouter.shared.unregister(id)
+      routerID = nil
     }
   }
   func remember(_ library: AppModel, _ row: Row) {
@@ -130,13 +365,22 @@ struct WritingView: NSViewRepresentable {
   }
   func revealBlock(_ library: AppModel, _ row: Row) {
     guard library.blockVisit?.record == row.id else { return }
-    reading = false
     DispatchQueue.main.async { [weak view] in
       guard let view, !view.hasMarkedText(),
         let range = library.requestedBlock(row.id, in: view.string) else { return }
       view.jumpToHeading(range.location)
       view.setSelectedRange(range)
       view.scrollRangeToVisible(range)
+    }
+  }
+  func revealSearchMatch(_ library: AppModel, _ row: Row) {
+    guard library.searchMatchVisit?.record == row.id else { return }
+    DispatchQueue.main.async { [weak view] in
+      guard let view, !view.hasMarkedText(),
+        let query = library.consumeSearchMatch(for: row.id), !query.isEmpty
+      else { return }
+      view.unfold()
+      view.navigate(query, first: true)
     }
   }
   func restore(_ library: AppModel, _ row: Row) {
@@ -151,6 +395,7 @@ struct WritingView: NSViewRepresentable {
       )
     }
     if library.blockVisit?.record == row.id { revealBlock(library, row); return }
+    if library.searchMatchVisit?.record == row.id { revealSearchMatch(library, row); return }
     let traveling = library.restoring == row.id
     if traveling {
       library.restoring = nil
@@ -176,134 +421,241 @@ struct WritingView: NSViewRepresentable {
       scroll.reflectScrolledClipView(scroll.contentView)
     }
   }
-  func files(_ library: AppModel, _ row: Row) -> some View {
-    let attach: (Data, String) -> Void = { [weak view, weak library] bytes, name in
+  func wireAttach(_ library: AppModel, _ row: Row) {
+    view.attach = { [weak view, weak library, weak presenter] bytes, name in
       guard let library, let view, view.isEditable, !view.hasMarkedText() else { return }
       do {
-        guard bytes.count <= 32 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
-        let target = try library.stageFile(bytes, for: row.id)
-        let caret = view.selectedRange().location
-        view.setSelectedRange(NSRange(location: caret, length: 0))
-        if !view.performEdit("link", target: target, label: name) {
-          library.error = "Could not insert attachment"
+        guard bytes.count <= TextCapture.fileLimit else { throw CocoaError(.fileReadTooLarge) }
+        let record = try library.addAttachment(bytes, named: name, to: row.id, embedAt: nil)
+        if let presenter {
+          let embed = AttachmentFactory.makeEmbed(
+            id: record.id, library: library, rowID: row.id, presenter: presenter,
+            onSelect: { [weak view] in view?.selectEmbed(id: record.id) })
+          view.insertEmbed(embed)
         }
       } catch { library.error = error.localizedDescription }
     }
-    return InsertTools {
-      AttachmentTools(library: library, row: row, insert: attach)
-    }
-    .onAppear { [view] in view.attach = attach }
   }
-  func menu(_ library: AppModel, _ row: Row) -> some View {
-    #if NOTES
-      let extract: (() -> Void)? = { [view] in
-        guard !view.hasMarkedText(), view.selectedRanges.count == 1 else { return }
-        library.extract(row, selection: view.selectedRange())
-      }
-      let candidates = library.items.filter { !$0.trashed && $0.id != row.id }
-    #else
-      let extract: (() -> Void)? = nil
-      let candidates = [Note]()
-    #endif
-    return WritingMenu(
-      extract: extract, notes: candidates,
-      embed: { [view] note in
-        _ = view.performEdit(
-          "embed", target: "haru-notes://note/" + note.id.uuidString, label: note.name)
-      }, bodyText: row.body, templates: library.catalog.groups(.template),
-      manageTemplates: { library.managing = .template },
-      applyTemplate: { [view] in _ = view.performEdit("template", label: $0) },
-      copyReference: {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(
-          "\(library.kind.scheme)://\(library.kind.singular)/\(row.id)", forType: .string)
-      }, copyBlock: { [view] in
-        guard row.revision > 0, !row.trashed, !view.hasMarkedText(),
-          view.performEdit("linkBlock", label: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
-            copied: { anchor in
-              let board = NSPasteboard.general
-              board.clearContents()
-              board.setString(row.referenceText + "#" + anchor, forType: .string)
-            }) else {
-          library.error = "Place the caret in one saved text paragraph and finish composing."
-          return
-        }
-      }, paragraph: view.setParagraph, list: view.prefixLine, wrap: view.wrapSelection,
-      fold: view.toggleFold, unfold: view.unfold, jump: view.jumpToHeading, find: view.showReplace,
-      insert: { [view] in if !view.performEdit($0) { NSSound.beep() } },
-      link: { [view] in
-        let alert = NSAlert()
-        alert.messageText = "Insert link"
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        field.placeholderString = "https://"
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Insert")
-        alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = field
-        if alert.runModal() == .alertFirstButtonReturn
-          && !view.performEdit("link", target: field.stringValue)
-        {
-          NSSound.beep()
-        }
-      }, source: { [view] in view.sourceMode.toggle() },
-      pastePlain: { [view] in view.pasteAsPlainText(nil) })
+  func attachPickedFile(_ url: URL, library: AppModel, row: Row) {
+    let access = url.startAccessingSecurityScopedResource()
+    defer { if access { url.stopAccessingSecurityScopedResource() } }
+    do {
+      let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
+      view.attach?(bytes, url.lastPathComponent)
+    } catch { library.error = error.localizedDescription }
+  }
+  func wireParagraphLink(_ library: AppModel, _ row: Row) {
+    // The owner retains the text view, which retains this callback.
+    view.copyParagraphLink = { [weak self, weak library] in
+      guard let library else { return }
+      self?.copyBlock(library, row)
+    }
+  }
+  func copyBlock(_ library: AppModel, _ row: Row) {
+    guard row.revision > 0, !row.trashed, !view.hasMarkedText(),
+      view.performEdit("linkBlock", label: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+        copied: { anchor in
+          let board = NSPasteboard.general
+          board.clearContents()
+          board.setString(row.referenceText + "#" + anchor, forType: .string)
+        }) else {
+      library.error = "Place the caret in one saved text paragraph and finish composing."
+      return
+    }
   }
 }
 #if TASKS
+  private struct TaskLineCommands: ViewModifier {
+    let w: AppModel
+    let row: Row
+    let owner: EditorOwner
+    let text: String
+    @SwiftUI.State private var hoverY: CGFloat?
+    @SwiftUI.State private var center: CGFloat?
+    @SwiftUI.State private var presented = false
+    @SwiftUI.State private var target = NSRange()
+    private let gutter: CGFloat = 24
+
+    func body(content: Content) -> some View {
+      content
+        .padding(.leading, gutter)
+        .overlay(alignment: .topLeading) {
+          if let center {
+            Button {
+              guard let line = line(at: center) else { return }
+              target = line.range
+              presented = true
+            } label: {
+              Image(systemName: "plus")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: gutter, height: 20)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Insert")
+            .haruAnchoredPopover(id: "task-line-\(row.id)", isPresented: $presented) {
+              HaruActionList(close: { presented = false }) {
+                ForEach(WritingAction.headings.prefix(3) + WritingAction.lists
+                  + [WritingAction.paragraphs[1], WritingAction.divider]) { action in
+                  HaruButton(verbatim: action.title, systemImage: action.symbol) {
+                    if selectLine() { owner.view.applyStyle(action) }
+                  }
+                }
+                Divider()
+                HaruButton("Draw", systemImage: "pencil.tip") { owner.drawing = true }
+                HaruButton("Attach file", systemImage: "paperclip") { owner.pickingFile = true }
+                HaruButton("Add subtask", systemImage: "list.bullet.indent") {
+                  w.openInlineSubtaskComposer(for: row)
+                }
+                HaruButton("Choose labels…", systemImage: "tag") { w.present(.tag, [row]) }
+                HaruButton("Link task or note", systemImage: "link") {
+                  if selectLine() {
+                    owner.view.presentEmbedPicker(kind: .tasks, source: row.ref)
+                  }
+                }
+              }
+            }
+            .offset(y: max(0, center - 10))
+          }
+        }
+        .onContinuousHover { phase in
+          guard !presented else { return }
+          switch phase {
+          case .active(let point): hoverY = point.y
+          case .ended: hoverY = nil
+          }
+          center = hoverY.flatMap { line(at: $0)?.center }
+        }
+        .onChange(of: text) {
+          if let hoverY, !presented { center = line(at: hoverY)?.center }
+        }
+        .onChange(of: presented) { if !presented { hoverY = nil; center = nil } }
+        .padding(.leading, -gutter)
+    }
+
+    // Hit-test in the scrolled document, including wrapped text and the final empty line.
+    private func line(at y: CGFloat) -> (range: NSRange, center: CGFloat)? {
+      let view = owner.view
+      guard view.isEditable, !view.sourceMode, !view.hasMarkedText(),
+        let window = view.window, let clip = view.enclosingScrollView?.contentView
+      else { return nil }
+      let point = view.convert(NSPoint(x: clip.bounds.minX + 1, y: clip.bounds.minY + y), from: clip)
+      let index = view.characterIndexForInsertion(at: point)
+      guard view.isEmptyLine(at: index) else { return nil }
+      let range = NSRange(location: index, length: 0)
+      let screen = view.firstRect(forCharacterRange: range, actualRange: nil)
+      let rect = view.convert(window.convertFromScreen(screen), from: nil)
+      guard rect.insetBy(dx: 0, dy: -4).minY <= point.y, point.y <= rect.maxY + 4 else { return nil }
+      return (range, view.convert(rect, to: clip).midY - clip.bounds.minY)
+    }
+
+    private func selectLine() -> Bool {
+      let view = owner.view
+      guard view.isEditable, !view.hasMarkedText(), view.isEmptyLine(at: target.location) else { return false }
+      view.window?.makeFirstResponder(view)
+      view.setSelectedRange(target)
+      return true
+    }
+  }
+
+  struct DetailsPlaceholder: View {
+    @AppStorage("HaruEditorScale") private var scale = 1.0
+
+    var body: some View {
+      Text("Add details…")
+        .font(.system(size: ((HaruDocumentTypography.bodySize * scale) * 2).rounded() / 2))
+        .foregroundStyle(.secondary)
+        .allowsHitTesting(false)
+    }
+  }
+
   struct TaskDetails: View {
     @ObservedObject var w: AppModel
     let row: Row
     @Binding var text: String
     let query: String
-    @StateObject private var owner = EditorOwner()
+    @StateObject private var owner: EditorOwner
+
+    init(
+      w: AppModel,
+      row: Row,
+      text: Binding<String>,
+      query: String,
+      findSession: DocumentFindSession? = nil
+    ) {
+      self.w = w
+      self.row = row
+      self._text = text
+      self.query = query
+      self._owner = StateObject(wrappedValue: EditorOwner(findSession: findSession))
+    }
 
     var body: some View {
-      owner.suggestions(w, row)
-      ZStack(alignment: .topLeading) {
-        if text.isEmpty {
-          Text("Add details…").foregroundStyle(.secondary).allowsHitTesting(false)
+      VStack(alignment: .leading, spacing: 10) {
+        ZStack(alignment: .topLeading) {
+          if text.isEmpty {
+            DetailsPlaceholder()
+          }
+          HStack(alignment: .top, spacing: 8) {
+            WritingView(
+              view: owner.view, bodyText: $text, embeds: row.embeds ?? [], focus: false,
+              fitsContent: true, query: w.filter.titleOnly ? "" : query,
+              onTextDidChange: { text, rev in
+                owner.findSession.documentDidChange(text: text, revision: rev)
+              },
+              onAttachFile: { owner.pickingFile = true },
+              onRecordAudio: { owner.recordingAudio = true },
+              library: w, record: row.id,
+              presenter: owner.presenter)
+              .focusedValue(\.writingEditor, owner.view)
+              .modifier(TaskLineCommands(w: w, row: row, owner: owner, text: text))
+            if !query.isEmpty && !w.filter.titleOnly {
+              OccurrenceControls { owner.view.navigate(query, backward: $0) }
+                .buttonStyle(.borderless)
+            }
+          }
         }
-        HStack(alignment: .top) {
-          WritingView(
-            view: owner.view, bodyText: $text, focus: false, query: w.filter.titleOnly ? "" : query, inputOwner: owner)
-          if !query.isEmpty && !w.filter.titleOnly {
-            OccurrenceControls { owner.view.navigate(query, backward: $0) }
-          }
-          if !text.isEmpty {
-            Button {
-              owner.reading = true
-            } label: {
-              Image(systemName: "book")
-            }.accessibilityLabel("Read details").help("Read details")
-              .sheet(isPresented: $owner.reading) {
-                VStack {
-                  Reading(text: text) { offset in
-                    owner.reading = false
-                    owner.view.jumpToHeading(offset)
-                  }
-                  Button("Done") { owner.reading = false }
-                }.padding().frame(width: 500, height: 380)
-              }
-          }
-          if owner.focused {
-            owner.menu(w, row)
-            References(library: w, row: row)
-          }
-          owner.files(w, row)
-        }.buttonStyle(.borderless)
-      }.frame(
-        height: CGFloat(
-          min(
-            8,
-            max(
-              2, text.split(separator: "\n", maxSplits: 7, omittingEmptySubsequences: false).count))
-        ) * 25
-      )
-      .onAppear { owner.restore(w, row) }
+
+        AttachmentShelf(library: w, row: row, defaultExpanded: row.hasAnyAttachments)
+      }
+      .onAppear {
+        owner.wireAttach(w, row)
+        owner.wireParagraphLink(w, row)
+        owner.restore(w, row)
+        owner.registerSearch(library: w) { [weak lib = w] in
+          guard let lib else { return false }
+          let root = (lib.sourceLibrary as? TaskList) ?? lib
+          return root.activePane === lib
+        }
+      }
       .onChange(of: w.blockVisit) { owner.revealBlock(w, row) }
-        .onChange(of: w.visitNumber) { if w.restoring == row.id { owner.restore(w, row) } }
-      .onDisappear { owner.remember(w, row) }
+      .onChange(of: w.visitNumber) { if w.restoring == row.id { owner.restore(w, row) } }
+      .onDisappear {
+        owner.unregisterSearch()
+        owner.remember(w, row)
+      }
+      .fileImporter(isPresented: $owner.pickingFile, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+        if case .success(let urls) = result {
+          for url in urls { owner.attachPickedFile(url, library: w, row: row) }
+        }
+      }
+      .sheet(isPresented: $owner.drawing) { PencilSheet { owner.view.attach?($0, "Sketch.png") } }
+      .sheet(isPresented: $owner.recordingAudio) {
+        VStack(alignment: .leading, spacing: 12) {
+          VoiceAttachment { data, transcript in
+            try w.appendRecording(data, to: row.id, transcript: transcript)
+            owner.recordingAudio = false
+          }
+          HStack {
+            Spacer()
+            HaruButton("Close") { owner.recordingAudio = false }
+          }
+        }
+        .padding(20)
+        .frame(minWidth: 320).haruTooltipHost()
+      }
+      .attachmentPresenter(owner.presenter, library: w, rowID: row.id)
     }
   }
 #else
@@ -314,13 +666,6 @@ struct WritingView: NSViewRepresentable {
     @FocusState private var titleFocused: Bool
     var secondary = false
     var onFocus: (() -> Void)?
-    func resolveNote(_ id: UUID) -> Note? {
-      #if NOTES
-        return w.item(id)
-      #else
-        return nil
-      #endif
-    }
     var journal: Bool { w.kind == .journal }
     private var prompt: String {
       #if JOURNAL
@@ -335,130 +680,117 @@ struct WritingView: NSViewRepresentable {
         #if NOTES
           TextField("Add title", text: w.binding(row, \.title))
             .textFieldStyle(.plain).font(
-              row.title.isEmpty ? .body : .system(size: 30, weight: .bold, design: .serif)
+              .system(.largeTitle, weight: .bold)
             ).focused($titleFocused)
             .onSubmit { owner.view.window?.makeFirstResponder(owner.view) }
         #endif
-        HStack(spacing: 17) {
-          if !row.body.isEmpty || owner.reading {
-            Button {
-              guard !owner.view.hasMarkedText() else { return }
-              owner.view.window?.makeFirstResponder(nil)
-              owner.reading.toggle()
-            } label: {
-              Image(systemName: owner.reading ? "pencil" : "book")
-            }.accessibilityLabel(owner.reading ? "Edit" : "Read and fold sections").help(
-              "Read and fold sections")
-          }
-          if !owner.reading {
-            if !w.query.isEmpty && !w.filter.titleOnly {
-              OccurrenceControls { owner.view.navigate(w.query, backward: $0) }
-            }
-            owner.menu(w, row)
-            References(library: w, row: row).menuStyle(.borderlessButton).menuIndicator(.hidden)
-              .fixedSize()
-            owner.files(w, row)
-            if !secondary && w.tasksAvailable && row.revision > 0 {
-              Button {
-                let view = owner.view
-                let text = (view.string as NSString).substring(with: view.selectedRange())
-                  .trimmingCharacters(in: .whitespacesAndNewlines)
-                if text.isEmpty && (journal || row.name == "Untitled note") {
-                  w.error = "Select text to turn into a task."
-                } else {
-                  w.linkTask(text.isEmpty ? row.name : String(text.prefix(180)), from: row)
-                }
-              } label: {
-                Label("Create task", systemImage: "checkmark.circle.badge.plus").labelStyle(
-                  .iconOnly)
-              }.help("Create a linked task from the selected text")
-            }
-          }
-          Spacer(minLength: 0)
-          if !row.body.isEmpty, let stats = Writing.statistics(row.body) {
-            Text(stats.words == 1 ? "1 word" : "\(stats.words) words").font(.caption)
-              .monospacedDigit().help(
-                "\(stats.characters) characters")
-          }
-        }.foregroundStyle(w.kind.tint).buttonStyle(.plain).font(.system(size: 14)).controlSize(
-          .regular)
-        owner.suggestions(w, row)
         ZStack(alignment: .topLeading) {
-          if row.body.isEmpty && !owner.reading {
+          if row.body.isEmpty {
             Text(prompt)
-              .font(.system(size: journal ? 19 : 16, design: journal ? .serif : .default))
+              .font(.system(size: journal ? HaruDocumentTypography.journalBodySize : HaruDocumentTypography.bodySize))
               .foregroundStyle(.secondary).allowsHitTesting(false)
           }
           WritingView(
-            view: owner.view, bodyText: w.binding(row, \.body), focus: w.focusBody == row.id,
-            journal: journal, query: w.filter.titleOnly ? "" : w.query, inputOwner: owner
+            view: owner.view, bodyText: w.binding(row, \.body), embeds: row.embeds ?? [],
+            focus: w.focusBody == row.id,
+            journal: journal, query: w.filter.titleOnly ? "" : w.query,
+            onTextDidChange: { text, rev in
+              owner.findSession.documentDidChange(text: text, revision: rev)
+            },
+            onAttachFile: { owner.pickingFile = true },
+            onRecordAudio: { owner.recordingAudio = true },
+            library: w, record: row.id,
+            presenter: owner.presenter
           )
-          .opacity(owner.reading ? 0 : 1).allowsHitTesting(!owner.reading)
-          if owner.reading {
-            Reading(text: row.body, resolve: resolveNote) { offset in
-              owner.reading = false
-              owner.view.jumpToHeading(offset)
+          .focusedValue(\.writingEditor, owner.view)
+        }.frame(maxHeight: .infinity)
+        .overlay(alignment: .topTrailing) {
+          if owner.findSession.isPresented {
+            HaruDocumentFindBar(session: owner.findSession, tint: w.kind.tint)
+              .padding(.top, 4)
+              .padding(.trailing, 4)
+              .transition(.opacity)
+          }
+        }
+        if (!w.query.isEmpty && !w.filter.titleOnly) || !row.body.isEmpty {
+          HStack(spacing: 12) {
+            if !w.query.isEmpty && !w.filter.titleOnly {
+              OccurrenceControls { owner.view.navigate(w.query, backward: $0) }
+            }
+            Spacer(minLength: 0)
+            if !row.body.isEmpty, let stats = Writing.statistics(row.body) {
+              Text(stats.words == 1 ? "1 word" : "\(stats.words) words")
+                .font(.caption)
+                .monospacedDigit()
+                .haruTooltip(String(localized: "\(stats.characters) characters"))
             }
           }
-        }.frame(maxHeight: .infinity)
-        ImageStrip(library: w, row: row)
-        if !secondary && !w.previews.isEmpty {
-          Text(journal && w.dailyContext ? "Linked and completed that day" : "Linked tasks").font(
-            .callout.bold()
-          )
+          .frame(minHeight: 22)
           .foregroundStyle(.secondary)
-          ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-              ForEach(w.previews) { task in
-                HStack {
-                  if task.trashed {
-                    Label("Task in Trash", systemImage: "trash").foregroundStyle(.secondary)
-                  } else {
-                    Button {
-                      w.togglePreview(task, from: row)
-                    } label: {
-                      Image(
-                        systemName: task.canceled
-                          ? "xmark.circle"
-                          : task.completed == nil ? "circle" : "checkmark.circle.fill"
-                      )
-                      .foregroundStyle(Kind.tasks.tint)
-                    }.accessibilityLabel(
-                      (task.completed == nil ? "Complete " : "Reopen ") + task.title
-                    ).help(
-                      task.historical
-                        ? "Completed occurrence"
-                        : task.canceled
-                          ? "Canceled" : task.completed == nil ? "Complete task" : "Reopen task"
-                    ).disabled(
-                      !w.tasksAvailable || task.historical || task.canceled)
-                    Button {
-                      w.follow(EntityRef(domain: .tasks, id: task.id))
-                    } label: {
-                      Text(task.title.isEmpty ? "Untitled task" : task.title).lineLimit(1)
-                        .strikethrough(task.completed != nil)
-                    }.disabled(!w.tasksAvailable)
-                  }
-                  Spacer()
-                }.buttonStyle(.plain)
-              }
-            }
-          }.frame(height: min(104, CGFloat(w.previews.count) * 26))
+          .buttonStyle(.plain)
+        }
+        AttachmentShelf(library: w, row: row) { att in
+          let textView = owner.view
+          let embed = AttachmentFactory.makeEmbed(
+            id: att.id, library: w, rowID: row.id, presenter: owner.presenter,
+            onSelect: { [weak textView] in textView?.selectEmbed(id: att.id) })
+          textView.insertEmbed(embed)
         }
       }.disabled(row.trashed)
         .onChange(of: titleFocused) { if titleFocused { onFocus?() } }
         .onChange(of: owner.focused) { if owner.focused { onFocus?() } }
         .onChange(of: w.blockVisit) { owner.revealBlock(w, row) }
+        .onChange(of: w.searchMatchVisit) { owner.revealSearchMatch(w, row) }
         .onChange(of: w.visitNumber) { if w.restoring == row.id { owner.restore(w, row) } }
-        .onDisappear { owner.remember(w, row) }
+        .onDisappear {
+          owner.unregisterSearch()
+          owner.remember(w, row)
+        }
         .onAppear {
+          owner.wireAttach(w, row)
+          owner.wireParagraphLink(w, row)
           owner.restore(w, row)
+          owner.registerSearch(library: w) { [weak view = owner.view, weak lib = w] in
+            guard let view, let lib, let window = view.window else { return false }
+            #if JOURNAL
+              return true
+            #else
+              // In Notes, if the note list is visible and user is focused in the list/collection
+              // (or collection search is already active), let ⌘F filter the note list.
+              // When the editor or title has focus (or list is hidden), ⌘F opens Document Find.
+              if lib.viewSearchActive && !owner.findSession.isPresented { return false }
+              if !secondary && (lib.hiddenIndex || lib.focusMode) { return true }
+              if let responder = window.firstResponder as? NSView {
+                if responder === view || responder.isDescendant(of: view) { return true }
+                if !secondary && responder is NSTextView { return true }
+              }
+              return !secondary && lib.splitID == nil && !lib.viewSearchActive
+            #endif
+          }
           if w.focusTitle == row.id {
             titleFocused = true
             w.focusTitle = nil
           }
           if w.focusBody == row.id { w.focusBody = nil }
         }
+        .fileImporter(isPresented: $owner.pickingFile, allowedContentTypes: [.item]) { result in
+          if case .success(let url) = result { owner.attachPickedFile(url, library: w, row: row) }
+        }
+        .sheet(isPresented: $owner.recordingAudio) {
+          VStack(alignment: .leading, spacing: 12) {
+            VoiceAttachment { data, transcript in
+              try w.appendRecording(data, to: row.id, transcript: transcript)
+              owner.recordingAudio = false
+            }
+            HStack {
+              Spacer()
+              HaruButton("Close") { owner.recordingAudio = false }
+            }
+          }
+          .padding(20)
+          .frame(minWidth: 320).haruTooltipHost()
+        }
+        .attachmentPresenter(owner.presenter, library: w, rowID: row.id)
     }
   }
 #endif

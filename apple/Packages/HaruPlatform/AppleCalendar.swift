@@ -7,11 +7,13 @@
       case day = "Day"
       case week = "Week"
       case month = "Month"
+      case year = "Year"
       var component: Calendar.Component {
         switch self {
         case .day: .day
         case .week: .weekOfYear
         case .month: .month
+        case .year: .year
         }
       }
     }
@@ -28,6 +30,7 @@
       let start, end: Date
       let allDay: Bool
       let task: UUID?
+      let calendarColor: CGColor?
     }
     #if TASKS
       @Published var reviews = [Review]()
@@ -45,9 +48,22 @@
     var interval: DateInterval? { Calendar.current.dateInterval(of: span.component, for: date) }
     var days: [Date] {
       guard let interval else { return [] }
+      if span == .year {
+        guard let monthInterval = Calendar.current.dateInterval(of: .month, for: date) else { return [] }
+        return (0..<32).compactMap {
+          Calendar.current.date(byAdding: .day, value: $0, to: monthInterval.start)
+        }.filter { $0 < monthInterval.end }
+      }
       return (0..<32).compactMap {
         Calendar.current.date(byAdding: .day, value: $0, to: interval.start)
       }.filter { $0 < interval.end }
+    }
+    var months: [Date] {
+      let cal = Calendar.current
+      let year = cal.component(.year, from: date)
+      return (1...12).compactMap { month in
+        cal.date(from: DateComponents(year: year, month: month, day: 1))
+      }
     }
     // Command-line sessions may only reuse permission granted in the app.
     func connectAuthorized() throws {
@@ -103,14 +119,12 @@
       events = store.events(matching: predicate).filter { $0.status != .canceled }.enumerated().map
       { i, event in
         let url = event.url
-        let task =
-          url?.scheme == "haru-tasks" && url?.host == "task"
-          ? UUID(uuidString: url?.lastPathComponent ?? "") : nil
+        let task = url.flatMap { Kind.tasks.entityID($0, canonical: true) }
         return Appointment(
           id: "\(event.calendarItemIdentifier)-\(i)", title: event.title ?? "Event",
           calendar: event.calendar.title, identifier: event.eventIdentifier ?? "",
           start: event.startDate, end: event.endDate,
-          allDay: event.isAllDay, task: task)
+          allDay: event.isAllDay, task: task, calendarColor: event.calendar.cgColor)
       }.sorted { $0.start < $1.start }
     }
     #if TASKS
@@ -194,7 +208,10 @@
       var id: String { link.name }
     }
     private func snapshot(_ event: EKEvent, for id: UUID) -> TaskAccess.CalendarFields? {
-      guard event.url == URL(string: "haru-tasks://task/" + id.uuidString),
+      Self.eventFields(event, for: id)
+    }
+    nonisolated private static func eventFields(_ event: EKEvent, for id: UUID) -> TaskAccess.CalendarFields? {
+      guard event.url == Kind.tasks.entityURL(id, canonical: true),
         !event.isAllDay, !event.hasRecurrenceRules, event.status != .canceled,
         let title = event.title, let start = event.startDate, let end = event.endDate,
         !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -206,7 +223,10 @@
       return .init(title: title, start: start, minutes: Int(seconds / 60))
     }
     private func remember(_ event: EKEvent, task: Todo) throws {
-      guard let name = event.eventIdentifier, let fields = snapshot(event, for: task.id) else {
+      try Self.rememberDrop(event, task: task)
+    }
+    nonisolated private static func rememberDrop(_ event: EKEvent, task: Todo) throws {
+      guard let name = event.eventIdentifier, let fields = eventFields(event, for: task.id) else {
         throw CocoaError(.fileReadCorruptFile)
       }
       let req = try TaskAccess.calendarLinks(
@@ -230,6 +250,96 @@
         error = nil
         refresh()
       } catch { event.reset(); self.error = error.localizedDescription }
+    }
+    // Each job creates its own store and resolves identifiers there. EventKit
+    // objects must never be transferred between stores or actor executors.
+    private func commitCalendarDrop(_ preview: Appointment,
+      write: @escaping @Sendable (EKEventStore) throws -> Void) {
+      let current = generation
+      events.removeAll { $0.identifier == preview.identifier }
+      events.append(preview)
+      events.sort { $0.start < $1.start }
+      Task { @MainActor in
+        do {
+          try await DropWriter.shared.perform {
+            guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
+              throw CocoaError(.fileWriteNoPermission)
+            }
+            try write(EKEventStore())
+          }
+          guard current == generation else { return }
+          error = nil
+        } catch {
+          guard current == generation else { return }
+          self.error = error.localizedDescription
+        }
+        refresh()
+      }
+    }
+
+    @discardableResult
+    func createTimeBlock(for task: Todo, start: Date, minutes: Int? = nil) -> Bool {
+      guard let store, EKEventStore.authorizationStatus(for: .event) == .fullAccess,
+        let calendar = store.defaultCalendarForNewEvents ?? calendars.first,
+        calendar.allowsContentModifications
+      else {
+        error = "Connect a writable Apple Calendar to create time blocks."
+        return false
+      }
+      let duration = max(5, min(1440, minutes ?? task.duration ?? 30))
+      let calendarID = calendar.calendarIdentifier
+      let id = UUID().uuidString
+      let preview = Appointment(id: id, title: task.title, calendar: calendar.title, identifier: id,
+        start: start, end: start.addingTimeInterval(Double(duration * 60)), allDay: false,
+        task: task.id, calendarColor: calendar.cgColor)
+      commitCalendarDrop(preview) { store in
+        guard let target = store.calendar(withIdentifier: calendarID), target.allowsContentModifications
+        else { throw CocoaError(.fileWriteNoPermission) }
+        let block = try TaskAccess.calendarBlock(task, start: start, minutes: duration)
+        let predicate = store.predicateForEvents(withStart: block.start, end: block.end, calendars: [target])
+        guard !store.events(matching: predicate).contains(where: {
+          $0.url == block.url && abs($0.startDate.timeIntervalSince(block.start)) < 1
+        }) else { return }
+        let event = EKEvent(eventStore: store)
+        event.calendar = target
+        event.title = block.title
+        event.startDate = block.start
+        event.endDate = block.end
+        event.url = block.url
+        try store.save(event, span: .thisEvent, commit: true)
+        try? Self.rememberDrop(event, task: task)
+      }
+      return true
+    }
+    @discardableResult
+    func moveEvent(identifier: String, to newStart: Date) -> Bool {
+      guard let store, EKEventStore.authorizationStatus(for: .event) == .fullAccess,
+        let item = events.first(where: { $0.identifier == identifier }),
+        let event = store.event(withIdentifier: identifier) else {
+        error = "This calendar event is no longer available."
+        return false
+      }
+      guard event.calendar.allowsContentModifications else {
+        error = "This calendar is read-only."
+        return false
+      }
+      guard !event.hasRecurrenceRules else {
+        error = "Recurring events must be moved in Apple Calendar."
+        return false
+      }
+      let oldStart = item.start, oldEnd = item.end
+      let end = newStart.addingTimeInterval(max(300, oldEnd.timeIntervalSince(oldStart)))
+      let preview = Appointment(id: item.id, title: item.title, calendar: item.calendar, identifier: identifier,
+        start: newStart, end: end, allDay: item.allDay, task: item.task, calendarColor: item.calendarColor)
+      commitCalendarDrop(preview) { store in
+        guard let event = store.event(withIdentifier: identifier), event.startDate == oldStart,
+          event.endDate == oldEnd, !event.hasRecurrenceRules, event.calendar.allowsContentModifications
+        else { throw CocoaError(.fileWriteFileExists) }
+        event.startDate = newStart
+        event.endDate = end
+        try store.save(event, span: .thisEvent, commit: true)
+      }
+      return true
     }
     func adopt(_ item: Appointment, task: Todo) {
       guard let store, EKEventStore.authorizationStatus(for: .event) == .fullAccess,

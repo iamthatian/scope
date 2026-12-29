@@ -1,4 +1,24 @@
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
+
+// Serialize user drops without running synchronous database or EventKit work
+// on the main executor. Only value snapshots cross this boundary.
+actor DropWriter {
+  static let shared = DropWriter()
+  func perform<T>(_ work: @Sendable () throws -> T) rethrows -> T { try work() }
+}
+
+// Bound concurrent preview reads without blocking interactive search.
+private actor PreviewReader {
+  func read(_ request: Storage.Request) throws -> Data {
+    try Task.checkCancellation()
+    guard let data = try Storage.perform(request, as: String.self).payload else {
+      throw CocoaError(.fileReadCorruptFile)
+    }
+    return data
+  }
+}
 
 // One queue per open library. Cancelled keystrokes waiting behind an active
 // SQLite query never start another query.
@@ -15,18 +35,178 @@ struct SearchContinuation<Record: Entity>: View {
     if library.searchLoading {
       ProgressView().controlSize(.small).frame(maxWidth: .infinity)
     } else if library.hasMoreSearch {
-      Button("Show more results") { library.loadMoreSearch() }
+      HaruButton("Show more results") { library.loadMoreSearch() }
         .frame(maxWidth: .infinity).padding(.vertical, 8)
     }
   }
 }
 
+/// Device-local presentation only. Store each override separately so windows
+/// editing different destinations never replace each other's preferences.
+@MainActor struct ViewPreferencesStore {
+  private let prefix: String
+  private let defaults: UserDefaults?
+
+  init(domain: String) {
+    let library = ProcessInfo.processInfo.environment["HARU_TEST_DIR"]
+      ?? Bundle.main.object(forInfoDictionaryKey: "HaruTestDirectory") as? String
+      ?? "local"
+    prefix = "HaruViews.v2.\(domain).\(library)."
+    defaults = Storage.benchmarkRoot == nil ? .standard : nil
+  }
+
+  // UserDefaults notifications can invalidate @AppStorage across the window.
+  // Publish layout preferences after the current UI transaction. Reads across
+  // panes see pending values immediately, and a later write or reset wins.
+  private static var pending = [String: Data]()
+
+  func read<Value: Codable>(_ key: String) -> Value? {
+    let name = prefix + key
+    guard let data = Self.pending[name] ?? defaults?.data(forKey: name) else { return nil }
+    return try? JSONDecoder().decode(Value.self, from: data)
+  }
+
+  func write<Value: Codable>(_ value: Value, to key: String, afterUpdate: Bool = false) {
+    guard let defaults, let data = try? JSONEncoder().encode(value) else { return }
+    let name = prefix + key
+    if afterUpdate {
+      guard Self.pending.updateValue(data, forKey: name) == nil else { return }
+      DispatchQueue.main.async {
+        guard let latest = Self.pending.removeValue(forKey: name) else { return }
+        defaults.set(latest, forKey: name)
+      }
+    } else {
+      Self.pending[name] = nil
+      defaults.set(data, forKey: name)
+    }
+  }
+
+  func reset(_ key: String) {
+    Self.pending[prefix + key] = nil
+    defaults?.removeObject(forKey: prefix + key)
+  }
+}
+
+#if TASKS && os(macOS)
+@MainActor @Observable private final class TaskSelectionState {
+  var ids = Set<UUID>()
+  var active = false
+}
+#endif
+
 @MainActor class Library<Record: Entity>: ObservableObject {
+  let views: ViewPreferencesStore
+  private(set) weak var sourceLibrary: Library<Record>?
+  private(set) weak var secondaryLibrary: Library<Record>?
+  // These snapshots are derived from library data, never selection or scroll position.
+  // Release them immediately on replacement, including when a library is locked.
+  func invalidateRows() {}
+
+  private func sourceChanged() {
+    invalidateRows()
+    completionCache = nil
+    objectWillChange.send()
+    refreshSearch()
+    recordsChanged()
+  }
+  // Only explicit destination navigation sets this. Typing a query or
+  // applying a temporary predicate never creates a new preference key.
+  @Published var namedView: String?
+  private struct Place: Codable {
+    var id: UUID?
+    var y: CGFloat
+    var visited = Date()
+  }
+  private var places: [String: Place] = [:]
+  @Published private(set) var viewportRevision = 0
+
+  func rememberPlace(_ key: String) {
+    places[key] = Place(id: selected, y: readListOffset?() ?? listOffset)
+    if places.count > 32, let oldest = places.min(by: { $0.value.visited < $1.value.visited }) {
+      places.removeValue(forKey: oldest.key)
+    }
+  }
+
+  func scenePlaces(_ key: String) -> Data? {
+    rememberPlace(key)
+    return try? JSONEncoder().encode(places)
+  }
+
+  func resumePlaces(_ data: Data?, key: String, rows: [Record]) {
+    guard let data, let prior = try? JSONDecoder().decode([String: Place].self, from: data) else { return }
+    places.merge(prior) { current, _ in current }
+    guard places[key] != nil, !showingDetail, focusBody == nil, blankPage == nil,
+      !filter.hasCriteria, !canGoBack else { return }
+    #if os(iOS)
+      restorePlace(key, rows: [])
+    #else
+      restorePlace(key, rows: rows, selectFirst: kind == .notes)
+    #endif
+  }
+
+  func restorePlace(_ key: String, rows: [Record], selectFirst: Bool = false) {
+    let place = places[key]
+    let match = place?.id.flatMap { id in rows.first { $0.id == id } }
+    selected = match?.id ?? (selectFirst ? rows.first?.id : nil)
+    listOffset = place?.y ?? 0
+    restoredOffset = listOffset
+    viewportRevision += 1
+  }
+
+  var graphPositions: [String: Data] = [:]
+
+  func clearViewFilters() { filter = SearchFilter() }
+
+  func openNamedView(_ key: String, criteria: SearchFilter) {
+    namedView = key
+    filter = criteria
+  }
+
   // Per-window candidate snapshot. No titles or names are written to a shared index.
   var completionCache: (excluded: UUID?, options: [InputOption])?
-  @Published var catalog = Catalog() { didSet { completionCache = nil } }
-  @Published var selection = Set<UUID>()
-  @Published var selecting = false
+  // Unlike the storage generation this also changes for unsaved edits.
+  private var contentRevision = UUID()
+  var libraryRevision: UUID { sourceLibrary?.libraryRevision ?? contentRevision }
+
+  private var localCatalogRevision = UUID()
+  var catalogRevision: UUID { sourceLibrary?.catalogRevision ?? localCatalogRevision }
+
+  @Published private var storedCatalog = Catalog() {
+    didSet {
+      localCatalogRevision = UUID()
+      contentRevision = UUID()
+      cachedTrash = nil
+      invalidateRows()
+      completionCache = nil
+      // A full reload installs catalog and rows together. Notify the other
+      // pane once from storedItems, after its generation is current.
+      if loadingGeneration == nil { secondaryLibrary?.sourceChanged() }
+    }
+  }
+  var catalog: Catalog {
+    get { sourceLibrary?.catalog ?? storedCatalog }
+    set {
+      if let sourceLibrary { sourceLibrary.catalog = newValue }
+      else { storedCatalog = newValue }
+    }
+  }
+  #if TASKS && os(macOS)
+    // A checkbox changes selection readers, not every observer of the library.
+    // Keep mode independent: selection mode may be active with no IDs yet.
+    private let selectionState = TaskSelectionState()
+    var selection: Set<UUID> {
+      get { selectionState.ids }
+      set { selectionState.ids = newValue }
+      _modify { yield &selectionState.ids }
+    }
+    var selecting: Bool {
+      get { selectionState.active }
+      set { selectionState.active = newValue }
+    }
+  #else
+    @Published var selection = Set<UUID>()
+    @Published var selecting = false
+  #endif
   private var anchor: UUID?
   func selectRange(to id: UUID, in rows: [Record]) {
     guard let first = rows.firstIndex(where: { $0.id == anchor }),
@@ -39,28 +219,109 @@ struct SearchContinuation<Record: Entity>: View {
   }
   func endSelection() {
     anchor = nil
-    selection.removeAll()
-    selecting = false
+    if !selection.isEmpty { selection.removeAll() }
+    if selecting { selecting = false }
+  }
+  func toggleSelection(_ id: UUID, in rows: @autoclosure () -> [Record] = []) {
+    #if os(macOS)
+      if NSEvent.modifierFlags.contains(.shift) {
+        if !selecting { selecting = true }
+        selectRange(to: id, in: rows())
+        return
+      }
+    #endif
+    if !selecting { selecting = true }
+    anchor = id
+    selection.formSymmetricDifference([id])
+    if selection.isEmpty { endSelection() }
+  }
+  func selectAll(_ rows: [Record]) {
+    let ids = Set(rows.map(\.id))
+    guard !ids.isEmpty else { return }
+    selecting = true
+    selection = ids
+    anchor = rows.first?.id
+  }
+  func invertSelection(_ rows: [Record]) {
+    let all = Set(rows.map(\.id))
+    selection = all.subtracting(selection)
+    if selection.isEmpty {
+      endSelection()
+    } else {
+      selecting = true
+    }
+  }
+  func reconcileSelection(visibleIDs: Set<UUID>) {
+    guard selecting else { return }
+    selection.formIntersection(visibleIDs)
+    if selection.isEmpty { endSelection() }
   }
   func choose(_ id: UUID, in rows: @autoclosure () -> [Record] = []) {
     #if os(macOS)
-    if NSEvent.modifierFlags.contains(.shift) {
-      if !selecting { anchor = selected; selecting = true }
-      selectRange(to: id, in: rows())
-      return
-    }
-    if NSEvent.modifierFlags.contains(.command), !selecting {
-      selecting = true
-      if let selected { selection.insert(selected) }
-    }
-    #endif
-    anchor = id
-    guard selecting else {
+      let mods = NSEvent.modifierFlags
+      if mods.contains(.shift) {
+        if !selecting { selecting = true }
+        selectRange(to: id, in: rows())
+        return
+      }
+      if mods.contains(.command) {
+        if !selecting { selecting = true }
+        anchor = id
+        if !selection.insert(id).inserted { selection.remove(id) }
+        if selection.isEmpty { endSelection() }
+        return
+      }
+      if selecting {
+        endSelection()
+      }
+      anchor = id
       selected = id
-      return
-    }
-    if !selection.insert(id).inserted { selection.remove(id) }
+    #else
+      anchor = id
+      guard selecting else {
+        selected = id
+        return
+      }
+      if !selection.insert(id).inserted { selection.remove(id) }
+      if selection.isEmpty { endSelection() }
+    #endif
   }
+  let feedback: FeedbackCenter
+  @Published var trashNotice: String?
+  private var trashNoticeTask: Task<Void, Never>?
+  private var retentionChecked = false
+
+  func showTrashNotice(_ message: String) {
+    trashNoticeTask?.cancel()
+    trashNotice = message
+    trashNoticeTask = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(6))
+      guard !Task.isCancelled else { return }
+      self?.trashNotice = nil
+    }
+  }
+
+  func dismissTrashNotice() {
+    trashNoticeTask?.cancel()
+    trashNotice = nil
+  }
+
+  func undoTrashNotice() {
+    dismissTrashNotice()
+    reverseChange()
+  }
+
+  private func trashNoticeText(for count: Int, containerLabel: String? = nil) -> String {
+    if let containerLabel {
+      return "\(containerLabel) moved to Trash"
+    }
+    if count == 1 {
+      return "\(kind.singular.capitalized) moved to Trash"
+    }
+    let plural = kind == .journal ? "entries" : "\(kind.singular)s"
+    return "\(count) \(plural) moved to Trash"
+  }
+
   @discardableResult func organize(
     _ rows: [Record], _ command: String, name: String? = nil, data: String? = nil
   ) -> Bool {
@@ -69,21 +330,360 @@ struct SearchContinuation<Record: Entity>: View {
       return false
     }
     do {
-      var request = try Storage.Request(kind, "organize")
-      request.command = command
-      request.targets = rows.map { ItemTarget(id: $0.id, revision: $0.revision) }
-      request.name = name
-      request.data = data
-      request.now = Date()
-      remember(try Storage.perform(request, as: Record.self).name, action: command)
+      let request = try Storage.Request(kind, .organize(targets: JSONEncoder().encode(rows.map { ItemTarget(id: $0.id, revision: $0.revision) }), command: command, name: name, data: data), now: Date())
+      let token = try Storage.perform(request, as: Record.self).name
+      if command != "purge" {
+        remember(token, action: command)
+      }
       notify_post(kind.scheme + ".changed")
-      endSelection()
+      reload()
+      didOrganize(rows, command, name)
+      error = nil
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+  func organizeDrop(_ rows: [Record], _ command: String, name: String? = nil) -> Bool {
+    guard !rows.isEmpty else { return false }
+    let domain = kind
+    let targets = rows.map { ItemTarget(id: $0.id, revision: $0.revision) }
+    return submitDrop(action: command, write: {
+      let request = try Storage.Request(domain, .organize(targets: JSONEncoder().encode(targets),
+        command: command, name: name, data: nil), now: Date())
+      let token = try Storage.perform(request, as: Record.self).name
+      notify_post(domain.scheme + ".changed")
+      return token
+    }) { [self] success in
+      if success { didOrganize(rows, command, name) }
+    }
+  }
+
+  private func didOrganize(_ rows: [Record], _ command: String, _ name: String?) {
+    if command == "trash" {
+      let plural = kind == .journal ? "entries" : "\(kind.singular)s"
+      feedback.post(
+        .itemsTrashed(
+          count: rows.count,
+          singular: kind.singular,
+          plural: plural,
+          undo: { [weak self] in self?.reverseChange() }
+        ))
+    } else if command == "move", rows.count > 1 {
+      let plural = kind == .journal ? "entries" : "\(kind.singular)s"
+      let destination = name.flatMap { $0.isEmpty ? nil : catalog.label($0) }
+      feedback.post(
+        .itemsMoved(
+          count: rows.count,
+          singular: kind.singular,
+          plural: plural,
+          destination: destination,
+          undo: { [weak self] in self?.reverseChange() }
+        ))
+    }
+    if matchesRemovingOrganizeCommand(command) {
+      reconcileSelection(visibleIDs: Set(items.filter { !$0.trashed }.map(\.id)))
+    }
+  }
+
+  private func matchesRemovingOrganizeCommand(_ command: String) -> Bool {
+    command == "trash" || command == "restore" || command == "move" || command == "purge"
+  }
+
+  @discardableResult func trashCollection(
+    _ record: CollectionRecord, disposition: String = "subtree"
+  ) -> Bool {
+    guard !hasDrafts else {
+      error = "Save your drafts before deleting."
+      return false
+    }
+    do {
+      let targets = try JSONEncoder().encode([CollectionTarget(id: record.id, revision: record.revision)])
+      let request = try Storage.Request(
+        kind,
+        .organize(
+          targets: targets,
+          command: "trashCollection",
+          name: nil,
+          data: disposition == "subtree" ? nil : disposition),
+        now: Date())
+      let token = try Storage.perform(request, as: Record.self).name
+      remember(token, action: "trash")
+      notify_post(kind.scheme + ".changed")
+      reload()
+      feedback.post(
+        .collectionTrashed(
+          label: record.kind.label,
+          undo: { [weak self] in self?.reverseChange() }
+        ))
+      error = nil
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult func archiveCollection(
+    _ record: CollectionRecord, disposition: String = "subtree"
+  ) -> Bool {
+    guard !hasDrafts else {
+      error = "Save your drafts before archiving."
+      return false
+    }
+    do {
+      let targets = try JSONEncoder().encode([CollectionTarget(id: record.id, revision: record.revision)])
+      let request = try Storage.Request(
+        kind,
+        .organize(
+          targets: targets,
+          command: "archiveCollection",
+          name: nil,
+          data: disposition == "subtree" ? nil : disposition),
+        now: Date())
+      let token = try Storage.perform(request, as: Record.self).name
+      remember(token, action: "archive")
+      notify_post(kind.scheme + ".changed")
       reload()
       error = nil
       return true
     } catch {
       self.error = error.localizedDescription
       return false
+    }
+  }
+
+  @discardableResult func unarchiveCollection(_ record: CollectionRecord) -> Bool {
+    guard !hasDrafts else {
+      error = "Save your drafts before unarchiving."
+      return false
+    }
+    do {
+      let targets = try JSONEncoder().encode([CollectionTarget(id: record.id, revision: record.revision)])
+      let request = try Storage.Request(
+        kind,
+        .organize(targets: targets, command: "unarchiveCollection", name: nil, data: nil),
+        now: Date())
+      let token = try Storage.perform(request, as: Record.self).name
+      remember(token, action: "unarchive")
+      notify_post(kind.scheme + ".changed")
+      reload()
+      error = nil
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult func moveCollection(
+    _ record: CollectionRecord, to parentID: String?, position: Int? = nil, siblingOrder: [String]? = nil
+  ) -> Bool {
+    guard !hasDrafts else {
+      error = "Save your drafts before moving."
+      return false
+    }
+    do {
+      let targets = try JSONEncoder().encode([CollectionTarget(id: record.id, revision: record.revision)])
+      var payload: String?
+      if position != nil || siblingOrder != nil {
+        var obj: [String: Any] = [:]
+        if let position { obj["position"] = position }
+        if let siblingOrder { obj["siblingOrder"] = siblingOrder }
+        let jsonData = try JSONSerialization.data(withJSONObject: obj)
+        payload = String(data: jsonData, encoding: .utf8)
+      }
+      let request = try Storage.Request(
+        kind,
+        .organize(targets: targets, command: "moveCollection", name: parentID, data: payload),
+        now: Date())
+      let token = try Storage.perform(request, as: Record.self).name
+      remember(token, action: "move")
+      notify_post(kind.scheme + ".changed")
+      reload()
+      error = nil
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult func reorderCollections(_ records: [CollectionRecord]) -> Bool {
+    guard !records.isEmpty else { return true }
+    guard !hasDrafts else {
+      error = "Save your drafts before reordering."
+      return false
+    }
+    do {
+      let targets = try JSONEncoder().encode(
+        records.map { CollectionTarget(id: $0.id, revision: $0.revision) })
+      let request = try Storage.Request(
+        kind,
+        .organize(targets: targets, command: "reorderCollections", name: nil, data: nil),
+        now: Date())
+      let token = try Storage.perform(request, as: Record.self).name
+      remember(token, action: "reorder")
+      notify_post(kind.scheme + ".changed")
+      reload()
+      error = nil
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult func restoreCollection(_ record: CollectionRecord) -> Bool {
+    guard !hasDrafts else {
+      error = "Save your drafts before restoring."
+      return false
+    }
+    do {
+      let targets = try JSONEncoder().encode([CollectionTarget(id: record.id, revision: record.revision)])
+      let request = try Storage.Request(kind, .organize(targets: targets, command: "restoreCollection", name: nil, data: nil), now: Date())
+      let token = try Storage.perform(request, as: Record.self).name
+      remember(token, action: "restore")
+      notify_post(kind.scheme + ".changed")
+      reload()
+      error = nil
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult func purgeCollection(_ record: CollectionRecord) -> Bool {
+    guard !hasDrafts else {
+      error = "Save your drafts before permanently deleting."
+      return false
+    }
+    do {
+      let targets = try JSONEncoder().encode([CollectionTarget(id: record.id, revision: record.revision)])
+      let request = try Storage.Request(kind, .organize(targets: targets, command: "purgeCollection", name: nil, data: nil), now: Date())
+      _ = try Storage.perform(request, as: Record.self)
+      notify_post(kind.scheme + ".changed")
+      reload()
+      error = nil
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  @discardableResult func restoreFromTrash(_ rows: [Record], destination: String? = nil) -> Bool {
+    organize(rows, "restore", name: destination)
+  }
+
+  @discardableResult func purgeFromTrash(_ rows: [Record]) -> Bool {
+    guard !rows.isEmpty else { return true }
+    return organize(rows, "purge")
+  }
+
+  @discardableResult func emptyTrash() -> Bool {
+    guard !hasDrafts else {
+      error = "Save your drafts before emptying Trash."
+      return false
+    }
+    let containers = trashedContainers
+    if !containers.isEmpty {
+      do {
+        let targets = try JSONEncoder().encode(containers.map { CollectionTarget(id: $0.id, revision: $0.revision) })
+        let request = try Storage.Request(kind, .organize(targets: targets, command: "purgeCollection", name: nil, data: nil), now: Date())
+        _ = try Storage.perform(request, as: Record.self)
+        notify_post(kind.scheme + ".changed")
+        reload()
+      } catch {
+        self.error = error.localizedDescription
+        return false
+      }
+    }
+    let remaining = items.filter(\.trashed)
+    if !remaining.isEmpty {
+      guard purgeFromTrash(remaining) else { return false }
+    }
+    endSelection()
+    error = nil
+    return true
+  }
+
+  var trashedContainers: [CollectionRecord] {
+    catalog.trashedGroups(kind.primary) + (kind == .tasks ? catalog.trashedGroups(.habit) : [])
+  }
+
+  private struct TrashIndex {
+    var standalone = [Int]()
+    var counts = [String: Int]()
+    var total = 0
+  }
+  private var cachedTrash: TrashIndex?
+  private var trashIndex: TrashIndex {
+    if let sourceLibrary { return sourceLibrary.trashIndex }
+    if let cachedTrash { return cachedTrash }
+    var index = TrashIndex()
+    let containers = Set(trashedContainers.map(\.id))
+    let rows = items
+    for i in rows.indices where rows[i].trashed {
+      index.total += 1
+      if let id = rows[i].trashedWith { index.counts[id, default: 0] += 1 }
+      if rows[i].trashedWith.map(containers.contains) != true { index.standalone.append(i) }
+    }
+    cachedTrash = index
+    return index
+  }
+
+  var standaloneTrashedItems: [Record] {
+    let rows = items
+    return trashIndex.standalone.map { rows[$0] }
+  }
+
+  func trashedItemCount(in container: CollectionRecord) -> Int {
+    trashIndex.counts[container.id] ?? 0
+  }
+
+  var totalTrashEntriesCount: Int {
+    trashedContainers.count + trashIndex.standalone.count
+  }
+
+  var totalTrashAffectedCount: Int {
+    trashedContainers.count + trashIndex.total
+  }
+
+  func originalLocationName(for row: Record) -> String? {
+    guard let cid = row.collectionID, !cid.isEmpty else {
+      return kind == .tasks ? "Inbox" : nil
+    }
+    if let group = catalog.anyGroup(cid) {
+      return group.name
+    }
+    let path = catalog.label(cid)
+    return path == "Unavailable" ? nil : path
+  }
+
+  func needsRecoveryLocation(for rows: [Record]) -> Bool {
+    rows.contains { row in
+      guard let cid = row.collectionID, !cid.isEmpty else { return false }
+      return catalog.activeGroup(cid) == nil
+    }
+  }
+
+  func enforceTrashRetentionPolicy() {
+    guard !retentionChecked, ready, !hasDrafts else { return }
+    retentionChecked = true
+    let days = UserDefaults.standard.integer(forKey: "HaruTrashRetentionDays")
+    guard days > 0, let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: Date()) else {
+      return
+    }
+    let expiredContainers = trashedContainers.filter { ($0.deletedAt ?? .distantFuture) < cutoff }
+    for container in expiredContainers {
+      _ = purgeCollection(container)
+    }
+    let expiredItems = standaloneTrashedItems.filter { ($0.deletedAt ?? $0.modified) < cutoff }
+    if !expiredItems.isEmpty {
+      _ = purgeFromTrash(expiredItems)
     }
   }
   let backups = BackupState<Record>()
@@ -114,15 +714,22 @@ struct SearchContinuation<Record: Entity>: View {
     set { filter.tag = newValue }
   }
   @Published var managing: GroupKind?
+  // Hoist the common unfiltered case out of row loops. Rule and sort are
+  // already applied by the storage projection.
+  var needsRowMatching: Bool {
+    let criteria = filter
+    return criteria.tag != nil || criteria.advanced || !criteria.text.isEmpty
+  }
   func matchesTag(_ row: Record) -> Bool {
     guard let tagFilter, filter.descendants != true else { return true }
     return row.tagIDs?.contains(tagFilter) == true
   }
-  @discardableResult func saveGroup(_ group: CollectionRecord) -> Bool {
+  @discardableResult func saveGroup(_ group: CollectionRecord) -> Bool { saveGroup(group, media: nil) }
+  @discardableResult func saveGroup(_ group: CollectionRecord, media: [String: Data]?) -> Bool {
     do {
       var next = group
       next.revision += 1
-      try Storage.write(next, in: kind)
+      try Storage.write(next, in: kind, media: media)
       reload()
       if drafts.isEmpty { error = nil }
       return catalog.records.contains(next)
@@ -130,6 +737,22 @@ struct SearchContinuation<Record: Entity>: View {
       self.error = error.localizedDescription
       return false
     }
+  }
+  @discardableResult func createTag(named rawName: String, color: String? = nil) -> CollectionRecord? {
+    let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let existing = catalog.groups(.tag).first(where: {
+      $0.name.localizedCaseInsensitiveCompare(trimmed) == .orderedSame
+    }) {
+      return existing
+    }
+    var record = CollectionRecord(kind: .tag, name: trimmed)
+    record.color = color
+    guard saveGroup(record) else { return nil }
+    return catalog.groups(.tag).first(where: { $0.id == record.id }) ?? record
+  }
+  func tagUsageCount(for tagID: String) -> Int {
+    items.filter { !$0.trashed && ($0.tagIDs?.contains(tagID) == true) }.count
   }
   func assign(_ row: Record, to id: String?) {
     guard let current = item(row.id) else { return }
@@ -149,9 +772,83 @@ struct SearchContinuation<Record: Entity>: View {
     })
   }
   private var replacement: (Record, Record)?
-  @Published var items = [Record]() {
+  var items: [Record] {
+    get { sourceLibrary?.items ?? storedItems }
+    set {
+      if let sourceLibrary { sourceLibrary.items = newValue }
+      else { storedItems = newValue }
+    }
+    _modify {
+      if let sourceLibrary { yield &sourceLibrary.items }
+      else { yield &storedItems }
+    }
+  }
+  // Keep only offsets, never a second copy of the documents. Secondary windows
+  // share the owner's index, including after a single draft is replaced.
+  private var itemOffsets: [UUID: Int]?
+  // Only a delta with known replacements and appends can carry its index
+  // across the publication. Other mutations still invalidate the old index.
+  private var incomingOffsets: [UUID: Int]?
+  // Value snapshots can be merged on a worker. No mutable model or cache
+  // crosses the actor boundary. Tracked habit sources require filtering first.
+  struct IndexedRows {
+    var rows: [Record]
+    var positions: [UUID: Int]
+
+    mutating func merge(_ changes: [Record]) {
+      for row in changes {
+        if let index = positions[row.id] {
+          rows[index] = row
+        } else {
+          positions[row.id] = rows.count
+          rows.append(row)
+        }
+      }
+    }
+
+    func ordered(_ ids: [UUID]) -> [Record] {
+      var result = [Record]()
+      result.reserveCapacity(ids.count)
+      for id in ids {
+        if let index = positions[id] { result.append(rows[index]) }
+      }
+      return result
+    }
+  }
+
+  var indexedSnapshot: IndexedRows? {
+    guard trackedSources.isEmpty, let itemOffsets else { return nil }
+    return IndexedRows(rows: storedItems, positions: itemOffsets)
+  }
+
+  func orderedItems(_ ids: [UUID]) -> [Record] {
+    if let sourceLibrary { return sourceLibrary.orderedItems(ids) }
+    let rows = storedItems
+    if itemOffsets == nil {
+      itemOffsets = Dictionary(uniqueKeysWithValues: rows.indices.lazy.map { (rows[$0].id, $0) })
+    }
+    return IndexedRows(rows: rows, positions: itemOffsets!).ordered(ids)
+  }
+
+  private var trackedSources = [UUID: Record]()
+  // Only rows installed by reload can use the generation-checked storage projection.
+  // Every local edit (including a draft or replacement) clears this eligibility.
+  private var snapshotGeneration: Int?
+  var scheduleGeneration: Int? {
+    if let sourceLibrary { return sourceLibrary.scheduleGeneration }
+    return snapshotGeneration
+  }
+
+  @Published private var storedItems = [Record]() {
     didSet {
+      contentRevision = UUID()
+      cachedTrash = nil
+      snapshotGeneration = loadingGeneration
+      invalidateRows()
+      itemOffsets = incomingOffsets
+      incomingOffsets = nil
       completionCache = nil
+      defer { secondaryLibrary?.sourceChanged() }
       if let (old, new) = replacement {
         replacement = nil
         recordReplaced(old, with: new)
@@ -182,6 +879,7 @@ struct SearchContinuation<Record: Entity>: View {
     let showingDetail: Bool
     let id: UUID?
     let filter: SearchFilter
+    let namedView: String?
     let restore: () -> Void
     let position: Position?
     let focused: Bool
@@ -200,7 +898,7 @@ struct SearchContinuation<Record: Entity>: View {
     let live = selected.flatMap { readPosition[$0]?() }
     if let y = readListOffset?() { listOffset = y }
     return Visit(listOffset: listOffset, searchActive: searchActive, showingDetail: showingDetail,
-      id: selected, filter: filter, restore: route(),
+      id: selected, filter: filter, namedView: namedView, restore: route(),
       position: live?.0 ?? selected.flatMap { readingPositions[$0] },
       focused: live?.1 ?? false, selection: selection, selecting: selecting, anchor: anchor)
   }
@@ -225,6 +923,118 @@ struct SearchContinuation<Record: Entity>: View {
         changingRoute = false
       }
     }
+    didSet {
+      if let id = selected, id != oldValue {
+        recordRecentAccess(id)
+      }
+    }
+  }
+
+  private var recentDefaultsKey: String { "HaruRecentAccess_" + kind.rawValue }
+  private var recentAccessIDs: [UUID] {
+    get {
+      (UserDefaults.standard.stringArray(forKey: recentDefaultsKey) ?? []).compactMap(UUID.init)
+    }
+    set {
+      UserDefaults.standard.set(newValue.prefix(20).map(\.uuidString), forKey: recentDefaultsKey)
+    }
+  }
+
+  func recordRecentAccess(_ id: UUID) {
+    guard let row = item(id), !row.trashed, row.revision > 0 else { return }
+    var ids = recentAccessIDs.filter { $0 != id }
+    ids.insert(id, at: 0)
+    recentAccessIDs = ids
+  }
+
+  var recentItems: [Record] {
+    var result = [Record]()
+    var seen = Set<UUID>()
+    for id in recentAccessIDs {
+      if let row = item(id), !row.trashed, seen.insert(id).inserted {
+        result.append(row)
+        if result.count >= 10 { return result }
+      }
+    }
+    if result.count < 8 {
+      let fallback = items.filter { !$0.trashed && !seen.contains($0.id) }
+        .sorted { $0.modified > $1.modified }
+      for row in fallback {
+        result.append(row)
+        if result.count >= 8 { break }
+      }
+    }
+    return result
+  }
+
+  @Published var paletteMode: PaletteMode?
+
+  func openPalette(_ mode: PaletteMode) {
+    if paletteMode == mode {
+      paletteMode = nil
+    } else {
+      paletteMode = mode
+    }
+  }
+
+  struct PaletteSearchHit {
+    let id: UUID
+    let snippet: String?
+  }
+
+  func paletteSearch(_ rawQuery: String, limit: Int = 25) -> [PaletteSearchHit] {
+    let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return [] }
+    var criteria = SearchFilter(text: trimmed)
+    criteria.pageSize = limit
+    criteria.pageOffset = 0
+    do {
+      let request = try Storage.Request(kind, .filter(filter: JSONEncoder().encode(criteria)))
+      let reply = try Storage.perform(request, as: UUID.self)
+      let ids = reply.rows ?? []
+      let snippets = reply.snippets ?? [:]
+      return ids.map { id in
+        let text = snippets[id.uuidString]?.text
+        return PaletteSearchHit(id: id, snippet: text)
+      }
+    } catch {
+      return []
+    }
+  }
+
+  func paletteSearchAsync(_ rawQuery: String, limit: Int = 25) async -> [PaletteSearchHit] {
+    let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return [] }
+    var criteria = SearchFilter(text: trimmed)
+    criteria.pageSize = limit
+    criteria.pageOffset = 0
+    do {
+      let request = try Storage.Request(kind, .filter(filter: JSONEncoder().encode(criteria)))
+      let reply = try await searchWorker.run(request)
+      try Task.checkCancellation()
+      let ids = reply.rows ?? []
+      let snippets = reply.snippets ?? [:]
+      return ids.map { id in
+        let text = snippets[id.uuidString]?.text
+        return PaletteSearchHit(id: id, snippet: text)
+      }
+    } catch {
+      return []
+    }
+  }
+
+  struct SearchMatchVisit: Equatable {
+    let record: UUID
+    let query: String
+    let nonce = UUID()
+  }
+
+  @Published var searchMatchVisit: SearchMatchVisit?
+
+  func consumeSearchMatch(for id: UUID) -> String? {
+    guard let visit = searchMatchVisit, visit.record == id else { return nil }
+    searchMatchVisit = nil
+    return visit.query
   }
   var canGoBack: Bool { !past.isEmpty }
   var canGoForward: Bool { !future.isEmpty }
@@ -238,6 +1048,7 @@ struct SearchContinuation<Record: Entity>: View {
       navigating = true
       changingRoute = false
       defer { navigating = false }
+      namedView = target.namedView
       target.restore()
       returningToList = !target.showingDetail
       restoredOffset = target.listOffset
@@ -276,6 +1087,7 @@ struct SearchContinuation<Record: Entity>: View {
   @Published private(set) var redoName: String?
   var redoing: Bool { redoName != nil }
   func remember(_ token: String?, action: String) {
+    if let sourceLibrary { return sourceLibrary.remember(token, action: action) }
     guard let token else { return }
     undoActions.append(Action(token: token, label: action))
     if undoActions.count > 100 { undoActions.removeFirst() }
@@ -283,14 +1095,65 @@ struct SearchContinuation<Record: Entity>: View {
     actionName = action
     redoName = nil
   }
+  private var writingDrop = false
+  private var undoAfterDrop = false
+
+  // Keep the optimistic projection out of storedItems. An unrelated edit or
+  // CloudKit refresh can then safely win while a revision-checked write runs.
+  @discardableResult
+  func submitDrop(action: String, preview: () -> Void = {},
+    write: @escaping @Sendable () throws -> String?,
+    finish: @escaping @MainActor (Bool) -> Void = { _ in }) -> Bool {
+    let owner = sourceLibrary ?? self
+    guard !owner.writingDrop, !hasDrafts, ready else { return false }
+    owner.writingDrop = true
+    let version = owner.version
+    let domain = kind
+    let incremental = version != nil && !owner.catalog.records.contains { $0.id.hasPrefix("legacy:") }
+    preview()
+    Task { @MainActor in
+      defer {
+        owner.writingDrop = false
+        owner.undoAfterDrop = false
+      }
+      do {
+        let (token, changes) = try await DropWriter.shared.perform {
+          let token = try write()
+          var changes: Storage.Reply<Record>?
+          if incremental, let version {
+            changes = try? Storage.perform(Storage.Request(domain, .loadChanges(version: Int64(version))), as: Record.self)
+          }
+          return (token, changes)
+        }
+        owner.remember(token, action: action)
+        owner.error = nil
+        if let changes, owner.version == version, !owner.hasDrafts {
+          owner.applyReload(changes)
+        } else { owner.reload() }
+        finish(true)
+        if owner.undoAfterDrop, token != nil {
+          owner.writingDrop = false
+          owner.reverseChange()
+        }
+      } catch {
+        owner.reload()
+        finish(false)
+        self.error = error.localizedDescription
+      }
+    }
+    return true
+  }
+
   func reverseChange(redo: Bool = false) {
+    if let sourceLibrary { return sourceLibrary.reverseChange(redo: redo) }
+    if writingDrop {
+      if !redo { undoAfterDrop = true }
+      return
+    }
     var source = redo ? redoActions : undoActions
     guard let action = source.popLast(), !hasDrafts else { return }
     do {
-      var request = try Storage.Request(kind, "reverseSelection")
-      request.data = action.token
-      request.names = source.map(\.token)
-      request.now = Date()
+      let request = try Storage.Request(kind, .reverseSelection(data: action.token, names: source.map(\.token)), now: Date())
       let reply = try Storage.perform(request, as: Record.self)
       guard let token = reply.name, let remaining = reply.names, remaining.count == source.count
       else { throw CocoaError(.fileReadCorruptFile) }
@@ -320,7 +1183,7 @@ struct SearchContinuation<Record: Entity>: View {
       query = newValue
     }
   }
-  private var hits: [UUID: Int]?
+  private var hits: [UUID: Int]? { didSet { invalidateRows() } }
   func ranked(_ rows: [Record]) -> [Record] {
     guard !query.isEmpty, filter.sort == nil, let hits else { return rows }
     return rows.sorted { (hits[$0.id] ?? Int.max) < (hits[$1.id] ?? Int.max) }
@@ -331,11 +1194,16 @@ struct SearchContinuation<Record: Entity>: View {
   @Published private(set) var searchLoading = false
   @Published private(set) var hasMoreSearch = false
 
-  func excerpt(_ id: UUID) -> Text? {
+  func searchPassage(_ id: UUID) -> (String, NSRange)? {
     guard drafts[id] == nil, let hit = excerpts[id],
       let range = Range(NSRange(location: hit.start, length: hit.length), in: hit.text)
     else { return nil }
-    var value = AttributedString(hit.text)
+    return (hit.text, NSRange(range, in: hit.text))
+  }
+
+  func excerpt(_ id: UUID) -> Text? {
+    guard let (text, match) = searchPassage(id), let range = Range(match, in: text) else { return nil }
+    var value = AttributedString(text)
     if let r = Range(range, in: value) {
       value[r].font = .body.bold()
       value[r].foregroundColor = .primary
@@ -351,12 +1219,11 @@ struct SearchContinuation<Record: Entity>: View {
   private func fetchPage(first: Bool) {
     searchLoading = true
     do {
-      var request = try Storage.Request(kind, "filter")
       var criteria = filter
       criteria.pageSize = 50
       criteria.pageOffset = searchOffset
       criteria.pageVersion = searchVersion
-      request.filter = criteria
+      let request = try Storage.Request(kind, .filter(filter: JSONEncoder().encode(criteria)))
       pendingSearch = Task { [weak self, searchWorker, request] in
         do {
           if first { try await Task.sleep(nanoseconds: 90_000_000) }
@@ -385,24 +1252,24 @@ struct SearchContinuation<Record: Entity>: View {
       self.error = error.localizedDescription
     }
   }
+  var filtersLocally: Bool { false }
   func refreshSearch() {
     pendingSearch?.cancel()
     pendingSearch = nil
-    searchLoading = false
-    hasMoreSearch = false
+    if searchLoading { searchLoading = false }
+    if hasMoreSearch { hasMoreSearch = false }
     searchVersion = nil
     searchOffset = 0
     excerpts.removeAll()
     hits = nil
-    guard !query.isEmpty || filter.advanced else { return }
+    guard !filtersLocally, !query.isEmpty || filter.advanced else { return }
     if typing && !query.isEmpty {
       hits = [:]
       fetchPage(first: true)
       return
     }
     do {
-      var request = try Storage.Request(kind, "filter")
-      request.filter = filter
+      let request = try Storage.Request(kind, .filter(filter: JSONEncoder().encode(filter)))
       if let ids = try Storage.perform(request, as: UUID.self).rows {
         hits = Dictionary(ids.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
       }
@@ -415,9 +1282,73 @@ struct SearchContinuation<Record: Entity>: View {
     if let hits, drafts[row.id] == nil { return hits[row.id] != nil }
     return fields().contains { $0.localizedStandardContains(query) }
   }
-  @Published var error: String?
+  @Published var error: String? {
+    didSet {
+      guard error != oldValue else { return }
+      if let message = error, !message.isEmpty {
+        if FeedbackPolicy.isNotificationDenialMessage(message) {
+          error = nil
+          return
+        }
+        var retryAction: (@MainActor () -> Void)?
+        if hasDrafts {
+          retryAction = { [weak self] in self?.retry() }
+        }
+        feedback.post(.rawSystemError(message, retry: retryAction))
+      } else {
+        feedback.clearError()
+      }
+    }
+  }
   @Published var ready = false
   @Published var searchRequest = 0
+  /// Ephemeral Find-in-View state (⌘F). Completely independent from `filter` / saved views.
+  @Published var viewSearchActive = false
+  @Published var viewSearchQuery = "" {
+    didSet {
+      guard viewSearchQuery != oldValue else { return }
+      invalidateRows()
+      viewSearchQueryDidChange()
+    }
+  }
+  @Published var viewSearchFocusNonce = 0
+
+  func viewSearchQueryDidChange() {}
+
+  func openViewSearch(initialQuery: String? = nil) {
+    if let initialQuery, !initialQuery.isEmpty {
+      viewSearchQuery = initialQuery
+    }
+    viewSearchActive = true
+    viewSearchFocusNonce &+= 1
+  }
+
+  func closeViewSearch() {
+    let wasActive = viewSearchActive || !viewSearchQuery.isEmpty
+    viewSearchActive = false
+    if !viewSearchQuery.isEmpty {
+      viewSearchQuery = ""
+    }
+    if wasActive {
+      invalidateRows()
+    }
+  }
+
+  func matchesViewSearch(_ row: Record, fields: @autoclosure () -> [String]) -> Bool {
+    let q = viewSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !q.isEmpty else { return true }
+    let opts: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
+    if (catalog.label(row.collectionID) as NSString).range(of: q, options: opts).location != NSNotFound {
+      return true
+    }
+    for field in fields() where !field.isEmpty {
+      if (field as NSString).range(of: q, options: opts).location != NSNotFound {
+        return true
+      }
+    }
+    return false
+  }
+
   @Published var focusTitle: UUID?
   @Published var focusBody: UUID?
   @Published var dailyContext = UserDefaults.standard.bool(forKey: "IncludeCompletedTasks") {
@@ -430,65 +1361,344 @@ struct SearchContinuation<Record: Entity>: View {
   private var previewVersion: Int?
   private var previewSource: EntityRef?
   private var staged: [UUID: [String: Data]] = [:]
+  private var recentAttachments: [String: AttachmentRecord] = [:]
   func stageFile(_ bytes: Data, for id: UUID) throws -> String {
-    var request = try Storage.Request(kind, "fileKey")
-    request.payload = bytes
+    if let sourceLibrary { return try sourceLibrary.stageFile(bytes, for: id) }
+    let request = try Storage.Request(kind, .fileKey(payload: bytes.base64EncodedString()))
     guard let key = try Storage.perform(request, as: String.self).name else {
       throw CocoaError(.fileReadCorruptFile)
     }
     staged[id, default: [:]][key] = bytes
     return "haru-file:" + key
   }
-  func file(_ key: String, for id: UUID) throws -> Data {
+  func discardStagedMedia(for id: UUID) {
+    if let sourceLibrary { sourceLibrary.discardStagedMedia(for: id) }
+    else { staged[id] = nil }
+  }
+  func stageAttachment(
+    _ bytes: Data, named name: String, for id: UUID, duration: Double? = nil,
+    transcript: String? = nil
+  ) throws -> AttachmentRecord {
+    guard !bytes.isEmpty, bytes.count <= TextCapture.fileLimit else {
+      throw CocoaError(.fileReadTooLarge)
+    }
+    let raw = try stageFile(bytes, for: id)
+    let key = String(raw.dropFirst("haru-file:".count))
+    let cleanName = name.isEmpty ? "Attachment" : String(name.prefix(255))
+    let ext = (cleanName as NSString).pathExtension.lowercased()
+    let uti = UTType(filenameExtension: ext)
+    let kind: AttachmentKind
+    if ext == "harusealed" {
+      kind = .sealed
+    } else if uti?.conforms(to: .image) == true {
+      kind = .image
+    } else if uti?.conforms(to: .pdf) == true {
+      kind = .pdf
+    } else if uti?.conforms(to: .audio) == true {
+      kind = .audio
+    } else if uti?.conforms(to: .movie) == true || uti?.conforms(to: .video) == true {
+      kind = .video
+    } else {
+      kind = .file
+    }
+    var width: Int?
+    var height: Int?
+    if kind == .image, let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+      let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+    {
+      width = props[kCGImagePropertyPixelWidth] as? Int
+      height = props[kCGImagePropertyPixelHeight] as? Int
+      if (props[kCGImagePropertyOrientation] as? Int ?? 1) >= 5 { swap(&width, &height) }
+    }
+    return AttachmentRecord(
+      id: UUID().uuidString, key: key, name: cleanName, kind: kind,
+      uti: uti?.identifier, bytes: bytes.count, width: width, height: height,
+      duration: duration, created: Date(),
+      transcript: transcript?.isEmpty == true ? nil : transcript
+    )
+  }
+  func addAttachment(
+    _ bytes: Data, named name: String, to id: UUID, embedAt caret: Int? = nil,
+    duration: Double? = nil, transcript: String? = nil
+  ) throws -> AttachmentRecord {
+    guard var current = item(id), !current.trashed else {
+      throw CocoaError(.fileWriteUnknown)
+    }
+    let record = try stageAttachment(
+      bytes, named: name, for: id, duration: duration, transcript: transcript)
+    var map = current.attachments ?? [:]
+    map[record.id] = record
+    current.attachments = map
+    if let caret {
+      current.importLegacyBody()
+      let ns = current.body as NSString
+      let pos = max(0, min(caret, ns.length))
+      let prefix = pos > 0 && ns.character(at: pos - 1) != 10 ? "\n" : ""
+      let suffix = pos < ns.length && ns.character(at: pos) != 10 ? "\n" : ""
+      let insertion = prefix + "\u{fffc}" + suffix
+      let delta = insertion.utf16.count
+      let embedPos = pos + prefix.utf16.count
+      current.insertMediaText(insertion, at: pos)
+      var embeds = (current.embeds ?? []).map {
+        DocumentEmbed(offset: $0.offset >= pos ? $0.offset + delta : $0.offset, id: $0.id)
+      }
+      embeds.append(DocumentEmbed(offset: embedPos, id: record.id))
+      embeds.sort { $0.offset < $1.offset }
+      current.embeds = embeds
+    }
+    save(current)
+    return record
+  }
+  func embedAttachment(_ attachmentID: String, in id: UUID, at caret: Int? = nil) {
+    guard var current = item(id), !current.trashed,
+      current.attachments?[attachmentID] != nil
+    else { return }
+    current.importLegacyBody()
+    let ns = current.body as NSString
+    let pos = max(0, min(caret ?? ns.length, ns.length))
+    let prefix = pos > 0 && ns.character(at: pos - 1) != 10 ? "\n" : ""
+    let suffix = pos < ns.length && ns.character(at: pos) != 10 ? "\n" : ""
+    let insertion = prefix + "\u{fffc}" + suffix
+    let delta = insertion.utf16.count
+    let embedPos = pos + prefix.utf16.count
+    current.insertMediaText(insertion, at: pos)
+    var embeds = (current.embeds ?? []).map {
+      DocumentEmbed(offset: $0.offset >= pos ? $0.offset + delta : $0.offset, id: $0.id)
+    }
+    embeds.append(DocumentEmbed(offset: embedPos, id: attachmentID))
+    embeds.sort { $0.offset < $1.offset }
+    current.embeds = embeds
+    save(current)
+  }
+  func removeEmbeds(for attachmentID: String, in id: UUID) {
+    guard var current = item(id), !current.trashed,
+      let existing = current.embeds, existing.contains(where: { $0.id == attachmentID })
+    else { return }
+    current.importLegacyBody()
+    let part = RichDocument(body: current.body, runs: current.richRuns, embeds: []).attributed()
+    for embed in (current.embeds ?? []).reversed() where embed.id == attachmentID {
+      part.deleteCharacters(in: NSRange(location: embed.offset, length: 1))
+    }
+    current.richRuns = RichDocument.runs(in: part)
+    var placements = current.embeds
+    removePlacements(attachmentID, body: &current.body, embeds: &placements)
+    current.embeds = placements
+    save(current)
+  }
+  private func removePlacements(_ attachmentID: String, body: inout String, embeds: inout [DocumentEmbed]?) {
+    guard let existing = embeds, existing.contains(where: { $0.id == attachmentID }) else { return }
+    let ns = NSMutableString(string: body)
+    var remaining = existing.filter { $0.id != attachmentID }
+    for embed in existing.sorted(by: { $0.offset > $1.offset }) where embed.id == attachmentID {
+      guard embed.offset >= 0 && embed.offset < ns.length,
+        ns.character(at: embed.offset) == 0xFFFC
+      else { continue }
+      ns.deleteCharacters(in: NSRange(location: embed.offset, length: 1))
+      remaining = remaining.map { item in
+        return DocumentEmbed(
+          offset: item.offset > embed.offset ? item.offset - 1 : item.offset, id: item.id)
+      }
+    }
+    body = ns as String
+    embeds = remaining.isEmpty ? nil : remaining
+  }
+  func deleteAttachment(_ attachmentID: String, from id: UUID) {
+    if var task = item(id) as? Todo, !task.trashed,
+      task.comments?.contains(where: { $0.attachmentIDs?.contains(attachmentID) == true }) == true {
+      task.comments = task.comments?.compactMap { comment in
+        var updated = comment
+        updated.attachmentIDs?.removeAll { $0 == attachmentID }
+        if let runs = updated.runs {
+          let part = RichDocument(body: updated.body, runs: runs, embeds: []).attributed()
+          for embed in (updated.embeds ?? []).reversed() where embed.id == attachmentID && embed.offset >= 0 && embed.offset < part.length {
+            part.deleteCharacters(in: NSRange(location: embed.offset, length: 1))
+          }
+          updated.runs = RichDocument.runs(in: part)
+        }
+        removePlacements(attachmentID, body: &updated.body, embeds: &updated.embeds)
+        return updated.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && updated.attachmentIDs?.isEmpty == true ? nil : updated
+      }
+      if let updated = task as? Record { save(updated) }
+    }
+    removeEmbeds(for: attachmentID, in: id)
+    guard var current = item(id), !current.trashed,
+      var map = current.attachments, map.removeValue(forKey: attachmentID) != nil
+    else { return }
+    current.attachments = map.isEmpty ? nil : map
+    save(current)
+  }
+  func renameAttachment(_ attachmentID: String, to name: String, in id: UUID) {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, var current = item(id), !current.trashed,
+      var map = current.attachments, var record = map[attachmentID]
+    else { return }
+    record.name = String(trimmed.prefix(255))
+    map[attachmentID] = record
+    current.attachments = map
+    save(current)
+  }
+  func replaceAttachment(
+    _ attachmentID: String, bytes: Data, width: Int?, height: Int?, in id: UUID
+  ) throws {
+    guard !bytes.isEmpty, bytes.count <= TextCapture.fileLimit,
+      var current = item(id), !current.trashed,
+      var map = current.attachments, var record = map[attachmentID]
+    else { throw CocoaError(.fileWriteUnknown) }
+    let raw = try stageFile(bytes, for: id)
+    record.key = String(raw.dropFirst("haru-file:".count))
+    record.bytes = bytes.count
+    record.width = width
+    record.height = height
+    if record.kind == .image {
+      record.uti = UTType.png.identifier
+      record.name = (record.name as NSString).deletingPathExtension + ".png"
+    }
+    map[attachmentID] = record
+    current.attachments = map
+    save(current)
+  }
+  func updateBodyAndEmbeds(_ body: String, embeds: [DocumentEmbed], for id: UUID, runs: [RichRun]? = nil) {
+    guard var current = item(id), !current.trashed else { return }
+    let normalized = embeds.isEmpty ? nil : embeds
+    let oldEmbedIDs = Set((current.embeds ?? []).map(\.id))
+    let newEmbedIDs = Set(embeds.map(\.id))
+    var map = current.attachments ?? [:]
+    var attachmentsChanged = false
+    // Restore any attachment brought back by Undo (Cmd+Z).
+    for restoredID in newEmbedIDs where map[restoredID] == nil {
+      if let cached = recentAttachments[restoredID] {
+        map[restoredID] = cached
+        attachmentsChanged = true
+      }
+    }
+    // In inline-first apps (Notes & Journal), deleting an inline embed via
+    // Backspace deletes the attachment record too (stashed for Cmd+Z Undo).
+    if Record.domain != .tasks {
+      for removedID in oldEmbedIDs.subtracting(newEmbedIDs) {
+        if let removed = map.removeValue(forKey: removedID) {
+          recentAttachments[removedID] = removed
+          attachmentsChanged = true
+        }
+      }
+    }
+    guard current.body != body || current.embeds != normalized || attachmentsChanged || runs != current.richRuns else { return }
+    if let runs {
+      current.richVersion = 1
+      current.richRuns = runs
+    }
+    current.body = body
+    current.embeds = normalized
+    if attachmentsChanged {
+      current.attachments = map.isEmpty ? nil : map
+    }
+    save(current)
+  }
+  private let previewReader = PreviewReader()
+  func previewBytes(_ key: String, for id: UUID) async throws -> Data {
+    if let sourceLibrary { return try await sourceLibrary.previewBytes(key, for: id) }
     if let bytes = staged[id]?[key] { return bytes }
-    var request = try Storage.Request(kind, "file")
-    request.name = key
+    return try await previewReader.read(Storage.Request(kind, .file(name: key)))
+  }
+
+  func file(_ key: String, for id: UUID) throws -> Data {
+    if let sourceLibrary { return try sourceLibrary.file(key, for: id) }
+    if let bytes = staged[id]?[key] { return bytes }
+    let request = try Storage.Request(kind, .file(name: key))
     guard let bytes = try Storage.perform(request, as: String.self).payload else {
       throw CocoaError(.fileReadCorruptFile)
     }
     return bytes
   }
-  private var drafts = [UUID: Record]()
-  var hasDrafts: Bool { !drafts.isEmpty }
+  private var drafts = [UUID: Record]() { didSet { invalidateRows() } }
+  var hasDrafts: Bool { sourceLibrary?.hasDrafts ?? !drafts.isEmpty }
 
-  init() { _ = MediaStaging.sweep; reload() }
+  init() {
+    views = ViewPreferencesStore(domain: Record.domain.rawValue)
+    feedback = FeedbackCenter()
+    _ = MediaStaging.sweep
+    reload()
+  }
+
+  init(sharing source: Library<Record>) {
+    views = ViewPreferencesStore(domain: Record.domain.rawValue + ".secondary")
+    feedback = source.feedback
+    sourceLibrary = source
+    source.secondaryLibrary = self
+    ready = source.ready
+  }
+  var incrementalVersion: Int? {
+    guard sourceLibrary == nil, drafts.isEmpty,
+      !catalog.records.contains(where: { $0.id.hasPrefix("legacy:") }) else { return nil }
+    return version
+  }
+
   func reload() {
+    if let sourceLibrary { return sourceLibrary.reload() }
     do {
-      let incremental = version != nil && drafts.isEmpty && !catalog.records.contains { $0.id.hasPrefix("legacy:") }
-      var request = try Storage.Request(kind, incremental ? "loadChanges" : "load")
-      request.version = version
+      let operation: HaruOperation
+      if let version = incrementalVersion { operation = .loadChanges(version: Int64(version)) }
+      else { operation = .load(version: version.map(Int64.init)) }
+      let request = try Storage.Request(kind, operation)
       let result = try Storage.perform(request, as: Record.self)
-      if let rows = result.rows {
-        version = result.version
-        loadingGeneration = drafts.isEmpty ? version : nil
-        defer { loadingGeneration = nil }
-        if result.changed == true {
-          var updated = items
-          var positions = [UUID: Int]()
-          if rows.count > 4 {
-            positions = Dictionary(uniqueKeysWithValues: items.indices.map { (items[$0].id, $0) })
-          }
-          for row in rows {
-            let index = rows.count > 4 ? positions[row.id] : items.firstIndex { $0.id == row.id }
-            if let index { updated[index] = row } else { updated.append(row) }
-          }
-          refreshSearch()
-          items = updated
-        } else {
-          catalog = Catalog(records: result.groups ?? [], paths: result.paths ?? [:])
-          refreshSearch()
-          items = rows.filter { drafts[$0.id] == nil } + Array(drafts.values)
-        }
-      }
-      ready = true
+      applyReload(result)
     } catch { self.error = error.localizedDescription }
+  }
+
+  func applyReload(_ result: Storage.Reply<Record>, prepared: IndexedRows? = nil) {
+    if var rows = result.rows {
+      // Keep the original recurring tasks for full backups, outside task projections.
+      if kind == .tasks {
+        if result.changed != true { trackedSources.removeAll() }
+        for row in rows {
+          if (row as? Todo)?.habitOwner != nil { trackedSources[row.id] = row }
+          else { trackedSources[row.id] = nil }
+        }
+        if !trackedSources.isEmpty { rows.removeAll { trackedSources[$0.id] != nil } }
+      }
+      version = result.version
+      loadingGeneration = drafts.isEmpty ? version : nil
+      defer { loadingGeneration = nil }
+      if result.changed == true {
+        let updated: IndexedRows
+        if let prepared, trackedSources.isEmpty {
+          updated = prepared
+        } else {
+          // Removing newly tracked habit sources can shift positions.
+          let base = trackedSources.isEmpty ? items : items.filter { trackedSources[$0.id] == nil }
+          let positions = (trackedSources.isEmpty ? itemOffsets : nil)
+            ?? Dictionary(uniqueKeysWithValues: base.indices.lazy.map { (base[$0].id, $0) })
+          var snapshot = IndexedRows(rows: base, positions: positions)
+          snapshot.merge(rows)
+          updated = snapshot
+        }
+        itemOffsets = nil
+        refreshSearch()
+        incomingOffsets = updated.positions
+        items = updated.rows
+      } else {
+        catalog = Catalog(
+          records: result.groups ?? [],
+          paths: result.paths ?? [:],
+          listTree: result.listTree)
+        refreshSearch()
+        items = rows.filter { drafts[$0.id] == nil } + Array(drafts.values)
+      }
+    }
+    // An unchanged refresh on appearance must not invalidate every observer.
+    if !ready { ready = true }
+    enforceTrashRetentionPolicy()
   }
   @Published var blankPage: Record?
   func item(_ id: UUID?) -> Record? {
     guard let id else { return nil }
+    let owner = sourceLibrary ?? self
+    if let offsets = owner.itemOffsets {
+      return offsets[id].map { owner.storedItems[$0] } ?? (blankPage?.id == id ? blankPage : nil)
+    }
     return items.first { $0.id == id } ?? (blankPage?.id == id ? blankPage : nil)
   }
   func save(_ row: Record) {
+    if let sourceLibrary { return sourceLibrary.save(row) }
     guard ready else { return }
     // A date, folder or favorite on an unwritten page belongs to the draft.
     if blankPage?.id == row.id, row.revision == 0, row.body.isEmpty,
@@ -502,19 +1712,26 @@ struct SearchContinuation<Record: Entity>: View {
       return
     }
     var next = row
+    if next.revision == 0 { next.importLegacyBody() }
     next.modified = Date()
     do {
       next.revision += 1
       let boardAssets = Set((next as? Note)?.board?.values.compactMap(\.image) ?? [])
+      let attachmentAssets = Set(next.attachments?.values.map(\.key) ?? [])
       let media = staged[row.id]?.filter {
-        boardAssets.contains($0.key) || next.body.contains("](haru-file:" + $0.key + ")")
+        attachmentAssets.contains($0.key) || boardAssets.contains($0.key)
+          || next.richRuns?.map(\.value).contains("haru-file:" + $0.key) == true
+          || next.body.contains("](haru-file:" + $0.key + ")")
       }
-      let properties = row.revision > 0 && index.map { items[$0].body == next.body } == true
+      let properties =
+        row.revision > 0
+        && index.map { items[$0].body == next.body && items[$0].embeds == next.embeds && items[$0].richRuns == next.richRuns } == true
       // A pasted or removed deep link also changes the shared identity index.
       // Ordinary prose edits still avoid a second SQLite writer.
       let updateLinks = drafts[row.id] != nil || index.map { i in
         let prior = items[i]
         return prior.links != row.links || prior.trashed != row.trashed
+          || prior.richRuns?.filter { ["url","wiki","image"].contains($0.kind) } != row.richRuns?.filter { ["url","wiki","image"].contains($0.kind) }
           || (!properties && (prior.body.contains("haru-") || row.body.contains("haru-")))
           || (prior as? Note)?.properties != (row as? Note)?.properties
           || Set((prior as? Note)?.board?.values.compactMap(\.note) ?? [])
@@ -523,6 +1740,9 @@ struct SearchContinuation<Record: Entity>: View {
       let token = try Storage.write(
         next, in: kind, media: media, properties: properties, updateLinks: updateLinks
       ) { next = $0 }
+      if row.revision == 0 && !next.trashed && kind != .tasks {
+        HabitActivitySource.shared?.record(kind)
+      }
       remember(token, action: "edit details")
       staged[row.id] = nil
       drafts[next.id] = nil
@@ -553,26 +1773,35 @@ struct SearchContinuation<Record: Entity>: View {
       })
   }
   func archiveData(only subset: [Record]? = nil) throws -> Data {
-    let items = subset ?? self.items
+    let items = subset ?? (self.items + Array((sourceLibrary ?? self).trackedSources.values))
     var groups = catalog.records
     if subset != nil {
       guard !hasDrafts && !items.isEmpty else { throw CocoaError(.fileWriteUnknown) }
-      var selection = try Storage.Request(kind, "exportGroups")
-      selection.names = items.map { $0.id.uuidString }
+      let selection = try Storage.Request(kind, .exportGroups(names: items.map(\.id.uuidString)))
       groups = try Storage.perform(selection, as: Record.self).groups ?? []
     }
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     encoder.dateEncodingStrategy = .secondsSince1970
-    var request = try Storage.Request(kind, "exportFiles")
-    request.bodies = (items.map(\.body) + groups.map(\.body)).filter {
+    var bodies = (items.map(\.body) + groups.map(\.body)).filter {
       $0.contains("haru-file:")
+    }
+    for group in groups {
+      for file in (group.attachments ?? [:]).values { bodies.append("](haru-file:" + file.key + ")") }
+    }
+    for item in items {
+      if let map = item.attachments {
+        for att in map.values {
+          bodies.append("](haru-file:" + att.key + ")")
+        }
+      }
     }
     for case let note as Note in items {
       for key in note.board?.values.compactMap(\.image) ?? [] {
-        request.bodies?.append("](haru-file:" + key + ")")
+        bodies.append("](haru-file:" + key + ")")
       }
     }
+    let request = try Storage.Request(kind, .exportFiles(bodies: bodies))
     let media = try Storage.perform(request, as: String.self).media
     return try encoder.encode(
       LibraryArchive(domain: kind, format: 1, groups: groups, items: items, media: media))
@@ -589,8 +1818,7 @@ struct SearchContinuation<Record: Entity>: View {
       archive = LibraryArchive(
         domain: kind, format: 1, groups: [], items: try decoder.decode([Record].self, from: data))
     }
-    var request = try Storage.Request(kind, "importArchive")
-    request.data = String(decoding: try JSONEncoder().encode(archive), as: UTF8.self)
+    let request = try Storage.Request(kind, .importArchive(data: String(decoding: JSONEncoder().encode(archive), as: UTF8.self)))
     _ = try Storage.perform(request, as: Record.self)
     notify_post(kind.scheme + ".changed")
     reload()
@@ -612,8 +1840,7 @@ struct SearchContinuation<Record: Entity>: View {
     return edit.selection
   }
   func resolve(_ url: URL) -> Record? {
-    guard url.scheme == kind.scheme, url.host == kind.singular,
-      let id = UUID(uuidString: url.lastPathComponent)
+    guard let id = kind.entityID(url)
     else { return nil }
     reload()
     guard let row = item(id) else {
@@ -654,7 +1881,7 @@ extension Library where Record: Written {
     }
     guard
       installed
-        || FileManager.default.fileExists(atPath: (try? Storage.Request(.tasks, "load").path) ?? "")
+        || FileManager.default.fileExists(atPath: (try? Storage.Request(.tasks, .load(version: nil)).path) ?? "")
     else { return }
     do {
       let result = try TaskAccess.previews(

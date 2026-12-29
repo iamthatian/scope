@@ -263,3 +263,45 @@
     #endif
   }
 #endif
+
+#if TASKS && HARU_ACCEPTANCE && targetEnvironment(simulator)
+extension Acceptance {
+  static func scheduleSnapshots() async throws {
+    let w = TaskList()
+    let day = Calendar.current.startOfDay(for: .now)
+    let proof = Todo(title: "Review print proofs", planned: day, duration: 4320, revision: 1)
+    let due = Todo(title: "Send to printer", date: Calendar.current.date(byAdding: .day, value: 2, to: day), revision: 1)
+    let host = UIHostingController(rootView: AnyView(EmptyView()))
+    guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.keyWindow
+    else { throw Failure(message: "Missing test window") }
+    window.addSubview(host.view)
+    defer { host.view.removeFromSuperview() }
+    func render<V: View>(_ content: V, _ name: String, _ width: CGFloat, _ dark: Bool) async throws {
+      host.overrideUserInterfaceStyle = dark ? .dark : .light
+      host.view.frame = CGRect(x: 0, y: 0, width: width, height: 480)
+      host.rootView = AnyView(content.background(Color(uiColor: .systemBackground)).ignoresSafeArea())
+      try await Task.sleep(for: .milliseconds(320))
+      host.view.layoutIfNeeded()
+      let png = UIGraphicsImageRenderer(bounds: host.view.bounds).pngData { _ in
+        host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+      }
+      try require(png.count > 3000, "Empty Timeline snapshot")
+      try png.write(to: URL.documentsDirectory.appending(path: "timeline-\(name)-\(Int(width))-\(dark).png"))
+    }
+    w.browse(.all)
+    w.layout = .timeline
+    try await render(TaskSchedule(w: w, open: { _ in }), "empty", 360, false)
+    _ = try TaskAccess.create([proof, due, Todo(title: "Choose paper", revision: 1)])
+    w.reload()
+    for dark in [false, true] {
+      try await render(ScheduleArrangement(w: w), "arrangement", 360, dark)
+      for zoom in ScheduleZoom.allCases {
+        w.timelineScale = Double(zoom.rawValue)
+        for width: CGFloat in [360, 960] {
+          try await render(TaskSchedule(w: w, open: { _ in }), zoom.title, width, dark)
+        }
+      }
+    }
+  }
+}
+#endif

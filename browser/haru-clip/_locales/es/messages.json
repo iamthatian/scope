@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "Recortes para Haru"
+  },
+  "description": {
+    "message": "Guarda texto o artículos con su fuente en Markdown para Haru."
+  },
+  "title": {
+    "message": "Título"
+  },
+  "text": {
+    "message": "Texto seleccionado o artículo"
+  },
+  "source": {
+    "message": "URL de origen"
+  },
+  "task": {
+    "message": "Revisar en Haru Tasks"
+  },
+  "save": {
+    "message": "Guardar Markdown"
+  },
+  "instructions": {
+    "message": "Importa el archivo en Haru desde Capture and export → Choose files."
+  },
+  "selectText": {
+    "message": "Selecciona texto y vuelve a abrir la extensión."
+  },
+  "unavailable": {
+    "message": "No se puede guardar esta página. Prueba con un artículo web."
+  },
+  "invalidURL": {
+    "message": "Introduce una URL HTTP o HTTPS sin credenciales."
+  },
+  "tooLarge": {
+    "message": "Selecciona menos de 32 MiB de texto."
+  },
+  "missingTitle": {
+    "message": "Introduce un título."
+  },
+  "tooLong": {
+    "message": "Acorta la selección o guarda en Markdown."
+  }
+}

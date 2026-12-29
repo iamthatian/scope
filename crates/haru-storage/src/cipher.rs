@@ -180,8 +180,8 @@ mod tests {
     use serde_json::json;
     #[test]
     fn migration_round_trip() -> Result<()> {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        fs::create_dir(&dir)?;
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         for d in [Domain::Notes, Domain::Journal, Domain::Tasks] {
             let path = dir.join(format!("{}.sqlite", d.name()));
             let p = path.to_str().unwrap();
@@ -222,7 +222,7 @@ mod tests {
             assert!(Store::open(p, d).is_err());
             assert!(Store::open_encrypted(p, d, &[42; 32]).is_err());
             assert_eq!(Store::open_encrypted(p, d, &key)?.rows()?.len(), 1);
-            for f in fs::read_dir(&dir)? {
+            for f in fs::read_dir(dir)? {
                 let bytes = fs::read(f?.path())?;
                 for text in [
                     "private_body",
@@ -234,7 +234,6 @@ mod tests {
                 }
             }
         }
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }
@@ -268,8 +267,8 @@ mod recovery_tests {
 
     #[test]
     fn interrupted_migration_retries_from_original() -> Result<()> {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        fs::create_dir(&dir)?;
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         for domain in [Domain::Notes, Domain::Tasks, Domain::Journal] {
             let file = dir.join(domain.name());
             let path = file.to_str().unwrap();
@@ -292,14 +291,13 @@ mod recovery_tests {
             assert_eq!(encrypted.get("source")?, before);
             assert!(Store::open(path, domain).is_err());
         }
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
     #[test]
     fn interrupted_wal_account_fence_and_disk_full() -> Result<()> {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        fs::create_dir(&dir)?;
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         for domain in [Domain::Notes, Domain::Tasks, Domain::Journal] {
             let file = dir.join(domain.name());
             let path = file.to_str().unwrap();
@@ -349,7 +347,6 @@ mod recovery_tests {
                 .starts_with("integrity=ok rows=1 documents=1"));
             db.save(&edit)?;
         }
-        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

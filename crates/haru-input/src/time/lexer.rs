@@ -18,7 +18,6 @@ impl Token {
 
 struct Vocabulary {
     words: HashMap<String, String>,
-    compact: HashMap<char, Vec<String>>,
     phrases: HashMap<String, Vec<(Vec<String>, String)>>,
 }
 impl Vocabulary {
@@ -32,17 +31,12 @@ impl Vocabulary {
                 .or_default()
                 .push((pieces.map(str::to_owned).collect(), code.to_owned()));
         } else {
-            let first = alias.chars().next().unwrap();
-            if joined(first) {
-                self.compact.entry(first).or_default().push(alias.clone())
-            }
             self.words.entry(alias).or_insert_with(|| code.to_owned());
         }
     }
     fn load() -> Self {
         let mut v = Self {
             words: HashMap::new(),
-            compact: HashMap::new(),
             phrases: HashMap::new(),
         };
         for line in [
@@ -104,9 +98,6 @@ impl Vocabulary {
         ] {
             v.register(unit, unit);
         }
-        for list in v.compact.values_mut() {
-            list.sort_by_key(|s| std::cmp::Reverse(s.len()))
-        }
         for list in v.phrases.values_mut() {
             list.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()))
         }
@@ -115,8 +106,17 @@ impl Vocabulary {
 }
 static LEX: LazyLock<Vocabulary> = LazyLock::new(Vocabulary::load);
 
+// Only compact scripts need prefix matching. Build on first use.
+static COMPACT: LazyLock<aho_corasick::AhoCorasick> = LazyLock::new(|| {
+    aho_corasick::AhoCorasick::builder()
+        .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+        .start_kind(aho_corasick::StartKind::Anchored)
+        .build(LEX.words.keys().filter(|word| word.starts_with(joined)))
+        .expect("valid bundled vocabulary")
+});
+
 fn joined(c: char) -> bool {
-    matches!(c,'\u{3040}'..='\u{30ff}'|'\u{3400}'..='\u{9fff}'|'가'..='힣'|'\u{0e00}'..='\u{0e7f}')
+    haru_text::joined_script(c)
 }
 fn normalize(word: &str) -> String {
     word.replace('İ', "i")
@@ -173,10 +173,9 @@ fn raw(word: &str, start: usize, end: usize, tokens: &mut Vec<Token>) {
         } else if rest.starts_with('月') && tokens.len() > initial && !rest.starts_with("月曜") {
             Some("月")
         } else {
-            LEX.compact
-                .get(&c)
-                .and_then(|parts| parts.iter().find(|p| rest.starts_with(p.as_str())))
-                .map(String::as_str)
+            COMPACT
+                .find(aho_corasick::Input::new(rest).anchored(aho_corasick::Anchored::Yes))
+                .map(|m| &rest[..m.end()])
         };
         let Some(part) = part else {
             // East Asian titles can immediately follow a clock. Only separate

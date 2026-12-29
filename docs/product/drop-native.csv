@@ -1,0 +1,76 @@
+build,surface,sample,hz,stable_relative_ms,release_to_settled_ms,already_settled,under_frame
+before,"List, 250 tasks",0,120,90.832,90.832,false,false
+before,"List, 250 tasks",1,120,83.486,83.486,false,false
+before,"List, 250 tasks",2,120,103.645,103.645,false,false
+after,"List, 250 tasks",0,120,-101.22,0.0,true,true
+after,"List, 250 tasks",1,120,-104.301,0.0,true,true
+after,"List, 250 tasks",2,120,-94.54,0.0,true,true
+after,"List, 250 tasks",3,120,-105.202,0.0,true,true
+after,"List, 250 tasks",4,120,-93.091,0.0,true,true
+after,"List, 250 tasks",5,120,-100.955,0.0,true,true
+before,"List, 1,000 tasks",0,120,93.149,93.149,false,false
+before,"List, 1,000 tasks",1,120,85.497,85.497,false,false
+before,"List, 1,000 tasks",2,120,92.537,92.537,false,false
+after,"List, 1,000 tasks",0,120,-100.623,0.0,true,true
+after,"List, 1,000 tasks",1,120,-110.648,0.0,true,true
+after,"List, 1,000 tasks",2,120,-100.95,0.0,true,true
+after,"List, 1,000 tasks",3,120,-99.552,0.0,true,true
+after,"List, 1,000 tasks",4,120,-96.25,0.0,true,true
+after,"List, 1,000 tasks",5,120,-95.163,0.0,true,true
+before,Board,0,120,261.569,261.569,false,false
+before,Board,1,120,218.726,218.726,false,false
+before,Board,2,120,248.085,248.085,false,false
+after,Board,0,120,-308.785,0.0,true,true
+after,Board,1,120,-314.9,0.0,true,true
+after,Board,2,120,-301.502,0.0,true,true
+after,Board,3,120,-303.877,0.0,true,true
+after,Board,4,120,-310.942,0.0,true,true
+after,Board,5,120,-314.605,0.0,true,true
+before,Matrix,0,120,293.507,293.507,false,false
+before,Matrix,1,120,287.774,287.774,false,false
+before,Matrix,2,120,268.442,268.442,false,false
+after,Matrix,0,120,-87.219,0.0,true,true
+after,Matrix,1,120,-103.816,0.0,true,true
+after,Matrix,2,120,-100.986,0.0,true,true
+after,Matrix,3,120,-101.795,0.0,true,true
+after,Matrix,4,120,-106.395,0.0,true,true
+after,Matrix,5,120,-102.115,0.0,true,true
+before,Calendar week,0,120,52.013,52.013,false,false
+before,Calendar week,1,120,44.386,44.386,false,false
+before,Calendar week,2,120,36.212,36.212,false,false
+after,Calendar week,0,120,-200.467,0.0,true,true
+after,Calendar week,1,120,-189.776,0.0,true,true
+after,Calendar week,2,120,-215.071,0.0,true,true
+after,Calendar week,3,120,-220.055,0.0,true,true
+after,Calendar week,4,120,-213.737,0.0,true,true
+after,Calendar week,5,120,-207.304,0.0,true,true
+before,Timeline,0,120,62.951,62.951,false,false
+before,Timeline,1,120,69.224,69.224,false,false
+before,Timeline,2,120,71.852,71.852,false,false
+after,Timeline,0,120,-54.088,0.0,true,true
+after,Timeline,1,120,-41.504,0.0,true,true
+after,Timeline,2,120,-54.257,0.0,true,true
+after,Timeline,3,120,-52.835,0.0,true,true
+after,Timeline,4,120,-37.471,0.0,true,true
+after,Timeline,5,120,-49.165,0.0,true,true
+before,Notes canvas,0,120,4.388,4.388,false,true
+before,Notes canvas,1,120,5.603,5.603,false,true
+before,Notes canvas,2,120,2.503,2.503,false,true
+before,Notes canvas,3,120,-4.151,0.0,true,true
+before,Notes canvas,4,120,-9.081,0.0,true,true
+before,Notes canvas,5,120,2.026,2.026,false,true
+before,Notes canvas,6,120,-6.498,0.0,true,true
+before,Notes canvas,7,120,10.435,10.435,false,false
+before,Notes canvas,8,120,2.056,2.056,false,true
+after,Notes canvas,0,120,-7.958,0.0,true,true
+after,Notes canvas,1,120,2.182,2.182,false,true
+after,Notes canvas,2,120,1.931,1.931,false,true
+after,Notes canvas,3,120,0.405,0.405,false,true
+after,Notes canvas,4,120,1.327,1.327,false,true
+after,Notes canvas,5,120,0.531,0.531,false,true
+after,Notes canvas,6,120,2.324,2.324,false,true
+after,Notes canvas,7,120,-6.116,0.0,true,true
+after,Notes canvas,8,120,3.808,3.808,false,true
+after,Notes canvas,9,120,12.629,12.629,false,false
+after,Notes canvas,10,120,3.393,3.393,false,true
+after,Notes canvas,11,120,-0.907,0.0,true,true

@@ -133,8 +133,8 @@ impl Store {
 mod privacy {
     #[test]
     fn encrypt_existing_index() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         let path = dir.join("entities.sqlite");
         let p = path.to_str().unwrap();
         super::cache(p)
@@ -156,6 +156,5 @@ mod privacy {
             .starts_with(b"SQLite format 3"));
         assert!(!super::Store::register_index(p.to_string(), vec![8; 32]));
         drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

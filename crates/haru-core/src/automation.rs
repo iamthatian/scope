@@ -1,6 +1,6 @@
 //! The only entry point for external principals, including the signed app host.
 use crate::workspace::{dispatch, pure};
-use chrono::{DateTime, Days, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Days, Local, NaiveDate};
 use haru_api::{Access, Command, Grant};
 use haru_model::{field, organization, Domain, Result};
 use haru_storage::Store;
@@ -11,7 +11,7 @@ use uuid::Uuid;
 fn uuid() -> String {
     Uuid::new_v4().to_string().to_uppercase()
 }
-const EPOCH: i64 = 978307200;
+use haru_calendar::APPLE_EPOCH as EPOCH;
 fn day(s: &str) -> Result<NaiveDate> {
     let today = Local::now().date_naive();
     match s {
@@ -22,15 +22,8 @@ fn day(s: &str) -> Result<NaiveDate> {
     }
 }
 fn midnight(d: NaiveDate) -> Result<f64> {
-    for m in 0..1440 {
-        if let Some(t) = Local
-            .from_local_datetime(&d.and_hms_opt(m / 60, m % 60, 0).unwrap())
-            .earliest()
-        {
-            return Ok((t.timestamp() - EPOCH) as f64);
-        }
-    }
-    Err("No local midnight".into())
+    Ok(haru_calendar::wall_time(&Local, d.and_time(chrono::NaiveTime::MIN), haru_calendar::Gap::WithinDay)
+        .map_err(|_| "No local midnight")? as f64)
 }
 pub fn timestamp(s: &str) -> Result<f64> {
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
@@ -180,14 +173,14 @@ fn edit(store: &mut Store, g: &Grant, v: &Value, now: f64) -> Result<Value> {
     let mut row = if !creating {
         let r = get(store, g, field(v, "id")?)?;
         if r["revision"] != v["revision"] {
-            return Err("Item changed. Reload before editing.".into());
+            return Err(haru_model::Error::Conflict("Item changed. Reload before editing."));
         }
         if r["trashed"] == true {
             return Err("Restore the item first".into());
         }
         r
     } else if v["kind"].is_string() {
-        json!({"kind":v["kind"],"id":format!("group:{}",uuid()),"name":v["name"],"body":"","revision":0})
+        json!({"kind":v["kind"],"created":now,"id":format!("group:{}",uuid()),"name":v["name"],"body":"","revision":0})
     } else {
         let mut r = json!({"id":uuid(),"revision":0,"links":[],"trashed":false,"body":v["body"].as_str().unwrap_or("")});
         if let Some(c) = &g.collection {
@@ -257,7 +250,7 @@ fn edit(store: &mut Store, g: &Grant, v: &Value, now: f64) -> Result<Value> {
             None
         }
     };
-    if !creating && d == Domain::Tasks && !group && token.is_some() {
+    if d == Domain::Tasks && !group {
         row = store.get(field(&row, "id")?)?;
     }
     Ok(json!({"row":row,"name":token}))
@@ -269,6 +262,7 @@ pub fn execute(
     command: &Command,
     index: Option<&str>,
 ) -> Result<Value> {
+    let _span = tracing::debug_span!(target:"haru.operations","automation",action=command.action()).entered();
     if command.spec().platform() {
         return Err("Requires a signed Haru macOS app".into());
     }
@@ -280,7 +274,7 @@ pub fn execute(
         || grant.actor.len() > 96
         || grant.actor.chars().any(char::is_control)
     {
-        return Err("Operation not authorized".into());
+        return Err(haru_model::Error::Denied("Operation not authorized"));
     }
     let mut v = serde_json::to_value(command)?;
     v.as_object_mut().unwrap().retain(|_, x| !x.is_null());
@@ -290,13 +284,38 @@ pub fn execute(
     }
     let now = Local::now().timestamp_millis() as f64 / 1000. - EPOCH as f64;
     v["now"] = json!(now);
-    let result = store.automated(
+    let mut result = store.automated(
         &grant.actor,
         command.action(),
         grant.collection.clone(),
         grant.access >= Access::Destructive,
         |store| apply(store, grant, command, v, now),
     )?;
+    // Only decorate public task results, never stored documents or backup data.
+    if grant.domain == Domain::Tasks && matches!(command,
+        Command::Get(_) | Command::List(_) | Command::Search(_) | Command::Create(_)
+        | Command::Update(_) | Command::CaptureTask(_))
+    {
+        let mut prefixes = HashMap::new();
+        let mut decorate = |row: &mut Value| -> Result<()> {
+            let reference = &row["taskReference"];
+            if let (Some(namespace), Some(number)) =
+                (reference["namespace"].as_str(), reference["number"].as_i64())
+            {
+                let prefix = prefixes.entry(namespace.to_owned()).or_insert_with(|| {
+                    let project = store.get(namespace).ok()?;
+                    if project["identifiersDisabled"] == true { return None; }
+                    project["identifierPrefixes"][0].as_str().map(str::to_owned)
+                });
+                if let Some(prefix) = prefix {
+                    row["identifier"] = json!(format!("{prefix}-{number}"));
+                }
+            }
+            Ok(())
+        };
+        if let Some(row) = result.get_mut("row") { decorate(row)?; }
+        for row in result.get_mut("rows").and_then(Value::as_array_mut).into_iter().flatten() { decorate(row)?; }
+    }
     if command.required() > Access::Read {
         if let Some(path) = index {
             let _ = store.index(path, None);
@@ -306,6 +325,14 @@ pub fn execute(
 }
 
 fn apply(store: &mut Store, g: &Grant, command: &Command, mut v: Value, now: f64) -> Result<Value> {
+    if g.domain == Domain::Tasks {
+        if let Some(id) = v["id"].as_str() {
+            v["id"] = json!(store.resolve_task(id)?);
+        }
+        for target in v.get_mut("targets").and_then(Value::as_array_mut).into_iter().flatten() {
+            target["id"] = json!(store.resolve_task(field(target, "id")?)?);
+        }
+    }
     if g.collection.is_some() {
         if let Some(id) = v["id"].as_str() {
             get(store, g, id)?;
@@ -386,7 +413,7 @@ fn apply(store: &mut Store, g: &Grant, command: &Command, mut v: Value, now: f64
             );
         }
         Command::Generation(_) => return Ok(json!({"version":store.version()?})),
-        Command::Get(q) => return Ok(json!({"row":get(store,g,&q.id)?})),
+        Command::Get(_) => return Ok(json!({"row":get(store,g,field(&v,"id")?)?})),
         Command::Audit(q) => return store.audit(q.limit.unwrap_or(50)),
         Command::Search(_) | Command::Filter(_) => {
             let ids = if let Command::Search(q) = command {
@@ -415,12 +442,13 @@ fn apply(store: &mut Store, g: &Grant, command: &Command, mut v: Value, now: f64
             return Ok(json!({"rows":store.capture(&v)?}));
         }
         Command::Complete(q) => {
-            let row = get(store, g, &q.id)?;
+            let id = field(&v, "id")?;
+            let row = get(store, g, id)?;
             if !row["completed"].is_null() {
                 return Err("Already completed".into());
             }
-            let token=store.change_selection(&json!({"targets":[{"id":q.id,"revision":q.revision}],"now":now,"command":"toggle"}),true)?;
-            return Ok(json!({"name":token,"id":q.id}));
+            let token=store.change_selection(&json!({"targets":[{"id":id,"revision":q.revision}],"now":now,"command":"toggle"}),true)?;
+            return Ok(json!({"name":token,"id":id}));
         }
         Command::Backup(_) => {
             let mut archive = dispatch(store, command, &v)?;

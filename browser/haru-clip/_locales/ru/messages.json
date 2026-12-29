@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "Веб-клиппер Haru"
+  },
+  "description": {
+    "message": "Сохраняйте текст или статьи с источником в формате Markdown для Haru."
+  },
+  "title": {
+    "message": "Заголовок"
+  },
+  "text": {
+    "message": "Выделенный текст или статья"
+  },
+  "source": {
+    "message": "URL источника"
+  },
+  "task": {
+    "message": "Проверить в Haru Tasks"
+  },
+  "save": {
+    "message": "Сохранить Markdown"
+  },
+  "instructions": {
+    "message": "Импортируйте файл в Haru через Capture and export → Choose files."
+  },
+  "selectText": {
+    "message": "Выделите текст и снова откройте расширение."
+  },
+  "unavailable": {
+    "message": "Не удалось сохранить страницу. Попробуйте веб-статью."
+  },
+  "invalidURL": {
+    "message": "Введите URL HTTP или HTTPS без учётных данных."
+  },
+  "tooLarge": {
+    "message": "Выберите менее 32 МиБ текста."
+  },
+  "missingTitle": {
+    "message": "Введите заголовок."
+  },
+  "tooLong": {
+    "message": "Сократите выделение или сохраните в Markdown."
+  }
+}

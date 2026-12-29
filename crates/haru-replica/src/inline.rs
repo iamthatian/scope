@@ -3,16 +3,34 @@
 use haru_model::Result;
 use loro::{LoroText, TextDelta, ToJson};
 use std::collections::BTreeMap;
-pub const KEYS: [&str; 5] = [
+pub const KEYS: [&str; haru_model::rich::KINDS.len()] = [
     "haru.bold",
     "haru.italic",
     "haru.strike",
     "haru.code",
     "haru.url",
+    "haru.highlight",
+    "haru.underline",
+    "haru.heading",
+    "haru.quote",
+    "haru.fence",
+    "haru.math",
+    "haru.footnote",
+    "haru.term",
+    "haru.definition",
+    "haru.image",
+    "haru.wiki",
+    "haru.title",
+    "haru.headingAttrs",
+    "haru.rule",
+    "haru.tableHeader",
+    "haru.tableRow",
+    "haru.html",
+    "haru.payload",
 ];
-const TOKENS: [&str; 5] = ["**", "*", "~~", "`", "["];
+const TOKENS: [&str; 7] = ["**", "*", "~~", "`", "[", "==", "++"];
 #[derive(Default, PartialEq)]
-pub struct Runs([Vec<(usize, usize, String)>; 5]);
+pub struct Runs([Vec<(usize, usize, String)>; haru_model::rich::KINDS.len()]);
 impl Runs {
     fn push(&mut self, k: usize, start: usize, end: usize, value: String) {
         if let Some((_, prev, old)) = self.0[k].last_mut() {
@@ -45,7 +63,7 @@ impl Runs {
     }
     pub fn boundaries(&self) -> BTreeMap<usize, String> {
         let mut edges = BTreeMap::<usize, Vec<(bool, usize, usize, &str)>>::new();
-        for (k, runs) in self.0.iter().enumerate() {
+        for (k, runs) in self.0.iter().take(TOKENS.len()).enumerate() {
             for (a, b, v) in runs {
                 edges
                     .entry(*a)
@@ -75,7 +93,7 @@ impl Runs {
             .collect()
     }
     pub fn append(&mut self, source: &str, offset: usize, plain: &mut String) -> usize {
-        if !source.contains(['*', '~', '`', '[']) || source.contains('\\') {
+        if !source.contains(['*', '~', '`', '[', '=', '+']) || source.contains('\\') {
             plain.push_str(source);
             return source.chars().count();
         }
@@ -83,6 +101,7 @@ impl Runs {
         let mut local = Self::default();
         let mut n = 0;
         let mut rest = source;
+        let mut links = haru_model::markdown::links(source).peekable();
         let mut stack = Vec::<(usize, usize)>::new();
         while !rest.is_empty() {
             if let Some((k, t)) = TOKENS
@@ -92,17 +111,23 @@ impl Runs {
             {
                 let after = &rest[t.len()..];
                 if k == 4 {
-                    if let Some((label, tail)) = after.split_once("](") {
-                        if let Some((url, end)) = tail.split_once(')') {
+                    let at = source.len() - rest.len();
+                    while links.peek().is_some_and(|link| link.range.start < at) {
+                        links.next();
+                    }
+                    if let Some(link) = links.next_if(|link| link.range.start == at) {
+                        if let Some(label) =
+                            link.inline_prefix(source).and_then(|s| s.strip_prefix('['))
+                        {
                             if !label.is_empty()
                                 && !label.contains(['[', ']'])
-                                && haru_model::writing::link(url)
+                                && haru_model::writing::link(&link.target)
                             {
                                 out.push_str(label);
                                 let count = label.chars().count();
-                                local.push(k, n, n + count, url.to_owned());
+                                local.push(k, n, n + count, link.target);
                                 n += count;
-                                rest = end;
+                                rest = &source[link.range.end..];
                                 continue;
                             }
                         }
@@ -192,13 +217,64 @@ impl Runs {
                 let desired = after.peek().filter(|x| x.0 <= a).map(|x| &x.2);
                 if prior != desired {
                     if let Some(value) = desired {
-                        text.mark(a..b, key, value.as_str())?;
+                        text.mark(a..b, key, value.as_str())
+                            .map_err(haru_model::Error::replica)?;
                     } else {
-                        text.unmark(a..b, key)?;
+                        text.unmark(a..b, key).map_err(haru_model::Error::replica)?;
                     }
                 }
             }
         }
         Ok(())
+    }
+}
+
+impl Runs {
+    pub fn rich(text: &LoroText) -> Vec<haru_model::rich::Run> {
+        let mut offsets = vec![0usize];
+        for c in text.to_string().chars() {
+            offsets.push(offsets.last().unwrap() + c.len_utf16());
+        }
+        let mut result = Vec::new();
+        for (k, spans) in Self::read(text).0.into_iter().enumerate() {
+            for (a, b, value) in spans {
+                result.push(haru_model::rich::Run {
+                    kind: haru_model::rich::KINDS[k].into(),
+                    start: offsets[a],
+                    length: offsets[b] - offsets[a],
+                    value,
+                });
+            }
+        }
+        result.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.start.cmp(&b.start)));
+        result
+    }
+    pub fn rich_edit(text: &LoroText, row: &serde_json::Value) -> Result<()> {
+        let body = haru_model::field(row, "body")?;
+        let runs = haru_model::rich::runs(row)?;
+        let mut positions = vec![0usize];
+        for (i, c) in body.chars().enumerate() {
+            if c.len_utf16() == 2 {
+                positions.push(i)
+            }
+            positions.push(i + 1)
+        }
+        let mut desired = Self::default();
+        for run in runs {
+            let k = haru_model::rich::KINDS
+                .iter()
+                .position(|s| *s == run.kind)
+                .ok_or("Unknown style")?;
+            desired.push(
+                k,
+                positions[run.start],
+                positions[run.start + run.length],
+                run.value,
+            );
+        }
+        text.update(body, Default::default())
+            .map_err(|_| "Document update failed")?;
+        desired.write(text)?;
+        crate::body::rich_embeds(text, row, &positions)
     }
 }

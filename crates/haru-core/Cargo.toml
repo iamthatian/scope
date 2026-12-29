@@ -8,9 +8,12 @@ name = "durability"
 path = "../../tests/durability/atomic.rs"
 
 [dev-dependencies]
+tempfile.workspace = true
 rusqlite.workspace = true
 
 [dependencies]
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+haru-calendar = { path = "../haru-calendar" }
 haru-input = {path="../haru-input"}
 haru-api.workspace = true
 uuid.workspace = true

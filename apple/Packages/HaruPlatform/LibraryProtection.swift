@@ -271,11 +271,9 @@ struct LibraryProtection: Sendable {
     return try Self.open(Data(rest.dropFirst(32)), using: SymmetricKey(data: key), name: name)
   }
 }
-#if HARU_CIPHER_TEST
-private extension Data {
+extension Data {
   var hex: String { map { String(format: "%02x", $0) }.joined() }
 }
-#endif
 
 extension LibraryProtection {
   static let v3 = Data("HARU-SEALED-3".utf8)

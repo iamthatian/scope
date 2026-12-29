@@ -16,9 +16,20 @@ path = "src/main.rs"
 required-features = ["bindgen"]
 
 [dependencies]
+libc = "0.2"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+haru-text.workspace = true
+thiserror = "2"
+haru-model.workspace = true
 haru-api.workspace = true
 haru-core.workspace = true
 serde_json.workspace = true
 uniffi = "0.31.2"
 zeroize = "1"
 haru-crypto = { path = "../haru-crypto" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[build-dependencies]
+haru-api.workspace = true

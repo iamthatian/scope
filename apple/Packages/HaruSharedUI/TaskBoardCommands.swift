@@ -1,0 +1,222 @@
+#if TASKS && os(macOS)
+import AppKit
+
+@MainActor struct BoardAction {
+  let title: String
+  let symbol: String?
+  var enabled: Bool
+  let children: [BoardAction]
+  let run: () -> Void
+
+  init(_ title: String, _ symbol: String? = nil, enabled: Bool = true, children: [BoardAction] = [],
+    run: @escaping () -> Void = {}) {
+    self.title = title
+    self.symbol = symbol
+    self.enabled = enabled
+    self.children = children
+    self.run = run
+  }
+}
+
+@MainActor struct BoardCommands {
+  let w: TaskList
+  let row: Todo
+  var targets: [Todo]? = nil
+  private var rows: [Todo] { targets ?? [row] }
+  private typealias Action = BoardAction
+
+  private func stages() -> [BoardAction] {
+    let current = rows.count == 1 ? w.stage(row).id : nil
+    return w.availableStages(for: rows).map { stage in
+      Action(stage.name, current == stage.id ? "checkmark" : stage.symbol) {
+        if current != stage.id { w.change(rows, "stage", .stage(stage)) }
+      }
+    }
+  }
+
+  private func priorities() -> [BoardAction] {
+    ["High", "Medium", "Low", "None"].enumerated().map { i, name in
+      let value = 3 - i
+      return Action(name, (row.priority ?? 0) == value ? "checkmark" : nil) {
+        w.change(rows, "priority", value == 0 ? nil : .number(value))
+      }
+    }
+  }
+
+  private func tags() -> [BoardAction] {
+    w.catalog.groups(.tag).map { tag in
+      let applied = rows.allSatisfy { w.item($0.id)?.tagIDs?.contains(tag.id) == true }
+      return Action(w.catalog.label(tag.id), applied ? "checkmark" : "tag") {
+        w.organize(rows.compactMap { w.item($0.id) }, applied ? "untag" : "tag", name: tag.id)
+      }
+    }
+  }
+
+  func editor(_ key: TaskLinePriority) -> BoardPanel {
+    switch key {
+    case .status: return BoardPanel(actions: stages(), width: 220)
+    case .priority: return BoardPanel(actions: priorities(), width: 180)
+    case .planned, .due:
+      let planned = key == .planned
+      return BoardPanel(date: planned ? row.planned : row.date) { date in
+        w.change(rows, planned ? "schedule" : "deadline", date.map(TaskValue.date))
+      }
+    case .project:
+      let items = w.destinationOptions().map { option in
+        let id = option.id
+        return Action(option.title, id == (row.collectionID ?? "__inbox__") ? "checkmark" : option.systemImage,
+          enabled: option.isEnabled) {
+            if id != (row.collectionID ?? "__inbox__") { w.assign(row, to: id == "__inbox__" ? nil : id) }
+          }
+      }
+      return BoardPanel(actions: items, width: 260, search: "Search projects…")
+    case .labels:
+      let picker = BoardPanel(actions: tags(), width: 260, search: "Search labels…")
+      picker.reload = { tags() }
+      picker.create = { name in
+        if let tag = w.createTag(named: name), let current = w.item(row.id) {
+          w.organize([current], "tag", name: tag.id)
+        }
+      }
+      return picker
+    case .milestone:
+      let first = Action("No milestone", row.milestoneID == nil ? "checkmark" : nil) { w.change(rows, "milestone") }
+      let choices = (w.project(row)?.milestones ?? []).map { option in
+        Action(option.name, row.milestoneID == option.id ? "checkmark" : nil) {
+          w.change(rows, "milestone", .project(option.id))
+        }
+      }
+      return BoardPanel(actions: [first] + choices, width: 240)
+    case .estimate:
+      var choices = [10, 15, 25, 30, 45, 60, 90, 120].map { (n: Int) -> Action in
+        Action(n == 90 ? "1h 30m" : n >= 60 ? "\(n / 60)h" : "\(n) min", n == row.duration ? "checkmark" : nil) {
+          if var current = w.item(row.id) { current.duration = n; w.save(current) }
+        }
+      }
+      if row.duration != nil {
+        choices.append(Action("Clear estimate") {
+          if var current = w.item(row.id) { current.duration = nil; w.save(current) }
+        })
+      }
+      return BoardPanel(actions: choices, width: 160)
+    case .effort:
+      let scale = w.project(row)?.scale == "Fibonacci" ? [0, 1, 2, 3, 5, 8, 13] : [0, 1, 2, 3, 4, 5]
+      return BoardPanel(actions: scale.map { points in
+        Action(points == 0 ? "Clear effort" : "\(points) pt", points == (row.effort ?? 0) ? "checkmark" : nil) {
+          if var current = w.item(row.id) { current.effort = points == 0 ? nil : points; w.save(current) }
+        }
+      }, width: 180)
+    default: preconditionFailure("A read-only Board property cannot open an editor")
+    }
+  }
+
+  func menu(up: (() -> Void)?, down: (() -> Void)?, rename: (() -> Void)? = nil,
+            selection: BoardAction? = nil) -> [BoardAction] {
+    if row.trashed { return [Action("Restore", "arrow.uturn.backward") { w.trash(row) }] }
+    let single = rows.count == 1
+    let closed = row.completed != nil || row.canceled != nil
+    let calendar = Calendar.current
+    let tomorrow = calendar.date(byAdding: .day, value: 1, to: .now)
+    func tool(_ label: String, _ key: TaskTool, _ symbol: String? = nil) -> BoardAction {
+      Action(label, symbol) { w.present(key, rows) }
+    }
+    func dates(_ command: String) -> [BoardAction] {
+      var choices = [Action("Today", "sun.max") { w.change(rows, command, .date(.now)) }]
+      if let tomorrow { choices.append(Action("Tomorrow", "sunrise") { w.change(rows, command, .date(tomorrow)) }) }
+      if let next = calendar.date(byAdding: .day, value: 7, to: .now) {
+        choices.append(Action("Next week", "calendar") { w.change(rows, command, .date(next)) })
+      }
+      choices.append(tool("Choose date…", command == "schedule" ? .schedule : .deadline))
+      choices.append(Action(command == "schedule" ? "Clear date" : "Clear due date") { w.change(rows, command) })
+      return choices
+    }
+    var commands = [BoardAction]()
+    if single && row.recurrence != nil && !closed { commands.append(Action("Track as habit", "repeat.circle") { w.trackHabit(row) }) }
+    if single { commands.append(tool("Add connection…", .related, "link")) }
+    commands.append(Action("Status", "circle.dashed", children: stages()))
+    commands.append(Action("Priority", "flag", children: priorities()))
+    commands.append(Action("Schedule", "calendar", children: dates("schedule")))
+    commands.append(Action("Due date", "calendar.badge.exclamationmark", children: dates("deadline")))
+    commands.append(Action("Labels", "tag", children: tags() + [tool("Choose labels…", .tag)]))
+    let projects = [Action("Inbox") { w.change(rows, "project") }] + w.catalog.groups(.project).map { group in
+      Action(group.name) { w.change(rows, "project", .project(group.id)) }
+    }
+    commands.append(Action("Project", "folder", children: projects))
+    let notes = single ? w.linkedNotes(for: row) : []
+    var more = [tool("Add pull request…", .github, "arrow.triangle.merge")]
+    let create = Action(notes.isEmpty ? "Add document" : "New document in Notes", "doc.badge.plus") {
+      w.openNewDocumentInNotes(for: row)
+    }
+    let links = notes.map { note in
+      Action("Open note \(note.id.uuidString.prefix(8))", "arrow.up.right") { w.openNoteInNotes(note) }
+    }
+    more.append(notes.isEmpty ? create : Action("Document", "doc.text", children: [create] + links))
+    if let rename { more.append(Action("Rename…", "pencil", run: rename)) }
+    else { more.append(tool("Rename…", .rename, "pencil")) }
+    if single {
+      commands.append(Action("More properties", "ellipsis.circle", children: more))
+      commands.append(Action("Create related", "plus.square.on.square", children: [
+        tool("Issue…", .createRelated), tool("Sub-issue…", .child), tool("Parent issue…", .createParent),
+        tool("Blocked issue…", .createBlocked), tool("Blocking issue…", .createBlocking)]))
+    }
+    var mark = [tool("Sub-issue of…", .parent)]
+    if single { mark.insert(tool("Parent of…", .parentOf), at: 0) }
+    if single && row.parentID != nil { mark.append(Action("Remove parent") { w.change(rows, "parent") }) }
+    mark += [tool("Related to…", .related), tool("Blocked by…", .require)]
+    if single { mark += [tool("Blocking…", .blocks), tool("Duplicate of…", .merge)] }
+    commands.append(Action("Mark as", "flag.fill", children: mark))
+    var copy = [BoardAction]()
+    if single && w.catalog.identifier(for: row) != nil {
+      copy.append(Action("Copy identifier") { w.copyIdentifier(row) })
+      copy.append(Action("Copy identifier with title") { w.copyIdentifier(row, withTitle: true) })
+    }
+    copy += [Action("Copy link") { w.copyLinks(rows) }, Action("Copy title") { w.copyTitles(rows) },
+      Action("Copy as Markdown") { w.copyMarkdown(rows) }, Action("Copy ID") { w.copyIDs(rows) }]
+    commands.append(Action("Copy", "doc.on.doc", children: copy))
+    if single {
+      commands.append(Action("Convert to", "arrow.triangle.2.circlepath", children: [
+        tool("Project…", .promote), Action("Template…") { w.template(row.id.uuidString, revision: row.revision, saving: true) },
+        Action("Recurring task…") { w.repeatTask = row }]))
+    }
+    commands.append(Action("Make a copy…", "plus.square.on.square") {
+      if single { w.duplicate(row) } else { w.duplicateSelected(rows) }
+    })
+    if single {
+      var open = [Action("Open") { w.selected = row.id }, Action("Open in Split View") {
+        w.openInSplit { pane in pane.browse(group: row.collectionID ?? ""); pane.selected = row.id }
+      }, tool("Quick preview", .preview), tool("Connections", .graph), tool("Activity", .history)] + links
+      if let ref = GitHubReference(row.githubURL ?? "") {
+        open.append(Action("Open on GitHub", "globe") { NSWorkspace.shared.open(ref.url) })
+      }
+      commands.append(Action("Open", "arrow.up.right.square", children: open))
+    }
+    commands.append(Action(rows.allSatisfy(\.pinned) ? "Remove favorite" : "Favorite", "star") { w.togglePinned(rows) })
+    commands.append(Action(rows.allSatisfy(\.isSubscribed) ? "Unsubscribe" : "Subscribe", "bell") { w.toggleSubscribed(rows) })
+    var reminders = [Action("In 1 hour") { w.setReminder(rows, to: Date().addingTimeInterval(3600)) },
+      Action("In 3 hours") { w.setReminder(rows, to: Date().addingTimeInterval(10800)) }]
+    if let tomorrow, let morning = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow) {
+      reminders.append(Action("Tomorrow at 9:00 AM") { w.setReminder(rows, to: morning) })
+    }
+    if let monday = calendar.nextDate(after: .now, matching: DateComponents(hour: 9, minute: 0, second: 0, weekday: 2),
+      matchingPolicy: .nextTime) {
+      reminders.append(Action("Next week (Mon 9:00 AM)") { w.setReminder(rows, to: monday) })
+    }
+    reminders.append(tool("Choose date & time…", .reminder))
+    if rows.contains(where: { $0.reminder != nil }) {
+      reminders += [Action("Snooze 10 min") { w.change(rows, "snooze", .number(10)) },
+        Action("Snooze 1 hour") { w.change(rows, "snooze", .number(60)) },
+        Action("Clear reminder") { w.setReminder(rows, to: nil) }]
+    }
+    commands.append(Action("Remind me", "bell", children: reminders))
+    commands.append(Action(closed ? "Reopen" : "Complete", "checkmark.circle") {
+      if single { w.toggle(row) } else if closed { w.bulkReopen(rows) } else { w.bulkComplete(rows) }
+    })
+    if let selection { commands.append(selection) }
+    if let up { commands.append(Action("Move up", "arrow.up", run: up)) }
+    if let down { commands.append(Action("Move down", "arrow.down", run: down)) }
+    if row.canceled == nil { commands.append(Action("Cancel task", "xmark.circle") { w.change(rows, "cancel") }) }
+    commands.append(Action("Delete", "trash") { w.change(rows, "trash") })
+    return commands
+  }
+}
+#endif

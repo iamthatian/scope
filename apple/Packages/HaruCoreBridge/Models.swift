@@ -4,6 +4,24 @@ enum Kind: String, Codable, CaseIterable {
   case tasks = "Tasks"
   case notes = "Notes"
   case journal = "Journal"
+  func entityURL(_ id: UUID, canonical: Bool = false) -> URL {
+    // Kind and UUID guarantee a valid canonical URL. Test apps have isolated schemes.
+    var parts = URLComponents(string: haruEntityUrl(domain: rawValue, id: id.uuidString)!)!
+    if !canonical { parts.scheme = scheme }
+    return parts.url!
+  }
+
+  func entityID(_ url: URL, canonical: Bool = false) -> UUID? {
+    let base = "haru-" + rawValue.lowercased()
+    guard url.scheme == (canonical ? base : scheme),
+      var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+    else { return nil }
+    parts.scheme = base
+    guard let target = parts.string, let id = haruEntityId(domain: rawValue, target: target)
+    else { return nil }
+    return UUID(uuidString: id)
+  }
+
   var singular: String {
     switch self {
     case .tasks: "task"
@@ -35,22 +53,63 @@ struct EntityLink: Codable, Equatable, Identifiable {
   var relation: Relation = .derivedFrom
 }
 
+enum AttachmentKind: String, Codable, Equatable, Sendable {
+  case image, pdf, audio, video, file, sealed
+}
+
+struct AttachmentRecord: Codable, Equatable, Identifiable, Sendable {
+  var id: String
+  var key: String
+  var name: String
+  var kind: AttachmentKind
+  var uti: String?
+  var bytes: Int?
+  var width: Int?
+  var height: Int?
+  var displayFraction: Double?
+  var duration: Double?
+  var created: Date?
+  var transcript: String?
+}
+
+struct DocumentEmbed: Codable, Equatable, Sendable {
+  var offset: Int
+  var id: String
+}
+
 protocol Entity: Codable, Identifiable, Equatable where ID == UUID {
   var links: [EntityLink] { get set }
   static var domain: Kind { get }
   var name: String { get }
   var body: String { get set }
+  var richVersion: Int? { get set }
+  var richRuns: [RichRun]? { get set }
+  var attachments: [String: AttachmentRecord]? { get set }
+  var embeds: [DocumentEmbed]? { get set }
   var revision: Int { get set }
   var modified: Date { get set }
   mutating func clearLegacyGroup()
   var collectionID: String? { get set }
   var tagIDs: [String]? { get set }
   var trashed: Bool { get set }
+  var deletedAt: Date? { get set }
+  var trashedWith: String? { get set }
 }
 extension Entity {
-  var referenceText: String { Self.domain.scheme + "://" + Self.domain.singular + "/" + id.uuidString }
+  var referenceText: String { Self.domain.entityURL(id).absoluteString }
   mutating func clearLegacyGroup() {}
   var ref: EntityRef { EntityRef(domain: Self.domain, id: id) }
+  var orderedAttachments: [AttachmentRecord] {
+    (attachments ?? [:]).values.sorted {
+      ($0.created ?? .distantPast, $0.id) < ($1.created ?? .distantPast, $1.id)
+    }
+  }
+  var embeddedAttachmentIDs: Set<String> {
+    Set((embeds ?? []).map(\.id)).union((self as? Todo)?.comments?.flatMap { $0.attachmentIDs ?? [] } ?? [])
+  }
+  var hasAnyAttachments: Bool {
+    !(attachments ?? [:]).isEmpty || body.contains("](haru-file:")
+  }
 }
 protocol Pinnable: Entity { var pinned: Bool { get set } }
 protocol Written: Entity {}
@@ -60,11 +119,22 @@ struct PlaceAlert: Codable, Equatable {
   var radius: Int
   var leaving: Bool
 }
+struct TaskReference: Codable, Equatable, Hashable {
+  let namespace: String
+  let number: Int
+}
+
 struct Todo: Pinnable {
+  var habitOwner: String?
+  var taskReference: TaskReference?
   static let domain = Kind.tasks
   var id = UUID()
   var title: String
   var body = ""
+  var richVersion: Int?
+  var richRuns: [RichRun]?
+  var attachments: [String: AttachmentRecord]?
+  var embeds: [DocumentEmbed]?
   mutating func clearLegacyGroup() { project = "" }
   var project = ""
   var date: Date?  // Existing on-disk key for deadline
@@ -76,6 +146,8 @@ struct Todo: Pinnable {
   var recurrence: RepeatRule?
   var history: [Occurrence]?
   var focusStart: Date?
+  var focusPausedAt: Date?
+  var countdownMinutes: Int?
   var pomodoro: Int?
   var sessions: [WorkSession]?
   var reminder, canceled: Date?
@@ -84,25 +156,31 @@ struct Todo: Pinnable {
   var placeAlert: PlaceAlert?
   var dependencies: [String]?
   var waiting, someday: Bool?
-  var todayRank: Int?
-  var section, status: String?
+  var todayRank, listRank: Int?
+  var section, status, previousActiveStatus: String?
   var effort, position, boardRank: Int?
   var milestone: Bool?
   var milestoneID, duplicateOf, githubURL: String?
   var githubWatch: Bool?
   var githubState: String?
   var activity: [TaskEvent]?
+  var comments: [TaskComment]?
+  var subscribed: Bool?
   var created: Date? = Date()
   var autoFinish: Bool?
+  var rollupAt: Date?
   var completed: Date?
   var pinned = false
   var trashed = false
+  var deletedAt: Date?
+  var trashedWith: String?
   var modified = Date()
   var revision = 0
   var collectionID: String?
   var tagIDs: [String]?
   var links: [EntityLink] = []
   var name: String { title.isEmpty ? "Untitled task" : title }
+  var isSubscribed: Bool { subscribed != false }
 }
 struct BoardCard: Codable, Equatable, Sendable {
   var text: String
@@ -121,6 +199,10 @@ struct Note: Pinnable, Written {
   var id = UUID()
   var title = ""
   var body = ""
+  var richVersion: Int?
+  var richRuns: [RichRun]?
+  var attachments: [String: AttachmentRecord]?
+  var embeds: [DocumentEmbed]?
   mutating func clearLegacyGroup() { folder = "" }
   var folder = ""
   var aliases: [String]?
@@ -129,19 +211,22 @@ struct Note: Pinnable, Written {
   var archived: Bool?
   var pinned = false
   var trashed = false
+  var deletedAt: Date?
+  var trashedWith: String?
   var modified = Date()
   var revision = 0
   var collectionID: String?
   var tagIDs: [String]?
   var links: [EntityLink] = []
   private var firstLine: Substring {
-    body.drop(while: { $0.isWhitespace }).prefix(title.isEmpty ? 80 : title.count + 1)
+    body.drop(while: { $0.isWhitespace || $0 == "\u{fffc}" })
+      .prefix(title.isEmpty ? 80 : title.count + 1)
       .prefix(while: { !$0.isNewline })
   }
   var name: String {
     if !title.isEmpty { return title }
-    let line = firstLine
-    return line.isEmpty ? "Untitled note" : String(line)
+    let line = firstLine.replacingOccurrences(of: "\u{fffc}", with: "").trimmingCharacters(in: .whitespaces)
+    return line.isEmpty ? "Untitled note" : line
   }
 
   func listPreview(matching query: String) -> String? {
@@ -152,28 +237,131 @@ struct Note: Pinnable, Written {
     } else {
       rest = body[...]
     }
-    let content = rest.drop(while: { $0.isWhitespace })
+    let content = rest.drop(while: { $0.isWhitespace || $0 == "\u{fffc}" })
     guard !content.isEmpty else { return nil }
-    if query.isEmpty { return String(content.prefix(180)) }
-    return String(String(content).passage(matching: query).prefix(180))
+    if query.isEmpty {
+      // Keep subsequent paragraphs and their Markdown out of a two-line list preview.
+      let lineText = String(content.prefix(180).prefix(while: { !$0.isNewline }))
+        .replacingOccurrences(of: "\u{fffc}", with: "")
+        .trimmingCharacters(in: .whitespaces)
+      return lineText.isEmpty ? nil : lineText
+    }
+    return String(String(content).replacingOccurrences(of: "\u{fffc}", with: "").passage(matching: query).prefix(180))
   }
 }
+struct MoodObservation: Codable, Equatable, Identifiable, Sendable {
+  var id: String = UUID().uuidString
+  var mood: String
+  var recordedAt: Date = Date()
+}
+
+struct PlaceEntry: Codable, Equatable, Identifiable, Sendable {
+  var id: String = UUID().uuidString
+  var name: String
+  var address: String?
+  var latitude: Double?
+  var longitude: Double?
+  var recordedAt: Date?
+  var providerName: String?
+  var providerURL: String?
+
+  var hasCoordinate: Bool {
+    guard let lat = latitude, let lon = longitude else { return false }
+    return (-90.0...90.0).contains(lat) && (-180.0...180.0).contains(lon)
+  }
+}
+
 struct Entry: Written {
   static let domain = Kind.journal
   var id = UUID()
   var date: Date
+  var title: String?
   var favorite: Bool?
-  var mood,place:String?
-  var activities:[String]?
+  var mood, place: String?
+  var moods: [MoodObservation]?
+  var places: [PlaceEntry]?
+  var activities: [String]?
   var tracking: String?
   var body = ""
+  var richVersion: Int?
+  var richRuns: [RichRun]?
+  var attachments: [String: AttachmentRecord]?
+  var embeds: [DocumentEmbed]?
   var trashed = false
+  var deletedAt: Date?
+  var trashedWith: String?
   var modified = Date()
   var revision = 0
   var collectionID: String?
   var tagIDs: [String]?
   var links: [EntityLink] = []
-  var name: String { date.formatted(date: .long, time: .omitted) }
+
+  var trimmedTitle: String {
+    (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  var hasCustomTitle: Bool { !trimmedTitle.isEmpty }
+
+  var name: String {
+    hasCustomTitle ? trimmedTitle : date.formatted(date: .long, time: .omitted)
+  }
+
+  var resolvedMoods: [MoodObservation] {
+    if let moods, !moods.isEmpty { return moods }
+    if let mood = mood?.trimmingCharacters(in: .whitespacesAndNewlines), !mood.isEmpty {
+      return [MoodObservation(id: "legacy-\(id.uuidString)", mood: mood, recordedAt: date)]
+    }
+    return []
+  }
+
+  var resolvedPlaces: [PlaceEntry] {
+    if let places, !places.isEmpty { return places }
+    guard let raw = place?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return []
+    }
+    let parts = raw.components(separatedBy: " @ ")
+    let label = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? raw
+    var lat: Double?
+    var lon: Double?
+    if parts.count >= 2, let coordPart = parts.last {
+      let nums = coordPart.split(separator: ",")
+      if nums.count == 2,
+        let parsedLat = Double(nums[0].trimmingCharacters(in: .whitespaces)),
+        let parsedLon = Double(nums[1].trimmingCharacters(in: .whitespaces)),
+        (-90.0...90.0).contains(parsedLat), (-180.0...180.0).contains(parsedLon)
+      {
+        lat = parsedLat
+        lon = parsedLon
+      }
+    }
+    return [
+      PlaceEntry(
+        id: "legacy-\(id.uuidString)",
+        name: label.isEmpty ? "Pinned place" : label,
+        latitude: lat,
+        longitude: lon,
+        recordedAt: date)
+    ]
+  }
+
+  var primaryPlaceLabel: String? {
+    resolvedPlaces.first?.name
+  }
+
+  /// Preview text stripped of raw file attachment links and object replacement characters.
+  func cleanPreview(matching query: String = "") -> String {
+    var text = body
+    if text.contains("](haru-file:") {
+      text = text.replacingOccurrences(
+        of: #"\!?\[[^\]]*\]\(haru-file:[^)]+\)"#, with: "", options: .regularExpression)
+    }
+    if text.contains("\u{fffc}") {
+      text = text.replacingOccurrences(of: "\u{fffc}", with: "")
+    }
+    let stripped = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !stripped.isEmpty else { return "" }
+    return query.isEmpty ? stripped : stripped.passage(matching: query)
+  }
 }
 
 struct TaskPreview: Decodable, Identifiable, Equatable {
@@ -186,13 +374,12 @@ struct TaskPreview: Decodable, Identifiable, Equatable {
 }
 
 enum GroupKind: String, Codable, CaseIterable, Identifiable {
-  case project, area, folder, journal, tag, template, search
+  case project, area, folder, journal, tag, template, search, habit, habitDay
   var id: Self { self }
-  var label: String { rawValue.capitalized }
+  var label: String { self == .project ? "List" : rawValue.capitalized }
   var parentKind: Self? {
     switch self {
-    case .project: .area
-    case .folder, .tag: self
+    case .project, .folder, .tag: self
     default: nil
     }
   }
@@ -205,10 +392,31 @@ extension Kind {
     case .journal: .journal
     }
   }
+  var tagSingular: String { self == .tasks ? "label" : "tag" }
+  var tagPlural: String { self == .tasks ? "labels" : "tags" }
+  var tagTitle: String { self == .tasks ? "Label" : "Tag" }
+  var tagPluralTitle: String { self == .tasks ? "Labels" : "Tags" }
+  func groupLabel(_ group: GroupKind) -> String {
+    group == .tag ? tagTitle : group.label
+  }
+  func groupPluralLabel(_ group: GroupKind) -> String {
+    group == .tag ? tagPluralTitle : group.label + "s"
+  }
+  func groupingDisplayName(_ mode: String) -> String {
+    self == .tasks && mode == "Tag" ? "Label" : mode
+  }
 }
 struct TaskEvent: Codable, Equatable {
   var key, from, to: String
   var at: Date
+}
+struct TaskComment: Codable, Equatable, Identifiable {
+  var runs: [RichRun]?
+  var attachmentIDs: [String]?
+  var embeds: [DocumentEmbed]?
+  var id: String = UUID().uuidString
+  var body: String
+  var at: Date = Date()
 }
 struct TaskRule: Codable, Equatable, Identifiable {
   var id = UUID()
@@ -229,6 +437,19 @@ extension TaskRule{
     default:return true
     }
   }
+  func semanticallyEquals(_ other: TaskRule) -> Bool {
+    guard field == other.field, op == other.op, value == other.value, exclude == other.exclude else {
+      return false
+    }
+    switch (children, other.children) {
+    case (nil, nil):
+      return true
+    case let (lhs?, rhs?):
+      return lhs.count == rhs.count && zip(lhs, rhs).allSatisfy { $0.semanticallyEquals($1) }
+    default:
+      return false
+    }
+  }
 }
 struct Stage: Codable, Equatable, Identifiable {
   var id = UUID().uuidString
@@ -237,10 +458,13 @@ struct Stage: Codable, Equatable, Identifiable {
   var hidden = false
   static let standard = [
     Stage(id:"backlog", name:"Backlog",category:"backlog",color:"gray"),
-    Stage(id:"ready", name:"Ready",category:"ready",color:"blue"),
+    Stage(id:"ready", name:"Todo",category:"ready",color:"blue"),
+    Stage(id:"prepared", name:"Ready",category:"ready",color:"cyan"),
     Stage(id:"started", name:"In progress",category:"started",color:"orange"),
+    Stage(id:"review", name:"In review",category:"started",color:"purple"),
     Stage(id:"done", name:"Done",category:"done"),
-    Stage(id:"canceled", name:"Canceled",category:"canceled",color:"gray",hidden:true)
+    Stage(id:"canceled", name:"Canceled",category:"canceled",color:"gray"),
+    Stage(id:"duplicate", name:"Duplicate",category:"canceled",color:"gray")
   ]
 }
 struct Milestone: Codable, Equatable, Identifiable {
@@ -274,10 +498,10 @@ struct ProjectPlan: Codable, Equatable {
   var rules: [StageRule]?
   var automations: [ProjectRule]?
   var summary = ""
-  var status = "Active"
-  var health = "On track"
+  var status: String?
+  var health: String?
   var start, target: Date?
-  var priority = 0
+  var priority: Int?
   var labels = ""
   var stages = Stage.standard
   var milestones = [Milestone]()
@@ -310,35 +534,344 @@ struct SearchFilter: Codable, Equatable {
     collection != nil || start != nil || end != nil || filesOnly || titleOnly || starred
       || descendants == true
   }
+  var hasCriteria: Bool {
+    !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || tag != nil || advanced
+      || rule != nil
+  }
+  /// Returns only the filtering predicates, stripping display/layout/navigation metadata.
+  var criteriaOnly: SearchFilter {
+    SearchFilter(
+      text: text,
+      tag: tag,
+      collection: collection,
+      start: start,
+      end: end,
+      filesOnly: filesOnly,
+      titleOnly: titleOnly,
+      starred: starred,
+      descendants: descendants,
+      rule: rule
+    )
+  }
+  func semanticallyMatchesCriteria(_ other: SearchFilter) -> Bool {
+    let a = criteriaOnly
+    let b = other.criteriaOnly
+    guard a.text == b.text, a.tag == b.tag, a.collection == b.collection,
+      a.start == b.start, a.end == b.end, a.filesOnly == b.filesOnly,
+      a.titleOnly == b.titleOnly, a.starred == b.starred, a.descendants == b.descendants
+    else { return false }
+    switch (a.rule, b.rule) {
+    case (nil, nil): return true
+    case let (lhs?, rhs?): return lhs.semanticallyEquals(rhs)
+    default: return false
+    }
+  }
 }
+struct TaskViewPresentation: Codable, Equatable {
+  var sort: String?
+  var grouping: String?
+  var boardGrouping: String?
+  var boardLanes: String?
+  var boardDetails: Bool?  // Legacy combined display preference.
+  var listProperties: Set<String>?
+  var boardProperties: Set<String>?
+  var boardHidden: Bool?
+  var hiddenBoardColumns: [String: Set<String>]?
+  var timelineGroup: String?
+  var timelineDeadlines: Bool?
+  var timelineColors: Bool?
+  var timelineWeekends: Bool?
+  var timelineCompleted: Bool?
+  var timelineScale: Double?
+  var layout: String = "List"
+  var includeSublists: Bool = true
+  var showHabits: Bool?
+  var habitsCollapsed: Bool?
+  var showCompleted: Bool = false
+  var nestSubtasks: Bool?
+}
+
+// Day keys are local Gregorian dates, never elapsed multiples of 24 hours.
+struct HabitGoal: Codable, Equatable {
+  enum Schedule: String, Codable { case daily, weekdays, weekly }
+  enum Unit: String, Codable { case count, minutes }
+  var from = dayKey(.now)
+  var schedule = Schedule.daily
+  var weekdays: [Int] = []
+  var target = 1
+  var unit = Unit.count
+  var firstWeekday = Calendar.current.firstWeekday
+
+  static func dayKey(_ date: Date, zone: TimeZone = .current) -> String {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = zone
+    let parts = calendar.dateComponents([.year, .month, .day], from: date)
+    return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
+  }
+}
+
+struct HabitStep: Codable, Identifiable, Equatable {
+  var id = UUID()
+  var title: String
+}
+
+struct HabitDefinition: Codable, Equatable {
+  var steps: [HabitStep]?
+  var goals: [HabitGoal]
+  var details = ""
+  var paused = false
+  var listID: String?
+  var detailRuns: [RichRun]?
+  var endDay: String?
+  var plannedMinute: Int?
+  var reminderMinute: Int?
+  var duration: Int?
+  var labels: [String]?
+  var connections: [UUID]?
+  var plans: [String: Int]?
+  var skippedDays: [String]?
+  var sourceTask: UUID?
+  var stopped: Bool?
+
+  func goal(on day: String) -> HabitGoal? { goals.last { $0.from <= day } }
+}
+
+struct HabitCheckIn: Codable, Equatable {
+  let habitID: String
+  let day: String
+  var amount: Int
+  var zone = TimeZone.current.identifier
+  var recorded = Date()
+  var focusSessions: [String: Int]?
+  var completedSteps: [UUID]?
+}
+
 struct CollectionRecord: Codable, Identifiable, Equatable {
+  var habit: HabitDefinition?
+  var checkIn: HabitCheckIn?
+  // Current prefix first, followed by retired prefixes reserved for lookup.
+  var identifierPrefixes: [String]?
+  var retiredTaskNumbers: [Int]?
+  var identifiersDisabled, showIdentifiers: Bool?
   var id = "group:" + UUID().uuidString
   var kind: GroupKind
+  var created: Date? = Date()
   var removed: Bool?
+  var trashed: Bool?
+  var archived: Bool?
+  var archivedWith: String?
+  var deletedAt: Date?
+  var trashedWith: String?
   var sequential: Bool?
   var recurrence: RepeatRule?
   var filter: SearchFilter?
+  // Legacy task searches without a scope belong to All tasks.
+  var viewScope: String?
+  var viewPresentation: TaskViewPresentation?
+  var viewPosition: Double?
+  var attachments: [String: AttachmentRecord]?
+  var summaryEmbeds: [DocumentEmbed]?
+  var summaryRuns: [RichRun]?
   var planning: ProjectPlan?
   var blueprint: String?
   var projectTemplate: Bool?
   var exclusiveChildren, retired: Bool?
   var mergedInto: String?
+  var color: String?
+  var icon: String?
+  var position: Int?
   var name: String
   var parentID: String?
   var revision = 0
   var body = ""
 }
+struct ListTreeNode: Codable, Equatable {
+  var id: String
+  var parentID: String?
+  var depth: Int
+  var position: Int?
+  var children: [String]
+  var ancestors: [String]
+  var descendantIDs: [String]
+  var subtreeHeight: Int
+}
+struct ListTreeSnapshot: Codable, Equatable {
+  var maxDepth: Int = 4
+  var roots: [String] = []
+  var nodes: [String: ListTreeNode] = [:]
+}
 struct Catalog: Codable {
+  static let maxListDepth = 4
   var records: [CollectionRecord] = []
   var paths: [String: String] = [:]
+  var listTree: ListTreeSnapshot?
   func label(_ id: String?) -> String {
     guard let id else { return "" }
     return paths[id] ?? "Unavailable"
   }
   func groups(_ kind: GroupKind, includeArchived: Bool = false) -> [CollectionRecord] {
-    records.filter { $0.kind == kind && $0.removed != true && $0.blueprint == nil && $0.mergedInto == nil && (includeArchived || $0.retired != true) }.sorted {
+    records.filter {
+      $0.kind == kind && $0.removed != true && $0.trashed != true && $0.blueprint == nil
+        && $0.mergedInto == nil
+        && (includeArchived || ($0.retired != true && $0.archived != true))
+    }.sorted {
       label($0.id).localizedStandardCompare(label($1.id)) == .orderedAscending
     }
+  }
+  func archivedLists() -> [CollectionRecord] {
+    records.filter {
+      $0.kind == .project && $0.archived == true && $0.trashed != true && $0.removed != true
+        && $0.archivedWith == nil
+    }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+  }
+  func archivedListIDs() -> Set<String> {
+    Set(
+      records.filter {
+        $0.kind == .project && $0.archived == true && $0.trashed != true && $0.removed != true
+      }.map(\.id))
+  }
+  // Resolve the ordered tree against one active-record index per outline.
+  var activeProjects: [String: CollectionRecord] {
+    Dictionary(uniqueKeysWithValues: groups(.project).map { ($0.id, $0) })
+  }
+  func listChildren(of parentID: String?, using index: [String: CollectionRecord]? = nil) -> [CollectionRecord] {
+    let active = index ?? activeProjects
+    if let tree = listTree {
+      let ids = parentID.flatMap { tree.nodes[$0]?.children } ?? (parentID == nil ? tree.roots : [])
+      let resolved = ids.compactMap { active[$0] }
+      if !resolved.isEmpty || (parentID == nil ? tree.roots.isEmpty : tree.nodes[parentID!] != nil) {
+        return resolved
+      }
+    }
+    return active.values.filter { record in
+      if let parentID { return record.parentID == parentID }
+      guard let parent = record.parentID else { return true }
+      return active[parent] == nil
+    }.sorted { a, b in
+      let pa = a.position ?? Int.max
+      let pb = b.position ?? Int.max
+      if pa != pb { return pa < pb }
+      let cmp = a.name.localizedStandardCompare(b.name)
+      if cmp != .orderedSame { return cmp == .orderedAscending }
+      return a.id < b.id
+    }
+  }
+  func listDepth(of id: String) -> Int {
+    if let d = listTree?.nodes[id]?.depth { return d }
+    let active = Dictionary(uniqueKeysWithValues: groups(.project).map { ($0.id, $0) })
+    var depth = 0
+    var seen = Set<String>()
+    var cur: String? = id
+    while let at = cur, active[at] != nil, seen.insert(at).inserted {
+      depth += 1
+      cur = active[at]?.parentID
+    }
+    return min(depth, Self.maxListDepth)
+  }
+  func listSubtreeHeight(of id: String) -> Int {
+    if let h = listTree?.nodes[id]?.subtreeHeight { return h }
+    let kids = listChildren(of: id)
+    if kids.isEmpty { return 1 }
+    return 1 + (kids.map { listSubtreeHeight(of: $0.id) }.max() ?? 0)
+  }
+  func listAncestors(of id: String) -> [CollectionRecord] {
+    let active = Dictionary(uniqueKeysWithValues: groups(.project).map { ($0.id, $0) })
+    if let ids = listTree?.nodes[id]?.ancestors {
+      return ids.compactMap { active[$0] }
+    }
+    var out = [CollectionRecord]()
+    var seen = Set([id])
+    var cur = active[id]?.parentID
+    while let pid = cur, let node = active[pid], seen.insert(pid).inserted {
+      out.append(node)
+      cur = node.parentID
+    }
+    return out.reversed()
+  }
+  func listDescendantIDs(of id: String) -> [String] {
+    if let ids = listTree?.nodes[id]?.descendantIDs { return ids }
+    var out = [String]()
+    func walk(_ parent: String) {
+      for child in listChildren(of: parent) {
+        out.append(child.id)
+        walk(child.id)
+      }
+    }
+    walk(id)
+    return out
+  }
+  func listSubtreeIDs(of id: String) -> Set<String> {
+    var set = Set([id])
+    set.formUnion(listDescendantIDs(of: id))
+    return set
+  }
+  func canCreateChildList(under parentID: String?) -> Bool {
+    guard let parentID else { return true }
+    let limit = listTree?.maxDepth ?? Self.maxListDepth
+    let depth = listDepth(of: parentID)
+    return depth > 0 && depth < limit
+  }
+  func canMoveList(_ id: String, to parentID: String?) -> Bool {
+    guard activeGroup(id) != nil else { return false }
+    guard let parentID else { return true }
+    if parentID == id { return false }
+    guard activeGroup(parentID) != nil else { return false }
+    if listSubtreeIDs(of: id).contains(parentID) { return false }
+    let limit = listTree?.maxDepth ?? Self.maxListDepth
+    return listDepth(of: parentID) + listSubtreeHeight(of: id) <= limit
+  }
+  func trashedGroups(_ kind: GroupKind) -> [CollectionRecord] {
+    records.filter {
+      $0.kind == kind && $0.trashed == true && $0.removed != true && $0.trashedWith == nil
+    }.sorted {
+      ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast)
+    }
+  }
+  func activeGroup(_ id: String?) -> CollectionRecord? {
+    guard let id, !id.isEmpty else { return nil }
+    return records.first {
+      $0.id == id && $0.trashed != true && $0.removed != true && $0.archived != true
+    }
+  }
+  func taskIdentifiers(for task: Todo) -> [String] {
+    guard let reference = task.taskReference,
+      let prefixes = anyGroup(reference.namespace)?.identifierPrefixes else { return [] }
+    return prefixes.map { "\($0)-\(reference.number)" }
+  }
+
+  func identifier(for task: Todo, inList: Bool = false) -> String? {
+    guard let reference = task.taskReference, let project = anyGroup(reference.namespace),
+      project.identifiersDisabled != true, let prefix = project.identifierPrefixes?.first,
+      !inList || project.showIdentifiers == true
+    else { return nil }
+    return "\(prefix)-\(reference.number)"
+  }
+
+  func anyGroup(_ id: String?) -> CollectionRecord? {
+    guard let id, !id.isEmpty else { return nil }
+    return records.first { $0.id == id }
+  }
+  func children(of parentID: String?, kind: GroupKind, includeArchived: Bool = false)
+    -> [CollectionRecord]
+  {
+    let all = groups(kind, includeArchived: includeArchived)
+    let activeIDs = Set(all.map(\.id))
+    return all.filter { record in
+      if let parentID { return record.parentID == parentID }
+      guard let parent = record.parentID else { return true }
+      return !activeIDs.contains(parent)
+    }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+  }
+  func descendants(of id: String, kind: GroupKind) -> Set<String> {
+    let all = groups(kind, includeArchived: true)
+    var seen = Set<String>()
+    var stack = [id]
+    while let current = stack.popLast() {
+      for child in all where child.parentID == current && seen.insert(child.id).inserted {
+        stack.append(child.id)
+      }
+    }
+    return seen
   }
 }
 struct LibraryArchive<T: Entity>: Codable {
@@ -351,9 +884,11 @@ struct LibraryArchive<T: Entity>: Codable {
 
 extension String {
   func passage(matching query: String) -> String {
-    guard let hit = Writing.occurrence(query, in: self), let match = Range(hit, in: self) else {
-      return self
-    }
+    guard let hit = Writing.occurrence(query, in: self) else { return self }
+    return passage(around: hit)
+  }
+  func passage(around hit: NSRange) -> String {
+    guard let match = Range(hit, in: self) else { return self }
     let start = index(match.lowerBound, offsetBy: -32, limitedBy: startIndex) ?? startIndex
     return (start == startIndex ? "" : "…")
       + self[start...].prefix(180).replacingOccurrences(of: "\n", with: " ")
@@ -393,3 +928,307 @@ struct NoteRelations: Decodable {
 }
 
 struct WorkSession: Codable, Equatable { let start, end: Date }
+
+struct RichRun: Codable, Equatable, Sendable {
+  var kind: String
+  var start: Int
+  var length: Int
+  var value: String
+  var range: NSRange { NSRange(location: start, length: length) }
+  var key: NSAttributedString.Key { Self.key(kind) }
+  static func key(_ kind: String) -> NSAttributedString.Key { .init("HaruRich." + kind) }
+}
+
+struct RichDocument: Equatable {
+  var body: String
+  var runs: [RichRun]
+  var embeds: [DocumentEmbed]
+
+  init(body: String, runs: [RichRun]?, embeds: [DocumentEmbed], renderObjects: Bool = true) {
+    self.body = body
+    self.embeds = embeds
+    self.runs = runs ?? []
+    defer { if renderObjects { collapseObjects() } }
+    guard runs == nil, !body.isEmpty else { return }
+    struct Imported: Decodable {
+      let body: String
+      let richRuns: [RichRun]
+      let offsets: [Int]
+    }
+    let json = haruImportRich(body: body, offsets: embeds.map { UInt64(clamping: $0.offset) })
+    guard let doc = try? JSONDecoder().decode(Imported.self, from: Data(json.utf8)),
+      doc.offsets.count == embeds.count else { return }
+    self.body = doc.body
+    self.runs = doc.richRuns
+    for i in embeds.indices { self.embeds[i].offset = doc.offsets[i] }
+  }
+
+  // Use normal fence runs so older clients and Markdown export keep the source.
+  static func rendersFence(_ value: String) -> Bool {
+    ["mermaid", "math", "mathjax", "latex", "tex"].contains(value.lowercased())
+  }
+
+  // Browsers often offer HTML that wraps Markdown examples in a generic code block.
+  static func prefersRendererSource(_ text: String) -> Bool {
+    isMermaid(text) || text.range(
+      of: #"(?im)^\s*(?:(?:```|~~~)\s*(?:mermaid|mathjax|tex|latex|math)\s*$|\$\$|\\(?:\[|\(|begin\{|frac\{|sqrt\{|sum\b|int\b))"#,
+      options: .regularExpression) != nil
+  }
+
+  // Require a diagram declaration to avoid converting ordinary prose.
+  static func isMermaid(_ text: String) -> Bool {
+    guard text.utf8.count <= 1048576 else { return false }
+    // Inspect only the declaration. Mermaid receives the complete, unmodified source.
+    var body = text[...]
+    if body.first == "\u{feff}" { body = body.dropFirst() }
+    var hasHeader = false
+    while true {
+      body = body.drop(while: { $0.isWhitespace })
+      let line = body.prefix(while: { !$0.isNewline })
+      if body.hasPrefix("%%{") {
+        guard let end = body.range(of: "}%%") else { return false }
+        body = body[end.upperBound...]
+      } else if body.hasPrefix("%%") {
+        body = body[line.endIndex...]
+      } else if !hasHeader && line.trimmingCharacters(in: .whitespaces) == "---" {
+        hasHeader = true
+        body = body[line.endIndex...]
+        while true {
+          guard !body.isEmpty else { return false }
+          body = body.drop(while: { $0.isNewline })
+          let entry = body.prefix(while: { !$0.isNewline })
+          body = body[entry.endIndex...]
+          if entry.trimmingCharacters(in: .whitespaces) == "---" { break }
+        }
+      } else {
+        break
+      }
+    }
+    let lines = body.prefix(1024).split(whereSeparator: \.isNewline)
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .filter { !$0.isEmpty && !$0.hasPrefix("%%") }
+    guard let first = lines.first else { return false }
+    if first.range(of: #"^(?:graph|flowchart)\s+(?:TB|TD|BT|RL|LR)(?:\s|;|$)"#, options: .regularExpression) != nil {
+      return lines.count > 1 || first.contains(";") || first.contains("--")
+    }
+    let declaration = first.prefix { !$0.isWhitespace && $0 != ";" }
+    let kinds: Set<String> = ["sequenceDiagram","classDiagram","stateDiagram","stateDiagram-v2",
+      "erDiagram","journey","gantt","pie","quadrantChart","requirementDiagram","gitGraph",
+      "mindmap","timeline","zenuml","sankey-beta","xychart-beta","xychart","block-beta",
+      "packet-beta","architecture-beta","kanban","C4Context","C4Container","C4Component","C4Dynamic","C4Deployment"]
+    guard kinds.contains(String(declaration)) else { return false }
+    if ["pie", "timeline", "journey", "kanban", "mindmap", "gantt"].contains(String(declaration)),
+       first != String(declaration) && !first.hasPrefix("pie title ") && !first.hasPrefix("pie showData") { return false }
+    return lines.count > 1 || first.contains(";")
+  }
+
+  static func isCode(_ storage: NSAttributedString, at index: Int) -> Bool {
+    guard storage.length > 0 else { return false }
+    let attrs = storage.attributes(at: min(max(0,index),storage.length-1), effectiveRange: nil)
+    return attrs[RichRun.key("fence")] != nil && attrs[RichRun.key("payload")] == nil
+  }
+
+  // Only infer bare diagram and TeX snippets on paste, never from ordinary stored text.
+  static func pasted(_ body: String, runs: [RichRun]? = nil, embeds: [DocumentEmbed] = []) -> Self {
+    let expr = body.first?.isWhitespace == true || body.last?.isWhitespace == true
+      ? body.trimmingCharacters(in: .whitespacesAndNewlines) : body
+    // A standalone diagram is one attachment. Avoid building a megabyte of
+    // attributed Markdown and then immediately replacing it with a single glyph.
+    if runs == nil, embeds.isEmpty {
+      var diagram: String?
+      if isMermaid(expr) {
+        diagram = body
+      } else if expr.utf8.count > 16384, let first = expr.firstIndex(where: \.isNewline),
+        let last = expr.lastIndex(where: \.isNewline), first < last {
+        let fence = String(expr.suffix(3))
+        if ["```", "~~~"].contains(fence), expr[..<first].lowercased() == fence + "mermaid",
+          expr[expr.index(after:last)...] == fence {
+          let content = expr[expr.index(after:first)..<last]
+          if content.range(of:fence,options:.literal) == nil { diagram = String(content) }
+        }
+      }
+      if let diagram, diagram.range(of:"\u{fffc}",options:.literal) == nil, let encoded = try? JSONEncoder().encode(diagram) {
+        return Self(body: "\u{fffc}", runs: [
+          RichRun(kind: "fence", start: 0, length: 1, value: "mermaid"),
+          RichRun(kind: "payload", start: 0, length: 1, value: String(decoding: encoded, as: UTF8.self))
+        ], embeds: [], renderObjects: false)
+      }
+    }
+    if runs == nil, expr.range(of: #"\\begin\{(?:tikzpicture|tikzcd|circuitikz|axis|semilogxaxis|semilogyaxis|loglogaxis)\}"#, options: .regularExpression) != nil {
+      return Self(body: body, runs: nil, embeds: embeds)
+    }
+    if runs == nil, expr.range(of: #"^\\(?:newcommand|renewcommand|providecommand|def|DeclareMathOperator|begin\{tikzpicture\}|tikz|documentclass|usetikzlibrary|usepackage|draw|filldraw|fill|node|coordinate|path|foreach)(?![a-zA-Z])"#, options: .regularExpression) != nil {
+      return Self(body: body, runs: nil, embeds: embeds)
+    }
+    if runs == nil, embeds.isEmpty, !body.contains("\u{fffc}"), !expr.contains("$"),
+       !expr.contains(#"\("#), !expr.contains(#"\["#), !expr.contains("\u{60}"),
+       expr.range(of: #"^\\[A-Za-z]+(?:\*?\{|[_^\[(]|$)|^[\p{L}\d +*/^_{}()=-]{1,64}[=+*/-]\s*\\[A-Za-z]+|^\\(?:sum|int|prod|lim|left|sin|cos|tan|alpha|beta|gamma|theta|pi|infty|partial|nabla)\b"#, options: .regularExpression) != nil {
+      let start = (body as NSString).range(of: expr).location
+      return Self(body: body, runs: [RichRun(kind: "math", start: start, length: expr.utf16.count, value: "2")], embeds: [])
+    }
+    return Self(body: body, runs: runs, embeds: embeds)
+  }
+
+  // One TextKit character per object. Its source stays in an independent
+  // semantic run so clipboard, undo, sync and export never depend on pixels.
+  private mutating func collapseObjects() {
+    // 1. Collapse contiguous tableHeader + tableRow lines into a single \u{fffc} table object
+    // carrying `tableHeader` (alignment code) + `payload` (JSON-encoded GFM Markdown).
+    let headerRuns = runs.filter { $0.kind == "tableHeader" }.sorted { $0.start > $1.start }
+    if !headerRuns.isEmpty {
+      let part = attributed()
+      let payloadKey = RichRun.key("payload")
+      let headerKey = RichRun.key("tableHeader")
+      let rowKey = RichRun.key("tableRow")
+
+      func inlineMarkdown(in range: NSRange) -> String {
+        guard range.length > 0 else { return "" }
+        let ns = part.string as NSString
+        var out = ""
+        part.enumerateAttributes(in: range) { attrs, span, _ in
+          var s = ns.substring(with: span)
+          if attrs[RichRun.key("code")] != nil { s = "`\(s)`" }
+          if attrs[RichRun.key("bold")] != nil { s = "**\(s)**" }
+          if attrs[RichRun.key("italic")] != nil { s = "*\(s)*" }
+          if attrs[RichRun.key("strike")] != nil { s = "~~\(s)~~" }
+          if let url = attrs[RichRun.key("url")] as? String { s = "[\(s)](\(url))" }
+          out += s
+        }
+        return out
+      }
+
+      func rowToGFM(_ lineRange: NSRange, colCount: Int) -> String {
+        let ns = part.string as NSString
+        let contentLen = lineRange.length > 0 && ns.character(at: NSMaxRange(lineRange) - 1) == 10
+          ? lineRange.length - 1 : lineRange.length
+        let rowStr = ns.substring(with: NSRange(location: lineRange.location, length: contentLen)) as NSString
+        var cells: [String] = []
+        var cellStart = 0
+        while cellStart <= rowStr.length {
+          let tab = rowStr.range(of: "\t", range: NSRange(location: cellStart, length: rowStr.length - cellStart))
+          let cellEnd = tab.location == NSNotFound ? rowStr.length : tab.location
+          let cellMD = inlineMarkdown(in: NSRange(location: lineRange.location + cellStart, length: cellEnd - cellStart))
+            .replacingOccurrences(of: "|", with: "\\|")
+          cells.append(cellMD)
+          if tab.location == NSNotFound { break }
+          cellStart = NSMaxRange(tab)
+        }
+        while cells.count < colCount { cells.append("") }
+        if cells.count > colCount { cells = Array(cells.prefix(colCount)) }
+        return "| " + cells.joined(separator: " | ") + " |"
+      }
+
+      for headerRun in headerRuns {
+        guard headerRun.start >= 0, headerRun.start < part.length,
+          part.attribute(payloadKey, at: headerRun.start, effectiveRange: nil) == nil
+        else { continue }
+        let ns = part.string as NSString
+        let firstLine = ns.lineRange(for: NSRange(location: headerRun.start, length: 0))
+        var tableLines = [firstLine]
+        var cursor = NSMaxRange(firstLine)
+        while cursor < ns.length {
+          let nextLine = ns.lineRange(for: NSRange(location: cursor, length: 0))
+          guard nextLine.location < part.length,
+            part.attribute(rowKey, at: nextLine.location, effectiveRange: nil) != nil
+          else { break }
+          tableLines.append(nextLine)
+          cursor = NSMaxRange(nextLine)
+        }
+        let fullStart = firstLine.location
+        let lastLine = tableLines.last!
+        let hasTrailingNewline = lastLine.length > 0 && ns.character(at: NSMaxRange(lastLine) - 1) == 10
+        let replaceLen = NSMaxRange(lastLine) - fullStart - (hasTrailingNewline ? 1 : 0)
+        guard replaceLen > 0, fullStart + replaceLen <= part.length else { continue }
+        let alignment = headerRun.value.isEmpty ? "nn" : headerRun.value
+        let colCount = max(1, alignment.count)
+        let delim = "| " + alignment.map { ch -> String in
+          switch ch {
+          case "l": return ":---"
+          case "c": return ":---:"
+          case "r": return "---:"
+          default: return "---"
+          }
+        }.joined(separator: " | ") + " |"
+        var mdLines = [rowToGFM(firstLine, colCount: colCount), delim]
+        for bodyLine in tableLines.dropFirst() {
+          mdLines.append(rowToGFM(bodyLine, colCount: colCount))
+        }
+        let gfm = mdLines.joined(separator: "\n")
+        guard let encoded = try? JSONEncoder().encode(gfm) else { continue }
+        let replaceRange = NSRange(location: fullStart, length: replaceLen)
+        let attrs: [NSAttributedString.Key: Any] = [
+          headerKey: alignment,
+          payloadKey: String(decoding: encoded, as: UTF8.self),
+        ]
+        part.replaceCharacters(in: replaceRange, with: NSAttributedString(string: "\u{fffc}", attributes: attrs))
+        for i in embeds.indices where embeds[i].offset >= NSMaxRange(replaceRange) {
+          embeds[i].offset -= replaceLen - 1
+        }
+      }
+      body = part.string
+      runs = Self.runs(in: part)
+    }
+
+    // 2. Collapse inline render objects (math, image, mermaid/math fences).
+    let objects = runs.filter {
+      $0.kind == "math" || $0.kind == "image" || ($0.kind == "fence" && Self.rendersFence($0.value))
+    }
+      .sorted { $0.start > $1.start }
+    guard !objects.isEmpty else { return }
+    let part = attributed()
+    var limit = part.length
+    for run in objects {
+      guard run.start >= 0, run.length > 0, run.length <= limit, run.start <= limit - run.length else { continue }
+      let source = (part.string as NSString).substring(with: run.range)
+      guard !source.contains("\u{fffc}"), let encoded = try? JSONEncoder().encode(source) else { continue }
+      var attrs = part.attributes(at: run.start, effectiveRange: nil)
+      attrs[RichRun.key("payload")] = String(decoding: encoded, as: UTF8.self)
+      part.replaceCharacters(in: run.range, with: NSAttributedString(string: "\u{fffc}", attributes: attrs))
+      for i in embeds.indices where embeds[i].offset >= NSMaxRange(run.range) {
+        embeds[i].offset -= run.length - 1
+      }
+      limit = run.start
+    }
+    body = part.string
+    runs = Self.runs(in: part)
+  }
+
+  static func runs(in storage: NSAttributedString) -> [RichRun] {
+    var result: [RichRun] = []
+    let all = NSRange(location: 0, length: storage.length)
+    for kind in ["bold", "code", "definition", "fence", "footnote", "heading", "headingAttrs", "highlight", "html", "image", "italic", "math", "payload", "quote", "rule", "strike", "tableHeader", "tableRow", "term", "title", "underline", "url", "wiki"] {
+      storage.enumerateAttribute(RichRun.key(kind), in: all) { value, range, _ in
+        if let value = value as? String {
+          result.append(RichRun(kind: kind, start: range.location, length: range.length, value: value))
+        }
+      }
+    }
+    return result
+  }
+
+  func attributed() -> NSMutableAttributedString {
+    let result = NSMutableAttributedString(string: body)
+    for run in runs where run.start >= 0 && run.length > 0 && run.start <= result.length - run.length {
+      result.addAttribute(run.key, value: run.value, range: run.range)
+    }
+    return result
+  }
+}
+
+extension Entity {
+  mutating func importLegacyBody() {
+    guard richVersion == nil, richRuns == nil else { return }
+    let document = RichDocument(body: body, runs: nil, embeds: embeds ?? [])
+    body = document.body
+    embeds = document.embeds.isEmpty ? nil : document.embeds
+    richRuns = document.runs
+    richVersion = 1
+  }
+
+  mutating func insertMediaText(_ text: String, at position: Int) {
+    let part = RichDocument(body: body, runs: richRuns, embeds: [], renderObjects: false).attributed()
+    part.insert(NSAttributedString(string: text), at: position)
+    body = part.string
+    richRuns = RichDocument.runs(in: part)
+  }
+}

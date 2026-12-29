@@ -2,10 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
     <key>NSHealthShareUsageDescription</key><string>Show the step count for a day you choose in Journal review.</string>
     <key>NSPhotoLibraryUsageDescription</key><string>Preview photos taken on a day you choose in Journal review.</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
     <string>Show events on the day you review in Journal. Events are not saved to your entries.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Attach your current location to a journal entry when you choose Current Location.</string>
     <key>NSCameraUsageDescription</key>
     <string>Scan a document to attach it as a PDF to the item you are editing.</string>
     <key>NSFaceIDUsageDescription</key><string>Unlock your journal on this device.</string>

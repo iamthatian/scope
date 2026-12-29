@@ -169,6 +169,7 @@ private struct Detail: View {
       let row = names[phase] + " " + line
       results.append(row)
       print("HARU_METAL \(row)")
+      fflush(stdout)
       NSLog("HARU_METAL %@",row)
       phase += 1
       if phase < names.count { samples.reset(scenes[phase%2]) }

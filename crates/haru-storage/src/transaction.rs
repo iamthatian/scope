@@ -1,7 +1,50 @@
 use crate::Store;
 use haru_model::{validate, Result};
-use rusqlite::{params, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
+
+// Return the smallest useful window of ranks around the insertion. Missing
+// ranks sort last, so only materialize the prefix needed to reach the anchor.
+// Keep integers exactly representable in both JSON and the schedule projection.
+fn move_ranks(
+    ranks: &[Option<u64>],
+    mut start: usize,
+    count: usize,
+) -> (usize, u64, u64, usize) {
+    const LIMIT: u64 = 1 << 52;
+    let mut end = start + count;
+    // Grouped projections and legacy ranks can have gaps, ties or inversions.
+    // Leave only a strictly ordered prefix and a sorted nullable suffix.
+    let mut last = None;
+    let mut missing = false;
+    for (i, rank) in ranks.iter().copied().enumerate() {
+        if (start..end).contains(&i) { continue; }
+        match rank {
+            Some(n) if missing || n >= LIMIT || last.is_some_and(|v| n <= v) => {
+                start = 0;
+                end = ranks.len();
+                break;
+            }
+            Some(n) => last = Some(n),
+            None => missing = true,
+        }
+    }
+    while start > 0 && ranks[start - 1].is_none() { start -= 1; }
+    loop {
+        let low = if start == 0 { 0 } else { ranks[start - 1].unwrap() + 1 };
+        let high = ranks.get(end).copied().flatten().unwrap_or(LIMIT);
+        // A dense legacy list may have exactly enough slots after removal.
+        // Reuse those slots instead of widening to the entire suffix.
+        let step = ((high - low + 1) / (end - start + 1) as u64).min(1 << 20);
+        if step > 0 {
+            return (start, low + step - 1, step, end);
+        }
+        let width = end - start;
+        start = start.saturating_sub(width);
+        end = (end + width).min(ranks.len());
+    }
+}
+
 // Only retain attributes affected by an action. In particular, a tag edit
 // must never copy document bodies into a separate undo history.
 fn reversal(before: &Value, after: &Value) -> Result<Value> {
@@ -17,19 +60,20 @@ fn reversal(before: &Value, after: &Value) -> Result<Value> {
         {
             // A drag must not put every unrelated stroke in the undo stack.
             // Whole-field patches still cover missing/null boards and old tokens.
-            if key == "board" {
+            if key == "board" || key == "attachments" {
+                let slot = if key == "board" { "cards" } else { "items" };
                 if let (Some(old), Some(new)) = (before[key].as_object(), after[key].as_object()) {
-                    let mut cards = serde_json::Map::new();
-                    for (id, card) in old {
-                        if new.get(id) != Some(card) {
-                            cards.insert(id.clone(), card.clone());
+                    let mut diff = serde_json::Map::new();
+                    for (id, item) in old {
+                        if new.get(id) != Some(item) {
+                            diff.insert(id.clone(), item.clone());
                         }
                     }
                     for id in new.keys().filter(|id| !old.contains_key(*id)) {
-                        cards.insert(id.clone(), Value::Null);
+                        diff.insert(id.clone(), Value::Null);
                     }
                     let mut delta = serde_json::Map::new();
-                    delta.insert("cards".into(), Value::Object(cards));
+                    delta.insert(slot.into(), Value::Object(diff));
                     values.insert(key.clone(), Value::Object(delta));
                     continue;
                 }
@@ -46,6 +90,14 @@ fn reversal(before: &Value, after: &Value) -> Result<Value> {
         serde_json::json!({"id": after["id"], "revision": after["revision"], "base":before["revision"], "values":values}),
     )
 }
+fn completion_changed(before: &Value, next: &Value) -> bool {
+    before["completed"] != next["completed"]
+        || before["recurrence"]["index"] != next["recurrence"]["index"]
+        || (haru_model::workflow::unfinished(next)
+            && (before["parentID"] != next["parentID"]
+                || !haru_model::workflow::unfinished(before)))
+}
+
 impl Store {
     // A reversal writes another revision. Only advance the closest older
     // operation for that item, and only along an unbroken local chain.
@@ -105,7 +157,7 @@ impl Store {
                     haru_model::rules::apply(&self.get(p)?, &before, enriched, now, None)?;
                 }
             }
-            if before["completed"].is_null() && enriched["completed"].is_number() {
+            if completion_changed(&before, enriched) {
                 haru_model::workflow::record(&before, enriched, now);
                 let mut inverse = vec![reversal(&before, enriched)?];
                 let mut rows = vec![enriched.clone()];
@@ -149,7 +201,40 @@ impl Store {
             let rows = haru_model::workflow::merge_tag(v, self.rows()?)?;
             return self.commit_checked(&rows, false, files, Some(generation));
         }
+        if v["kind"] == "tag" && v["removed"] == true {
+            let generation = self.version()?;
+            let rows = haru_model::workflow::delete_tag(v, self.rows()?)?;
+            return self.commit_checked(&rows, false, files, Some(generation));
+        }
         self.commit_rows(std::slice::from_ref(v), false, files)
+    }
+    fn complete_steps(
+        &self,
+        roots: &[Value],
+        rows: &mut Vec<Value>,
+        inverse: &mut Vec<Value>,
+        now: f64,
+    ) -> Result<()> {
+        let all = self.rows()?;
+        for i in haru_model::workflow::descendants(&all, roots)? {
+            let old = &all[i];
+            if !haru_model::workflow::unfinished(old) {
+                continue;
+            }
+            let slot = rows.iter().position(|row| row["id"] == old["id"]);
+            let mut next = slot.map_or(old, |j| &rows[j]).clone();
+            haru_model::tasks::change(&mut next, "complete", now, &Value::Null, 0)?;
+            haru_model::workflow::record(old, &mut next, now);
+            if let Some(j) = slot {
+                next["revision"] = rows[j]["revision"].clone();
+                inverse[j] = reversal(old, &next)?;
+                rows[j] = next;
+            } else {
+                inverse.push(reversal(old, &next)?);
+                rows.push(next);
+            }
+        }
+        Ok(())
     }
     fn apply_completion(
         &self,
@@ -157,24 +242,136 @@ impl Store {
         inverse: &mut Vec<Value>,
         now: f64,
     ) -> Result<()> {
-        if rows.iter().any(|r|r["parentID"].is_string()) ||
+        if rows.iter().any(|r|r["parentID"].is_string() || r["recurrence"].is_object()) ||
             self.db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id GLOB 'group:*' AND (json_extract(data,'$.planning.readyOnUnblock')=1 OR json_array_length(data,'$.planning.automations')>0))",[],|r|r.get::<_,bool>(0))? {
-            haru_model::workflow::cascade(&self.rows()?,rows,now,|old,next|{
-                inverse.push(reversal(old,next)?);
-                Ok(())
-            })?;
+            let all = self.rows()?;
+            haru_model::workflow::reopen_ancestors(&all, rows, now)?;
+            haru_model::workflow::cascade(&all, rows, now, self.auto_complete_parent, |_, _| Ok(()))?;
+            let original_count = inverse.len();
+            let reset = haru_model::workflow::reset_occurrence(&all, rows, now)?;
+            let by_id: std::collections::HashMap<_, _> = all.iter()
+                .filter_map(|r| r["id"].as_str().map(|id| (id, r))).collect();
+            for (i, row) in rows.iter().enumerate() {
+                if i < original_count && !reset.contains(&i) { continue; }
+                let old = by_id.get(haru_model::field(row, "id")?).ok_or("Missing task")?;
+                let patch = reversal(old, row)?;
+                if i < original_count { inverse[i] = patch; } else { inverse.push(patch); }
+            }
         }
         Ok(())
     }
     pub fn change_tasks(&mut self, request: &Value) -> Result<()> {
         self.change_selection(request, true).map(drop)
     }
+    // Switch both sides in one commit. The original task keeps its ID, recurrence
+    // history, references, attachments, and activity while tracking is active.
+    fn switch_tracking(&mut self, request: &Value, generation: i64) -> Result<String> {
+        use haru_model::field;
+        if self.domain != haru_model::Domain::Tasks {
+            return Err("Tracking is only available in Tasks".into());
+        }
+        let target = &request["targets"][0];
+        let mut source = self.get(field(target, "id")?)?;
+        if source["revision"] != target["revision"] || source["trashed"] == true || source["purged"] == true {
+            return Err("Item has changed or is unavailable".into());
+        }
+        let payload: Value = serde_json::from_str(field(request, "data")?)?;
+        let now = request["now"].as_f64().ok_or("Missing date")?;
+        let mut task;
+        let habit;
+        if request["command"] == "trackHabit" {
+            if source.get("kind").is_some() || !source["recurrence"].is_object()
+                || !source["habitOwner"].is_null() || !source["completed"].is_null()
+                || !source["canceled"].is_null() || !source["focusStart"].is_null()
+                || payload["kind"] != "habit" || payload["revision"] != 1
+                || payload["habit"]["sourceTask"] != source["id"]
+            {
+                return Err("Choose an open recurring task without an active timer".into());
+            }
+            task = source;
+            habit = payload;
+            task["habitOwner"] = habit["id"].clone();
+        } else {
+            if source["kind"] != "habit" || source["habit"]["stopped"] == true
+                || !payload["recurrence"].is_object() || !payload["planned"].is_number()
+            {
+                return Err("Choose an active habit and a fixed schedule".into());
+            }
+            if let Some(id) = source["habit"]["sourceTask"].as_str() {
+                task = self.get(id)?;
+                if task["habitOwner"] != source["id"] || task["purged"] == true {
+                    return Err("Original task unavailable".into());
+                }
+                task.as_object_mut().unwrap().remove("habitOwner");
+            } else {
+                task = serde_json::json!({"id":field(&payload,"id")?,"revision":0,"project":"","created":now,
+                    "pinned":false,"trashed":false,"links":[]});
+            }
+            task["title"] = source["name"].clone();
+            task["body"] = source["habit"]["details"].clone();
+            task["richVersion"] = 1.into();
+            task["richRuns"] = source["habit"]["detailRuns"].as_array().cloned().unwrap_or_default().into();
+            task["collectionID"] = source["habit"]["listID"].clone();
+            task["tagIDs"] = source["habit"]["labels"].as_array().cloned().unwrap_or_default().into();
+            task["planned"] = payload["planned"].clone();
+            task["recurrence"] = payload["recurrence"].clone();
+            task["duration"] = source["habit"]["duration"].clone();
+            task["reminder"] = payload["reminder"].clone();
+            task["snoozedUntil"] = Value::Null;
+            source["habit"]["stopped"] = true.into();
+            source["habit"]["paused"] = true.into();
+            source["habit"]["sourceTask"] = task["id"].clone();
+            source["revision"] = (source["revision"].as_i64().ok_or("Missing revision")? + 1).into();
+            habit = source;
+        }
+        task["modified"] = now.into();
+        task["revision"] = (task["revision"].as_i64().ok_or("Missing revision")? + 1).into();
+        self.commit_checked(&[task, habit], false, &Value::Null, Some(generation))?;
+        Ok("[]".to_owned())
+    }
+
     pub fn change_selection(&mut self, request: &Value, tasks: bool) -> Result<String> {
         use haru_model::field;
         if tasks && self.domain != haru_model::Domain::Tasks {
             return Err("Expected Tasks".into());
         }
         let generation = self.version()?;
+        if !tasks && matches!(request["command"].as_str(), Some("trackHabit" | "resumeTask")) {
+            return self.switch_tracking(request, generation);
+        }
+        let complete_all = tasks && request["command"] == "completeAll";
+        let mut normalized;
+        let request = if complete_all {
+            normalized = request.clone();
+            normalized["command"] = if request["value"]["category"] == "done" {
+                "stage"
+            } else {
+                "complete"
+            }
+            .into();
+            &normalized
+        } else {
+            request
+        };
+        if tasks && request["command"] == "move" {
+            return self.task_move_op(request, generation);
+        }
+        if !tasks
+            && matches!(
+                request["command"].as_str(),
+                Some(
+                    "trashCollection"
+                        | "restoreCollection"
+                        | "purgeCollection"
+                        | "archiveCollection"
+                        | "unarchiveCollection"
+                        | "moveCollection"
+                        | "reorderCollections"
+                )
+            )
+        {
+            return self.collection_trash_op(request, generation);
+        }
         let mut completed = false;
         let mut siblings = std::collections::HashSet::new();
         if !tasks && self.domain == haru_model::Domain::Tasks && request["command"] == "tag" {
@@ -202,7 +399,7 @@ impl Store {
         {
             let mut row = self.get(field(target, "id")?)?;
             if row["revision"] != target["revision"] {
-                return Err("Item changed. Try again.".into());
+                return Err(haru_model::Error::Conflict("Item changed. Try again."));
             }
             let before = row.clone();
             let mut event = None;
@@ -224,6 +421,22 @@ impl Store {
                 if domain == self.domain && id.eq_ignore_ascii_case(field(&row, "id")?) {
                     return Err("Cannot link an item to itself".into());
                 }
+                if domain == self.domain && domain == haru_model::Domain::Tasks {
+                    let related = |source: &Value, target: &Value| {
+                        source["links"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|link| {
+                                link["relation"] == "related"
+                                    && link["target"]["domain"] == domain.name()
+                                    && link["target"]["id"] == *target
+                            })
+                    };
+                    if related(&row, &target["id"]) || related(&self.get(&id)?, &row["id"]) {
+                        return Err("Tasks are already related".into());
+                    }
+                }
                 let mut command = request.clone();
                 command["data"] = serde_json::json!({
                     "source":{"domain":self.domain.name(),"id":row["id"]},
@@ -241,6 +454,10 @@ impl Store {
                     let valid =
                         if matches!(key, "backlog" | "ready" | "started" | "done" | "canceled") {
                             key == category
+                        } else if matches!(key, "prepared") && category == "ready"
+                            || matches!(key, "waiting" | "review") && category == "started"
+                            || matches!(key, "duplicate") && category == "canceled" {
+                            true
                         } else if let Some(project) = row["collectionID"].as_str() {
                             self.get(project)?["planning"]["stages"]
                                 .as_array()
@@ -253,7 +470,7 @@ impl Store {
                             false
                         };
                     if !valid {
-                        return Err("Workflow changed. Choose a stage in this project.".into());
+                        return Err(haru_model::Error::Conflict("Workflow changed. Choose a stage in this project."));
                     }
                 }
                 haru_model::tasks::change(
@@ -275,6 +492,9 @@ impl Store {
                     Some(
                         "stage"
                             | "toggle"
+                            | "complete"
+                            | "reopen"
+                            | "cancel"
                             | "githubState"
                             | "priority"
                             | "deadline"
@@ -321,7 +541,7 @@ impl Store {
                 }
             }
             if tasks {
-                completed |= before["completed"].is_null() && row["completed"].is_number();
+                completed |= completion_changed(&before, &row);
                 haru_model::workflow::record(&before, &mut row, now);
             }
             let mut undo = reversal(&before, &row)?;
@@ -335,9 +555,821 @@ impl Store {
             inverse.push(undo);
             rows.push(row);
         }
+        if complete_all {
+            self.complete_steps(&rows.clone(), &mut rows, &mut inverse, now)?;
+        }
+        if completed || complete_all {
+            self.apply_completion(&mut rows, &mut inverse, now)?;
+        }
+        let token = serde_json::to_string(&inverse)?;
+        self.commit_checked(&rows, false, &Value::Null, Some(generation))?;
+        Ok(token)
+    }
+
+    /// Atomically move, reparent, update grouping properties, and/or reorder tasks
+    /// relative to a stable anchor ID, producing a single reversible undo token.
+    fn task_move_op(&mut self, request: &Value, generation: i64) -> Result<String> {
+        use haru_model::field;
+        use std::collections::{HashMap, HashSet};
+
+        let now = request["now"].as_f64().ok_or("Missing time")?;
+        let spec = request["value"].as_object().ok_or("Missing move payload")?;
+        let matrix = if let Some(target) = spec.get("matrix") {
+            let quadrant = target["quadrant"]
+                .as_u64()
+                .filter(|q| *q < 4)
+                .ok_or("Invalid matrix quadrant")?;
+            let end = target["dayEnd"]
+                .as_f64()
+                .filter(|end| *end > now)
+                .ok_or("Invalid matrix day boundary")?;
+            Some((quadrant as usize, end))
+        } else {
+            None
+        };
+        let raw_targets = request["targets"]
+            .as_array()
+            .filter(|v| !v.is_empty())
+            .ok_or("No selection")?;
+
+        let all_rows = self.rows()?;
+        let mut by_id: HashMap<String, Value> = HashMap::with_capacity(all_rows.len());
+        for row in all_rows {
+            if let Some(id) = row["id"].as_str() {
+                by_id.insert(id.to_owned(), row);
+            }
+        }
+
+        // Load and verify revisions for all requested targets in caller order.
+        let mut requested_ids = Vec::with_capacity(raw_targets.len());
+        let mut requested_set = HashSet::new();
+        for target in raw_targets {
+            let id = field(target, "id")?;
+            let row = by_id.get(id).ok_or("Missing item")?;
+            if row["revision"] != target["revision"] {
+                return Err(haru_model::Error::Conflict("Item changed. Try again."));
+            }
+            if row.get("kind").is_some() || row["trashed"] == true {
+                return Err(haru_model::Error::Conflict("Task is no longer available."));
+            }
+            if requested_set.insert(id.to_owned()) {
+                requested_ids.push(id.to_owned());
+            }
+        }
+
+        // Normalize subtree selections: drop any target whose ancestor is also selected.
+        let moving_ids: Vec<String> = requested_ids
+            .into_iter()
+            .filter(|id| {
+                let mut cur = by_id.get(id).and_then(|r| r["parentID"].as_str());
+                let mut guard = 0;
+                while let Some(pid) = cur {
+                    if requested_set.contains(pid) {
+                        return false;
+                    }
+                    guard += 1;
+                    if guard > 64 {
+                        break;
+                    }
+                    cur = by_id.get(pid).and_then(|r| r["parentID"].as_str());
+                }
+                true
+            })
+            .collect();
+        let moving_set: HashSet<String> = moving_ids.iter().cloned().collect();
+
+        // Validate destination parent if reparenting.
+        let has_parent = spec.contains_key("parent");
+        let target_parent: Option<String> = if has_parent {
+            match spec.get("parent") {
+                Some(Value::String(pid)) if !pid.is_empty() => {
+                    let parent_row = by_id
+                        .get(pid)
+                        .ok_or(haru_model::Error::Conflict("Parent task no longer exists."))?;
+                    if parent_row.get("kind").is_some() || parent_row["trashed"] == true {
+                        return Err(haru_model::Error::Conflict("Parent task is unavailable."));
+                    }
+                    // Reject dropping onto self or any descendant of a moving task.
+                    let mut cur: Option<&str> = Some(pid.as_str());
+                    let mut seen = HashSet::new();
+                    while let Some(cid) = cur {
+                        if moving_set.contains(cid) {
+                            return Err(haru_model::Error::Conflict(
+                                "Cannot move a task into itself or its subtask.",
+                            ));
+                        }
+                        if !seen.insert(cid.to_owned()) {
+                            return Err(haru_model::Error::Conflict("Circular task hierarchy."));
+                        }
+                        cur = by_id.get(cid).and_then(|r| r["parentID"].as_str());
+                    }
+                    Some(pid.clone())
+                }
+                Some(Value::Null) | None => None,
+                _ => return Err("Invalid parent value".into()),
+            }
+        } else {
+            None
+        };
+
+        // Determine if project should be aligned with new parent when not explicitly set.
+        let has_project = spec.contains_key("project");
+        let explicit_project = spec.get("project");
+        let inherited_project: Option<Value> = if !has_project {
+            target_parent
+                .as_deref()
+                .and_then(|pid| by_id.get(pid))
+                .map(|p| p["collectionID"].clone())
+        } else {
+            None
+        };
+
+        // Collect modified rows keyed by id so each row gets at most one revision bump & undo entry.
+        let mut modified_order: Vec<String> = Vec::new();
+        let mut before_map: HashMap<String, Value> = HashMap::new();
+        let mut after_map: HashMap<String, Value> = HashMap::new();
+
+        let ensure_entry = |id: &str,
+                            by_id: &HashMap<String, Value>,
+                            modified_order: &mut Vec<String>,
+                            before_map: &mut HashMap<String, Value>,
+                            after_map: &mut HashMap<String, Value>|
+         -> Result<()> {
+            if !after_map.contains_key(id) {
+                let row = by_id.get(id).ok_or("Missing item")?.clone();
+                before_map.insert(id.to_owned(), row.clone());
+                after_map.insert(id.to_owned(), row);
+                modified_order.push(id.to_owned());
+            }
+            Ok(())
+        };
+
+        for id in &moving_ids {
+            ensure_entry(id, &by_id, &mut modified_order, &mut before_map, &mut after_map)?;
+            let row = after_map.get_mut(id).ok_or("Missing item")?;
+
+            // Apply project change first (since project clears stage/milestone).
+            if has_project {
+                let val = explicit_project.unwrap_or(&Value::Null);
+                if row["collectionID"] != *val {
+                    row["status"] = Value::Null;
+                    row["milestoneID"] = Value::Null;
+                    row["collectionID"] = val.clone();
+                    row["project"] = serde_json::json!("");
+                }
+            } else if let Some(ref parent_proj) = inherited_project {
+                if row["collectionID"] != *parent_proj {
+                    row["status"] = Value::Null;
+                    row["milestoneID"] = Value::Null;
+                    row["collectionID"] = parent_proj.clone();
+                    row["project"] = serde_json::json!("");
+                }
+            }
+
+            if has_parent {
+                row["parentID"] = match &target_parent {
+                    Some(pid) => Value::String(pid.clone()),
+                    None => Value::Null,
+                };
+            }
+
+            if let Some(stage_val) = spec.get("stage") {
+                if !stage_val.is_null() {
+                    let key = field(stage_val, "id")?;
+                    let category = field(stage_val, "category")?;
+                    let valid = if matches!(
+                        key,
+                        "backlog" | "ready" | "started" | "done" | "canceled"
+                    ) {
+                        key == category
+                    } else if matches!(key, "prepared") && category == "ready"
+                        || matches!(key, "waiting" | "review") && category == "started"
+                        || matches!(key, "duplicate") && category == "canceled" {
+                        true
+                    } else if let Some(project_id) = row["collectionID"].as_str() {
+                        by_id
+                            .get(project_id)
+                            .and_then(|p| p["planning"]["stages"].as_array())
+                            .is_some_and(|stages| {
+                                stages
+                                    .iter()
+                                    .any(|s| s["id"] == key && s["category"] == category)
+                            })
+                    } else {
+                        false
+                    };
+                    if !valid {
+                        return Err(haru_model::Error::Conflict(
+                            "Workflow changed. Choose a stage in this project.",
+                        ));
+                    }
+                    haru_model::workflow::transition(row, stage_val, now)?;
+                }
+            }
+
+            if let Some(section_val) = spec.get("section") {
+                if section_val.is_string() || section_val.is_null() {
+                    row["section"] = section_val.clone();
+                }
+            }
+
+            if let Some(priority_val) = spec.get("priority") {
+                row["priority"] = priority_val.clone();
+            }
+
+            if let Some((destination, end)) = matrix {
+                // Only change axes crossed by this task, preserving overdue dates and high priorities.
+                let source = haru_model::productivity::quadrant(row, end);
+                if source % 2 != destination % 2 {
+                    row["date"] = if destination % 2 == 0 { now.into() } else { Value::Null };
+                }
+                if (source < 2) != (destination < 2) {
+                    row["priority"] = if destination < 2 { 2.into() } else { 1.into() };
+                    if destination >= 2 {
+                        row["pinned"] = false.into();
+                    }
+                }
+            }
+
+            if let Some(schedule_val) = spec.get("schedule") {
+                if schedule_val.is_number() || schedule_val.is_null() {
+                    row["planned"] = schedule_val.clone();
+                    row["someday"] = serde_json::json!(false);
+                }
+            }
+
+            if let Some(milestone_val) = spec.get("milestone") {
+                row["milestoneID"] = milestone_val.clone();
+            }
+        }
+
+        // Resolve anchor-based sibling ordering if requested.
+        if let Some(order_field) = spec.get("orderField").and_then(|v| v.as_str()) {
+            let json_key = match order_field {
+                "position" => "position",
+                "rank" => "todayRank",
+                "listRank" => "listRank",
+                "boardRank" => "boardRank",
+                _ => return Err("Invalid order field".into()),
+            };
+            let anchor_id = spec.get("anchorID").and_then(|v| v.as_str());
+            let after = spec.get("after").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            // Build the sibling list in the destination parent from caller hint or storage state.
+            let mut siblings: Vec<String> = Vec::new();
+            let mut seen_sib = HashSet::new();
+            if let Some(hint) = spec.get("siblingIDs").and_then(|v| v.as_array()) {
+                for item in hint {
+                    if let Some(sid) = item.as_str() {
+                        if !moving_set.contains(sid)
+                            && by_id.get(sid).is_some_and(|r| {
+                                r.get("kind").is_none() && r["trashed"] != true
+                            })
+                            && seen_sib.insert(sid.to_owned())
+                        {
+                            siblings.push(sid.to_owned());
+                        }
+                    }
+                }
+            } else {
+                let effective_parent = if has_parent {
+                    target_parent.as_deref()
+                } else {
+                    moving_ids
+                        .first()
+                        .and_then(|id| after_map.get(id))
+                        .and_then(|r| r["parentID"].as_str())
+                };
+                let mut pool: Vec<(&String, u64)> = by_id
+                    .iter()
+                    .filter(|(id, r)| {
+                        !moving_set.contains(*id)
+                            && r.get("kind").is_none()
+                            && r["trashed"] != true
+                            && r["parentID"].as_str() == effective_parent
+                    })
+                    .map(|(id, r)| (id, r[json_key].as_u64().unwrap_or(u64::MAX)))
+                    .collect();
+                pool.sort_by_key(|(id, rank)| (*rank, (*id).clone()));
+                for (id, _) in pool {
+                    if seen_sib.insert(id.clone()) {
+                        siblings.push(id.clone());
+                    }
+                }
+            }
+
+            let insert_idx = if let Some(aid) = anchor_id {
+                if let Some(pos) = siblings.iter().position(|s| s == aid) {
+                    if after { pos + 1 } else { pos }
+                } else {
+                    siblings.len()
+                }
+            } else if after {
+                siblings.len()
+            } else {
+                0
+            };
+
+            let mut reordered = siblings;
+            reordered.splice(insert_idx..insert_idx, moving_ids.iter().cloned());
+
+            let (start, base, step, end) = if spec.get("siblingIDs").is_some_and(Value::is_array) {
+                let ranks: Vec<_> = reordered.iter().map(|id| by_id[id][json_key].as_u64()).collect();
+                move_ranks(&ranks, insert_idx, moving_ids.len())
+            } else {
+                // Legacy callers without a viewport expect dense positions.
+                (0, 0, 1, reordered.len())
+            };
+            for (idx, id) in reordered[start..end].iter().enumerate() {
+                let new_rank = serde_json::json!(base + step * idx as u64);
+                let current_val = after_map
+                    .get(id)
+                    .or_else(|| by_id.get(id))
+                    .map(|r| &r[json_key]);
+                if current_val != Some(&new_rank) {
+                    ensure_entry(
+                        id,
+                        &by_id,
+                        &mut modified_order,
+                        &mut before_map,
+                        &mut after_map,
+                    )?;
+                    if let Some(row) = after_map.get_mut(id) {
+                        row[json_key] = new_rank;
+                    }
+                }
+            }
+        }
+
+        // Finalize revisions, workflow rules, and build single atomic undo token.
+        let mut rows = Vec::new();
+        let mut inverse = Vec::new();
+        let mut completed = false;
+
+        for id in modified_order {
+            let before = before_map.remove(&id).ok_or("Missing before")?;
+            let mut row = after_map.remove(&id).ok_or("Missing after")?;
+            if before == row {
+                continue;
+            }
+            let rev = row["revision"].as_i64().ok_or("Missing revision")?;
+            row["modified"] = serde_json::json!(now);
+            row["revision"] = serde_json::json!(rev.checked_add(1).ok_or("Invalid revision")?);
+
+            if let Some(p) = row["collectionID"]
+                .as_str()
+                .filter(|p| p.starts_with("group:"))
+            {
+                if let Some(project) = by_id.get(p) {
+                    let plan = &project["planning"];
+                    if let Some(stage_val) = spec.get("stage") {
+                        if stage_val["category"] == "started"
+                            && row["focusStart"].is_null()
+                            && plan["startFocus"] == true
+                        {
+                            row["focusStart"] = now.into();
+                        }
+                        if !stage_val.is_null() {
+                            haru_model::stage_rules::apply(plan, &before, &mut row, now)?;
+                        }
+                    }
+                    haru_model::rules::apply(project, &before, &mut row, now, None)?;
+                }
+            }
+
+            completed |= completion_changed(&before, &row);
+            haru_model::workflow::record(&before, &mut row, now);
+            inverse.push(reversal(&before, &row)?);
+            rows.push(row);
+        }
+
+        if rows.is_empty() {
+            return Ok(serde_json::to_string(&inverse)?);
+        }
+        if spec.get("completeAll").and_then(Value::as_bool) == Some(true) {
+            let roots: Vec<_> = rows
+                .iter()
+                .filter(|row| requested_set.contains(row["id"].as_str().unwrap_or("")))
+                .cloned()
+                .collect();
+            self.complete_steps(&roots, &mut rows, &mut inverse, now)?;
+            completed = true;
+        }
         if completed {
             self.apply_completion(&mut rows, &mut inverse, now)?;
         }
+        let token = serde_json::to_string(&inverse)?;
+        self.commit_checked(&rows, false, &Value::Null, Some(generation))?;
+        Ok(token)
+    }
+
+    fn collection_trash_op(&mut self, request: &Value, generation: i64) -> Result<String> {
+        use haru_model::{
+            field,
+            hierarchy::{ListTree, MAX_LIST_DEPTH},
+            organization,
+        };
+        let cmd = field(request, "command")?;
+        let now = request["now"].as_f64().ok_or("Missing time")?;
+        let primary = organization::primary(self.domain);
+        let all = self.rows()?;
+        let mut seen = std::collections::HashSet::new();
+        let mut rows = Vec::new();
+        let mut inverse = Vec::new();
+
+        if cmd == "reorderCollections" {
+            if self.domain != haru_model::Domain::Tasks {
+                return Err("List ordering is only supported for Tasks".into());
+            }
+            let targets = request["targets"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or("No selection")?;
+            for (idx, target) in targets.iter().enumerate() {
+                let id = field(target, "id")?;
+                let before = self.get(id)?;
+                if before["revision"] != target["revision"] {
+                    return Err(haru_model::Error::Conflict("List changed. Try again."));
+                }
+                if before["kind"].as_str() != Some(primary) || before["purged"] == true {
+                    return Err("List is unavailable".into());
+                }
+                let mut after = before.clone();
+                after["position"] = serde_json::json!(idx as u64);
+                let rev = before["revision"]
+                    .as_i64()
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or("Invalid revision")?;
+                after["revision"] = rev.into();
+                inverse.push(reversal(&before, &after)?);
+                rows.push(after);
+            }
+            let token = serde_json::to_string(&inverse)?;
+            self.commit_checked(&rows, false, &Value::Null, Some(generation))?;
+            return Ok(token);
+        }
+
+        let disposition = request["data"].as_str().unwrap_or("subtree");
+
+        for target in request["targets"]
+            .as_array()
+            .filter(|v| !v.is_empty())
+            .ok_or("No selection")?
+        {
+            let root_id = field(target, "id")?.to_owned();
+            let root = self.get(&root_id)?;
+            if root["revision"] != target["revision"] {
+                return Err(haru_model::Error::Conflict("Collection changed. Try again."));
+            }
+            let habit = root["kind"] == "habit"
+                && matches!(cmd, "trashCollection" | "restoreCollection" | "purgeCollection");
+            if (!habit && root["kind"].as_str() != Some(primary)) || root["purged"] == true {
+                return Err("Collection is unavailable".into());
+            }
+
+            // Gather root and any descendant collections.
+            let mut group_ids = std::collections::HashSet::from([root_id.clone()]);
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for r in &all {
+                    if r["kind"].as_str() == Some(primary) && r["purged"] != true {
+                        if let (Some(id), Some(parent)) =
+                            (r["id"].as_str(), r["parentID"].as_str())
+                        {
+                            if group_ids.contains(parent) && group_ids.insert(id.to_owned()) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut bump = |before: &Value, mut after: Value| -> Result<()> {
+                let id = field(before, "id")?.to_owned();
+                if !seen.insert(id) {
+                    return Ok(());
+                }
+                let rev = before["revision"]
+                    .as_i64()
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or("Invalid revision")?;
+                after["revision"] = rev.into();
+                if before.get("kind").is_none() {
+                    after["modified"] = now.into();
+                }
+                if cmd != "purgeCollection" {
+                    inverse.push(reversal(before, &after)?);
+                }
+                rows.push(after);
+                Ok(())
+            };
+
+            match cmd {
+                "moveCollection" => {
+                    if self.domain != haru_model::Domain::Tasks {
+                        return Err("Moving lists is only supported for Tasks".into());
+                    }
+                    let dest = request["name"].as_str().filter(|s| !s.is_empty());
+                    let tree = ListTree::from_rows(&all);
+                    tree.validate_move(&root_id, dest)?;
+                    let opts: Value = request["data"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or(Value::Null);
+                    let mut next_root = root.clone();
+                    next_root["parentID"] = dest
+                        .map(|d| serde_json::json!(d))
+                        .unwrap_or(Value::Null);
+                    if let Some(pos) = opts["position"].as_u64() {
+                        next_root["position"] = serde_json::json!(pos);
+                    }
+                    bump(&root, next_root)?;
+                    if let Some(order) = opts["siblingOrder"].as_array() {
+                        for (idx, item) in order.iter().enumerate() {
+                            let Some(sib_id) = item.as_str() else {
+                                continue;
+                            };
+                            if sib_id == root_id {
+                                continue;
+                            }
+                            if let Some(sib) = all.iter().find(|r| {
+                                r["id"].as_str() == Some(sib_id)
+                                    && r["kind"].as_str() == Some(primary)
+                                    && r["purged"] != true
+                            }) {
+                                let mut next_sib = sib.clone();
+                                next_sib["position"] = serde_json::json!(idx as u64);
+                                bump(sib, next_sib)?;
+                            }
+                        }
+                    }
+                }
+                "archiveCollection" => {
+                    if self.domain != haru_model::Domain::Tasks {
+                        return Err("Archiving lists is only supported for Tasks".into());
+                    }
+                    if root["archived"] == true {
+                        return Err("List is already archived".into());
+                    }
+                    let mut next_root = root.clone();
+                    next_root["archived"] = serde_json::json!(true);
+                    next_root["archivedWith"] = Value::Null;
+                    bump(&root, next_root)?;
+
+                    if disposition == "promoteChildren" {
+                        let promoted_parent = root["parentID"].clone();
+                        for r in &all {
+                            if r["kind"].as_str() == Some(primary)
+                                && r["purged"] != true
+                                && r["trashed"] != true
+                                && r["archived"] != true
+                                && r["parentID"].as_str() == Some(root_id.as_str())
+                            {
+                                let mut next = r.clone();
+                                next["parentID"] = promoted_parent.clone();
+                                bump(r, next)?;
+                            }
+                        }
+                    } else {
+                        for r in &all {
+                            if r["purged"] == true || r["trashed"] == true || r["archived"] == true {
+                                continue;
+                            }
+                            let Some(id) = r["id"].as_str() else { continue };
+                            if id == root_id {
+                                continue;
+                            }
+                            if r["kind"].as_str() == Some(primary) && group_ids.contains(id) {
+                                let mut next = r.clone();
+                                next["archived"] = serde_json::json!(true);
+                                next["archivedWith"] = serde_json::json!(root_id);
+                                bump(r, next)?;
+                            }
+                        }
+                    }
+                }
+                "unarchiveCollection" => {
+                    if self.domain != haru_model::Domain::Tasks {
+                        return Err("Unarchiving lists is only supported for Tasks".into());
+                    }
+                    if root["archived"] != true {
+                        return Err("List is not archived".into());
+                    }
+                    let mut next_root = root.clone();
+                    next_root["archived"] = serde_json::json!(false);
+                    next_root["archivedWith"] = Value::Null;
+                    if let Some(parent_id) = root["parentID"].as_str() {
+                        let active_tree = ListTree::from_rows(&all);
+                        let restored_tree = ListTree::build(&all, true);
+                        let height = restored_tree.subtree_height(&root_id).max(1);
+                        if !active_tree.contains(parent_id)
+                            || active_tree.depth(parent_id) + height > MAX_LIST_DEPTH
+                        {
+                            next_root["parentID"] = Value::Null;
+                        }
+                    }
+                    bump(&root, next_root)?;
+
+                    for r in &all {
+                        if r["purged"] == true || r["trashed"] == true || r["archived"] != true {
+                            continue;
+                        }
+                        let Some(id) = r["id"].as_str() else { continue };
+                        if id == root_id {
+                            continue;
+                        }
+                        if r["archivedWith"].as_str() == Some(root_id.as_str()) {
+                            let mut next = r.clone();
+                            next["archived"] = serde_json::json!(false);
+                            next["archivedWith"] = Value::Null;
+                            bump(r, next)?;
+                        }
+                    }
+                }
+                "trashCollection" => {
+                    if root["trashed"] == true {
+                        return Err("Collection is already in Trash".into());
+                    }
+                    let mut next_root = root.clone();
+                    next_root["trashed"] = serde_json::json!(true);
+                    next_root["deletedAt"] = serde_json::json!(now);
+                    next_root["trashedWith"] = Value::Null;
+                    bump(&root, next_root)?;
+
+                    if disposition == "promoteChildren" {
+                        let promoted_parent = root["parentID"].clone();
+                        for r in &all {
+                            if r["purged"] == true || r["trashed"] == true {
+                                continue;
+                            }
+                            let Some(id) = r["id"].as_str() else { continue };
+                            if id == root_id {
+                                continue;
+                            }
+                            if r["kind"].as_str() == Some(primary)
+                                && r["parentID"].as_str() == Some(root_id.as_str())
+                            {
+                                let mut next = r.clone();
+                                next["parentID"] = promoted_parent.clone();
+                                bump(r, next)?;
+                            } else if r.get("kind").is_none()
+                                && r["collectionID"].as_str() == Some(root_id.as_str())
+                            {
+                                let mut next = r.clone();
+                                next["trashed"] = serde_json::json!(true);
+                                next["deletedAt"] = serde_json::json!(now);
+                                next["trashedWith"] = serde_json::json!(root_id);
+                                bump(r, next)?;
+                            }
+                        }
+                    } else {
+                        for r in &all {
+                            if r["purged"] == true || r["trashed"] == true {
+                                continue;
+                            }
+                            let Some(id) = r["id"].as_str() else { continue };
+                            if id == root_id {
+                                continue;
+                            }
+                            let is_child_group =
+                                r["kind"].as_str() == Some(primary) && group_ids.contains(id);
+                            let is_member_item = r.get("kind").is_none()
+                                && r["collectionID"]
+                                    .as_str()
+                                    .is_some_and(|cid| group_ids.contains(cid));
+                            if is_child_group || is_member_item {
+                                let mut next = r.clone();
+                                next["trashed"] = serde_json::json!(true);
+                                next["deletedAt"] = serde_json::json!(now);
+                                next["trashedWith"] = serde_json::json!(root_id);
+                                bump(r, next)?;
+                            }
+                        }
+                    }
+                }
+                "restoreCollection" => {
+                    if root["trashed"] != true {
+                        return Err("Collection is not in Trash".into());
+                    }
+                    let mut next_root = root.clone();
+                    next_root["trashed"] = serde_json::json!(false);
+                    next_root["deletedAt"] = Value::Null;
+                    next_root["trashedWith"] = Value::Null;
+                    if let Some(parent_id) = root["parentID"].as_str() {
+                        let parent_active = all.iter().any(|r| {
+                            r["id"].as_str() == Some(parent_id)
+                                && r["trashed"] != true
+                                && r["purged"] != true
+                                && r["archived"] != true
+                        });
+                        if !parent_active {
+                            next_root["parentID"] = Value::Null;
+                        } else if self.domain == haru_model::Domain::Tasks {
+                            let active_tree = ListTree::from_rows(&all);
+                            // Estimate restored subtree height from root + trashedWith descendants.
+                            let mut restored_nodes: Vec<Value> = all
+                                .iter()
+                                .filter(|r| {
+                                    r["kind"].as_str() == Some(primary)
+                                        && (r["id"].as_str() == Some(root_id.as_str())
+                                            || r["trashedWith"].as_str() == Some(root_id.as_str()))
+                                })
+                                .cloned()
+                                .collect();
+                            for n in &mut restored_nodes {
+                                n["trashed"] = serde_json::json!(false);
+                            }
+                            let sub_tree = ListTree::from_rows(&restored_nodes);
+                            let height = sub_tree.subtree_height(&root_id).max(1);
+                            if !active_tree.contains(parent_id)
+                                || active_tree.depth(parent_id) + height > MAX_LIST_DEPTH
+                            {
+                                next_root["parentID"] = Value::Null;
+                            }
+                        }
+                    }
+                    bump(&root, next_root)?;
+
+                    for r in &all {
+                        if r["purged"] == true || r["trashed"] != true {
+                            continue;
+                        }
+                        let Some(id) = r["id"].as_str() else { continue };
+                        if id == root_id {
+                            continue;
+                        }
+                        let trashed_with_root =
+                            r["trashedWith"].as_str() == Some(root_id.as_str());
+                        if trashed_with_root {
+                            let mut next = r.clone();
+                            next["trashed"] = serde_json::json!(false);
+                            next["deletedAt"] = Value::Null;
+                            next["trashedWith"] = Value::Null;
+                            bump(r, next)?;
+                        }
+                    }
+                }
+                "purgeCollection" => {
+                    if root["trashed"] != true {
+                        return Err(
+                            "Move the collection to Trash before permanently deleting it".into(),
+                        );
+                    }
+                    let mut next_root = root.clone();
+                    if habit {
+                        if let Some(id) = root["habit"]["sourceTask"].as_str() {
+                            if let Some(task) = all.iter().find(|r| r["id"] == id && r["habitOwner"] == root_id) {
+                                let mut next = task.clone();
+                                next.as_object_mut().unwrap().remove("habitOwner");
+                                organization::purge_entity(&mut next);
+                                bump(task, next)?;
+                            }
+                        }
+                        next_root["habit"] = Value::Null;
+                        for record in &all {
+                            if record["kind"] == "habitDay" && record["checkIn"]["habitID"] == root_id {
+                                let mut tombstone = record.clone();
+                                tombstone["checkIn"] = Value::Null;
+                                tombstone["purged"] = true.into();
+                                tombstone["name"] = "Deleted".into();
+                                bump(record, tombstone)?;
+                            }
+                        }
+                    }
+                    organization::purge_collection(&mut next_root);
+                    bump(&root, next_root)?;
+
+                    for r in &all {
+                        if r["purged"] == true || r["trashed"] != true {
+                            continue;
+                        }
+                        let Some(id) = r["id"].as_str() else { continue };
+                        if id == root_id {
+                            continue;
+                        }
+                        let is_child_group =
+                            r["kind"].as_str() == Some(primary) && group_ids.contains(id);
+                        let is_member_item = r.get("kind").is_none()
+                            && (r["trashedWith"].as_str() == Some(root_id.as_str())
+                                || r["collectionID"]
+                                    .as_str()
+                                    .is_some_and(|cid| group_ids.contains(cid)));
+                        if is_child_group {
+                            let mut next = r.clone();
+                            organization::purge_collection(&mut next);
+                            bump(r, next)?;
+                        } else if is_member_item {
+                            let mut next = r.clone();
+                            organization::purge_entity(&mut next);
+                            bump(r, next)?;
+                        }
+                    }
+                }
+                _ => return Err("Unsupported collection trash command".into()),
+            }
+        }
+
         let token = serde_json::to_string(&inverse)?;
         self.commit_checked(&rows, false, &Value::Null, Some(generation))?;
         Ok(token)
@@ -354,11 +1386,27 @@ impl Store {
         let mut rows = Vec::new();
         for patch in patches {
             let current = self.get(haru_model::field(&patch, "id")?)?;
-            if current["revision"] != patch["revision"] || current.get("kind").is_some() {
-                return Err("Cannot undo because an item changed.".into());
+            if current["revision"] != patch["revision"] || current["purged"] == true {
+                return Err(haru_model::Error::Conflict("Cannot undo because an item changed."));
             }
             let mut row = current.clone();
             for (key, value) in patch["values"].as_object().ok_or("Missing changes")? {
+                // A recurring task can reset checklist marks. Permit just that
+                // transformation in either direction, never arbitrary text edits.
+                if key == "body"
+                    && self.domain == haru_model::Domain::Tasks
+                    && current["recurrence"]["reset"] == true
+                    && patch["values"]["recurrence"].is_object()
+                {
+                    let prior = haru_model::field(value, "prior")?;
+                    let body = haru_model::field(&current, "body")?;
+                    if haru_model::recurrence::reset(prior) == body
+                        || haru_model::recurrence::reset(body) == prior
+                    {
+                        row["body"] = prior.into();
+                        continue;
+                    }
+                }
                 if matches!(
                     key.as_str(),
                     "kind" | "id" | "body" | "revision" | "modified"
@@ -366,14 +1414,17 @@ impl Store {
                     return Err("Invalid undo field".into());
                 }
                 let entry = value.as_object().ok_or("Invalid undo value")?;
-                if key == "board" && entry.contains_key("cards") {
-                    let changes = entry["cards"].as_object().ok_or("Invalid board changes")?;
-                    let board = row[key].as_object_mut().ok_or("Missing board")?;
-                    for (id, card) in changes {
-                        if card.is_null() {
-                            board.remove(id);
+                if (key == "board" && entry.contains_key("cards"))
+                    || (key == "attachments" && entry.contains_key("items"))
+                {
+                    let slot = if key == "board" { "cards" } else { "items" };
+                    let changes = entry[slot].as_object().ok_or("Invalid collection changes")?;
+                    let map = row[key].as_object_mut().ok_or("Missing collection")?;
+                    for (id, item) in changes {
+                        if item.is_null() {
+                            map.remove(id);
                         } else {
-                            board.insert(id.clone(), card.clone());
+                            map.insert(id.clone(), item.clone());
                         }
                     }
                 } else if let Some(prior) = entry.get("prior") {
@@ -387,7 +1438,9 @@ impl Store {
                 .and_then(|r| r.checked_add(1))
                 .ok_or("Invalid revision")?
                 .into();
-            row["modified"] = now.into();
+            if current.get("kind").is_none() {
+                row["modified"] = now.into();
+            }
             inverse.push(reversal(&current, &row)?);
             rows.push(row);
         }
@@ -435,8 +1488,19 @@ impl Store {
         let (mut rows, files) = crate::portable::capture(self.domain, original, v)?;
         if rows.iter().any(|r| r.get("_import").is_some()) {
             let generation = self.version()?;
+            let rich_input = rows.iter().any(|r| r["_import"]["richInput"] == true);
             let mut groups =
                 crate::import_catalog::decorate(self.domain, &mut rows, &self.rows()?)?;
+            if rich_input {
+                for row in &mut rows {
+                    if row.get("richVersion").is_none() {
+                        haru_model::rich::Fragment::from_row(row)?.write(row);
+                    }
+                }
+            }
+            for group in &mut groups {
+                group["created"] = v["now"].clone();
+            }
             let count = groups.len();
             groups.extend(rows);
             self.commit_checked(&groups, false, &files, Some(generation))?;
@@ -446,6 +1510,32 @@ impl Store {
         Ok(rows)
     }
     pub fn create_tasks(&mut self, rows: &[Value]) -> Result<()> {
+        self.create_tasks_idempotent(rows, None)?;
+        Ok(())
+    }
+    pub fn create_tasks_idempotent(
+        &mut self,
+        rows: &[Value],
+        request_id: Option<&str>,
+    ) -> Result<bool> {
+        self.create_tasks_with_undo(rows, request_id, &mut Vec::new())
+    }
+    pub fn create_tasks_with_undo(
+        &mut self,
+        rows: &[Value],
+        request_id: Option<&str>,
+        inverse: &mut Vec<Value>,
+    ) -> Result<bool> {
+        self.create_tasks_with_media(rows, request_id, inverse, &Value::Null)
+    }
+
+    pub fn create_tasks_with_media(
+        &mut self,
+        rows: &[Value],
+        request_id: Option<&str>,
+        inverse: &mut Vec<Value>,
+        media: &Value,
+    ) -> Result<bool> {
         if self.domain != haru_model::Domain::Tasks
             || rows.is_empty()
             || rows.iter().any(|r| {
@@ -456,7 +1546,46 @@ impl Store {
         {
             return Err("Expected new tasks".into());
         }
-        self.commit_rows(rows, false, &Value::Null)
+        let generation = self.version()?;
+        let mut batch = rows.to_vec();
+        if rows.iter().any(|r| r["parentID"].is_string()) {
+            let all = self.rows()?;
+            let now = rows[0]["modified"].as_f64().unwrap_or_default();
+            haru_model::workflow::reopen_ancestors(&all, &mut batch, now)?;
+            for next in &batch[rows.len()..] {
+                let old = all
+                    .iter()
+                    .find(|r| r["id"] == next["id"])
+                    .ok_or("Missing parent")?;
+                inverse.push(reversal(old, next)?);
+            }
+        }
+        if let Some(id) = request_id.filter(|s| !s.is_empty()) {
+            uuid::Uuid::parse_str(id)?;
+            let prior: Option<String> = self
+                .db
+                .query_row(
+                    "SELECT entity FROM capture_receipts WHERE id=?",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if prior.is_some() {
+                return Ok(false);
+            }
+            let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+            let digest = haru_replica::key(serde_json::to_string(&ids)?.as_bytes());
+            self.commit_receipted(
+                &batch,
+                false,
+                media,
+                Some(generation),
+                Some((id, &digest)),
+            )?;
+            return Ok(true);
+        }
+        self.commit_checked(&batch, false, media, Some(generation))?;
+        Ok(true)
     }
     pub fn import_archive(&mut self, archive: &Value) -> Result<()> {
         if archive["domain"] != self.domain.name() || archive["format"] != 1 {
@@ -499,9 +1628,14 @@ impl Store {
             let version: i64 =
                 tx.query_row("SELECT generation FROM transport", [], |r| r.get(0))?;
             if expected != version {
-                return Err("Library changed. Try again.".into());
+                return Err(haru_model::Error::Conflict("Library changed. Try again."));
             }
         }
+        let prepared;
+        let rows = if self.domain == haru_model::Domain::Tasks {
+            prepared = crate::identifiers::prepare(&tx, rows, importing)?;
+            prepared.as_ref()
+        } else { rows };
         let deferred = importing || expected.is_some() && rows.iter().all(|r| r["revision"] == 1);
         if importing {
             let bound: bool =
@@ -520,7 +1654,7 @@ impl Store {
                 origin.record(&tx, id, rev)?;
             }
             if !deferred {
-                check_edges(&tx, table, self.domain, v)?;
+                check_edges(&tx, table, self.domain, v, false, &mut None)?;
             }
             let data = v.to_string();
             let count = if rev == 1 {
@@ -542,6 +1676,10 @@ impl Store {
                 );
             }
             crate::search::update(&tx, v)?;
+            if v["purged"] == true {
+                tx.execute("DELETE FROM rich_original WHERE entity=?1", [id])?;
+                tx.execute("DELETE FROM history WHERE entity=?1", [id])?;
+            }
             crate::replication::local(&tx, self.domain, self.peer, id, v)?;
             tx.execute(
                 "INSERT OR REPLACE INTO pending VALUES(?1,?2)",
@@ -550,8 +1688,10 @@ impl Store {
         }
         // All parents must be present before validating an unordered archive.
         if deferred {
+            // No writes during deferred validation. All rows see the same forest.
+            let mut projects = None;
             for row in rows {
-                check_edges(&tx, table, self.domain, row)?;
+                check_edges(&tx, table, self.domain, row, true, &mut projects)?;
             }
         }
         if let Some((id,digest))=receipt {
@@ -569,6 +1709,8 @@ fn check_edges(
     table: &str,
     domain: haru_model::Domain,
     row: &Value,
+    deferred: bool,
+    projects: &mut Option<haru_model::hierarchy::ListTree>,
 ) -> Result<()> {
     use haru_model::organization::{parent_kind, primary};
     use rusqlite::OptionalExtension;
@@ -667,6 +1809,7 @@ fn check_edges(
     if row["parentID"] != old["parentID"] {
         let mut seen = std::collections::HashSet::from([id.to_owned()]);
         let mut current = row.clone();
+        let mut ancestor_count = 0usize;
         while let Some(parent) = current["parentID"].as_str() {
             if !seen.insert(parent.to_owned()) {
                 return Err("Cannot move an item under itself".into());
@@ -675,8 +1818,254 @@ fn check_edges(
             if target["kind"].as_str() != parent_kind(&current)? {
                 return Err("Wrong parent type".into());
             }
+            if domain == haru_model::Domain::Tasks && row["kind"] == "project" {
+                if target["trashed"] == true || target["purged"] == true || target["archived"] == true {
+                    return Err("Destination list is unavailable".into());
+                }
+                ancestor_count += 1;
+            }
             current = target;
+        }
+        if domain == haru_model::Domain::Tasks && row["kind"] == "project" && ancestor_count > 0 {
+            // Before insertion a new ID cannot have a subtree in ListTree.
+            // Deferred inserts are already stored and can have children.
+            let height = if !deferred && old.is_null() {
+                1
+            } else {
+                if projects.is_none() {
+                    let mut stmt = tx.prepare(&format!(
+                        "SELECT data FROM {table} WHERE json_extract(data,'$.kind')='project'"
+                    ))?;
+                    let mut rows = Vec::new();
+                    for data in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                        rows.push(serde_json::from_str::<Value>(&data?)?);
+                    }
+                    *projects = Some(haru_model::hierarchy::ListTree::from_rows(&rows));
+                }
+                projects.as_ref().unwrap().subtree_height(id).max(1)
+            };
+            if ancestor_count + height > haru_model::hierarchy::MAX_LIST_DEPTH {
+                return Err("Lists can only be nested up to 4 levels deep".into());
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod task_move_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn project_depth_checks_new_children_and_existing_subtrees() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute("CREATE TABLE items(id TEXT PRIMARY KEY, data TEXT)", []).unwrap();
+        let domain = haru_model::Domain::Tasks;
+        let project = |id: &str, parent: Option<&str>| {
+            json!({"kind":"project", "id":id, "revision":1, "parentID":parent})
+        };
+        let mut parent = None;
+        let mut rows = Vec::new();
+        for id in ["a", "b", "c", "d"] {
+            let row = project(id, parent);
+            check_edges(&tx, "items", domain, &row, false, &mut None).unwrap();
+            tx.execute("INSERT INTO items VALUES(?,?)", [id, &row.to_string()]).unwrap();
+            parent = Some(id);
+            rows.push(row);
+        }
+        let mut tree = None;
+        for row in rows.iter().rev() {
+            check_edges(&tx, "items", domain, row, true, &mut tree).unwrap();
+        }
+        assert!(tree.is_some());
+        let fifth = project("e", Some("d"));
+        assert!(check_edges(&tx, "items", domain, &fifth, false, &mut None).is_err());
+        let root = project("z", None);
+        tx.execute("INSERT INTO items VALUES(?,?)", ["z", &root.to_string()]).unwrap();
+        let mut moved = project("a", Some("z"));
+        moved["revision"] = json!(2);
+        assert!(check_edges(&tx, "items", domain, &moved, false, &mut None).is_err());
+    }
+
+    #[test]
+    fn sparse_moves_preserve_order_and_leave_room() {
+        for mut ranks in [vec![None; 60], (0..60).map(Some).collect()] {
+            for i in 0..300 {
+                let from = (i * 43) % 60;
+                let to = if i < 100 { 0 } else { (i * 13) % 60 };
+                let value = ranks.remove(from);
+                ranks.insert(to, value);
+                let (a, base, step, b) = move_ranks(&ranks, to, 1);
+                for (j, slot) in ranks[a..b].iter_mut().enumerate() {
+                    *slot = Some(base + step * j as u64);
+                }
+                assert!(ranks.windows(2).all(|w| w[1].is_none() || w[0].is_some() && w[0] < w[1]));
+            }
+        }
+        assert_eq!(move_ranks(&[None; 1000], 0, 1).3, 1);
+        let mut dense: Vec<_> = (0..1000).map(Some).collect();
+        dense.swap(0, 1);
+        assert_eq!(move_ranks(&dense, 1, 1), (0, 0, 1, 3));
+    }
+
+    fn temp_store(name: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!(
+            "haru_task_move_{}_{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tasks.sqlite");
+        Store::open(path.to_str().unwrap(), haru_model::Domain::Tasks).unwrap()
+    }
+
+    fn seed_task(store: &mut Store, id: &str, title: &str, parent: Option<&str>, pos: u64) {
+        let mut row = json!({
+            "id": id,
+            "revision": 1,
+            "title": title,
+            "body": "",
+            "created": 100.0,
+            "modified": 100.0,
+            "project": "",
+            "links": [],
+            "pinned": false,
+            "trashed": false,
+            "position": pos,
+        });
+        if let Some(pid) = parent {
+            row["parentID"] = json!(pid);
+        }
+        store.save(&row).unwrap();
+    }
+
+    #[test]
+    fn matrix_move_preserves_matching_axes_and_undo_restores_selection() {
+        let mut store = temp_store("matrix");
+        seed_task(&mut store, "a", "Overdue", None, 0);
+        seed_task(&mut store, "b", "Pinned", None, 1);
+        let mut a = store.get("a").unwrap();
+        a["date"] = json!(150.0);
+        a["revision"] = json!(2);
+        store.save(&a).unwrap();
+        let mut b = store.get("b").unwrap();
+        b["pinned"] = json!(true);
+        b["priority"] = json!(3);
+        b["revision"] = json!(2);
+        store.save(&b).unwrap();
+
+        let mut request = json!({
+            "command": "move", "now": 200.0,
+            "targets": [{"id":"a","revision":2},{"id":"b","revision":2}],
+            "value": {"matrix":{"quadrant":0,"dayEnd":300.0}}
+        });
+        let token = store.change_selection(&request, true).unwrap();
+        let first = store.get("a").unwrap();
+        assert_eq!(first["date"], 150.0);
+        assert_eq!(first["priority"], 2);
+        let second = store.get("b").unwrap();
+        assert_eq!(second["date"], 200.0);
+        assert_eq!(second["priority"], 3);
+        assert_eq!(second["pinned"], true);
+        store.reverse_stack(&token, 210.0, vec![]).unwrap();
+        assert!(store.get("a").unwrap()["priority"].is_null());
+        assert!(store.get("b").unwrap()["date"].is_null());
+
+        request["targets"] = json!([{"id":"b","revision":store.get("b").unwrap()["revision"]}]);
+        request["value"]["matrix"]["quadrant"] = json!(2);
+        store.change_selection(&request, true).unwrap();
+        let delegated = store.get("b").unwrap();
+        assert_eq!(delegated["pinned"], false);
+        assert_eq!(delegated["priority"], 1);
+        assert_eq!(delegated["date"], 200.0);
+    }
+
+    #[test]
+    fn atomic_reparent_and_anchor_reorder_with_single_undo() {
+        let mut store = temp_store("reparent_reorder");
+        seed_task(&mut store, "t1", "Parent", None, 0);
+        seed_task(&mut store, "t2", "Child A", Some("t1"), 0);
+        seed_task(&mut store, "t3", "Loose", None, 1);
+
+        let token = store
+            .change_selection(
+                &json!({
+                    "command": "move",
+                    "now": 200.0,
+                    "targets": [{"id": "t3", "revision": 1}],
+                    "value": {
+                        "parent": "t1",
+                        "orderField": "position",
+                        "anchorID": "t2",
+                        "after": false
+                    }
+                }),
+                true,
+            )
+            .unwrap();
+
+        let t3 = store.get("t3").unwrap();
+        let t2 = store.get("t2").unwrap();
+        assert_eq!(t3["parentID"], json!("t1"));
+        assert_eq!(t3["position"], json!(0));
+        assert_eq!(t2["position"], json!(1));
+
+        // Single undo reverts both reparent and sibling reorder.
+        let (_redo, _) = store.reverse_stack(&token, 210.0, vec![]).unwrap();
+        let t3_reverted = store.get("t3").unwrap();
+        let t2_reverted = store.get("t2").unwrap();
+        assert!(t3_reverted["parentID"].is_null());
+        assert_eq!(t3_reverted["position"], json!(1));
+        assert_eq!(t2_reverted["position"], json!(0));
+    }
+
+    #[test]
+    fn rejects_cycle_when_moving_parent_under_descendant() {
+        let mut store = temp_store("cycle");
+        seed_task(&mut store, "p", "Parent", None, 0);
+        seed_task(&mut store, "c", "Child", Some("p"), 0);
+        seed_task(&mut store, "g", "Grandchild", Some("c"), 0);
+
+        let err = store.change_selection(
+            &json!({
+                "command": "move",
+                "now": 200.0,
+                "targets": [{"id": "p", "revision": 1}],
+                "value": { "parent": "g" }
+            }),
+            true,
+        );
+        assert!(err.is_err());
+        assert!(store.get("p").unwrap()["parentID"].is_null());
+    }
+
+    #[test]
+    fn normalizes_parent_and_child_in_same_selection() {
+        let mut store = temp_store("normalize");
+        seed_task(&mut store, "dest", "Dest", None, 0);
+        seed_task(&mut store, "p", "Parent", None, 1);
+        seed_task(&mut store, "c", "Child", Some("p"), 0);
+
+        store
+            .change_selection(
+                &json!({
+                    "command": "move",
+                    "now": 200.0,
+                    "targets": [
+                        {"id": "p", "revision": 1},
+                        {"id": "c", "revision": 1}
+                    ],
+                    "value": { "parent": "dest" }
+                }),
+                true,
+            )
+            .unwrap();
+
+        assert_eq!(store.get("p").unwrap()["parentID"], json!("dest"));
+        // Child stays under p rather than being flattened into dest.
+        assert_eq!(store.get("c").unwrap()["parentID"], json!("p"));
+    }
 }

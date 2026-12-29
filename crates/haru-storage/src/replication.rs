@@ -62,6 +62,12 @@ pub(crate) fn local(
         && value["revision"].as_i64().unwrap_or(1) > 1
         && !doc.frontier_is_empty()
     {
+        if value["richVersion"] == 1 && !doc.is_rich() {
+            tx.execute(
+                "INSERT OR IGNORE INTO rich_original VALUES(?,?)",
+                params![id, value["revision"].as_i64().unwrap() - 1],
+            )?;
+        }
         crate::history::remember(
             tx,
             id,
@@ -84,6 +90,7 @@ pub(crate) fn local(
 // checkpoint a fully integrated history, so restarting cannot lose dependencies.
 fn apply(tx: &Transaction, domain: Domain, table: &str, id: &str) -> Result<bool> {
     let doc = restore(tx, id)?;
+    let was_rich = doc.is_rich();
     let previous = doc.frontier();
     let mut stmt = tx.prepare(
         "SELECT record,payload FROM inbox WHERE entity=? AND error IS NULL ORDER BY rowid",
@@ -122,16 +129,91 @@ fn apply(tx: &Transaction, domain: Domain, table: &str, id: &str) -> Result<bool
             )
             .optional()?
             .unwrap_or(0);
+        let prior_parent: Option<String> = if domain == Domain::Tasks && rev > 0 {
+            tx.query_row(
+                "SELECT json_extract(data,'$.parentID') FROM tasks WHERE id=?",
+                [id],
+                |r| r.get(0),
+            )?
+        } else {
+            None
+        };
         let row = doc.project(domain, id, rev + 1)?;
         validate(domain, &row)?;
         if row.get("kind").is_none() {
+            if rev > 0 && !was_rich && row["richVersion"] == 1 {
+                tx.execute(
+                    "INSERT OR IGNORE INTO rich_original VALUES(?,?)",
+                    params![id, rev],
+                )?;
+            }
             crate::history::remember(tx, id, rev, &previous)?;
         }
         tx.execute(&format!("INSERT INTO {table} VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET revision=?2,data=?3"),params![id,rev+1,row.to_string()])?;
         crate::search::update(tx, &row)?;
         checkpoint(tx, id, &doc.snapshot()?)?;
+        if domain == Domain::Tasks && row.get("kind").is_none() {
+            reconcile_rollup(tx, id)?;
+            if let Some(parent) = prior_parent.filter(|p| row["parentID"] != *p) {
+                reconcile_rollup(tx, &parent)?;
+            }
+        }
     }
     Ok(applied)
+}
+
+// A child and its parent's completion travel in independent Loro packets.
+// Recompute the visible state from the original document on either arrival.
+// Never send a corrective edit for an intermediate, out-of-order snapshot.
+fn reconcile_rollup(tx: &Transaction, start: &str) -> Result<()> {
+    let mut cursor = Some(start.to_owned());
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = cursor.take() {
+        if !seen.insert(id.clone()) {
+            break;
+        }
+        let Some(data) = tx
+            .query_row("SELECT data FROM tasks WHERE id=?", [&id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        else {
+            break;
+        };
+        let current: Value = serde_json::from_str(&data)?;
+        cursor = current["parentID"].as_str().map(str::to_owned);
+        if !current["rollupAt"].is_number() {
+            continue;
+        }
+        let revision = current["revision"].as_i64().ok_or("Missing revision")?;
+        let doc = restore(tx, &id)?;
+        let mut projected = doc.project(Domain::Tasks, &id, revision)?;
+        if !haru_model::workflow::rolled_up(&projected) {
+            continue;
+        }
+        let unfinished: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE json_extract(data,'$.parentID')=?
+             AND json_extract(data,'$.kind') IS NULL AND json_extract(data,'$.trashed')=0
+             AND json_extract(data,'$.completed') IS NULL AND json_extract(data,'$.canceled') IS NULL)",
+            [&id], |r| r.get(0))?;
+        if unfinished {
+            projected["completed"] = Value::Null;
+            haru_model::workflow::restore_active_status(&mut projected);
+        }
+        if current["completed"] == projected["completed"] {
+            continue;
+        }
+        let next = revision.checked_add(1).ok_or("Invalid revision")?;
+        projected["revision"] = next.into();
+        validate(Domain::Tasks, &projected)?;
+        tx.execute(
+            "UPDATE tasks SET revision=?,data=? WHERE id=?",
+            params![next, projected.to_string(), id],
+        )?;
+        crate::search::update(tx, &projected)?;
+        checkpoint(tx, &id, &doc.snapshot()?)?;
+    }
+    Ok(())
 }
 
 impl Store {

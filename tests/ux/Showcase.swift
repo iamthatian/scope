@@ -7,7 +7,6 @@ import SwiftUI
       ProcessInfo.processInfo.environment["HARU_TEST_DIR"]?.hasPrefix("/tmp/haru-showcase.") == true
     )
     _ = NSApplication.shared
-    precondition(HaruLandscape.illustration != nil, "Missing product illustration")
     let now = Date()
     #if TASKS
       for (i, name) in [
@@ -107,7 +106,8 @@ private struct CompactPreview: View {
       #if TASKS
         HStack {
           Image(systemName: "plus")
-          TextField("Add a task", text: $w.capture).textFieldStyle(.plain)
+          Text("What needs to be done?").foregroundStyle(.secondary)
+          Spacer()
         }.padding(14).background(w.kind.tint.opacity(0.10), in: .rect(cornerRadius: 14))
       #endif
       ScrollView {

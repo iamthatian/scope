@@ -85,7 +85,7 @@ struct SecureZone: Sendable {
     let id = DomainTransport.id(packet.name)
     guard
       packet.name == "u1-"
-        + SHA256.hash(data: packet.payload).map({ String(format: "%02x", $0) }).joined()
+        + Data(SHA256.hash(data: packet.payload)).hex
     else { throw CocoaError(.fileReadCorruptFile) }
     let record = replacing ?? CKRecord(recordType: DomainTransport.recordType, recordID: id)
     let bytes = try snapshot.session.keys.crypt(true, packet: packet, session: snapshot.session)
@@ -228,7 +228,7 @@ extension SecureZone {
       guard current.session.pin.digest == initial.session.pin.digest else {
         throw CKError(.serverRecordChanged)
       }
-      guard name == "u1-" + SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined()
+      guard name == "u1-" + Data(SHA256.hash(data: bytes)).hex
       else { throw CocoaError(.fileReadCorruptFile) }
       if try transport.receive(packet) { notify_post(local.domain.scheme + ".changed") }
       let target = DomainTransport.id(name)

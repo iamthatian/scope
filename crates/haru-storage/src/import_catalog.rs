@@ -1,10 +1,8 @@
 //! Rebuild paths and tags in a single capture transaction. Vendor strings
 //! never become database identities. Ambiguous wiki links stay literal.
 use haru_model::{field, writing::normalize, Domain, Result};
-use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
 use uuid::Uuid;
 
 pub fn decorate(domain: Domain, rows: &mut [Value], existing: &[Value]) -> Result<Vec<Value>> {
@@ -102,8 +100,6 @@ pub fn decorate(domain: Domain, rows: &mut [Value], existing: &[Value]) -> Resul
             row["_wiki"] = json!(relative.to_lowercase().ends_with(".md"));
         }
     }
-    static WIKI: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\[\[([^\[\]\n#|]+)(?:\|([^\[\]\n]+))?\]\]").unwrap());
     for row in rows.iter_mut() {
         if row.as_object_mut().unwrap().remove("_wiki") != Some(json!(true)) {
             continue;
@@ -111,36 +107,27 @@ pub fn decorate(domain: Domain, rows: &mut [Value], existing: &[Value]) -> Resul
         let id = field(row, "id")?;
         let mut links = vec![];
         let mut seen = HashSet::new();
-        let mut out = String::new();
-        let mut fence = haru_model::writing::Fence::default();
-        for line in field(row, "body")?.split_inclusive('\n') {
-            if fence.code(line.trim_end()) || line.contains('`') {
-                out.push_str(line);
-                continue;
+        let body = field(row, "body")?;
+        let out = haru_model::markdown::rewrite(body, |link| {
+            if !link.wiki || link.image || link.target.contains('#') {
+                return Ok(None);
             }
-            let mut from = 0;
-            for cap in WIKI.captures_iter(line) {
-                let whole = cap.get(0).unwrap();
-                if line[..whole.start()].ends_with(['!', '\\']) {
-                    continue;
-                }
-                let key = cap[1].trim().trim_end_matches(".md");
-                let Some(Some(dest)) = targets.get(&normalize(key)) else {
-                    continue;
-                };
-                if dest == id {
-                    continue;
-                }
-                let label = cap.get(2).map_or(key, |v| v.as_str());
-                out.push_str(&line[from..whole.start()]);
-                out.push_str(&format!("[{label}](haru-notes://note/{dest})"));
-                from = whole.end();
-                if seen.insert(dest) {
-                    links.push(json!({"id":Uuid::new_v4().to_string().to_uppercase(),"relation":"related","source":{"domain":"Notes","id":id},"target":{"domain":"Notes","id":dest}}))
-                }
+            let key = link.target.trim().trim_end_matches(".md");
+            let Some(Some(dest)) = targets.get(&normalize(key)) else {
+                return Ok(None);
+            };
+            if dest == id {
+                return Ok(None);
             }
-            out.push_str(&line[from..]);
-        }
+            let label = body[link.range.clone()]
+                .strip_suffix("]]")
+                .and_then(|s| s.split_once('|'))
+                .map_or(key, |(_, label)| label);
+            if seen.insert(dest) {
+                links.push(json!({"id":Uuid::new_v4().to_string().to_uppercase(),"relation":"related","source":{"domain":"Notes","id":id},"target":{"domain":"Notes","id":dest}}))
+            }
+            Ok(Some(format!("[{label}]({})", Domain::Notes.link(dest))))
+        })?;
         row["links"] = json!(links);
         row["body"] = json!(out);
     }
@@ -151,13 +138,17 @@ pub fn decorate(domain: Domain, rows: &mut [Value], existing: &[Value]) -> Resul
 fn imports_preserve_catalog_and_rollback() -> Result<()> {
     let mut db = crate::Store::open(":memory:", Domain::Notes)?;
     let batch = json!({"now":1,"data":json!([
-        {"id":"one","title":"Books/One","relative":"Books/One.md","body":"[[Two|Next]]\n```\n[[Two]]\n```"},
+        {"id":"one","title":"Books/One","relative":"Books/One.md","body":"`[[Two]]` [[Two|Next]]\n```\n[[Two]]\n```"},
         {"id":"two","title":"Books/Two","relative":"Books/Two.md","body":"다음"}
     ]).to_string()});
     let rows = db.capture(&batch)?;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["title"], "One");
     assert_eq!(rows[0]["collectionID"], rows[1]["collectionID"]);
+    assert!(rows[0]["body"]
+        .as_str()
+        .unwrap()
+        .starts_with("`[[Two]]` [Next](haru-notes://note/two)"));
     assert_eq!(rows[0]["links"][0]["target"]["id"], "two");
     assert!(rows[0]["body"].as_str().unwrap().contains("[[Two]]"));
     assert_eq!(db.rows()?.len(), 3);
@@ -172,4 +163,43 @@ fn imports_preserve_catalog_and_rollback() -> Result<()> {
     assert_eq!(entry[0]["tagIDs"].as_array().unwrap().len(), 1);
     assert_eq!(entry[0]["place"], "서울");
     Ok(())
+}
+
+#[cfg(test)]
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(16))]
+    #[test]
+    fn rollback_and_history(body in "[한🙂a-z]{1,24}", title in "[A-Z]{1,12}") {
+        let mut db = crate::Store::open(":memory:", Domain::Notes).unwrap();
+        let first = json!({"id":"one","title":title,"body":body});
+        let batch = |rows: Value| json!({"now":1,"data":rows.to_string()});
+        db.capture(&batch(json!([first]))).unwrap();
+        let before = db.rows().unwrap();
+        let extra = json!({"id":"two","title":"Folder/Two","relative":"Folder/Two.md","body":body});
+        assert!(db.capture(&batch(json!([extra, first]))).is_err());
+        assert_eq!(db.rows().unwrap(), before);
+
+        let mut row = db.get("one").unwrap();
+        let revision = row["revision"].as_i64().unwrap();
+        row["revision"] = json!(revision + 1);
+        row["body"] = json!("new content");
+        row["modified"] = json!(2);
+        row["pinned"] = json!(true);
+        db.save(&row).unwrap();
+        let request = json!({"id":"one","version":revision,"revision":revision+1,"now":3});
+        db.version_content(&request, true).unwrap();
+        let restored = db.get("one").unwrap();
+        assert_eq!(restored["body"], body);
+        assert_eq!(restored["pinned"], true);
+        assert!(db.version_content(&request, true).is_err());
+    }
+
+    #[test]
+    fn private_journal_index(body in "[한🙂a-z]{1,24}") {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let journal = crate::Store::open(":memory:", Domain::Journal).unwrap();
+        journal.index(path.to_str().unwrap(), Some(&json!({"id":"one","body":body}))).unwrap();
+        assert!(!path.exists());
+    }
 }

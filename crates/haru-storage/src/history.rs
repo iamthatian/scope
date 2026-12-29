@@ -15,10 +15,22 @@ pub(crate) fn remember(tx: &Transaction, id: &str, rev: i64, frontier: &[u8]) ->
         params![id, rev, frontier],
     )?;
     // Retain recent typing and the last version of each of 48 active hours.
-    tx.execute("DELETE FROM history WHERE entity=?1 AND rev<=?2-30 AND rev NOT IN
+    tx.execute("DELETE FROM history WHERE entity=?1 AND rev<=?2-30 AND rev NOT IN (SELECT rev FROM rich_original WHERE entity=?1) AND rev NOT IN
         (SELECT max(rev) FROM history WHERE entity=?1 GROUP BY at/3600 ORDER BY max(rev) DESC LIMIT 48)",params![id,rev])?;
     Ok(())
 }
+// A bounded preview keeps large documents restorable even when comparing
+// them interactively would be expensive.
+fn changes(old: &str, new: &str) -> Option<String> {
+    if old.len() + new.len() > 256 * 1024 {
+        return None;
+    }
+    let diff = similar::TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(80))
+        .diff_lines(old, new);
+    Some(diff.unified_diff().context_radius(2).to_string())
+}
+
 impl Store {
     pub fn versions(&self, req: &Value) -> Result<Value> {
         let id = field(req, "id")?;
@@ -31,7 +43,7 @@ impl Store {
             .prepare("SELECT rev,at FROM history WHERE entity=? ORDER BY rev DESC")?;
         let rows = query
             .query_map([id], |row| {
-                Ok(json!({"id":row.get::<_,i64>(0)?,"date":row.get::<_,i64>(1)?-978307200}))
+                Ok(json!({"id":row.get::<_,i64>(0)?,"date":row.get::<_,i64>(1)?-haru_calendar::APPLE_EPOCH}))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"rows":rows}))
@@ -41,18 +53,39 @@ impl Store {
         let rev = req["version"].as_i64().ok_or("Choose a version")?;
         let mut current = self.get(id)?;
         if current.get("kind").is_some() || current["revision"] != req["revision"] {
-            return Err("Item changed. Reopen history.".into());
+            return Err(haru_model::Error::Conflict("Item changed. Reopen history."));
         }
         let (snapshot,frontier):(Vec<u8>,Vec<u8>)=self.db.query_row("SELECT d.snapshot,h.frontier FROM documents d INNER JOIN history h ON d.id=h.entity WHERE h.entity=? AND h.rev=?",params![id,rev],|row|Ok((row.get(0)?,row.get(1)?)))?;
         let past =
             Document::restore(Some(&snapshot))?.project_at(self.domain, id, rev, &frontier)?;
         if !restore {
-            return Ok(json!({"rows":[{"title":past["title"],"body":past["body"]}]}));
+            let compare = |key: &str| {
+                changes(
+                    past[key].as_str().unwrap_or_default(),
+                    current[key].as_str().unwrap_or_default(),
+                )
+            };
+            return Ok(json!({"rows":[{"title":past["title"],"body":past["body"],
+                "titleChanges": compare("title"), "bodyChanges": compare("body")}]}));
         }
         if current["trashed"] != false {
             return Err("Restore the item from Trash first".into());
         }
-        current["body"] = past["body"].clone();
+        for key in ["body", "richVersion", "richRuns", "embeds"] {
+            if let Some(value) = past.get(key) {
+                current[key] = value.clone();
+            } else {
+                current.as_object_mut().unwrap().remove(key);
+            }
+        }
+        // Preserve current files and recover references needed by past inline embeds.
+        for (_, file) in haru_model::attachments::embeds(&past) {
+            if current["attachments"].get(&file).is_none()
+                && past["attachments"].get(&file).is_some()
+            {
+                current["attachments"][&file] = past["attachments"][&file].clone();
+            }
+        }
         if self.domain != haru_model::Domain::Journal {
             current["title"] = past["title"].clone();
         }
@@ -64,4 +97,43 @@ impl Store {
         self.save(&current)?;
         Ok(json!({}))
     }
+}
+
+#[test]
+fn compare_versions() {
+    assert_eq!(changes("same", "same").unwrap(), "");
+    let diff = changes("first\n이전\n", "first\n이후\n").unwrap();
+    assert!(diff.contains("-이전\n+이후"));
+    assert!(changes("", &"a".repeat(262145)).is_none());
+}
+
+#[test]
+fn rich_original_survives_pruning() {
+    let mut db = Store::open(":memory:", haru_model::Domain::Notes).unwrap();
+    let old = "**Hello** 🌱\n=={green}ok==";
+    let first = json!([{"id":"one","title":"test","body":old}]);
+    db.capture(&json!({"now":1,"data":first.to_string()}))
+        .unwrap();
+    let mut row = db.get("one").unwrap();
+    let original = row["revision"].as_i64().unwrap();
+    let input = haru_model::rich::input(old, &[]);
+    row["body"] = input["body"].clone();
+    row["richVersion"] = json!(1);
+    row["richRuns"] = input["richRuns"].clone();
+    for n in 1..=40 {
+        row["revision"] = json!(original + n);
+        row["modified"] = json!(n + 1);
+        row["title"] = json!(format!("Test {n}"));
+        db.save(&row).unwrap();
+    }
+    let current = db.get("one").unwrap();
+    assert_eq!(haru_model::attachments::export_markdown(&current), old);
+    db.version_content(
+        &json!({"id":"one","version":original,"revision":original+40,"now":50}),
+        true,
+    )
+    .unwrap();
+    let restored = db.get("one").unwrap();
+    assert_eq!(restored["body"], old);
+    assert!(restored.get("richVersion").is_none());
 }

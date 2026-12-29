@@ -11,68 +11,111 @@ private final class SearchDraft: ObservableObject {
 
 struct SearchFilters<Record: Entity>: View {
   @ObservedObject var library: Library<Record>
+  @SwiftUI.State private var saving = false
   @StateObject private var draft: SearchDraft
   @Environment(\.dismiss) private var dismiss
   init(library: Library<Record>, record: CollectionRecord) {
     self.library = library
     _draft = StateObject(wrappedValue: SearchDraft(record: record))
+    #if !TASKS
+    _saving = SwiftUI.State(initialValue: record.revision == 0 && !record.name.isEmpty)
+    #endif
   }
   var body: some View {
     NavigationStack {
       Form {
-        #if TASKS
-          TaskCriteria(criteria: $draft.criteria, catalog: library.catalog)
-        #endif
         Section {
-          TextField("Contains", text: $draft.criteria.text)
-          if library.kind != .journal { Toggle("Title only", isOn: $draft.criteria.titleOnly) }
+          HaruSearchField(
+            text: $draft.criteria.text,
+            placeholder: "Contains…",
+            variant: .subtle,
+            scale: .regular
+          )
+          Toggle("Title only", isOn: $draft.criteria.titleOnly)
           picker(library.kind.primary, $draft.criteria.collection)
           picker(.tag, $draft.criteria.tag)
           Toggle(
-            "Include nested groups and tags",
+            "Include nested groups and \(library.kind.tagPlural)",
             isOn: Binding(
               get: { draft.criteria.descendants == true }, set: { draft.criteria.descendants = $0 })
           )
           Toggle("Has attachments", isOn: $draft.criteria.filesOnly)
-          Toggle(
-            library.kind == .journal ? "Favorites only" : "Pinned only",
-            isOn: $draft.criteria.starred)
+          if library.kind != .journal {
+            Toggle("Pinned only", isOn: $draft.criteria.starred)
+          }
         } footer: {
-          Text("Use quotes for an exact phrase, ㅅㅇ for 서울, or a trailing ~ for a typo, like meetign~.")
+          Text(
+            "Use quotes for an exact phrase, ㅅㅇ for 서울, or a trailing ~ for a typo, like meetign~.")
         }
         Section(library.kind == .journal ? "Entry date" : "Last modified") {
           date("From", $draft.criteria.start, exclusive: false)
           date("Through", $draft.criteria.end, exclusive: true)
         }
+        #if TASKS
+          TaskCriteria(criteria: $draft.criteria, catalog: library.catalog)
+        #endif
         Section {
-          TextField("Saved search name", text: $draft.record.name)
-          Button("Save and apply") {
-            draft.record.filter = draft.criteria
-            if library.saveGroup(draft.record) { apply() }
-          }.disabled(
-            draft.record.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || invalid)
-          if draft.record.revision > 0 {
-            Button("Delete saved search", role: .destructive) {
-              var removed = draft.record
-              removed.removed = true
-              if library.saveGroup(removed) { dismiss() }
+          #if !TASKS
+          if draft.record.revision == 0 {
+            Toggle(library.kind == .tasks ? "Save as filter" : "Save as a view", isOn: $saving)
+          }
+          if saving || draft.record.revision > 0 {
+            HaruTextField(
+              title: library.kind == .tasks ? "Filter name" : "View name",
+              text: $draft.record.name,
+              placeholder: library.kind == .tasks ? "Filter name" : "View name",
+              variant: .form
+            )
+            if draft.record.revision > 0 {
+              HaruButton(
+                library.kind == .tasks ? "Delete filter" : "Delete saved search",
+                role: .destructive
+              ) {
+                var removed = draft.record
+                removed.removed = true
+                if library.saveGroup(removed) { dismiss() }
+              }
+              .buttonStyle(.haru(.destructive, scale: .compact))
             }
           }
+          #endif
           if invalid {
-            Text(
-              draft.criteria.rule?.valid == false
-                ? "Finish each condition or remove it."
-                : "Choose an end date on or after the start date."
-            ).foregroundStyle(.red)
+            HaruFieldMessage(
+              validation: .error(
+                draft.criteria.rule?.valid == false
+                  ? "Finish each condition or remove it."
+                  : "Choose an end date on or after the start date."
+              )
+            )
           }
-          if let message = library.error { Text(message).foregroundStyle(.red) }
+          if let message = library.error {
+            HaruFieldMessage(validation: .error(message))
+          }
         }
-      }.formStyle(.grouped)
-        .navigationTitle("Search filters")
+      }
+      .formStyle(.grouped)
+      .haruDomainTheme(library.kind)
+      .haruPresentationScope()
+      .navigationTitle("Filters")
         .toolbar {
-          ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+          ToolbarItem(placement: .cancellationAction) { HaruButton("Cancel") { dismiss() } }
+          ToolbarItem(placement: .automatic) {
+            HaruButton("Reset") { draft.criteria = SearchFilter() }.disabled(
+              draft.criteria == SearchFilter())
+          }
           ToolbarItem(placement: .confirmationAction) {
-            Button("Apply") { apply() }.disabled(invalid)
+            HaruButton(saving || draft.record.revision > 0 ? "Save" : "Apply") {
+              if saving || draft.record.revision > 0 {
+                draft.record.filter =
+                  library.kind == .tasks ? draft.criteria.criteriaOnly : draft.criteria
+                guard library.saveGroup(draft.record) else { return }
+              }
+              apply()
+            }.disabled(
+              invalid
+                || ((saving || draft.record.revision > 0)
+                  && draft.record.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            )
           }
         }
     }
@@ -88,19 +131,35 @@ struct SearchFilters<Record: Entity>: View {
     return false
   }
   func apply() {
-    library.filter = draft.criteria
-    dismiss()
     #if TASKS
-      if draft.criteria.layout == "Board", let tasks = library as? TaskList {
-        DispatchQueue.main.async { tasks.review = .board }
+      if let tasks = library as? TaskList {
+        tasks.applySavedFilter(draft.criteria)
+        dismiss()
+        return
       }
     #endif
+    library.filter = draft.criteria
+    dismiss()
   }
   func picker(_ kind: GroupKind, _ binding: Binding<String?>) -> some View {
-    Picker(kind.label, selection: binding) {
-      Text("Any").tag(nil as String?)
-      ForEach(library.catalog.groups(kind)) { item in
-        Text(library.catalog.label(item.id)).tag(Optional(item.id))
+    let label = library.kind.groupLabel(kind)
+    let options: [HaruSelectionOption<String>] =
+      [HaruSelectionOption(id: "__any__", title: "Any")]
+      + library.catalog.groups(kind).map { item in
+        HaruSelectionOption(id: item.id, title: library.catalog.label(item.id))
+      }
+    return HaruPropertyRow(label: label, labelWidth: 96) {
+      HaruReferencePicker(
+        label: label,
+        selection: binding.wrappedValue ?? "__any__",
+        options: options,
+        placeholder: "Any",
+        variant: .subtle,
+        scale: .compact,
+        popoverID: "filter-\(kind.rawValue)",
+        onClear: { binding.wrappedValue = nil }
+      ) { chosen in
+        binding.wrappedValue = chosen == "__any__" ? nil : chosen
       }
     }
   }
@@ -110,17 +169,18 @@ struct SearchFilters<Record: Entity>: View {
       guard let interval = calendar.dateInterval(of: .day, for: day) else { return }
       choice.wrappedValue = exclusive ? interval.end : interval.start
     }
-    return HStack {
-      if let value = choice.wrappedValue {
-        DatePicker(
-          label,
-          selection: Binding(
-            get: { exclusive ? value.addingTimeInterval(-1) : value }, set: choose),
-          displayedComponents: .date)
-        Button("Clear") { choice.wrappedValue = nil }
-      } else {
-        Button(label + "…") { choose(Date()) }
-      }
+    let displayDate = choice.wrappedValue.map { exclusive ? $0.addingTimeInterval(-1) : $0 }
+    return HaruPropertyRow(label: label, labelWidth: 96) {
+      HaruDatePicker(
+        label: label,
+        date: displayDate,
+        placeholder: "Any date",
+        variant: .subtle,
+        scale: .compact,
+        popoverID: "filter-date-\(label)",
+        onClear: { choice.wrappedValue = nil },
+        onSelect: choose
+      )
     }
   }
 }

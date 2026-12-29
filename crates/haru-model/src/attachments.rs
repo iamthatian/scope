@@ -1,0 +1,207 @@
+use crate::{field, Domain, Result};
+use serde_json::Value;
+
+const KINDS: [&str; 6] = ["image", "pdf", "audio", "video", "file", "sealed"];
+
+fn valid_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+/// Parse a cross-app inline entity embed identifier (`task_<uuid>`,
+/// `note_<uuid>`, or `journal_<uuid>`).
+pub fn parse_entity_embed(id: &str) -> Option<(Domain, &str)> {
+    let (domain, rest) = if let Some(rest) = id.strip_prefix("task_") {
+        (Domain::Tasks, rest)
+    } else if let Some(rest) = id.strip_prefix("note_") {
+        (Domain::Notes, rest)
+    } else if let Some(rest) = id.strip_prefix("journal_") {
+        (Domain::Journal, rest)
+    } else {
+        return None;
+    };
+    valid_uuid(rest).then_some((domain, rest))
+}
+
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn validate(row: &Value) -> Result<()> {
+    if let Some(map) = row.get("attachments").filter(|v| !v.is_null()) {
+        let map = map.as_object().ok_or("Invalid attachments")?;
+        for (id, item) in map {
+            if !valid_id(id) || field(item, "id")? != id {
+                return Err("Invalid attachment identity".into());
+            }
+            if !crate::markdown::valid_key(field(item, "key")?) {
+                return Err("Invalid attachment key".into());
+            }
+            let name = field(item, "name")?;
+            if name.is_empty() || name.chars().count() > 255 || name.chars().any(char::is_control) {
+                return Err("Invalid attachment name".into());
+            }
+            if !KINDS.contains(&field(item, "kind")?) {
+                return Err("Invalid attachment kind".into());
+            }
+            if !item["uti"].is_null() {
+                let uti = item["uti"].as_str().ok_or("Invalid attachment type")?;
+                if uti.len() > 128 || uti.chars().any(char::is_control) {
+                    return Err("Invalid attachment type".into());
+                }
+            }
+            if !item["bytes"].is_null() {
+                let bytes = item["bytes"].as_u64().ok_or("Invalid attachment size")?;
+                if bytes as usize > haru_text::MAX_FILE_BYTES {
+                    return Err("Attachment exceeds size limit".into());
+                }
+            }
+            for dim in ["width", "height"] {
+                if !item[dim].is_null()
+                    && !item[dim]
+                        .as_u64()
+                        .is_some_and(|n| (1..=100_000).contains(&n))
+                {
+                    return Err("Invalid attachment dimensions".into());
+                }
+            }
+            if !item["duration"].is_null()
+                && !item["duration"]
+                    .as_f64()
+                    .is_some_and(|d| d.is_finite() && d >= 0.0)
+            {
+                return Err("Invalid attachment duration".into());
+            }
+            if !item["created"].is_null() && !item["created"].as_f64().is_some_and(f64::is_finite) {
+                return Err("Invalid attachment timestamp".into());
+            }
+            if !item["transcript"].is_null() && !item["transcript"].is_string() {
+                return Err("Invalid attachment transcript".into());
+            }
+        }
+    }
+    if let Some(embeds) = row.get("embeds").filter(|v| !v.is_null()) {
+        let list = embeds.as_array().ok_or("Invalid embeds")?;
+        let mut previous = None;
+        for entry in list {
+            let offset = entry["offset"].as_u64().ok_or("Invalid embed offset")?;
+            let id = field(entry, "id")?;
+            if !valid_id(id) {
+                return Err("Invalid embed identity".into());
+            }
+            if previous.is_some_and(|prev| offset <= prev) {
+                return Err("Embed offsets must be strictly increasing".into());
+            }
+            previous = Some(offset);
+        }
+    }
+    Ok(())
+}
+
+pub fn embeds(row: &Value) -> Vec<(usize, String)> {
+    row["embeds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some((e["offset"].as_u64()? as usize, e["id"].as_str()?.to_owned())))
+        .collect()
+}
+
+pub fn blob_keys(row: &Value) -> impl Iterator<Item = &str> {
+    row["attachments"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter_map(|item| item["key"].as_str())
+        .chain(
+            row["richRuns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["kind"] == "url" || r["kind"] == "image")
+                .filter_map(|r| r["value"].as_str()?.strip_prefix("haru-file:")),
+        )
+}
+
+pub fn has_attachments(row: &Value) -> bool {
+    blob_keys(row).next().is_some()
+        || row["attachments"]
+            .as_object()
+            .is_some_and(|m| !m.is_empty())
+        || row["body"]
+            .as_str()
+            .is_some_and(|b| b.contains("](haru-file:"))
+}
+
+/// Render a document's body with inline embeds expanded to Markdown links for
+/// plain-Markdown export, plus any unembedded shelf attachments appended.
+pub fn export_markdown(row: &Value) -> String {
+    let projected;
+    let row = if row["richVersion"] == 1 {
+        projected = crate::rich::export(row);
+        &projected
+    } else {
+        row
+    };
+    let body = row["body"].as_str().unwrap_or_default();
+    let attachments = row["attachments"].as_object();
+    let list = embeds(row);
+    if list.is_empty() && attachments.is_none_or(|m| m.is_empty()) {
+        return body.to_owned();
+    }
+    let mut embedded_ids = std::collections::BTreeSet::new();
+    let mut out = String::with_capacity(body.len());
+    let mut by_byte = std::collections::BTreeMap::new();
+    for (utf16_offset, id) in list {
+        if let Some(byte) = haru_text::byte_at_utf16(body, utf16_offset) {
+            if body[byte..].starts_with('\u{fffc}') {
+                by_byte.insert(byte, id);
+            }
+        }
+    }
+    let mut last = 0;
+    for (byte, id) in by_byte {
+        out.push_str(&body[last..byte]);
+        if let Some(att) = attachments.and_then(|m| m.get(&id)) {
+            if let (Some(name), Some(key)) = (att["name"].as_str(), att["key"].as_str()) {
+                embedded_ids.insert(id);
+                out.push_str(&crate::markdown::attachment(name, key));
+            }
+        } else if let Some((domain, uuid)) = parse_entity_embed(&id) {
+            let label = match domain {
+                Domain::Tasks => "Task",
+                Domain::Notes => "Note",
+                Domain::Journal => "Journal entry",
+            };
+            out.push_str(&format!("[{label}]({})", domain.link(uuid)));
+        }
+        last = byte + '\u{fffc}'.len_utf8();
+    }
+    out.push_str(&body[last..]);
+    if let Some(map) = attachments {
+        let mut unembedded: Vec<_> = map
+            .iter()
+            .filter(|(id, _)| !embedded_ids.contains(id.as_str()))
+            .collect();
+        unembedded.sort_by_key(|(id, _)| *id);
+        for (_, att) in unembedded {
+            if let (Some(name), Some(key)) = (att["name"].as_str(), att["key"].as_str()) {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&crate::markdown::attachment(name, key));
+            }
+        }
+    }
+    out
+}

@@ -10,71 +10,56 @@ struct WritingMenu: View {
   let applyTemplate: (String) -> Void
   let copyReference: () -> Void
   let copyBlock: () -> Void
-  let paragraph: (String) -> Void
-  let list: (String) -> Void
-  let wrap: (String) -> Void
+  let style: (WritingAction) -> Void
   let fold, unfold: () -> Void
   let jump: (Int) -> Void
   let find: () -> Void
   let insert: (String) -> Void
-  let link: () -> Void
   let source: () -> Void
   let pastePlain: () -> Void
   var body: some View {
-    Menu {
-      Section("Text") {
-        Button("Bold", systemImage: "bold") { wrap("**") }
-        Button("Italic", systemImage: "italic") { wrap("*") }
-        Button("Strikethrough", systemImage: "strikethrough") { wrap("~~") }
-        Button("Inline code", systemImage: "chevron.left.forwardslash.chevron.right") { wrap("`") }
-      }
-      Section("Lists") {
-        Button("Bulleted list", systemImage: "list.bullet") { list("• ") }
-        Button("Numbered list", systemImage: "list.number") { list("1. ") }
-        Button("Checklist", systemImage: "checklist") { list("- [ ] ") }
-      }
-      Menu("Paragraph") {
-        Button("Heading") { paragraph("# ") }
-        Button("Subheading") { paragraph("## ") }
-        Button("Quote") { paragraph("> ") }
-        Button("Body") { paragraph("") }
-      }
-      Menu("Insert") {
-        Button("Link…", action: link)
-        Button("Copy item link", action: copyReference)
-        Button("Copy paragraph link", action: copyBlock)
-        Menu("Table") {
-          Button("Insert table") { insert("table") }
-          Button("Add row") { insert("row") }
-          Button("Add column") { insert("column") }
+    HaruActionPopover {
+      HaruActionGroup("Insert") {
+        HaruButton("Copy link", action: copyReference)
+        HaruButton("Copy paragraph link", action: copyBlock)
+        HaruActionGroup("Table") {
+          HaruButton("Insert table") { style(WritingAction.table) }
+          HaruButton("Add row") { insert("row") }
+          HaruButton("Add column") { insert("column") }
         }
-        Menu("Templates") {
+        HaruActionGroup("Templates") {
           ForEach(templates) { template in
-            Button(template.name) { applyTemplate(template.body) }
+            HaruButton(verbatim: template.name) { applyTemplate(template.body) }
           }
-          Button("Manage templates…", action: manageTemplates)
+          HaruButton("Manage templates…", action: manageTemplates)
         }
-        Button("Code block") { insert("code") }
-        Button("Divider") { insert("divider") }
-        if let extract { Button("Extract selection into a note", action: extract) }
+        ForEach([WritingAction.code, WritingAction.divider]) { action in
+          HaruButton(verbatim: action.title, systemImage: action.symbol) { style(action) }
+        }
+        if let extract { HaruButton("Extract selection into a note", action: extract) }
         if !notes.isEmpty {
-          Menu("Embed note") { ForEach(notes) { note in Button(note.name) { embed(note) } } }
+          HaruActionGroup("Embed note") { ForEach(notes) { note in HaruButton(verbatim: note.name) { embed(note) } } }
         }
-        Button("Insert display equation") { insert("formula") }
-        Button("Convert selection to Unicode math") { insert("notation") }
-        Button("Footnote") { insert("footnote") }
+        HaruButton("Insert display equation") { insert("formula") }
+        HaruButton("Convert selection to Unicode math") { insert("notation") }
+        HaruButton("Footnote") { insert("footnote") }
       }
-      Menu("Editor") {
-        Button("Toggle Markdown source", action: source)
-        Button("Paste plain text", action: pastePlain)
-        Button("Find and Replace…", action: find)
+      HaruActionGroup("Text styles") {
+        ForEach(WritingAction.all) { action in
+          HaruButton(verbatim: action.title, systemImage: action.symbol) { style(action) }
+        }
+      }
+      Section("Editor") {
+        HaruButton("Toggle Markdown source", action: source)
+        HaruButton("Paste plain text", action: pastePlain)
+        HaruButton("Find and Replace…", action: find)
         if bodyText.contains("#") {
-          Button("Fold or unfold section", action: fold).keyboardShortcut(
+          HaruButton("Fold or unfold section", action: fold).keyboardShortcut(
             "[", modifiers: [.command, .option])
-          Button("Expand all sections", action: unfold)
-          Menu("Outline") {
+          HaruButton("Expand all sections", action: unfold)
+          HaruActionGroup("Outline") {
             ForEach(Storage.outline(bodyText), id: \.offset) { heading in
-              Button(String(repeating: "  ", count: heading.level - 1) + heading.title) {
+              HaruButton(verbatim: String(repeating: "  ", count: heading.level - 1) + heading.title) {
                 jump(heading.offset)
               }
             }
@@ -82,11 +67,11 @@ struct WritingMenu: View {
         }
       }
     } label: {
-      Label("Format", systemImage: "textformat").labelStyle(.iconOnly)
+      Label("Writing tools", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
     }
-    .help("Format, find and navigate")
+    .haruTooltip(String(localized: "Insert, find and navigate"))
     #if os(macOS)
-      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+      .fixedSize()
     #endif
   }
 }

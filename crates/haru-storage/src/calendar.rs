@@ -44,7 +44,7 @@ impl Store {
             let anchor = json!({"task":calendar::task_fields(&task),"event":calendar::event_fields(&event)?});
             let rev = v["revision"].as_i64().ok_or("Missing task revision")?;
             if task["revision"] != rev {
-                return Err("Task changed".into());
+                return Err(haru_model::Error::Conflict("Task changed"));
             }
             let changed = self.db.execute(
                 "INSERT INTO calendar_links(event,task,anchor)
@@ -53,7 +53,7 @@ impl Store {
                 rusqlite::params![name, id, anchor.to_string(), rev],
             )?;
             if changed != 1 || task["revision"] != rev {
-                return Err("Task changed. Review the block again.".into());
+                return Err(haru_model::Error::Conflict("Task changed. Review the block again."));
             }
             return Ok(json!({}));
         }

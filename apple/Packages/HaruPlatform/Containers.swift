@@ -29,8 +29,7 @@ extension Storage {
   }
 
   static func importSnapshot(_ kind: Kind, from old: String) throws {
-    var request = try Request(kind, "migrationSnapshot")
-    request.data = old
+    let request = try Request(kind, .migrationSnapshot(data: old))
     _ = try perform(request, as: String.self)
   }
 

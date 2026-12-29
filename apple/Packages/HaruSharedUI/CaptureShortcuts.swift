@@ -26,6 +26,8 @@ struct SaveCaptureIntent: AppIntent {
 struct CaptureShortcuts: AppShortcutsProvider {
   static var appShortcuts: [AppShortcut] {
     #if TASKS
+      AppShortcut(intent: SetHabitMeasurement(), phrases: ["Log a habit in \(.applicationName)"],
+                  shortTitle: "Set Habit Amount", systemImageName: "repeat.circle")
       AppShortcut(intent: AddHaruTask(), phrases: ["Add a task in \(.applicationName)"],
                   shortTitle: "Add Task", systemImageName: "checkmark.circle")
       AppShortcut(intent: EmailToTask(), phrases: ["Create a task from email in \(.applicationName)"],

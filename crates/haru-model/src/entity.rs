@@ -6,12 +6,14 @@ pub use haru_api::Domain;
 pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key]
         .as_str()
-        .ok_or_else(|| format!("Missing {key}").into())
+        .ok_or_else(|| crate::Error::Missing(key.into()))
 }
 
 pub fn validate(domain: Domain, v: &Value) -> Result<(&str, i64)> {
     let id = field(v, "id")?;
     field(v, "body")?;
+    crate::rich::runs(v)?;
+    crate::attachments::validate(v)?;
     crate::organization::check(domain, v)?;
     if v.get("kind").is_none() {
         match domain {

@@ -1,4 +1,14 @@
 import Foundation
+import os
+
+enum GraphTrace {
+  static let log = OSSignposter(subsystem: "Haru", category: "Graph")
+  static func measure<T>(_ name: StaticString, _ work: () throws -> T) rethrows -> T {
+    let state = log.beginInterval(name, id: log.makeSignpostID())
+    defer { log.endInterval(name, state) }
+    return try work()
+  }
+}
 
 enum GraphProjection: String, Codable, CaseIterable {
   case dependencies, backlinks, all
@@ -27,8 +37,9 @@ struct GraphSnapshot: Decodable, Sendable {
     let blocking: Bool
     let points: [[CGFloat]]
   }
-  let nodes: [Node]
-  let edges, conflicts: [Edge]
+  var nodes: [Node]
+  var edges: [Edge]
+  let conflicts: [Edge]
   let width, height, cardWidth, cardHeight: CGFloat
   let ready, order, criticalPath: [String]
   let criticalMinutes: Int?
@@ -42,7 +53,8 @@ actor GraphReader {
   static let shared = GraphReader()
   func read(_ request: Storage.Request) throws -> GraphSnapshot {
     try Task.checkCancellation()
-    guard let graph = try Storage.perform(request, as: GraphSnapshot.self).rows?.first
+    let result = try GraphTrace.measure("Projection") { try Storage.perform(request, as: GraphSnapshot.self) }
+    guard let graph = result.rows?.first
     else { throw CocoaError(.coderReadCorrupt) }
     return graph
   }

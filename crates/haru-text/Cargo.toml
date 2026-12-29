@@ -1,0 +1,9 @@
+[package]
+name = "haru-text"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+icu_properties = "2.4"
+pulldown-cmark = {version="0.13",default-features=false}
+unicode-normalization = "0.1"

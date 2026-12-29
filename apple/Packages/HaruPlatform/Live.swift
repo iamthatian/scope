@@ -111,7 +111,7 @@
           old.save(row)
           try check(old.items.count == 1 && old.error == nil, "Seed write failed")
           try exerciseBoard(old)
-          let source = try Storage.Request(domain, "load").path
+          let source = try Storage.Request(domain, .load(version: nil)).path
           legacy = false
           try Storage.importSnapshot(domain, from: source)
           let copy = Library<T>()

@@ -46,6 +46,14 @@
               return
             }
           #endif
+          #if TASKS && HARU_ACCEPTANCE && targetEnvironment(simulator)
+            if ProcessInfo.processInfo.environment["HARU_TIMELINE_SNAPSHOTS"] == "1",
+              ProcessInfo.processInfo.environment["HARU_DISPOSABLE"] == "1" {
+              try await Acceptance.scheduleSnapshots()
+              Acceptance.finish("PASS Timeline snapshots")
+              return
+            }
+          #endif
           try UXWorkload.seed()
           let start = CACurrentMediaTime()
           let w = AppModel()

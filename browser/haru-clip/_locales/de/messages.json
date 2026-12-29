@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "Webclipper für Haru"
+  },
+  "description": {
+    "message": "Text oder Artikel mit Quelle als Markdown für Haru speichern."
+  },
+  "title": {
+    "message": "Titel"
+  },
+  "text": {
+    "message": "Ausgewählter Text oder Artikel"
+  },
+  "source": {
+    "message": "Quell-URL"
+  },
+  "task": {
+    "message": "In Haru Tasks prüfen"
+  },
+  "save": {
+    "message": "Markdown sichern"
+  },
+  "instructions": {
+    "message": "Datei in Haru über Capture and export → Choose files importieren."
+  },
+  "selectText": {
+    "message": "Text markieren und Erweiterung erneut öffnen."
+  },
+  "unavailable": {
+    "message": "Diese Seite lässt sich nicht speichern. Versuche es mit einem Webartikel."
+  },
+  "invalidURL": {
+    "message": "HTTP- oder HTTPS-URL ohne Anmeldedaten eingeben."
+  },
+  "tooLarge": {
+    "message": "Weniger als 32 MiB Text auswählen."
+  },
+  "missingTitle": {
+    "message": "Titel eingeben."
+  },
+  "tooLong": {
+    "message": "Auswahl kürzen oder Markdown sichern."
+  }
+}

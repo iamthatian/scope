@@ -1,0 +1,44 @@
+{
+  "clipName": {
+    "message": "Webclipper voor Haru"
+  },
+  "description": {
+    "message": "Bewaar tekst of een artikel met bron als Markdown voor Haru."
+  },
+  "title": {
+    "message": "Titel"
+  },
+  "text": {
+    "message": "Geselecteerde tekst of artikel"
+  },
+  "source": {
+    "message": "Bron-URL"
+  },
+  "task": {
+    "message": "Controleer in Haru Tasks"
+  },
+  "save": {
+    "message": "Bewaar Markdown"
+  },
+  "instructions": {
+    "message": "Importeer het bestand in Haru via Capture and export → Choose files."
+  },
+  "selectText": {
+    "message": "Selecteer tekst en open de extensie opnieuw."
+  },
+  "unavailable": {
+    "message": "Deze pagina kan niet worden bewaard. Probeer een webartikel."
+  },
+  "invalidURL": {
+    "message": "Voer een HTTP- of HTTPS-URL zonder inloggegevens in."
+  },
+  "tooLarge": {
+    "message": "Selecteer minder dan 32 MiB tekst."
+  },
+  "missingTitle": {
+    "message": "Voer een titel in."
+  },
+  "tooLong": {
+    "message": "Verkort de selectie of bewaar als Markdown."
+  }
+}

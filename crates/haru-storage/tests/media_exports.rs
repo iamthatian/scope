@@ -11,8 +11,8 @@ fn roundtrip(domain: Domain, sources: Value, media: Value, count: usize) -> Resu
     let plan = plan_import(domain, &req)?;
     assert_eq!(plan["names"].as_array().unwrap().len(), names.len());
     req["media"] = media.clone();
-    let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
-    fs::create_dir(&dir)?;
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let db = dir.join("library.sqlite");
     let open = || Store::open_encrypted(db.to_str().unwrap(), domain, &[42; 32]);
     let rows = open()?.capture(&req)?;
@@ -44,7 +44,6 @@ fn roundtrip(domain: Domain, sources: Value, media: Value, count: usize) -> Resu
         );
     }
     drop(reopened);
-    fs::remove_dir_all(dir)?;
     Ok(rows)
 }
 fn page(root: &Path, path: &str, html: bool) -> Result<Value> {

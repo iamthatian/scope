@@ -5,7 +5,7 @@ import Security
 /// Exactly one engine for the owning application's private database.
 actor CloudSync: CKSyncEngineDelegate {
   let domain: Kind
-  let report: @MainActor @Sendable (String?) -> Void
+  private let presentation: SyncRefresh
   private var engine: CKSyncEngine?
   private var transport: DomainTransport?
   private var container: CKContainer?
@@ -21,7 +21,7 @@ actor CloudSync: CKSyncEngineDelegate {
 
   init(domain: Kind, report: @escaping @MainActor @Sendable (String?) -> Void) {
     self.domain = domain
-    self.report = report
+    presentation = SyncRefresh(notify: { notify_post(domain.scheme + ".changed") }, report: report)
   }
 
   var isBound: Bool { engine != nil && !stopped }
@@ -71,14 +71,14 @@ actor CloudSync: CKSyncEngineDelegate {
       let active = CKSyncEngine(configuration)
       engine = active
       try await flush()
-      if !waitingForKey { await report(nil) }
+      if !waitingForKey { await presentation.report(nil) }
     } catch {
       if let pending = error as? LibraryProtection.PendingSyncKey {
         await pauseForKey(pending)
       } else if (error as? CKError)?.code == .notAuthenticated {
         await pauseForAccountChange()
       } else {
-        await report(error.localizedDescription)
+        await presentation.report(error.localizedDescription)
       }
     }
   }
@@ -111,34 +111,37 @@ actor CloudSync: CKSyncEngineDelegate {
       await start()
       return
     }
-    do { try await flush() } catch { await report(error.localizedDescription) }
+    do { try await flush() } catch { await presentation.report(error.localizedDescription) }
   }
-  func syncNow() async {
+  @discardableResult func syncNow() async -> Bool {
     if stopped && engine == nil { stopped = false }
     if engine == nil { await start() }
-    guard !stopped, let engine else { return }
+    guard !stopped, let engine else { return false }
     do {
       try await flush()
-      guard self.engine === engine else { return }
+      guard self.engine === engine else { return false }
       try await engine.fetchChanges(.init(scope: .zoneIDs([DomainTransport.zone])))
-      if self.engine === engine { await report(nil) }
+      guard self.engine === engine else { return false }
+      await presentation.report(nil)
+      return true
     } catch {
-      guard self.engine === engine else { return }
+      guard self.engine === engine else { return false }
       if let pending = error as? LibraryProtection.PendingSyncKey {
         await pauseForKey(pending)
       } else if (error as? CKError)?.code == .notAuthenticated {
         await pauseForAccountChange()
       } else {
-        await report(error.localizedDescription)
+        await presentation.report(error.localizedDescription)
       }
     }
+    return false
   }
   private func halt(_ reason: String) async {
     stopped = true
     let active = engine
     engine = nil
     Task { await active?.cancelOperations() }
-    await report(reason)
+    await presentation.report(reason)
   }
 
   // Keychain and CloudKit have independent delivery schedules. Drop the
@@ -159,7 +162,7 @@ actor CloudSync: CKSyncEngineDelegate {
         await self?.retryIfWaiting()
       }
     }
-    await report("Sync paused. " + error.localizedDescription)
+    await presentation.report("Sync paused. " + error.localizedDescription)
   }
 
   private func retryIfWaiting() async {
@@ -180,7 +183,7 @@ actor CloudSync: CKSyncEngineDelegate {
     transport = nil
     container = nil
     Task { await active?.cancelOperations() }
-    await report(
+    await presentation.report(
       "Sync paused because the Apple Account changed. Switch back to the account this library used to sync, then choose Sync Now."
     )
   }
@@ -219,12 +222,14 @@ actor CloudSync: CKSyncEngineDelegate {
           let packet = try secure.packet(modification.record, session: snapshot.session)
           if try transport.receive(packet) { changed = true }
         }
-        if changed {
-          notify_post(domain.scheme + ".changed")
-          await report(nil)
-        }
+        if changed { await presentation.changed() }
       case .didFetchChanges:
-        if waitingForKey { keyAttempts = 0; await report(nil) }
+        if waitingForKey {
+          keyAttempts = 0
+          await presentation.report(nil)
+        } else {
+          await presentation.finishFetch()
+        }
       case .fetchedDatabaseChanges(let changes):
         if changes.deletions.contains(where: { $0.zoneID == DomainTransport.zone }) {
           await halt("The iCloud zone was removed. Local data is intact. Sync paused.")

@@ -6,6 +6,12 @@ import Foundation
     guard let test = ProcessInfo.processInfo.environment["HARU_TEST_DIR"],
       test.contains("/haru-capture.")
     else { fatalError("Disposable root required") }
+    let spans = Writing.spans("🌱 **한글** `[fake](https://example.org)`")
+    precondition(spans.map(\.kind) == ["strong", "inlineCode"])
+    precondition(spans.first?.range == NSRange(location: 3, length: 6))
+    precondition(Storage.outline("🌱\n## Title").first?.offset == 3)
+    let titles = try TaskAccess.titles("- First\n- Second")
+    precondition(titles == ["First", "Second"])
     let draft = CaptureDraft(body: "내일 전화 !1\n일정", destination: .tasks, parse: true)
     let preview = try CapturePlan.preview(draft.body)
     precondition(preview?.suggestion == .tasks)

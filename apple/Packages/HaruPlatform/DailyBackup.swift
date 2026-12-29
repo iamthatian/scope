@@ -76,7 +76,7 @@ enum DailyBackup {
     // contentsOfDirectory can resolve /tmp to /private/tmp or return relative URLs.
     // Compare filenames inside this one directory, never URL representation.
     if prior.contains(where: { $0.lastPathComponent == file.lastPathComponent }) { return prior }
-    let request = try Storage.Request(T.domain, "backup")
+    let request = try Storage.Request(T.domain, .backup)
     let snapshot = try Storage.perform(request, as: T.self)
     guard let items = snapshot.rows, let groups = snapshot.groups else {
       throw CocoaError(.fileReadCorruptFile)

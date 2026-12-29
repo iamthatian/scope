@@ -7,7 +7,7 @@
         error = "Haru " + ref.domain.rawValue + " is unavailable."
         return
       }
-      let url = URL(string: "\(ref.domain.scheme)://\(ref.domain.singular)/\(ref.id)")!
+      let url = ref.domain.entityURL(ref.id)
       NSWorkspace.shared.open([url], withApplicationAt: app, configuration: .init()) { _, failure in
         if let failure { DispatchQueue.main.async { self.error = failure.localizedDescription } }
       }
@@ -25,10 +25,15 @@
     func export(only subset: [Record]? = nil) {
       let panel = NSSavePanel()
       panel.allowedContentTypes = [.json]
+      panel.message = "JSON exports are unencrypted. Anyone with this file can read its contents."
       panel.nameFieldStringValue = "Haru \(kind.rawValue).json"
       guard panel.runModal() == .OK, let url = panel.url else { return }
       do {
         try archiveData(only: subset).write(to: url, options: .atomic)
+        feedback.post(
+          .documentExported(title: "\(kind.rawValue) exported") {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+          })
       } catch { self.error = error.localizedDescription }
     }
   }

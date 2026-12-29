@@ -2,199 +2,555 @@ import SwiftUI
 
 struct Product: View {
   @Environment(\.openWindow) private var openWindow
-  @AppStorage("HaruArtwork") private var artwork = true
   private typealias PaneState<Value> = SwiftUI.State<Value>
   @PaneState private var activePane: UUID?
   static let kind = Kind.notes
-  static let width: CGFloat = 1060
+  @AppStorage("NotesLibraryVisible") private var libraryVisible = true
+  @PaneState private var compactLibrary = false
+  @PaneState private var creatingFolder = false
+  @PaneState private var renamingFolderID: String?
+  @PaneState private var deletingFolder: CollectionRecord?
+  static let width: CGFloat = 1190
   @ObservedObject var w: AppModel
-  var body: some View {
-    HStack(spacing: 0) {
-      if !w.hiddenIndex {
-        VStack(alignment: .leading, spacing: 12) {
-          HStack {
-            HaruSignature(kind: .notes)
-            Spacer()
-            Menu {
-              Button("All notes") { w.browse() }
-              ForEach(w.groups, id: \.self) { folder in
-                Button(w.catalog.label(folder)) { w.browse(group: folder) }
-              }
-              Divider()
-              Button("Archive") { w.browse(.archive) }
-              Button("Manage folders…") { w.managing = .folder }
-            } label: {
-              HStack {
-                Text(
-                  w.scope == .trash
-                    ? "Trash"
-                    : w.scope == .archive
-                      ? "Archive" : w.group.isEmpty ? "All" : w.catalog.label(w.group)
-                ).lineLimit(1)
-                  .font(.headline)
-                Image(systemName: "chevron.down").font(.caption)
-              }
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize(
-              horizontal: false, vertical: true)
-            if w.scope == .all && !w.selecting {
-              Button {
-                w.create()
-              } label: {
-                Image(systemName: "square.and.pencil").font(.title2)
-              }.buttonStyle(.plain).help("New note (⌘N)").accessibilityLabel("New note")
-            }
+
+  private var containerTitle: String {
+    if w.scope == .trash { return String(localized: "Trash") }
+    if w.filter.starred { return "Pinned" }
+    if let tag = w.tagFilter { return "#" + w.catalog.label(tag) }
+    return w.group.isEmpty ? String(localized: "All Notes") : w.catalog.label(w.group)
+  }
+
+  @ViewBuilder private func noteMenu(_ row: Note) -> some View {
+    let targets =
+      (w.selecting && w.selection.contains(row.id))
+      ? w.visible.filter { w.selection.contains($0.id) }
+      : [row]
+    if row.trashed {
+      HaruButton("Restore", systemImage: "arrow.uturn.left") {
+        if targets.count > 1 {
+          w.organize(targets, "restore")
+        } else {
+          w.trash(row)
+        }
+      }
+    } else {
+      if targets.count == 1 {
+        HaruButton(row.pinned ? "Unpin" : "Pin", systemImage: "pin") {
+          w.binding(row, \.pinned).wrappedValue.toggle()
+        }
+      }
+      HaruActionGroup("Move to Folder", systemImage: "folder") {
+        HaruButton("Unfiled") { w.organize(targets, "move") }
+        ForEach(w.folderRecords) { folder in
+          HaruButton(verbatim: w.catalog.label(folder.id)) {
+            w.organize(targets, "move", name: folder.id)
           }
+        }
+      }
+      if targets.count == 1 {
+        Divider()
+        HaruButton("Move up") { w.move(row, -1) }
+        HaruButton("Move down") { w.move(row, 1) }
+      }
+      Divider()
+      HaruButton("Move to Trash", systemImage: "trash", role: .destructive) {
+        if targets.count > 1 {
+          w.organize(targets, "trash")
+        } else {
+          w.trash(row)
+        }
+      }
+    }
+  }
+
+  var body: some View {
+    GeometryReader { geometry in
+      let room = geometry.size.width >= (w.splitID == nil ? 945 : 1140)
+      HStack(spacing: 0) {
+        if !w.focusMode && room && libraryVisible {
+          libraryColumn
+          Divider()
+        }
+        if !w.focusMode && w.scope != .trash && !w.hiddenIndex
+          && (w.splitID == nil || geometry.size.width >= 920)
+        {
           let rows = w.visible
-          let firstUnpinned = rows.first(where: { !$0.pinned })?.id
-          ScrollViewReader { proxy in
-            ScrollView {
-              LazyVStack(alignment: .leading, spacing: 4, pinnedViews: [.sectionHeaders]) {
-                if artwork && w.query.isEmpty && !w.selecting && w.scope == .all {
-                  HaruLandscape().frame(height: 90)
+          VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+              if w.viewSearchActive {
+                HaruCollectionSearchBar(
+                  query: $w.viewSearchQuery,
+                  matchCount: rows.count,
+                  focusNonce: w.viewSearchFocusNonce,
+                  placeholder: "Find in notes…",
+                  tint: Kind.notes.tint,
+                  width: w.gallery && room ? 240 : 186,
+                  onCommand: { action in handleNotesViewSearch(action, rows: rows) },
+                  onClose: { w.closeViewSearch() }
+                )
+              } else {
+                Text(containerTitle)
+                  .font(.title3.bold())
+                  .lineLimit(1)
+              }
+              Spacer(minLength: 4)
+
+              if !w.viewSearchActive {
+                NoteViewMenu(w: w)
+              }
+
+              if w.scope == .all {
+                Button {
+                  w.create()
+                } label: {
+                  Image(systemName: "square.and.pencil")
+                    .font(.callout)
+                    .foregroundStyle(Kind.notes.tint)
+                    .haruToolPill(tint: Kind.notes.tint)
+                }.buttonStyle(.plain).haruTooltip(command: .newNote, title: String(localized: "New note")).accessibilityLabel("New note")
+              }
+            }
+            ActiveFilters(w: w)
+            Group {
+              if w.gallery {
+                LibraryGallery(w: w, rows: rows)
+              } else {
+                LibraryRows(w: w, rows: rows, open: { w.choose($0.id, in: w.visible) },
+                  actions: { AnyView(noteMenu($0)) })
+              }
+            }
+            .floatingSelectionBarInset(w.selecting && !w.selection.isEmpty)
+            Divider()
+            HStack {
+              Text("\(rows.count) notes", comment: "Number of notes in the current view.").foregroundStyle(.secondary)
+              Spacer()
+            }
+          }.padding(.horizontal, 14).padding(.vertical, 18).frame(width: w.gallery && room ? 346 : room ? 258 : 244)
+            .background(
+              Paper(sidebar: true)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                  if w.selecting { w.endSelection() }
                 }
-                Section {
-                  ForEach(rows) { row in
-                    if row.id == rows.first?.id && row.pinned {
-                      SectionCaption(name: "Pinned")
-                    }
-                    if row.id == firstUnpinned && rows.first?.pinned == true {
-                      SectionCaption(name: "Notes")
-                    }
-                    Button {
-                      w.choose(row.id, in: w.visible)
-                    } label: {
-                      VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                          if w.selecting {
-                            Image(
-                              systemName: w.selection.contains(row.id)
-                                ? "checkmark.square.fill" : "square")
-                          }
-                          if row.pinned {
-                            Image(systemName: "pin.fill").foregroundStyle(Kind.notes.tint)
-                          }
-                          Text(row.name).draggable(row.referenceText).font(
-                            .system(size: 15, weight: .semibold)
-                          ).lineLimit(1)
+            )
+            .overlay(alignment: .bottom) {
+              if w.scope != .trash {
+                SuiteFloatingSelectionBar(library: w, rows: rows)
+                  .animation(.snappy(duration: 0.22), value: w.selecting)
+              }
+            }
+          Divider()
+        }
+        VStack(spacing: 0) {
+          WindowChrome.EdgeRow(
+            leadingCollapsed: w.focusMode || !(room && libraryVisible),
+            leading: {
+              HStack(spacing: 2) {
+                if !w.focusMode {
+                  if !(room && libraryVisible) {
+                    WindowChrome.LeadingGroup(
+                      sidebarVisible: false,
+                      onToggleSidebar: {
+                        if room {
+                          withAnimation(.snappy(duration: 0.2)) { libraryVisible.toggle() }
+                        } else {
+                          compactLibrary = true
                         }
-                        if let excerpt = w.excerpt(row.id) {
-                          excerpt.lineLimit(2).multilineTextAlignment(.leading).foregroundStyle(.secondary)
-                        } else if let preview = row.listPreview(matching: w.query) {
-                          Text(preview).lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .foregroundStyle(.secondary)
-                        }
-                        HStack {
-                          Text(row.modified, format: .dateTime.month().day())
-                          if row.collectionID != nil {
-                            Label(w.catalog.label(row.collectionID), systemImage: "folder")
-                              .lineLimit(
-                                1)
-                          }
-                        }.font(.caption).foregroundStyle(.secondary)
-                      }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(
-                        Kind.notes.tint.opacity(
-                          (w.selecting ? w.selection.contains(row.id) : w.selected == row.id)
-                            ? 0.16 : 0), in: .rect(cornerRadius: 10)
-                      ).contentShape(Rectangle())
-                    }.buttonStyle(.plain).id(row.id).referenceTarget(w, row).contextMenu {
-                      Button("Move up") { w.move(row, -1) }
-                      Button("Move down") { w.move(row, 1) }
-                    }
-                  }
-                  SearchContinuation(library: w)
-                } header: {
-                  VStack(alignment: .leading, spacing: 12) {
-                    Search(w: w)
-                    if !rows.isEmpty || w.selecting {
-                      HStack {
-                        if !w.selecting {
-                          Picker("Sort", selection: $w.sort) {
-                            Text("Recently edited").tag("recent")
-                            Text("Oldest first").tag("oldest")
-                            Text("Title").tag("title")
-                            Text("Manual").tag("manual")
-                          }.labelsHidden()
-                        }
-                        if w.scope != .trash { SelectionTools(library: w, rows: rows) }
+                      },
+                      canGoBack: w.canGoBack,
+                      canGoForward: w.canGoForward,
+                      onBack: { w.travel(back: true, in: w.visible) },
+                      onForward: { w.travel(back: false, in: w.visible) },
+                      searchActive: w.paletteMode == .search,
+                      searchLabel: String(localized: "Search notes"),
+                      tint: Kind.notes.tint,
+                      onSearch: { w.openPalette(.search) }
+                    )
+                  } else {
+                    HStack(spacing: 0) {
+                      ChromeIconButton(
+                        systemImage: "chevron.left",
+                        label: "Back",
+                        command: .navigateBack,
+                        disabled: !w.canGoBack,
+                        fontSize: 11.5,
+                        weight: .semibold
+                      ) {
+                        w.travel(back: true, in: w.visible)
+                      }
+                      ChromeIconButton(
+                        systemImage: "chevron.right",
+                        label: "Forward",
+                        command: .navigateForward,
+                        disabled: !w.canGoForward,
+                        fontSize: 11.5,
+                        weight: .semibold
+                      ) {
+                        w.travel(back: false, in: w.visible)
                       }
                     }
-                  }.padding(.vertical, 8).background(Paper(sidebar: true))
+                  }
+
+                  ChromeIconButton(
+                    systemImage: "list.bullet",
+                    label: "Toggle note list",
+                    helpText: "Toggle note list",
+                    active: !w.hiddenIndex,
+                    tint: Kind.notes.tint
+                  ) {
+                    w.hiddenIndex.toggle()
+                  }
+                }
+
+                ChromeIconButton(
+                  systemImage: w.focusMode
+                    ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                  label: w.focusMode ? "Exit focus" : "Focus",
+                  helpText: w.focusMode ? "Exit focus" : "Focus on note",
+                  active: w.focusMode,
+                  tint: Kind.notes.tint
+                ) {
+                  w.focusMode.toggle()
                 }
               }
-            }.modifier(ListViewport(w: w, proxy: proxy))
-          }
-          if w.scope != .trash || !rows.isEmpty || w.filter != SearchFilter() {
-            Button {
-              w.browse(w.scope == .trash ? .all : .trash)
-            } label: {
-              Label(
-                w.scope == .trash ? "All notes" : "Trash",
-                systemImage: w.scope == .trash ? "arrow.left" : "trash")
-            }.buttonStyle(.plain).foregroundStyle(.secondary)
-          }
-        }.padding(18).frame(width: 310).background(Paper(sidebar: true))
-        Divider()
-      }
-      VStack(spacing: 0) {
-        HStack(spacing: 16) {
-          Button("Toggle sidebar", systemImage: "sidebar.left") { w.hiddenIndex.toggle() }
-            .labelStyle(.iconOnly).help("Toggle sidebar")
-
-          if let row = w.item(w.selected), w.splitID == nil {
-            if row.revision > 0 && !row.trashed { Organize(w: w, row: row) }
-            Spacer()
-            if row.revision > 0 {
-              Text(row.modified, format: .dateTime.month().day().hour().minute()).font(.callout)
-              if !row.trashed {
-                Button("Split editor", systemImage: "rectangle.split.2x1") { w.toggleSplit() }
-                  .labelStyle(.iconOnly).help("Open another note alongside this one")
+            },
+            center: {
+              if !w.focusMode, let row = w.item(w.selected), w.splitID == nil,
+                row.revision > 0 && !row.trashed
+              {
+                Button {
+                  w.toggleBoard(row.id)
+                } label: {
+                  Label(w.showsBoard(row.id) ? "Note" : "Whiteboard", systemImage: w.showsBoard(row.id) ? "note.text" : "rectangle.on.rectangle.angled")
+                    .font(.callout)
+                    .foregroundStyle(Kind.notes.tint)
+                    .haruToolPill(tint: Kind.notes.tint)
+                }
+                .haruTooltip(w.showsBoard(row.id) ? "Note" : "Whiteboard")
+                .buttonStyle(.plain)
               }
-              actions(row)
+            },
+            trailing: {
+              HStack(spacing: 4) {
+                if !w.focusMode, let row = w.item(w.selected), w.splitID == nil, row.revision > 0 {
+                  if !row.trashed {
+                    ChromeIconButton(
+                      systemImage: "rectangle.split.2x1",
+                      label: "Split editor",
+                      helpText: "Open another note alongside this one"
+                    ) {
+                      w.toggleSplit()
+                    }
+                  }
+                  actions(row)
+                  if !row.trashed && w.inspecting == nil {
+                    WindowChrome.TrailingGroup(
+                      rightSidebarVisible: false,
+                      onToggleRightSidebar: {
+                        withAnimation(.snappy(duration: 0.2)) {
+                          w.inspecting = row
+                        }
+                      }
+                    )
+                  }
+                } else if !w.focusMode, w.splitID != nil {
+                  HaruButton("Close split", systemImage: "rectangle.split.2x1") {
+                    w.toggleSplit()
+                  }
+                  .buttonStyle(.plain)
+                  .keyboardShortcut(.cancelAction)
+                  .haruToolPill()
+                }
+              }
+            }
+          )
+          .buttonStyle(.plain)
+          .foregroundStyle(.secondary)
+          if w.scope == .trash {
+            HaruTrashView(library: w)
+          } else if let left = w.item(w.splitID), !left.trashed {
+            HSplitView {
+              pane(left, secondary: true)
+              if let right = w.item(w.selected), right.id != left.id {
+                pane(right, secondary: false)
+              } else {
+                SplitPicker(w: w, excluding: left.id).frame(minWidth: 300)
+              }
+            }.padding(.top, 12)
+          } else if let row = w.item(w.selected) {
+            if w.showsBoard(row.id) && row.revision > 0 && !w.focusMode {
+              NoteBoard(w: w, id: row.id, embedded: true).id(row.id)
+            } else {
+              Manuscript(w: w, row: row).id(row.id).frame(maxWidth: w.wide ? .infinity : 680)
+                .padding(.horizontal, 44).padding(.top, 28).padding(.bottom, 24)
             }
           } else {
-            Spacer()
-            if w.splitID != nil {
-              Button("Close split", systemImage: "rectangle.split.2x1") {
-                w.toggleSplit()
-              }.keyboardShortcut(.cancelAction)
-            }
+            ContentUnavailableView {
+              Label(
+                w.emptyTitle,
+                systemImage: w.scope == .trash ? "trash" : "square.and.pencil")
+            } actions: {
+              if w.filter != SearchFilter() {
+                HaruButton("Clear filters") { w.clearViewFilters() }
+              } else if w.scope != .all {
+                HaruButton("Back to all notes") { w.browse() }
+              } else {
+                Button { w.create() } label: {
+                  HStack { Text("New note"); HaruShortcutLabel(.newNote, compact: true) }
+                }.haruTooltip(command: .newNote, title: String(localized: "New note"))
+              }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
           }
-        }.buttonStyle(.plain).foregroundStyle(.secondary).padding(.horizontal, 24).padding(.top, 20)
-        if let left = w.item(w.splitID), !left.trashed {
-          HSplitView {
-            pane(left, secondary: true)
-            if let right = w.item(w.selected), right.id != left.id {
-              pane(right, secondary: false)
-            } else {
-              SplitPicker(w: w, excluding: left.id).frame(minWidth: 300)
-            }
-          }.padding(.top, 12)
-        } else if let row = w.item(w.selected) {
-          Manuscript(w: w, row: row).id(row.id).frame(maxWidth: w.wide ? .infinity : 680)
-            .padding(.horizontal, 44).padding(.top, 28).padding(.bottom, 24)
-        } else {
-          ContentUnavailableView {
-            Label(
-              w.emptyTitle,
-              systemImage: w.scope == .trash
-                ? "trash" : w.scope == .archive ? "archivebox" : "square.and.pencil")
-          } actions: {
-            if w.filter != SearchFilter() {
-              Button("Clear filters") { w.filter = SearchFilter() }
-            } else if w.scope != .all {
-              Button("Back to all notes") { w.browse() }
-            } else {
-              Button("New note   ⌘N") { w.create() }
-            }
-          }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }.frame(maxWidth: .infinity).background(Paper())
+        if !w.focusMode, let inspected = w.inspecting, let live = w.item(inspected.id), !live.trashed {
+          Divider()
+          NoteInspector(w: w, row: live, onClose: {
+            withAnimation(.snappy(duration: 0.2)) { w.inspecting = nil }
+          })
+          .id(live.id)
+          .frame(width: 296)
+          .background(Paper(sidebar: true))
+          .transition(.move(edge: .trailing).combined(with: .opacity))
         }
-      }.frame(maxWidth: .infinity).background(Paper())
-    }.sheet(item: $w.inspecting) { NoteInspector(w: w, row: $0) }.onChange(of: w.searchRequest) {
-      w.hiddenIndex = false
-    }.onChange(of: w.splitID) { activePane = nil }.onChange(of: w.selected) {
-      activePane = w.selected
+      }
     }
+    .sheet(isPresented: $compactLibrary) { libraryColumn.frame(height: 490).haruTooltipHost() }
+    .sheet(item: $w.openBoardTarget) { NoteBoard(w: w, id: $0.id).haruTooltipHost() }
+    .sheet(
+      isPresented: Binding(
+        get: { w.openGraphTarget != nil },
+        set: { if !$0 { w.openGraphTarget = nil } }
+      )
+    ) {
+      if let target = w.openGraphTarget {
+        GraphSheet(w: w, focus: target, projection: .backlinks).haruTooltipHost()
+      }
+    }
+    .confirmationDialog(
+      "Delete “\(deletingFolder?.name ?? "Folder")”?",
+      isPresented: Binding(
+        get: { deletingFolder != nil },
+        set: { if !$0 { deletingFolder = nil } }
+      ),
+      titleVisibility: .visible
+    ) {
+      Button("Delete Folder", role: .destructive) {
+        if let folder = deletingFolder {
+          _ = w.deleteFolder(folder)
+        }
+        deletingFolder = nil
+      }
+      Button("Cancel", role: .cancel) { deletingFolder = nil }
+    } message: {
+      let count = deletingFolder.map { f in
+        w.items.filter { !$0.trashed && $0.collectionID == f.id }.count
+      } ?? 0
+      if count > 0 {
+        Text(
+          "This folder and its \(count) \(count == 1 ? "note" : "notes") will be moved to Trash."
+        )
+      } else {
+        Text("This folder will be moved to Trash.")
+      }
+    }
+    .onChange(of: w.splitID) { activePane = nil }.onChange(of: w.selected) {
+      activePane = w.selected
+      if w.inspecting != nil {
+        w.inspecting = w.item(w.selected).flatMap { $0.revision > 0 && !$0.trashed ? $0 : nil }
+      }
+    }
+  }
+  private func handleNotesViewSearch(_ action: SearchAction, rows: [Note]) -> Bool {
+    switch action {
+    case .next:
+      guard !rows.isEmpty else { return true }
+      if let current = w.selected, let idx = rows.firstIndex(where: { $0.id == current }) {
+        w.choose(rows[min(rows.count - 1, idx + 1)].id, in: rows)
+      } else {
+        w.choose(rows[0].id, in: rows)
+      }
+      return true
+    case .previous:
+      guard !rows.isEmpty else { return true }
+      if let current = w.selected, let idx = rows.firstIndex(where: { $0.id == current }) {
+        w.choose(rows[max(0, idx - 1)].id, in: rows)
+      } else {
+        w.choose(rows[0].id, in: rows)
+      }
+      return true
+    case .submit:
+      if let target = w.selected.flatMap({ id in rows.first { $0.id == id } }) ?? rows.first {
+        w.choose(target.id, in: rows)
+        w.focusBody = target.id
+      }
+      w.closeViewSearch()
+      return true
+    case .dismiss:
+      w.closeViewSearch()
+      return true
+    case .refocus:
+      w.viewSearchFocusNonce &+= 1
+      return true
+    case .submitInSplit:
+      if let target = w.selected.flatMap({ id in rows.first { $0.id == id } }) ?? rows.first {
+        w.splitID = w.selected
+        w.choose(target.id, in: rows)
+      }
+      w.closeViewSearch()
+      return true
+    }
+  }
+
+  private func browse(
+    _ scope: Scope = .all, folder: String = "", filter: SearchFilter = SearchFilter()
+  ) {
+    let key = filter.tag.map { "tag." + $0 } ?? (filter.starred ? "pinned" : nil)
+    w.browse(scope, group: folder, named: key, criteria: filter)
+  }
+  private func moveDroppedNotes(_ values: [String], to folderID: String?) -> Bool {
+    var seen = Set<UUID>()
+    let rows = values.flatMap { $0.split(whereSeparator: \.isNewline) }.compactMap { raw -> Note? in
+      guard let url = URL(string: String(raw)), let id = Kind.notes.entityID(url),
+        seen.insert(id).inserted, let note = w.item(id), !note.trashed, note.collectionID != folderID
+      else { return nil }
+      return note
+    }
+    if rows.contains(where: { $0.revision == 0 }) {
+      for row in rows { w.assign(row, to: folderID) }
+      return true
+    }
+    return w.organizeDrop(rows, "move", name: folderID)
+  }
+  private var libraryColumn: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 4) {
+        WindowChrome.LeadingGroup(
+          sidebarVisible: true,
+          onToggleSidebar: {
+            withAnimation(.snappy(duration: 0.2)) {
+              if compactLibrary { compactLibrary = false } else { libraryVisible.toggle() }
+            }
+          },
+          searchActive: w.paletteMode == .search,
+          searchLabel: String(localized: "Search notes"),
+          tint: Kind.notes.tint,
+          onSearch: { w.openPalette(.search) }
+        )
+        Spacer()
+      }
+      .padding(.top, 2)
+
+      SidebarOutline(items: libraryItems, spacing: 3)
+      VStack(alignment: .leading, spacing: 2) {
+        Divider().padding(.bottom, 4).opacity(0.45)
+        SidebarFooter(String(localized: "Trash"), icon: "trash", style: .note, tint: Kind.notes.tint,
+          selected: w.scope == .trash, drop: trashDroppedNotes) {
+          compactLibrary = false
+          browse(.trash)
+        }
+      }
+    }.padding(14).frame(width: 194).background(Paper(sidebar: true))
+  }
+  private var libraryItems: [SidebarItem] {
+    func link(_ id: String, _ title: String, _ icon: String, selected: Bool = false,
+      action: @escaping () -> Void
+    ) -> SidebarItem {
+      SidebarItem(id, title, icon: icon, style: .note, tint: Kind.notes.tint, selected: selected) {
+        compactLibrary = false
+        w.hiddenIndex = false
+        action()
+      }
+    }
+    var all = link("all", String(localized: "All Notes"), "note.text",
+      selected: w.scope == .all && w.group.isEmpty && w.filter == SearchFilter()) { browse() }
+    all.drop = { moveDroppedNotes($0, to: nil) }
+    var folders = SidebarItem("folders", String(localized: "Folders"), style: .caption, height: 34)
+    folders.add = .init(label: String(localized: "New folder")) {
+      renamingFolderID = nil
+      withAnimation(.snappy(duration: 0.16)) { creatingFolder = true }
+    }
+    var items = [
+      all,
+      link("pinned", String(localized: "Pinned"), "pin", selected: w.namedView == "pinned") {
+        browse(filter: SearchFilter(starred: true))
+      },
+      link("files", String(localized: "Attachments"), "paperclip") { w.filesVisible = true },
+      folders,
+    ]
+    if creatingFolder {
+      var field = SidebarItem("newFolder", "", icon: "folder", style: .note, tint: Kind.notes.tint)
+      field.editor = .init(initial: "", placeholder: String(localized: "Folder name")) { text in
+        creatingFolder = false
+        guard let title = text?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
+          let created = w.createFolder(named: title) else { return }
+        browse(folder: created.id)
+      }
+      items.append(field)
+    }
+    for folder in w.folderRecords {
+      var item = link("folder." + folder.id, w.catalog.label(folder.id), "folder", selected: w.group == folder.id) {
+        browse(folder: folder.id)
+      }
+      if renamingFolderID == folder.id {
+        item.editor = .init(initial: folder.name, placeholder: String(localized: "Folder name")) { text in
+          if renamingFolderID == folder.id { renamingFolderID = nil }
+          guard let title = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !title.isEmpty, title != folder.name else { return }
+          _ = w.renameFolder(folder, to: title)
+        }
+      } else {
+        item.drop = { moveDroppedNotes($0, to: folder.id) }
+        item.actions {
+          HaruButton("Rename", systemImage: "pencil") {
+            creatingFolder = false
+            renamingFolderID = folder.id
+          }
+          Divider()
+          HaruButton("Delete Folder", systemImage: "trash", role: .destructive) { deletingFolder = folder }
+        }
+      }
+      items.append(item)
+    }
+    let tags = w.catalog.groups(.tag)
+    if !tags.isEmpty {
+      items.append(SidebarItem("tags", String(localized: "Tags"), style: .caption))
+      for tag in tags {
+        let id = "tag." + tag.id
+        items.append(link(id, tag.name, "number", selected: w.namedView == id) {
+          browse(filter: SearchFilter(tag: tag.id))
+        })
+      }
+    }
+    let searches = w.catalog.groups(.search)
+    if !searches.isEmpty {
+      items.append(SidebarItem("searches", String(localized: "Saved views"), style: .caption))
+      for saved in searches {
+        let id = "search." + saved.id
+        items.append(link(id, saved.name, "star", selected: w.namedView == id) {
+          if let filter = saved.filter { w.openNamedView(id, criteria: filter) }
+        })
+      }
+    }
+    return items
+  }
+
+  private func trashDroppedNotes(_ values: [String]) -> Bool {
+    var targets: [Note] = []
+    var seen = Set<UUID>()
+    for value in values {
+      guard let url = URL(string: value), let id = Kind.notes.entityID(url),
+        let note = w.item(id), !note.trashed
+      else { continue }
+      if w.selecting && w.selection.contains(note.id) {
+        for selectedNote in w.visible where w.selection.contains(selectedNote.id) && !selectedNote.trashed {
+          if seen.insert(selectedNote.id).inserted { targets.append(selectedNote) }
+        }
+      } else if seen.insert(note.id).inserted {
+        targets.append(note)
+      }
+    }
+    guard !targets.isEmpty else { return false }
+    return w.organizeDrop(targets, "trash")
   }
   private func pane(_ row: Note, secondary: Bool) -> some View {
     VStack(spacing: 14) {
@@ -214,27 +570,30 @@ struct Product: View {
   }
 
   private func actions(_ row: Note) -> some View {
-    Menu {
+    HaruActionPopover {
       Text(row.name)
-      Button("Open in new window", systemImage: "macwindow.badge.plus") {
+      HaruButton("Open in new window", systemImage: "macwindow.badge.plus") {
         openWindow(value: row.id)
       }
       if row.trashed {
-        Button("Restore", systemImage: "arrow.uturn.left") { w.trash(row) }
+        HaruButton("Restore", systemImage: "arrow.uturn.left") { w.trash(row) }
       } else {
-        Button("Properties and related notes", systemImage: "info.circle") { w.inspecting = row }
-        Button(row.pinned ? "Unpin" : "Pin", systemImage: "pin") {
+        if row.revision > 0 { Organize(w: w, row: row) }
+        if w.splitID != nil {
+          HaruButton("Note details", systemImage: "info.circle") { w.inspecting = row }
+        }
+        HaruButton(row.pinned ? "Unpin" : "Pin", systemImage: "pin") {
           w.binding(row, \.pinned).wrappedValue.toggle()
         }
         Divider()
-        Button(row.archived == true ? "Unarchive" : "Archive", systemImage: "archivebox") {
-          w.archive(row)
-        }
-        Button("Move “\(row.name)” to Trash", role: .destructive) { w.trash(row) }
+        HaruButton("Move “\(row.name)” to Trash", role: .destructive) { w.trash(row) }
       }
     } label: {
-      Label("Actions for " + row.name, systemImage: "ellipsis.circle").labelStyle(.iconOnly)
-    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help(
+      Label("Actions for " + row.name, systemImage: "ellipsis.circle")
+        .labelStyle(.iconOnly)
+        .font(.callout)
+        .haruToolPill()
+    }.fixedSize().haruTooltip(
       "Actions for " + row.name)
   }
 }
@@ -253,11 +612,11 @@ extension Notebook {
 struct NoteViewCommands: View {
   @ObservedObject var w: Notebook
   var body: some View {
-    Button(w.hiddenIndex ? "Show Sidebar" : "Hide Sidebar") { w.hiddenIndex.toggle() }
+    HaruButton(w.hiddenIndex ? "Show Sidebar" : "Hide Sidebar") { w.hiddenIndex.toggle() }
       .keyboardShortcut("s", modifiers: [.command, .control])
-    Button(w.splitID == nil ? "Split Editor" : "Close Split") { w.toggleSplit() }
+    HaruButton(w.splitID == nil ? "Split Editor" : "Close Split") { w.toggleSplit() }
       .disabled(w.splitID == nil && ((w.item(w.selected)?.revision ?? 0) == 0 || w.scope == .trash))
-    Button(w.wide ? "Use Reading Width" : "Use Full Width") { w.wide.toggle() }
+    HaruButton(w.wide ? "Use Reading Width" : "Use Full Width") { w.wide.toggle() }
       .disabled(w.splitID != nil)
   }
 }
@@ -280,18 +639,16 @@ private struct SplitPicker: View {
         .onSubmit { if let first = choices.first { w.selected = first.id } }
       if choices.isEmpty {
         Text("No other notes in this view").foregroundStyle(.secondary)
-        Button("Create note") { w.create() }
+        HaruButton("Create note") { w.create() }
       }
       ScrollView {
         LazyVStack(alignment: .leading) {
           ForEach(choices) { note in
-            Button {
+            RecordAction(title: note.name, lines: 2, symbol: "doc.text") {
               w.selected = note.id
-            } label: {
-              Label(note.name, systemImage: "doc.text").lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 7)
-                .contentShape(Rectangle())
-            }.buttonStyle(.plain)
+            }
+            .padding(.vertical, 7)
+            .haruTooltip(note.name)
           }
         }
       }
@@ -302,14 +659,19 @@ private struct SplitPicker: View {
 struct NoteWindow: View {
   @ObservedObject var w: AppModel
   let id: UUID?
+  @SwiftUI.State private var windowFeedback = FeedbackCenter()
   var body: some View {
     VStack {
-      if let error = w.error { Text(error).foregroundStyle(.red) }
       if let row = w.item(id) {
         Manuscript(w: w, row: row, secondary: true).id(row.id).navigationTitle(row.name)
       } else {
         Text("This note is unavailable.")
       }
-    }.padding(24).frame(minWidth: 480, minHeight: 400)
+    }
+    .padding(24)
+    .frame(minWidth: 480, minHeight: 400)
+    .environment(windowFeedback)
+    .haruFeedbackHost(windowFeedback)
+    .haruTooltipHost()
   }
 }

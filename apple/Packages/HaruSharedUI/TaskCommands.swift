@@ -13,35 +13,36 @@
       }
     }
     var tint: Color {
-      switch color {
-      case "orange": .orange
-      case "gray": .secondary
-      case "purple": .purple
-      case "blue": .blue
-      case "red": .red
-      default: Kind.tasks.tint
-      }
+      HaruColors.namedColor(color) ?? Kind.tasks.tint
     }
   }
   enum TaskTool: String, CaseIterable {
     case commands = "Commands"
     case preview = "Preview"
+    case rename = "Rename"
     case child = "Add subtask"
-    case parent = "Change parent"
+    case createRelated = "Create related task"
+    case createParent = "Create parent task"
+    case createBlocked = "Create blocked task"
+    case createBlocking = "Create blocking task"
+    case parent = "Parent task"
+    case parentOf = "Parent of"
     case priority = "Priority"
     case status = "Status"
     case schedule = "Plan for"
-    case deadline = "Deadline"
+    case deadline = "Due date"
+    case reminder = "Remind me"
     case move = "Move to project"
-    case tag = "Tags"
+    case tag = "Labels"
     case require = "Blocked by"
     case blocks = "Blocks"
-    case related = "Related"
+    case related = "Related to"
     case release = "Remove blocker"
-    case merge = "Merge into"
+    case merge = "Duplicate of"
     case checklist = "Convert checklist"
     case promote = "Convert to project"
     case github = "GitHub link"
+    case graph = "Connections"
     case history = "Activity"
     case shortcuts = "Keyboard shortcuts"
     var key: String {
@@ -49,14 +50,25 @@
       case .commands: "⌘ K"
       case .priority: "P"
       case .schedule: "D"
-      case .move: "M"
+      case .deadline: "⇧ D"
+      case .reminder: "⇧ H"
+      case .move: "⇧ P"
       case .status: "S"
-      case .tag: "T"
+      case .tag: "L / T"
       case .preview: "Space"
-      case .child: "⇧ Return"
+      case .rename: "⇧ R"
+      case .child: "⌘ ⇧ O"
+      case .parent: "⌘ ⇧ P"
+      case .related: "M then R"
+      case .require: "M then B"
+      case .blocks: "M then X"
+      case .merge: "M then M"
       case .shortcuts: "?"
       default: ""
       }
+    }
+    var isCreationPrompt: Bool {
+      [.child, .createRelated, .createParent, .createBlocked, .createBlocking].contains(self)
     }
   }
   struct TaskPanel: Identifiable {
@@ -69,10 +81,16 @@
       let rows =
         targets
         ?? (selecting
-          ? visible.filter { selection.contains($0.id) }
+          ? selectedTasks()
           : [item(selected ?? highlighted)].compactMap { $0 })
       guard rows.allSatisfy({ !$0.trashed }) || tool == .shortcuts else { return }
-      panel = TaskPanel(tool: tool, rows: rows)
+      if tool == .graph { showGraph(rows.first?.id); return }
+      let request = TaskPanel(tool: tool, rows: rows)
+      if [.require, .blocks, .related, .parent].contains(tool), !rows.isEmpty {
+        connection = request
+      } else {
+        panel = request
+      }
     }
   }
   extension View {
@@ -83,9 +101,18 @@
   private struct TaskSheets: ViewModifier {
     @ObservedObject var w: TaskList
     func body(content: Content) -> some View {
-      content.sheet(item: $w.panel) { p in TaskChooser(w: w, panel: p, tool: p.tool) }
+      content.sheet(item: $w.panel) { p in TaskChooser(w: w, panel: p, tool: p.tool).haruTooltipHost() }
+        .overlay(alignment: .topTrailing) {
+          Color.clear.frame(width: 1, height: 1)
+            .popover(item: $w.connection, arrowEdge: .bottom) { request in
+              TaskConnectionPicker(w: w, rows: request.rows, tool: request.tool) {
+                w.connection = nil
+              }.haruTooltipHost()
+            }
+            .padding(.top, 36).padding(.trailing, 46)
+        }
         .sheet(item: $w.overview) { p in
-          ProjectOverview(w: w, project: p, plan: p.planning ?? ProjectPlan())
+          ProjectOverview(w: w, project: p, plan: p.planning ?? ProjectPlan()).haruTooltipHost()
         }
     }
   }
@@ -93,127 +120,20 @@
   struct TaskProgress: View {
     @ObservedObject var w: TaskList
     let row: Todo
+    var showCount = true
     var body: some View {
       if let c = w.plan.children?[row.id.uuidString], c.count == 2 {
         Button {
-          if !w.folded.insert(row.id).inserted { w.folded.remove(row.id) }
+          w.toggleFold(row.id)
         } label: {
-          Label(
-            "\(c[0])/\(c[1])",
-            systemImage: w.folded.contains(row.id) ? "chevron.right" : "chevron.down"
-          )
+          HStack(spacing: 4) {
+            Image(systemName: w.folded.contains(row.id) ? "chevron.right" : "chevron.down")
+            if showCount { Text("\(c[0])/\(c[1])") }
+          }
           .font(.caption.monospacedDigit()).foregroundStyle(.secondary).padding(.vertical, 3)
-        }.buttonStyle(.borderless).accessibilityLabel(
-          "\(c[0]) of \(c[1]) subtasks complete. Toggle subtasks")
-      }
-    }
-  }
-
-  struct TaskConnections: View {
-    @ObservedObject var w: TaskList
-    let row: Todo
-    let open: (Todo) -> Void
-    @PlanningState private var graph = false
-    var children: [Todo] {
-      w.items.filter { !$0.trashed && $0.parentID == row.id.uuidString }.sorted {
-        ($0.position ?? Int.max, $0.name) < ($1.position ?? Int.max, $1.name)
-      }
-    }
-    var related: [Todo] {
-      let ids = Set(row.links.filter { $0.target.domain == .tasks }.map(\.target.id))
-      return w.items.filter { other in
-        !other.trashed && other.id != row.id
-          && (ids.contains(other.id) || other.links.contains { $0.target == row.ref }
-            || row.body.contains(other.referenceText) || other.body.contains(row.referenceText)
-            || other.duplicateOf == row.id.uuidString)
-      }
-    }
-    var body: some View {
-      VStack(alignment: .leading, spacing: 8) {
-        if let ref = GitHubReference(row.githubURL ?? "") {
-          Button { w.present(.github, [row]) } label: {
-            Label {
-              Text(ref.label)
-              if let state = row.githubState, row.githubWatch == true {
-                Text(state.capitalized).foregroundStyle(.secondary)
-              }
-            } icon: {
-              Image(systemName: ref.pull ? "arrow.triangle.merge" : "circle.dotted")
-            }
-          }.foregroundStyle(Kind.tasks.tint)
-        }
-        Button("Explore connections", systemImage: "arrow.triangle.branch") { graph = true }
-          .foregroundStyle(Kind.tasks.tint)
-          .disabled(row.revision == 0 || row.trashed)
-          .sheet(isPresented: $graph) { GraphSheet(w: w, focus: row.id, projection: .dependencies) }
-        if let p = row.parentID { link("Parent", p) }
-        if let p = row.duplicateOf { link("Original", p) }
-        ForEach(row.dependencies ?? [], id: \.self) { id in
-          if w.plan.dependencyConflicts?[row.id.uuidString]?.contains(id) == true {
-            link("Cycle · ignored", id)
-          } else {
-            link(w.item(UUID(uuidString: id))?.completed == nil ? "Blocked by" : "Resolved", id)
-          }
-        }
-        ForEach(w.plan.reverse?[row.id.uuidString] ?? [], id: \.self) { id in
-          link(row.completed == nil ? "Blocks" : "Unblocked", id.uuidString)
-        }
-        ForEach(related) { r in
-          link(r.duplicateOf == nil ? "Related" : "Duplicate", r.id.uuidString)
-        }
-        let tasks = children
-        if !tasks.isEmpty {
-          DisclosureGroup {
-            ForEach(tasks) { child in
-              HStack {
-                Button {
-                  _ = w.change([child], "toggle")
-                } label: {
-                  Image(systemName: child.completed == nil ? "circle" : "checkmark.circle.fill")
-                }.disabled(child.canceled != nil).accessibilityLabel("Toggle " + child.name)
-                Button(child.name) { open(child) }.strikethrough(child.completed != nil)
-                Spacer()
-              }.padding(.vertical, 4)
-            }
-            Toggle(
-              "Complete when all subtasks finish",
-              isOn: Binding(
-                get: { row.autoFinish == true },
-                set: { w.binding(row, \.autoFinish).wrappedValue = $0 })
-            ).font(.callout)
-            Button("Add subtask", systemImage: "plus") { w.present(.child, [row]) }
-          } label: {
-            let c = w.plan.children?[row.id.uuidString] ?? [0, 0]
-            Text("Subtasks   \(c[0])/\(c[1])").font(.callout.weight(.medium))
-          }
-        }
-      }.buttonStyle(.plain)
-    }
-    @ViewBuilder func link(_ title: String, _ key: String) -> some View {
-      let task = w.item(UUID(uuidString: key))
-      HStack(alignment: .firstTextBaseline) {
-        Text(title).font(.caption).foregroundStyle(.secondary)
-        Button(task?.name ?? "Unavailable") { if let task { open(task) } }.foregroundStyle(
-          Kind.tasks.tint
-        ).disabled(task == nil)
-        Spacer()
-        if let task,
-          let direct = row.links.first(where: { $0.target == task.ref && $0.relation == .related }),
-          title == "Related"
-        {
-          Button {
-            w.organize([row], "unlink", name: direct.id.uuidString)
-          } label: {
-            Image(systemName: "xmark")
-          }.accessibilityLabel("Remove related task")
-        }
-        if (row.dependencies ?? []).contains(key) {
-          Button {
-            w.change([row], "release", .project(key))
-          } label: {
-            Image(systemName: "xmark")
-          }.accessibilityLabel("Remove dependency")
-        }
+        }.buttonStyle(.borderless)
+        .haruTooltip(String(localized: "\(c[0]) of \(c[1]) direct subtasks complete")).accessibilityLabel(
+          "\(c[0]) of \(c[1]) direct subtasks complete. Toggle subtasks")
       }
     }
   }
@@ -234,7 +154,8 @@
     var candidates: [Todo] {
       let exclude = Set(rows.map(\.id))
       return w.items.filter { task in
-        !exclude.contains(task.id) && !task.trashed && matches(task.name)
+        !exclude.contains(task.id) && !task.trashed
+          && (matches(task.name) || w.catalog.taskIdentifiers(for: task).contains(where: matches))
           && (tool != .release
             || rows.contains { ($0.dependencies ?? []).contains(task.id.uuidString) })
       }
@@ -258,7 +179,7 @@
             result.append(
               Choice(view.rawValue, "View") {
                 dismiss()
-                DispatchQueue.main.async { w.review = view }
+                DispatchQueue.main.async { w.show(view) }
               })
           }
           for p in w.catalog.groups(.project) where matches(p.name) {
@@ -292,28 +213,44 @@
         rows.isEmpty
         ? [.shortcuts]
         : rows.count > 1
-          ? [.priority, .status, .schedule, .deadline, .move, .tag, .require, .release, .shortcuts]
+          ? [
+            .priority, .status, .schedule, .deadline, .reminder, .move, .tag, .parent, .require,
+            .release, .shortcuts,
+          ]
           : TaskTool.allCases.filter { $0 != .commands }
       return tools.filter { matches($0.rawValue) }
     }
     var search: Bool {
-      [.commands, .child, .parent, .move, .tag, .require, .release, .blocks, .related, .merge]
-        .contains(tool)
+      [
+        .commands, .rename, .child, .createRelated, .createParent, .createBlocked, .createBlocking,
+        .parent, .parentOf, .move, .tag, .require, .release, .blocks, .related, .merge,
+      ]
+      .contains(tool)
     }
     func matches(_ name: String) -> Bool { query.isEmpty || name.localizedStandardContains(query) }
     func show(_ next: TaskTool) {
-      query = ""
+      if [.graph, .require, .blocks, .related].contains(next) {
+        dismiss()
+        DispatchQueue.main.async { w.present(next, rows) }
+        return
+      }
+      query = next == .rename ? (one?.title ?? "") : ""
       cursor = 0
       tool = next
       typing = search
-      date = (next == .deadline ? one?.date : one?.planned) ?? Date()
+      date =
+        (next == .deadline
+          ? one?.date
+          : next == .reminder ? (one?.reminder ?? Date().addingTimeInterval(3600)) : one?.planned)
+        ?? Date()
     }
     var listCount: Int {
       switch tool {
       case .priority: return 4
       case .status: return stages.count
       case .commands, .tag, .move: return choices.count
-      case .blocks, .require, .related, .release, .parent, .merge: return candidates.count
+      case .blocks, .require, .related, .release, .parent, .parentOf, .merge:
+        return candidates.count
       default: return 0
       }
     }
@@ -339,6 +276,8 @@
         }
       case .blocks:
         if w.change([target], "require", .project(one.id.uuidString)) { dismiss() }
+      case .parentOf:
+        if w.change([target], "parent", .project(one.id.uuidString)) { dismiss() }
       case .parent: change("parent", key)
       case .release: change("release", key)
       default: change("require", key)
@@ -352,14 +291,26 @@
         change("priority", cursor == 0 ? nil : .number(cursor))
       } else if tool == .status, stages.indices.contains(cursor) {
         change("stage", .stage(stages[cursor]))
-      } else if tool == .child, let one,
+      } else if tool == .rename, let one {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, var updated = w.item(one.id) {
+          updated.title = trimmed
+          w.save(updated)
+          dismiss()
+        }
+      } else if tool.isCreationPrompt, let one,
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       {
-        w.subtaskTitle = query
-        w.subtaskParent = one.id
-        w.addSubtask()
-        if w.subtaskParent == nil { dismiss() }
-      } else if [.parent, .blocks, .related, .require, .release, .merge].contains(tool),
+        let kind: TaskList.RelatedCreationKind =
+          switch tool {
+          case .createRelated: .related
+          case .createParent: .parent
+          case .createBlocked: .blocked
+          case .createBlocking: .blocking
+          default: .subtask
+          }
+        if w.createRelatedTask(title: query, from: one, kind: kind) { dismiss() }
+      } else if [.parent, .parentOf, .blocks, .related, .require, .release, .merge].contains(tool),
         candidates.indices.contains(cursor)
       {
         pick(candidates[cursor])
@@ -373,23 +324,37 @@
               .foregroundStyle(.secondary).lineLimit(1).padding(.horizontal).padding(.bottom, 10)
           }
           if search {
+            let promptPlaceholder: String =
+              switch tool {
+              case .rename: "Task title"
+              case .child: "Subtask name"
+              case .createRelated: "Related task name"
+              case .createParent: "Parent task name"
+              case .createBlocked: "Blocked task name"
+              case .createBlocking: "Blocking task name"
+              default: "Search"
+              }
+            let isPrompt = tool.isCreationPrompt || tool == .rename
             HStack {
-              Image(systemName: tool == .child ? "plus" : "magnifyingglass").foregroundStyle(
-                .secondary)
-              TextField(tool == .child ? "Subtask name" : "Search", text: $query).textFieldStyle(
+              Image(systemName: tool == .rename ? "pencil" : tool.isCreationPrompt ? "plus" : "magnifyingglass")
+                .foregroundStyle(.secondary)
+              TextField(promptPlaceholder, text: $query).textFieldStyle(
                 .plain
               ).focused($typing).onSubmit(submit)
-              if tool == .child { Button("Add", action: submit).disabled(query.isEmpty) }
+              if isPrompt {
+                HaruButton(tool == .rename ? "Save" : "Add", action: submit)
+                  .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+              }
             }.padding(12).background(.quaternary, in: .rect(cornerRadius: 10)).padding(.horizontal)
               .padding(.bottom, 8)
           }
-          if tool != .child {
+          if !tool.isCreationPrompt && tool != .rename {
             ScrollViewReader { reader in
               List { content }.listStyle(.plain).buttonStyle(.plain)
                 .onChange(of: cursor) { reader.scrollTo(cursor, anchor: .center) }
             }
           }
-          if let error = w.error { Text(error).font(.callout).foregroundStyle(.red).padding() }
+          if let error = w.error { Text(error).font(.callout).foregroundStyle(HaruColors.validationError).padding() }
         }.navigationTitle(tool.rawValue)
           .onChange(of: query) { cursor = 0 }
           .onChange(of: tool) { cursor = 0 }
@@ -399,28 +364,34 @@
             }
             .background {
               if tool == .priority || tool == .status {
-                Button("Apply", action: submit).keyboardShortcut(.defaultAction).hidden()
+                HaruButton("Apply", action: submit).keyboardShortcut(.defaultAction).hidden()
               }
             }
           #endif
           .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-              Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+              HaruButton("Close") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if panel.tool == .commands && tool != .commands {
-              ToolbarItem(placement: .primaryAction) { Button("Commands") { show(.commands) } }
+              ToolbarItem(placement: .primaryAction) { HaruButton("Commands") { show(.commands) } }
             }
           }
           .onAppear {
             typing = search
-            date = (tool == .deadline ? one?.date : one?.planned) ?? Date()
+            if tool == .rename { query = one?.title ?? "" }
+            date =
+              (tool == .deadline
+                ? one?.date
+                : tool == .reminder
+                  ? (one?.reminder ?? Date().addingTimeInterval(3600)) : one?.planned)
+              ?? Date()
           }
           .confirmationDialog(
             "Merge into \(original?.name ?? "original")?",
             isPresented: Binding(get: { original != nil }, set: { if !$0 { original = nil } }),
             presenting: original
           ) { target in
-            Button("Merge", role: .destructive) {
+            HaruButton("Merge", role: .destructive) {
               if let one, w.restructure(one, "merge", target: target) { dismiss() }
             }
           } message: { _ in
@@ -430,9 +401,12 @@
           }
       }
       #if os(macOS)
-        .frame(width: 450, height: tool == .child ? 150 : 400)
+        .frame(
+          width: 450,
+          height: (tool.isCreationPrompt || tool == .rename) ? 150 : 400)
       #else
-        .presentationDetents(tool == .child ? [.height(180)] : [.medium, .large])
+        .presentationDetents(
+          (tool.isCreationPrompt || tool == .rename) ? [.height(180)] : [.medium, .large])
       #endif
     }
     @ViewBuilder var content: some View {
@@ -447,25 +421,52 @@
               Spacer()
               Text(item.hint).foregroundStyle(.secondary)
             }.contentShape(Rectangle())
-          }.id(i).listRowBackground(mark(cursor == i))
+          }
+          .haruTooltip(item.name).id(i).listRowBackground(mark(cursor == i))
         }
       case .shortcuts:
         LabeledContent("Move / extend selection", value: "↑ ↓  /  ⇧ ↑ ↓")
         LabeledContent("Open / close", value: "Return  /  Esc")
+        LabeledContent("Favorite / Pin", value: "⌥ F")
+        LabeledContent("Subscribe / Unsubscribe", value: "⇧ S")
+        LabeledContent("Delete", value: "⌘ ⌫")
         ForEach(TaskTool.allCases.filter { !$0.key.isEmpty }, id: \.self) { option in
           LabeledContent(option.rawValue, value: option.key)
         }
       case .schedule, .deadline:
-        DatePicker("Day", selection: $date, displayedComponents: .date).datePickerStyle(.graphical)
-        HStack {
-          Button("Clear") { change(tool == .deadline ? "deadline" : "schedule") }
-          Spacer()
-          Button("Apply") { change(tool == .deadline ? "deadline" : "schedule", .date(date)) }
-            .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-        }
+        HaruDatePickerContent(
+          selectedDate: date,
+          configuration: HaruDatePickerConfiguration(
+            allowsClearing: true,
+            allowsTime: false,
+            allowsNaturalLanguage: true,
+            presets: HaruDatePreset.standardTaskPresets,
+            dismissOnSelect: true
+          ),
+          onClear: { change(tool == .deadline ? "deadline" : "schedule") },
+          onDismiss: { dismiss() },
+          onSelect: { picked in
+            date = picked
+            change(tool == .deadline ? "deadline" : "schedule", .date(picked))
+          }
+        )
+      case .reminder:
+        HaruDatePickerContent(
+          selectedDate: date,
+          configuration: .reminder,
+          onClear: {
+            w.setReminder(rows, to: nil)
+            dismiss()
+          },
+          onDismiss: { dismiss() },
+          onSelect: { picked in
+            date = picked
+            w.setReminder(rows, to: picked)
+          }
+        )
       case .priority:
         ForEach(0...3, id: \.self) { i in
-          Button(["None", "Low", "Medium", "High"][i]) {
+          HaruButton(verbatim: ["None", "Low", "Medium", "High"][i]) {
             change("priority", i == 0 ? nil : .number(i))
           }.id(i).listRowBackground(mark(cursor == i))
         }
@@ -475,7 +476,8 @@
             change("stage", .stage(s))
           } label: {
             Label(s.name, systemImage: s.symbol).foregroundStyle(s.tint)
-          }.id(i).listRowBackground(mark(cursor == i))
+          }
+          .haruTooltip(s.name).id(i).listRowBackground(mark(cursor == i))
         }
       case .preview:
         if let one {
@@ -492,7 +494,9 @@
           VStack(alignment: .leading) {
             Text(e.at, format: .dateTime.month().day().hour().minute()).font(.caption)
               .foregroundStyle(.secondary)
-            Text(e.key.capitalized + "  " + describe(e.from, e.key) + " → " + describe(e.to, e.key))
+            Text(
+              w.activityFieldLabel(e.key) + "  " + w.describeActivityValue(e.from, key: e.key, task: one)
+                + " → " + w.describeActivityValue(e.to, key: e.key, task: one))
           }
         }
       case .promote, .checklist:
@@ -501,47 +505,466 @@
             ? "Create a project with this task and its subtasks. Their links and history stay intact."
             : "Move unchecked list items into subtasks. Checked items and other text stay in the description."
         )
-        Button(tool.rawValue) {
+        HaruButton(verbatim: tool.rawValue) {
           if let one, w.restructure(one, tool == .promote ? "promote" : "checklist") { dismiss() }
         }.buttonStyle(.borderedProminent)
-      case .child: EmptyView()
+      case .child, .createRelated, .createParent, .createBlocked, .createBlocking, .rename, .graph:
+        EmptyView()
       default:
-        if [.require, .blocks, .related].contains(tool), rows.count == 1 {
-          Picker("Relation", selection: $tool) {
-            ForEach([TaskTool.require, .blocks, .related], id: \.self) { Text($0.rawValue).tag($0) }
-          }.pickerStyle(.segmented)
-        }
         if candidates.isEmpty { Text("No matching tasks").foregroundStyle(.secondary) }
         ForEach(Array(candidates.enumerated()), id: \.element.id) { i, task in
           Button {
             pick(task)
           } label: {
             VStack(alignment: .leading) {
+              if let identifier = w.catalog.identifier(for: task) {
+                Text(verbatim: identifier).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+              }
               Text(task.name)
               if let p = task.collectionID {
                 Text(w.catalog.label(p)).foregroundStyle(.secondary).font(.caption)
               }
             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-          }.id(i).listRowBackground(mark(cursor == i))
+          }
+          .haruTooltip(task.name).id(i).listRowBackground(mark(cursor == i))
         }
       }
     }
-    func describe(_ raw: String, _ key: String) -> String {
-      if raw == "null" { return "None" }
+  }
+
+  extension TaskList {
+    func activityFieldLabel(_ key: String) -> String {
+      switch key {
+      case "date": return "Due date"
+      case "planned": return "Planned"
+      case "collectionID": return "Project"
+      case "tagIDs": return "Labels"
+      case "parentID": return "Parent"
+      case "milestoneID": return "Milestone"
+      case "githubState": return "GitHub"
+      case "subscribed": return "Notifications"
+      default: return key.capitalized
+      }
+    }
+
+    func describeActivityValue(_ raw: String, key: String, task: Todo?) -> String {
+      if raw == "null" {
+        if key == "subscribed" { return "Subscribed" }
+        return "None"
+      }
+      if key == "subscribed" {
+        return raw == "false" ? "Unsubscribed" : "Subscribed"
+      }
+      if key == "pinned" {
+        return raw == "true" ? "Pinned" : "Unpinned"
+      }
+      if key == "priority" {
+        switch raw {
+        case "1": return "Low"
+        case "2": return "Medium"
+        case "3": return "High"
+        default: return raw
+        }
+      }
       if ["date", "planned", "completed", "canceled"].contains(key), let n = Double(raw) {
         return Date(timeIntervalSinceReferenceDate: n).formatted(date: .abbreviated, time: .omitted)
       }
       let name = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
       if let ids = try? JSONDecoder().decode([UUID].self, from: Data(raw.utf8)) {
-        return ids.compactMap { w.item($0)?.name }.joined(separator: ", ")
+        return ids.compactMap { item($0)?.name }.joined(separator: ", ")
       }
-      if let id = UUID(uuidString: name), let task = w.item(id) { return task.name }
-      if let milestone = one.flatMap({ w.project($0)?.milestones.first { $0.id == name } }) {
+      if let id = UUID(uuidString: name), let target = item(id) { return target.name }
+      if let milestone = task.flatMap({ project($0)?.milestones.first { $0.id == name } }) {
         return milestone.name
       }
-      return w.catalog.paths[name] ?? one.flatMap {
-        w.project($0)?.stages.first { $0.id == name }?.name
+      return catalog.paths[name] ?? task.flatMap {
+        project($0)?.stages.first { $0.id == name }?.name
       } ?? Stage.standard.first { $0.id == name }?.name ?? name
+    }
+  }
+
+  private extension TaskComment {
+    @MainActor var parts: [(text: AttributedString, fileID: String?)] {
+      let doc = RichDocument(body: body, runs: runs, embeds: embeds ?? [])
+      let value = doc.body as NSString
+      let storage = doc.attributed()
+      Formatting.paint(storage, base: EditorFont.systemFont(ofSize: 14))
+      func fragment(_ range: NSRange) -> AttributedString {
+        let part = storage.attributedSubstring(from: range)
+        #if os(macOS)
+          return (try? AttributedString(part, including: \.appKit)) ?? AttributedString(part.string)
+        #else
+          return (try? AttributedString(part, including: \.uiKit)) ?? AttributedString(part.string)
+        #endif
+      }
+      var result: [(AttributedString, String?)] = []
+      var offset = 0
+      for embed in doc.embeds where embed.offset >= offset && embed.offset < value.length {
+        guard value.character(at: embed.offset) == 0xfffc else { continue }
+        if offset < embed.offset {
+          result.append((fragment(NSRange(location: offset, length: embed.offset - offset)), nil))
+        }
+        result.append(("", embed.id))
+        offset = embed.offset + 1
+      }
+      if offset < value.length { result.append((fragment(NSRange(location: offset, length: value.length - offset)), nil)) }
+      let placed = Set((embeds ?? []).map(\.id))
+      for id in attachmentIDs ?? [] where !placed.contains(id) { result.append(("", id)) }
+      return result
+    }
+  }
+
+  struct TaskActivitySection: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var w: TaskList
+    let row: Todo
+    @PlanningState private var draft = ""
+    @PlanningState private var files: [String: Data]?
+    @PlanningState private var media: DraftMedia?
+    #if os(macOS)
+      @StateObject private var commentEditor = DraftEditor()
+    #endif
+    @StateObject private var presenter = AttachmentPresenter<Todo>()
+    @PlanningState private var expandedGroups = Set<String>()
+    @FocusState private var composerFocused: Bool
+
+    private enum RawEntry {
+      case created(Date)
+      case change(Int, TaskEvent)
+      case comment(TaskComment)
+
+      var date: Date {
+        switch self {
+        case .created(let d): d
+        case .change(_, let e): e.at
+        case .comment(let c): c.at
+        }
+      }
+    }
+
+    private enum GroupedEntry: Identifiable {
+      case created(Date)
+      case changeGroup(id: String, events: [(Int, TaskEvent)])
+      case comment(TaskComment)
+
+      var id: String {
+        switch self {
+        case .created: "created"
+        case .changeGroup(let id, _): id
+        case .comment(let c): "comment-\(c.id)"
+        }
+      }
+    }
+
+    private var groupedEntries: [GroupedEntry] {
+      var raw = [RawEntry]()
+      if let created = row.created {
+        raw.append(.created(created))
+      }
+      for (i, event) in (row.activity ?? []).enumerated() {
+        raw.append(.change(i, event))
+      }
+      for comment in row.comments ?? [] {
+        raw.append(.comment(comment))
+      }
+      raw.sort { $0.date < $1.date }
+
+      var result = [GroupedEntry]()
+      var pendingChanges = [(Int, TaskEvent)]()
+
+      func flushChanges() {
+        guard !pendingChanges.isEmpty else { return }
+        let first = pendingChanges[0]
+        let groupID = "changes-\(first.0)-\(first.1.at.timeIntervalSinceReferenceDate)"
+        result.append(.changeGroup(id: groupID, events: pendingChanges))
+        pendingChanges.removeAll()
+      }
+
+      for entry in raw {
+        switch entry {
+        case .created(let d):
+          flushChanges()
+          result.append(.created(d))
+        case .change(let i, let e):
+          pendingChanges.append((i, e))
+        case .comment(let c):
+          flushChanges()
+          result.append(.comment(c))
+        }
+      }
+      flushChanges()
+      return result
+    }
+
+    private func submitComment() {
+      if w.addComment(draft, to: row, files: files ?? [:], media: media) {
+        media = nil
+        files = nil
+        draft = ""
+      }
+    }
+
+    private struct SemanticChange: Identifiable {
+      let id: String
+      let summary: String
+      let at: Date
+    }
+
+    private func semanticChanges(from events: [(Int, TaskEvent)]) -> [SemanticChange] {
+      var result = [SemanticChange]()
+      var i = 0
+      while i < events.count {
+        let (idx, event) = events[i]
+        let next = i + 1 < events.count ? events[i + 1] : nil
+        let isPairedCompletion: Bool = {
+          guard let next, abs(next.1.at.timeIntervalSince(event.at)) <= 2 else { return false }
+          let keys = Set([event.key, next.1.key])
+          return keys == ["status", "completed"] || keys == ["status", "canceled"]
+        }()
+        if isPairedCompletion, let next {
+          let pair = [event, next.1]
+          if let comp = pair.first(where: { $0.key == "completed" }) {
+            let becameDone = !comp.to.isEmpty
+            result.append(
+              SemanticChange(
+                id: "sem-\(idx)",
+                summary: becameDone ? "Completed" : "Reopened",
+                at: next.1.at))
+          } else if let canc = pair.first(where: { $0.key == "canceled" }) {
+            let becameCanceled = !canc.to.isEmpty
+            result.append(
+              SemanticChange(
+                id: "sem-\(idx)",
+                summary: becameCanceled ? "Canceled" : "Restored",
+                at: next.1.at))
+          }
+          i += 2
+          continue
+        }
+        let summary: String = {
+          if event.key == "completed" {
+            return !event.to.isEmpty ? "Completed" : "Reopened"
+          }
+          if event.key == "canceled" {
+            return !event.to.isEmpty ? "Canceled" : "Restored"
+          }
+          let field = w.activityFieldLabel(event.key)
+          let toVal = w.describeActivityValue(event.to, key: event.key, task: row)
+          if event.key == "status" {
+            if toVal == "Done" { return "Completed" }
+            if w.describeActivityValue(event.from, key: event.key, task: row) == "Done"
+              && event.to.isEmpty
+            {
+              return "Reopened"
+            }
+          }
+          if event.to.isEmpty || toVal == "None" {
+            return "\(field) cleared"
+          }
+          if event.from.isEmpty {
+            return "\(field) set to \(toVal)"
+          }
+          return "\(field) changed to \(toVal)"
+        }()
+        result.append(SemanticChange(id: "sem-\(idx)", summary: summary, at: event.at))
+        i += 1
+      }
+      return result
+    }
+
+    var body: some View {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          Text("Activity")
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.secondary)
+          Spacer()
+          if !row.trashed && (row.reminder != nil || row.placeAlert != nil || row.snoozedUntil != nil || !row.isSubscribed) {
+            Button {
+              w.toggleSubscribed([row])
+            } label: {
+              Label(
+                row.isSubscribed ? "Subscribed" : "Subscribe",
+                systemImage: row.isSubscribed ? "bell.fill" : "bell.slash"
+              )
+              .font(.caption.weight(.medium))
+              .foregroundStyle(row.isSubscribed ? Kind.tasks.tint : .secondary)
+            }
+            .buttonStyle(.plain)
+            .haruTooltip(
+              row.isSubscribed ? String(localized: "Unsubscribe from task reminders") : String(localized: "Subscribe to task reminders"),
+              shortcut: .init(parsing: "⇧S")
+            )
+          }
+        }
+
+        if !groupedEntries.isEmpty {
+          VStack(alignment: .leading, spacing: 8) {
+            ForEach(groupedEntries) { entry in
+              switch entry {
+              case .created(let date):
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                  Text("Created")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                  Text("·")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                  Text(date, format: .relative(presentation: .named))
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .haruTooltip(date.formatted(date: .abbreviated, time: .shortened))
+                }
+              case .changeGroup(let groupID, let events):
+                let changes = semanticChanges(from: events)
+                let isExpanded = expandedGroups.contains(groupID)
+                let latest = changes.last?.at ?? Date()
+                VStack(alignment: .leading, spacing: 6) {
+                  Button {
+                    withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) {
+                      if isExpanded {
+                        expandedGroups.remove(groupID)
+                      } else {
+                        expandedGroups.insert(groupID)
+                      }
+                    }
+                  } label: {
+                    HStack(spacing: 6) {
+                      Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 10)
+                      Text(
+                        changes.count == 1
+                          ? (changes[0].summary)
+                          : "\(changes.count) changes"
+                      )
+                      .font(.caption)
+                      .foregroundStyle(.secondary)
+                      Text("·")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                      Text(latest, format: .relative(presentation: .named))
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .haruTooltip(latest.formatted(date: .abbreviated, time: .shortened))
+                    }
+                    .contentShape(Rectangle())
+                  }
+                  .buttonStyle(.plain)
+                  .haruTooltip(isExpanded ? "Collapse changes" : "Expand changes")
+
+                  if isExpanded && changes.count > 1 {
+                    VStack(alignment: .leading, spacing: 5) {
+                      ForEach(changes) { change in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                          Text(change.summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                          Text("·")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                          Text(change.at, format: .relative(presentation: .named))
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .haruTooltip(change.at.formatted(date: .abbreviated, time: .shortened))
+                        }
+                      }
+                    }
+                    .padding(.leading, 16)
+                  }
+                }
+              case .comment(let comment):
+                VStack(alignment: .leading, spacing: 6) {
+                  HStack(spacing: 8) {
+                    Text(comment.at, format: .relative(presentation: .named))
+                      .font(.caption)
+                      .foregroundStyle(.secondary)
+                      .haruTooltip(comment.at.formatted(date: .abbreviated, time: .shortened))
+                    Spacer()
+                    if !row.trashed {
+                      Button {
+                        w.deleteComment(comment.id, from: row)
+                      } label: {
+                        Image(systemName: "trash")
+                          .font(.caption)
+                          .foregroundStyle(.tertiary)
+                      }
+                      .buttonStyle(.plain)
+                      .haruTooltip(String(localized: "Delete comment"))
+                      .accessibilityLabel("Delete comment")
+                    }
+                  }
+                  let parts = comment.parts
+                  ForEach(parts.indices, id: \.self) { index in
+                    let part = parts[index]
+                    if let id = part.fileID {
+                    let record = row.attachments?[id]
+                    InlineAttachmentCard(attachment: AttachmentFactory.makeEmbed(
+                      id: id, library: w, rowID: row.id, presenter: presenter))
+                      .frame(height: record?.kind == .image || record?.kind == .video ? 200 : 82)
+                    } else {
+                      Text(part.text).font(.body).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                  }
+                }
+                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .background(HaruColors.primaryTone(opacity: 0.03), in: .rect(cornerRadius: 8))
+              }
+            }
+          }
+        }
+
+        if !row.trashed {
+          #if os(iOS)
+            DraftFileList(files: $files)
+          #endif
+          HStack(alignment: .bottom, spacing: 8) {
+            #if os(macOS)
+            DraftPaperclip(editor: commentEditor)
+            DraftWritingView(w: w, editor: commentEditor, text: $draft, media: $media,
+              files: $files, placeholder: String(localized: "Write a comment…"))
+              .onReceive(commentEditor.owner.$focused) { composerFocused = $0 }
+              .onAppear { commentEditor.owner.view.submitDraft = submitComment }
+              .onDisappear { commentEditor.owner.view.submitDraft = nil }
+            #else
+            DraftFileButton(files: $files)
+            TextField("Write a comment…", text: $draft, axis: .vertical)
+              .textFieldStyle(.plain)
+              .focusEffectDisabled(true)
+              .lineLimit(1...6)
+              .focused($composerFocused)
+              .modifier(DraftFileInput(files: $files))
+              .onSubmit {
+                submitComment()
+              }
+            #endif
+            Button(action: submitComment) {
+              Image(systemName: "arrow.up.circle.fill")
+                .font(.title3)
+                .foregroundStyle(
+                  files?.isEmpty != false && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? HaruColors.secondaryTone(opacity: 0.35) : Kind.tasks.tint
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(files?.isEmpty != false && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #if os(iOS)
+              .keyboardShortcut(.return, modifiers: .command)
+            #endif
+            .haruTooltip(String(localized: "Send comment"), shortcut: .init(parsing: "⌘↩"))
+            .accessibilityLabel("Send comment")
+          }
+          .padding(.horizontal, 4)
+          .padding(.vertical, 5)
+          .background(
+            HaruColors.primaryTone(opacity: composerFocused || !draft.isEmpty ? 0.05 : 0),
+            in: .rect(cornerRadius: 8))
+        }
+      }
+      .attachmentPresenter(presenter, library: w, rowID: row.id)
     }
   }
 #endif

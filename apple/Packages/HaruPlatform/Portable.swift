@@ -3,6 +3,10 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct TextCapture: Encodable {
+  let richInput = true
+  private static let limits = haruImportLimits()
+  static let fileLimit = Int(limits.fileBytes)
+
   var id = UUID()
   var title = ""
   var body = ""
@@ -12,12 +16,6 @@ struct TextCapture: Encodable {
   var format: String?
   var relative: String?
   var assets: [String: Data]?
-  private struct Plan: Encodable {
-    let action = "migrationPlan"
-    let domain: String
-    let names: [String]
-    let data: String
-  }
   private static func readAsset(_ path: String, directory: Int32, remaining: inout Int) throws
     -> Data
   {
@@ -30,7 +28,7 @@ struct TextCapture: Encodable {
     defer { try? handle.close() }
     var info = stat()
     guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0,
-      info.st_size <= min(remaining, 32 * 1024 * 1024)
+      info.st_size <= min(remaining, Self.fileLimit)
     else { throw CocoaError(.fileReadTooLarge) }
     guard let bytes = try handle.read(upToCount: Int(info.st_size) + 1), bytes.count == info.st_size
     else { throw CocoaError(.fileReadCorruptFile) }
@@ -41,7 +39,9 @@ struct TextCapture: Encodable {
     let granted = url.startAccessingSecurityScopedResource()
     defer { if granted { url.stopAccessingSecurityScopedResource() } }
     let isFolder = try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
-    if !isFolder {
+    let zipped = !isFolder && url.pathExtension.lowercased() == "zip"
+    let archive = zipped ? try ImportArchive.open(path: url.path) : nil
+    if !isFolder && !zipped {
       var file = try read([url])[0]
       let suffix = url.pathExtension.lowercased()
       guard kind == .journal && suffix == "json" || kind == .notes && suffix == "enex" else {
@@ -50,35 +50,46 @@ struct TextCapture: Encodable {
       file.format = kind == .journal ? "journalJSON" : "enex"
       return [file]
     }
-    // Foundation may enumerate /tmp using its canonical /private/tmp path.
-    guard let canonical = realpath(url.path, nil) else { throw CocoaError(.fileReadNoPermission) }
-    defer { free(canonical) }
-    let root = URL(fileURLWithFileSystemRepresentation: canonical, isDirectory: true, relativeTo: nil)
-    var failure: Error?
-    guard
-      let walker = FileManager.default.enumerator(
+    // Archive entries are virtual URLs used only for classification and sorting.
+    let root: URL
+    if zipped {
+      root = URL(fileURLWithPath: "/", isDirectory: true)
+    } else {
+      // The enumerator can return /private/tmp even when Foundation preserves /tmp.
+      guard let canonical = realpath(url.path, nil) else { throw CocoaError(.fileReadNoPermission) }
+      defer { free(canonical) }
+      root = URL(fileURLWithFileSystemRepresentation: canonical, isDirectory: true, relativeTo: nil)
+    }
+    var candidates = [URL]()
+    if let archive {
+      candidates = archive.names().map { root.appendingPathComponent($0, isDirectory: false) }
+    } else {
+      var failure: Error?
+      guard let walker = FileManager.default.enumerator(
         at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
         options: [.skipsHiddenFiles, .skipsPackageDescendants],
-        errorHandler: { _, error in
-          failure = error
-          return false
-        })
-    else { throw CocoaError(.fileReadNoPermission) }
+        errorHandler: { _, error in failure = error; return false })
+      else { throw CocoaError(.fileReadNoPermission) }
+      for case let file as URL in walker {
+        let info = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        if info.isSymbolicLink == true { walker.skipDescendants(); continue }
+        if info.isRegularFile == true { candidates.append(file) }
+        guard candidates.count <= Int(limits.files + limits.items) else { throw CocoaError(.fileReadTooLarge) }
+      }
+      if let failure { throw failure }
+    }
     var files = [URL]()
     var jsonFiles = [URL]()
     var names = [String]()
     func relativeName(_ file: URL) throws -> String {
       let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
       guard file.path.hasPrefix(prefix) else { throw CocoaError(.fileReadNoPermission) }
-      return String(file.path.dropFirst(prefix.count))
+      // Foundation decomposes names when converting a file URL back to a path.
+      // Preserve the exact spelling for openat. Virtual ZIP paths use NFC.
+      let name = String(file.path.dropFirst(prefix.count))
+      return zipped ? name.precomposedStringWithCanonicalMapping : name
     }
-    for case let file as URL in walker {
-      let info = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-      if info.isSymbolicLink == true {
-        walker.skipDescendants()
-        continue
-      }
-      guard info.isRegularFile == true else { continue }
+    for file in candidates {
       let suffix = file.pathExtension.lowercased()
       let relative = try relativeName(file)
       let parent = relative.split(separator: "/").dropLast().map { $0.lowercased() }
@@ -97,11 +108,10 @@ struct TextCapture: Encodable {
       } else {
         names.append(relative)
       }
-      guard names.count <= 100000, files.count + jsonFiles.count <= 5000 else {
+      guard names.count <= Int(limits.files), files.count + jsonFiles.count <= Int(limits.items) else {
         throw CocoaError(.fileReadTooLarge)
       }
     }
-    if let failure { throw failure }
     if kind == .journal {
       // A JSON archive may include instructions or text attachments. A dated
       // Apple export can also have an undated HTML index and metadata JSON.
@@ -117,13 +127,18 @@ struct TextCapture: Encodable {
     }
     guard !files.isEmpty else { throw CocoaError(.fileReadUnsupportedScheme) }
     let ordered = files.sorted { $0.path < $1.path }
-    let directory = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-    guard directory >= 0 else { throw CocoaError(.fileReadNoPermission) }
-    defer { close(directory) }
-    // Open documents through the same pinned directory as their attachments.
-    var textBudget = 32 * 1024 * 1024
+    let directory: Int32 = zipped ? -1 : open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+    guard zipped || directory >= 0 else { throw CocoaError(.fileReadNoPermission) }
+    defer { if directory >= 0 { close(directory) } }
+    func load(_ path: String, _ remaining: inout Int) throws -> Data {
+      guard let archive else { return try readAsset(path, directory: directory, remaining: &remaining) }
+      let bytes = try archive.read(name: path, budget: UInt64(remaining))
+      remaining -= bytes.count
+      return bytes
+    }
+    var textBudget = Self.fileLimit
     var batch = try ordered.map { file in
-      let bytes = try readAsset(try relativeName(file), directory: directory, remaining: &textBudget)
+      let bytes = try load(try relativeName(file), &textBudget)
       guard let body = String(data: bytes, encoding: .utf8) else {
         throw CocoaError(.fileReadInapplicableStringEncoding)
       }
@@ -157,25 +172,21 @@ struct TextCapture: Encodable {
       }
     }
     let payload = String(decoding: try JSONEncoder().encode(batch), as: UTF8.self)
-    let plan = Plan(domain: kind.rawValue, names: names, data: payload)
-    let input = String(decoding: try JSONEncoder().encode(plan), as: UTF8.self)
-    let reply = try JSONDecoder().decode(
-      Storage.Reply<String>.self, from: Data(haruCommand(input: input).utf8))
-    if let message = reply.error {
-      throw NSError(domain: "Haru", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
-    }
-    var remaining = 64 * 1024 * 1024
+    let context = HaruContext(domain: kind.rawValue, path: "", index: nil, now: nil)
+    let data = try haruExecute(operation: .migrationPlan(data: payload, names: names), context: context, key: nil)
+    let reply = try JSONDecoder().decode(Storage.Reply<String>.self, from: data)
+    var remaining = Int(limits.mediaBytes)
     var assets = [String: Data]()
     let available = Set(names)
     for path in reply.names ?? [] {
       guard available.contains(path) else { throw CocoaError(.fileReadNoPermission) }
-      assets[path] = try readAsset(path, directory: directory, remaining: &remaining)
+      assets[path] = try load(path, &remaining)
     }
     batch[0].assets = assets
     return batch
   }
   static func read(_ urls: [URL]) throws -> [Self] {
-    var remaining = 32 * 1024 * 1024
+    var remaining = Self.fileLimit
     return try urls.map { url in
       let granted = url.startAccessingSecurityScopedResource()
       defer { if granted { url.stopAccessingSecurityScopedResource() } }
@@ -229,17 +240,13 @@ struct MarkdownBundle: FileDocument {
 extension Library {
   func captureText(_ sources: [TextCapture], append: Record? = nil) throws -> Record {
     guard !hasDrafts else { throw CocoaError(.fileWriteUnknown) }
-    var request = try Storage.Request(kind, "capture")
-    request.now = Date()
-    request.id = append?.id
-    request.revision = append?.revision
     var documents = sources
-    if let assets = documents.first?.assets {
-      request.names = assets.keys.sorted()
-      request.media = assets
-      documents[0].assets = nil
-    }
-    request.data = String(decoding: try JSONEncoder().encode(documents), as: UTF8.self)
+    let assets = documents.first?.assets
+    if assets != nil { documents[0].assets = nil }
+    let request = try Storage.Request(kind, .capture(
+      data: String(decoding: JSONEncoder().encode(documents), as: UTF8.self), names: assets?.keys.sorted(),
+      media: assets?.mapValues { $0.base64EncodedString() }, id: append?.id.uuidString,
+      revision: append.map { Int64($0.revision) }), now: Date())
     guard let row = try Storage.perform(request, as: Record.self).rows?.first else {
       throw CocoaError(.fileWriteUnknown)
     }
@@ -249,8 +256,7 @@ extension Library {
   }
   func markdown(_ rows: [Record]) throws -> MarkdownBundle {
     guard !hasDrafts else { throw CocoaError(.fileWriteUnknown) }
-    var request = try Storage.Request(kind, "markdown")
-    request.targets = rows.map { ItemTarget(id: $0.id, revision: $0.revision) }
+    let request = try Storage.Request(kind, .markdown(targets: JSONEncoder().encode(rows.map { ItemTarget(id: $0.id, revision: $0.revision) })))
     let result = try Storage.perform(request, as: MarkdownBundle.Page.self)
     return MarkdownBundle(
       pages: result.rows ?? [], media: result.media ?? [:], journal: kind == .journal)

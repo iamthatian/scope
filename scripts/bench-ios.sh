@@ -19,11 +19,12 @@ for product in Notes Tasks Journal; do
     -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
     build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift \
     apple/Apps/$product/Model.swift tests/ux/Bench.swift target/$triple/release/libharu_ffi.a \
-    -lsqlite3 -o "$dir/$product"
+    -lsqlite3 -o "$dir/bench-$product"
   echo "Built $product simulator benchmark"
   if [[ "${1:-}" != --build-only ]]; then
     for phase in seed start run; do
-      xcrun simctl spawn "${1:-booted}" "$dir/$product" "$phase"
+      echo "$product simulator: $phase"
+      xcrun simctl spawn "${1:-booted}" "$dir/bench-$product" "$phase"
     done
   fi
 done

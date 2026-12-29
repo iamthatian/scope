@@ -1,4 +1,7 @@
 import AppKit
+import WebKit
+import CryptoKit
+import AVFoundation
 import SwiftUI
 
 @main struct TaskWorkflows {
@@ -7,6 +10,40 @@ import SwiftUI
       ProcessInfo.processInfo.environment["HARU_TEST_DIR"]?.hasPrefix("/tmp/haru-workflows.")
         == true)
     _ = NSApplication.shared
+    let env = ProcessInfo.processInfo.environment
+    if let size = env["HARU_FIRST_ONLY"].flatMap(Int.init) {
+      precondition([100,5000].contains(size))
+      let start = ProcessInfo.processInfo.systemUptime
+      if env["HARU_COLD_CONTROL"] == "1" { InlineRenderer.shared.prepareForEditing() }
+      print(String(format:"startup=%.1fms",(ProcessInfo.processInfo.systemUptime-start)*1000))
+      let editor = ListTextView(usingTextLayoutManager:true)
+      editor.baseFont = NSFont.systemFont(ofSize:16)
+      editor.isRichText = true
+      editor.allowsUndo = true
+      let window = NSWindow(contentRect:NSRect(x:-3000,y:100,width:560,height:410),
+        styleMask:.borderless,backing:.buffered,defer:false)
+      window.contentView = editor
+      precondition(window.makeFirstResponder(editor))
+      editor.undoManager?.groupsByEvent = false
+      editor.loadRich("", runs:[], embeds:[])
+      try await benchmarkPaste(editor,window,sizes:[size]) { source in
+        let item = NSPasteboardItem()
+        item.setString(source,forType:.string)
+        editor.undoManager?.beginUndoGrouping()
+        editor.pasteText(source,from:item)
+        editor.undoManager?.endUndoGrouping()
+      }
+      return
+    }
+    if ProcessInfo.processInfo.environment["HARU_HABITS_ONLY"] == "1" {
+      try await habitTests()
+      return
+    }
+    try await checkDocumentEditing()
+    if ProcessInfo.processInfo.environment["HARU_EDITOR_ONLY"] == "1" { return }
+    try checkTaskSnapshots()
+    checkScheduleLayout()
+    checkTooltipContent()
     checkLinks()
     let privateIssue = GitHubReference("https://github.com/Example/Project/issues/12")!
     let authenticated = try privateIssue.request(token: "disposable-test-token")
@@ -17,8 +54,31 @@ import SwiftUI
     let anonymous = try privateIssue.request(token: nil)
     precondition(anonymous.value(forHTTPHeaderField: "Authorization") == nil)
     let w = TaskList()
+    checkDescriptionHeight(w)
     func check(_ truth: Bool, _ description: String) {
       precondition(truth, description + " " + (w.error ?? ""))
+    }
+    do {
+      let local = ViewPreferencesStore(domain: "test.layout")
+      let peer = ViewPreferencesStore(domain: "test.layout")
+      let key = UUID().uuidString
+      local.write("List", to: key)
+      local.write("Matrix", to: key, afterUpdate: true)
+      local.write("Board", to: key, afterUpdate: true)
+      check(peer.read(key) == "Board", "Pane sees newest layout immediately")
+      peer.reset(key)
+      check(local.read(key) as String? == nil, "Reset clears queued preferences")
+      local.write("Board", to: key, afterUpdate: true)
+      peer.write("Matrix", to: key)
+      let resetKey = key + ".reset"
+      local.write("Board", to: resetKey, afterUpdate: true)
+      peer.reset(resetKey)
+      await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+      }
+      check(peer.read(key) == "Matrix", "Queued layout cannot overwrite newer settings")
+      check(peer.read(resetKey) as String? == nil, "Queued layout cannot undo reset")
+      peer.reset(key)
     }
     var plan = ProjectPlan()
     plan.milestones = [Milestone(name: "First proofs", target: Date())]
@@ -29,7 +89,23 @@ import SwiftUI
     plan.deadlineLead = 3
     plan.summary = "Prepare the winter collection for the print shop."
     let p = CollectionRecord(kind: .project, planning: plan, name: "Winter collection")
+    check(ProjectPortfolio.isProject(p), "Milestone-only project")
+    check(!ProjectPortfolio.isProject(CollectionRecord(kind: .project, planning: ProjectPlan(), name: "List")),
+      "Ordinary lists stay out of Projects")
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+    let firstDay = calendar.date(from: DateComponents(year: 2026, month: 3, day: 7))!
+    let axis = ScheduleAxis(calendar: calendar, origin: firstDay, unit: 100)
+    check(axis.day(2).timeIntervalSince(firstDay) == 47 * 3600 && axis.index(axis.day(2)) == 2,
+      "Calendar days across daylight saving")
+    check(axis.date(250) == axis.day(2) && axis.date(700) == axis.day(7), "Schedule hit testing")
     check(w.saveGroup(p), "Save project")
+    check(p.created != nil && w.catalog.anyGroup(p.id)?.created == p.created, "Persist project creation")
+    var legacy = p
+    legacy.created = nil
+    let legacyData = try JSONEncoder().encode(legacy)
+    let decoded = try JSONDecoder().decode(CollectionRecord.self, from: legacyData)
+    check(decoded.created == nil, "Legacy collections retain unknown creation dates")
     w.browse(group: p.id)
     let root = Todo(
       title: "Review print proofs",
@@ -44,17 +120,118 @@ import SwiftUI
     _ = try TaskAccess.create([root, waiting, extra])
     w.reload()
     check(w.visible.count == 3 && w.plan.blocked.contains(waiting.id), "Load tasks")
+    let dayEnd = Calendar.current.dateInterval(of: .day, for: Date())!.end
+    check(w.boardCanUseListPlan(until: dayEnd), "Open project can reuse its List schedule")
+    check(!w.boardCanUseListPlan(until: dayEnd.addingTimeInterval(86400)), "Never reuse yesterday's plan")
+    do {
+      let sample = TaskList()
+      sample.browse(.all)
+      sample.boardGrouping = "Section"
+      var a = Todo(title: "First")
+      var b = Todo(title: "Second")
+      a.boardRank = 2
+      b.boardRank = 1
+      sample.items = [a, b]
+      _ = sample.sections
+      check(sample.boardCanUseListPlan(until: dayEnd), "All open tasks can reuse List")
+      check(try sample.boardProjection().cards[""]?.map(\.id) == [b.id, a.id],
+        "Board applies its own ranks to cached List rows")
+      b.completed = Date()
+      sample.items = [a, b]
+      check(!sample.boardCanUseListPlan(until: dayEnd), "Closed tasks require the wider schedule")
+      check(try sample.boardProjection().cards[""]?.map(\.id) == [b.id, a.id],
+        "Board retains completed cards when List excludes them")
+      sample.boardGrouping = "Tag"
+      a.tagIDs = ["red", "blue", "red"]
+      b.tagIDs = ["red"]
+      sample.items = [a, b]
+      let tagged = try sample.boardProjection()
+      check(tagged.cards["red"]?.map(\.id) == [b.id, a.id] && tagged.cards["blue"]?.map(\.id) == [a.id],
+        "Multi-tag cards appear once in each column in rank order")
+      a.title = "Edited"
+      sample.items = [b, a]
+      let refreshed = try sample.boardProjection()
+      check(tagged.cards["blue"]?.first?.task.title == "First" &&
+        refreshed.cards["blue"]?.first?.task.title == "Edited",
+        "A retained card reads the matching revision after the source changes order")
+    }
     check(w.plan.alerts[extra.id.uuidString] == [alert.addingTimeInterval(-3600), alert.addingTimeInterval(-300), alert], "Persisted alerts")
-    var graphRequest = try Storage.Request(.tasks, "graph")
-    graphRequest.projection = .dependencies
-    graphRequest.focus = waiting.id.uuidString
-    let dependencyGraph = try Storage.perform(graphRequest, as: GraphSnapshot.self).rows!.first!
+    func filterButtonSize() -> CGSize {
+      NSHostingView(rootView: TaskFilterButton(w: w, showFilterPopover: .constant(false))).fittingSize
+    }
+    let inactiveSize = filterButtonSize()
+    let ready = TaskRule(field: "status", value: "ready")
+    let backlog = TaskRule(field: "status", value: "backlog")
+    w.toggleFilterValue(ready)
+    check(Set(w.visible.map(\.id)) == [root.id, extra.id], "Match a single status")
+    w.toggleFilterValue(backlog)
+    check(w.visible.count == 3 && w.filterConditions.count == 1, "Statuses are alternatives")
+    w.toggleFilterValue(TaskRule(field: "priority", value: "3"))
+    check(w.visible.map(\.id) == [root.id] && w.filterConditions.count == 2, "Intersect properties")
+    check(filterButtonSize() == inactiveSize, "Filter button keeps its footprint")
+    check(w.saveView(named: "Ready and high priority"), "Save a list view")
+    let scoped = w.savedViews[0]
+    w.browse(.today)
+    check(w.savedViews.isEmpty, "List views stay out of Today")
+    w.openSavedView(scoped)
+    check(w.group == p.id && w.visible.map(\.id) == [root.id], "Palette restores list and predicates")
+    check(w.deleteView(scoped), "Remove a saved list view")
+    check(w.group == p.id && w.visible.count == 3 && w.savedViews.isEmpty, "Deletion keeps the list and tasks")
+    w.applySavedFilter(scoped.filter!)
+    let layoutRevision = w.rowsRevision
+    let listSnapshot = w.sections
+    await w.prepareBoard()
+    for mode in [TaskLayout.board, .matrix, .list, .matrix, .board] {
+      w.layout = mode
+      check(w.paneLayout == .list && w.layout == mode, "Share a pane while changing active layout")
+      let projected = try w.boardProjection()
+      check(projected.cards.values.flatMap { $0.map(\.id) } == [root.id], "Board preserves filter")
+      let visible = Set(w.visible.map(\.id))
+      check(w.matrixRows().map { $0.map(\.id) } == w.plan.matrix.map { $0.filter(visible.contains) },
+        "Matrix preserves filtered ordering")
+      check(w.rowsRevision == layoutRevision && listSnapshot.count == w.sections.count
+        && zip(listSnapshot, w.sections).allSatisfy { $0.sharesTaskSnapshot(with: $1) },
+        "Switching layouts keeps prepared rows")
+    }
+    w.layout = .timeline
+    check(w.paneLayout == .timeline, "Timeline has its own pane")
+    check(w.scheduleRows.map(\.id) == [root.id], "Preserve conditions across layouts")
+    w.browse(.today)
+    check(!w.hasActiveFilter, "Independent destination")
+    w.browse(group: p.id)
+    check(w.visible.map(\.id) == [root.id] && w.filterConditions.count == 2, "Restore list conditions")
+    w.layout = .list
+    w.toggleFilterValue(ready)
+    check(w.visible.isEmpty && w.emptyTitle == "No matching tasks", "Filtered empty state")
+    let emptyBoard = try w.boardProjection()
+    check(emptyBoard.isEmpty && w.matrixRows().allSatisfy(\.isEmpty), "Filter invalidates both projections")
+    w.replaceCondition("status")
+    check(w.visible.map(\.id) == [root.id], "Remove a condition")
+    w.toggleFilterValue(TaskRule(field: "tag", value: "one"))
+    w.toggleFilterValue(TaskRule(field: "tag", value: "two"))
+    check(w.filter.tag == nil && w.selectedValues("tag").count == 2, "Use one label predicate")
+    w.toggleFilterValue(TaskRule(field: "tag", value: "two"))
+    check(w.filter.tag == "one" && w.activeRuleConditions.count == 1, "Restore single label")
+    w.setSort("priority")
+    w.clearFilterCriteria()
+    check(!w.hasActiveFilter && w.filter.sort == "priority" && w.visible.count == 3, "Reset preserves display")
+    w.setSort(nil)
+    w.applySavedFilter(SearchFilter(tag: "one", rule: TaskRule(field: "tag", value: "one")))
+    check(w.filter.rule == nil && w.filterConditions.count == 1, "Normalize duplicate saved labels")
+    w.clearFilterCriteria()
+    func graph(_ focus: UUID, flow: String? = nil, projection: GraphProjection = .dependencies) throws -> GraphSnapshot {
+      let request = try Storage.Request(.tasks, .graph(
+        projection: projection.rawValue, focus: focus.uuidString, depth: nil, direction: nil,
+        flow: flow, hideCompleted: nil, projectId: nil, ids: nil, relations: nil, domains: nil))
+      return try Storage.perform(request, as: GraphSnapshot.self).rows!.first!
+    }
+    let dependencyGraph = try graph(waiting.id)
     check(
       dependencyGraph.nodes.count == 2
         && dependencyGraph.edges.first?.source == "Tasks/" + root.id.uuidString,
       "Typed dependency graph")
     if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
-      try render(
+      try await render(
         HaruGraphView(w: w, projection: .dependencies, focus: waiting.id).padding(),
         width: 840, height: 500, name: "dependencies")
     }
@@ -62,6 +239,112 @@ import SwiftUI
     let children = w.visible.filter { $0.parentID == root.id.uuidString }
     check(children.count == 2 && w.item(root.id)!.body.contains("[x]"), "Preserve checked items")
     check(w.plan.reverse?[root.id.uuidString] == [waiting.id], "Blocks")
+    let query = try Storage.Request(.tasks, .graph(
+      projection: "all", focus: children[0].id.uuidString, depth: 2, direction: "both",
+      flow: "spatial", hideCompleted: false, projectId: nil, ids: nil,
+      relations: ["parentOf", "blocks"], domains: nil))
+    let connections = try Storage.perform(query, as: GraphSnapshot.self).rows!.first!
+    check(connections.edges.contains {
+      $0.kind == "parentOf" && $0.source == "Tasks/" + root.id.uuidString
+        && $0.target == "Tasks/" + children[0].id.uuidString
+    }, "Task connections include the actual parent")
+    do {
+      let local = TaskList()
+      local.browse(.all)
+      local.toggleSplit()
+      let other = local.secondPane!
+      check(local.scheduleGeneration != nil && other.scheduleGeneration == local.scheduleGeneration,
+            "Both panes can project the loaded generation")
+      let unsaved = Todo(title: "Local only")
+      local.items.append(unsaved)
+      other.browse(.all)
+      check(local.scheduleGeneration == nil && other.scheduleGeneration == nil,
+            "In-memory edits invalidate the stored projection in both panes")
+      check(other.plan.order.contains(unsaved.id), "Schedule includes unsaved rows")
+      let originalCount = other.listSummary(for: p.id).openCount
+      local.items[local.items.count - 1].collectionID = p.id
+      check(other.listSummary(for: p.id).openCount == originalCount + 1, "Split summaries track local edits")
+      local.toggleSplit()
+    }
+    let navigation = TaskList()
+    navigation.browse(group: p.id)
+    navigation.layout = .board
+    navigation.selected = children[0].id
+    check(navigation.ownership(of: children[0]).map(\.id) ==
+      ["list." + p.id, "task." + children[0].id.uuidString], "Task ownership")
+    await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+    navigation.showGraph(children[0].id)
+    navigation.graphSelection = [root.id]
+    check(navigation.graphFocus == children[0].id && navigation.layout == .board, "Stable graph origin")
+    navigation.travel(back: true, in: navigation.visible)
+    check(navigation.selected == children[0].id && navigation.graphFocus == nil, "Back to task")
+    navigation.travel(back: false, in: navigation.visible)
+    check(navigation.graphFocus == children[0].id, "Forward to connections")
+    navigation.returnToGraphTask()
+    check(navigation.selected == children[0].id && navigation.layout == .board, "Return preserves board")
+    navigation.toggleSplit()
+    let secondary = navigation.secondPane!
+    check(secondary.selected == children[0].id, "Split preserves the open document")
+    navigation.openInSplit { $0.selected = root.id }
+    check(navigation.activePane === secondary && secondary.selected == root.id &&
+      navigation.selected == children[0].id, "Open in split keeps the originating task")
+    TaskCrumb.task(root).open(in: navigation)
+    check(navigation.activePane === navigation && navigation.selected == root.id, "Parent breadcrumb focuses its pane")
+    TaskCrumb.list(p).open(in: secondary)
+    check(navigation.activePane === secondary && secondary.selected == nil && secondary.group == p.id &&
+      navigation.selected == root.id, "List breadcrumb stays in the originating pane")
+    secondary.rightSidebarVisible = !navigation.rightSidebarVisible
+    check(secondary.rightSidebarVisible != navigation.rightSidebarVisible, "Independent properties cards")
+    secondary.layout = .calendar
+    secondary.browse(.today)
+    check(navigation.group == p.id && navigation.layout == .board, "Independent pane navigation")
+    navigation.toggleSplit()
+    navigation.layout = .list
+    w.present(.related, [root])
+    check(w.panel == nil && w.connection?.rows.first?.id == root.id, "Connection uses picker")
+    w.connection = nil
+    w.toggle(w.item(root.id)!)
+    let prompt = w.feedback.visibleToasts.first
+    check(prompt?.description == "2 subtasks are unfinished." && prompt?.lifetime == .persistent,
+      "Ask before closing parent")
+    check(w.dismissCompletionToast() && w.item(root.id)?.completed == nil, "Dismiss without completing")
+    if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
+      let preview = TaskList()
+      preview.browse(group: p.id)
+      preview.rightSidebarVisible = true
+      preview.selected = root.id
+      try await render(Product(w: preview), width: 1120, height: 720, name: "task-document")
+      try await render(Product(w: preview), width: 710, height: 530, name: "task-narrow", dark: false)
+      preview.selected = children[0].id
+      try await render(Product(w: preview), width: 1260, height: 720, name: "task-child", dark: true)
+      preview.showGraph(children[0].id)
+      try await render(Product(w: preview), width: 1260, height: 720, name: "task-connections", dark: false)
+      preview.returnToGraphTask()
+      preview.selected = nil
+      try await render(Product(w: preview), width: 1020, height: 680, name: "task-list")
+      preview.layout = .board
+      try await render(Product(w: preview), width: 1240, height: 720, name: "board-card")
+      for layout in [TaskLayout.matrix, .graph, .calendar, .timeline] {
+        preview.layout = layout
+        try await render(Product(w: preview), width: 1100, height: 560,
+          name: "task-inspector-" + layout.rawValue.lowercased())
+      }
+      preview.rightSidebarVisible = false
+      preview.layout = .calendar
+      try await render(Product(w: preview), width: 1280, height: 720, name: "task-calendar")
+      preview.toggleSplit()
+      preview.secondPane?.layout = .list
+      preview.secondPane?.rightSidebarVisible = true
+      precondition(!preview.rightSidebarVisible)
+      preview.secondPane?.rightSidebarVisible = false
+      try await render(Product(w: preview), width: 1440, height: 760, name: "task-split", dark: true)
+      try await render(Product(w: preview), width: 1440, height: 760, name: "task-split-light", dark: false)
+      preview.selected = root.id
+      preview.secondPane?.selected = children[0].id
+      preview.rightSidebarVisible = true
+      preview.secondPane?.rightSidebarVisible = true
+      try await render(Product(w: preview), width: 1400, height: 760, name: "split-details")
+    }
     w.filter.rule = TaskRule(
       op: "all",
       children: [
@@ -78,7 +361,13 @@ import SwiftUI
       w.saveGroup(CollectionRecord(kind: .search, filter: w.filter, name: "Ten minutes")),
       "Save filter")
     w.filter = SearchFilter()
-    check(w.change(children, "stage", .stage(Stage.standard[3])), "Finish both")
+    let doneStage = Stage.standard.first { $0.id == "done" }!
+    let readyStage = Stage.standard.first { $0.id == "ready" }!
+    let startedStage = Stage.standard.first { $0.id == "started" }!
+    let previousAutoComplete = UserDefaults.standard.object(forKey: Storage.autoCompleteParentKey)
+    UserDefaults.standard.set(true, forKey: Storage.autoCompleteParentKey)
+    check(w.change(children, "stage", .stage(doneStage)), "Finish both")
+    UserDefaults.standard.set(previousAutoComplete, forKey: Storage.autoCompleteParentKey)
     check(
       w.item(root.id)?.completed != nil && w.item(waiting.id)?.status == "ready"
         && w.plan.progress[p.id] == [3, 5], "Cascade")
@@ -96,11 +385,11 @@ import SwiftUI
       "Undo stage and rule")
     w.reverseChange(redo: true)
     check(TaskList().item(waiting.id)?.duration == 40, "Reopen with stage rule result")
-    check(w.change([w.item(waiting.id)!], "stage", .stage(Stage.standard[3])), "Done")
+    check(w.change([w.item(waiting.id)!], "stage", .stage(doneStage)), "Done")
     check(
       w.item(waiting.id)?.sessions?.count == 1 && w.plan.progress[p.id] == [4, 5],
       "Completed from board")
-    check(w.change([w.item(waiting.id)!], "stage", .stage(Stage.standard[1])), "Reopen")
+    check(w.change([w.item(waiting.id)!], "stage", .stage(readyStage)), "Reopen")
     let stale = w.item(waiting.id)!
     check(w.change([stale], "priority", .number(3)), "Edit priority")
     check(
@@ -116,7 +405,7 @@ import SwiftUI
       fresh.change([fresh.item(waiting.id)!], "stage", .stage(plan.stages[3])),
       "Move to proofreading")
     check(
-      fresh.change([fresh.item(extra.id)!], "stage", .stage(Stage.standard[2])), "Move to started")
+      fresh.change([fresh.item(extra.id)!], "stage", .stage(startedStage)), "Move to started")
     let board = try Storage.schedule(
       fresh.items, scope: "Project", until: Date(), workflows: fresh.workflows, includeClosed: true)
     check(
@@ -124,17 +413,71 @@ import SwiftUI
     let result = try TaskAccess.report(day: Date(), visible: fresh.visible.map(\.id))
     check(result.insights?[p.id]?.weeks.count == 8, "Project insights")
     if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
-      try render(TaskReview(w: fresh, mode: .board), width: 1050, height: 580, name: "board")
-      try render(
+      let today = Calendar.current.startOfDay(for: .now)
+      func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: today)! }
+      func sample(_ title: String, _ from: Int, _ to: Int, _ list: String, due: Bool = false) -> ScheduleMark {
+        let row = Todo(title: title, date: due ? day(from) : nil, planned: due ? nil : day(from))
+        return ScheduleMark(id: row.id.uuidString, title: title, start: day(from), last: day(to),
+          kind: due ? .deadline : .work, task: row, group: list, heading: list,
+          tint: list == "Print" ? .indigo : .teal)
+      }
+      let marks = [sample("Choose stock", -13, -9, "Print"), sample("Review proofs", -3, 2, "Print"),
+        sample("Send to printer", 3, 3, "Print", due: true), sample("Pick up prints", 7, 7, "Print"),
+        sample("Book studio", -2, -2, "Studio"), sample("Plan lighting", 1, 5, "Studio")]
+      for dark in [false, true] {
+        for zoom in ScheduleZoom.allCases {
+          let canvas = ScheduleGrid(w: fresh, marks: marks, unscheduled: 3, open: { _ in }, initialZoom: zoom)
+          for width: CGFloat in [425, 920] {
+            try await render(canvas, width: width, height: 360, name: "schedule-\(zoom.rawValue)-\(Int(width))-\(dark)", dark: dark)
+          }
+        }
+        try await render(ScheduleArrangement(w: fresh), width: 300, height: 500, name: "schedule-arrange-\(dark)", dark: dark)
+        try await render(ScheduleGrid(w: fresh, marks: [], unscheduled: 3, open: { _ in }),
+          width: 620, height: 340, name: "schedule-empty-\(dark)", dark: dark)
+      }
+      try await render(ProjectPortfolio(w: fresh), width: 750, height: 400, name: "portfolio")
+      let filterPreview = TaskList()
+      filterPreview.filter.starred = true
+      let popover = TaskFilterPopover(w: filterPreview)
+      let height = NSHostingView(rootView: popover).fittingSize.height
+      check(height <= 410, "All quick filter actions fit without scrolling")
+      try await render(popover, width: 310, height: height, name: "task-filter")
+      try await render(TaskReview(w: fresh, mode: .timeline, embeddedOpen: { _ in }),
+        width: 920, height: 540, name: "task-timeline")
+      try await renderBoard(fresh, width: 1050, height: 580, name: "board")
+      let listProperties = fresh.listProperties
+      fresh.listProperties = [.status, .priority, .planned, .due, .estimate, .project, .subtasks]
+      try await renderNative(ListSettings(fresh), width: 310, height: 480, name: "list-display", dark: true)
+      let previewSection = TaskSection(day: nil, rows: Array(fresh.visible.prefix(6)))
+      for width: CGFloat in [420, 960] {
+        let list = TaskListTable(w: fresh)
+        list.frame.size = CGSize(width: width, height: 430)
+        list.update(BoardStyle(dark: true), sections: [previewSection])
+        try await renderNative(list, width: width, height: 430, name: "list-properties-\(Int(width))", dark: true)
+      }
+      fresh.listProperties = listProperties
+      let originalProperties = fresh.boardProperties
+      fresh.boardProperties = [.priority, .project, .subtasks]
+      try await renderBoard(fresh, settings: true, width: 310, height: 400, name: "board-display", dark: true)
+      try await renderBoard(fresh, width: 1050, height: 480, name: "board-properties", dark: true)
+      fresh.boardProperties = originalProperties
+      let previousHidden = fresh.hiddenBoardColumnIDs
+      fresh.hiddenBoardColumnIDs = ["backlog", "review", "done", "started"]
+      try await renderBoard(fresh, width: 940, height: 580, name: "board-hidden", dark: true)
+      fresh.hiddenBoardColumnIDs = previousHidden
+      try await render(
         ProjectOverview(w: fresh, project: fresh.currentProject!, plan: plan), width: 520,
         height: 580, name: "project")
-      try render(
+      try await render(
         SearchFilters(library: fresh, record: fresh.catalog.groups(.search)[0]), width: 520,
         height: 630, name: "filters")
     }
     let first = fresh.item(extra.id)!
     let second = fresh.item(waiting.id)!
+    _ = try fresh.boardProjection()
     check(fresh.change([first, second], "boardRank"), "Reorder board")
+    let rankedCards = try fresh.boardProjection().cards.values.flatMap { $0 }
+    check(rankedCards.first { $0.id == first.id }?.boardRank == 0, "Board projection reflects rank")
     check(
       fresh.item(first.id)?.boardRank == 0 && fresh.item(second.id)?.boardRank == 1
         && fresh.item(first.id)?.position == first.position, "Board order independent of project")
@@ -163,9 +506,11 @@ import SwiftUI
       "Distinct milestone identities")
     check(fresh.plan.progress[fresh.group] == [0, 8], "Project template starts open")
     let project = fresh.currentProject!
+    check(project.created != nil && project.created != p.created, "Copy gets its own creation date")
     check(
       fresh.template(project.id, revision: project.revision, saving: true), "Save project template")
     let snapshot = fresh.templates.first!
+    check(snapshot.created != nil, "Task template has a creation date")
     check(
       fresh.template(snapshot.id, revision: snapshot.revision, saving: false), "Instantiate project"
     )
@@ -199,14 +544,22 @@ import SwiftUI
       duration: 5, dependencies: [a.id.uuidString, c.id.uuidString], revision: 1)
     _ = try TaskAccess.create([a, b, c, d])
     fresh.reload()
-    graphRequest.focus = d.id.uuidString
-    graphRequest.flow = "vertical"
-    let chain = try Storage.perform(graphRequest, as: GraphSnapshot.self).rows!.first!
+    let chain = try graph(d.id, flow: "vertical")
     check(
       chain.criticalMinutes == 40 && chain.edges.filter(\.blocking).count == 2,
       "Blocker path stops at completed work")
-    graphRequest.flow = "horizontal"
-    let desktop = try Storage.perform(graphRequest, as: GraphSnapshot.self).rows!.first!
+    let spatial = try graph(d.id, flow: "spatial")
+    check(spatial.order == chain.order && spatial.edges.allSatisfy { $0.points.isEmpty },
+          "Native graph receives semantic edges without redundant layout")
+    check(!fresh.connectTasks([c], to: b, tool: .require), "Reject duplicate graph dependency")
+    fresh.error = nil
+    check(!fresh.connectTasks([b], to: d, tool: .require), "Reject transitive graph cycle")
+    fresh.error = nil
+    check(fresh.connectTasks([d], to: b, tool: .require), "Connect from graph")
+    check(fresh.item(d.id)?.dependencies?.contains(b.id.uuidString) == true, "Graph dependency stored")
+    fresh.reverseChange()
+    check(fresh.item(d.id)?.dependencies?.contains(b.id.uuidString) == false, "Undo graph connection")
+    let desktop = try graph(d.id, flow: "horizontal")
     check(desktop.order == chain.order && desktop.criticalPath == chain.criticalPath,
           "Changing flow preserves the execution plan")
     for (g, vertical) in [(chain, true), (desktop, false)] {
@@ -223,40 +576,49 @@ import SwiftUI
         }, "Every waypoint fits the native viewport")
       }
     }
-    graphRequest.projection = .backlinks
-    graphRequest.focus = c.id.uuidString
-    let network = try Storage.perform(graphRequest, as: GraphSnapshot.self).rows!.first!
+    let network = try graph(c.id, flow: "horizontal", projection: .backlinks)
     check(network.nodes.count == 3 && network.edges.count == 2, "Bidirectional task backlinks")
     if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
-      try render(
+      try await render(
         HaruGraphView(w: fresh, projection: .dependencies, focus: d.id).padding(),
         width: 1020, height: 520, name: "graph")
-      try render(
+      try await render(
         HaruGraphView(w: fresh, projection: .backlinks, focus: c.id).padding(),
         width: 980, height: 500, name: "backlinks")
     }
     try await automationTests(fresh)
+    unifiedListSystemTests(fresh)
     let timer = Todo(title: "Pomodoro", date: Date(), priority: 3, revision: 1)
     _ = try TaskAccess.create([timer])
     let app = TaskList()
     check(app.plan.matrix.first?.contains(timer.id) == true, "Important and urgent task")
-    check(app.change([timer], "focus", .number(25)), "Begin Pomodoro")
+    app.browse(.all)
+    let matrix = PriorityMatrix(w: app, open: { _ in })
+    check(!matrix.move([timer], to: 0), "Ignore same-quadrant drops")
+    check(matrix.move(app.droppedTasks(from: [timer.referenceText]), to: 3), "Move to Reconsider")
+    let dropDeadline = ContinuousClock.now + .seconds(5)
+    while !app.plan.matrix[3].contains(timer.id), app.error == nil, ContinuousClock.now < dropDeadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    check(app.plan.matrix[3].contains(timer.id), "Drop clears urgency and importance")
+    app.reverseChange()
+    check(app.plan.matrix[0].contains(timer.id), "Undo matrix drop")
+    check(app.change([app.item(timer.id)!], "focus", .number(25)), "Begin Pomodoro")
     let active = TaskList().item(timer.id)!
     let phases = try FocusPhase.plan(active)
     check(phases.count == 8 && phases[0].work && !phases[1].work, "Restore work and break intervals")
     if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
-      try render(TaskReview(w: app, mode: .focus), width: 700, height: 590, name: "focus")
-      try render(TaskReview(w: app, mode: .matrix), width: 700, height: 590, name: "matrix")
+      try await render(TaskReview(w: app, mode: .focus), width: 700, height: 590, name: "focus")
+      matrix.frame.size = CGSize(width: 700, height: 590)
+      matrix.update(BoardStyle())
+      try await renderNative(matrix, width: 700, height: 590, name: "matrix", dark: nil)
     }
     check(app.change([active], "stop"), "Stop Pomodoro")
     check(TaskList().item(timer.id)?.pomodoro == nil, "Timer cleared")
     let raw = try JSONEncoder().encode(["action":"tickTick","zone":"UTC","body":"Title,List Name,Status,Priority\nReview,Work,0,5"])
     let preview = try JSONDecoder().decode(TickTickImport.Preview.self, from: Data(haruCommand(input: String(decoding: raw, as: UTF8.self)).utf8))
     check(preview.rows.first?.priority == 3, "Decode TickTick preview")
-    var migration = try Storage.Request(.tasks, "importTickTick")
-    migration.body = "Title,List Name,Status,Priority\nReview,Work,0,5"
-    migration.parseZone = "UTC"
-    migration.now = Date()
+    let migration = try Storage.Request(.tasks, .importTickTick(body: "Title,List Name,Status,Priority\nReview,Work,0,5", parseZone: "UTC"), now: Date())
     _ = try Storage.perform(migration, as: String.self)
     let migrated = TaskList()
     check(migrated.items.contains { $0.title == "Review" && $0.priority == 3 && $0.collectionID != nil },
@@ -265,8 +627,683 @@ import SwiftUI
     let queue = CaptureQueue(kind: .tasks, name: "editing")
     let clip = try queue.read(queue.list().first!)
     check(clip.body == "Read\nFirst" && clip.url == "https://example.org", "Browser review draft")
+    composerTests(fresh)
+    contextualSidebarTests(fresh)
+    subtaskHierarchyTests(fresh)
+    do {
+      let parent = Todo(title: "Submit report", revision: 1)
+      let child = Todo(title: "Gather receipts", parentID: parent.id.uuidString, revision: 1)
+      try TaskAccess.create([parent, child])
+      fresh.reload()
+      fresh.toggle(fresh.item(parent.id)!)
+      guard let parentOnly = fresh.feedback.visibleToasts.first, let secondary = parentOnly.secondaryAction
+      else { fatalError("Missing parent-only action") }
+      check(parentOnly.title.contains(parent.title), "Identify the parent task")
+      fresh.feedback.performAction(secondary, for: parentOnly)
+      check(fresh.item(parent.id)?.completed != nil && fresh.item(child.id)?.completed == nil, "Parent only")
+      fresh.reverseChange()
+      fresh.toggle(fresh.item(parent.id)!)
+      guard let all = fresh.feedback.visibleToasts.first, let primary = all.action
+      else { fatalError("Missing complete-all action") }
+      let extra = Todo(title: "Attach receipts", parentID: parent.id.uuidString, revision: 1)
+      try TaskAccess.create([extra])
+      fresh.reload()
+      fresh.feedback.performAction(primary, for: all)
+      check(fresh.item(parent.id)?.completed == nil, "Reconfirm when subtasks change")
+      guard let updated = fresh.feedback.visibleToasts.first, let confirm = updated.action
+      else { fatalError("Missing refreshed completion choice") }
+      fresh.feedback.performAction(confirm, for: updated)
+      check([parent, child, extra].allSatisfy { fresh.item($0.id)?.completed != nil }, "Complete all")
+      fresh.reverseChange()
+      check([parent, child, extra].allSatisfy { fresh.item($0.id)?.completed == nil }, "Undo complete all")
+    }
+    do {
+      let key = Storage.autoCompleteParentKey
+      let previous = UserDefaults.standard.object(forKey: key)
+      defer { UserDefaults.standard.set(previous, forKey: key) }
+      let parent = Todo(title: "Prepare slides", revision: 1)
+      let child = Todo(title: "Add charts", parentID: parent.id.uuidString, revision: 1)
+      try TaskAccess.create([parent, child])
+      fresh.reload()
+      UserDefaults.standard.set(false, forKey: key)
+      fresh.toggle(fresh.item(child.id)!)
+      check(fresh.item(parent.id)?.completed == nil, "Leave parent open")
+      fresh.reverseChange()
+      UserDefaults.standard.set(true, forKey: key)
+      fresh.toggle(fresh.item(child.id)!)
+      check(fresh.item(parent.id)?.completed != nil, "Global preference completes existing parent")
+      fresh.reverseChange()
+      check(fresh.item(parent.id)?.completed == nil, "Undo automatic parent completion")
+    }
+    try scheduleTests()
     print("PASS priority matrix, focus restore, TickTick preview and browser draft")
     print("PASS task workflows, selection rollback, undo, filters, templates and reload")
+  }
+  @MainActor static func habitTests() async throws {
+    let w = TaskList()
+    func check(_ ok: Bool, _ message: String) { precondition(ok, message + " " + (w.error ?? "")) }
+    let calendar = Calendar.current
+    let today = calendar.startOfDay(for: Date())
+    let tomorrow = calendar.date(byAdding: .day, value: 1, to: today)!
+    w.browse(.habits)
+    w.openComposer()
+    check(w.composer.draft.habitGoal == HabitGoal(), "Default daily habit")
+    w.composer.draft.title = "Read"
+    check(w.composer.submit(in: w), "Create from composer")
+    w.browse(.today)
+    w.showCompletedInList = false
+    check(w.listHabitRows.count == 1 && w.items.isEmpty, "Appears only as a habit")
+    let read = w.listHabitRows[0]
+    await Task.yield()
+    w.openHabit(read.record)
+    check(w.contextualSelection == .habit(read.record.id), "Habit inspector selection")
+    w.travel(back: true, in: w.visible)
+    check(w.scope == .today && w.selectedHabit == nil, "Back to Today")
+    w.travel(back: false, in: w.visible)
+    check(w.selectedHabit?.id == read.record.id, "Forward to habit")
+    w.travel(back: true, in: w.visible)
+    var widget = HabitWidgetState()
+    func project() { w.reconcileHabits(&widget, now: today) { $0 == read.record.id } }
+    project()
+    check(widget.rows.count == 7 && widget.rows.allSatisfy { $0.habit == read.record.id }, "Opted-in dates only")
+    let cell = widget.rows[0]
+    try widget.tap(id: cell.id, expected: 0, subtract: false, now: today)
+    check(widget.amount(cell) == 1, "Immediate widget feedback")
+    check((try? widget.tap(id: cell.id, expected: 0, subtract: false, now: today)) == nil, "Reject duplicate")
+    check((try? widget.tap(id: cell.id, expected: 1, subtract: false, now: tomorrow)) == nil, "Reject stale day")
+    let folder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HARU_TEST_DIR"]!)
+    let store = HabitWidgetStore(root: folder, key: SymmetricKey(size: .bits256))
+    try store.update { $0 = widget }
+    let saved = try store.read()
+    check(saved == widget, "Widget survives extension exit")
+    project()
+    check(widget.pending.isEmpty && widget.rows.first?.amount == 1, "Host accepts widget check-in")
+    try widget.tap(id: cell.id, expected: 1, subtract: false, now: today)
+    project()
+    check(widget.rows.first?.amount == 0, "Undo from widget")
+    let suite = "test." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    let events = HabitActivitySource(defaults: prefs)
+    events.record(.journal)
+    check(events.days(.journal).isEmpty, "No Journal events without opt-in")
+    prefs.set(Kind.journal.rawValue, forKey: "HabitSource." + read.record.id)
+    w.applyHabitActivity(events, preferences: prefs)
+    events.record(.journal)
+    events.record(.journal)
+    w.applyHabitActivity(events, preferences: prefs)
+    check(events.days(.journal).count == 1 && w.listHabitRows.isEmpty, "Journal check-in")
+    check(w.setMeasuredAmount(read.record.id, amount: 0), "Reset measured value")
+    w.applyHabitActivity(events, preferences: prefs)
+    check(!w.listHabitRows.isEmpty, "Do not undo a manual correction")
+    check(!w.setMeasuredAmount(read.record.id, amount: 2), "Binary amount limit")
+    check(w.checkIn(read, amount: 1), "Check in")
+    check(w.listHabitRows.isEmpty, "Hide completed habit")
+    w.showCompletedInList = true
+    check(w.listHabitRows.first?.complete == true, "Completed habit")
+    w.showHabits = false
+    check(w.listHabitRows.isEmpty, "Display preference")
+    w.showHabits = true
+    let start = calendar.dateInterval(of: .weekOfYear, for: today)!.start
+    var weekly = HabitGoal(from: HabitGoal.dayKey(start), schedule: .weekly, target: 150, unit: .minutes)
+    let record = CollectionRecord(habit: HabitDefinition(goals: [weekly]), kind: .habit, name: "Exercise")
+    check(w.saveGroup(record), "Weekly habit")
+    let first = HabitIndex(w.catalog).progress(record, on: start)!
+    check(w.checkIn(first, amount: 90), "Backdate")
+    let second = calendar.date(byAdding: .day, value: 1, to: start)!
+    check(HabitIndex(w.catalog).progress(record, on: second)?.total == 90, "Carry within week")
+    let next = calendar.date(byAdding: .day, value: 7, to: start)!
+    check(HabitIndex(w.catalog).progress(record, on: next)?.total == 0, "Reset weekly")
+    check(!w.checkIn(HabitIndex(w.catalog).progress(record, on: tomorrow)!, amount: 1), "Reject future")
+    w.error = nil
+    weekly.schedule = .weekdays
+    weekly.weekdays = [calendar.component(.weekday, from: today)]
+    check(w.saveGroup(CollectionRecord(habit: HabitDefinition(goals: [weekly]), kind: .habit, name: "Practice")), "Fixed schedule")
+    w.browse(.upcoming)
+    check(w.habitRows(on: tomorrow, agenda: true).map { $0.record.name } == ["Read"], "Only fixed dates")
+    w.browse(.habits)
+    try await render(HabitTracker(w: w, anchor: .constant(today), count: 7), width: 780, height: 320, name: "habits")
+    check(w.planHabit(record.id, on: tomorrow.addingTimeInterval(10 * 3600), timed: true), "Plan weekly goal")
+    let scheduled = w.catalog.activeGroup(record.id)!
+    check(HabitIndex(w.catalog).progress(scheduled, on: tomorrow, scheduledOnly: true)?.plannedMinute == 600, "One explicit time")
+    let token = UUID()
+    for _ in 0..<2 {
+      check(w.creditHabitFocus(record.id, day: HabitGoal.dayKey(start), session: token, minutes: 12), "Credit Focus")
+    }
+    check(HabitIndex(w.catalog).progress(scheduled, on: start)?.amount == 102, "Focus retry is idempotent")
+    w.reconcileHabits(&widget, now: today) { $0 == record.id }
+    let exercise = widget.rows[0]
+    try widget.tap(id: exercise.id, expected: exercise.amount, subtract: false, now: today)
+    check(widget.total(exercise) == 107, "Five minutes from widget")
+    check(w.setMeasuredAmount(record.id, amount: exercise.amount + 7), "Measured minutes")
+    w.reconcileHabits(&widget, now: today) { $0 == record.id }
+    check(widget.pending.isEmpty && widget.rows[0].total == 109, "Newer amount wins")
+    w.error = nil
+    check(w.setMeasuredAmount(record.id, amount: exercise.amount), "Restore measured minutes")
+    w.openHabit(scheduled)
+    check(w.prospectiveHabit?.id == record.id, "Focus target follows detail")
+    try await render(HStack(spacing: 0) {
+      HabitDetail(w: w, record: scheduled)
+      HabitInspector(w: w, record: scheduled).frame(width: 280).background(Paper(sidebar: true))
+    }, width: 980, height: 650, name: "habit-detail")
+    w.browse(.habits)
+    check(w.trashCollection(read.record), "Trash habit")
+    check(w.trashedContainers.count == 1, "Shared Trash")
+    check(w.restoreCollection(w.trashedContainers[0]), "Restore")
+    let reopened = TaskList()
+    check(HabitIndex(reopened.catalog).progress(read.record, on: today)?.complete == true, "Restored history")
+    check(w.trashCollection(w.catalog.groups(.habit).first { $0.id == read.record.id }!), "Trash again")
+    check(w.emptyTrash() && HabitIndex(w.catalog).entries[read.id] == nil, "Purge check-ins")
+    let practice = w.catalog.groups(.habit).first { $0.name == "Practice" }!
+    w.stopTracking(practice)
+    check(w.items.count == 1, "Create recurring task")
+    let source = w.items[0]
+    w.trackHabit(source)
+    check(w.items.isEmpty && w.selectedHabit?.habit?.sourceTask == source.id, "Convert without duplication")
+    w.stopTracking(w.selectedHabit!)
+    check(w.items.count == 1 && w.items[0].id == source.id, "Restore original identity")
+    print("Habit workflows passed")
+  }
+
+  @MainActor static func checkTooltipContent() {
+    var option = HaruSelectionOption(id: 1, title: "Proofs", subtitle: "Print")
+    precondition(option.tooltip == HaruTooltipContent(title: "Proofs", description: "Print"))
+    option.isEnabled = false
+    option.disabledReason = "Archived"
+    precondition(option.tooltip == HaruTooltipContent(title: "Proofs", description: "Archived"))
+
+    let action = PaletteItem(id: "new", title: "New task", subtitle: "Inbox", shortcut: "⌘N", action: .execute {})
+    precondition(action.tooltip == HaruTooltipContent(title: "New task", description: "Inbox", shortcut: .newTask))
+  }
+
+  @MainActor static func scheduleTests() throws {
+    let calendar = Calendar.current
+    let day = calendar.startOfDay(for: .now)
+    func date(_ n: Int) -> Date { calendar.date(byAdding: .day, value: n, to: day)! }
+    let a = Todo(title: "Plan", date: date(1), planned: day, duration: 30, revision: 1)
+    let tooltip = ScheduleMark(id: a.id.uuidString, title: a.title, start: day, last: day,
+      kind: .work, task: a).tooltip
+    precondition(tooltip.title == a.title)
+    let interval = (day..<day.addingTimeInterval(1800)).formatted(.interval.year().month().day().hour().minute())
+    precondition(tooltip.details == [
+      HaruTooltipDetail(label: String(localized: "Scheduled"), value: interval, systemImage: "calendar"),
+      HaruTooltipDetail(label: String(localized: "Deadline"),
+        value: date(1).formatted(date: .abbreviated, time: .omitted), systemImage: "flag")
+    ])
+    let b = Todo(title: "Ship", planned: date(3), revision: 1)
+    _ = try TaskAccess.create([a, b])
+    let w = TaskList()
+    w.browse(.all)
+    w.layout = .timeline
+    let old = [w.item(a.id)!, w.item(b.id)!]
+    w.editSchedule(old, edge: .move, days: 2)
+    let reader = TaskList()
+    precondition(reader.item(a.id)?.planned == date(2) && reader.item(b.id)?.planned == date(5))
+    precondition(reader.item(a.id)?.date == date(1) && reader.item(a.id)?.duration == 30)
+    w.reverseChange()
+    precondition(w.item(a.id)?.planned == day && w.item(b.id)?.planned == date(3))
+    let stale = w.item(a.id)!
+    w.editSchedule([stale], edge: .trailing, days: 2)
+    precondition(w.item(a.id)?.duration == calendar.dateComponents([.minute], from: day, to: date(2)).minute! + 30)
+    w.editSchedule([stale, w.item(b.id)!], edge: .move, days: 1)
+    precondition(w.error != nil && w.item(b.id)?.planned == date(3))
+    w.error = nil
+    w.browse(.inbox)
+    precondition(!w.supportsTimeline && w.layout != .timeline)
+    print("PASS timeline batch move, reload, undo, resize and stale cancellation")
+  }
+  @MainActor static func composerTests(_ w: TaskList) {
+    w.reload()
+    // 1. Context inheritance: Today -> Inbox + scheduled today
+    w.browse(.today)
+    precondition(!w.createInlineTask("   ") && !w.composer.isPresented)
+    precondition(w.createInlineTask("  Proof tomorrow at 5pm  "))
+    w.reload()
+    precondition(w.visible.contains {
+      $0.title == "Proof tomorrow at 5pm" && $0.collectionID == nil && $0.body.isEmpty
+    }, "Quick add preserves literal titles and inherits Today")
+    precondition(!w.composer.isPresented)
+    w.openComposer()
+    precondition(w.composer.isPresented, "Composer opens")
+    precondition(w.composer.effectiveProjectID == nil, "Today inherits Inbox")
+    precondition(w.composer.effectivePlanned != nil, "Today inherits scheduled today")
+    // Empty/inherited-only draft discards immediately on dismiss
+    w.composer.dismiss()
+    precondition(!w.composer.isPresented, "Composer dismisses")
+
+    // 2. Context inheritance: Project + non-default board group status
+    let haru = w.catalog.groups(.project).first!
+    w.browse(group: haru.id)
+    let planned = Calendar.current.startOfDay(for: Date())
+    let quick = TaskCreationContext(
+      origin: .boardGroup, projectId: haru.id, statusId: "started",
+      planned: planned.timeIntervalSinceReferenceDate)
+    precondition(!w.createInlineTask("  ", context: quick))
+    precondition(w.createInlineTask("  Board quick add  ", context: quick))
+    precondition(!w.composer.isPresented && w.items.contains {
+      $0.title == "Board quick add" && $0.collectionID == haru.id
+        && $0.status == "started" && $0.planned == planned
+    })
+    var expanded = quick
+    expanded.initialTitle = "Board draft"
+    w.openComposer(expanded)
+    precondition(w.composer.draft.title == "Board draft" && w.composer.effectivePlanned == planned)
+    precondition(w.composer.effectiveProjectID == haru.id, "Inherits project")
+    precondition(w.composer.effectiveStatusID == "started", "Inherits non-default status")
+
+    // 3. Explicit clearing beats inherited values
+    w.composer.setStatus(nil, defaultStageID: "ready")
+    precondition(w.composer.effectiveStatusID == nil, "Explicitly cleared status")
+
+    // 4. Meaningful draft retention and restoration across navigation
+    w.composer.draft.title = "Retained offline draft"
+    w.composer.dismiss()
+    precondition(!w.composer.isPresented, "Dismissed with meaningful draft")
+    w.browse(.inbox)
+    w.openComposer()
+    precondition(w.composer.draft.title == "Retained offline draft", "Restores retained draft")
+    precondition(w.composer.effectiveProjectID == haru.id, "Retains original project context")
+
+    // 5. Continuous creation retains original creation context, clears per-task overrides
+    w.composer.setPriority(3)
+    let beforeCount = w.items.count
+    precondition(w.composer.submit(in: w, continueAdding: true), "Submit and continue")
+    precondition(w.items.count == beforeCount + 1, "Task created")
+    precondition(w.composer.isPresented, "Stays open for continuous creation")
+    precondition(w.composer.draft.title.isEmpty, "Title cleared after continuous submit")
+    precondition(w.composer.effectivePriority == nil, "Per-task override cleared")
+    precondition(w.composer.effectiveProjectID == haru.id, "Original project context retained")
+    precondition(w.composer.effectiveStatusID == "started", "Original status context retained")
+
+    // 6. Idempotent creation prevents duplicate tasks for same operationID
+    let opID = UUID().uuidString
+    let dupTask = Todo(title: "Idempotent check", revision: 1)
+    _ = try! TaskAccess.create([dupTask], requestID: opID)
+    _ = try! TaskAccess.create([dupTask], requestID: opID)
+    w.reload()
+    precondition(w.items.filter { $0.title == "Idempotent check" }.count == 1, "Idempotent dedup")
+
+    // 7. Discard warnings when content exists (dismiss, explicit discard, replace retained draft)
+    w.composer.requestDismiss()
+    precondition(!w.composer.isPresented && w.composer.pendingDiscardPrompt == nil, "Empty/inherited draft closes without warning")
+
+    w.openComposer()
+    w.composer.draft.title = "Unsaved task"
+    w.composer.requestDismiss()
+    precondition(w.composer.isPresented, "Dismiss with content keeps composer open pending confirmation")
+    precondition(w.composer.pendingDiscardPrompt == .dismissWithChanges, "Shows dismiss warning when content exists")
+    precondition(!w.composer.submit(in: w), "Return cannot submit behind a draft warning")
+    w.composer.cancelDiscardPrompt()
+    precondition(w.composer.isPresented && w.composer.pendingDiscardPrompt == nil, "Keep Editing cancels warning")
+
+    w.composer.requestDiscard()
+    precondition(w.composer.pendingDiscardPrompt == .explicitDiscard, "Explicit discard asks for confirmation")
+    w.composer.cancelDiscardPrompt()
+    precondition(w.composer.pendingDiscardPrompt == nil && w.composer.isPresented, "Cancel explicit discard keeps draft")
+
+    w.composer.requestDismiss()
+    w.composer.confirmSaveDraftAndDismiss()
+    precondition(!w.composer.isPresented && w.composer.pendingDiscardPrompt == nil, "Save Draft closes and retains")
+
+    let boardCtx = TaskCreationContext(origin: .boardGroup, projectId: haru.id, statusId: "started")
+    w.openComposer(boardCtx)
+    precondition(!w.composer.isPresented, "Opening contextual composer with retained draft waits for confirmation")
+    precondition(
+      w.composer.pendingDiscardPrompt == .replaceRetainedDraft(context: boardCtx, draftTitle: "Unsaved task"),
+      "Shows replace warning with existing draft title"
+    )
+    w.composer.resumeRetainedDraft(in: w)
+    precondition(w.composer.isPresented && w.composer.draft.title == "Unsaved task", "Resume restores retained draft")
+
+    w.composer.confirmSaveDraftAndDismiss()
+    w.openComposer(boardCtx)
+    w.composer.confirmReplaceRetainedDraft(with: boardCtx, in: w)
+    precondition(w.composer.isPresented && w.composer.draft.title.isEmpty, "Replace clears retained draft and opens new")
+    precondition(w.composer.effectiveProjectID == haru.id && w.composer.effectiveStatusID == "started", "Applies new context")
+
+    w.composer.draft.title = "To be discarded"
+    w.composer.requestDiscard()
+    w.composer.confirmDiscardDraft()
+    precondition(!w.composer.isPresented && w.composer.draft.title.isEmpty, "Confirm discard clears draft and closes")
+
+    // 8. Inline subtask creation when task detail is open vs floating fallback when closed
+    let parentTask = Todo(title: "Parent task", revision: 1, collectionID: haru.id)
+    _ = try! TaskAccess.create([parentTask])
+    w.reload()
+    w.selected = parentTask.id
+    w.openSubtaskComposer(for: parentTask)
+    precondition(
+      w.inlineSubtaskComposer.isActive(for: parentTask.id, surface: .detail),
+      "Subtask opens inline when parent detail is selected"
+    )
+    precondition(!w.composer.isPresented, "Inline subtask does not open floating modal")
+    precondition(
+      w.inlineSubtaskComposer.effectiveParentID == parentTask.id.uuidString
+        && w.inlineSubtaskComposer.effectiveProjectID == haru.id,
+      "Inline subtask inherits parent and project"
+    )
+    w.inlineSubtaskComposer.draft.title = "Inline child"
+    let beforeChild = w.items.count
+    w.inlineSubtaskComposer.revealDescription()
+    precondition(w.inlineSubtaskComposer.isPresented && w.items.count == beforeChild,
+      "Moving to the subtask description leaves the draft open")
+    w.inlineSubtaskComposer.draft.description = "First line\nSecond line"
+    w.inlineSubtaskComposer.setPriority(2)
+    precondition(w.inlineSubtaskComposer.submit(in: w), "Inline subtask submits")
+    precondition(w.items.count == beforeChild + 1, "Exactly one subtask created")
+    precondition(!w.inlineSubtaskComposer.isPresented, "Inline subtask closes after submit")
+    precondition(
+      w.items.contains {
+        $0.title == "Inline child" && $0.parentID == parentTask.id.uuidString
+          && $0.body == "First line\nSecond line"
+          && $0.collectionID == haru.id && $0.priority == 2
+      },
+      "Inline subtask persisted with parent, project, and priority"
+    )
+    w.selected = nil
+    w.openSubtaskComposer(for: parentTask)
+    precondition(w.composer.isPresented && !w.inlineSubtaskComposer.isPresented, "Falls back to modal when detail not open")
+    w.composer.discardDraft()
+    print("PASS context-aware task composer workflows")
+  }
+  @MainActor static func subtaskHierarchyTests(_ w: TaskList) {
+    // 1. Row geometry invariants
+    precondition(TaskRowMetrics.indentation == 20, "Indentation per depth must be 20pt")
+    precondition(TaskRowMetrics.selectionLane == 24, "Selection lane must be 24pt")
+    precondition(
+      TaskRowMetrics.outlineX(depth: 1) - TaskRowMetrics.outlineX(depth: 0) == TaskRowMetrics.indentation,
+      "Outline shifts strictly by indentation"
+    )
+    precondition(
+      TaskRowMetrics.completionCenterX(depth: 2)
+        == TaskRowMetrics.outlineX(depth: 2) + TaskRowMetrics.disclosureLane + TaskRowMetrics.completionLane / 2,
+      "Completion center follows reserved disclosure lane"
+    )
+    precondition(
+      TaskRowMetrics.titleX(depth: 0)
+        == TaskRowMetrics.outlineX(depth: 0) + TaskRowMetrics.disclosureLane + TaskRowMetrics.completionLane + TaskRowMetrics.titleSpacing,
+      "Title follows disclosure + completion + spacing"
+    )
+
+    // 2. OutlineGuide reverse-pass continuation masks
+    let flat = OutlineGuide.compute(depths: [0, 0, 0])
+    precondition(flat.allSatisfy { $0.visibleMask == 0 && $0.continuationMask == 0 }, "Flat list draws no guides")
+    let tree = OutlineGuide.compute(depths: [0, 1, 2, 1, 0])
+    precondition(tree[0].visibleMask == 0 && tree[0].continuationMask == 0, "Root draws no ancestor guides")
+    precondition(tree[1].visibleMask == 0b1 && tree[1].continuationMask == 0b1, "First child continues level 0")
+    precondition(tree[2].visibleMask == 0b11 && tree[2].continuationMask == 0b01, "Grandchild continues 0 and terminates 1")
+    precondition(tree[3].visibleMask == 0b1 && tree[3].continuationMask == 0b0, "Last child terminates level 0")
+    precondition(tree[4].visibleMask == 0 && tree[4].continuationMask == 0, "Unrelated sibling draws no guides")
+    let tail = OutlineGuide.compute(depths: [0, 1, 2])
+    precondition(tail[1].continuationMask == 0b1 && tail[2].continuationMask == 0b0, "EOF subtree terminates cleanly")
+
+    // 3. Real hierarchy: selection, collapse preservation, hidden count, and keyboard navigation
+    w.browse(.inbox)
+    w.endSelection()
+    let root = Todo(title: "Hierarchy Root", revision: 1)
+    let childA = Todo(title: "Hierarchy Child A", parentID: root.id.uuidString, revision: 1)
+    let grand = Todo(title: "Hierarchy Grandchild", parentID: childA.id.uuidString, revision: 1)
+    let childB = Todo(title: "Hierarchy Child B", parentID: root.id.uuidString, revision: 1)
+    _ = try! TaskAccess.create([root, childA, grand, childB])
+    w.reload()
+    w.expandSubtree(of: root.id)
+    precondition(w.hasChildren(root.id) && w.hasChildren(childA.id) && !w.hasChildren(childB.id), "hasChildren reflects direct subtasks")
+
+    // Non-recursive selection by default
+    w.toggleSelection(root.id, in: w.visible)
+    precondition(w.selection == [root.id], "Selecting parent must not implicitly select descendants")
+    precondition(w.hasUnselectedDescendants(in: [root]), "Detects unselected descendants")
+
+    // Select subtree includes parent + all descendants
+    w.selectSubtree(of: [root])
+    precondition(w.selection == [root.id, childA.id, grand.id, childB.id], "Select subtree selects full hierarchy")
+    precondition(!w.hasUnselectedDescendants(in: [root]), "All descendants now selected")
+
+    // Normalization collapses parent+descendant selection to root only for structural moves
+    let normalized = normalizeTaskSelection(w.selectedTasks(), all: w.tasksByID)
+    precondition(normalized.map(\.id) == [root.id], "Normalization yields subtree root only")
+
+    // Collapsing root preserves selected descendants and reports hidden count
+    w.setFold(root.id, collapsed: true)
+    let visIDs = Set(w.visible.map(\.id))
+    precondition(!visIDs.contains(childA.id) && !visIDs.contains(grand.id), "Collapsed descendants hidden from visible")
+    precondition(w.selection == [root.id, childA.id, grand.id, childB.id], "Collapse preserves selection")
+    precondition(w.hiddenSelectionCount(visibleIDs: visIDs) == 3, "Hidden selection count accurately tracks collapsed descendants")
+    precondition(w.selectedTasks().count == 4, "selectedTasks retains hidden selected descendants")
+
+    // Keyboard: Right expands, Left collapses, Option+Right/Left recursive, Space toggles in selection mode
+    w.endSelection()
+    w.selected = nil
+    w.highlighted = root.id
+    precondition(w.handleTaskKey("\u{f703}", "", []) && !w.folded.contains(root.id), "Right arrow expands collapsed parent")
+    precondition(w.handleTaskKey("\u{f703}", "", []) && (w.highlighted == childA.id || w.highlighted == childB.id),
+      "Right arrow on expanded parent navigates to first child")
+    w.highlighted = root.id
+    precondition(w.handleTaskKey("\u{f702}", "", [.option]) && w.folded.contains(root.id) && w.folded.contains(childA.id),
+      "Option+Left collapses subtree recursively")
+    precondition(w.handleTaskKey("\u{f703}", "", [.option]) && !w.folded.contains(root.id) && !w.folded.contains(childA.id),
+      "Option+Right expands subtree recursively")
+    w.highlighted = childB.id
+    precondition(w.handleTaskKey("\u{f702}", "", []) && w.highlighted == root.id, "Left arrow on leaf navigates to parent")
+    w.enterSelectionMode(selecting: root.id)
+    w.highlighted = childB.id
+    precondition(w.handleTaskKey(" ", " ", []) && w.selection.contains(childB.id), "Space toggles selection in selection mode")
+    w.endSelection()
+
+    // 4. Drag drop resolver aligns with TaskRowMetrics and rejects cycles
+    let byID = w.tasksByID
+    let dropSelf = TaskListDropResolver.resolve(
+      draggedIDs: [root.id], targetRow: grand, targetDepth: 2, rowHeight: 34,
+      location: CGPoint(x: TaskRowMetrics.outlineX(depth: 2), y: 24),
+      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: nil
+    )
+    precondition(!dropSelf.isValid, "Rejects dropping ancestor into descendant")
+    let nestX = TaskRowMetrics.outlineX(depth: 0) + TaskRowMetrics.indentation + DragDropTuning.nestingHysteresis + 1
+    let dropNest = TaskListDropResolver.resolve(
+      draggedIDs: [childB.id], targetRow: root, targetDepth: 0, rowHeight: 34,
+      location: CGPoint(x: nestX, y: 24),
+      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: nil
+    )
+    precondition(dropNest.isValid && dropNest.isNestingIntoTarget && dropNest.targetParentID == root.id.uuidString,
+      "Drop past outlineX + indent + hysteresis nests as child")
+    let keepNest = TaskListDropResolver.resolve(
+      draggedIDs: [childB.id], targetRow: root, targetDepth: 0, rowHeight: 34,
+      location: CGPoint(x: TaskRowMetrics.outlineX(depth: 0) + TaskRowMetrics.indentation, y: 24),
+      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: 1
+    )
+    precondition(keepNest.isNestingIntoTarget, "Hysteresis holds nesting near boundary")
+
+    // 5. Flat vs nested view presentation rules (Section 10)
+    w.browse(.today)
+    precondition(w.isFlatSubtaskView, "Today view presents subtasks flat")
+    w.browse(.upcoming)
+    precondition(w.isFlatSubtaskView, "Upcoming view presents subtasks flat")
+    w.browse(.inbox)
+    precondition(!w.isFlatSubtaskView, "Inbox presents collapsible outline")
+    w.browse(.all)
+    precondition(!w.isFlatSubtaskView, "All tasks defaults to nested outline")
+    w.nestSubtasksInList = false
+    precondition(w.isFlatSubtaskView, "All tasks respects Flat subtask setting")
+    w.nestSubtasksInList = true
+
+    // 6. Temporary inline subtask creation in list (Section 8)
+    w.browse(.inbox)
+    w.setFold(root.id, collapsed: true)
+    w.beginInlineSubtask(for: root)
+    precondition(w.inlineSubtaskParentID == root.id && !w.folded.contains(root.id),
+      "Inline subtask creation expands parent and activates inline row")
+    let beforeInline = w.items.count
+    precondition(w.commitInlineSubtask("Quick inline child", under: root), "Inline subtask commits")
+    precondition(w.items.count == beforeInline + 1 && w.items.contains {
+      $0.title == "Quick inline child" && $0.parentID == root.id.uuidString
+    }, "Inline subtask persisted under parent")
+    w.inlineSubtaskParentID = nil
+
+    print("PASS subtask hierarchy metrics, guides, selection, keyboard, flat views, inline creation, and drop alignment")
+  }
+
+  @MainActor static func contextualSidebarTests(_ w: TaskList) {
+    w.reload()
+    while w.hasActiveFocus { w.finishFocus() }
+    w.browse(.all)
+    w.endSelection()
+    w.selected = nil
+    w.highlighted = nil
+
+    // 1. No selection -> .none, no prospective focus target
+    precondition(w.contextualSelection == .none, "No selection yields .none")
+    precondition(w.prospectiveFocusTarget == nil, "No selection yields nil focus target")
+
+    // 2. Project context without task selection -> .project, no implicit focus target
+    let project = w.catalog.groups(.project).first!
+    w.browse(group: project.id)
+    precondition(w.contextualSelection == .project(project.id), "Project view yields .project")
+    precondition(w.prospectiveFocusTarget == nil, "Project overview yields independent focus")
+
+    // 3. Create tasks A, B, C for selection and focus lifecycle checks
+    let taskA = Todo(title: "Focus Target A", revision: 1, collectionID: project.id)
+    let taskB = Todo(title: "Focus Target B", revision: 1, collectionID: project.id)
+    let taskC = Todo(title: "Focus Target C", revision: 1, collectionID: project.id)
+    _ = try! TaskAccess.create([taskA, taskB, taskC])
+    w.reload()
+
+    // Select task A -> idle focus target becomes A
+    w.highlighted = taskA.id
+    precondition(w.contextualSelection == .task(taskA.id), "Highlighted task yields .task(A)")
+    precondition(w.prospectiveFocusTarget == taskA.id, "Idle focus target becomes A")
+
+    // Switching selection does not switch Focus popover
+    w.focusPresented = true
+    w.highlighted = taskB.id
+    precondition(w.focusPresented, "Selection change preserves Focus popover")
+    precondition(w.prospectiveFocusTarget == taskB.id, "Idle focus target becomes B")
+
+    // Opened task takes precedence over stale list highlight
+    w.highlighted = taskA.id
+    w.selected = taskB.id
+    precondition(w.contextualSelection == .task(taskB.id), "Opened task overrides stale highlight")
+    precondition(w.prospectiveFocusTarget == taskB.id, "Opened task is prospective focus target")
+
+    // Start focus -> session associated with B
+    precondition(w.startFocus(mode: .pomodoro, minutes: 25), "Start focus on B")
+    precondition(w.activeFocusTask?.id == taskB.id, "Active focus associated with B")
+
+    // Open task C -> session remains associated with B
+    w.selected = taskC.id
+    precondition(w.contextualSelection == .task(taskC.id), "Selection moved to C")
+    precondition(w.activeFocusTask?.id == taskB.id, "Active focus remains associated with B")
+
+    // Switch to Calendar and close sidebar -> session continues
+    w.layout = .calendar
+    w.focusPresented = false
+    w.rightSidebarVisible = false
+    precondition(w.activeFocusTask?.id == taskB.id, "Closing sidebar does not interrupt focus")
+
+    // Reopen Focus -> existing session restored
+    w.focusPresented = true
+    w.rightSidebarVisible = true
+    precondition(w.activeFocusTask?.id == taskB.id, "Reopening Focus restores B session")
+
+    // Finish session -> recorded against B, not C
+    w.finishFocus()
+    precondition(w.activeFocusTask == nil, "Focus stopped")
+    precondition(w.item(taskB.id)?.sessions?.count == 1, "Session recorded against B")
+    precondition(w.item(taskC.id)?.sessions == nil, "No session recorded against C")
+
+    // 4. Multi-selection -> .tasks, no implicit focus target
+    w.selected = nil
+    w.highlighted = nil
+    w.enterSelectionMode(selecting: taskA.id)
+    w.selection.insert(taskB.id)
+    precondition(
+      w.contextualSelection == .tasks([taskA.id, taskB.id]),
+      "Multiple selection yields .tasks"
+    )
+    precondition(w.prospectiveFocusTarget == nil, "Multiple selection has no implicit focus target")
+
+    // 5. Independent focus session when no single task is targeted
+    let historyBefore = w.standaloneFocusHistory.count
+    precondition(w.startFocus(mode: .countdown, minutes: 15), "Start independent focus")
+    precondition(w.standaloneFocus != nil && w.activeFocusTask == nil, "Independent focus active")
+    let originalEnd = w.standaloneFocus!.endDate!
+    let pause = Date()
+    w.toggleFocusPause(at: pause)
+    precondition(w.focusPausedAt == pause)
+    w.toggleFocusPause(at: pause.addingTimeInterval(10))
+    precondition(w.standaloneFocus!.endDate == originalEnd.addingTimeInterval(10))
+    w.endSelection()
+    w.selected = taskC.id
+    precondition(
+      w.standaloneFocus != nil && w.activeFocusTask == nil,
+      "Navigating during independent focus does not bind to C"
+    )
+    w.finishFocus()
+    precondition(w.standaloneFocus == nil, "Independent focus finished")
+    precondition(
+      w.standaloneFocusHistory.count >= historyBefore,
+      "Independent focus history preserved"
+    )
+    w.focusPresented = false
+    w.browse(.inbox)
+    w.openComposer()
+    let bytes = Data("draft attachment".utf8)
+    w.composer.draft.title = "Attached during creation"
+    w.composer.draft.files = ["sample.txt": bytes]
+    precondition(w.composer.submit(in: w))
+    let attached = w.items.first { $0.title == "Attached during creation" }!
+    let file = attached.attachments!.values.first!
+    precondition(attached.embeds?.first?.id == file.id)
+    precondition((try? w.file(file.key, for: attached.id)) == bytes)
+    let draftEditor = DraftEditor()
+    draftEditor.owner.view.string = "Before\nAfter"
+    draftEditor.owner.view.setSelectedRange(NSRange(location: 7, length: 0))
+    draftEditor.attach(bytes, name: "between.txt", w: w)
+    let draftBody = draftEditor.owner.view.string
+    let offsets = draftEditor.owner.view.currentEmbeds().map { DocumentEmbed(offset: $0.0, id: $0.1) }
+    let (rich, files) = draftEditor.projection(offsets)
+    precondition(offsets.first?.offset == 7 && draftBody.hasSuffix("After"))
+    w.openComposer()
+    w.composer.draft.title = "Embedded between paragraphs"
+    w.composer.draft.description = draftBody
+    w.composer.draft.media = rich
+    w.composer.draft.files = files
+    precondition(w.composer.submit(in: w))
+    let positioned = w.items.first { $0.title == "Embedded between paragraphs" }!
+    precondition(positioned.embeds == offsets && positioned.body == draftBody)
+    precondition(w.addComment(draftBody, to: positioned, files: files!, media: rich))
+    let embeddedComment = w.item(positioned.id)!.comments!.last!
+    let commentID = embeddedComment.attachmentIDs!.first!
+    precondition(commentID != offsets.first!.id)
+    precondition(embeddedComment.embeds == [DocumentEmbed(offset: 7, id: commentID)])
+    w.deleteAttachment(commentID, from: positioned.id)
+    let afterRemoval = w.item(positioned.id)!
+    precondition(afterRemoval.comments?.last?.body == draftBody.replacingOccurrences(of: "\u{FFFC}", with: ""))
+    precondition(afterRemoval.comments?.last?.embeds == nil && afterRemoval.embeds == offsets)
+    var list = CollectionRecord(kind: .project, planning: ProjectPlan(), name: "Description media")
+    list.planning?.summary = draftBody
+    list.attachments = rich?.records
+    list.summaryEmbeds = offsets
+    precondition(w.saveGroup(list, media: [file.key: bytes]), w.error ?? "List media save")
+    let reopened = TaskList().catalog.activeGroup(list.id)!
+    precondition(reopened.planning?.summary == draftBody && reopened.summaryEmbeds == offsets)
+    precondition(reopened.attachments?.values.first?.key == file.key)
+    w.toggleSplit()
+    precondition(w.secondPane!.addComment("", to: attached, files: ["second.txt": bytes]))
+    let updated = w.item(attached.id)!
+    let comment = updated.comments!.last!
+    let id = comment.attachmentIDs!.first!
+    precondition(updated.attachments?[id]?.key == file.key && id != file.id)
+    w.deleteComment(comment.id, from: updated)
+    precondition(w.secondPane!.item(attached.id)?.attachments?.count == 1)
+    let targetDay = Calendar.current.startOfDay(for: Date())
+    var move = TaskMoveSpec()
+    move.schedule = .set(targetDay)
+    let destination = w.secondPane!
+    let dropped = destination.droppedTasks(from: [attached.referenceText])
+    precondition(destination.commitTaskMove(dropped, spec: move, actionLabel: "schedule"))
+    precondition(w.item(attached.id)?.planned == targetDay && w.item(attached.id)?.title == attached.title)
+    w.toggleSplit()
+    print("PASS contextual selection, pane sharing, attachments and focus session lifecycle")
   }
   @MainActor static func automationTests(_ w: TaskList) async throws {
     var plan = ProjectPlan()
@@ -319,6 +1356,107 @@ import SwiftUI
     print("PASS GitHub polling, action cascade, undo, replay, stale response and edited properties")
   }
 
+  @MainActor static func unifiedListSystemTests(_ w: TaskList) {
+    // 1. Create a 4-level hierarchy and verify 5th level is rejected
+    guard let l1 = w.createList(named: "Personal life", icon: "house", color: "blue"),
+      let l2 = w.createList(named: "Housekeeping", parentID: l1.id),
+      let l3 = w.createList(named: "Kitchen", parentID: l2.id),
+      let l4 = w.createList(named: "Pantry", parentID: l3.id)
+    else {
+      preconditionFailure("Expected 4-level list creation to succeed: \(w.error ?? "")")
+    }
+    precondition(w.catalog.listDepth(of: l1.id) == 1, "Root depth is 1")
+    precondition(w.catalog.listDepth(of: l4.id) == 4, "4th level depth is 4")
+    precondition(!w.catalog.canCreateChildList(under: l4.id), "Cannot create 5th level")
+    precondition(w.createList(named: "Too deep", parentID: l4.id) == nil, "5th level rejected")
+
+    // 2. Newly created lists have unset optional management metadata
+    precondition(l2.planning?.status == nil, "New list status is unset")
+    precondition(l2.planning?.health == nil, "New list health is unset")
+    precondition(l2.planning?.priority == nil, "New list priority is unset")
+
+    // 3. Parent lists accept direct tasks AND aggregate descendant tasks without duplicating
+    let directTask = Todo(title: "Renew passport", revision: 1, collectionID: l1.id)
+    let childTask = Todo(title: "Do laundry", duration: 30, revision: 1, collectionID: l2.id)
+    let doneChildTask = Todo(title: "Clean sink", completed: Date(), revision: 1, collectionID: l3.id)
+    _ = try! TaskAccess.create([directTask, childTask, doneChildTask])
+    w.reload()
+
+    w.browse(group: l1.id)
+    precondition(w.layout == .list, "New list opens in List layout")
+    precondition(w.includeSublists == true, "Parent defaults to include sublists")
+    precondition(
+      w.visible.contains(where: { $0.id == directTask.id })
+        && w.visible.contains(where: { $0.id == childTask.id }),
+      "Parent list shows direct and descendant open tasks"
+    )
+    precondition(w.sections.count >= 2, "Parent groups descendant tasks by owning list")
+
+    w.includeSublists = false
+    precondition(
+      w.visible.contains(where: { $0.id == directTask.id })
+        && !w.visible.contains(where: { $0.id == childTask.id }),
+      "This list only hides descendant tasks"
+    )
+    w.includeSublists = true
+
+    // 4. Recursive summary combines task counts (not averaged percentages)
+    let summary = w.listSummary(for: l1.id, includeDescendants: true)
+    precondition(summary.openCount == 2 && summary.completedCount == 1 && summary.totalCount == 3)
+    precondition(summary.openDuration == 30 && summary.estimatedOpenCount == 1 && summary.unestimatedOpenCount == 1)
+
+    // 5. Remembered per-list local layout
+    w.layout = .board
+    w.listProperties = []
+    w.boardProperties = [.planned, .labels, .created]
+    w.boardGrouping = "Priority"
+    w.hiddenBoardColumnIDs.insert("0")
+    w.boardGrouping = "Tag"
+    precondition(w.hiddenBoardColumnIDs.isEmpty)
+    w.hiddenBoardColumnIDs.insert("")
+    w.browse(group: l2.id)
+    precondition(w.hiddenBoardColumnIDs.isEmpty)
+    precondition(w.layout == .list, "Sibling list stays in List layout")
+    precondition(w.listProperties == .defaultList)
+    precondition(w.boardProperties == .defaultBoard)
+    w.browse(group: l1.id)
+    precondition(w.layout == .board, "Parent list remembers Board layout")
+
+    precondition(w.listProperties.isEmpty)
+    precondition(w.boardProperties == [.planned, .labels, .created])
+    precondition(w.hiddenBoardColumnIDs == [""])
+    w.hiddenBoardColumnIDs.remove("")
+    precondition(w.hiddenBoardColumnIDs.isEmpty)
+    w.boardGrouping = "Priority"
+    precondition(w.hiddenBoardColumnIDs == ["0"])
+
+    // Renaming preserves the issuing list and its task numbers.
+    var named = w.catalog.activeGroup(l1.id)!
+    named.identifierPrefixes = ["PL"]
+    named.showIdentifiers = true
+    precondition(w.saveGroup(named), "Enable task IDs")
+    let numbered = w.item(directTask.id)!
+    precondition(w.catalog.identifier(for: numbered, inList: true) == "PL-1")
+    named = w.catalog.activeGroup(l1.id)!
+    precondition(!w.renameProject(named, to: "  "))
+    precondition(w.renameProject(named, to: "  Personal  "))
+    named = w.catalog.activeGroup(l1.id)!
+    precondition(named.name == "Personal" && named.icon == "house")
+    named.showIdentifiers = false
+    precondition(w.saveGroup(named), "Hide task IDs")
+    precondition(w.catalog.identifier(for: numbered, inList: true) == nil)
+    precondition(w.catalog.identifier(for: numbered) == "PL-1")
+
+    // 6. Archive parent with promoteChildren preserves children under parent's parent
+    if let liveL2 = w.catalog.activeGroup(l2.id) {
+      precondition(w.archiveProject(liveL2, disposition: "promoteChildren"), "Archive with promoteChildren")
+      precondition(l2.created != nil && w.catalog.anyGroup(l2.id)?.created == l2.created)
+      precondition(w.catalog.activeGroup(l2.id) == nil, "Archived list hidden from active catalog")
+      precondition(w.catalog.activeGroup(l3.id)?.parentID == l1.id, "Child promoted to grandparent")
+    }
+    print("PASS unified list system hierarchy, optional metadata, aggregation and lifecycle")
+  }
+
   static func checkLinks() {
     let pull = GitHubReference("https://github.com/example/project/pull/16?query=hidden#comment")
     precondition(
@@ -329,16 +1467,40 @@ import SwiftUI
       !GitHubReference.Result(title: "Test", state: "closed", merged: false, state_reason: nil)
         .resolved)
   }
-  @MainActor static func render<V: View>(_ view: V, width: CGFloat, height: CGFloat, name: String)
-    throws
+  @MainActor static func renderBoard(_ w: TaskList, settings: Bool = false, width: CGFloat,
+    height: CGFloat, name: String, dark: Bool = false) async throws {
+    let host: NSView
+    if settings {
+      let controls = BoardSettings()
+      controls.configure(w)
+      host = controls
+    } else {
+      let board = BoardRoot(w: w, open: { _ in })
+      board.setFrameSize(CGSize(width: width, height: height))
+      board.update(open: { _ in }, active: true,
+        style: BoardStyle(dark: dark, paper: boardColor(HaruColors.surfaceBase)))
+      host = board
+    }
+    try await renderNative(host, width: width, height: height, name: name, dark: dark)
+  }
+
+  @MainActor static func render<V: View>(_ view: V, width: CGFloat, height: CGFloat, name: String, dark: Bool? = nil)
+    async throws
   {
     let host = NSHostingView(rootView: view.background(Paper()).tint(Kind.tasks.tint))
+    try await renderNative(host, width: width, height: height, name: name, dark: dark)
+  }
+
+  @MainActor static func renderNative(_ host: NSView, width: CGFloat, height: CGFloat, name: String,
+    dark: Bool?) async throws {
     let rect = NSRect(x: 0, y: 0, width: width, height: height)
     let window = NSWindow(
       contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+    if let dark { window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua) }
     window.contentView = host
     window.display()
-    RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+    let graphCapture = ["graph", "backlinks", "dependencies", "task-connections"].contains(name)
+    try await Task.sleep(for: .milliseconds(graphCapture ? 1200 : 400))
     host.layoutSubtreeIfNeeded()
     let bitmap = NSBitmapImageRep(
       bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width),
@@ -349,4 +1511,549 @@ import SwiftUI
     try bitmap.representation(using: .png, properties: [:])!.write(
       to: URL(fileURLWithPath: "build/workflow-" + name + ".png"))
   }
+}
+
+@MainActor private func checkDescriptionHeight(_ library: TaskList) {
+  let emptyOwner = EditorOwner()
+  let emptyHost = NSHostingView(
+    rootView: WritingView(
+      view: emptyOwner.view, bodyText: .constant(""), focus: false, fitsContent: true,
+      library: library, record: UUID(), presenter: emptyOwner.presenter
+    ).frame(width: 480))
+  let emptyHeight = emptyHost.fittingSize.height
+  emptyHost.rootView = WritingView(
+    view: emptyOwner.view, bodyText: .constant("lskjdsd"), focus: false, fitsContent: true,
+    library: library, record: UUID(), presenter: emptyOwner.presenter
+  ).frame(width: 480)
+  let singleLineHeight = emptyHost.fittingSize.height
+  precondition(
+    emptyHeight == singleLineHeight,
+    "Typing the first line must not shift the description height (\(emptyHeight) vs \(singleLineHeight))"
+  )
+
+  let owner = EditorOwner()
+  let text = String(repeating: "A long task description with **formatted text**. ", count: 120)
+  let editor = WritingView(
+    view: owner.view, bodyText: .constant(text), focus: false, fitsContent: true,
+    library: library, record: UUID(), presenter: owner.presenter)
+  let host = NSHostingView(rootView: editor.frame(width: 640))
+  let wide = host.fittingSize.height
+  precondition(wide > 28 * 24, "Long descriptions must grow beyond the old height limit")
+  precondition(owner.view.enclosingScrollView?.hasVerticalScroller == false)
+  host.rootView = editor.frame(width: 320)
+  precondition(host.fittingSize.height > wide, "Description must grow as lines wrap")
+}
+
+@MainActor private func benchmarkPaste(_ editor: ListTextView, _ window: NSWindow,
+                                      sizes: [Int], paste: (String) -> Void) async throws {
+  for n in sizes {
+    editor.loadRich("", runs: [], embeds: [])
+    let graph = n == 0
+      ? "flowchart LR\n A-->B\n" + String(repeating:"%% padding 0123456789\n",count:44000)
+      : "flowchart TD\n" + (1..<n).map { "N\(($0-1)/2)-->N\($0)" }.joined(separator:"\n")
+    let source = n == 0 ? "```mermaid\n" + graph + "\n```" : graph
+    let start = ProcessInfo.processInfo.systemUptime
+    paste(source)
+    let pasted = ProcessInfo.processInfo.systemUptime
+    precondition(editor.string == "\u{fffc}")
+    var lags = [Double]()
+    var last = pasted
+    var editMax = 0.0, resumeMax = 0.0, first = 0.0
+    var peakIndex = 0
+    while InlineObjects.vector(in:editor.textStorage!,at:0) == nil {
+      precondition(ProcessInfo.processInfo.systemUptime - pasted < 65)
+      let undo = editor.undoManager!
+      undo.beginUndoGrouping()
+      editor.insertText("x", replacementRange:editor.selectedRange())
+      undo.endUndoGrouping()
+      editor.layoutSubtreeIfNeeded()
+      let edited = ProcessInfo.processInfo.systemUptime
+      if lags.isEmpty { first = (edited - last)*1000 }
+      editMax = max(editMax,(edited-last)*1000)
+      try await Task.sleep(for:.milliseconds(8))
+      let now = ProcessInfo.processInfo.systemUptime
+      resumeMax = max(resumeMax,(now-edited)*1000)
+      if lags.isEmpty || now-last > lags[peakIndex]/1000 { peakIndex = lags.count }
+      lags.append((now-last)*1000)
+      last = now
+    }
+    precondition(editor.string == "\u{fffc}" + String(repeating:"x",count:lags.count))
+    let stored = RichDocument.runs(in:editor.textStorage!).first { $0.kind == "payload" }!
+    let decoded = try JSONDecoder().decode(String.self,from:Data(stored.value.utf8))
+    precondition(decoded == graph)
+    if n == 5000 && sizes.count > 1 {
+      let preview = DiagramViewer.page(InlineObjects.vector(in:editor.textStorage!,at:0)!)
+      preview.frame = NSRect(x:0,y:0,width:800,height:600)
+      window.contentView?.addSubview(preview)
+      var zoomed = false
+      for _ in 0..<200 {
+        try await Task.sleep(for:.milliseconds(50))
+        if let result = try? await preview.evaluateJavaScript("""
+          (() => { const img = document.querySelector("img");
+            if (!img || !img.complete || !img.naturalWidth) return false;
+            const before = img.width;
+            document.querySelectorAll("button")[2].click();
+            return img.width > before;
+          })()
+          """) as? Bool, result { zoomed = true; break }
+      }
+      preview.removeFromSuperview()
+      precondition(zoomed, "Missing vector zoom")
+      print("PASS zoomed 5000-node SVG")
+    }
+    lags.sort()
+    print(String(format:"EDITOR nodes=%d bytes=%d paste=%.1fms ready=%.1fms ticks=%d p95=%.1fms max=%.1fms first=%.1fms editMax=%.1fms resumeMax=%.1fms peakIndex=%d",
+      n,graph.utf8.count,(pasted-start)*1000,(last-start)*1000,lags.count,lags[lags.count*95/100],lags.last!,first,editMax,resumeMax,peakIndex))
+    fflush(stdout)
+  }
+}
+
+@MainActor private func checkOfflineObjects(_ editor: ListTextView, _ window: NSWindow) async throws {
+  let header = "---\ntitle: Publishing\nconfig:\n  theme: forest\n---\n"
+  let directive = "%%{init: {\n  'flowchart': {'rankSpacing': 65}\n}}%%\n"
+  precondition(!RichDocument.isMermaid(header + "This is a note"))
+  precondition(!RichDocument.isMermaid("---\ntitle: Draft\ngraph LR; A-->B;"))
+  precondition(RichDocument.prefersRendererSource(directive + "graph LR; A-->B;"))
+  precondition(RichDocument.isMermaid((header + "sequenceDiagram\n A->>B: Hi").replacingOccurrences(of: "\n", with: "\r\n")))
+  let chart = header + directive + "flowchart LR\n  A[Draft] --> B{Review}\n  B -->|Approved| C[Publish]\n  B -->|Revise| A"
+  let formula = #"\sum_{k=1}^{n} k^2 = \frac{n(n+1)(2n+1)}{6}"#
+  let fence = "```mermaid\n\(chart)\n```"
+  let mixed = "**Publishing**\n\n\(fence)\n\n**Sum of squares**\n\n$$\(formula)$$"
+  func paste(_ source: String) {
+    let undo = editor.undoManager!
+    undo.beginUndoGrouping()
+    defer { undo.endUndoGrouping() }
+    let item = NSPasteboardItem()
+    item.setString(source, forType: .string)
+    editor.pasteText(source, from: item)
+  }
+  func attachments() -> [NSTextAttachment] {
+    var objects = [NSTextAttachment]()
+    let storage = editor.textStorage!
+    storage.enumerateAttribute(.attachment, in: NSRange(location:0, length:storage.length)) { value,_,_ in
+      if let object = value as? NSTextAttachment { objects.append(object) }
+    }
+    return objects
+  }
+  precondition(RichDocument.pasted("graph theory is useful").body == "graph theory is useful")
+  precondition(RichDocument.pasted("```swift\n\(chart)\n```").body.contains(chart))
+  precondition(RichDocument.pasted("```math\n\(formula)\n```").body == "\u{fffc}")
+  precondition(RichDocument.pasted("sequenceDiagram\n A->>B: Hello").body == "\u{fffc}")
+  editor.loadRich("", runs: [], embeds: [])
+  window.contentView = editor
+  window.setContentSize(NSSize(width: 560,height: 410))
+  editor.appearance = NSAppearance(named:.aqua)
+  editor.drawsBackground = false
+  editor.textContainer?.widthTracksTextView = true
+  paste("graph TD; X-->Y;")
+  precondition(editor.string == "\u{fffc}")
+  try await Task.sleep(for:.milliseconds(20))
+  editor.undoManager!.undo()
+  precondition(editor.string.isEmpty && attachments().isEmpty)
+  editor.loadRich("", runs: [], embeds: [])
+  paste(chart)
+  precondition(editor.string == "\u{fffc}")
+  editor.setSelectedRange(NSRange(location:1,length:0))
+  paste(" followed by text")
+  precondition(editor.string == "\u{fffc} followed by text")
+  editor.loadRich("", runs: [], embeds: [])
+  paste(mixed)
+  let original = editor.string
+  let runs = RichDocument.runs(in: editor.textStorage!)
+  let payloads = try runs.filter { $0.kind == "payload" }.map {
+    try JSONDecoder().decode(String.self, from:Data($0.value.utf8))
+  }
+  precondition(payloads == [chart, formula], "Missing source \(payloads), \(original)")
+  let previews = attachments().map { $0.image }
+  precondition(previews.count == 2)
+  editor.setSelectedRange(NSRange(location: 0, length: 0))
+  paste("🌱 ")
+  for _ in 0..<800 {
+    let now = attachments()
+    if now.count == 2 && now[0].image !== previews[0] && now[1].image !== previews[1] { break }
+    try await Task.sleep(for: .milliseconds(50))
+  }
+  let now = attachments()
+  precondition(now.count == 2 && now[0].image !== previews[0] && now[1].image !== previews[1])
+  precondition(now[0].bounds.height > 60 && now[1].bounds.height > 28)
+  precondition(editor.string == "🌱 " + original && editor.selectedRange().location == 3)
+  if ProcessInfo.processInfo.environment["HARU_RENDER"] == "1" {
+    editor.layoutSubtreeIfNeeded()
+    if let rep = editor.bitmapImageRepForCachingDisplay(in: editor.bounds) {
+      editor.cacheDisplay(in:editor.bounds,to:rep)
+      try rep.representation(using:.png,properties:[:])?.write(to: URL(fileURLWithPath:"build/workflow-offline.png"))
+    }
+  }
+  precondition(InlineObjects.vector(in: editor.textStorage!, at:(editor.string as NSString).range(of:"\u{fffc}").location) != nil)
+  if ProcessInfo.processInfo.environment["HARU_DIAGRAM_BENCH"] == "1" {
+    try await benchmarkPaste(editor, window, sizes:[100, 500, 1000, 2500, 5000, 0], paste:paste)
+  }
+  editor.loadRich("", runs: [], embeds: [])
+  editor.loadRich(original, runs:runs, embeds:[])
+  precondition(RichDocument.runs(in:editor.textStorage!) == runs && attachments().count == 2)
+  window.contentView = nil
+  print("PASS offline Mermaid and MathJax, deferred rendering, stale attachment, Unicode edit, reload")
+}
+
+@MainActor private func checkDocumentEditing() async throws {
+  let base = NSFont.systemFont(ofSize: 16)
+  let view = ListTextView(usingTextLayoutManager: true)
+  view.baseFont = base
+  for (text, expected) in [
+    ("- [x] emacs is awesome", 1), ("- [ ] a\n  - [X] b", 2),
+    ("* [x] 한국어 👩🏽‍💻", 1), ("+ [ ] **bold**", 1), ("> - [x] done", 1),
+    ("- [x] one\r\n- [ ] two", 2), ("1. [ ] ordered", 1),
+    ("`- [x] inline`", 0), ("```\n- [x] code\n```", 0),
+    ("- [x]no space", 0), ("\\- [x] literal", 0), ("[x](https://example.org)", 0)
+  ] {
+    view.string = text
+    view.refreshFormatting()
+    var checks = [Int]()
+    view.textStorage!.enumerateAttribute(Formatting.checkMarker, in: NSRange(location: 0, length: text.utf16.count)) {
+      value, range, _ in if value != nil { checks.append(range.location) }
+    }
+    precondition(checks.count == expected, "Checklist parsing \(text) got \(checks)")
+    for index in checks {
+      precondition(view.textStorage!.attribute(Formatting.linkIcon, at: index, effectiveRange: nil) != nil)
+      precondition(view.toggleCheck(at: index))
+      precondition(view.string.utf16.count == text.utf16.count && view.string != text)
+      view.string = text
+      view.refreshFormatting()
+    }
+  }
+  let checklist = "- [ ] =={green}Verify==\nBefore\n"
+  view.string = checklist
+  view.refreshFormatting()
+  let line = (checklist as NSString).lineRange(for: NSRange(location: 0, length: 0))
+  let bold = WritingAction.inline[0]
+  let storage = view.textStorage!
+  let snapshot = NSAttributedString(attributedString: storage)
+  for i in 0..<200 {
+    view.setSelectedRange(NSRange(location: i % storage.length, length: 0))
+    view.updateMarkers(focused: true)
+  }
+  precondition(storage.isEqual(to: snapshot))
+  precondition(bold.inlineEdit(in: storage, selection: line)?.body == "- [ ] =={green}**Verify**==\nBefore\n")
+  precondition(bold.inlineEdit(in: storage, selection: NSRange(location: 0, length: storage.length)) == nil)
+  if ProcessInfo.processInfo.environment["HARU_RENDER"] != nil {
+    let window = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 600, height: 300),
+                          styleMask: .borderless, backing: .buffered, defer: false)
+    let scroll = WritingScrollView(frame: NSRect(x: 20, y: 90, width: 560, height: 90))
+    window.contentView!.addSubview(scroll)
+    view.frame = scroll.bounds
+    scroll.documentView = view
+    window.display()
+    precondition(window.makeFirstResponder(view))
+    view.setSelectedRange((checklist as NSString).range(of: "Verify"))
+    scroll.refreshSelection()
+    try await Task.sleep(for: .milliseconds(300))
+    guard let panel = window.childWindows?.first, let host = panel.contentView else {
+      preconditionFailure("Selection did not show a formatting panel")
+    }
+    precondition(panel.frame.width > 220 && panel.frame.height == 34 && window.firstResponder === view)
+    host.layoutSubtreeIfNeeded()
+    let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+    host.cacheDisplay(in: host.bounds, to: bitmap)
+    try bitmap.representation(using: .png, properties: [:])!.write(
+      to: URL(fileURLWithPath: "build/workflow-selection-toolbar.png"))
+    view.setSelectedRange(NSRange(location: 0, length: 0))
+    scroll.refreshSelection()
+    precondition(panel.parent == nil && !panel.isVisible && view.string == checklist)
+    scroll.documentView = nil
+    window.orderOut(nil)
+  }
+  print("PASS stable selection and checklist formatting boundaries")
+  let editor = ListTextView(usingTextLayoutManager: true)
+  editor.baseFont = view.baseFont
+  editor.isRichText = true
+  editor.allowsUndo = true
+  editor.loadRich(checklist, runs: nil, embeds: [])
+  let visible = "☐ Verify\nBefore\n"
+  precondition(editor.string == visible)
+  let expected = RichDocument.runs(in: editor.textStorage!)
+  precondition(expected.first?.value == "green")
+  for i in 0..<300 {
+    editor.setSelectedRange(NSRange(location: i % editor.textStorage!.length, length: 0))
+    editor.updateMarkers(focused: true)
+  }
+  precondition(editor.string == visible && RichDocument.runs(in: editor.textStorage!) == expected)
+  editor.setSelectedRange((visible as NSString).range(of: "Verify"))
+  editor.applyStyle(bold)
+  precondition(editor.string == visible && RichDocument.runs(in: editor.textStorage!).count == 2)
+  precondition(editor.toggleCheck(at: 0) && editor.string.hasPrefix("☑ "))
+  editor.loadRich("", runs: [], embeds: [])
+  for c in "**bold**" {
+    editor.insertText(String(c), replacementRange: editor.selectedRange())
+  }
+  precondition(editor.string == "bold" && RichDocument.runs(in: editor.textStorage!).first?.kind == "bold", editor.string)
+  precondition(RichDocument.runs(in: editor.textStorage!).count == 1, "Typing inherited an earlier document’s marks")
+  let clip = Formatting.clipboardItem(editor.textStorage!)
+  editor.loadRich("🌱 ", runs: [], embeds: [])
+  editor.setSelectedRange(NSRange(location: 3, length: 0))
+  editor.pasteText("bold", from: clip)
+  precondition(editor.string == "🌱 bold" && RichDocument.runs(in: editor.textStorage!).first?.start == 3)
+  let native = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 500, height: 200),
+                        styleMask: .borderless, backing: .buffered, defer: false)
+  native.contentView = editor
+  precondition(native.makeFirstResponder(editor))
+  editor.setSelectedRange(NSRange(location: 3, length: 4))
+  precondition(RichDocument.runs(in: editor.textStorage!).count == 1, "Paste added a mark")
+  let undo = editor.undoManager!
+  // Isolate the formatting command from the setup edits in this same event.
+  undo.removeAllActions()
+  undo.groupsByEvent = false
+  undo.beginUndoGrouping()
+  editor.applyStyle(WritingAction.colors[2])
+  undo.endUndoGrouping()
+  precondition(RichDocument.runs(in: editor.textStorage!).count == 2)
+  precondition(undo.canUndo, "Missing rich undo")
+  undo.undo()
+  precondition(RichDocument.runs(in: editor.textStorage!).count == 1 && editor.string == "🌱 bold",
+    "Undo restored \(editor.string.debugDescription), \(RichDocument.runs(in: editor.textStorage!))")
+  precondition(undo.canRedo)
+  undo.redo()
+  precondition(RichDocument.runs(in: editor.textStorage!).count == 2 && editor.string == "🌱 bold")
+  native.contentView = nil
+  native.orderOut(nil)
+  for (input, visible, kind) in [
+    ("[[Roadmap|Plan]]", "Plan", "wiki"), ("![Chart](chart.png)", "\u{fffc}", "image"),
+    ("<https://example.org>", "https://example.org", "url"), ("$x+1$", "\u{fffc}", "math"),
+    ("See [^1]", "See 1", "footnote"),
+    ("```swift\n**literal**\n```\n", "**literal**\n\n", "fence"),
+    ("H~2~O", "H2O", "html"), ("x^2^", "x2", "html"), ("<mark>test</mark>", "test", "highlight"),
+    ("Title\n===\n", "Title\n", "heading"), ("---\n", "────────────\n", "rule"),
+    ("| A | B |\n| --- | --- |\n| C | D |\n", "A\tB\nC\tD\n", "tableRow")
+  ] {
+    editor.loadRich("", runs: [], embeds: [])
+    for c in input { editor.insertText(String(c), replacementRange: editor.selectedRange()) }
+    precondition(editor.string == visible, "Typed \(input.debugDescription) produced \(editor.string.debugDescription)")
+    let runs = RichDocument.runs(in: editor.textStorage!)
+    precondition(runs.contains(where: { $0.kind == kind }), "Missing \(kind) in \(runs)")
+    for i in 0...editor.textStorage!.length {
+      editor.setSelectedRange(NSRange(location: i, length: 0))
+      editor.updateMarkers(focused: true)
+    }
+    precondition(editor.string == visible && RichDocument.runs(in: editor.textStorage!) == runs)
+  }
+  editor.loadRich("", runs: [], embeds: [])
+  precondition(editor.performEdit("template", label: "**Ready**"))
+  precondition(editor.string == "Ready")
+  precondition(editor.performEdit("footnote"))
+  precondition(editor.string == "Ready1\n\n1 ", editor.string)
+  precondition(RichDocument.runs(in: editor.textStorage!).filter { $0.kind == "footnote" }.count == 2)
+  editor.loadRich("", runs: [], embeds: [])
+  precondition(editor.performEdit("formula"))
+  precondition(editor.string == "\u{fffc}" && RichDocument.runs(in: editor.textStorage!).contains { $0.kind == "payload" })
+  editor.loadRich("", runs: [], embeds: [])
+  editor.applyStyle(.table)
+  precondition(editor.performEdit("column"))
+  editor.setSelectedRange(NSRange(location: 0, length: 0))
+  precondition(editor.performEdit("row"))
+  precondition(RichDocument.runs(in: editor.textStorage!).filter { $0.kind == "tableRow" }.count == 2)
+  let tile = NSImage(size: NSSize(width: 80, height: 40), flipped: false) { rect in
+    NSColor.systemGreen.setFill()
+    rect.fill()
+    return true
+  }
+  let imageData = tile.tiffRepresentation!
+  editor.inlineFile = { $0 == "haru-file:chart" ? imageData : nil }
+  editor.loadRich(#"<div><b>Chart</b><img src="haru-file:chart" alt="Plot"></div>"#, runs: nil, embeds: [])
+  precondition(editor.string == "Chart\u{fffc}", editor.string)
+  let picture = editor.textStorage!.attribute(.attachment, at: 5, effectiveRange: nil) as? NSTextAttachment
+  precondition(picture?.image != nil && picture!.bounds.width == picture!.bounds.height*2, "Image not decoded")
+  editor.loadRich(#"$$\frac{\sqrt{x_1^2}}{\alpha}$$"#, runs: nil, embeds: [])
+  precondition(editor.string == "\u{fffc}")
+  let equation = editor.textStorage!.attribute(.attachment, at: 0, effectiveRange: nil) as? NSTextAttachment
+  precondition(equation?.image?.tiffRepresentation != nil && equation!.bounds.height > 32, "Missing fraction")
+  let savedRuns = RichDocument.runs(in: editor.textStorage!)
+  editor.loadRich("", runs: [], embeds: [])
+  editor.loadRich("\u{fffc}", runs: savedRuns, embeds: [])
+  precondition(RichDocument.runs(in: editor.textStorage!) == savedRuns)
+  let triangle = #"""
+  \newcommand{\vertex}[4]{\fill[blue] (#1,#2) circle (2pt) node[#3] {$#4$};}
+  \begin{tikzpicture}
+    \draw[gray!30,step=0.5] (0,0) grid (6,3);
+    \draw[blue,very thick,->] (0,0) -- node[above left] {$\vec{v}$} (4,3);
+    \draw[orange,thick,dashed] (4,3) -- (4,0) -- (0,0);
+    \vertex{0}{0}{below}{O}
+    \vertex{4}{3}{above}{P=(4,3)}
+    \vertex{4}{0}{below}{x=4}
+  \end{tikzpicture}
+  """#
+  let macro = #"\newcommand{\half}[1]{\frac{#1}{2}} $\half{x}$"#
+  precondition(haruFormulaMathml(source: macro) == haruFormulaMathml(source: #"\frac{x}{2}"#))
+  let graph = #"\tikz{\node[draw,circle] (A) at (0,0) {A}; \node[draw] (B) at (4,2) {B}; \draw[->] (A) -- (B);}"#
+  let ticks = #"\begin{tikzpicture}\foreach \x in {0,...,4} {\draw (\x,0) -- (\x,3);} \draw (1,1) ellipse (1 and 0.5); \draw (3,0) arc (0:180:1);\end{tikzpicture}"#
+  let bare = #"\draw (0,0) .. controls (1,0) and (2,3) .. (5,3);"#
+  precondition(TikZ.render(#"\draw (0,0) grid (9999,9999);"#,size:16) == nil)
+  precondition(TikZ.render(#"\draw (0,0) -- (nan,1);"#,size:16) == nil)
+  for source in [triangle, macro, graph, ticks, bare, #"\begin{pmatrix}1&2\\3&4\end{pmatrix}"#, #"\[\sqrt[3]{x}\]"#,
+                 #"\(\hat{a}+\vec{v}\)"#, #"\mathbb{R}"#, #"$\custom{x}+2$"#,
+                 #"\frac{unfinished}"#, #"x = \binom{n}{k}"#] {
+    editor.loadRich("", runs: [], embeds: [])
+    let item = NSPasteboardItem()
+    item.setString(source, forType: .string)
+    editor.pasteText(source, from: item)
+    precondition(editor.string == "\u{fffc}", "TeX paste remained literal: \(source) => \(editor.string)")
+    let media = editor.textStorage!.attribute(.attachment, at: 0, effectiveRange: nil) as? NSTextAttachment
+    precondition(media?.image?.tiffRepresentation != nil, "No preview for \(source)")
+    let payload = RichDocument.runs(in: editor.textStorage!).first { $0.kind == "payload" }!
+    let contents = try JSONDecoder().decode(String.self, from: Data(payload.value.utf8))
+    if [triangle,graph,ticks,bare].contains(source) {
+      precondition(contents == source && media!.image!.size.height > 110 && media!.image!.size.width > 175, "Diagram fallback")
+    }
+    precondition(source.contains(contents) && !contents.isEmpty)
+  }
+  let computed = #"""
+  \usetikzlibrary{calc,positioning,arrows.meta}
+  \begin{tikzpicture}[box/.style={draw=blue,rounded corners,fill=blue!10,minimum width=18mm,minimum height=8mm}]
+    \node[box] (a) {Start};
+    \node[box,right=3cm of a] (b) {End};
+    \node[box,above=1cm] (m) at ($(a)!0.5!(b)$) {$x^2$};
+    \draw[-{Stealth},thick] (a) -- (m) -- (b);
+    \draw[red,dashed] (a) to[bend right] (b);
+  \end{tikzpicture}
+  """#
+  for source in [computed, #"\begin{axis}\addplot {x^2};\end{axis}"#,
+                 #"\begin{tikzcd} A \arrow[r] & B \end{tikzcd}"#] {
+    precondition(TikZ.recognizes(source))
+    precondition(haruExpandTex(source: source).flatMap { TikZ.render($0, size: 16) } == nil)
+    editor.loadRich("", runs: [], embeds: [])
+    let item = NSPasteboardItem()
+    item.setString(source, forType: .string)
+    editor.pasteText(source, from: item)
+    precondition(editor.string == "\u{fffc}")
+    let runs = RichDocument.runs(in: editor.textStorage!)
+    let raw = runs.first { $0.kind == "payload" }!.value
+    let decoded = try JSONDecoder().decode(String.self, from: Data(raw.utf8))
+    precondition(decoded == source)
+    editor.loadRich("\u{fffc}", runs: runs, embeds: [])
+    let object = editor.textStorage!.attribute(.attachment, at: 0, effectiveRange: nil) as? NSTextAttachment
+    precondition(object?.image?.tiffRepresentation != nil)
+    precondition(RichDocument.runs(in: editor.textStorage!) == runs)
+  }
+  print("PASS unsupported diagrams retain their original source across paste and reload")
+  try await checkOfflineObjects(editor, native)
+  precondition(RichDocument.pasted("See C:\\temp\\file").body == "See C:\\temp\\file")
+  print("PASS TeX paste, matrices, accents, indexed roots, custom macros and incomplete expressions")
+  let original = "🌱 ![Photo](haru-file:chart) $x^2$ \u{fffc}"
+  let shifted = RichDocument(body: original, runs: nil, embeds: [DocumentEmbed(offset: original.utf16.count-1, id: "photo")])
+  precondition(shifted.embeds.first?.offset == shifted.body.utf16.count-1)
+  if ProcessInfo.processInfo.environment["HARU_RENDER"] == "1" {
+    editor.frame = NSRect(x: 0, y: 0, width: 530, height: 190)
+    editor.textContainer?.widthTracksTextView = true
+    editor.drawsBackground = false
+    editor.appearance = NSAppearance(named: .aqua)
+    native.contentView = editor
+    native.setContentSize(editor.frame.size)
+    editor.loadRich("**Image**   ![Chart](haru-file:chart)\n\n**Equation**   $$\\frac{\\sqrt{x_1^2+1}}{\\alpha} = y^2$$\n\n<div>Formatted <strong>HTML</strong> &amp; <em>text</em></div>", runs: nil, embeds: [])
+    editor.setSelectedRange(NSRange(location: 0, length: 0))
+    editor.layoutSubtreeIfNeeded()
+    if let rep = editor.bitmapImageRepForCachingDisplay(in: editor.bounds) {
+      editor.cacheDisplay(in: editor.bounds, to: rep)
+      try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "build/workflow-inline-objects.png"))
+    }
+    native.setContentSize(NSSize(width: 640, height: 380))
+    editor.loadRich(#"""
+    $$A=\begin{pmatrix}a&b\\c&d\end{pmatrix} \qquad f(x)=\begin{cases}x^2&x\geq 0\\-x&\text{otherwise}\end{cases}$$
+
+    $$\sum\limits_{k=1}^{n} k=\frac{n(n+1)}{2} \quad \binom{n}{k} \quad \sqrt[3]{x+1}$$
+
+    $$\vec{v}\in\mathbb{R}^3 \qquad \hat{x}=\frac{\alpha}{\beta} \quad \boxed{x^2+1}$$
+
+    $$\myOperator{x} + \gamma$$
+    """#, runs: nil, embeds: [])
+    editor.setSelectedRange(NSRange(location: 0, length: 0))
+    editor.layoutSubtreeIfNeeded()
+    if let rep = editor.bitmapImageRepForCachingDisplay(in: editor.bounds) {
+      editor.cacheDisplay(in: editor.bounds, to: rep)
+      try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "build/workflow-latex.png"))
+    }
+    native.setContentSize(NSSize(width: 360, height: 260))
+    editor.loadRich(triangle, runs: nil, embeds: [])
+    editor.setSelectedRange(NSRange(location: 0, length: 0))
+    editor.layoutSubtreeIfNeeded()
+    if let rep = editor.bitmapImageRepForCachingDisplay(in: editor.bounds) {
+      editor.cacheDisplay(in: editor.bounds, to: rep)
+      try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "build/workflow-tikz.png"))
+    }
+    native.contentView = nil
+  }
+  print("PASS native image, typeset fraction, HTML projection, reload and attachment offsets")
+  print("PASS rich import, repeated selections, formatting, checklist, typing, clipboard, undo and redo")
+  let phrase = "Ready 🌱 한국어"
+  var source = phrase
+  var selection = NSRange(location: 0, length: source.utf16.count)
+  for action in WritingAction.colors {
+    let edit = action.highlightEdit(source, selection: selection)!
+    source = edit.body
+    selection = edit.selection
+    precondition((source as NSString).substring(with: selection) == phrase)
+    let value = NSMutableAttributedString(string: source)
+    Formatting.render(value, base: base, range: NSRange(location: 0, length: value.length))
+    let background = value.attribute(.backgroundColor, at: selection.location, effectiveRange: nil) as? NSColor
+    if let shade = HighlightShade(rawValue: action.marker) {
+      precondition(background == shade.color.withAlphaComponent(0.34))
+    } else { precondition(background == nil && source == phrase) }
+  }
+  precondition(WritingAction.colors[1].highlightEdit("`code`", selection: NSRange(location: 1, length: 4)) == nil)
+  print("PASS highlight colors, recoloring, removal and code protection")
+  let media = HaruEmbedAttachment(embedID: "photo", mediaKey: "first", kindRaw: "image")
+  view.string = "First\nSecond\n"
+  view.setSelectedRange(NSRange(location: 13, length: 0))
+  view.insertEmbed(media)
+  view.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+  precondition(view.selectedRange() == NSRange(location: 13, length: 1))
+  view.moveBlock(media, to: 6)
+  precondition(view.string == "First\n\u{fffc}\nSecond\n")
+  view.moveBlock(media, to: view.string.utf16.count)
+  precondition(view.string == "First\nSecond\n\u{fffc}\n")
+  view.makeAttachment = { HaruEmbedAttachment(embedID: $0, mediaKey: "cropped", kindRaw: "image") }
+  view.loadProjection(view.string, embeds: [(13, "photo")])
+  let changed = view.textStorage!.attribute(.attachment, at: 13, effectiveRange: nil) as! HaruEmbedAttachment
+  precondition(changed.mediaKey == "cropped")
+  changed.displayFraction = 0.5
+  precondition(changed.mediaWidth(600) == 300 && changed.mediaWidth(90) == 90)
+  print("PASS checklist rendering, selection, move, resize and replacement")
+  guard let path = ProcessInfo.processInfo.environment["HARU_EDITOR_FIXTURES"] else { return }
+  let directory = URL(fileURLWithPath: path)
+  struct Example: Decodable { let markdown: String; let example: Int }
+  let examples = try JSONDecoder().decode([Example].self, from: Data(contentsOf: directory.appendingPathComponent("spec.json")))
+  precondition(examples.count == 652)
+  for example in examples {
+    let value = NSMutableAttributedString(string: example.markdown)
+    let range = NSRange(location: 0, length: value.length)
+    Formatting.render(value, base: base, range: range)
+    let once = value.copy() as! NSAttributedString
+    Formatting.render(value, base: base, range: range)
+    precondition(value.string == example.markdown && once.isEqual(to: value), "CommonMark \(example.example)")
+    for span in Writing.spans(value.string) {
+      precondition(span.start >= 0 && span.start + span.length <= value.length, "Invalid offset \(example.example)")
+    }
+  }
+  print("PASS 652 CommonMark source preservation, render stability and UTF-16 range checks")
+  let audio = try AVAudioPlayer(contentsOf: directory.appendingPathComponent("tone.wav"))
+  audio.volume = 0
+  precondition(audio.duration > 4 && audio.play())
+  audio.currentTime = 2
+  audio.pause()
+  precondition(audio.currentTime >= 1.9)
+  let asset = AVURLAsset(url: directory.appendingPathComponent("bars.mp4"))
+  let playable = try await asset.load(.isPlayable)
+  let frame = try await AVAssetImageGenerator(asset: asset).image(at: CMTime(seconds: 1, preferredTimescale: 600))
+  precondition(playable && frame.image.width == 320)
+  let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+  player.isMuted = true
+  player.play()
+  for _ in 0..<100 {
+    if player.currentTime().seconds > 0.05 { break }
+    try await Task.sleep(for: .milliseconds(50))
+  }
+  player.pause()
+  precondition(player.currentTime().seconds > 0.05)
+  await player.seek(to: CMTime(seconds: 3, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+  precondition(abs(player.currentTime().seconds - 3) < 0.1)
+  let crop = ImageTransform.crop(frame.image, normalized: CGRect(x: 0.25, y: 0, width: 0.5, height: 1))
+  precondition(crop?.1 == 160 && crop?.2 == 180)
+  print("PASS audio playback and seek, video playback, seek, decoding and pixel crop")
 }

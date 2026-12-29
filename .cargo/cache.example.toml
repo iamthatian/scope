@@ -1,0 +1,27 @@
+# Optional macOS setup from the repository root
+#   brew install sccache ccache
+#   cargo install kache --locked
+#   cp -n .cargo/cache.example.toml .cargo/cache.local.toml
+# Move cache.local.toml out of .cargo to restore Cargo defaults.
+[build]
+rustc-wrapper = "kache"
+
+[env]
+# These limits apply to compiler caches. Cargo still owns target/.
+KACHE_MAX_SIZE = "8GiB"
+KACHE_COUNT_HELD_IN_MAX_SIZE = "1"
+# Kache delegates eligible pass-through compiles to sccache.
+KACHE_FALLBACK = "sccache"
+SCCACHE_CACHE_SIZE = "3G"
+CCACHE_MAXSIZE = "1G"
+CC = "ccache clang"
+CXX = "ccache clang++"
+
+# Cargo's test profile inherits dev. Keep source locations in backtraces.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+# Omit debug info for dependencies outside the workspace.
+[profile.dev.package."*"]
+debug = 0

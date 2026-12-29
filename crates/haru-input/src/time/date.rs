@@ -59,10 +59,9 @@ fn numeric(text: &str, today: NaiveDate, locale: Option<&str>) -> Option<NaiveDa
     } else if b > 12 {
         true
     } else {
-        let locale = locale?.split('@').next()?.replace('_', "-");
-        let region = locale.split('-').skip(1).find(|s| s.len() == 2)?;
+        let region = haru_calendar::region(locale)?;
         matches!(
-            region.to_ascii_uppercase().as_str(),
+            region.as_str(),
             "US" | "PH" | "BZ" | "FM" | "PW"
         )
     };

@@ -280,3 +280,35 @@ fn interval_and_workday_capture() {
         }
     }
 }
+
+#[test]
+fn contextual_block_commands() {
+    for domain in [Tasks, Notes, Journal] {
+        let commands =
+            |text: &str| plan(domain, json!({"surface":"body","body":text}))["matches"].clone();
+        assert_eq!(commands("한글 🌱\n/h2")[0]["insert"], "## ");
+        assert_eq!(commands("/hea")[2]["insert"], "### ");
+        assert_eq!(commands("/제목")[0]["id"], "h1");
+        assert_eq!(commands("/제목").as_array().unwrap().len(), 6);
+        assert!(commands("/").as_array().unwrap().len() > 8);
+        assert!(commands("/usr/local/bin").as_array().unwrap().is_empty());
+        assert!(commands("https://example.org/h1")
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            !commands("/gratitude").as_array().unwrap().is_empty(),
+            domain == Journal
+        );
+        assert_eq!(
+            !commands("/table").as_array().unwrap().is_empty(),
+            domain == Notes
+        );
+        assert_eq!(commands("/todo")[0]["insert"], "- [ ] ");
+        assert_eq!(commands("/task")[0]["id"], "task");
+        assert_eq!(commands("/note")[0]["id"], "note");
+        assert_eq!(commands("/journal")[0]["id"], "journal");
+        assert!(commands("path /home").as_array().unwrap().is_empty());
+        assert!(commands("```\n/h2").as_array().unwrap().is_empty());
+    }
+}

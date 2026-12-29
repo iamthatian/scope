@@ -1,0 +1,471 @@
+#if TASKS && os(macOS)
+import AppKit
+
+@MainActor struct BoardFace {
+  let row: Todo
+  let slot: Todo
+  let showMenu: (CGPoint) -> Void
+  let chips: [BoardChip]
+  let created: Date?
+  let expandable: Bool
+  let expanded: Bool
+  let editing: TaskLinePriority?
+  let toggle, open, expand: () -> Void
+  let edit: (TaskLinePriority, CGRect) -> Void
+
+  func register(_ view: Face) {
+    let task = slot
+    // The card is the drag anchor. Keep the original slot even during a reorder preview.
+    MacDragController.shared.register(.init(view: view, direct: true, isEnabled: { true },
+      payload: { task.referenceText },
+      nativePreview: { boardPreview(task) },
+      onBegin: { DragSessionCoordinator.shared.beginTaskDrag(ids: [task.id]) },
+      onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) }), for: view)
+  }
+
+  // A single flipped view draws the card. The same frames feed drawing,
+  // pointer hit testing, keyboard focus and the accessibility tree.
+  final class Trigger: NSAccessibilityElement {
+    var tip = ""
+    var frame = CGRect.zero
+    var activate: () -> Void = {}
+    var capsule = false
+    var active = false
+    var key: TaskLinePriority?
+    var symbol: NSImage?
+    var label: NSAttributedString?
+    var labelSize = CGSize.zero
+    var desiredWidth: CGFloat = 0
+    var enabled = true
+    var fraction: CGFloat = 1
+
+    override func accessibilityPerformPress() -> Bool {
+      guard enabled else { return false }
+      activate()
+      return true
+    }
+
+    func draw(hovered: Bool, pressed: Bool) {
+      let bounds = frame
+      if capsule {
+        if hovered || active || pressed {
+          NSColor.labelColor.withAlphaComponent(0.09).setFill()
+          NSBezierPath(roundedRect: bounds, xRadius: 12, yRadius: 12).fill()
+        }
+        NSColor.labelColor.withAlphaComponent(NSColor.labelColor.alphaComponent * 0.12).setStroke()
+        if let ctx = NSGraphicsContext.current?.cgContext {
+          ctx.addPath(boardPath(bounds.insetBy(dx: 0.5, dy: 0.5), 11.5))
+          ctx.strokePath()
+        }
+      }
+      var start: CGFloat = 0
+      if let symbol {
+        let width = symbol.alignmentRect.width
+        let x = label == nil ? (bounds.width - width) / 2 : 6
+        let rect = CGRect(x: bounds.minX + x - symbol.alignmentRect.minX, y: bounds.midY - symbol.size.height / 2,
+          width: symbol.size.width, height: symbol.size.height)
+        symbol.draw(in: rect, from: .zero, operation: .sourceOver, fraction: fraction, respectFlipped: true, hints: nil)
+        start = x + width + 4
+      }
+      if let label {
+        let area = capsule ? CGRect(x: bounds.minX + start, y: bounds.midY - labelSize.height / 2,
+          width: max(0, bounds.width - start - 6), height: labelSize.height) : bounds
+        label.draw(with: area, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+      }
+    }
+  }
+
+  final class Face: NSView, HoverTarget {
+    var tooltip: Bool { true }
+    var onHoverChanged: ((Bool) -> Void)?
+    private var cardHovered = false
+    private var hovered: Trigger?
+    private var down: Trigger?
+    private var focus: Trigger?
+
+    private func setCardHovered(_ value: Bool) {
+      guard cardHovered != value else { return }
+      cardHovered = value
+      onHoverChanged?(value)
+    }
+
+    override func viewWillMove(toWindow next: NSWindow?) {
+      if let window, window !== next {
+        layer?.contents = nil
+        WindowPointerRouter.detach(self, from: window)
+        clearHover()
+        down = nil
+      }
+      super.viewWillMove(toWindow: next)
+    }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if let window {
+        wantsLayer = true
+        needsDisplay = true
+        WindowPointerRouter.attach(self, to: window)
+      }
+    }
+
+    private func target(_ point: CGPoint) -> Trigger? {
+      let local = convert(point, from: nil)
+      if let caption, caption.frame.contains(local) { return caption }
+      return buttons.first { b in
+        b.frame.contains(local) && (!b.capsule ||
+          NSBezierPath(roundedRect: b.frame, xRadius: 12, yRadius: 12).contains(local))
+      }
+    }
+
+    func movePointer(to point: CGPoint) {
+      guard window != nil else { return }
+      setCardHovered(true)
+      let next = target(point)
+      guard next !== hovered else { return }
+      toolTip = nil
+      if hovered != nil { hovered = nil; needsDisplay = true }
+      guard let next else { return }
+      if next === caption, let created {
+        next.tip = created.formatted(date: .long, time: .shortened)
+      }
+      hovered = next
+      needsDisplay = true
+      toolTip = next.tip
+    }
+
+    func clearHover() {
+      setCardHovered(false)
+      toolTip = nil
+      if hovered != nil { hovered = nil; needsDisplay = true }
+    }
+
+    func exitTooltip() {
+      clearHover()
+    }
+
+    private var showMenu: ((CGPoint) -> Void)?
+    private weak var controlClick: NSEvent?
+    override func hitTest(_ point: NSPoint) -> NSView? {
+      guard let hit = super.hitTest(point) else { return nil }
+      // AppKit can consume a control-click before mouseDown.
+      if let event = NSApp.currentEvent, event.type == .leftMouseDown,
+        event.modifierFlags.contains(.control), controlClick !== event {
+        controlClick = event
+        DispatchQueue.main.async { [weak self] in self?.rightMouseDown(with: event) }
+      }
+      return hit
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+      guard bounds.width > 0, bounds.height > 0 else { return }
+      let p = convert(event.locationInWindow, from: nil)
+      showMenu?(p)
+    }
+
+    override func accessibilityPerformShowMenu() -> Bool {
+      guard let showMenu else { return false }
+      showMenu(CGPoint(x: bounds.midX, y: bounds.midY))
+      return true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+      guard !event.modifierFlags.contains(.control) else { return }
+      down = target(event.locationInWindow)
+      needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+      if target(event.locationInWindow) !== down { down = nil; needsDisplay = true }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+      defer { down = nil; needsDisplay = true }
+      if let down, down === target(event.locationInWindow), down.enabled { down.activate() }
+    }
+
+    override var acceptsFirstResponder: Bool { NSApp.isFullKeyboardAccessEnabled }
+    override func becomeFirstResponder() -> Bool {
+      focus = NSApp.currentEvent?.modifierFlags.contains(.shift) == true ? buttons.last : buttons[trash ? 1 : 0]
+      needsDisplay = true
+      return true
+    }
+    override func resignFirstResponder() -> Bool {
+      focus = nil
+      needsDisplay = true
+      return true
+    }
+    override func keyDown(with event: NSEvent) {
+      if let focus, let i = buttons.firstIndex(where: { $0 === focus }) {
+        if event.keyCode == 49 && focus.enabled { focus.activate(); return }
+        if event.keyCode == 48 {
+          let next = i + (event.modifierFlags.contains(.shift) ? -1 : 1)
+          if buttons.indices.contains(next), !trash || next != 0 {
+            self.focus = buttons[next]
+            scrollToVisible(buttons[next].frame)
+            needsDisplay = true
+            return
+          }
+        }
+      }
+      super.keyDown(with: event)
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() { updateTaskBacking { paint(bounds) } }
+    override func draw(_ dirtyRect: NSRect) { paint(dirtyRect) }
+
+    private func paint(_ dirtyRect: NSRect) {
+      guard buttons.count >= 2 else { return }
+      if let caption, let text = caption.label, dirtyRect.intersects(caption.frame) {
+        // Direct caption drawing caused a large allocation during the
+        // first transaction flush. Keep only a label-sized backing image.
+        let rect = caption.frame
+        if captionImage?.size != rect.size {
+          captionImage = NSImage(size: rect.size, flipped: true) { _ in
+            text.draw(at: .zero)
+            return true
+          }
+        }
+        captionImage?.draw(in: rect)
+      }
+      for b in buttons where dirtyRect.intersects(b.frame) {
+        if b === buttons[1], identifierLabel != nil || parentLabel != nil || badges != nil {
+          let x = titleFrame.minX
+          func line(_ text: NSAttributedString?, _ y: CGFloat) {
+            text?.draw(with: CGRect(x: x, y: y, width: titleFrame.width, height: 13),
+              options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+          }
+          line(identifierLabel, 11)
+          b.label?.draw(with: titleFrame, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+          line(parentLabel, titleFrame.maxY + 6)
+          line(badges, titleFrame.maxY + (parentLabel == nil ? 6 : 25))
+        } else {
+          b.draw(hovered: b === hovered, pressed: b === down)
+        }
+        if b === focus {
+          NSGraphicsContext.saveGraphicsState()
+          NSFocusRingPlacement.only.set()
+          NSBezierPath(roundedRect: b.frame, xRadius: b.capsule ? 12 : 3, yRadius: b.capsule ? 12 : 3).fill()
+          NSGraphicsContext.restoreGraphicsState()
+        }
+      }
+    }
+
+    override var isFlipped: Bool { true }
+    private var buttons: [Trigger] = []
+    private var trash = false
+    private var rtl = false
+    private var identifierLabel: NSAttributedString?
+    private var parentLabel: NSAttributedString?
+    private var badges: NSAttributedString?
+    private var titleFrame = CGRect.zero
+    private var hasDate = false
+    private var caption: Trigger?
+    private var captionImage: NSImage?
+    private var created: Date?
+    private var frames = [CGRect]()
+    private var measured: CGSize?
+    private var scale: CGFloat = 2
+
+    // Symbol configurations are immutable. Bound the set of custom stage
+    // colors and never cache a task, editor binding or label string.
+    private struct Symbol: Hashable {
+      let name: String
+      let size: CGFloat
+      let tint: NSColor
+      let scheme: Bool
+      let scale: CGFloat
+    }
+    private static var symbols: [Symbol: NSImage] = [:]
+    private static let heading = NSFont.systemFont(ofSize: 14, weight: .medium)
+    private static let callout = NSFont.systemFont(ofSize: 12)
+
+    private func roundUp(_ n: CGFloat) -> CGFloat { ceil(n * scale) / scale }
+
+    func configure(_ face: BoardFace, environment: BoardStyle, fields: BoardFields) {
+      showMenu = environment.isEnabled ? face.showMenu : nil
+      scale = environment.displayScale
+      var next = 0
+      func trigger(_ title: String, _ detail: String? = nil, action: @escaping () -> Void) -> Trigger {
+        if next == buttons.count {
+          let button = Trigger()
+          button.setAccessibilityRole(.button)
+          button.setAccessibilityParent(self)
+          buttons.append(button)
+        }
+        let b = buttons[next]
+        next += 1
+        let tip = [title, detail].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+        if b.tip != tip && hovered === b { clearHover() }
+        b.tip = tip
+        b.setAccessibilityLabel(title)
+        b.setAccessibilityValue(detail ?? "")
+        b.activate = action
+        b.enabled = environment.isEnabled
+        b.setAccessibilityEnabled(b.enabled)
+        return b
+      }
+      func image(_ name: String, size: CGFloat, tint: NSColor) -> NSImage? {
+        let key = Symbol(name: name, size: size, tint: tint, scheme: environment.dark, scale: scale)
+        if let result = Self.symbols[key] { return result }
+        let color = tint == .secondaryLabelColor ? NSColor.secondaryLabelColor.withAlphaComponent(1) : tint
+        let config = NSImage.SymbolConfiguration(pointSize: size, weight: .regular)
+          .applying(.init(paletteColors: [color]))
+          // Preserve the transparent checkmark inside a filled circle.
+          .applying(.preferringMonochrome())
+        let result = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+        if Self.symbols.count == 128 { Self.symbols.removeAll(keepingCapacity: true) }
+        Self.symbols[key] = result
+        return result
+      }
+      let row = face.row
+      let closed = row.completed != nil || row.canceled != nil
+      rtl = environment.rtl
+      trash = row.trashed
+      identifierLabel = fields.identifier
+      parentLabel = fields.parent
+      badges = fields.badges
+      let check = trigger(closed ? "Reopen" : "Complete", action: face.toggle)
+      check.setAccessibilityLabel((closed ? String(localized: "Reopen ") : String(localized: "Complete ")) + row.name)
+      check.symbol = image(row.canceled != nil ? "xmark.circle" : closed ? "checkmark.circle.fill" : "circle",
+        size: 16, tint: closed ? boardColor(Kind.tasks.tint) : .secondaryLabelColor)
+      check.enabled = !trash && environment.isEnabled
+      let title = trigger(row.name, action: face.open)
+      title.setAccessibilityValue([identifierLabel?.string, parentLabel?.string, badges?.string].compactMap { $0 }.joined(separator: ", "))
+      check.fraction = closed ? 1 : NSColor.secondaryLabelColor.alphaComponent
+      var attrs: [NSAttributedString.Key: Any] = [.font: Self.heading,
+        .foregroundColor: closed || row.title.isEmpty ? NSColor.secondaryLabelColor : NSColor.labelColor]
+      if closed {
+        attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+        attrs[.strikethroughColor] = NSColor.secondaryLabelColor
+      }
+      title.label = NSAttributedString(string: row.name, attributes: attrs)
+      for chip in face.chips {
+        let key = chip.id
+        let button = trigger(chip.title, chip.value, action: {})
+        button.activate = { [weak button, edit = face.edit] in
+          if let button { edit(key, button.frame) }
+        }
+        button.capsule = true
+        button.fraction = chip.tint == .secondaryLabelColor ? NSColor.secondaryLabelColor.alphaComponent : 1
+        button.key = key
+        button.active = face.editing == key
+        button.symbol = image(chip.icon, size: 12, tint: chip.tint)
+        let text = chip.value ?? (chip.iconOnlyWhenEmpty ? nil : chip.title)
+        button.label = text.map { NSAttributedString(string: $0, attributes: [
+          .font: Self.callout, .foregroundColor: NSColor.secondaryLabelColor]) }
+        button.labelSize = button.label?.size() ?? .zero
+        let textWidth = text == nil ? 0 : roundUp(button.labelSize.width) + 4
+        button.desiredWidth = min(140, max(24, 12 + (button.symbol?.alignmentRect.width ?? 0) + textWidth))
+      }
+      if face.expandable {
+        let button = trigger(face.expanded ? String(localized: "Hide empty properties") :
+          String(localized: "Add property"), action: face.expand)
+        button.capsule = true
+        button.fraction = face.expanded ? 1 : NSColor.secondaryLabelColor.alphaComponent
+        button.key = nil
+        button.active = false
+        button.symbol = image(face.expanded ? "minus" : "plus", size: 12,
+          tint: face.expanded ? boardColor(Kind.tasks.tint) : .secondaryLabelColor)
+        button.label = nil
+        button.desiredWidth = 24
+      }
+      if buttons.count > next {
+        down = nil
+        clearHover()
+        buttons.removeLast(buttons.count - next)
+        if let focus, !buttons.contains(focus) { self.focus = buttons.last }
+      }
+      captionImage = nil
+      hasDate = face.created != nil
+      if let date = face.created {
+        let short = Calendar.current.isDate(date, equalTo: .now, toGranularity: .year)
+        let day = short ? date.formatted(.dateTime.month().day()) : date.formatted(date: .abbreviated, time: .omitted)
+        let label = String(localized: "Created \(day)", locale: environment.locale)
+        let footer = caption ?? Trigger()
+        footer.setAccessibilityRole(.staticText)
+        footer.setAccessibilityParent(self)
+        footer.setAccessibilityValue(label)
+        footer.enabled = false
+        if created != date && hovered === footer { clearHover() }
+        created = date
+        footer.label = NSAttributedString(string: label, attributes: [
+          .font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.secondaryLabelColor])
+        footer.labelSize = footer.label?.size() ?? .zero
+        caption = footer
+        setAccessibilityChildren(Array(buttons.dropFirst(trash ? 1 : 0)) + [footer])
+      } else {
+        if let caption, hovered === caption { clearHover() }
+        created = nil
+        caption = nil
+        setAccessibilityChildren(Array(buttons.dropFirst(trash ? 1 : 0)))
+      }
+      measured = nil
+      needsLayout = true
+      needsDisplay = true
+    }
+
+    func setEditor(_ key: TaskLinePriority?) {
+      for button in buttons { button.active = key != nil && button.key == key }
+      needsDisplay = true
+    }
+
+    func measure(_ width: CGFloat) -> CGSize {
+      if let measured, measured.width == width { return measured }
+      frames.removeAll(keepingCapacity: true)
+      let check = max(18, buttons[0].symbol?.alignmentRect.width ?? 0)
+      let titleX = trash ? 11 : 11 + check + 8
+      let titleWidth = max(0, width - titleX - 11)
+      let size = buttons[1].label?.boundingRect(with: CGSize(width: titleWidth, height: 100),
+        options: .usesLineFragmentOrigin).size ?? .zero
+      let titleHeight = min(2 * ceil(Self.heading.ascender - Self.heading.descender), roundUp(size.height))
+      let extra = CGFloat([identifierLabel, parentLabel, badges].compactMap { $0 }.count) * 19
+      titleFrame = CGRect(x: rtl ? 11 : titleX, y: identifierLabel == nil ? 11 : 30,
+        width: titleWidth, height: titleHeight)
+      frames.append(trash ? .zero : CGRect(x: 11, y: 11, width: check, height: check))
+      frames.append(CGRect(x: titleX, y: 11, width: titleWidth, height: titleHeight + extra))
+      var bottom = 11 + max(trash ? 0 : check, titleHeight + extra)
+      var x: CGFloat = 11
+      var y = bottom + 8
+      for b in buttons.dropFirst(2) {
+        if x > 11 && x + b.desiredWidth > width - 11 { x = 11; y += 29 }
+        frames.append(CGRect(x: x, y: y, width: b.desiredWidth, height: 24))
+        x += b.desiredWidth + 4
+        bottom = y + 24
+      }
+      if hasDate { bottom += 8 + 13 }
+      // TaskInlineProperties occupies an empty flow when every property
+      // is off, retaining the stack spacing before the creation date.
+      if !trash && buttons.count == 2 { bottom += 8 }
+      if rtl {
+        for i in frames.indices { frames[i].origin.x = width - frames[i].maxX }
+      }
+      let result = CGSize(width: width, height: bottom + 11)
+      measured = result
+      return result
+    }
+
+    override func layout() {
+      super.layout()
+      guard buttons.count >= 2 else { return }
+      _ = measure(bounds.width)
+      if let caption {
+        let size = caption.labelSize
+        caption.frame = CGRect(x: 11, y: bounds.height - 11 - roundUp(size.height),
+          width: min(max(0, bounds.width - 22), roundUp(size.width)), height: roundUp(size.height))
+        if rtl { caption.frame.origin.x = bounds.width - 11 - caption.frame.width }
+        caption.setAccessibilityFrameInParentSpace(CGRect(x: caption.frame.minX, y: 11,
+          width: caption.frame.width, height: caption.frame.height))
+      }
+      for (i, button) in buttons.enumerated() {
+        button.frame = frames[i]
+        // Accessibility always uses a bottom-left origin, including
+        // when the backing view draws top to bottom.
+        let rect = frames[i]
+        button.setAccessibilityFrameInParentSpace(CGRect(x: rect.minX, y: bounds.height - rect.maxY,
+          width: rect.width, height: rect.height))
+      }
+    }
+  }
+}
+#endif

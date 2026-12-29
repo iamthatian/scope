@@ -27,7 +27,7 @@ struct WatchTask: Identifiable, Codable {
   func send(_ action: String = "list", row: WatchTask? = nil) {
     guard !busy else { return }
     guard WCSession.default.activationState == .activated, WCSession.default.isReachable else {
-      error = "Open Haru Tasks on iPhone."
+      error = String(localized: "Open Haru Tasks on iPhone.")
       rows = []
       return
     }
@@ -54,7 +54,7 @@ struct WatchTask: Identifiable, Codable {
         Task { @MainActor in
           self.busy = false
           self.rows = []
-          self.error = "Connection lost. Refresh before retrying."
+          self.error = String(localized: "Connection lost. Refresh before retrying.")
         }
       })
   }

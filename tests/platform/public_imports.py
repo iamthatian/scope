@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -50,6 +51,21 @@ def run(app, path, missing=None):
         return rows
 
 
+def check_archive(app, folder, rows):
+    archive = work / (folder.name + ".zip")
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
+        for path in folder.rglob("*"):
+            if path.is_file():
+                output.write(path, path.relative_to(folder))
+    def projected(items):
+        return Counter(json.dumps({k: v for k, v in row.items() if k != "id"}, sort_keys=True)
+                       for row in items)
+    actual = projected(run(app, archive))
+    expected = projected(rows)
+    assert actual == expected, (archive.name, actual - expected, expected - actual)
+    print("PASS ZIP matches folder after reopen", folder.name)
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -75,6 +91,7 @@ run("Notes", vault, "goodreads.gif")
 (vault / "Books/Book templater - reqs.md").unlink()
 for folder in [vault, inputs / "apple-converted"]:
     rows = run("Notes", folder)
+    check_archive("Notes", folder, rows)
     expected = {str(f.relative_to(folder).with_suffix("")): f.read_text().strip()
                 for f in folder.rglob("*.md")}
     actual = {str(Path(r["folder"]) / r["title"]): r["body"].strip() for r in rows}
@@ -101,6 +118,7 @@ for folder in [inputs / "dayone", inputs / "dayone-dev"]:
         files = sorted(assets[x["md5"]] for k in ("photos", "videos", "audios") for x in entry.get(k, []))
         return round(timestamp, 3), entry.get("starred", False), tuple(files)
     rows = run("Journal", folder)
+    check_archive("Journal", folder, rows)
     assert Counter((round(r["timestamp"], 3), r["starred"], tuple(sorted(r["files"])))
                    for r in rows) == Counter(map(check_entry, entries)), folder.name
     print("PASS", folder.name, len(rows), "dates, favorites and", sum(len(r["files"]) for r in rows), "assets")
@@ -168,3 +186,14 @@ image = (inputs / "help/en/Attachments/android-tiles.png").read_bytes()
 row, = run("Notes", apple)
 assert row["files"] == [digest(image), digest(b"test file")]
 print("PASS Apple Notes synthetic folder with image and text attachment")
+
+check_archive("Notes", apple, [row])
+
+notion = inputs / "notion"
+media = notion / "Trip photos"
+media.mkdir(parents=True)
+(media / "하루.png").write_bytes(image)
+(notion / "Trip.md").write_text("# Trip\n![Photo](Trip%20photos/하루.png)")
+rows = run("Notes", notion)
+assert len(rows) == 1 and rows[0]["files"] == [digest(image)]
+check_archive("Notes", notion, rows)

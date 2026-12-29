@@ -1,22 +1,44 @@
+import Combine
+import Observation
 import SwiftUI
+import UserNotifications
 
 enum Scope: String, CaseIterable {
+  case habits = "Habits"
+  case habitHistory = "Habit history"
+  case sessionHistory = "Session history"
   case all = "All"
   case inbox = "Inbox"
   case today = "Today"
   case upcoming = "Upcoming"
-  case anytime = "Anytime"
-  case waiting = "Waiting"
-  case someday = "Someday"
   case canceled = "Canceled"
   case done = "Done"
   case trash = "Trash"
+
+  var label: String {
+    switch self {
+    case .habits, .habitHistory: String(localized: "Habits")
+    case .sessionHistory: String(localized: "Sessions")
+    case .all: String(localized: "All tasks")
+    case .inbox: String(localized: "Inbox")
+    case .today: String(localized: "Today")
+    case .upcoming: String(localized: "Upcoming")
+    case .canceled: String(localized: "Canceled")
+    case .done: String(localized: "Completed")
+    case .trash: String(localized: "Trash")
+    }
+  }
 }
 @MainActor final class TaskList: Library<Todo> {
+  #if os(macOS)
+    weak var desktop: TaskWindowContent?
+    var taskWindow: TaskWindowContent? { desktop ?? (sourceLibrary as? TaskList)?.desktop }
+  #endif
   let githubWatcher = GitHubWatcher()
   @Published var scope = Scope.all { didSet { recordsChanged() } }
   @Published var group = "" { didSet { recordsChanged() } }
   @Published var repeatProject: CollectionRecord?
+  @Published var overviewScrollTarget: String?
   var currentProject: CollectionRecord? {
     catalog.records.first { $0.kind == .project && $0.id == group }
   }
@@ -26,23 +48,17 @@ enum Scope: String, CaseIterable {
       return
     }
     do {
-      var request = try Storage.Request(.tasks, "project")
-      request.projectID = group.id
-      request.revision = group.revision
-      request.now = Date()
-      request.command = copy ? "duplicate" : "advance"
-      if copy {
-        request.name = group.name + " copy"
-        request.destination = "group:" + UUID().uuidString
-        request.copies = Dictionary(
-          uniqueKeysWithValues: items.filter { $0.collectionID == group.id }.map {
-            ($0.id.uuidString, UUID().uuidString)
-          })
-      }
+      let destination = copy ? "group:" + UUID().uuidString : nil
+      let copies = copy ? Dictionary(uniqueKeysWithValues: items.filter { $0.collectionID == group.id }.map {
+        ($0.id.uuidString, UUID().uuidString)
+      }) : nil
+      let request = try Storage.Request(.tasks, .project(projectId: group.id, revision: Int64(group.revision),
+        command: copy ? "duplicate" : "advance", name: copy ? group.name + " copy" : nil,
+        destination: destination, copies: copies), now: Date())
       _ = try Storage.perform(request, as: Todo.self)
       notify_post(Kind.tasks.scheme + ".changed")
       reload()
-      browse(group: request.destination ?? group.id)
+      browse(group: destination ?? group.id)
     } catch { self.error = error.localizedDescription }
   }
   var templates: [CollectionRecord] {
@@ -57,11 +73,8 @@ enum Scope: String, CaseIterable {
     do {
       let oldIDs = Set(items.map(\.id))
       let oldGroups = Set(groups)
-      var req = try Storage.Request(.tasks, "project")
-      req.projectID = id
-      req.revision = revision
-      req.now = Date()
-      req.command = saving ? "saveTemplate" : "instantiate"
+      let req = try Storage.Request(.tasks, .project(projectId: id, revision: Int64(revision),
+        command: saving ? "saveTemplate" : "instantiate", name: nil, destination: nil, copies: nil), now: Date())
       _ = try Storage.perform(req, as: Todo.self)
       notify_post(Kind.tasks.scheme + ".changed")
       reload()
@@ -78,42 +91,628 @@ enum Scope: String, CaseIterable {
       return false
     }
   }
-  @Published var folded = Set<UUID>()
-  @Published var highlighted: UUID?
+  var widgetToken: Int32 = -1
+  var widgetSync: Task<Void, Never>?
+  var activityToken: Int32 = -1
+  deinit {
+    if widgetToken >= 0 { notify_cancel(widgetToken) }
+    if activityToken >= 0 { notify_cancel(activityToken) }
+  }
+  @Published var selectedHabitID: String?
+  @Published var habitPropertiesPresented = false
+  @Published var addingHabitStep: String?
+  var selectedHabit: CollectionRecord? {
+    guard let id = selectedHabitID, selected == nil else { return nil }
+    return catalog.records.first { $0.id == id && $0.kind == .habit && $0.trashed != true }
+  }
+  func openHabit(_ record: CollectionRecord) {
+    checkpoint()
+    endSelection()
+    highlighted = nil
+    selected = nil
+    selectedHabitID = record.id
+  }
+  @Published var folded = Set<UUID>() { didSet { invalidateRows() } }
+  // Section disclosure changes only the rows shown in the list. Publishing
+  // through TaskList would refresh every row, the toolbar and both sidebars.
+  @Observable fileprivate final class SectionDisclosure {
+    var folded = Set<String>()
+  }
+  private let disclosure = SectionDisclosure()
+  var foldedSections: Set<String> {
+    get { disclosure.folded }
+    set { disclosure.folded = newValue }
+  }
+  private var completionOffsets: [UUID: Int] = [:]
+  @Published var recentlyCompleted = Set<UUID>() {
+    didSet {
+      if recentlyCompleted.isEmpty { completionOffsets.removeAll() }
+      invalidateRows()
+    }
+  }
+  #if os(macOS)
+    // A click begins editing in an already mounted cell. Keep the keyboard
+    // target readable by commands without republishing the entire workspace.
+    // Programmatic changes (including keyboard reveal) still notify observers.
+    private var focusRow: UUID?
+    private var renameRow: UUID?
+    var highlighted: UUID? {
+      get { focusRow }
+      set {
+        guard focusRow != newValue else { return }
+        objectWillChange.send()
+        focusRow = newValue
+      }
+    }
+    var editingRowID: UUID? {
+      get { renameRow }
+      set {
+        guard renameRow != newValue else { return }
+        objectWillChange.send()
+        renameRow = newValue
+      }
+    }
+    func beginCellRename(_ id: UUID) {
+      if let old = focusRow, old != id { objectWillChange.send() }
+      focusRow = id
+      renameRow = id
+    }
+  #else
+    @Published var highlighted: UUID?
+    @Published var editingRowID: UUID?
+  #endif
+  @Published var pendingChord: String?
   @Published var panel: TaskPanel?
-  @Published var overview: CollectionRecord?
-  var workflows: [String: [Stage]] {
-    var result = ["": Stage.standard]
-    for project in catalog.groups(.project) { result[project.id] = project.planning?.stages }
+  @Published var connection: TaskPanel?
+  private let completionToastID = UUID()
+  private let trashSubtasksToastID = UUID()
+  private let reopenParentToastID = UUID()
+
+  func dismissCompletionToast() -> Bool {
+    guard feedback.visibleToasts.contains(where: { $0.id == completionToastID }) else { return false }
+    feedback.dismissToast(id: completionToastID)
+    return true
+  }
+
+  private func unfinishedSubtasks(of rows: [Todo]) -> Set<UUID> {
+    let roots = Set(rows.filter { $0.completed == nil }.map { $0.id.uuidString })
+    guard !roots.isEmpty else { return [] }
+    let children = Dictionary(grouping: items.filter {
+      !$0.trashed && $0.canceled == nil && $0.parentID != nil
+    }, by: { $0.parentID ?? "" })
+    var pending = Array(roots)
+    var seen = roots
+    var unfinished = Set<UUID>()
+    while let parent = pending.popLast() {
+      for child in children[parent] ?? [] where seen.insert(child.id.uuidString).inserted {
+        if child.completed == nil { unfinished.insert(child.id) }
+        pending.append(child.id.uuidString)
+      }
+    }
+    return unfinished
+  }
+
+  func confirmCompletion(_ rows: [Todo], resolve: @escaping ([Todo], Bool) -> Void) -> Bool {
+    let unfinished = unfinishedSubtasks(of: rows)
+    guard !unfinished.isEmpty else { return false }
+    let title = rows.count == 1
+      ? String(localized: "Complete “\(rows[0].name)”?")
+      : String(localized: "Complete \(rows.count) tasks?")
+    let detail = unfinished.count == 1
+      ? String(localized: "1 subtask is unfinished.")
+      : String(localized: "\(unfinished.count) subtasks are unfinished.")
+
+    // The window stays interactive while the choice is pending.
+    let choose: @MainActor (Bool) -> Void = { [weak self] all in
+      guard let self else { return }
+      let byID = self.tasksByID
+      let current = rows.compactMap { byID[$0.id] }
+      guard current.count == rows.count, zip(current, rows).allSatisfy({
+        !$0.trashed && $0.completed == $1.completed && $0.canceled == $1.canceled
+      }) else { return }
+      if all && self.unfinishedSubtasks(of: current) != unfinished,
+        self.confirmCompletion(current, resolve: resolve) { return }
+      resolve(current, all)
+    }
+    feedback.dismissToast(id: completionToastID)
+    feedback.present(FeedbackItem(
+      id: completionToastID, dedupeKey: "tasks.confirmCompletion", presentation: .toast,
+      severity: .neutral, priority: .important, lifetime: .persistent, symbol: "checklist",
+      title: title, detail: detail,
+      action: FeedbackAction(title: String(localized: "Complete all")) { choose(true) },
+      secondaryAction: FeedbackAction(title: String(localized: "Complete parent only")) { choose(false) }
+    ))
+    return true
+  }
+
+  private func activeDescendants(of rows: [Todo]) -> [Todo] {
+    let roots = Set(rows.filter { !$0.trashed }.map { $0.id.uuidString })
+    guard !roots.isEmpty else { return [] }
+    let children = Dictionary(
+      grouping: items.filter { !$0.trashed && $0.parentID != nil },
+      by: { $0.parentID ?? "" }
+    )
+    var pending = Array(roots)
+    var seen = roots
+    var result: [Todo] = []
+    while let parent = pending.popLast() {
+      for child in children[parent] ?? [] where seen.insert(child.id.uuidString).inserted {
+        result.append(child)
+        pending.append(child.id.uuidString)
+      }
+    }
     return result
   }
-  func deadlineEnds(_ dayEnd: Date) -> [String: Date] {
+
+  private func confirmTrashWithSubtasks(
+    _ rows: [Todo], resolve: @escaping ([Todo], Bool) -> Void
+  ) -> Bool {
+    let descendants = activeDescendants(of: rows)
+    guard !descendants.isEmpty else { return false }
+    let title = rows.count == 1
+      ? String(localized: "Delete “\(rows[0].name)”?")
+      : String(localized: "Delete \(rows.count) tasks?")
+    let detail = descendants.count == 1
+      ? String(localized: "1 subtask belongs to this task.")
+      : String(localized: "\(descendants.count) subtasks belong to this task.")
+
+    let choose: @MainActor (Bool) -> Void = { [weak self] deleteAll in
+      guard let self else { return }
+      let byID = self.tasksByID
+      let current = rows.compactMap { byID[$0.id] }.filter { !$0.trashed }
+      guard !current.isEmpty else { return }
+      resolve(current, deleteAll)
+    }
+
+    feedback.dismissToast(id: trashSubtasksToastID)
+    feedback.present(FeedbackItem(
+      id: trashSubtasksToastID, dedupeKey: "tasks.confirmTrashSubtasks", presentation: .toast,
+      severity: .neutral, priority: .important, lifetime: .persistent, symbol: "trash",
+      title: title, detail: detail,
+      action: FeedbackAction(title: String(localized: "Delete all")) { choose(true) },
+      secondaryAction: FeedbackAction(title: String(localized: "Detach subtasks")) { choose(false) }
+    ))
+    return true
+  }
+  @Published var overview: CollectionRecord?
+  // Schedule validation and installation use the same ordered catalog.
+  // Task-only generations must not repeat localized project sorting.
+  private var projectCache: (revision: UUID, locale: Locale, projects: [CollectionRecord])?
+  private var scheduleProjects: [CollectionRecord] {
+    let locale = Locale.current
+    if let projectCache, projectCache.revision == catalogRevision, projectCache.locale == locale {
+      return projectCache.projects
+    }
+    let projects = catalog.groups(.project)
+    projectCache = (catalogRevision, locale, projects)
+    return projects
+  }
+
+  var workflows: [String: [Stage]] { workflows(in: scheduleProjects) }
+  private func workflows(in projects: [CollectionRecord]) -> [String: [Stage]] {
+    var result = ["": Stage.standard]
+    for project in projects { result[project.id] = project.planning?.stages }
+    return result
+  }
+  func deadlineEnds(_ dayEnd: Date) -> [String: Date] { deadlineEnds(dayEnd, in: scheduleProjects) }
+  private func deadlineEnds(_ dayEnd: Date, in projects: [CollectionRecord]) -> [String: Date] {
     guard scope == .today else { return [:] }
     var result = [String: Date]()
-    for project in catalog.groups(.project) {
+    for project in projects {
       if let days = project.planning?.deadlineLead, (1...7).contains(days) {
         result[project.id] = Calendar.current.date(byAdding: .day, value: days, to: dayEnd)
       }
     }
     return result
   }
+  private var propertyRecords: (revision: UUID, records: [String: CollectionRecord])?
+  func propertyRecord(_ id: String?) -> CollectionRecord? {
+    guard let id else { return nil }
+    if propertyRecords?.revision != libraryRevision {
+      propertyRecords = (libraryRevision, Dictionary(uniqueKeysWithValues: catalog.records.map { ($0.id, $0) }))
+    }
+    return propertyRecords?.records[id]
+  }
   func project(_ row: Todo) -> ProjectPlan? {
-    catalog.records.first { $0.id == row.collectionID }?.planning
+    propertyRecord(row.collectionID)?.planning
   }
   func stage(_ row: Todo) -> Stage {
     let key = plan.stages?[row.id.uuidString] ?? "ready"
     return (project(row)?.stages ?? Stage.standard).first { $0.id == key }
+      ?? Stage.standard.first { $0.id == key }
       ?? Stage(id: key, name: key, category: "started")
   }
+  func availableStages(for row: Todo) -> [Stage] {
+    project(row)?.stages ?? Stage.standard
+  }
+  func availableStages(for rows: [Todo]) -> [Stage] {
+    let projectIDs = Set(rows.compactMap(\.collectionID))
+    if projectIDs.count == 1, let id = projectIDs.first,
+      let stages = catalog.records.first(where: { $0.id == id })?.planning?.stages
+    {
+      return stages
+    }
+    return currentProject?.planning?.stages ?? Stage.standard
+  }
+  func stageColor(_ stage: Stage) -> Color {
+    HaruColors.namedColor(stage.color) ?? Kind.tasks.tint
+  }
   func jump(_ row: Todo) {
-    folded.removeAll()
-    receive(URL(string: "haru-tasks://task/" + row.id.uuidString)!)
+    receive(Kind.tasks.entityURL(row.id, canonical: true))
 
   }
+  @Published private(set) var selectedViewID: String?
+  private struct WorkingView {
+    let id: String?
+    let criteria: SearchFilter
+    let display: ListPresentation?
+  }
+  private var workingViews: [String: WorkingView] = [:]
+
+  var hasActiveFilter: Bool {
+    filter.hasCriteria
+  }
+
+  /// Applies a saved filter in place within the current destination, intersecting
+  /// Q_effective = Q_destination ∧ Q_filter without changing destination or layout.
+  func applySavedFilter(_ criteria: SearchFilter) {
+    var next = normalizedCriteria(criteria)
+    next.sort = filter.sort
+    next.grouping = filter.grouping
+    filter = next
+  }
+
   func applyView(_ criteria: SearchFilter) {
-    browse(group: criteria.collection ?? "")
-    filter = criteria
-    if criteria.layout == "Board" { review = .board }
+    applySavedFilter(criteria)
+  }
+
+  /// Clears active filter predicates while preserving Display sort and grouping.
+  func clearFilterCriteria() {
+    if namedView != nil {
+      browse(.all, criteria: SearchFilter())
+      return
+    }
+    var next = SearchFilter()
+    next.sort = filter.sort
+    next.grouping = filter.grouping
+    filter = next
+  }
+
+  var canUseViews: Bool {
+    namedView == nil && !isHistory && scope != .habits && scope != .trash && paneLayout != .projects && attentionDrilldown == nil
+  }
+
+  var viewDestination: String { group.isEmpty ? scope.label : catalog.label(group) }
+
+  func destinationKey(_ record: CollectionRecord) -> String {
+    record.viewScope ?? "scope." + Scope.all.rawValue
+  }
+
+  func destinationTitle(_ record: CollectionRecord) -> String? {
+    let key = destinationKey(record)
+    if key.hasPrefix("list.") {
+      let id = String(key.dropFirst(5))
+      guard catalog.groups(.project).contains(where: { $0.id == id }) else { return nil }
+      return catalog.label(id)
+    }
+    return Scope.allCases.first { "scope." + $0.rawValue == key }?.label
+  }
+
+  var savedViews: [CollectionRecord] {
+    guard canUseViews else { return [] }
+    return catalog.groups(.search).filter { destinationKey($0) == viewKey && $0.filter != nil }
+      .sorted { ($0.viewPosition ?? 0) < ($1.viewPosition ?? 0) }
+  }
+
+  var selectedView: CollectionRecord? {
+    guard let selectedViewID else { return nil }
+    return savedViews.first { $0.id == selectedViewID }
+  }
+
+  private func display(for record: CollectionRecord) -> ListPresentation {
+    var value = record.viewPresentation ?? ListPresentation(
+      sort: record.filter?.sort, grouping: record.filter?.grouping,
+      layout: record.filter?.layout ?? TaskLayout.list.rawValue)
+    if !supported(TaskLayout(rawValue: value.layout) ?? .projects) {
+      value.layout = TaskLayout.list.rawValue
+    }
+    return value
+  }
+
+  var viewModified: Bool {
+    guard let selectedView, let saved = selectedView.filter else { return false }
+    return !filter.semanticallyMatchesCriteria(normalizedCriteria(saved))
+      || presentation != display(for: selectedView)
+  }
+
+  var canSaveView: Bool {
+    canUseViews && (selectedViewID == nil ? hasActiveFilter || presentation != ListPresentation() : viewModified)
+  }
+
+  func openSavedView(_ record: CollectionRecord) {
+    let key = destinationKey(record)
+    guard destinationTitle(record) != nil else { return }
+    if key != viewKey || !canUseViews {
+      if key.hasPrefix("list.") { browse(group: String(key.dropFirst(5))) }
+      else if let scope = Scope.allCases.first(where: { "scope." + $0.rawValue == key }) { browse(scope) }
+    }
+    selectView(record)
+  }
+
+  func selectView(_ record: CollectionRecord?) {
+    if let record, destinationKey(record) != viewKey { return }
+    checkpoint()
+    selectedViewID = record?.id
+    recentlyCompleted.removeAll()
+    restoreDestination {
+      filter = record?.filter.map(normalizedCriteria) ?? SearchFilter()
+      restorePresentation(record.map(display))
+    }
+  }
+
+  @discardableResult func saveView(named rawName: String, updating: CollectionRecord? = nil) -> Bool {
+    let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard canUseViews, !name.isEmpty else { return false }
+    var record = updating ?? CollectionRecord(kind: .search, name: name)
+    record.viewScope = viewKey
+    record.viewPresentation = presentation
+    record.filter = normalizedCriteria(filter)
+    if updating == nil { record.viewPosition = (savedViews.last?.viewPosition ?? 0) + 1 }
+    guard saveGroup(record) else { return false }
+    selectedViewID = record.id
+    return true
+  }
+
+  func duplicateView(_ record: CollectionRecord) {
+    let copy = CollectionRecord(kind: .search, filter: record.filter, viewScope: viewKey,
+      viewPresentation: display(for: record), viewPosition: (savedViews.last?.viewPosition ?? 0) + 1,
+      name: record.name + " copy")
+    saveGroup(copy)
+  }
+
+  func moveView(_ id: String, to target: String) -> Bool {
+    var rows = savedViews
+    guard let from = rows.firstIndex(where: { $0.id == id }),
+      let to = rows.firstIndex(where: { $0.id == target }), from != to else { return false }
+    let moved = rows.remove(at: from)
+    rows.insert(moved, at: to)
+    let lower: Double? = to > 0 ? rows[to - 1].viewPosition ?? 0 : nil
+    let upper: Double? = to + 1 < rows.count ? rows[to + 1].viewPosition ?? 0 : nil
+    var next = moved
+    let rank: Double
+    switch (lower, upper) {
+    case let (a?, b?): rank = (a + b) / 2
+    case let (a?, nil): rank = a + 1
+    case let (nil, b?): rank = b - 1
+    case (nil, nil): return false
+    }
+    if rank != lower && rank != upper {
+      next.viewPosition = rank
+      return saveGroup(next)
+    }
+    // Equal ranks can occur when merging devices or ordering legacy searches.
+    for (index, var row) in rows.enumerated() {
+      row.viewPosition = Double(index)
+      if !saveGroup(row) { return false }
+    }
+    return true
+  }
+
+  @discardableResult func renameView(_ record: CollectionRecord, to rawName: String) -> Bool {
+    let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    var updated = record
+    updated.name = trimmed
+    return saveGroup(updated)
+  }
+
+  @discardableResult func deleteView(_ record: CollectionRecord) -> Bool {
+    var removed = record
+    removed.removed = true
+    guard saveGroup(removed) else { return false }
+    if selectedViewID == record.id { selectView(nil) }
+    return true
+  }
+
+  private func normalizedCriteria(_ source: SearchFilter) -> SearchFilter {
+    var result = source.criteriaOnly
+    guard let rule = result.rule else { return result }
+    let terms = rule.op == "all" && !rule.exclude ? rule.children ?? [rule] : [rule]
+    var unique: [TaskRule] = []
+    for term in terms {
+      if term.children == nil && term.op == "is" && !term.exclude {
+        if term.field == "tag" && result.tag == term.value { continue }
+        if term.field == "collectionID" && result.collection == term.value { continue }
+      }
+      if !unique.contains(where: { $0.semanticallyEquals(term) }) { unique.append(term) }
+    }
+    if unique.count != terms.count {
+      result.rule = unique.count > 1 ? TaskRule(op: "all", children: unique) : unique.first
+    }
+    return result
+  }
+
+  var activeRuleConditions: [TaskRule] {
+    guard let rule = filter.rule else { return [] }
+    if let children = rule.children, rule.op == "all", !rule.exclude {
+      return children
+    }
+    return [rule]
+  }
+
+  struct FilterCondition: Identifiable {
+    let id: String
+    let label: String
+    var values: [TaskRule] = []
+  }
+
+  // Preserve arbitrary advanced expressions as a unit. Only homogeneous OR groups
+  // can be edited as multiple selections without changing their meaning.
+  var filterConditions: [FilterCondition] {
+    var result: [FilterCondition] = []
+    func add(_ id: String, _ label: String, values: [TaskRule] = []) {
+      result.append(FilterCondition(id: id, label: label, values: values))
+    }
+    if !filter.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      add("text", "“\(filter.text)”")
+    }
+    if filter.titleOnly { add("titleOnly", "Title only") }
+    if filter.descendants == true { add("descendants", "Include descendants") }
+    if filter.starred { add("starred", "Pinned") }
+    if filter.filesOnly { add("filesOnly", "With attachments") }
+    if let start = filter.start { add("start", "From \(start.formatted(date: .abbreviated, time: .omitted))") }
+    if let end = filter.end { add("end", "Before \(end.formatted(date: .abbreviated, time: .omitted))") }
+    for rule in contextualRules {
+      let values = rule.children ?? [rule]
+      if let first = values.first, rule.children == nil || (rule.op == "any" && !rule.exclude),
+        values.allSatisfy({ $0.children == nil && $0.field == first.field }),
+        !result.contains(where: { $0.id == first.field })
+      {
+        add(first.field, ruleConditionLabel(rule), values: values)
+      } else {
+        add(rule.id.uuidString, ruleConditionLabel(rule))
+      }
+    }
+    return result
+  }
+
+  private var contextualRules: [TaskRule] {
+    var rules = activeRuleConditions
+    for (field, value) in [("tag", filter.tag), ("collectionID", filter.collection)] {
+      guard let value else { continue }
+      let leaf = TaskRule(field: field, value: value)
+      if !rules.contains(where: { $0.semanticallyEquals(leaf) }) { rules.append(leaf) }
+    }
+    return rules
+  }
+
+  func selectedValues(_ field: String) -> [TaskRule] {
+    filterConditions.first { $0.id == field }?.values ?? []
+  }
+
+  func toggleFilterValue(_ value: TaskRule) {
+    var values = selectedValues(value.field)
+    if let index = values.firstIndex(where: { $0.semanticallyEquals(value) }) {
+      values.remove(at: index)
+    } else {
+      values.append(value)
+    }
+    replaceCondition(value.field, with: values)
+  }
+
+  func replaceCondition(_ key: String, with values: [TaskRule] = []) {
+    var next = filter
+    switch key {
+    case "text": next.text = ""
+    case "titleOnly": next.titleOnly = false
+    case "descendants": next.descendants = nil
+    case "starred": next.starred.toggle()
+    case "filesOnly": next.filesOnly.toggle()
+    case "start": next.start = nil
+    case "end": next.end = nil
+    default:
+      var rules = activeRuleConditions
+      if let index = rules.firstIndex(where: { rule in
+        if rule.id.uuidString == key { return true }
+        guard let children = rule.children else { return rule.field == key }
+        return rule.op == "any" && !rule.exclude && children.allSatisfy { $0.children == nil && $0.field == key }
+      }) { rules.remove(at: index) }
+      let single = values.count == 1 && values[0].op == "is" && !values[0].exclude
+      if key == "tag" { next.tag = single ? values[0].value : nil }
+      if key == "collectionID" { next.collection = single ? values[0].value : nil }
+      if values.count > 1 {
+        rules.append(TaskRule(op: "any", children: values))
+      } else if let value = values.first, !(single && (key == "tag" || key == "collectionID")) {
+        rules.append(value)
+      }
+      next.rule = rules.count > 1 ? TaskRule(op: "all", children: rules) : rules.first
+    }
+    filter = next
+  }
+
+  func ruleConditionLabel(_ rule: TaskRule) -> String {
+    if let children = rule.children {
+      let sep = rule.op == "any" ? " or " : " · "
+      let inner = children.map(ruleConditionLabel).joined(separator: sep)
+      return rule.exclude ? "Not (\(inner))" : inner
+    }
+    let prefix = rule.exclude ? "Not " : ""
+    switch rule.field {
+    case "status":
+      let allStages = Stage.standard + catalog.groups(.project).flatMap { $0.planning?.stages ?? [] }
+      let stageName = allStages.first(where: { $0.id == rule.value })?.name ?? rule.value.capitalized
+      return "\(prefix)Status: \(stageName)"
+    case "priority":
+      if rule.op == "empty" { return "\(prefix)Priority: None" }
+      let name = rule.value == "3" ? "High" : rule.value == "2" ? "Medium" : rule.value == "1" ? "Low" : rule.value
+      let opPrefix = rule.op == "min" ? "≥ " : rule.op == "max" ? "≤ " : ""
+      return "\(prefix)Priority: \(opPrefix)\(name)"
+    case "date":
+      if rule.op == "empty" { return "\(prefix)Due: None" }
+      if rule.op == "before" && rule.value == "0" { return "\(prefix)Due: Overdue" }
+      if rule.op == "is" && rule.value == "0" { return "\(prefix)Due: Today" }
+      if rule.op == "through" && rule.value == "6" { return "\(prefix)Due: This week" }
+      return "\(prefix)Due: \(rule.op) \(rule.value)d"
+    case "planned":
+      if rule.op == "empty" { return "\(prefix)Planned: Unscheduled" }
+      if rule.op == "is" && rule.value == "0" { return "\(prefix)Planned: Today" }
+      if rule.op == "is" && rule.value == "1" { return "\(prefix)Planned: Tomorrow" }
+      if rule.op == "through" && rule.value == "6" { return "\(prefix)Planned: This week" }
+      return "\(prefix)Planned: \(rule.op) \(rule.value)d"
+    case "recurring":
+      return rule.exclude ? "Non-recurring" : "Recurring"
+    case "blocked":
+      return rule.exclude ? "Not blocked" : "Blocked"
+    case "blocking":
+      return rule.exclude ? "Not blocking others" : "Blocking others"
+    case "waiting":
+      return rule.exclude ? "Not waiting" : "Waiting"
+    case "available":
+      return rule.exclude ? "Unavailable" : "Available"
+    case "parent":
+      return rule.exclude ? "No subtasks" : "Has subtasks"
+    case "subtask":
+      return rule.exclude ? "Top-level tasks" : "Subtasks"
+    case "tag":
+      return "\(prefix)Label: \(catalog.label(rule.value))"
+    case "collectionID":
+      return "\(prefix)List: \(catalog.label(rule.value))"
+    case "duration":
+      if rule.op == "empty" { return "\(prefix)Duration: Unset" }
+      let opStr = rule.op == "min" ? "≥ " : rule.op == "max" ? "≤ " : ""
+      return "\(prefix)Duration: \(opStr)\(rule.value)m"
+    case "effort":
+      if rule.op == "empty" { return "\(prefix)Effort: Unset" }
+      let opStr = rule.op == "min" ? "≥ " : rule.op == "max" ? "≤ " : ""
+      return "\(prefix)Effort: \(opStr)\(rule.value)pt"
+    default:
+      return "\(prefix)\(rule.field.capitalized)"
+    }
+  }
+
+  func filterSummary(_ criteria: SearchFilter?) -> String {
+    guard let criteria else { return "" }
+    var parts: [String] = []
+    let trimmedText = criteria.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmedText.isEmpty { parts.append("“\(trimmedText)”") }
+    if let listID = criteria.collection { parts.append("List: \(catalog.label(listID))") }
+    if let tagID = criteria.tag { parts.append("Label: \(catalog.label(tagID))") }
+    if criteria.starred { parts.append("Pinned") }
+    if criteria.filesOnly { parts.append("With attachments") }
+    if let start = criteria.start {
+      parts.append("From \(start.formatted(date: .abbreviated, time: .omitted))")
+    }
+    if let end = criteria.end {
+      parts.append("Before \(end.formatted(date: .abbreviated, time: .omitted))")
+    }
+    if let rule = criteria.rule {
+      if let children = rule.children, rule.op == "all", !rule.exclude {
+        parts.append(contentsOf: children.map(ruleConditionLabel))
+      } else {
+        parts.append(ruleConditionLabel(rule))
+      }
+    }
+    return parts.joined(separator: " · ")
   }
   func restructure(_ row: Todo, _ command: String, target: Todo? = nil) -> Bool {
     guard !hasDrafts else {
@@ -121,13 +720,7 @@ enum Scope: String, CaseIterable {
       return false
     }
     do {
-      var request = try Storage.Request(.tasks, "restructure")
-      request.id = row.id
-      request.revision = row.revision
-      request.command = command
-      request.destination = target?.id.uuidString
-      request.targetRevision = target?.revision
-      request.now = Date()
+      let request = try Storage.Request(.tasks, .restructure(id: row.id.uuidString, revision: Int64(row.revision), command: command, destination: target?.id.uuidString, targetRevision: target.map { Int64($0.revision) }), now: Date())
       guard let dest = try Storage.perform(request, as: Todo.self).name else { return false }
       notify_post(Kind.tasks.scheme + ".changed")
       reload()
@@ -142,32 +735,739 @@ enum Scope: String, CaseIterable {
       return false
     }
   }
-  @Published var review: ReviewView?
-  @Published var repeatTask: Todo?
-  @Published var captureCaret: Int?
-  @Published var ignoredInput: [Int] = []
-  @Published var capture = "" {
-    didSet {
-      if !capture.hasPrefix(oldValue) { ignoredInput = [] }
-      if capture.isEmpty { captureCaret = nil }
+  enum AttentionDrilldown: String, Identifiable {
+    case overdue = "Overdue tasks"
+    case stalled = "Stalled tasks"
+    case blocked = "Blocked tasks"
+    var id: String { rawValue }
+  }
+  enum ContextualSelection: Equatable {
+    case none
+    case habit(String)
+    case task(UUID)
+    case tasks(Set<UUID>)
+    case project(String)
+  }
+  enum FocusTimerMode: String, CaseIterable, Hashable, Codable {
+    case pomodoro
+    case countdown
+    case stopwatch
+    var title: String {
+      switch self {
+      case .pomodoro: "Pomodoro"
+      case .countdown: "Countdown"
+      case .stopwatch: "Stopwatch"
+      }
     }
   }
-  @Published var upcomingDate: Date?
+  struct StandaloneFocusSession: Codable, Equatable {
+    var habitID: String?
+    var sessionID: UUID?
+    var habitDay: String?
+    var start: Date
+    let mode: FocusTimerMode
+    let minutes: Int?
+    var pausedAt: Date?
+    var phases: [FocusPhase] {
+      (try? FocusPhase.plan(start: start, rounds: mode == .pomodoro ? minutes : nil,
+        countdown: mode == .countdown ? minutes : nil)) ?? []
+    }
+    var endDate: Date? { phases.last?.end }
+  }
+  struct StandaloneFocusRecord: Codable, Equatable, Identifiable {
+    var id = UUID()
+    let start: Date
+    let end: Date
+  }
+
+  private static let standaloneFocusKey = "HaruStandaloneFocusSession"
+  private static let standaloneFocusHistoryKey = "HaruStandaloneFocusHistory"
+
+  typealias ListPresentation = TaskViewPresentation
+  struct ListSummary: Equatable {
+    let listID: String
+    let includeDescendants: Bool
+    let openCount: Int
+    let completedCount: Int
+    var totalCount: Int { openCount + completedCount }
+    var progress: Double? {
+      totalCount > 0 ? Double(completedCount) / Double(totalCount) : nil
+    }
+    let openDuration: Int
+    let estimatedOpenCount: Int
+    let unestimatedOpenCount: Int
+    let openEffort: Int
+    let completedEffort: Int
+    let historicalCompletions: Int
+    let childHealthCounts: [String: Int]
+    let derivedStart: Date?
+    let derivedTarget: Date?
+  }
+
+  private static let listPresentationKey = "HaruListPresentationV1"
+  private static let expandedListsKey = "HaruExpandedListsV1"
+
+  @Published var expandedLists: Set<String> = {
+    guard Storage.benchmarkRoot == nil,
+      let saved = UserDefaults.standard.stringArray(forKey: "HaruExpandedListsV1")
+    else { return [] }
+    return Set(saved)
+  }() {
+    didSet {
+      guard Storage.benchmarkRoot == nil else { return }
+      UserDefaults.standard.set(Array(expandedLists), forKey: Self.expandedListsKey)
+    }
+  }
+
+  @Published var listSettingsTarget: CollectionRecord?
+  var supportsTimeline: Bool { !group.isEmpty || scope == .all || scope == .upcoming }
+  @Published var arrangingTasks = false
+  // A layout choice should update readers of the layout (including the
+  // toolbar and split-pane restoration), not every observed task row.
+  @Observable fileprivate final class Display {
+    var layout = TaskLayout.list
+    // List, Board and Matrix share one pane. Keep the rest of the window
+    // independent of which member of that pane is currently visible.
+    var pane = TaskLayout.list
+    var savedLayout = TaskLayout.list.rawValue
+    var preferences = ListPresentation()
+  }
+  private let displayState = Display()
+  private var displayedLayout: TaskLayout {
+    get { displayState.layout }
+    set {
+      displayState.layout = newValue
+      let pane: TaskLayout = newValue == .board || newValue == .matrix ? .list : newValue
+      if displayState.pane != pane { displayState.pane = pane }
+      #if os(macOS)
+        taskWindow?.refresh(self)
+      #endif
+    }
+  }
+  var paneLayout: TaskLayout { displayState.pane }
+  private var presentation: ListPresentation {
+    get {
+      var value = displayState.preferences
+      value.layout = displayState.savedLayout
+      return value
+    }
+    set {
+      let old = displayState.preferences
+      if old.sort != newValue.sort || old.grouping != newValue.grouping
+        || old.includeSublists != newValue.includeSublists || old.showCompleted != newValue.showCompleted {
+        invalidateRows()
+      }
+      displayState.savedLayout = newValue.layout
+      var options = newValue
+      options.layout = TaskLayout.list.rawValue
+      if options != old {
+        displayState.preferences = options
+        #if os(macOS)
+          taskWindow?.refresh(self)
+        #endif
+      }
+    }
+  }
+  var boardColumns: [String: String] = [:]
+  var timelinePositions: [String: (date: Date, collapsed: Set<String>)] = [:]
+  private var folds: [String: (Set<UUID>, Set<String>)] = [:]
+  var viewKey: String {
+    if paneLayout == .projects { return "portfolio" }
+    if namedView == "calendar" && paneLayout == .calendar { return "calendar" }
+    return namedView ?? (group.isEmpty ? "scope." + scope.rawValue : "list." + group)
+  }
+  private var defaultKey: String { group.isEmpty || namedView != nil ? "default.scope" : "default.project" }
+  @Published private(set) var graphFocus: UUID?
+  @Published var graphSelection = Set<UUID>()
+
+  func showGraph(_ id: UUID?) {
+    checkpoint()
+    selectedHabitID = nil
+    if id == nil && (isHistory || scope == .trash) { browse(.all) }
+    selecting = false
+    selected = nil
+    graphFocus = id
+    graphSelection = Set([id].compactMap { $0 })
+    #if os(iOS)
+      displayedLayout = .graph
+    #else
+      if id == nil { displayedLayout = .graph }
+    #endif
+    arrangingTasks = false
+  }
+
+  func returnToGraphTask() {
+    guard let id = graphFocus, item(id) != nil else { return }
+    checkpoint()
+    graphFocus = nil
+    graphSelection = []
+    highlighted = nil
+    selected = id
+  }
+
+  var layout: TaskLayout {
+    get { displayedLayout }
+    set {
+      guard supported(newValue) else { return }
+      guard displayedLayout != newValue || displayState.savedLayout != newValue.rawValue
+        || graphFocus != nil || arrangingTasks else { return }
+      let timelineChanged = (displayedLayout == .timeline) != (newValue == .timeline)
+      checkpoint()
+      if graphFocus != nil { graphFocus = nil }
+      if !graphSelection.isEmpty { graphSelection = [] }
+      displayedLayout = newValue
+      if newValue != .timeline && arrangingTasks { arrangingTasks = false }
+      update(\.layout, newValue.rawValue, afterUpdate: true)
+      if timelineChanged && timelineCompleted { recordsChanged() }
+    }
+  }
+
+  private func supported(_ value: TaskLayout) -> Bool {
+    !isHistory && scope != .habits && scope != .trash && value != .projects
+      && (value != .overview || currentProject != nil)
+      && (value != .timeline || supportsTimeline)
+  }
+
+  private func update<Value>(_ field: WritableKeyPath<ListPresentation, Value>, _ value: Value, afterUpdate: Bool = false) {
+    presentation[keyPath: field] = value
+    if selectedViewID == nil { views.write(presentation, to: viewKey, afterUpdate: afterUpdate) }
+  }
+
+  func clearDisplayOrder() {
+    setSort(nil)
+    setGrouping(nil)
+  }
+
+  func setSort(_ value: String?) {
+    filter.sort = value
+    update(\.sort, value)
+  }
+
+  func setGrouping(_ value: String?) {
+    filter.grouping = value
+    update(\.grouping, value)
+    recordsChanged()
+  }
+
+  var includeSublists: Bool {
+    get { displayState.preferences.includeSublists }
+    set { update(\.includeSublists, newValue); recordsChanged() }
+  }
+  var isHabitScope: Bool { scope == .habits || scope == .habitHistory }
+  var showHabits: Bool {
+    get { displayState.preferences.showHabits ?? true }
+    set { update(\.showHabits, newValue) }
+  }
+  var habitsCollapsed: Bool {
+    get { displayState.preferences.habitsCollapsed ?? false }
+    set { update(\.habitsCollapsed, newValue) }
+  }
+  var showCompletedInList: Bool {
+    get { displayState.preferences.showCompleted }
+    set { update(\.showCompleted, newValue); recordsChanged() }
+  }
+  /// Configurable nested vs flat subtask presentation for All tasks.
+  var nestSubtasksInList: Bool {
+    get { displayState.preferences.nestSubtasks ?? true }
+    set { update(\.nestSubtasks, newValue); invalidateRows() }
+  }
+  /// Flat views (Today, Upcoming, Search, or All tasks set to Flat) present
+  /// subtasks independently with lightweight parent context rather than as a nested outline.
+  var isFlatSubtaskView: Bool {
+    if !query.isEmpty { return true }
+    if scope == .today || scope == .upcoming { return true }
+    if scope == .all && group.isEmpty && !nestSubtasksInList { return true }
+    return false
+  }
+  /// Temporary parent ID for the inline subtask creation row inside the task list.
+  @Published var inlineSubtaskParentID: UUID?
+  var boardGrouping: String {
+    get { displayState.preferences.boardGrouping ?? "Status" }
+    set { update(\.boardGrouping, newValue) }
+  }
+  var boardLanes: String {
+    get { displayState.preferences.boardLanes ?? "None" }
+    set { update(\.boardLanes, newValue) }
+  }
+  var listProperties: Set<TaskPropertyKey> {
+    get {
+      if let saved = displayState.preferences.listProperties {
+        return Set(saved.compactMap(TaskPropertyKey.init(rawValue:)))
+      }
+      return .defaultList
+    }
+    set { update(\.listProperties, Set(newValue.map(\.rawValue))) }
+  }
+  /// True when list properties have not been explicitly customized by the user,
+  /// allowing compact subtask metadata suppression without overriding deliberate settings.
+  var usesDefaultListProperties: Bool {
+    displayState.preferences.listProperties == nil
+  }
+  var boardProperties: Set<TaskPropertyKey> {
+    get {
+      if let saved = displayState.preferences.boardProperties {
+        return Set(saved.compactMap(TaskPropertyKey.init(rawValue:)))
+      }
+      return displayState.preferences.boardDetails == false ? .compactBoard : .defaultBoard
+    }
+    set { update(\.boardProperties, Set(newValue.map(\.rawValue))) }
+  }
+  var hiddenBoardColumnIDs: Set<String> {
+    get { displayState.preferences.hiddenBoardColumns?[boardGrouping] ?? [] }
+    set {
+      var groups = displayState.preferences.hiddenBoardColumns ?? [:]
+      groups[boardGrouping] = newValue.isEmpty ? nil : newValue
+      update(\.hiddenBoardColumns, groups.isEmpty ? nil : groups)
+    }
+  }
+  var boardHidden: Bool {
+    get { displayState.preferences.boardHidden ?? false }
+    set { update(\.boardHidden, newValue) }
+  }
+  var timelineGroup: String? {
+    get { displayState.preferences.timelineGroup }
+    set { update(\.timelineGroup, newValue) }
+  }
+  var timelineScale: Double? {
+    get { displayState.preferences.timelineScale }
+    set { update(\.timelineScale, newValue) }
+  }
+  var timelineColors: Bool {
+    get { displayState.preferences.timelineColors ?? true }
+    set { update(\.timelineColors, newValue) }
+  }
+  var timelineDeadlines: Bool {
+    get { displayState.preferences.timelineDeadlines ?? true }
+    set { update(\.timelineDeadlines, newValue) }
+  }
+  var timelineWeekends: Bool {
+    get { displayState.preferences.timelineWeekends ?? true }
+    set { update(\.timelineWeekends, newValue) }
+  }
+  var timelineCompleted: Bool {
+    get { displayState.preferences.timelineCompleted ?? false }
+    set { update(\.timelineCompleted, newValue); recordsChanged() }
+  }
+  @Published var focusPresented = false
+  @Published var rightSidebarVisible: Bool = UserDefaults.standard.object(
+    forKey: "TaskRightSidebarVisible") as? Bool ?? false {
+    didSet {
+      UserDefaults.standard.set(rightSidebarVisible, forKey:
+        sourceLibrary == nil ? "TaskRightSidebarVisible" : "TaskSplitInspectorVisible")
+    }
+  }
+
+  func openPortfolio() {
+    browse(.all, named: "portfolio")
+    displayedLayout = .projects
+  }
+
+  func openCalendar() {
+    browse(.all, named: "calendar")
+    displayedLayout = .calendar
+  }
+
+  func displaySearchResults() {
+    graphFocus = nil
+    graphSelection = []
+    displayedLayout = .list
+    arrangingTasks = false
+    if timelineCompleted { recordsChanged() }
+  }
+
+  func useViewAsDefault() { views.write(presentation, to: defaultKey) }
+
+  func resetView() {
+    checkpoint()
+    if let selectedView { selectView(selectedView); return }
+    views.reset(viewKey)
+    restorePresentation()
+  }
+
+  private func restorePresentation(_ working: ListPresentation? = nil) {
+    graphFocus = nil
+    graphSelection = []
+    let inherited: ListPresentation = views.read(defaultKey) ?? ListPresentation()
+    presentation = working ?? views.read(viewKey) ?? inherited
+    let requested = TaskLayout(rawValue: presentation.layout) ?? .list
+    displayedLayout = supported(requested) ? requested : .list
+    arrangingTasks = false
+    var criteria = filter
+    criteria.sort = presentation.sort
+    criteria.grouping = presentation.grouping
+    filter = criteria
+    recordsChanged()
+  }
+
+  private func migrateListViews() {
+    guard Storage.benchmarkRoot == nil, !Kind.isTest,
+      ProcessInfo.processInfo.environment["HARU_TEST_DIR"] == nil,
+      let data = UserDefaults.standard.data(forKey: Self.listPresentationKey),
+      let old = try? JSONDecoder().decode([String: ListPresentation].self, from: data)
+    else { return }
+    for (id, value) in old {
+      let existing: ListPresentation? = views.read("list." + id)
+      if existing == nil { views.write(value, to: "list." + id) }
+    }
+    UserDefaults.standard.removeObject(forKey: Self.listPresentationKey)
+  }
+
+  var currentListHasChildren: Bool {
+    guard !group.isEmpty else { return false }
+    return !catalog.listChildren(of: group).isEmpty
+  }
+
+  var activeListIDs: Set<String> { activeListIDs(in: catalog) }
+  private func activeListIDs(in catalog: Catalog) -> Set<String> {
+    guard !group.isEmpty else { return [] }
+    if !catalog.listChildren(of: group).isEmpty && includeSublists {
+      return catalog.listSubtreeIDs(of: group)
+    }
+    return [group]
+  }
+
+  func toggleListExpanded(_ id: String) {
+    if !expandedLists.insert(id).inserted {
+      expandedLists.remove(id)
+    }
+  }
+
+  func expandAncestors(of id: String) {
+    for ancestor in catalog.listAncestors(of: id) {
+      expandedLists.insert(ancestor.id)
+    }
+  }
+
+  private var summaryRevision: UUID?
+  private var summaries = [String: [Bool: ListSummary]]()
+  func listSummary(for listID: String, includeDescendants: Bool = true) -> ListSummary {
+    if summaryRevision != libraryRevision {
+      summaries.removeAll()
+      summaryRevision = libraryRevision
+    }
+    if let cached = summaries[listID]?[includeDescendants] { return cached }
+    let scopeIDs: Set<String> = includeDescendants
+      ? catalog.listSubtreeIDs(of: listID)
+      : [listID]
+    var openCount = 0
+    var completedCount = 0
+    var openDuration = 0
+    var estimatedOpen = 0
+    var unestimatedOpen = 0
+    var openEffort = 0
+    var completedEffort = 0
+    var historicalCompletions = 0
+    var derivedStart: Date?
+    var derivedTarget: Date?
+    var seen = Set<UUID>()
+
+    for row in items where !row.trashed && row.canceled == nil {
+      guard let cid = row.collectionID, scopeIDs.contains(cid), seen.insert(row.id).inserted else {
+        continue
+      }
+      if let history = row.history {
+        historicalCompletions += history.filter { !$0.skipped }.count
+      }
+      if row.completed != nil {
+        completedCount += 1
+        if let e = row.effort { completedEffort += e }
+      } else {
+        openCount += 1
+        if let d = row.duration {
+          openDuration += d
+          estimatedOpen += 1
+        } else {
+          unestimatedOpen += 1
+        }
+        if let e = row.effort { openEffort += e }
+      }
+      for d in [row.start, row.planned].compactMap({ $0 }) {
+        derivedStart = derivedStart.map { min($0, d) } ?? d
+      }
+      if let due = row.date {
+        derivedTarget = derivedTarget.map { max($0, due) } ?? due
+      }
+    }
+
+    var childHealth = [String: Int]()
+    for g in catalog.groups(.project) where g.id != listID && scopeIDs.contains(g.id) {
+      if let h = g.planning?.health, !h.isEmpty {
+        childHealth[h, default: 0] += 1
+      }
+      if let s = g.planning?.start {
+        derivedStart = derivedStart.map { min($0, s) } ?? s
+      }
+      if let t = g.planning?.target {
+        derivedTarget = derivedTarget.map { max($0, t) } ?? t
+      }
+    }
+
+    let summary = ListSummary(
+      listID: listID,
+      includeDescendants: includeDescendants,
+      openCount: openCount,
+      completedCount: completedCount,
+      openDuration: openDuration,
+      estimatedOpenCount: estimatedOpen,
+      unestimatedOpenCount: unestimatedOpen,
+      openEffort: openEffort,
+      completedEffort: completedEffort,
+      historicalCompletions: historicalCompletions,
+      childHealthCounts: childHealth,
+      derivedStart: derivedStart,
+      derivedTarget: derivedTarget
+    )
+    summaries[listID, default: [:]][includeDescendants] = summary
+    return summary
+  }
+  @Published var standaloneFocus: StandaloneFocusSession? = {
+    guard Storage.benchmarkRoot == nil,
+      let data = UserDefaults.standard.data(forKey: "HaruStandaloneFocusSession")
+    else { return nil }
+    return try? JSONDecoder().decode(StandaloneFocusSession.self, from: data)
+  }() {
+    didSet {
+      guard Storage.benchmarkRoot == nil else { return }
+      scheduleStandaloneEnd()
+      if let standaloneFocus, let data = try? JSONEncoder().encode(standaloneFocus) {
+        UserDefaults.standard.set(data, forKey: Self.standaloneFocusKey)
+      } else {
+        UserDefaults.standard.removeObject(forKey: Self.standaloneFocusKey)
+      }
+    }
+  }
+  @Published var standaloneFocusHistory: [StandaloneFocusRecord] = {
+    guard Storage.benchmarkRoot == nil,
+      let data = UserDefaults.standard.data(forKey: "HaruStandaloneFocusHistory")
+    else { return [] }
+    return (try? JSONDecoder().decode([StandaloneFocusRecord].self, from: data)) ?? []
+  }() {
+    didSet {
+      guard Storage.benchmarkRoot == nil else { return }
+      if let data = try? JSONEncoder().encode(standaloneFocusHistory) {
+        UserDefaults.standard.set(data, forKey: Self.standaloneFocusHistoryKey)
+      }
+    }
+  }
+  @Published var explicitSelectionMode = false
+  @Published var attentionDrilldown: AttentionDrilldown? { didSet { recordsChanged() } }
+
+  var isHistory: Bool {
+    group.isEmpty && (scope == .done || scope == .canceled || scope == .habitHistory || scope == .sessionHistory)
+  }
+
+  /// Single authoritative contextual selection derived from navigation and selection state.
+  /// Opened task takes precedence over any stale list selection or highlight.
+  var contextualSelection: ContextualSelection {
+    if let selectedHabit { return .habit(selectedHabit.id) }
+    if !selecting, let id = selected, item(id) != nil {
+      return .task(id)
+    }
+    if selecting {
+      let valid = Set(selection.filter { item($0) != nil })
+      if valid.count > 1 {
+        return .tasks(valid)
+      }
+      if let only = valid.first {
+        return .task(only)
+      }
+    }
+    if graphFocus != nil || layout == .graph {
+      let ids = graphSelection.filter { item($0) != nil }
+      if ids.count > 1 { return .tasks(ids) }
+      if let id = ids.first { return .task(id) }
+      return .none
+    }
+    if let id = highlighted, item(id) != nil {
+      return .task(id)
+    }
+    if let project = currentProject {
+      return .project(project.id)
+    }
+    return .none
+  }
+
+  /// Task that would be associated with a new focus session if started now.
+  /// Returns nil when no task is selected, multiple tasks are selected, or viewing a project overview.
+  var prospectiveFocusTarget: UUID? {
+    guard case .task(let id) = activePane.contextualSelection,
+      let row = item(id), !row.trashed, row.completed == nil, row.canceled == nil
+    else { return nil }
+    return id
+  }
+
+  /// Persisted active task focus session (captured at session start, independent of subsequent navigation).
+  private var focusLookup: (revision: UUID, id: UUID?)?
+  var activeFocusTask: Todo? {
+    if let focusLookup, focusLookup.revision == libraryRevision {
+      return focusLookup.id.flatMap { item($0) }
+    }
+    let active = items.lazy
+      .filter { !$0.trashed && $0.focusStart != nil && $0.completed == nil && $0.canceled == nil }
+      .max { ($0.focusStart ?? .distantPast) < ($1.focusStart ?? .distantPast) }
+    focusLookup = (libraryRevision, active?.id)
+    return active
+  }
+
+  var hasActiveFocus: Bool {
+    activeFocusTask != nil || standaloneFocus != nil
+  }
+
+  /// Start a focus session associated with the current prospective task target, or an independent session if none.
+  @discardableResult func startFocus(mode: FocusTimerMode, minutes: Int) -> Bool {
+    guard !hasActiveFocus, mode == .stopwatch || (1...120).contains(minutes) else { return false }
+    if let targetID = prospectiveFocusTarget, var task = item(targetID) {
+      if mode == .countdown {
+        task.focusStart = Date()
+        task.countdownMinutes = minutes
+        save(task)
+        return activeFocusTask?.id == targetID
+      }
+      standaloneFocus = nil
+      if mode == .stopwatch {
+        return change([task], "focus")
+      } else {
+        return change([task], "focus", .number(minutes))
+      }
+    }
+    let habit = prospectiveHabit
+    standaloneFocus = StandaloneFocusSession(
+      habitID: habit?.id, sessionID: habit.map { _ in UUID() },
+      habitDay: habit.map { _ in HabitGoal.dayKey(.now) }, start: Date(),
+      mode: mode,
+      minutes: mode == .stopwatch ? nil : minutes
+    )
+    return true
+  }
+
+  var focusPausedAt: Date? { activeFocusTask?.focusPausedAt ?? standaloneFocus?.pausedAt }
+
+  func toggleFocusPause(at now: Date = Date()) {
+    if var task = activeFocusTask, let start = task.focusStart {
+      if let pause = task.focusPausedAt {
+        task.focusStart = start.addingTimeInterval(max(0, now.timeIntervalSince(pause)))
+        task.focusPausedAt = nil
+      } else { task.focusPausedAt = now }
+      save(task)
+    } else if var session = standaloneFocus {
+      if let pause = session.pausedAt {
+        session.start.addTimeInterval(max(0, now.timeIntervalSince(pause)))
+        session.pausedAt = nil
+      } else { session.pausedAt = now }
+      standaloneFocus = session
+    }
+  }
+
+  private var independentEnd: Task<Void, Never>?
+  private func scheduleStandaloneEnd() {
+    independentEnd?.cancel()
+    guard sourceLibrary == nil, let session = standaloneFocus, session.pausedAt == nil,
+      let end = session.endDate else { return }
+    independentEnd = Task { [weak self] in
+      do {
+        while end > Date() {
+          try await Task.sleep(for: .seconds(min(30, max(0, end.timeIntervalSinceNow))))
+        }
+        try Task.checkCancellation()
+        guard let self, self.standaloneFocus == session, self.activeFocusTask == nil else { return }
+        self.finishFocus()
+      } catch { return }
+    }
+  }
+
+  /// Finish the currently running focus session (task-associated or independent).
+  func finishFocus() {
+    if let active = activeFocusTask {
+      _ = change([active], "stop")
+    } else if let session = standaloneFocus {
+      let now = session.pausedAt ?? Date()
+      let work = session.phases.filter(\.work)
+      if let id = session.habitID, let key = session.sessionID, let day = session.habitDay {
+        let seconds = work.isEmpty ? now.timeIntervalSince(session.start) : work.reduce(0.0) {
+          $0 + max(0, min(now, $1.end).timeIntervalSince($1.start))
+        }
+        if seconds >= 60, !creditHabitFocus(id, day: day, session: key, minutes: Int(seconds / 60)) { return }
+      }
+      if work.isEmpty && now > session.start {
+        standaloneFocusHistory.insert(StandaloneFocusRecord(start: session.start, end: now), at: 0)
+      }
+      for phase in work where phase.start < now {
+        standaloneFocusHistory.insert(StandaloneFocusRecord(start: phase.start, end: min(now, phase.end)), at: 0)
+      }
+      standaloneFocusHistory = Array(standaloneFocusHistory.prefix(50))
+      standaloneFocus = nil
+    }
+  }
+
+  func openDetailsSidebar() {
+    rightSidebarVisible = true
+  }
+
+  override func endSelection() {
+    super.endSelection()
+    explicitSelectionMode = false
+  }
+
+  func enterSelectionMode(selecting id: UUID? = nil) {
+    explicitSelectionMode = true
+    selecting = true
+    if let id {
+      selection.insert(id)
+    }
+  }
+
+  func show(_ mode: ReviewView) {
+    switch mode {
+    case .board: layout = .board
+    case .timeline: if supportsTimeline { layout = .timeline }
+    case .matrix: layout = .matrix
+    case .dependencies: layout = .graph
+    case .focus:
+      #if os(macOS)
+        focusPresented = true
+      #else
+        review = mode
+      #endif
+    case .review:
+      #if os(macOS)
+        rightSidebarVisible = true
+      #else
+        review = mode
+      #endif
+    default: review = mode
+    }
+  }
+  let composer = TaskComposerCoordinator()
+  let inlineSubtaskComposer = TaskComposerCoordinator(persistDrafts: false)
+  @Published var creationNotice: TaskCreationNotice?
+  private var creationNoticeTask: Task<Void, Never>?
+  @Published var review: ReviewView?
+  @Published var repeatTask: Todo?
   var earliestUpcoming: Date {
     Calendar.current.dateInterval(of: .day, for: Date())?.end ?? Date()
   }
-  var captureDate: Date {
-    max(upcomingDate ?? earliestUpcoming, earliestUpcoming)
+  func showCreationNotice(taskID: UUID, destinationName: String) {
+    creationNoticeTask?.cancel()
+    creationNotice = TaskCreationNotice(taskID: taskID, destinationName: destinationName)
+    feedback.post(
+      .taskCreatedOutsideView(destination: destinationName, filtered: hasActiveFilter) { [weak self] in
+        guard let self, let task = self.item(taskID) else { return }
+        self.jump(task)
+        self.creationNotice = nil
+      })
+    creationNoticeTask = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(4.5))
+      guard !Task.isCancelled else { return }
+      self?.creationNotice = nil
+    }
   }
   var emptyTitle: String {
-    if filter != SearchFilter() { return "No matching tasks" }
-    if !group.isEmpty { return "No tasks in this project" }
+    if hasActiveFilter { return "No matching tasks" }
+    if !group.isEmpty { return "No tasks in this list" }
     switch scope {
     case .inbox: return "Inbox is empty"
     case .today: return "Nothing planned for today"
     case .upcoming: return "Nothing scheduled"
-    case .waiting: return "No waiting tasks"
-    case .someday: return "Nothing saved for later"
     case .done: return "No completed tasks"
     case .canceled: return "No canceled tasks"
     case .trash: return "Trash is empty"
@@ -175,19 +1475,105 @@ enum Scope: String, CaseIterable {
     }
   }
   var canCapture: Bool {
-    !selecting && scope != .trash && scope != .done && scope != .canceled
+    scope != .trash && scope != .done && scope != .canceled
   }
-  @Published var proposed = [String]()
-  @Published var proposing = false
-  @Published var subtaskParent: UUID?
-  @Published var subtaskTitle = ""
   @Published var lastToggle: Todo?
-  @Published var captureRequest = 0
   var groups: [String] { catalog.groups(.project).map(\.id) }
+  @discardableResult func createProject(named name: String) -> CollectionRecord? {
+    createList(named: name)
+  }
+  @discardableResult func createList(
+    named name: String,
+    parentID: String? = nil,
+    icon: String? = nil,
+    color: String? = nil
+  ) -> CollectionRecord? {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    guard catalog.canCreateChildList(under: parentID) else {
+      error = "Lists can only be nested up to 4 levels deep."
+      return nil
+    }
+    let siblings = catalog.listChildren(of: parentID)
+    let nextPos = (siblings.compactMap(\.position).max() ?? -1) + 1
+    var record = CollectionRecord(kind: .project, name: trimmed, parentID: parentID)
+    record.icon = icon
+    record.color = color
+    record.position = nextPos
+    guard saveGroup(record) else { return nil }
+    if let parentID {
+      expandedLists.insert(parentID)
+      expandAncestors(of: parentID)
+    }
+    return record
+  }
+  @discardableResult func renameProject(_ project: CollectionRecord, to name: String) -> Bool {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed != project.name else { return false }
+    var updated = project
+    updated.name = trimmed
+    return saveGroup(updated)
+  }
+  @discardableResult func updateListAppearance(
+    _ list: CollectionRecord, icon: String?, color: String?
+  ) -> Bool {
+    var updated = list
+    updated.icon = icon
+    updated.color = color
+    return saveGroup(updated)
+  }
+  @discardableResult func moveList(
+    _ list: CollectionRecord, to parentID: String?, position: Int? = nil, siblingOrder: [String]? = nil
+  ) -> Bool {
+    guard catalog.canMoveList(list.id, to: parentID) else {
+      error = "Cannot move list to this destination (exceeds 4-level limit or creates a cycle)."
+      return false
+    }
+    let ok = moveCollection(list, to: parentID, position: position, siblingOrder: siblingOrder)
+    if ok, let parentID {
+      expandedLists.insert(parentID)
+      expandAncestors(of: parentID)
+    }
+    return ok
+  }
+  @discardableResult func archiveProject(
+    _ project: CollectionRecord, disposition: String = "subtree"
+  ) -> Bool {
+    let affected = disposition == "subtree" ? catalog.listSubtreeIDs(of: project.id) : [project.id]
+    let fallbackParent = project.parentID
+    guard archiveCollection(project, disposition: disposition) else { return false }
+    if affected.contains(group) {
+      if let fallbackParent, catalog.activeGroup(fallbackParent) != nil {
+        browse(group: fallbackParent)
+      } else {
+        browse(.all)
+      }
+    }
+    return true
+  }
+  @discardableResult func deleteProject(
+    _ project: CollectionRecord, disposition: String = "subtree"
+  ) -> Bool {
+    let affected = disposition == "subtree" ? catalog.listSubtreeIDs(of: project.id) : [project.id]
+    let fallbackParent = project.parentID
+    guard trashCollection(project, disposition: disposition) else { return false }
+    if affected.contains(group) {
+      if let fallbackParent, catalog.activeGroup(fallbackParent) != nil {
+        browse(group: fallbackParent)
+      } else {
+        browse(.all)
+      }
+    }
+    return true
+  }
   @Published var scheduleID: UUID?
   @Published var notificationTarget: UUID?
   func handleReminder(_ action: String, key: String, revision: Int?) {
     reload()
+    if let record = catalog.activeGroup(key), record.kind == .habit {
+      openHabit(record)
+      return
+    }
     guard let id = UUID(uuidString: key), let task = item(id), !task.trashed else { return }
     if action == "complete" || action == "snooze" {
       guard task.revision == revision, task.completed == nil, task.canceled == nil else {
@@ -197,13 +1583,154 @@ enum Scope: String, CaseIterable {
       if action == "complete" { toggle(task) } else { change([task], "snooze", .number(TaskReminders.snoozeMinutes)) }
       return
     }
-    guard let url = URL(string: "haru-tasks://task/" + id.uuidString) else { return }
+    let url = Kind.tasks.entityURL(id, canonical: true)
     receive(url)
     if action == "reschedule" { scheduleID = id }
     notificationTarget = id
   }
-  @Published var area: String?
-  private(set) var plan = Storage.TaskPlan()
+  private(set) var plan = Storage.TaskPlan() { didSet { invalidateRows() } }
+  private var sectionCache: (calendar: Calendar, day: Date, sections: [TaskSection])?
+  private(set) var rowsRevision: UInt64 = 0
+  var boardWork: BoardWork?
+  var boardCache: (grouping: String, hidden: Bool, filter: SearchFilter, value: BoardProjection)?
+  private var matrixCache: (day: Date, rows: [[Todo]])?
+  private var visibleCache: [Todo]?
+
+  // The board includes closed tasks and schedules projects before filtering
+  // to active lists. Only reuse the list when those differences are immaterial.
+  func boardCanUseListPlan(until end: Date) -> Bool {
+    guard error == nil, end == endOfDay, !isHabitScope, !isHistory, scope != .trash,
+      [.all, .inbox, .today, .upcoming].contains(scope) else { return false }
+    // A wider query cannot add records or change the parent tree in this case.
+    if plan.order.count == items.count || plan.boardInsertions != nil { return true }
+    let needsClosed = filter.grouping != "Status" && (group.isEmpty || !showCompletedInList)
+    if group.isEmpty {
+      guard catalog.archivedListIDs().isEmpty else { return false }
+      return !needsClosed || !items.contains { !$0.trashed && ($0.completed != nil || $0.canceled != nil) }
+    }
+    let allowed = activeListIDs
+    // An out-of-scope parent can change order or folding. Fall back to
+    // scheduling when a scoped row could depend on such an ancestor.
+    return !items.contains { row in
+      guard !row.trashed, let id = row.collectionID, allowed.contains(id) else { return false }
+      return row.parentID != nil || (needsClosed && (row.completed != nil || row.canceled != nil))
+    }
+  }
+
+  func boardListRows() -> (rows: [Todo], indices: [Int]?) {
+    if let additions = plan.boardInsertions, !additions.isEmpty {
+      var order = [UUID]()
+      order.reserveCapacity(plan.order.count + additions.count)
+      var remaining = plan.order[...]
+      for entry in additions {
+        let count = entry.index - order.count
+        order.append(contentsOf: remaining.prefix(count))
+        remaining = remaining.dropFirst(count)
+        order.append(entry.id)
+      }
+      order.append(contentsOf: remaining)
+      // The scoped plan already excluded other projects. Flat rows have
+      // no fold boundaries, but text, tag and attention filters still apply.
+      if query.isEmpty, !filter.advanced, filter.tag == nil, attentionDrilldown == nil,
+        filter.grouping != "Status", recentlyCompleted.isEmpty {
+        if let snapshot = indexedSnapshot {
+          return (snapshot.rows, order.compactMap { snapshot.positions[$0] })
+        }
+        return (orderedItems(order), nil)
+      }
+      var wider = plan
+      wider.order = order
+      return (matching(wider), nil)
+    }
+    // A single ungrouped list has exactly the order from matching(plan).
+    if filter.grouping == nil, scope == .all || scope == .inbox,
+      attentionDrilldown == nil, dropSections == nil, !currentListHasChildren,
+      let cached = sectionCache, cached.calendar == Calendar.current,
+      cached.day == cached.calendar.startOfDay(for: .now), cached.sections.count == 1 {
+      return (cached.sections[0].rows, nil)
+    }
+    return (matchingRows, nil)
+  }
+
+  func matrixRows(pending: [[UUID]]? = nil) -> [[Todo]] {
+    let day = Calendar.current.startOfDay(for: .now)
+    let reusable = pending == nil && dropSections == nil && filter.grouping != "Status" && attentionDrilldown == nil
+    if reusable, let matrixCache, matrixCache.day == day { return matrixCache.rows }
+    let ids = Set(visible.map(\.id))
+    let rows = (pending ?? plan.matrix).map { orderedItems($0.filter(ids.contains)) }
+    if reusable { matrixCache = (day, rows) }
+    return rows
+  }
+
+  func releaseLayoutCaches() {
+    boardWork = nil
+    boardCache = nil
+    matrixCache = nil
+    visibleCache = nil
+  }
+
+  // Keep one inspector lookup, in library order. A source replacement in
+  // another pane can change incoming links even when the selected row is unchanged.
+  private var connectionLookup: (revision: UUID, id: UUID, body: String,
+    targets: Set<UUID>, offsets: [Int])?
+
+  func inspectorConnections(for row: Todo) -> [Todo] {
+    let targets = Set(row.links.lazy.filter { $0.target.domain == .tasks }.map(\.target.id))
+    let rows = items
+    if let lookup = connectionLookup, lookup.revision == libraryRevision,
+      lookup.id == row.id, lookup.targets == targets, lookup.body == row.body {
+      return lookup.offsets.map { rows[$0] }
+    }
+    // Constructing an entity URL crosses the Rust bridge. Plain text without
+    // a URL separator cannot contain a reference in either direction.
+    let reference = row.referenceText
+    let outbound = row.body.contains(":")
+    let key = row.id.uuidString
+    let offsets = rows.indices.filter { index in
+      let other = rows[index]
+      return !other.trashed && other.id != row.id &&
+        (targets.contains(other.id) || other.duplicateOf == key ||
+          other.links.contains { $0.target == row.ref } ||
+          other.body.contains(reference) || (outbound && row.body.contains(other.referenceText)))
+    }
+    connectionLookup = (libraryRevision, row.id, row.body, targets, offsets)
+    return offsets.map { rows[$0] }
+  }
+
+  override func invalidateRows() {
+    connectionLookup = nil
+    preparedOrder = nil
+    rowsRevision &+= 1
+    if projectCache?.revision != catalogRevision { projectCache = nil }
+    if propertyRecords?.revision != libraryRevision { propertyRecords = nil }
+    releaseLayoutCaches()
+    sectionCache = nil
+    if dropSections != nil { dropSections = nil }
+  }
+
+  // A transient presentation only. Never feed unsaved rows into other writes.
+  final class DropProjection: ObservableObject {
+    @Published var sections: [TaskSection]?
+  }
+  let dropProjection = DropProjection()
+  var dropSections: [TaskSection]? {
+    get { dropProjection.sections }
+    set { dropProjection.sections = newValue }
+  }
+  var sections: [TaskSection] {
+    if let dropSections { return dropSections }
+    // Status archiving and attention predicates have moving wall-clock cutoffs.
+    guard filter.grouping != "Status", attentionDrilldown == nil else { return buildSections() }
+    let calendar = Calendar.current
+    let day = calendar.startOfDay(for: .now)
+    if let sectionCache, sectionCache.calendar == calendar, sectionCache.day == day {
+      return sectionCache.sections
+    }
+    let result = buildSections()
+    visibleCache = nil
+    sectionCache = (calendar, day, result)
+    return result
+  }
   private let reminders = TaskReminders()
   private var finishTimer: Task<Void, Never>?
   private func scheduleTimerEnd(_ plans: [UUID: [FocusPhase]]) {
@@ -219,15 +1746,265 @@ enum Scope: String, CaseIterable {
         }
         try Task.checkCancellation()
         guard let self, !self.hasDrafts, let row = self.item(first.0),
-          row.focusStart == first.1, row.pomodoro != nil else { return }
+          row.focusStart == first.1, row.focusPausedAt == nil, row.pomodoro != nil || row.countdownMinutes != nil else { return }
         self.change([row], "stop")
       } catch { return }
     }
   }
   private var endOfDay = Date.distantPast
+  private var paneUpdates: AnyCancellable?
+  @Published private(set) var secondPane: TaskList?
+  @Published var secondaryActive = false
+  var activePane: TaskList { secondaryActive ? secondPane ?? self : self }
+  var ownsKeyboard: Bool {
+    if let owner = sourceLibrary as? TaskList { return owner.activePane === self }
+    return activePane === self
+  }
+
+  func openInSplit(_ navigate: (TaskList) -> Void) {
+    let owner = sourceLibrary as? TaskList ?? self
+    if owner.secondPane == nil { owner.toggleSplit(withCalendar: false) }
+    guard let other = owner.secondPane else { return }
+    let destination = self === owner ? other : owner
+    navigate(destination)
+    owner.secondaryActive = destination === other
+  }
+
+  func toggleSplit(withCalendar: Bool = true) {
+    if secondPane != nil {
+      secondaryActive = false
+      paneUpdates = nil
+      secondPane = nil
+    } else {
+      let pane = TaskList(paneOf: self)
+      if withCalendar {
+        if paneLayout == .calendar {
+          pane.browse(.today)
+        } else {
+          pane.openCalendar()
+        }
+      }
+      secondPane = pane
+      paneUpdates = pane.objectWillChange.sink { [weak self] _ in
+        guard let self, self.secondaryActive else { return }
+        self.objectWillChange.send()
+      }
+    }
+  }
+
+  struct PaneRestoration: Codable, Equatable {
+    let scope: String
+    let group: String
+    let selected: UUID?
+    let root: UUID?
+    let view: String?
+    let display: ListPresentation
+    let filter: SearchFilter
+    let named: String?
+    let portfolio: Bool
+    var habitID: String?
+  }
+
+  var paneRestoration: PaneRestoration {
+    PaneRestoration(scope: scope.rawValue, group: group, selected: selected, root: graphFocus,
+      view: selectedViewID, display: presentation, filter: filter, named: namedView, portfolio: layout == .projects, habitID: selectedHabit?.id)
+  }
+
+  func restorePane(_ state: PaneRestoration) {
+    guard let scope = Scope(rawValue: state.scope),
+      state.group.isEmpty || catalog.activeGroup(state.group) != nil else { return }
+    restoreDestination {
+      selectedHabitID = state.habitID
+      self.scope = scope
+      group = state.group
+      namedView = state.named
+      filter = state.filter
+      selectedViewID = state.view.flatMap { id in savedViews.contains { $0.id == id } ? id : nil }
+      restorePresentation(state.display)
+      if state.portfolio { displayedLayout = .projects }
+      else if state.named == "calendar" { displayedLayout = .calendar }
+      graphFocus = state.root.flatMap { item($0)?.trashed == false ? $0 : nil }
+      graphSelection = Set([graphFocus].compactMap { $0 })
+      selected = state.selected.flatMap { item($0)?.trashed == false ? $0 : nil }
+    }
+  }
+
+  private init(paneOf source: TaskList) {
+    super.init(sharing: source)
+    rightSidebarVisible = UserDefaults.standard.object(forKey: "TaskSplitInspectorVisible") as? Bool
+      ?? source.rightSidebarVisible
+    restoreDestination {
+      scope = source.scope
+      group = source.group
+      namedView = source.namedView
+      filter = source.filter
+      presentation = source.presentation
+      displayedLayout = source.displayedLayout
+      selectedViewID = source.selectedViewID
+      selected = source.selected
+      graphFocus = source.graphFocus
+      graphSelection = source.graphSelection
+      folded = source.folded
+      foldedSections = source.foldedSections
+    }
+  }
+
+  private static let viewFoldsKey = "TaskViewFolds"
+  private struct PersistedFold: Codable {
+    var tasks: [String]
+    var sections: [String]
+  }
+  private var shouldPersistFolds: Bool {
+    Storage.benchmarkRoot == nil && !Kind.isTest
+      && ProcessInfo.processInfo.environment["HARU_TEST_DIR"] == nil
+  }
+  private func loadPersistedFolds() {
+    guard shouldPersistFolds,
+      let data = UserDefaults.standard.data(forKey: Self.viewFoldsKey),
+      let saved = try? JSONDecoder().decode([String: PersistedFold].self, from: data)
+    else { return }
+    for (key, value) in saved {
+      folds[key] = (Set(value.tasks.compactMap(UUID.init(uuidString:))), Set(value.sections))
+    }
+  }
+  private func savePersistedFolds() {
+    guard shouldPersistFolds else { return }
+    folds[viewKey] = (folded, foldedSections)
+    var payload = [String: PersistedFold]()
+    payload.reserveCapacity(folds.count)
+    for (key, value) in folds where !value.0.isEmpty || !value.1.isEmpty {
+      payload[key] = PersistedFold(tasks: value.0.map(\.uuidString), sections: Array(value.1))
+    }
+    if let data = try? JSONEncoder().encode(payload) {
+      UserDefaults.standard.set(data, forKey: Self.viewFoldsKey)
+    }
+  }
+
+  func hasChildren(_ id: UUID) -> Bool {
+    guard let counts = plan.children?[id.uuidString], counts.count == 2 else { return false }
+    return counts[1] > 0
+  }
+
+  func beginInlineSubtask(for parent: Todo) {
+    guard !parent.trashed, canCapture else { return }
+    if selected == parent.id {
+      openInlineSubtaskComposer(for: parent, surface: .detail)
+      return
+    }
+    endSelection()
+    editingRowID = nil
+    setFold(parent.id, collapsed: false)
+    inlineSubtaskParentID = parent.id
+  }
+
+  @discardableResult
+  func commitInlineSubtask(_ title: String, under parent: Todo) -> Bool {
+    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard canCapture, !trimmed.isEmpty else { return false }
+    let ctx = TaskCreationContext(
+      origin: .subtask,
+      projectId: parent.collectionID,
+      parentId: parent.id.uuidString
+    )
+    setFold(parent.id, collapsed: false)
+    return createInlineTask(trimmed, context: ctx)
+  }
+
+  func toggleFold(_ id: UUID) {
+    if !folded.insert(id).inserted { folded.remove(id) }
+    savePersistedFolds()
+  }
+
+  func setFold(_ id: UUID, collapsed: Bool) {
+    let changed = collapsed ? folded.insert(id).inserted : (folded.remove(id) != nil)
+    if changed { savePersistedFolds() }
+  }
+
+  func descendantIDs(of roots: [UUID]) -> [UUID] {
+    guard !roots.isEmpty else { return [] }
+    let byParent = Dictionary(
+      grouping: items.filter { !$0.trashed && $0.parentID != nil },
+      by: { $0.parentID ?? "" }
+    )
+    var result = [UUID]()
+    var seen = Set(roots)
+    var stack = roots.map(\.uuidString)
+    while let parentKey = stack.popLast() {
+      guard let children = byParent[parentKey] else { continue }
+      for child in children where seen.insert(child.id).inserted {
+        result.append(child.id)
+        stack.append(child.id.uuidString)
+      }
+    }
+    return result
+  }
+
+  func expandSubtree(of id: UUID) {
+    let ids = Set([id] + descendantIDs(of: [id]))
+    let next = folded.subtracting(ids)
+    if next != folded {
+      folded = next
+      savePersistedFolds()
+    }
+  }
+
+  func collapseSubtree(of id: UUID) {
+    let subtree = [id] + descendantIDs(of: [id])
+    let parents = subtree.filter { hasChildren($0) }
+    let next = folded.union(parents)
+    if next != folded {
+      folded = next
+      savePersistedFolds()
+    }
+  }
+
+  func selectSubtree(of rows: [Todo]) {
+    let rootIDs = rows.map(\.id)
+    guard !rootIDs.isEmpty else { return }
+    let all = Set(rootIDs + descendantIDs(of: rootIDs))
+    if !selecting { selecting = true }
+    selection.formUnion(all)
+  }
+
+  func hasUnselectedDescendants(in rows: [Todo]) -> Bool {
+    let descendants = descendantIDs(of: rows.map(\.id))
+    return descendants.contains { !selection.contains($0) }
+  }
+
+  /// Returns non-trashed selected tasks in visible order first, followed by
+  /// selected tasks hidden inside collapsed subtrees so bulk selection is preserved.
+  func selectedTasks() -> [Todo] {
+    guard !selection.isEmpty else { return [] }
+    var seen = Set<UUID>()
+    var result = [Todo]()
+    result.reserveCapacity(selection.count)
+    for row in visible where selection.contains(row.id) && seen.insert(row.id).inserted {
+      result.append(row)
+    }
+    if seen.count < selection.count {
+      for row in items where !row.trashed && selection.contains(row.id) && seen.insert(row.id).inserted {
+        result.append(row)
+      }
+    }
+    return result
+  }
+
+  func hiddenSelectionCount(visibleIDs: Set<UUID>) -> Int {
+    guard !selection.isEmpty else { return 0 }
+    var count = 0
+    for id in selection where !visibleIDs.contains(id) {
+      if let row = item(id), !row.trashed { count += 1 }
+    }
+    return count
+  }
+
   override init() {
     super.init()
-    recordsChanged()
+    observeHabitWidget()
+    migrateListViews()
+    loadPersistedFolds()
+    restorePresentation()
+    scheduleStandaloneEnd()
   }
   override func recordReplaced(_ old: Todo, with new: Todo) {
     // Body-only changes cannot affect the schedule. Reminders carry their
@@ -241,20 +2018,197 @@ enum Scope: String, CaseIterable {
       recordsChanged()
     }
   }
+  // Restore a destination as one change. The property observers otherwise
+  // schedule the whole library for intermediate scope/filter combinations.
+  private let localScheduleCache = Storage.ScheduleCache()
+  var scheduleCache: Storage.ScheduleCache { (sourceLibrary as? TaskList ?? self).localScheduleCache }
+  private var restoringDestination = false
+  private func restoreDestination(_ update: () -> Void) {
+    let nested = restoringDestination
+    restoringDestination = true
+    update()
+    restoringDestination = nested
+    if !nested { recordsChanged() }
+  }
+
+  private func listQuery(_ end: Date, in incoming: Catalog? = nil) -> Storage.ScheduleQuery {
+    let catalog = incoming ?? self.catalog
+    let projects = incoming?.groups(.project) ?? scheduleProjects
+    let includeClosedForStatus =
+      (filter.grouping == "Status" && [.all, .today, .upcoming, .inbox].contains(scope))
+      || (!group.isEmpty && showCompletedInList) || (layout == .timeline && timelineCompleted)
+    let scopedListIDs = group.isEmpty ? nil : activeListIDs(in: catalog).sorted()
+    let archivedIDs = catalog.archivedListIDs().sorted()
+    var request = Storage.scheduleQuery(
+      scope: group.isEmpty ? (isHabitScope || scope == .sessionHistory ? Scope.all.rawValue : scope.rawValue) : "Project", until: end,
+      sequential: projects.filter { $0.sequential == true }.map(\.id),
+      filter: filter, workflows: workflows(in: projects), deadlineEnds: deadlineEnds(end, in: projects),
+      includeClosed: includeClosedForStatus,
+      collectionIDs: scopedListIDs,
+      archivedCollections: archivedIDs.isEmpty ? nil : archivedIDs)
+    if !includeClosedForStatus, filter.rule == nil, !isHabitScope,
+      [.all, .today, .upcoming, .inbox].contains(scope), !group.isEmpty || archivedIDs.isEmpty {
+      request.boardDelta = true
+    }
+    return request
+  }
+
+  #if os(macOS)
+    var lastListScroll: ContinuousClock.Instant?
+  #endif
+
+  // The stored projection excludes prose. A changed modification date can
+  // still affect Trash and modified sorting, so never reuse those plans.
+  nonisolated private static func onlyTextChanged(_ rows: [Todo], in base: IndexedRows) -> Bool {
+    rows.allSatisfy { row in
+      guard let index = base.positions[row.id] else { return false }
+      var old = base.rows[index]
+      old.revision = row.revision
+      old.modified = row.modified
+      old.title = row.title
+      old.body = row.body
+      return old == row
+    }
+  }
+
+  private var preparedOrder: [Todo]?
+
+  private struct RemoteUpdate {
+    let delta: Storage.Reply<Todo>
+    var plans = [Data: Storage.TaskPlan]()
+    var snapshot: IndexedRows?
+    var ordered: [Todo]?
+  }
+
+  // Read, schedule and project in one worker trip. A full catalog reply needs
+  // fresh queries on the main actor before its plans can be prepared.
+  nonisolated private static func prepareUpdate(version: Int, base: IndexedRows?,
+    requests: [Data], reusable: [Data: Storage.TaskPlan]) throws -> RemoteUpdate {
+    let delta = try Storage.perform(
+      Storage.Request(.tasks, .loadChanges(version: Int64(version))), as: Todo.self)
+    var update = RemoteUpdate(delta: delta)
+    guard delta.changed == true, let generation = delta.version, let rows = delta.rows else { return update }
+    if let base, !reusable.isEmpty, onlyTextChanged(rows, in: base) { update.plans = reusable }
+    for data in requests where update.plans[data] == nil {
+      update.plans[data] = try Storage.localSchedule(data, generation: generation)
+    }
+    if var snapshot = base, !rows.contains(where: { $0.habitOwner != nil }),
+      let first = requests.first, let plan = update.plans[first] {
+      snapshot.merge(rows)
+      update.snapshot = snapshot
+      update.ordered = snapshot.ordered(plan.order)
+    }
+    return update
+  }
+
+  private var syncingRows = false
+  private var syncAgain = false
+  private var syncWaiters = [@MainActor () -> Void]()
+
+  // Keep the displayed rows and plan together until the new generation is ready.
+  // The cloud report and Darwin notification may describe the same commit.
+  func refreshFromSync(completion: (@MainActor () -> Void)? = nil) {
+    if let owner = sourceLibrary as? TaskList { return owner.refreshFromSync(completion: completion) }
+    if let completion { syncWaiters.append(completion) }
+    if syncingRows { syncAgain = true; return }
+    syncingRows = true
+    Task(priority: .userInitiated) {
+      defer {
+        syncingRows = false
+        let waiters = syncWaiters
+        syncWaiters.removeAll()
+        for finish in waiters { finish() }
+      }
+      do {
+        repeat {
+          syncAgain = false
+          guard ready, let version = incrementalVersion,
+            let end = Calendar.current.dateInterval(of: .day, for: Date())?.end
+          else { reload(); break }
+          let revision = libraryRevision
+          let panes = [self, secondaryLibrary as? TaskList].compactMap { $0 }
+          var queries = panes.map { $0.listQuery(end) }
+          var requests = try queries.map { try $0.encoded() }
+          var reusable = [Data: Storage.TaskPlan]()
+          if scheduleGeneration == version {
+            for (query, data) in zip(queries, requests)
+              where query.scope != Scope.trash.rawValue && query.sort != "modified" && query.rule == nil {
+              reusable[data] = scheduleCache.lookup(data, generation: version)
+            }
+          }
+          let update = try await Task.detached(priority: .userInitiated) {
+            [base = indexedSnapshot, requests, reusable] in
+            try TaskList.prepareUpdate(version: version, base: base, requests: requests, reusable: reusable)
+          }.value
+          guard ready else { return }
+          guard revision == libraryRevision, version == incrementalVersion else { syncAgain = true; continue }
+          let delta = update.delta
+          if let generation = delta.version, delta.rows != nil {
+            var incoming: Catalog?
+            var plans = update.plans
+            if delta.changed != true {
+              incoming = Catalog(records: delta.groups ?? [], paths: delta.paths ?? [:], listTree: delta.listTree)
+              queries = panes.map { $0.listQuery(end, in: incoming) }
+              requests = try queries.map { try $0.encoded() }
+              plans = try await Task.detached(priority: .userInitiated) { [requests] in
+                var results = [Data: Storage.TaskPlan]()
+                for data in Set(requests) {
+                  results[data] = try Storage.localSchedule(data, generation: generation)
+                }
+                return results
+              }.value
+            }
+            guard ready else { return }
+            // A local edit, a newer database generation or a changed view
+            // invalidates this preparation. Start over without publishing it.
+            guard revision == libraryRevision, version == incrementalVersion, Date() < end,
+              panes.dropFirst().first === secondaryLibrary,
+              try panes.map({ try $0.listQuery(end, in: incoming).encoded() }) == requests,
+              requests.allSatisfy({ plans[$0] != nil }) else { syncAgain = true; continue }
+            for (query, data) in zip(queries, requests) {
+              if let plan = plans[data] {
+                scheduleCache.install(plan, request: data, generation: generation, query: query)
+              }
+            }
+          }
+          // Hold the previous buffer across the setter. Its last release
+          // can otherwise destroy thousands of Todo values on the UI thread.
+          let retired = delta.rows != nil && items.count >= 1024 ? items : nil
+          applyReload(delta, prepared: update.snapshot)
+          if let retired {
+            DispatchQueue.global(qos: .utility).async { withExtendedLifetime(retired) {} }
+          }
+          if let generation = delta.version, scheduleGeneration == generation,
+            let request = requests.first, update.plans[request]?.order == plan.order {
+            preparedOrder = update.ordered
+          }
+        } while syncAgain
+        refreshDay()
+      } catch { self.error = error.localizedDescription }
+    }
+  }
+
   override func recordsChanged() {
+    guard !restoringDestination else { return }
+    refreshHabitWidget()
+    if let graphFocus, item(graphFocus)?.trashed != false {
+      self.graphFocus = nil
+      graphSelection = []
+    }
     guard let end = Calendar.current.dateInterval(of: .day, for: Date())?.end else { return }
     do {
-      plan = try Storage.schedule(
-        items, scope: group.isEmpty ? scope.rawValue : "Project", until: end,
-        sequential: catalog.groups(.project).filter { $0.sequential == true }.map(\.id),
-        filter: filter, workflows: workflows, deadlineEnds: deadlineEnds(end), generation: loadingGeneration)
+      plan = try listQuery(end).run(items, generation: scheduleGeneration, cache: scheduleCache)
       endOfDay = end
+      if selecting {
+        reconcileSelection(visibleIDs: Set(visible.map(\.id)))
+      }
+      guard sourceLibrary == nil else { return }
       let dates = Dictionary(
         uniqueKeysWithValues: plan.alerts.compactMap { key, date in
           UUID(uuidString: key).map { ($0, date) }
         })
       let keys = Set(plan.alerts.keys).union(plan.places.keys)
-      let revisions = keys.isEmpty ? [:] : Dictionary(
+      var revisions = keys.isEmpty ? [:] : Dictionary(
         uniqueKeysWithValues: items.compactMap { row -> (String, Int)? in
           let key = row.id.uuidString
           return keys.contains(key) ? (key, row.revision) : nil
@@ -264,66 +2218,388 @@ enum Scope: String, CaseIterable {
       #endif
       guard Storage.benchmarkRoot == nil else { return }
       var phases = [UUID: [FocusPhase]]()
-      for row in items where !row.trashed && row.focusStart != nil && row.pomodoro != nil && row.completed == nil && row.canceled == nil {
+      for row in items where !row.trashed && row.focusStart != nil && row.focusPausedAt == nil && (row.pomodoro != nil || row.countdownMinutes != nil) && row.completed == nil && row.canceled == nil {
         phases[row.id] = try FocusPhase.plan(row)
       }
       #if os(iOS)
         FocusActivity.sync(phases)
       #endif
       scheduleTimerEnd(phases)
-      reminders.reconcile(dates, phases: phases, places: plan.places, revisions: revisions) { [weak self] in
-        self?.error = $0
-      }
+      let habitAlerts = habitReminderDates()
+      for row in catalog.groups(.habit) where habitAlerts[row.id] != nil { revisions[row.id] = row.revision }
+      reminders.reconcile(
+        dates, habits: habitAlerts, phases: phases, places: plan.places, revisions: revisions,
+        onAuthorizationDenied: { [weak self] denied in
+          self?.updateNotificationDenied(denied)
+        },
+        report: { [weak self] message in
+          guard !FeedbackPolicy.isNotificationDenialMessage(message) else {
+            self?.updateNotificationDenied(true)
+            return
+          }
+          self?.error = message
+        })
     } catch { self.error = error.localizedDescription }
   }
-  var visible: [Todo] {
-    // Range selection and keyboard movement follow the displayed day sections.
-    sections.flatMap(\.rows)
-  }
-  var matchingRows: [Todo] { matching(plan) }
-  func matching(_ plan: Storage.TaskPlan) -> [Todo] {
-    let byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-    var hiddenBelow: Int?
-    return ranked(plan.order.compactMap { byID[$0] }.filter { row in
-      let depth = plan.depth[row.id.uuidString] ?? 0
-      if let hiddenBelow, depth > hiddenBelow { return false }
-      hiddenBelow = nil
-      guard matchesTag(row) else { return false }
-      if let area,
-        !catalog.records.contains(where: { $0.id == row.collectionID && $0.parentID == area })
-      {
-        return false
-      }
-      if !group.isEmpty && row.collectionID != group { return false }
-      guard matchesText(row, fields: [row.name, row.body]) else { return false }
-      if folded.contains(row.id), query.isEmpty { hiddenBelow = depth }
-      return true
-    })
-  }
-  override func route() -> () -> Void {
-    { [weak self, scope, group, area, folded, highlighted, upcomingDate] in
-      self?.scope = scope
-      self?.group = group
-      self?.area = area
-      self?.folded = folded
-      self?.highlighted = highlighted
-      self?.upcomingDate = upcomingDate
+
+  func refreshNotificationAuthorization() {
+    guard Bundle.main.bundleIdentifier != nil,
+      ProcessInfo.processInfo.environment["HARU_TEST_DIR"] == nil
+    else { return }
+    Task { @MainActor [weak self] in
+      let settings = await UNUserNotificationCenter.current().notificationSettings()
+      self?.updateNotificationDenied(settings.authorizationStatus == .denied)
     }
   }
-  func browse(_ filter: Scope = .all, group: String = "") {
-    checkpoint()
-    endSelection()
+
+  func updateNotificationDenied(_ denied: Bool) {
+    if denied {
+      feedback.post(.notificationsDenied(feature: .focus, openSettings: Self.openNotificationSettings))
+      feedback.post(.notificationsDenied(feature: .reminders, openSettings: Self.openNotificationSettings))
+    } else {
+      feedback.post(.notificationsAllowed(feature: .focus))
+      feedback.post(.notificationsAllowed(feature: .reminders))
+    }
+  }
+
+  static func openNotificationSettings() {
+    #if os(macOS)
+      if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+        NSWorkspace.shared.open(url)
+      }
+    #else
+      if let url = URL(string: UIApplication.openSettingsURLString) {
+        UIApplication.shared.open(url)
+      }
+    #endif
+  }
+  var visible: [Todo] {
+    let groups = sections
+    if groups.count == 1 { return groups[0].rows }
+    // Range selection and keyboard movement follow the displayed sections,
+    // deduplicating multi-tagged tasks when grouped by Tag.
+    var seen = Set<UUID>()
+    let reusable = dropSections == nil && filter.grouping != "Status" && attentionDrilldown == nil
+    if reusable, let visibleCache { return visibleCache }
+    let rows = groups.flatMap(\.rows).filter { seen.insert($0.id).inserted }
+    if reusable { visibleCache = rows }
+    return rows
+  }
+  var displayedRows: [Todo] {
+    var seen = Set<UUID>()
+    return sections
+      .filter { !isSectionFolded($0) }
+      .flatMap(\.rows)
+      .filter { seen.insert($0.id).inserted }
+  }
+  func isSectionFolded(_ section: TaskSection) -> Bool {
+    guard section.label != nil || section.day != nil else { return false }
+    return query.isEmpty && foldedSections.contains(section.id)
+  }
+  func toggleSectionFold(_ section: TaskSection) {
+    guard section.label != nil || section.day != nil else { return }
+    foldedSections.formSymmetricDifference([section.id])
+  }
+  var matchingRows: [Todo] {
+    defer { preparedOrder = nil }
+    return matching(plan, ordered: preparedOrder)
+  }
+  private var preSearchFolded: Set<UUID>?
+  private(set) var viewSearchMatchedIDs = Set<UUID>()
+
+  var viewSearchMatchCount: Int {
+    let trimmed = viewSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return displayedRows.count }
+    // Force evaluation of sections/matchingRows so viewSearchMatchedIDs is fresh.
+    _ = matchingRows
+    return viewSearchMatchedIDs.count
+  }
+
+  private var viewSearchNavigableRows: [Todo] {
+    let trimmed = viewSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    let rows = displayedRows
+    guard !trimmed.isEmpty else { return rows }
+    return rows.filter { viewSearchMatchedIDs.contains($0.id) }
+  }
+
+  override func openViewSearch(initialQuery: String? = nil) {
+    if !viewSearchActive && preSearchFolded == nil {
+      preSearchFolded = folded
+    }
+    super.openViewSearch(initialQuery: initialQuery)
+    syncViewSearchTarget()
+  }
+
+  override func closeViewSearch() {
+    if let saved = preSearchFolded {
+      folded = saved
+      preSearchFolded = nil
+    }
+    viewSearchMatchedIDs.removeAll()
     highlighted = nil
-    upcomingDate = nil
-    area = nil
-    scope = filter
-    self.group = group
-    self.filter = SearchFilter(tag: tagFilter)
-    selected = nil
+    super.closeViewSearch()
+  }
+
+  override func viewSearchQueryDidChange() {
+    syncViewSearchTarget()
+  }
+
+  private func syncViewSearchTarget() {
+    guard viewSearchActive else { return }
+    let candidates = viewSearchNavigableRows
+    if let current = highlighted, candidates.contains(where: { $0.id == current }) {
+      return
+    }
+    highlighted = candidates.first?.id
+  }
+
+  @discardableResult
+  func handleViewSearchCommand(_ action: SearchAction) -> Bool {
+    switch action {
+    case .next:
+      let candidates = viewSearchNavigableRows
+      guard !candidates.isEmpty else { return true }
+      if let current = highlighted, let idx = candidates.firstIndex(where: { $0.id == current }) {
+        highlighted = candidates[min(candidates.count - 1, idx + 1)].id
+      } else {
+        highlighted = candidates.first?.id
+      }
+      return true
+
+    case .previous:
+      let candidates = viewSearchNavigableRows
+      guard !candidates.isEmpty else { return true }
+      if let current = highlighted, let idx = candidates.firstIndex(where: { $0.id == current }) {
+        highlighted = candidates[max(0, idx - 1)].id
+      } else {
+        highlighted = candidates.first?.id
+      }
+      return true
+
+    case .submit:
+      let candidates = viewSearchNavigableRows
+      let target = highlighted.flatMap { id in candidates.first { $0.id == id }?.id } ?? candidates.first?.id
+      guard let target else { return true }
+      closeViewSearch()
+      selected = target
+      return true
+
+    case .submitInSplit:
+      let candidates = viewSearchNavigableRows
+      let target = highlighted.flatMap { id in candidates.first { $0.id == id }?.id } ?? candidates.first?.id
+      guard let target else { return true }
+      closeViewSearch()
+      openInSplit { dest in
+        dest.highlighted = nil
+        dest.selected = target
+      }
+      return true
+
+    case .dismiss:
+      closeViewSearch()
+      return true
+
+    case .refocus:
+      viewSearchFocusNonce &+= 1
+      return true
+    }
+  }
+
+  func matching(_ plan: Storage.TaskPlan, ordered prepared: [Todo]? = nil) -> [Todo] {
+    if isHabitScope { return [] }
+    let allowedLists = activeListIDs
+    let directTag = filter.descendants == true ? nil : filter.tag
+    let checkText = filter.advanced || !query.isEmpty
+    let hasViewSearch = !viewSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let scoped = !group.isEmpty
+    let statusGrouping = filter.grouping == "Status" && scope != .done && scope != .canceled && scope != .trash
+    let drilldown = attentionDrilldown
+    // Temporarily expand folded branches while searching so matching subtasks are visible.
+    let checkDepth = !isFlatSubtaskView && !folded.isEmpty && query.isEmpty && !hasViewSearch
+    var hiddenBelow: Int?
+    let ordered = prepared ?? orderedItems(plan.order)
+    let needsFilter = checkDepth || drilldown != nil || directTag != nil || scoped || checkText || statusGrouping
+    var result = ranked(!needsFilter ? ordered : ordered.filter { row in
+      let depth = checkDepth ? (plan.depth[row.id.uuidString] ?? 0) : 0
+      if let hiddenBelow, depth > hiddenBelow { return false }
+      hiddenBelow = nil
+      if let drilldown {
+        guard matchesAttention(row, drilldown: drilldown) else { return false }
+      }
+      if let directTag, row.tagIDs?.contains(directTag) != true { return false }
+      if scoped && row.collectionID.map({ allowedLists.contains($0) }) != true {
+        return false
+      }
+      guard !checkText || matchesText(row, fields: [row.name, row.body]) else { return false }
+      if statusGrouping {
+        if row.canceled != nil && plan.requestedStages?.contains(stage(row).id) != true {
+          return false
+        }
+        if let days = project(row)?.archiveDays, days > 0, let date = row.completed ?? row.canceled,
+          date < (Calendar.current.date(byAdding: .day, value: -days, to: Date()) ?? date)
+        {
+          return false
+        }
+      }
+      if checkDepth && folded.contains(row.id) { hiddenBelow = depth }
+      return true
+    })
+    if hasViewSearch {
+      let byID = Dictionary(uniqueKeysWithValues: result.map { ($0.id, $0) })
+      var matched = Set<UUID>()
+      for row in result {
+        let identifier = catalog.identifier(for: row) ?? ""
+        let tagNames = (row.tagIDs ?? []).map { catalog.label($0) }
+        if matchesViewSearch(row, fields: [row.name, row.body, identifier] + tagNames) {
+          matched.insert(row.id)
+        }
+      }
+      viewSearchMatchedIDs = matched
+      // Preserve parent chain as context without inflating match count.
+      var keep = matched
+      for id in matched {
+        var cursor = byID[id]?.parentID.flatMap(UUID.init(uuidString:))
+        var hops = 0
+        while let parentID = cursor, hops < 16 {
+          if !keep.insert(parentID).inserted { break }
+          cursor = byID[parentID]?.parentID.flatMap(UUID.init(uuidString:))
+          hops += 1
+        }
+      }
+      result = result.filter { keep.contains($0.id) }
+    } else if !viewSearchMatchedIDs.isEmpty {
+      viewSearchMatchedIDs.removeAll()
+    }
+    // Keep recently completed tasks visible (dimmed + struck through) in active lists
+    // so marking a task complete feels calm and consistent instead of abruptly vanishing.
+    if filter.rule == nil && !recentlyCompleted.isEmpty && scope != .done && scope != .canceled && scope != .trash {
+      let existing = Set(result.map(\.id))
+      let extras = items.filter { row in
+        recentlyCompleted.contains(row.id) && !existing.contains(row.id) && !row.trashed
+          && row.completed != nil
+          && (group.isEmpty || row.collectionID.map({ allowedLists.contains($0) }) == true)
+          && matchesTag(row)
+          && matchesText(row, fields: [row.name, row.body])
+      }
+      // A completed row leaving the active plan used to move to the end,
+      // forcing every visible table cell to be replaced. Merge it back at
+      // its former position without changing which tasks match the filter.
+      if completionOffsets.isEmpty || extras.isEmpty {
+        result.append(contentsOf: extras)
+      } else {
+        let orderedExtras = extras.sorted {
+          (completionOffsets[$0.id] ?? .max) < (completionOffsets[$1.id] ?? .max)
+        }
+        var merged = [Todo]()
+        merged.reserveCapacity(result.count + extras.count)
+        var remaining = result[...]
+        for extra in orderedExtras {
+          let target = completionOffsets[extra.id] ?? .max
+          let prefix = remaining.prefix(max(0, target - merged.count))
+          merged.append(contentsOf: prefix)
+          remaining = remaining.dropFirst(prefix.count)
+          merged.append(extra)
+        }
+        merged.append(contentsOf: remaining)
+        result = merged
+      }
+    }
+    return result
+  }
+  override func route() -> () -> Void {
+    { [weak self, selectedHabitID, scope, group, folded, foldedSections, highlighted, layout, presentation, selectedViewID, graphFocus, graphSelection] in
+      self?.selectedHabitID = selectedHabitID
+      self?.scope = scope
+      self?.group = group
+      self?.folded = folded
+      self?.foldedSections = foldedSections
+      self?.highlighted = highlighted
+      self?.selectedViewID = selectedViewID.flatMap { id in
+        self?.catalog.groups(.search).contains(where: { $0.id == id }) == true ? id : nil
+      }
+      self?.presentation = presentation
+      self?.graphFocus = graphFocus.flatMap { self?.item($0)?.trashed == false ? $0 : nil }
+      self?.graphSelection = graphSelection
+      self?.displayedLayout = layout
+      self?.arrangingTasks = false
+      self?.recordsChanged()
+    }
+  }
+  func matchesAttention(_ row: Todo, drilldown: AttentionDrilldown) -> Bool {
+    guard !row.trashed, row.completed == nil, row.canceled == nil else { return false }
+    switch drilldown {
+    case .overdue:
+      let startOfToday = Calendar.current.startOfDay(for: Date())
+      return row.date.map { $0 < startOfToday } == true
+    case .stalled:
+      let cutoff = Calendar.current.date(byAdding: .day, value: -14, to: Date()) ?? Date()
+      return row.modified < cutoff
+    case .blocked:
+      return plan.blocked.contains(row.id)
+    }
+  }
+
+  func openAttention(_ drilldown: AttentionDrilldown) {
+    browse(.all)
+    attentionDrilldown = drilldown
+  }
+
+  override func clearViewFilters() {
+    if hasActiveFilter || namedView != nil { clearFilterCriteria() }
+    else { clearDisplayOrder() }
+  }
+
+  override func openNamedView(_ key: String, criteria: SearchFilter) {
+    browse(.all, named: key, criteria: criteria.criteriaOnly)
+  }
+
+
+  func browse(_ filter: Scope = .all, group: String = "", named: String? = nil,
+              criteria: SearchFilter? = nil) {
+    closeViewSearch()
+    if namedView == nil {
+      workingViews[viewKey] = WorkingView(id: selectedViewID, criteria: self.filter.criteriaOnly,
+        display: selectedViewID == nil ? nil : presentation)
+    }
+    checkpoint()
+    selectedHabitID = nil
+    rememberPlace(viewKey)
+    folds[viewKey] = (folded, foldedSections)
+    savePersistedFolds()
+    endSelection()
+    recentlyCompleted.removeAll()
+    restoreDestination {
+      attentionDrilldown = nil
+      editingRowID = nil
+      inlineSubtaskParentID = nil
+      highlighted = nil
+      scope = filter
+      self.group = group
+      namedView = named
+      displayedLayout = .list
+      if !group.isEmpty { expandAncestors(of: group) }
+      var working = criteria == nil && named == nil ? workingViews[viewKey] : nil
+      if let id = working?.id, !savedViews.contains(where: { $0.id == id }) { working = nil }
+      selectedViewID = working?.id
+      self.filter = criteria.map(normalizedCriteria) ?? working?.criteria ?? SearchFilter()
+      (folded, foldedSections) = folds[viewKey] ?? ([], [])
+      restorePresentation(working?.display)
+    }
+    #if os(iOS)
+      // A selected task pushes a detail controller on iPhone.
+      restorePlace(viewKey, rows: [])
+    #else
+      restorePlace(viewKey, rows: visible)
+    #endif
   }
   func receive(_ url: URL) {
+    if url.scheme == "haru-tasks", url.host == "habits" {
+      browse(.habits)
+      if let record = catalog.groups(.habit).first(where: { $0.id == url.lastPathComponent }) { openHabit(record) }
+      return
+    }
     if url.scheme == "haru-tasks", url.host == "today" { browse(.today); return }
-    if url.scheme == "haru-tasks", url.host == "focus" { review = .focus; return }
+    if url.scheme == "haru-tasks", url.host == "focus" { show(.focus); return }
     if url.scheme == "haru-tasks", url.host == "clip" {
       guard !Privacy.shared.locked, url.absoluteString.utf8.count <= 32768,
         let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
@@ -341,84 +2617,133 @@ enum Scope: String, CaseIterable {
     }
     guard let row = resolve(url) else { return }
     checkpoint()
-    filter = SearchFilter()
     browse(
-      row.trashed ? .trash : row.canceled != nil ? .canceled : row.completed == nil ? .all : .done)
+      row.trashed ? .trash : row.canceled != nil ? .canceled : row.completed == nil ? .all : .done,
+      criteria: SearchFilter())
+    displaySearchResults()
+    folded.removeAll()
+    foldedSections.removeAll()
     selected = row.id
   }
   func refresh() {
+    if syncingRows { syncAgain = true; return }
     reload()
+    refreshDay()
+  }
+
+  private func refreshDay() {
+    refreshHabitWidget()
     if Date() >= endOfDay {
       objectWillChange.send()
       recordsChanged()
     }
   }
   func create(_ title: String = "") {
-    guard !title.isEmpty else {
-      endSelection()
-      if !canCapture { browse(.inbox) }
-      captureRequest += 1
+    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      openComposer()
       return
     }
-    if title.contains(where: { $0.isNewline }) {
-      do {
-        proposed = try TaskAccess.titles(title)
-        if proposed.count > 1 {
-          proposing = true
-          return
+    _ = captureTask(trimmed, parseInput: true)
+  }
+
+  func createInlineTask(_ title: String, context: TaskCreationContext? = nil) -> Bool {
+    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard canCapture, !trimmed.isEmpty else { return false }
+    return captureTask(trimmed, parseInput: false, context: context)
+  }
+
+  private func captureTask(
+    _ trimmed: String, parseInput: Bool, context: TaskCreationContext? = nil
+  ) -> Bool {
+    let resolved = TaskComposerCoordinator.resolveContext(
+      context ?? currentCreationContext(), catalog: buildCatalogSnapshot(), now: Date())
+    var task = Todo(
+      title: trimmed,
+      planned: resolved.planned.map { Date(timeIntervalSinceReferenceDate: $0) },
+      duration: resolved.duration,
+      priority: resolved.priority,
+      parentID: resolved.parentId,
+      section: resolved.section,
+      status: resolved.statusId,
+      milestoneID: resolved.milestoneId,
+      revision: 1,
+      collectionID: resolved.projectId,
+      tagIDs: resolved.labelIds.isEmpty ? nil : resolved.labelIds
+    )
+    if parseInput, !trimmed.contains(where: { $0.isNewline }) {
+      let options = inputOptions(references: trimmed.contains("/blocked:"))
+      InputPlan.read(trimmed, .tasks, "capture", options)?.apply(to: &task)
+    }
+    do {
+      remember(try TaskAccess.create([task]), action: "capture")
+      reload()
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+  enum RelatedCreationKind {
+    case subtask, related, parent, blocked, blocking
+  }
+  @discardableResult func createRelatedTask(
+    title rawTitle: String, from row: Todo, kind: RelatedCreationKind
+  ) -> Bool {
+    let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !title.isEmpty, !row.trashed else { return false }
+    guard !hasDrafts else {
+      error = "Save your drafts before changing tasks."
+      return false
+    }
+    do {
+      switch kind {
+      case .subtask:
+        let child = Todo(
+          title: title, parentID: row.id.uuidString, revision: 1,
+          collectionID: row.collectionID, tagIDs: row.tagIDs)
+        remember(try TaskAccess.create([child]), action: "capture")
+        reload()
+        folded.remove(row.id)
+        selected = child.id
+      case .related:
+        var related = Todo(
+          title: title, revision: 1, collectionID: row.collectionID, tagIDs: row.tagIDs)
+        related.links = [EntityLink(source: related.ref, target: row.ref, relation: .related)]
+        remember(try TaskAccess.create([related]), action: "capture")
+        reload()
+        selected = related.id
+      case .parent:
+        let parent = Todo(
+          title: title, revision: 1, collectionID: row.collectionID, tagIDs: row.tagIDs)
+        remember(try TaskAccess.create([parent]), action: "capture")
+        reload()
+        if let latest = item(row.id) {
+          _ = change([latest], "parent", .project(parent.id.uuidString))
         }
-      } catch {
-        self.error = error.localizedDescription
-        return
+        selected = parent.id
+      case .blocked:
+        let blocked = Todo(
+          title: title, dependencies: [row.id.uuidString], revision: 1,
+          collectionID: row.collectionID, tagIDs: row.tagIDs)
+        remember(try TaskAccess.create([blocked]), action: "capture")
+        reload()
+        selected = blocked.id
+      case .blocking:
+        let blocker = Todo(
+          title: title, revision: 1, collectionID: row.collectionID, tagIDs: row.tagIDs)
+        remember(try TaskAccess.create([blocker]), action: "capture")
+        reload()
+        if let latest = item(row.id) {
+          _ = change([latest], "require", .project(blocker.id.uuidString))
+        }
+        selected = blocker.id
       }
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
     }
-    captureRows([title])
-  }
-  func captureRows(_ titles: [String]) {
-    guard !titles.isEmpty else { return }
-    let planned =
-      scope == .today
-      ? Date()
-      : scope == .upcoming ? captureDate : nil
-    let defaults = UserDefaults.standard
-    let priority = defaults.integer(forKey: "taskDefaultPriority")
-    let duration = defaults.integer(forKey: "taskDefaultDuration")
-    let options = inputOptions(references: titles.contains { $0.contains("/blocked:") })
-    let rows = titles.map { title in
-      var task = Todo(
-        title: title, planned: planned, duration: duration > 0 ? duration : nil,
-        priority: (1...3).contains(priority) ? priority : nil, waiting: scope == .waiting ? true : nil,
-        someday: scope == .someday ? true : nil, revision: 1,
-        collectionID: group.isEmpty ? nil : group, tagIDs: tagFilter.map { [$0] })
-      if !title.contains(where: { $0.isNewline }) {
-        InputPlan.read(title, .tasks, "capture", options, dismissed: ignoredInput)?.apply(to: &task)
-      }
-      return task
-    }
-    do {
-      remember(try TaskAccess.create(rows), action: "capture")
-      if scope == .done || scope == .canceled || scope == .trash || area != nil { browse() }
-      self.filter = SearchFilter(tag: tagFilter)
-      reload()
-      capture = ""
-      selected = nil
-      captureRequest += 1
-    } catch { self.error = error.localizedDescription }
-  }
-  func addSubtask() {
-    let title = subtaskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !title.isEmpty, let parent = item(subtaskParent), !parent.trashed else { return }
-    let child = Todo(
-      title: title, parentID: parent.id.uuidString, revision: 1, collectionID: parent.collectionID,
-      tagIDs: parent.tagIDs)
-    do {
-      remember(try TaskAccess.create([child]), action: "capture")
-      reload()
-      subtaskParent = nil
-      subtaskTitle = ""
-      folded.remove(parent.id)
-      selected = child.id
-    } catch { self.error = error.localizedDescription }
   }
   func duplicate(_ row: Todo) {
     do {
@@ -429,33 +2754,441 @@ enum Scope: String, CaseIterable {
       selected = id
     } catch { self.error = error.localizedDescription }
   }
-  @discardableResult func change(_ rows: [Todo], _ command: String, _ value: TaskValue? = nil)
+  @discardableResult func change(
+    _ rows: [Todo], _ command: String, _ value: TaskValue? = nil, confirmed: Bool = false, fromDrop: Bool = false
+  )
     -> Bool
   {
     guard !hasDrafts else {
       error = "Save your drafts before changing tasks."
       return false
     }
+    let finishing: Bool
+    if case .stage(let stage) = value {
+      finishing = stage.category == "done"
+    } else {
+      finishing = command == "complete" || command == "toggle"
+    }
+    if !confirmed && finishing && confirmCompletion(rows, resolve: { [weak self] rows, all in
+      guard let self else { return }
+      if self.change(rows, all ? "completeAll" : command, value, confirmed: true, fromDrop: fromDrop), !fromDrop {
+        for row in rows { self.recentlyCompleted.insert(row.id) }
+      }
+    }) { return false }
+    if !confirmed && command == "trash" && confirmTrashWithSubtasks(rows, resolve: { [weak self] current, deleteAll in
+      guard let self else { return }
+      let rootIDs = Set(current.map(\.id))
+      if deleteAll {
+        let descendants = self.activeDescendants(of: current)
+        if self.change(current + descendants, "trash", confirmed: true) {
+          if let sel = self.selected, rootIDs.contains(sel) || descendants.contains(where: { $0.id == sel }) {
+            self.selected = nil
+          }
+        }
+      } else {
+        let rootStrings = Set(current.map { $0.id.uuidString })
+        let directChildren = self.items.filter { !$0.trashed && $0.parentID.map(rootStrings.contains) == true }
+        if !directChildren.isEmpty {
+          _ = self.change(directChildren, "parent", nil, confirmed: true)
+        }
+        let refreshed = current.compactMap { self.item($0.id) }.filter { !$0.trashed }
+        if !refreshed.isEmpty, self.change(refreshed, "trash", confirmed: true) {
+          if let sel = self.selected, rootIDs.contains(sel) { self.selected = nil }
+        }
+      }
+    }) { return false }
+    func didChange() {
+      if command == "trash" {
+        let message = rows.count == 1 ? "Task moved to Trash" : "\(rows.count) tasks moved to Trash"
+        showTrashNotice(message)
+      }
+      let preservesSelection = [
+        "stage", "priority", "deadline", "schedule", "milestone", "section",
+        "require", "release", "repeat", "snooze", "focus", "stop",
+      ].contains(command)
+      if !preservesSelection && selecting {
+        var validIDs = Set(visible.map(\.id))
+        if let selectedID = selected, let selectedTask = item(selectedID) {
+          validIDs.formUnion(activeDescendants(of: [selectedTask]).map(\.id))
+        }
+        reconcileSelection(visibleIDs: validIDs)
+      }
+    }
+    if fromDrop {
+      return submitDrop(action: command, write: { try TaskAccess.change(rows, command, value) }) { [self] success in
+        guard success else { return }
+        lastToggle = nil
+        if finishing || command == "completeAll" {
+          for row in rows { recentlyCompleted.insert(row.id) }
+        }
+        didChange()
+      }
+    }
     do {
       remember(try TaskAccess.change(rows, command, value), action: command)
       error = nil
       lastToggle = nil
       reload()
-      endSelection()
+      didChange()
       return true
     } catch {
       self.error = error.localizedDescription
       return false
     }
   }
+  func changeFromDrop(_ rows: [Todo], _ command: String, _ value: TaskValue? = nil) -> Bool {
+    change(rows, command, value, fromDrop: true)
+  }
+  func bulkComplete(_ rows: [Todo]) {
+    let active = rows.filter { $0.completed == nil && $0.canceled == nil }
+    guard !active.isEmpty else { return }
+    if change(active, "complete") {
+      for row in active { recentlyCompleted.insert(row.id) }
+      reconcileSelection(visibleIDs: Set(visible.map(\.id)))
+    }
+  }
+  func bulkReopen(_ rows: [Todo]) {
+    let closed = rows.filter { $0.completed != nil || $0.canceled != nil }
+    guard !closed.isEmpty else { return }
+    if change(closed, "reopen") {
+      for row in closed { recentlyCompleted.remove(row.id) }
+      reconcileSelection(visibleIDs: Set(visible.map(\.id)))
+    }
+  }
+  @Published var pendingBulkPaste: HaruPastePlan?
+
+  private func buildTransferTask(_ row: Todo, depth: Int = 0) -> HaruTransferTask {
+    let children: [HaruTransferTask]
+    if depth < 12 {
+      children = items
+        .filter { $0.parentID == row.id.uuidString && !$0.trashed }
+        .map { buildTransferTask($0, depth: depth + 1) }
+    } else {
+      children = []
+    }
+    let labelNames = (row.tagIDs ?? []).compactMap { id in
+      catalog.groups(.tag).first(where: { $0.id == id })?.name
+    }
+    return HaruTransferTask(
+      localId: row.id.uuidString,
+      title: row.title,
+      description: row.body.isEmpty ? nil : row.body,
+      priority: row.priority.map(Int64.init),
+      labels: labelNames,
+      dueDate: row.date?.timeIntervalSinceReferenceDate,
+      scheduledDate: row.planned?.timeIntervalSinceReferenceDate,
+      estimate: row.duration.map(Int64.init),
+      completed: row.completed != nil,
+      recurrenceRule: nil,
+      checklist: [],
+      children: children
+    )
+  }
+
+  func copyTasks(_ rows: [Todo], projectName: String? = nil) {
+    guard !rows.isEmpty else { return }
+    let rowIDs = Set(rows.map { $0.id.uuidString })
+    // Avoid duplicating children already selected alongside their parent
+    let roots = rows.filter { row in
+      guard let parent = row.parentID else { return true }
+      return !rowIDs.contains(parent)
+    }
+    let transferTasks = roots.map { buildTransferTask($0) }
+    let fragment = HaruClipboardFragment(
+      kind: projectName != nil ? "task-project" : "task-selection",
+      sourceApp: "tasks",
+      projectName: projectName,
+      tasks: transferTasks
+    )
+    let mdLines = rows.map { row in
+      let box = row.completed != nil ? "x" : " "
+      return "- [\(box)] \(row.name)"
+    }
+    let plain = mdLines.joined(separator: "\n")
+    HaruClipboard.writeFragment(fragment, plainText: plain, markdown: plain)
+    feedback.post(.linkCopied(count: rows.count))
+  }
+
+  func copyProject(_ group: CollectionRecord) {
+    let projectTasks = items.filter { $0.collectionID == group.id && !$0.trashed && $0.parentID == nil }
+    guard !projectTasks.isEmpty else { return }
+    copyTasks(projectTasks, projectName: group.name)
+  }
+
+  @discardableResult func pasteTasks(confirmLargeBatch: Bool = false) -> Bool {
+    guard !hasDrafts else {
+      error = "Save your drafts before changing tasks."
+      return false
+    }
+    // Do not silently create completed/canceled tasks inside closed views
+    guard scope != .trash && scope != .done && scope != .canceled else {
+      return false
+    }
+    let snapshot = HaruClipboard.readSnapshot(destination: .taskList)
+    guard let plan = HaruClipboardPlanner.plan(snapshot),
+      plan.action == "create-tasks",
+      let planned = plan.tasks, !planned.isEmpty
+    else { return false }
+
+    if plan.needsConfirmation == true && !confirmLargeBatch {
+      pendingBulkPaste = plan
+      return false
+    }
+    return commitPlannedTasks(planned)
+  }
+
+  @discardableResult func confirmPendingBulkPaste() -> Bool {
+    guard let plan = pendingBulkPaste, let planned = plan.tasks else { return false }
+    pendingBulkPaste = nil
+    return commitPlannedTasks(planned)
+  }
+
+  private func commitPlannedTasks(_ planned: [HaruPlannedTask]) -> Bool {
+    let context = currentCreationContext()
+    let resolved = TaskComposerCoordinator.resolveContext(
+      context, catalog: buildCatalogSnapshot(), now: Date())
+    let tagByName = Dictionary(
+      catalog.groups(.tag).map { ($0.name.lowercased(), $0.id) },
+      uniquingKeysWith: { first, _ in first }
+    )
+    var toCreate: [Todo] = []
+
+    func appendTree(_ node: HaruPlannedTask, parentID: String?) {
+      let trimmed = node.title.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return }
+      let resolvedLabels = (node.labels ?? []).compactMap { tagByName[$0.lowercased()] }
+      let mergedLabels = resolvedLabels.isEmpty ? resolved.labelIds : resolvedLabels
+      var body = node.description ?? ""
+      if let checklist = node.checklist, !checklist.isEmpty {
+        let lines = checklist.map { "- [\($0.completed ? "x" : " ")] \($0.title)" }.joined(separator: "\n")
+        body = body.isEmpty ? lines : body + "\n\n" + lines
+      }
+      var task = Todo(
+        title: trimmed,
+        body: body,
+        date: node.dueDate.map { Date(timeIntervalSinceReferenceDate: $0) },
+        planned: node.scheduledDate.map { Date(timeIntervalSinceReferenceDate: $0) }
+          ?? resolved.planned.map { Date(timeIntervalSinceReferenceDate: $0) },
+        duration: node.estimate.map(Int.init) ?? resolved.duration,
+        priority: node.priority.map(Int.init) ?? resolved.priority,
+        parentID: parentID ?? resolved.parentId,
+        section: parentID == nil ? resolved.section : nil,
+        status: resolved.statusId,
+        milestoneID: resolved.milestoneId,
+        revision: 1,
+        collectionID: resolved.projectId,
+        tagIDs: mergedLabels.isEmpty ? nil : mergedLabels
+      )
+      if node.completed == true {
+        task.completed = Date()
+      }
+      toCreate.append(task)
+      for child in node.children ?? [] {
+        appendTree(child, parentID: task.id.uuidString)
+      }
+    }
+
+    for node in planned {
+      appendTree(node, parentID: nil)
+    }
+    guard !toCreate.isEmpty else { return false }
+    do {
+      let token = try TaskAccess.create(toCreate)
+      remember(token, action: "paste")
+      reload()
+      selected = toCreate.first?.id
+      return true
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+  }
+
+  private func copyToPasteboard(_ text: String) {
+    guard !text.isEmpty else { return }
+    #if os(macOS)
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString(text, forType: .string)
+    #else
+      UIPasteboard.general.string = text
+    #endif
+  }
+  func copyLinks(_ rows: [Todo]) {
+    guard !rows.isEmpty else { return }
+    copyToPasteboard(rows.map(\.referenceText).joined(separator: "\n"))
+    feedback.post(.linkCopied(count: rows.count))
+  }
+  func copyTitles(_ rows: [Todo]) {
+    copyToPasteboard(rows.map(\.name).joined(separator: "\n"))
+  }
+  func copyMarkdown(_ rows: [Todo]) {
+    let lines = rows.map { row in
+      let box = row.completed != nil ? "x" : " "
+      return "- [\(box)] [\(row.name)](\(row.referenceText))"
+    }
+    copyToPasteboard(lines.joined(separator: "\n"))
+  }
+  func copyIdentifier(_ row: Todo, withTitle: Bool = false) {
+    guard let identifier = catalog.identifier(for: row) else { return }
+    copyToPasteboard(withTitle ? identifier + " " + row.name : identifier)
+  }
+  func copyIDs(_ rows: [Todo]) {
+    copyToPasteboard(rows.map { $0.id.uuidString }.joined(separator: "\n"))
+  }
+  func togglePinned(_ rows: [Todo]) {
+    let targetValue = !rows.allSatisfy(\.pinned)
+    for row in rows {
+      guard var updated = item(row.id) else { continue }
+      updated.pinned = targetValue
+      save(updated)
+    }
+  }
+  func toggleSubscribed(_ rows: [Todo]) {
+    let targetValue = !rows.allSatisfy(\.isSubscribed)
+    for row in rows {
+      guard var updated = item(row.id) else { continue }
+      updated.subscribed = targetValue ? nil : false
+      save(updated)
+    }
+  }
+  @discardableResult func addComment(_ rawBody: String, to row: Todo, files: [String: Data] = [:], media: DraftMedia? = nil) -> Bool {
+    let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty || !files.isEmpty, var updated = item(row.id), !updated.trashed else { return false }
+    var list = updated.comments ?? []
+    var ids = [String]()
+    var placements = media?.placements
+    do {
+      for (name, data) in files.sorted(by: { $0.key < $1.key }) {
+        let pending = media?.records[name]
+        var record = try stageAttachment(data, named: pending?.name ?? name, for: row.id)
+        record.displayFraction = pending?.displayFraction
+        if let pending {
+          placements = placements?.map { $0.id == pending.id ? DocumentEmbed(offset: $0.offset, id: record.id) : $0 }
+        }
+        var map = updated.attachments ?? [:]
+        map[record.id] = record
+        updated.attachments = map
+        ids.append(record.id)
+      }
+    } catch {
+      self.error = error.localizedDescription
+      return false
+    }
+    let document = RichDocument(body: media == nil ? trimmed : rawBody, runs: media?.runs, embeds: placements ?? [])
+    list.append(TaskComment(runs: document.runs, attachmentIDs: ids.isEmpty ? nil : ids,
+      embeds: document.embeds.isEmpty ? nil : document.embeds, body: document.body, at: Date()))
+    updated.comments = list
+    save(updated)
+    return true
+  }
+  func deleteComment(_ commentID: String, from row: Todo) {
+    guard !row.trashed, var updated = item(row.id) else { return }
+    var list = updated.comments ?? []
+    let removed = list.first { $0.id == commentID }?.attachmentIDs ?? []
+    list.removeAll { $0.id == commentID }
+    updated.comments = list.isEmpty ? nil : list
+    for id in removed where !updated.embeddedAttachmentIDs.contains(id) { updated.attachments?[id] = nil }
+    save(updated)
+  }
+  func setReminder(_ rows: [Todo], to date: Date?) {
+    let defaultEarlyAlert = UserDefaults.standard.integer(forKey: "taskDefaultEarlyAlert")
+    for row in rows {
+      guard var updated = item(row.id) else { continue }
+      updated.reminder = date
+      if date == nil {
+        updated.alertMinutes = nil
+        updated.snoozedUntil = nil
+      } else if updated.alertMinutes == nil, defaultEarlyAlert > 0 {
+        updated.alertMinutes = [defaultEarlyAlert]
+      }
+      save(updated)
+    }
+  }
+  func linkedNotes(for row: Todo) -> [EntityRef] {
+    row.links.filter { $0.target.domain == .notes }.map(\.target)
+  }
+  func openNoteInNotes(_ ref: EntityRef) {
+    #if os(macOS)
+      follow(ref)
+    #else
+      UIApplication.shared.open(ref.domain.entityURL(ref.id))
+    #endif
+  }
+  func openNewDocumentInNotes(for row: Todo) {
+    var components = URLComponents()
+    components.scheme = Kind.notes.scheme
+    components.host = "new"
+    components.queryItems = [
+      URLQueryItem(name: "title", value: row.name),
+      URLQueryItem(name: "task", value: row.id.uuidString),
+    ]
+    guard let url = components.url else { return }
+    #if os(macOS)
+      guard let app = Kind.notes.application else {
+        error = "Haru Notes is unavailable."
+        return
+      }
+      NSWorkspace.shared.open([url], withApplicationAt: app, configuration: .init()) {
+        _, failure in
+        if let failure { DispatchQueue.main.async { self.error = failure.localizedDescription } }
+      }
+    #else
+      UIApplication.shared.open(url)
+    #endif
+  }
+  func duplicateSelected(_ rows: [Todo]) {
+    for row in rows {
+      _ = try? TaskAccess.duplicate(row)
+    }
+    reload()
+  }
   func toggle(_ row: Todo) {
     if row.canceled != nil {
-      change([row], "restore")
+      change([row], "reopen")
       return
     }
+    let wasOpen = row.completed == nil
+    let position = wasOpen && layout == .list && query.isEmpty
+      ? matchingRows.firstIndex(where: { $0.id == row.id }) : nil
     if change([row], "toggle") {
+      if wasOpen {
+        completionOffsets[row.id] = position
+        recentlyCompleted.insert(row.id)
+      } else {
+        completionOffsets[row.id] = nil
+        recentlyCompleted.remove(row.id)
+      }
       lastToggle = row
-      selected = nil
+      if wasOpen {
+        feedback.post(
+          .taskCompleted(title: row.name) { [weak self] in
+            self?.undoToggle()
+          })
+      } else {
+        if let parentID = row.parentID.flatMap(UUID.init(uuidString:)),
+          let parent = item(parentID), !parent.trashed, parent.completed != nil
+        {
+          feedback.dismissToast(id: reopenParentToastID)
+          feedback.present(FeedbackItem(
+            id: reopenParentToastID, dedupeKey: "tasks.reopenParent.\(parent.id.uuidString)",
+            presentation: .toast, severity: .neutral, priority: .normal, lifetime: .undoable,
+            symbol: "arrow.uturn.backward.circle",
+            title: String(localized: "Reopened “\(row.name)”"),
+            detail: String(localized: "Parent “\(parent.name)” is still completed."),
+            action: FeedbackAction(title: String(localized: "Reopen parent")) { [weak self] in
+              guard let self, let latestParent = self.item(parent.id),
+                !latestParent.trashed, latestParent.completed != nil
+              else { return }
+              _ = self.change([latestParent], "reopen")
+            }
+          ))
+        } else {
+          feedback.post(
+            .taskReopened(title: row.name) { [weak self] in
+              self?.undoToggle()
+            })
+        }
+      }
     }
   }
   func navigate(_ direction: Int) {
@@ -465,12 +3198,11 @@ enum Scope: String, CaseIterable {
     selected = list[min(list.count - 1, max(0, i + direction))].id
   }
   func move(_ row: Todo, _ direction: Int) {
-    var siblings = visible.filter { $0.parentID == row.parentID }
+    let siblings = visible.filter { $0.parentID == row.parentID }
     guard let i = siblings.firstIndex(where: { $0.id == row.id }),
       siblings.indices.contains(i + direction)
     else { return }
-    siblings.swapAt(i, i + direction)
-    change(siblings, group.isEmpty ? "rank" : "position")
+    _ = reorderTasks([row], relativeTo: siblings[i + direction], after: direction > 0)
   }
   func undoToggle() {
     guard lastToggle != nil, actionName == "toggle", !redoing else { return }
@@ -478,8 +3210,12 @@ enum Scope: String, CaseIterable {
     if redoing { lastToggle = nil }
   }
   func trash(_ row: Todo) {
-    if row.trashed { organize([row], "restore") } else { change([row], "trash") }
-    selected = nil
+    if row.trashed {
+      restoreFromTrash([row])
+      selected = nil
+    } else if change([row], "trash") {
+      if selected == row.id { selected = nil }
+    }
   }
 }
 typealias AppModel = TaskList

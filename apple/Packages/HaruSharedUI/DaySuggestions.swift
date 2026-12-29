@@ -89,9 +89,9 @@
       Section("On " + day.formatted(date: .abbreviated, time: .omitted)) {
         Text("Preview only. Health and Photos data stay out of your entries and exports.").font(
           .caption)
-        Button("Show steps from Health") { Task { await state.loadSteps(day) } }
+        HaruButton("Show steps from Health") { Task { await state.loadSteps(day) } }
         if let steps = state.steps { Text(steps) }
-        Button("Show photos taken this day") { Task { await state.loadPhotos(day) } }
+        HaruButton("Show photos taken this day") { Task { await state.loadPhotos(day) } }
         if let status = state.photoStatus { Text(status).font(.caption) }
         if !state.photos.isEmpty {
           ScrollView(.horizontal) {

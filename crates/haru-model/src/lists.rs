@@ -153,9 +153,9 @@ pub fn normalize(before: &str, body: &str) -> String {
     }
     let mut old = Outline::default();
     let mut continuation = vec![false; common];
-    let mut history = crate::writing::Fence::default();
+    let mut history = crate::markdown::fences(before);
     for (i, line) in previous.iter().enumerate() {
-        if history.code(line) {
+        if history.next().unwrap_or(false) {
             old.clear();
             continue;
         }
@@ -170,13 +170,13 @@ pub fn normalize(before: &str, body: &str) -> String {
         }
     }
     let mut outline = Outline::default();
-    let mut fence = crate::writing::Fence::default();
+    let mut fence = crate::markdown::fences(body);
     let boundary = lines.len() - common;
     lines
         .iter()
         .enumerate()
         .map(|(i, line)| {
-            if fence.code(line) {
+            if fence.next().unwrap_or(false) {
                 outline.clear();
                 return line.to_string();
             }
@@ -265,5 +265,15 @@ mod tests {
         for plain in ["-", "-- ", "a - ", "1.2 ", "+1. ", ". ", "１. ", "1.abc "] {
             assert!(marker(plain).is_null());
         }
+    }
+}
+
+#[cfg(test)]
+proptest::proptest! {
+    #[test]
+    fn restore_list_depth(word in "[a-z한🌱]{1,32}") {
+        let body = format!("- parent\n- {word}\n  - child");
+        let nested = shift(&body, 1, true).unwrap();
+        assert_eq!(shift(&nested, 1, false).unwrap(), body);
     }
 }

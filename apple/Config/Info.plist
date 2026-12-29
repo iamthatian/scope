@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
     <key>NSServices</key>
     <array><dict>
       <key>NSMenuItem</key><dict><key>default</key><string>Capture in Haru $(HARU_DOMAIN)</string></dict>
@@ -40,6 +42,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Show Apple Calendar events when requested. Only Tasks can add a time block you confirm.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Attach your current location to a journal entry when you choose Current Location.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

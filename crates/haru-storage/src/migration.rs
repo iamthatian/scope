@@ -44,8 +44,8 @@ mod tests {
     use super::*;
     #[test]
     fn preserves_wal_and_refuses_overwrite() {
-        let dir = std::env::temp_dir().join(format!("haru-migration-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         let src = dir.join("old.sqlite");
         let dest = dir.join("new.sqlite");
         let db = Connection::open(&src).unwrap();
@@ -64,6 +64,5 @@ mod tests {
         assert_eq!(count(&dest), 1);
         assert_eq!(count(&src), 2);
         drop(db);
-        fs::remove_dir_all(dir).unwrap();
     }
 }

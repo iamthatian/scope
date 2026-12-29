@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 const MAGIC: &[u8] = b"HARU-FILE\x01";
-const LIMIT: usize = 32 * 1024 * 1024;
+use haru_text::MAX_FILE_BYTES as LIMIT;
 fn header(d: Domain) -> Vec<u8> {
     [MAGIC, d.name().as_bytes(), &[0]].concat()
 }
@@ -23,20 +23,25 @@ fn packet(d: Domain, body: &[u8]) -> Result<Vec<u8>> {
 pub fn file_key(d: Domain, body: &[u8]) -> Result<String> {
     Ok(key(&packet(d, body)?))
 }
+pub(crate) use haru_model::markdown::valid_key;
+
+// Keep conservative retention for raw attachments, including incomplete edits.
 pub(crate) fn references(body: &str) -> impl Iterator<Item = &str> {
     body.split("](haru-file:").skip(1).filter_map(|part| {
         let id = part.get(..67)?;
-        (part.as_bytes().get(67) == Some(&b')')
-            && id.starts_with("u1-")
-            && id[3..].bytes().all(|c| c.is_ascii_hexdigit()))
-        .then_some(id)
+        (part.as_bytes().get(67) == Some(&b')') && valid_key(id)).then_some(id)
     })
 }
 pub fn row_references(row: &Value) -> impl Iterator<Item = &str> {
-    references(row["body"].as_str().unwrap_or("")).chain(
-        row["board"].as_object().into_iter().flat_map(|m| m.values())
-            .filter_map(|card| card["image"].as_str())
-    )
+    references(row["body"].as_str().unwrap_or(""))
+        .chain(haru_model::attachments::blob_keys(row))
+        .chain(
+            row["board"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.values())
+                .filter_map(|card| card["image"].as_str()),
+        )
 }
 pub(crate) fn write(
     tx: &Transaction,

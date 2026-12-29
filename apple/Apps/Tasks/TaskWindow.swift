@@ -1,0 +1,302 @@
+#if os(macOS)
+import AppKit
+import Combine
+import Observation
+
+/// AppKit owns the toolbar and all three task surfaces in each pane.
+final class TaskWindowContent: NSView {
+  private let workspace: TaskList
+  private let chrome: NSView
+  // Keep the semantic color stable across updates. Recreating the dynamic
+  // NSColor makes an unchanged style compare unequal and repaints every card.
+  private let paper = boardColor(HaruColors.surfaceBase)
+  private var panes: [ObjectIdentifier: Pane] = [:]
+  private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+  override var isFlipped: Bool { true }
+
+  @MainActor private final class Pane {
+    weak var model: TaskList?
+    var rect = CGRect.zero
+    var owner: UUID?
+    var board: BoardRoot?
+    var list: TaskListTable?
+    var matrix: PriorityMatrix?
+    var toolbar: TaskToolbar?
+    var mode: TaskLayout?
+    var preparation: Task<Void, Never>?
+    var revision: UInt64?
+    var projection: AnyCancellable?
+    deinit { preparation?.cancel() }
+
+    func prepareIfIdle(_ w: TaskList) {
+      #if HARU_BENCH
+      if ProcessInfo.processInfo.environment["HARU_DENSE_SWITCH"] != nil { return }
+      #endif
+      guard revision != w.rowsRevision else { return }
+      revision = w.rowsRevision
+      preparation?.cancel()
+      preparation = Task { @MainActor [weak w] in
+        do {
+          try await Task.sleep(for: .milliseconds(400))
+          while let last = w?.lastListScroll, last.duration(to: .now) < .milliseconds(400) {
+            try await Task.sleep(until: last.advanced(by: .milliseconds(400)), clock: .continuous)
+          }
+          await w?.prepareBoard()
+        } catch { return }
+      }
+    }
+    var current: NSView? {
+      switch mode {
+      case .board: board
+      case .list: list
+      case .matrix: matrix
+      default: nil
+      }
+    }
+    func discardInactive() {
+      if mode != .board { board?.removeFromSuperview(); board = nil }
+      if mode != .list { list?.removeFromSuperview(); list = nil }
+      if mode != .matrix { matrix?.removeFromSuperview(); matrix = nil }
+    }
+    var observingRows = false
+    var changes: AnyCancellable?
+    var display: NSPopover?
+    var settings: BoardSettings?
+  }
+
+  init(_ model: TaskList, chrome: NSView) {
+    workspace = model
+    self.chrome = chrome
+    super.init(frame: .zero)
+    wantsLayer = true
+    clipsToBounds = true
+    addSubview(chrome)
+    chrome.autoresizingMask = [.width, .height]
+    model.desktop = self
+    pressure.setEventHandler { [weak self] in
+      guard let self else { return }
+      for pane in self.panes.values {
+        pane.discardInactive()
+        pane.model?.releaseLayoutCaches()
+      }
+    }
+    pressure.resume()
+  }
+  required init?(coder: NSCoder) { fatalError("Programmatic Tasks window") }
+
+  func place(_ w: TaskList, in rect: CGRect, owner: UUID) {
+    let key = ObjectIdentifier(w)
+    let pane = panes[key] ?? Pane()
+    if pane.model == nil {
+      pane.model = w
+      pane.changes = w.objectWillChange.sink { [weak self] _ in self?.needsLayout = true }
+      pane.projection = w.dropProjection.objectWillChange.sink { [weak self] _ in self?.needsLayout = true }
+      panes[key] = pane
+    }
+    pane.owner = owner
+    pane.rect = rect
+    refresh(w)
+  }
+
+  func remove(_ w: TaskList, owner: UUID) {
+    let key = ObjectIdentifier(w)
+    guard let pane = panes[key], pane.owner == owner else { return }
+    pane.display?.close()
+    pane.mode = nil
+    pane.discardInactive()
+    pane.toolbar?.removeFromSuperview()
+    panes[key] = nil
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsLayout = true
+  }
+  override func viewDidChangeBackingProperties() {
+    super.viewDidChangeBackingProperties()
+    needsLayout = true
+  }
+  override var wantsUpdateLayer: Bool { true }
+  override func updateLayer() { layer?.backgroundColor = paper.cgColor }
+
+  override func layout() {
+    super.layout()
+    if chrome.frame != bounds { chrome.frame = bounds }
+    for pane in Array(panes.values) {
+      if let w = pane.model { refresh(w) }
+    }
+  }
+
+  func refresh(_ w: TaskList) {
+    guard let pane = panes[ObjectIdentifier(w)] else { return }
+    // Selection and disclosure are deliberately independent of the library's
+    // Combine publisher. Observe once per pane, then rearm on the next layout
+    // after all mutations in the current input event have finished.
+    if !pane.observingRows {
+      pane.observingRows = true
+      withObservationTracking {
+        _ = w.selecting
+        _ = w.selection
+        _ = w.foldedSections
+      } onChange: { [weak self, weak pane] in
+        MainActor.assumeIsolated {
+          pane?.observingRows = false
+          self?.needsLayout = true
+        }
+      }
+    }
+    let show = w.ready && w.graphFocus == nil && (w.selected == nil || w.selecting)
+      && !pane.rect.isEmpty && !Privacy.shared.locked
+    let next: TaskLayout? = show ? (w.isHistory || w.scope == .trash ? .list : w.layout) : nil
+    let open: (Todo) -> Void = { [weak w] row in
+      w?.highlighted = nil
+      w?.selected = row.id
+    }
+    if next != pane.mode {
+      pane.display?.close()
+      if let old = pane.current {
+        (old as? BoardRoot)?.update(open: open, active: false, style: BoardStyle())
+        (old as? TaskListTable)?.deactivate()
+        if let responder = window?.firstResponder as? NSView, responder.isDescendant(of: old) {
+          window?.makeFirstResponder(nil)
+        }
+        old.setFrameOrigin(CGPoint(x: -old.frame.width, y: 0))
+        old.setAccessibilityChildren([])
+      }
+      pane.mode = next
+      pane.current?.setAccessibilityChildren(nil)
+    }
+    guard let next, [.list, .matrix, .board].contains(next) else {
+      pane.toolbar?.isHidden = true
+      return
+    }
+    pane.prepareIfIdle(w)
+    if w.scope != .trash && !w.isHabitScope && w.scope != .sessionHistory {
+      let toolbar = pane.toolbar ?? TaskToolbar(w: w, owner: workspace)
+      if pane.toolbar == nil {
+        pane.toolbar = toolbar
+        addSubview(toolbar, positioned: .below, relativeTo: chrome)
+      }
+      toolbar.isHidden = false
+      toolbar.frame = CGRect(x: pane.rect.minX, y: 0, width: pane.rect.width, height: 44)
+      toolbar.update()
+    } else { pane.toolbar?.isHidden = true }
+    if pane.display?.isShown == true { pane.settings?.configure(w) }
+    let inset = w.rightSidebarVisible && pane.rect.width >= 570 ? min(300, max(254, pane.rect.width - 365)) + 24 : 0
+    let style = BoardStyle(
+      displayScale: window?.backingScaleFactor ?? 2,
+      dark: effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua,
+      rtl: userInterfaceLayoutDirection == .rightToLeft,
+      accessibilityReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+      inspectorInset: inset, paper: paper)
+    var area = pane.rect
+    if next != .list {
+      area = area.insetBy(dx: 20, dy: 0)
+      area.size.height = max(0, area.height - 16)
+    }
+    if pane.current == nil {
+      switch next {
+      case .board: pane.board = BoardRoot(w: w, open: open)
+      case .list: pane.list = TaskListTable(w: w)
+      case .matrix: pane.matrix = PriorityMatrix(w: w, open: open)
+      default: return
+      }
+      guard let view = pane.current else { return }
+      addSubview(view, positioned: .below, relativeTo: chrome)
+    }
+    if pane.current?.frame != area { pane.current?.frame = area }
+    switch next {
+    case .board: pane.board?.update(open: open, active: true, style: style)
+    case .list: pane.list?.update(style)
+    case .matrix: pane.matrix?.update(style)
+    default: break
+    }
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    let local = convert(point, from: superview)
+    guard workspace.paletteMode == nil, !workspace.composer.isPresented,
+      !Privacy.shared.locked else { return super.hitTest(point) }
+    for pane in panes.values {
+      guard let w = pane.model, !w.composer.isPresented else { continue }
+      if let toolbar = pane.toolbar, !toolbar.isHidden, toolbar.frame.contains(local),
+        let hit = toolbar.hitTest(local) { return hit }
+      guard let surface = pane.current, surface.frame.contains(local) else { continue }
+      if w.rightSidebarVisible && local.x >= pane.rect.maxX - min(300, max(254, pane.rect.width - 365)) - 16 {
+        return super.hitTest(point)
+      }
+      if w.selecting && local.y >= pane.rect.maxY - 68 { return super.hitTest(point) }
+      if let hit = surface.hitTest(local) { return hit }
+    }
+    return super.hitTest(point)
+  }
+
+  func activatePane(at point: CGPoint) {
+    guard let other = workspace.secondPane else { return }
+    let local = convert(point, from: nil)
+    for pane in panes.values where pane.current?.frame.contains(local) == true || pane.toolbar?.frame.contains(local) == true {
+      let secondary = pane.model === other
+      if workspace.secondaryActive != secondary { workspace.secondaryActive = secondary }
+      return
+    }
+  }
+
+  func handleKey(_ event: NSEvent) -> Bool {
+    let w = workspace.activePane
+    guard let pane = panes[ObjectIdentifier(w)], pane.mode != nil, w.ownsKeyboard,
+      w.paletteMode == nil, w.panel == nil, w.editingRowID == nil, !w.composer.isPresented,
+      !w.searchActive, !Privacy.shared.locked, window?.attachedSheet == nil,
+      !(window?.firstResponder is NSTextView) else { return false }
+    if [36, 48, 49].contains(event.keyCode),
+      window?.firstResponder is AppKitTaskCell || window?.firstResponder is NSButton { return false }
+    if pane.toolbar?.handleKey(event) == true { return true }
+    return pane.mode == .list && w.handleKey(event)
+  }
+
+  func toggleSettings(_ w: TaskList, at rect: CGRect) {
+    guard let pane = panes[ObjectIdentifier(w)] else { return }
+    if let popup = pane.display, popup.isShown { popup.close(); return }
+    let settings = BoardSettings()
+    settings.configure(w)
+    settings.setFrameSize(settings.intrinsicContentSize)
+    let controller = NSViewController()
+    controller.view = settings
+    let popup = NSPopover()
+    popup.contentViewController = controller
+    popup.contentSize = settings.frame.size
+    popup.behavior = .transient
+    pane.display = popup
+    pane.settings = settings
+    popup.show(relativeTo: rect, of: self, preferredEdge: .maxY)
+  }
+}
+
+private final class TaskWindow: NSWindow {
+  override func sendEvent(_ event: NSEvent) {
+    if event.type == .leftMouseDown || event.type == .rightMouseDown {
+      (contentView as? TaskWindowContent)?.activatePane(at: event.locationInWindow)
+    }
+    if event.type == .keyDown, (contentView as? TaskWindowContent)?.handleKey(event) == true { return }
+    super.sendEvent(event)
+  }
+}
+
+final class TaskWindowController: NSWindowController {
+  init(content: TaskWindowContent, width: CGFloat) {
+    let window = TaskWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 730),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered, defer: false)
+    super.init(window: window)
+    window.title = "Haru Tasks"
+    window.titleVisibility = .hidden
+    window.titlebarAppearsTransparent = true
+    window.titlebarSeparatorStyle = .none
+    window.isReleasedWhenClosed = false
+    window.contentMinSize = NSSize(width: 710, height: 530)
+    window.contentView = content
+    window.center()
+    window.setFrameAutosaveName("Haru Tasks")
+  }
+  required init?(coder: NSCoder) { fatalError("Programmatic Tasks window") }
+}
+#endif

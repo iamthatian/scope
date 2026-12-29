@@ -1,31 +1,21 @@
 //! Calendar recurrence uses Foundation's 2001 epoch only at the JSON boundary.
 //! Keep a nominal cursor independent of the editable planned date.
 use crate::{field, Result};
-use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, TimeDelta, TimeZone};
+use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
 use serde_json::{json, Value};
 
-fn local(at: f64, zone: Tz) -> Result<NaiveDateTime> {
+pub(crate) fn local(at: f64, zone: Tz) -> Result<NaiveDateTime> {
     let seconds = (at.floor() as i64)
-        .checked_add(978307200)
+        .checked_add(haru_calendar::APPLE_EPOCH)
         .ok_or("Invalid time")?;
     let utc = DateTime::from_timestamp(seconds, 0)
         .filter(|v| (1..=9999).contains(&v.year()))
         .ok_or("Invalid time")?;
     Ok(utc.with_timezone(&zone).naive_local())
 }
-fn resolve(zone: Tz, mut time: NaiveDateTime) -> Result<f64> {
-    // Use the first occurrence of ambiguous wall times, and the first valid
-    // minute after a spring-forward gap.
-    for _ in 0..=1440 {
-        if let Some(dt) = zone.from_local_datetime(&time).earliest() {
-            return Ok((dt.timestamp() - 978307200) as f64);
-        }
-        time = time
-            .checked_add_signed(TimeDelta::minutes(1))
-            .ok_or("Calendar overflow")?;
-    }
-    Err("No valid local time".into())
+pub(crate) fn resolve(zone: Tz, time: NaiveDateTime) -> Result<f64> {
+    Ok(haru_calendar::wall_time(&zone, time, haru_calendar::Gap::Advance)? as f64)
 }
 fn zone(rule: &Value) -> Result<Tz> {
     Ok(field(rule, "zone")?.parse()?)
@@ -143,11 +133,15 @@ fn next(rule: &Value, now: f64, skip: bool) -> Result<Option<f64>> {
     let at = resolve(tz, day.and_time(anchor.time()))?;
     Ok(Some(at).filter(|t| rule["until"].as_f64().is_none_or(|end| *t < end)))
 }
-pub(crate) fn reset(body: &str) -> String {
-    let mut fence = crate::writing::Fence::default();
+pub fn reset(body: &str) -> String {
+    let mut fence = crate::markdown::fences(body);
     let mut result = String::new();
     for line in body.split_inclusive('\n') {
-        if !fence.code(line) {
+        if !fence.next().unwrap_or(false) {
+            if line.trim_start().starts_with("☑ ") {
+                result.push_str(&line.replacen('☑', "☐", 1));
+                continue;
+            }
             if let Some((block, len)) = crate::lists::Block::parse(line) {
                 if block.checked {
                     result.push_str(&line[..len].replace("[x]", "[ ]").replace("[X]", "[ ]"));
@@ -225,6 +219,32 @@ mod tests {
     fn task(unit: &str) -> Value {
         json!({"body":"- [x] A\n~~~\n- [x] B\n~~~","recurrence":{"anchor":0,"cursor":0,"zone":"UTC","unit":unit,"index":0,"days":21,"after":false,"interval":1,"reset":true}})
     }
+    #[test]
+    fn gap_policies() {
+        let zone = chrono_tz::America::New_York;
+        let gap = NaiveDate::from_ymd_opt(2025, 3, 9)
+            .unwrap()
+            .and_hms_opt(2, 30, 0)
+            .unwrap();
+        assert!(haru_calendar::wall_time(&zone, gap, haru_calendar::Gap::Reject).is_err());
+        assert_eq!(
+            local(resolve(zone, gap).unwrap(), zone).unwrap().time(),
+            chrono::NaiveTime::from_hms_opt(3, 0, 0).unwrap()
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn utc_daily_interval(days in 1u32..=999,at in 0i64..1_000_000_000) {
+            let mut t=task("day");
+            let r=&mut t["recurrence"];
+            r["anchor"]=json!(at);
+            r["cursor"]=json!(at);
+            r["interval"]=json!(days);
+            proptest::prop_assert_eq!(next(r,0.,false).unwrap(),Some(at as f64+86400.*days as f64));
+        }
+    }
+
     #[test]
     fn weekly_and_count() {
         let mut t = task("weekdays");
@@ -332,7 +352,9 @@ pub fn advance_project(project: &mut Value, members: &mut [Value], now: f64) -> 
                 .as_array_mut()
                 .ok_or("Invalid history")?
                 .push(event);
-            task.as_object_mut().ok_or("Invalid task")?.remove("snoozedUntil");
+            task.as_object_mut()
+                .ok_or("Invalid task")?
+                .remove("snoozedUntil");
             task["completed"] = Value::Null;
             if task["planned"].is_null() {
                 task["planned"] = json!(cursor)

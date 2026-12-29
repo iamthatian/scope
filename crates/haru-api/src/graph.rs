@@ -30,7 +30,8 @@ choices!(Relation {
 });
 choices!(Flow {
     Horizontal,
-    Vertical
+    Vertical,
+    Spatial
 });
 choices!(NodeState {
     Ready,

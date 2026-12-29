@@ -1,6 +1,6 @@
 //! Read only. Preserve unconverted metadata beside the original note.
 use crate::Result;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone};
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -18,13 +18,55 @@ fn date(s: &str, tz: Tz) -> Result<Option<i64>> {
             .or_else(|_| {
                 NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_time(chrono::NaiveTime::MIN))
             })?;
-        tz.from_local_datetime(&d)
-            .earliest()
-            .ok_or("Nonexistent local time")?
-            .timestamp()
+        return Ok(Some(haru_calendar::wall_time(
+            &tz,
+            d,
+            haru_calendar::Gap::Reject,
+        )?));
     };
-    Ok(Some(instant - 978307200))
+    Ok(Some(instant - haru_calendar::APPLE_EPOCH))
 }
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct BackupRow<'a> {
+    #[serde(rename = "Column Name")]
+    column_name: &'a str,
+    #[serde(rename = "Completed Time")]
+    completed_time: &'a str,
+    #[serde(rename = "Content")]
+    content: &'a str,
+    #[serde(rename = "Created Time")]
+    created_time: &'a str,
+    #[serde(rename = "Due Date")]
+    due_date: &'a str,
+    #[serde(rename = "Folder Name")]
+    folder_name: &'a str,
+    #[serde(rename = "Kind")]
+    kind: &'a str,
+    #[serde(rename = "List Name")]
+    list_name: &'a str,
+    #[serde(rename = "Priority")]
+    priority: &'a str,
+    #[serde(rename = "Reminder")]
+    reminder: &'a str,
+    #[serde(rename = "Repeat")]
+    repeat: &'a str,
+    #[serde(rename = "Start Date")]
+    start_date: &'a str,
+    #[serde(rename = "Status")]
+    status: &'a str,
+    #[serde(rename = "Tags")]
+    tags: &'a str,
+    #[serde(rename = "Timezone")]
+    timezone: &'a str,
+    #[serde(rename = "Title")]
+    title: &'a str,
+    #[serde(rename = "parentId")]
+    parent_id: &'a str,
+    #[serde(rename = "taskId")]
+    task_id: &'a str,
+}
+
 pub fn parse(input: &str, zone: &str) -> Result<Value> {
     let default: Tz = zone.parse()?;
     let mut reader = csv::ReaderBuilder::new()
@@ -48,68 +90,63 @@ pub fn parse(input: &str, zone: &str) -> Result<Value> {
         })
         .transpose()?
         .ok_or("Expected TickTick CSV headers")?;
-    let columns = header.iter().map(str::trim).collect::<Vec<_>>();
+    let mut header = header;
+    header.trim();
     let mut rows = vec![];
     let mut ids = HashMap::new();
     let mut skipped = 0;
     for line in records {
-        let rec = line?;
+        let mut rec = line?;
+        rec.trim();
         if rec.iter().all(|s| s.trim().is_empty()) {
             continue;
         }
         if rec.len() != header.len() {
             return Err(format!("Unexpected column count on record {}", rows.len() + 1).into());
         }
-        let get = |name: &str| {
-            columns
-                .iter()
-                .position(|s| *s == name)
-                .and_then(|i| rec.get(i))
-                .unwrap_or("")
-                .trim()
-        };
-        if get("Title").is_empty() || get("Kind").eq_ignore_ascii_case("NOTE") {
+        let row: BackupRow = rec.deserialize(Some(&header))?;
+        if row.title.is_empty() || row.kind.eq_ignore_ascii_case("NOTE") {
             skipped += 1;
             continue;
         }
-        let key = get("taskId");
+        let key = row.task_id;
         if !key.is_empty() && ids.insert(key.to_owned(), rows.len()).is_some() {
             return Err("Duplicate TickTick id".into());
         }
-        let tz = if get("Timezone").is_empty() {
+        let tz = if row.timezone.is_empty() {
             default
         } else {
-            get("Timezone").parse()?
+            row.timezone.parse()?
         };
-        let mut body = get("Content").to_owned();
-        for k in [
-            "Folder Name",
-            "List Name",
-            "Column Name",
-            "Tags",
-            "Reminder",
-            "Repeat",
-            "Status",
-            "parentId",
+        let mut body = row.content.to_owned();
+        for (k, value) in [
+            ("Folder Name", row.folder_name),
+            ("List Name", row.list_name),
+            ("Column Name", row.column_name),
+            ("Tags", row.tags),
+            ("Reminder", row.reminder),
+            ("Repeat", row.repeat),
+            ("Status", row.status),
+            ("parentId", row.parent_id),
         ] {
-            if !matches!(get(k), "" | "0" | "[]") {
-                body.push_str(&format!("\n{k}: {}", get(k)));
+            if !matches!(value, "" | "0" | "[]") {
+                body.push_str(&format!("\n{k}: {value}"));
             }
         }
-        let priority = match get("Priority") {
+        let priority = match row.priority {
             "5" => Some(3),
             "3" => Some(2),
             "1" => Some(1),
             _ => None,
         };
-        let completed = matches!(get("Status"), "1" | "2");
-        let planned = date(get("Start Date"), tz)?;
-        let due = date(get("Due Date"), tz)?;
+        let completed = matches!(row.status, "1" | "2");
+        let planned = date(row.start_date, tz)?;
+        let due = date(row.due_date, tz)?;
         let base = planned.or(due);
-        let repeat = base.and_then(|t| repeat(get("Repeat"), t, tz));
-        let reminder = base.and_then(|t| alert(get("Reminder"), t));
-        let section = (!get("Column Name").is_empty()).then(|| get("Column Name"));
-        rows.push(json!({"folder":get("Folder Name"),"list":get("List Name"),"tags":get("Tags"),"section":section,"created":date(get("Created Time"),tz)?,"recurrence":repeat,"reminder":reminder,"title":get("Title"),"body":body.trim(),"priority":priority,"planned":planned,"date":due,"completed":date(get("Completed Time"),tz)?,"closed":completed,"parent":get("parentId")}));
+        let repeat = base.and_then(|t| repeat(row.repeat, t, tz));
+        let reminder = base.and_then(|t| alert(row.reminder, t));
+        let section = (!row.column_name.is_empty()).then_some(row.column_name);
+        rows.push(json!({"folder":row.folder_name,"list":row.list_name,"tags":row.tags,"section":section,"created":date(row.created_time,tz)?,"recurrence":repeat,"reminder":reminder,"title":row.title,"body":body.trim(),"priority":priority,"planned":planned,"date":due,"completed":date(row.completed_time,tz)?,"closed":completed,"parent":row.parent_id}));
     }
     for row in &mut rows {
         row["parent"] = json!(row["parent"]
@@ -149,37 +186,37 @@ fn alert(input: &str, base: i64) -> Option<i64> {
     (0..=31536000).contains(&seconds).then_some(base - seconds)
 }
 fn repeat(input: &str, at: i64, tz: Tz) -> Option<Value> {
-    let mut unit = None;
-    let mut days = 0;
-    let mut interval = 1;
-    let mut count = None;
-    for part in input.strip_prefix("RRULE:").unwrap_or(input).split(';') {
-        let (key, v) = part.split_once('=')?;
-        match key {
-            "FREQ" => {
-                unit = Some(match v {
-                    "DAILY" => "day",
-                    "WEEKLY" => "week",
-                    "MONTHLY" => "month",
-                    "YEARLY" => "year",
-                    _ => return None,
-                })
-            }
-            "INTERVAL" => interval = v.parse::<u32>().ok()?,
-            "COUNT" => count = Some(v.parse::<u32>().ok()?),
-            "BYDAY" => {
-                for d in v.split(',') {
-                    days |= 1
-                        << ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
-                            .iter()
-                            .position(|&s| s == d)?;
-                }
-            }
-            "WKST" if v == "MO" => (),
-            _ => return None,
+    use rrule::{Frequency, NWeekday, RRule};
+    let raw = input.strip_prefix("RRULE:").unwrap_or(input);
+    // Only import rules that our task model can represent exactly.
+    let mut seen = std::collections::HashSet::new();
+    for part in raw.split(';') {
+        let (key, value) = part.split_once('=')?;
+        if !seen.insert(key)
+            || value.is_empty()
+            || !matches!(key, "FREQ" | "INTERVAL" | "COUNT" | "BYDAY" | "WKST")
+        {
+            return None;
         }
     }
-    let mut unit = unit?;
+    let rule = raw.parse::<RRule<rrule::Unvalidated>>().ok()?;
+    if rule.get_week_start() != chrono::Weekday::Mon {
+        return None;
+    }
+    let mut unit = match rule.get_freq() {
+        Frequency::Daily => "day",
+        Frequency::Weekly => "week",
+        Frequency::Monthly => "month",
+        Frequency::Yearly => "year",
+        _ => return None,
+    };
+    let mut days = 0u8;
+    for day in rule.get_by_weekday() {
+        let NWeekday::Every(d) = day else { return None };
+        days |= 1 << d.num_days_from_monday();
+    }
+    let interval = rule.get_interval();
+    let count = rule.get_count();
     if days != 0 {
         if unit != "week" || interval != 1 {
             return None;
@@ -194,4 +231,24 @@ fn repeat(input: &str, at: i64, tz: Tz) -> Option<Value> {
     Some(
         json!({"anchor":at,"cursor":at,"unit":unit,"interval":interval,"after":false,"reset":true,"index":0,"days":days,"zone":tz.name(),"limit":count}),
     )
+}
+
+#[test]
+fn representable_rules_only() {
+    let parse = |s| repeat(s, 0, chrono_tz::UTC);
+    let weekly = parse("RRULE:FREQ=WEEKLY;BYDAY=MO,WE,SU;COUNT=4;WKST=MO").unwrap();
+    assert_eq!(weekly["days"], 69);
+    assert_eq!(weekly["limit"], 4);
+    for s in [
+        "FREQ=WEEKLY;BYDAY=-1MO",
+        "FREQ=WEEKLY;WKST=SU",
+        "FREQ=MONTHLY;BYMONTHDAY=2",
+        "FREQ=DAILY;COUNT=0",
+        "FREQ=DAILY;INTERVAL=1000",
+        "FREQ=WEEKLY;BYDAY=TU;INTERVAL=2",
+        "FREQ=DAILY;FREQ=MONTHLY",
+        "COUNT=2",
+    ] {
+        assert!(parse(s).is_none(), "{s}");
+    }
 }

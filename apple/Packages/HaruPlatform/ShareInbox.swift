@@ -39,7 +39,7 @@ struct ShareInbox {
     var bytes = Data(capture.text.utf8)
     try FileManager.default.createDirectory(
       at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    let secret = try group.map { try key($0) } ?? fixtureKey
+    let secret = try group.map { try Self.key($0) } ?? fixtureKey
     let url = directory.appendingPathComponent(id.uuidString + (secret == nil ? ".txt" : ".sealed"))
     if let secret {
       bytes = try PropertyListEncoder().encode(capture)
@@ -57,7 +57,7 @@ struct ShareInbox {
     #endif
   }
   // The extension key has no access to the app's library key.
-  private func key(_ group: String) throws -> SymmetricKey {
+  static func key(_ group: String) throws -> SymmetricKey {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: "dev.ianpark.haru.capture",
@@ -89,7 +89,7 @@ struct ShareInbox {
     if url.pathExtension == "txt" {
       return SharedCapture(text: try String(contentsOf: url, encoding: .utf8))
     }
-    guard let secret = try group.map({ try key($0) }) ?? fixtureKey else {
+    guard let secret = try group.map({ try Self.key($0) }) ?? fixtureKey else {
       throw CocoaError(.fileReadNoPermission)
     }
     let id = url.deletingPathExtension().lastPathComponent

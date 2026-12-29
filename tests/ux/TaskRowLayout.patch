@@ -1,0 +1,178 @@
+diff --git a/apple/Apps/Tasks/Tasks.swift b/apple/Apps/Tasks/Tasks.swift
+index 96399b7..147f815 100644
+--- a/apple/Apps/Tasks/Tasks.swift
++++ b/apple/Apps/Tasks/Tasks.swift
+@@ -1532,6 +1532,60 @@ private struct TaskSectionHeader: View {
+   }
+ }
+ 
++// Measure the wrapping chips once per width. The title takes the rest of
++// the line, with no HStack priority probes or fixed-height assumption.
++private struct TaskLineLayout: Layout {
++  let stacked: Bool
++  let indent: CGFloat
++
++  struct Metrics {
++    let width: CGFloat
++    let title: CGSize
++    let chips: CGSize?
++    let stacked: Bool
++    let indent: CGFloat
++    var height: CGFloat {
++      guard let chips else { return title.height }
++      return stacked ? title.height + 4 + chips.height : max(title.height, chips.height)
++    }
++  }
++
++  func makeCache(subviews: Subviews) -> Metrics? { nil }
++  func updateCache(_ cache: inout Metrics?, subviews: Subviews) { cache = nil }
++
++  private func measure(_ width: CGFloat, _ views: Subviews, _ cache: inout Metrics?) -> Metrics {
++    if let cache, cache.width == width, cache.stacked == stacked, cache.indent == indent {
++      return cache
++    }
++    let limit = max(0, stacked ? width - 54 - indent : (width - indent) * 0.55)
++    let chips = views.count > 1 ? views[1].sizeThatFits(.init(width: limit, height: nil)) : nil
++    let reserved = stacked ? 0 : (chips.map { $0.width + 8 } ?? 0)
++    let titleWidth = max(0, width - reserved)
++    let height = views[0].sizeThatFits(.init(width: titleWidth, height: nil)).height
++    let result = Metrics(width: width, title: CGSize(width: titleWidth, height: height),
++                         chips: chips, stacked: stacked, indent: indent)
++    cache = result
++    return result
++  }
++
++  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Metrics?) -> CGSize {
++    let width = proposal.replacingUnspecifiedDimensions().width
++    let finite = width.isFinite ? width : subviews.reduce(CGFloat(0)) { $0 + $1.sizeThatFits(.unspecified).width + 8 }
++    return CGSize(width: finite, height: measure(finite, subviews, &cache).height)
++  }
++
++  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Metrics?) {
++    let m = measure(bounds.width, subviews, &cache)
++    let y = stacked ? bounds.minY : bounds.midY - m.title.height / 2
++    subviews[0].place(at: CGPoint(x: bounds.minX, y: y), proposal: ProposedViewSize(m.title))
++    if let chips = m.chips {
++      let x = stacked ? bounds.minX + 54 + indent : bounds.maxX - chips.width
++      let y = stacked ? bounds.minY + m.title.height + 4 : bounds.midY - chips.height / 2
++      subviews[1].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(chips))
++    }
++  }
++}
++
+ struct TaskLine: View {
+   @ObservedObject var w: AppModel
+   @ObservedObject private var dragCoordinator = DragSessionCoordinator.shared
+@@ -1681,12 +1735,9 @@ struct TaskLine: View {
+     let indent = CGFloat(rowDepth) * DragDropTuning.indentStep
+     let availableWidth = listWidth - indent - 48
+     let stacked = availableWidth < 560
+-    let layout = stacked
+-      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+-      : AnyLayout(HStackLayout(alignment: .center, spacing: 8))
+ 
+     return VStack(alignment: .leading, spacing: 4) {
+-      layout {
++      TaskLineLayout(stacked: stacked, indent: indent) {
+         HStack(alignment: .center, spacing: 8) {
+           // Reserved hover-reveal selection checkbox gutter: zero layout shift.
+           if !row.trashed {
+@@ -1828,10 +1876,6 @@ struct TaskLine: View {
+ 
+         if !row.trashed && !properties.isEmpty {
+           TaskInlineProperties(w: w, row: row, properties: properties, inList: true)
+-            .frame(maxWidth: stacked ? .infinity : availableWidth * 0.55,
+-                   alignment: stacked ? .leading : .trailing)
+-            .padding(.leading, stacked ? 54 + indent : 0)
+-            .layoutPriority(1)
+         }
+       }
+ 
+diff --git a/apple/Packages/HaruSharedUI/TaskComposerView.swift b/apple/Packages/HaruSharedUI/TaskComposerView.swift
+index e353ab6..f86b82a 100644
+--- a/apple/Packages/HaruSharedUI/TaskComposerView.swift
++++ b/apple/Packages/HaruSharedUI/TaskComposerView.swift
+@@ -10,41 +10,12 @@
+     var spacing: CGFloat = 6
+     var lineSpacing: CGFloat = 6
+ 
+-    private struct Row {
+-      var items: [(index: Int, size: CGSize)] = []
+-      var width: CGFloat = 0
+-      var height: CGFloat = 0
+-    }
+-
+     // Chips always use their ideal size. SwiftUI refreshes this cache when
+     // the subviews change, including when empty properties are revealed.
+     func makeCache(subviews: Subviews) -> [CGSize] {
+       subviews.map { $0.sizeThatFits(.unspecified) }
+     }
+ 
+-    private func computeRows(maxWidth: CGFloat, sizes: [CGSize]) -> [Row] {
+-      var rows: [Row] = []
+-      var current = Row()
+-
+-      for (index, size) in sizes.enumerated() {
+-        let neededWidth = current.items.isEmpty ? size.width : current.width + spacing + size.width
+-        if !current.items.isEmpty && neededWidth > maxWidth {
+-          rows.append(current)
+-          current = Row()
+-        }
+-        if !current.items.isEmpty {
+-          current.width += spacing
+-        }
+-        current.items.append((index, size))
+-        current.width += size.width
+-        current.height = max(current.height, size.height)
+-      }
+-      if !current.items.isEmpty {
+-        rows.append(current)
+-      }
+-      return rows
+-    }
+-
+     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
+       let maxWidth = proposal.width ?? .infinity
+       var width: CGFloat = 0, height: CGFloat = 0
+@@ -69,20 +40,28 @@
+     func placeSubviews(
+       in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]
+     ) {
+-      let rows = computeRows(maxWidth: bounds.width, sizes: cache)
+-      var currentY = bounds.minY
+-
+-      for row in rows {
+-        var currentX = bounds.minX
+-        for item in row.items {
+-          let y = currentY + (row.height - item.size.height) / 2
+-          subviews[item.index].place(
+-            at: CGPoint(x: currentX, y: y),
+-            proposal: ProposedViewSize(item.size)
+-          )
+-          currentX += item.size.width + spacing
++      // Find each line's range in the measured sizes. Avoid copying every
++      // chip into a temporary array of rows on every placement.
++      var first = 0
++      var y = bounds.minY
++      while first < cache.count {
++        var end = first + 1
++        var width = cache[first].width
++        var height = cache[first].height
++        while end < cache.count && width + spacing + cache[end].width <= bounds.width {
++          width += spacing + cache[end].width
++          height = max(height, cache[end].height)
++          end += 1
++        }
++        var x = bounds.minX
++        for i in first..<end {
++          let size = cache[i]
++          subviews[i].place(at: CGPoint(x: x, y: y + (height - size.height) / 2),
++                            proposal: ProposedViewSize(size))
++          x += size.width + spacing
+         }
+-        currentY += row.height + lineSpacing
++        y += height + lineSpacing
++        first = end
+       }
+     }
+   }

@@ -4,4 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+icu_locale_core = { version = "2.4", features = ["alloc"] }
+thiserror = "2"
 chrono = { version = "0.4.46", default-features = false, features = ["std"] }

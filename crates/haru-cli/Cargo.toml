@@ -8,6 +8,7 @@ name = "haru"
 path = "src/main.rs"
 
 [dependencies]
+tracing-subscriber = {version = "0.3", default-features = false, features = ["fmt"]}
 haru-api = { workspace = true, features = ["schema"] }
 haru-core.workspace = true
 haru-model.workspace = true

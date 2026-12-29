@@ -80,7 +80,14 @@ pub fn stage<'a>(row: &'a Value, stages: &'a [Value]) -> &'a str {
         {
             return s["id"].as_str().unwrap_or(category);
         }
-    } else if category == "ready" && !current.is_empty() && !matches!(current, "done" | "canceled")
+    } else if category == "ready"
+        && !current.is_empty()
+        && !matches!(current, "done" | "canceled")
+        && (stages.is_empty()
+            || matches!(
+                current,
+                "backlog" | "ready" | "prepared" | "started" | "waiting" | "review"
+            ))
     {
         return current;
     }
@@ -91,6 +98,28 @@ pub fn stage<'a>(row: &'a Value, stages: &'a [Value]) -> &'a str {
         .unwrap_or(category)
 }
 
+pub fn remember_active_status(row: &mut Value) {
+    if row["completed"].is_null() && row["canceled"].is_null() {
+        if let Some(current) = row["status"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !matches!(*s, "done" | "canceled"))
+        {
+            row["previousActiveStatus"] = json!(current);
+        } else {
+            row["previousActiveStatus"] = Value::Null;
+        }
+    }
+}
+
+pub fn restore_active_status(row: &mut Value) {
+    let restored = row["previousActiveStatus"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !matches!(*s, "done" | "canceled"))
+        .map(str::to_owned);
+    row["status"] = restored.map(Value::String).unwrap_or(Value::Null);
+    row["previousActiveStatus"] = Value::Null;
+}
+
 pub fn transition(row: &mut Value, value: &Value, now: f64) -> Result<()> {
     let category = field(value, "category")?;
     let id = field(value, "id")?;
@@ -99,6 +128,10 @@ pub fn transition(row: &mut Value, value: &Value, now: f64) -> Result<()> {
     }
     let done = row["completed"].is_number();
     let canceled = row["canceled"].is_number();
+    let entering_terminal = matches!(category, "done" | "canceled");
+    if entering_terminal && !done && !canceled {
+        remember_active_status(row);
+    }
     if canceled && category != "canceled" {
         row["canceled"] = Value::Null;
         row["duplicateOf"] = Value::Null;
@@ -108,24 +141,46 @@ pub fn transition(row: &mut Value, value: &Value, now: f64) -> Result<()> {
     }
     match category {
         "done" if !done => {
-            crate::tasks::change(row, "toggle", now, &Value::Null, 0)?;
+            if let Some(start) = row["focusStart"].as_f64() {
+                crate::productivity::record(row, start, now)?;
+            }
+            row.as_object_mut()
+                .ok_or("Invalid task")?
+                .remove("snoozedUntil");
+            crate::recurrence::toggle(row, now, false)?;
             if row["completed"].is_null() {
                 row["status"] = Value::Null;
+                row["previousActiveStatus"] = Value::Null;
                 return Ok(());
             }
         }
-        "canceled" if !canceled => crate::tasks::change(row, "cancel", now, &Value::Null, 0)?,
-        "ready" | "started" | "backlog" | "done" | "canceled" => {}
+        "canceled" if !canceled => {
+            if let Some(start) = row["focusStart"].as_f64() {
+                crate::productivity::record(row, start, now)?;
+            }
+            row.as_object_mut()
+                .ok_or("Invalid task")?
+                .remove("snoozedUntil");
+            row["canceled"] = json!(now);
+        }
+        "ready" | "started" | "backlog" => {
+            row["previousActiveStatus"] = Value::Null;
+        }
+        "done" | "canceled" => {}
         _ => return Err("Unknown workflow category".into()),
     }
     row["status"] = json!(id);
     Ok(())
 }
 pub fn record(before: &Value, row: &mut Value, now: f64) {
+    if row["completed"] != before["completed"] {
+        row.as_object_mut().unwrap().remove("rollupAt");
+    }
     let mut changes = vec![];
     for key in [
         "githubState",
         "pinned",
+        "subscribed",
         "status",
         "completed",
         "canceled",
@@ -183,6 +238,8 @@ impl Context<'_> {
                 }
                 "blocked" => self.blocked.contains(id),
                 "blocking" => self.blocking.contains(id),
+                "waiting" => row["waiting"] == true,
+                "recurring" => row["recurrence"].is_object(),
                 "parent" => self.children.contains_key(id),
                 "subtask" => row["parentID"].is_string(),
                 "someday" => row["someday"] == true,
@@ -225,10 +282,129 @@ impl Context<'_> {
     }
 }
 
+/// Only completions produced by a rollup can be invalidated by child edits.
+/// Match the timestamp as well as the marker in case independent fields merge.
+pub fn rolled_up(row: &Value) -> bool {
+    row["completed"].is_number() && row["rollupAt"] == row["completed"]
+}
+
+pub fn unfinished(row: &Value) -> bool {
+    row.get("kind").is_none()
+        && row["trashed"] == false
+        && row["completed"].is_null()
+        && row["canceled"].is_null()
+}
+
+/// Expand an explicit parent action against the same snapshot as the write.
+/// A child with its own recurrence advances using its own occurrence policy.
+pub fn descendants(all: &[Value], roots: &[Value]) -> Result<Vec<usize>> {
+    let mut children = HashMap::<&str, Vec<usize>>::new();
+    for (i, task) in all.iter().enumerate() {
+        if task.get("kind").is_none() && task["trashed"] == false && task["canceled"].is_null() {
+            if let Some(parent) = task["parentID"].as_str() {
+                children.entry(parent).or_default().push(i);
+            }
+        }
+    }
+    let mut stack = roots
+        .iter()
+        .map(|r| field(r, "id"))
+        .collect::<Result<Vec<_>>>()?;
+    let mut seen: HashSet<_> = stack.iter().copied().collect();
+    let mut result = Vec::new();
+    while let Some(id) = stack.pop() {
+        for &i in children.get(id).into_iter().flatten() {
+            let child = field(&all[i], "id")?;
+            if seen.insert(child) {
+                result.push(i);
+                stack.push(child);
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub fn reopen_ancestors(all: &[Value], changes: &mut Vec<Value>, now: f64) -> Result<()> {
+    let mut seen: HashSet<_> = changes.iter().map(|r| r["id"].clone()).collect();
+    let mut pending: Vec<_> = changes
+        .iter()
+        .filter(|r| unfinished(r))
+        .filter_map(|r| r["parentID"].as_str().map(str::to_owned))
+        .collect();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(json!(id)) {
+            continue;
+        }
+        let Some(old) = all
+            .iter()
+            .find(|r| r["id"] == id && rolled_up(r) && r["trashed"] == false)
+        else {
+            continue;
+        };
+        let mut next = old.clone();
+        crate::tasks::change(&mut next, "reopen", now, &Value::Null, 0)?;
+        record(old, &mut next, now);
+        if let Some(parent) = next["parentID"].as_str() {
+            pending.push(parent.to_owned());
+        }
+        changes.push(next);
+    }
+    Ok(())
+}
+
+/// Reset non-repeating steps for the next occurrence, folding changes to a
+/// just-completed step into its original revision and undo patch.
+pub fn reset_occurrence(
+    all: &[Value],
+    changes: &mut Vec<Value>,
+    now: f64,
+) -> Result<HashSet<usize>> {
+    let mut reset = HashSet::new();
+    let roots: Vec<_> = changes
+        .iter()
+        .filter(|r| {
+            r["recurrence"]["index"].is_number()
+                && r["completed"].is_null()
+                && all.iter().any(|old| {
+                    old["id"] == r["id"]
+                        && old["recurrence"]["index"].as_u64() < r["recurrence"]["index"].as_u64()
+                        && old["recurrence"].is_object()
+                })
+        })
+        .cloned()
+        .collect();
+    if roots.is_empty() {
+        return Ok(reset);
+    }
+    for i in descendants(all, &roots)? {
+        let old = &all[i];
+        if !old["recurrence"].is_null() {
+            continue;
+        }
+        let slot = changes.iter().position(|r| r["id"] == old["id"]);
+        let mut next = slot.map_or(old, |j| &changes[j]).clone();
+        if !next["completed"].is_number() {
+            continue;
+        }
+        let before = next.clone();
+        crate::tasks::change(&mut next, "reopen", now, &Value::Null, 0)?;
+        record(&before, &mut next, now);
+        if let Some(j) = slot {
+            next["revision"] = before["revision"].clone();
+            reset.insert(j);
+            changes[j] = next;
+        } else {
+            changes.push(next);
+        }
+    }
+    Ok(reset)
+}
+
 pub fn cascade(
     all: &[Value],
     changes: &mut Vec<Value>,
     now: f64,
+    auto_complete_parent: Option<bool>,
     mut log: impl FnMut(&Value, &Value) -> Result<()>,
 ) -> Result<()> {
     let mut changed: HashSet<String> = changes
@@ -255,7 +431,7 @@ pub fn cascade(
     newly.retain(|id| !previous.contains(id.as_str()));
     let mut pending: Vec<_> = changes
         .iter()
-        .filter(|v| v["completed"].is_number())
+        .filter(|v| newly.contains(v["id"].as_str().unwrap_or("")) && v["trashed"] == false)
         .filter_map(|v| v["parentID"].as_str().map(str::to_string))
         .collect();
     let dag = crate::graph::Dependencies::new(all);
@@ -266,7 +442,7 @@ pub fn cascade(
             }
             let Some(parent) = all.iter().find(|v| {
                 v["id"] == key
-                    && v["autoFinish"] == true
+                    && auto_complete_parent.unwrap_or_else(|| v["autoFinish"] == true)
                     && v["completed"].is_null()
                     && v["canceled"].is_null()
                     && v["trashed"] == false
@@ -284,6 +460,9 @@ pub fn cascade(
             let mut next = parent.clone();
             crate::tasks::change(&mut next, "toggle", now, &Value::Null, 0)?;
             record(parent, &mut next, now);
+            if next["completed"].is_number() {
+                next["rollupAt"] = next["completed"].clone();
+            }
             log(parent, &next)?;
             if next["completed"].is_number() {
                 newly.insert(key.clone());
@@ -387,7 +566,7 @@ pub fn restructure(
         "promote" => {
             dest = format!("group:{}", new_id());
             rows.push(
-                json!({"kind":"project","name":root["title"],"body":"","id":dest,"revision":1}),
+                json!({"kind":"project","created":now,"name":root["title"],"body":"","id":dest,"revision":1}),
             );
             for item in tree {
                 let mut next = item.clone();
@@ -414,7 +593,15 @@ pub fn restructure(
                     .flatten()
                     .filter_map(|d| ids.get(d.as_str()?))
                     .collect::<Vec<_>>());
-                for key in ["planned", "date", "reminder", "alertMinutes", "snoozedUntil", "start", "recurrence"] {
+                for key in [
+                    "planned",
+                    "date",
+                    "reminder",
+                    "alertMinutes",
+                    "snoozedUntil",
+                    "start",
+                    "recurrence",
+                ] {
                     copy[key] = Value::Null;
                 }
                 copy["body"] = json!(crate::recurrence::reset(field(item, "body")?));
@@ -424,9 +611,23 @@ pub fn restructure(
         "checklist" => {
             let mut parent = root.clone();
             let mut body = String::new();
+            let rich = (root["richVersion"] == 1)
+                .then(|| crate::rich::Fragment::from_row(root))
+                .transpose()?;
+            let mut remaining = crate::rich::Fragment::default();
+            let mut pos = 0;
             let mut fence = false;
             for line in field(root, "body")?.split_inclusive('\n') {
+                let start = pos;
+                pos += line.encode_utf16().count();
                 let text = line.trim();
+                let protected = rich.as_ref().is_some_and(|doc| {
+                    doc.marks.iter().any(|r| {
+                        matches!(r.kind.as_str(), "fence" | "url")
+                            && r.start < pos
+                            && r.start + r.length > start
+                    })
+                });
                 if text.starts_with("```") || text.starts_with("~~~") {
                     fence = !fence
                 }
@@ -434,8 +635,17 @@ pub fn restructure(
                     .filter(|(b, _)| b.kind == "check" && !b.checked)
                     .map(|(_, n)| &text[n..])
                     .or_else(|| text.strip_prefix("☐ "))
-                    .filter(|s| !fence && !s.trim().is_empty() && !s.contains("haru-file:"))
+                    .filter(|s| {
+                        !protected
+                            && !s.contains('\u{fffc}')
+                            && !fence
+                            && !s.trim().is_empty()
+                            && !s.contains("haru-file:")
+                    })
                 else {
+                    if let Some(doc) = &rich {
+                        remaining.extend(doc, start, pos, line);
+                    }
                     body.push_str(line);
                     continue;
                 };
@@ -444,7 +654,11 @@ pub fn restructure(
             if rows.is_empty() {
                 return Err("No unchecked checklist items found.".into());
             }
-            parent["body"] = json!(body);
+            if rich.is_some() {
+                remaining.write(&mut parent);
+            } else {
+                parent["body"] = json!(body);
+            }
             parent["modified"] = now.into();
             parent["revision"] = json!(root["revision"].as_i64().unwrap() + 1);
             rows.push(parent);
@@ -466,15 +680,33 @@ pub fn restructure(
                 return Err("Choose an independent original task".into());
             }
             if v["targetRevision"].is_number() && v["targetRevision"] != target["revision"] {
-                return Err("Original changed. Choose it again.".into());
+                return Err(crate::Error::Conflict("Original changed. Choose it again."));
             }
             let mut original = target.clone();
-            original["body"] = json!(format!(
-                "{}\n\n### {}\n{}",
-                field(target, "body")?,
-                field(root, "title")?,
-                field(root, "body")?
-            ));
+            if target["richVersion"] == 1 || root["richVersion"] == 1 {
+                let mut combined = crate::rich::Fragment::from_row(target)?;
+                combined.push("\n\n", None);
+                combined.push(field(root, "title")?, Some(("heading", "3")));
+                combined.push("\n", None);
+                let source = crate::rich::Fragment::from_row(root)?;
+                for (_, id) in &source.embeds {
+                    if let Some(file) = root["attachments"].get(id) {
+                        if original["attachments"].get(id).is_some_and(|v| v != file) {
+                            return Err("Conflicting attachment IDs".into());
+                        }
+                        original["attachments"][id] = file.clone();
+                    }
+                }
+                combined.append(&source);
+                combined.write(&mut original);
+            } else {
+                original["body"] = json!(format!(
+                    "{}\n\n### {}\n{}",
+                    field(target, "body")?,
+                    field(root, "title")?,
+                    field(root, "body")?
+                ));
+            }
             original["modified"] = now.into();
             original["revision"] = json!(target["revision"].as_i64().unwrap() + 1);
             let mut duplicate = root.clone();
@@ -563,6 +795,43 @@ pub fn merge_tag(tag: &Value, all: Vec<Value>) -> Result<Vec<Value>> {
             if !tags.contains(&json!(to)) {
                 tags.push(json!(to));
             }
+        } else {
+            continue;
+        }
+        row["revision"] = json!(row["revision"]
+            .as_i64()
+            .and_then(|n| n.checked_add(1))
+            .ok_or("Invalid revision")?);
+        changes.push(row);
+    }
+    changes.push(tag.clone());
+    Ok(changes)
+}
+
+pub fn delete_tag(tag: &Value, all: Vec<Value>) -> Result<Vec<Value>> {
+    let target = field(tag, "id")?;
+    if all
+        .iter()
+        .any(|v| v["kind"] == "tag" && v["parentID"] == target && v["removed"] != true)
+    {
+        return Err("Move or remove child tags first".into());
+    }
+    let mut changes = vec![];
+    for mut row in all {
+        if row["kind"] == "search" {
+            if row["filter"]["tag"] == target {
+                if let Some(obj) = row["filter"].as_object_mut() {
+                    obj.remove("tag");
+                }
+            } else {
+                continue;
+            }
+        } else if row["tagIDs"]
+            .as_array()
+            .is_some_and(|v| v.contains(&json!(target)))
+        {
+            let tags = row["tagIDs"].as_array_mut().unwrap();
+            tags.retain(|v| v != target);
         } else {
             continue;
         }
@@ -670,5 +939,25 @@ mod tests {
         assert!(next[1]["body"].as_str().unwrap().contains("Keep"));
         assert_eq!(next[2]["dependencies"], json!(["b"]));
         assert_eq!(next[2]["parentID"], "b");
+    }
+    #[test]
+    fn tag_color_and_delete_tag_cleanup() {
+        let valid_tag = json!({"id":"group:t1","kind":"tag","name":"Backend","body":"","color":"blue","revision":1});
+        crate::organization::check(crate::Domain::Tasks, &valid_tag).unwrap();
+        let bad_color = json!({"id":"group:t1","kind":"tag","name":"Backend","body":"","color":"","revision":1});
+        assert!(crate::organization::check(crate::Domain::Tasks, &bad_color).is_err());
+
+        let deleted = json!({"id":"group:t1","kind":"tag","name":"Backend","body":"","removed":true,"revision":2});
+        crate::organization::check(crate::Domain::Tasks, &deleted).unwrap();
+        let all = vec![
+            json!({"id":"a","revision":1,"tagIDs":["group:t1","group:t2"]}),
+            json!({"id":"group:s1","kind":"search","name":"View","body":"","revision":1,"filter":{"text":"","tag":"group:t1"}}),
+            valid_tag,
+        ];
+        let changes = delete_tag(&deleted, all).unwrap();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0]["tagIDs"], json!(["group:t2"]));
+        assert!(changes[1]["filter"]["tag"].is_null());
+        assert_eq!(changes[2]["removed"], json!(true));
     }
 }
