@@ -13,17 +13,17 @@
       guard let first = days.first, let last = days.last,
         let end = calendar.dateInterval(of: .day, for: last)?.end else { return }
       for task in tasks where !task.trashed && task.completed == nil && task.canceled == nil {
-        var previousDay: Date?
+        guard let date = task.taskDate else { continue }
+        var day = max(first, calendar.startOfDay(for: date.start))
         var previousMonth: Date?
-        for case let date? in [task.planned, task.date] {
-          if year, let month = calendar.dateInterval(of: .month, for: date)?.start, month != previousMonth {
+        while day < end && day <= date.last {
+          if year, let month = calendar.dateInterval(of: .month, for: day)?.start, month != previousMonth {
             monthCounts[month, default: 0] += 1
             previousMonth = month
           }
-          guard date >= first, date < end else { continue }
-          let day = calendar.startOfDay(for: date)
-          if day != previousDay { self.tasks[day, default: []].append(task) }
-          previousDay = day
+          self.tasks[day, default: []].append(task)
+          guard let next = calendar.dateInterval(of: .day, for: day)?.end, next > day else { break }
+          day = next
         }
       }
       // Bound multi-day events to the visible interval. Include zero-length events
@@ -79,7 +79,14 @@
       DropPresentationID(paneID: ObjectIdentifier(w), surface: "calendar")
     }
     @CalendarPanelState private var timePreview: DropProposal = .none
-    @CalendarPanelState private var timedTaskID: UUID?
+    @CalendarPanelState private var taskResize: (id: UUID, date: TaskDate)?
+    @CalendarPanelState private var timedTaskIDs: [UUID] = []
+    @CalendarPanelState private var liftedIDs = Set<UUID>()
+    @CalendarPanelState private var trayOrder: [UUID] = []
+    @CalendarPanelState private var returning: [Todo] = []
+    @CalendarPanelState private var hourColumns = HourColumns.History()
+    @CalendarPanelState private var movingEvent: String?
+    @CalendarPanelState private var movingHabit: UUID?
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
@@ -119,11 +126,15 @@
     }
 
     private var unscheduledTasks: [Todo] {
-      let scheduled = Set(calendar.events.compactMap(\.task))
-      return w.visible.filter { row in
-        row.planned == nil && row.completed == nil && row.canceled == nil && !row.trashed
-          && !scheduled.contains(row.id)
+      let base = w.visible.filter { row in
+        row.scheduledStart == nil && row.completed == nil && row.canceled == nil && !row.trashed
       }
+      let hovering = unscheduledDropTargeted
+        ? timedTaskIDs.compactMap { w.item($0) }.filter { $0.scheduledStart != nil } : []
+      let pinned = trayOrder.compactMap { id in base.first { $0.id == id } }
+      // The drag session can end a frame before the write reloads the model.
+      var seen = Set(scheduling?.rows.map(\.id) ?? [])
+      return (hovering + returning + pinned + base).filter { seen.insert($0.id).inserted }
     }
 
     private var pendingReviews: [AppleCalendar.Review] {
@@ -143,32 +154,51 @@
     private func isSelectedTaskDay(_ day: Date) -> Bool {
       guard let task = selectedTask else { return false }
       let cal = Calendar.current
-      return [task.planned, task.date].compactMap { $0 }.contains { cal.isDate($0, inSameDayAs: day) }
+      return cal.dateInterval(of: .day, for: day).map { task.taskDate?.intersects($0) == true } ?? false
     }
 
     private func isSelectedTaskMonth(_ monthStart: Date) -> Bool {
       guard let task = selectedTask else { return false }
       let cal = Calendar.current
-      return [task.planned, task.date].compactMap { $0 }.contains {
-        cal.isDate($0, equalTo: monthStart, toGranularity: .month)
-      }
+      return cal.dateInterval(of: .month, for: monthStart).map { task.taskDate?.intersects($0) == true } ?? false
     }
 
     /// Returns the selected task's primary scheduled date if it lies outside the currently visible range.
     private var selectedTaskOutOfRangeDate: Date? {
       guard let task = selectedTask else { return nil }
-      let dates = [task.planned, task.date].compactMap { $0 }
+      let dates = [task.scheduledStart, task.date].compactMap { $0 }
       guard let primary = dates.first else { return nil }
       guard let interval = calendar.interval else { return nil }
-      if dates.contains(where: { interval.contains($0) }) { return nil }
+      if task.taskDate?.intersects(interval) == true { return nil }
       return primary
+    }
+
+    private func availableSlot(for task: Todo) -> TaskDate? {
+      let cal = Calendar.current
+      guard let day = cal.dateInterval(of: .day, for: calendar.date),
+        let morning = cal.date(bySettingHour: 9, minute: 0, second: 0, of: day.start)
+      else { return nil }
+      let snap = Double(DragDropTuning.calendarSnapMinutes) * 60
+      let next = Date(timeIntervalSinceReferenceDate: ceil(Date.now.timeIntervalSinceReferenceDate / snap) * snap)
+      let start = max(morning, next)
+      guard start < day.end else { return nil }
+      var busy = w.items.compactMap { row -> DateInterval? in
+        guard !row.trashed, row.canceled == nil, row.completed == nil,
+          let date = row.taskDate, date.kind == .timeRange, date.intersects(day) else { return nil }
+        return DateInterval(start: date.start, end: date.due)
+      }
+      for event in calendar.events where event.end > event.start {
+        busy.append(DateInterval(start: event.start, end: event.end))
+      }
+      return TaskDate.firstSlot(in: DateInterval(start: start, end: day.end),
+        busy: busy, minutes: task.estimate ?? 30)
     }
 
     @ViewBuilder
     private var contextualScheduleStrip: some View {
       if let task = selectedTask, !task.trashed {
         let cal = Calendar.current
-        let plannedOnViewed = task.planned.map { cal.isDate($0, inSameDayAs: calendar.date) } == true
+        let plannedOnViewed = task.scheduledStart.map { cal.isDate($0, inSameDayAs: calendar.date) } == true
         VStack(alignment: .leading, spacing: 6) {
             if let reveal = selectedTaskOutOfRangeDate {
               Button {
@@ -183,27 +213,25 @@
             }
 
           HStack(spacing: 8) {
-            if let planned = task.planned {
-              Text("Planned \(planned.formatted(.dateTime.month(.abbreviated).day()))")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            }
-            if let due = task.date {
-              Text("Due \(due.formatted(.dateTime.month(.abbreviated).day()))")
-                .font(.system(size: 11))
-                .foregroundStyle(
-                  due < cal.startOfDay(for: Date()) && task.completed == nil
-                    ? HaruColors.statusOverdue : .secondary)
-            }
-            if task.planned == nil && task.date == nil {
+            if let date = task.taskDate {
+              Text(date.label).font(.caption).foregroundStyle(date.overdue() ? HaruColors.statusOverdue : .secondary)
+            } else {
               Text("Unscheduled")
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
             }
             Spacer(minLength: 4)
+            if task.taskDate == nil, task.completed == nil, task.canceled == nil,
+              let slot = availableSlot(for: task) {
+              HaruButton("Book \(slot.start.formatted(date: .omitted, time: .shortened))") {
+                w.change([task], "schedule", .taskDate(slot))
+              }
+              .buttonStyle(.plain).font(.caption)
+              .haruTooltip(slot.label)
+            }
             if !plannedOnViewed && task.completed == nil && task.canceled == nil {
-              HaruButton("Plan \(calendar.date.formatted(.dateTime.month(.abbreviated).day()))") {
-                _ = w.change([task], "schedule", .date(calendar.date))
+              HaruButton("Due \(calendar.date.formatted(.dateTime.month(.abbreviated).day()))") {
+                _ = w.change([task], "schedule", .taskDate(task.taskDate?.onDay(calendar.date) ?? TaskDate(calendar.date)))
               }
               .buttonStyle(.plain)
               .font(.system(size: 11, weight: .medium))
@@ -211,7 +239,7 @@
             }
             if calendar.connected && task.completed == nil && task.canceled == nil {
               Button {
-                calendar.prepare(task, day: task.planned ?? calendar.date)
+                calendar.prepare(task, day: task.scheduledStart ?? calendar.date)
               } label: {
                 Image(systemName: "calendar.badge.plus")
                   .font(.system(size: 11.5))
@@ -230,7 +258,7 @@
       } else if let project = selectedProject {
         let projectScheduledCount = tasks.filter {
           !$0.trashed && $0.completed == nil && $0.canceled == nil
-            && $0.collectionID == project.id && ($0.planned != nil || $0.date != nil)
+            && $0.collectionID == project.id && ($0.scheduledStart != nil || $0.date != nil)
         }.count
         HStack(spacing: 6) {
           Image(systemName: "folder")
@@ -277,15 +305,7 @@
     }
 
     private var dateButton: some View {
-      Button {
-        showingDatePicker.toggle()
-      } label: {
-        Text(headerDateLabel)
-          .font(.system(size: 14, weight: .semibold))
-          .foregroundStyle(.primary)
-          .lineLimit(1)
-      }
-      .buttonStyle(.plain)
+      NativeChoice(label: "Jump to date", title: headerDateLabel, action: { showingDatePicker.toggle() })
       .haruTooltip(String(localized: "Jump to date"))
       .haruAnchoredPopover(id: "calendar-panel-date", isPresented: $showingDatePicker, edge: .bottom) {
         HaruDatePickerContent(
@@ -314,72 +334,32 @@
         withAnimation(.snappy(duration: 0.16)) { calendar.span = span }
       }
       .fixedSize()
+      .environment(\.nativeInspectorControls, true)
       .haruTooltip(String(localized: "Calendar scale"))
     }
 
     private var dateArrows: some View {
       HStack(spacing: 2) {
-        Button {
-          shift(-1)
-        } label: {
-          Image(systemName: "chevron.left")
-            .font(.system(size: 11, weight: .semibold))
-            .frame(width: 22, height: 22)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .haruTooltip(String(localized: "Previous"))
-        .foregroundStyle(.secondary)
-        .accessibilityLabel("Previous")
-
-        Button {
-          shift(1)
-        } label: {
-          Image(systemName: "chevron.right")
-            .font(.system(size: 11, weight: .semibold))
-            .frame(width: 22, height: 22)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .haruTooltip(String(localized: "Next"))
-        .foregroundStyle(.secondary)
-        .accessibilityLabel("Next")
+        NativeChoice(label: "Previous", title: "", symbol: "chevron.left", action: { shift(-1) })
+          .haruTooltip(String(localized: "Previous"))
+        NativeChoice(label: "Next", title: "", symbol: "chevron.right", action: { shift(1) })
+          .haruTooltip(String(localized: "Next"))
       }
     }
 
     @ViewBuilder private var todayButton: some View {
       if !isViewingToday {
-        HaruButton("Today") {
+        NativeChoice(label: "Today", title: "Today", action: {
           withAnimation(.snappy(duration: 0.16)) { calendar.date = Date() }
-        }
-        .buttonStyle(.plain)
-        .font(.system(size: 11.5, weight: .medium))
-        .foregroundStyle(Kind.tasks.tint)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(Kind.tasks.tint.opacity(0.11), in: Capsule())
+        }).background(Kind.tasks.tint.opacity(0.11), in: Capsule())
       }
     }
 
     private var filterButton: some View {
-      // Calendar filter & Apple Calendar source popover
-      Button {
-        showingFilterPopover.toggle()
-      } label: {
-        Image(
-          systemName: taskBlocksOnly
-            ? "line.3.horizontal.decrease.circle.fill"
-            : "line.3.horizontal.decrease.circle"
-        )
-        .font(.system(size: 12.5))
-        .foregroundStyle(
-          (taskBlocksOnly || showingFilterPopover) ? Kind.tasks.tint : .secondary
-        )
-        .frame(width: 24, height: 24)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .fixedSize()
+      NativeChoice(label: "Calendar filter & sources", title: "",
+        symbol: taskBlocksOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle",
+        tint: (taskBlocksOnly || showingFilterPopover) ? Kind.tasks.tint : .secondary,
+        action: { showingFilterPopover.toggle() })
       .haruTooltip(String(localized: "Calendar filter & sources"))
       .haruAnchoredPopover(
         id: "calendar-panel-filter",
@@ -387,11 +367,7 @@
       ) {
         VStack(alignment: .leading, spacing: 10) {
           if calendar.connected {
-            Toggle("Only show task blocks", isOn: $taskBlocksOnly)
-              .font(HaruTypography.compactControl)
-              .toggleStyle(.switch)
-              .controlSize(.mini)
-
+            NativePanel("Only show task blocks", isOn: $taskBlocksOnly)
             Divider().overlay(HaruColors.borderSubtle)
 
             VStack(alignment: .leading, spacing: 4) {
@@ -402,35 +378,18 @@
                 .font(HaruTypography.supporting)
                 .foregroundStyle(Kind.tasks.tint)
                 .padding(.vertical, 2)
-              Button {
-                calendar.refresh()
-                showingFilterPopover = false
-              } label: {
-                Label("Refresh events", systemImage: "arrow.clockwise")
-                  .frame(maxWidth: .infinity, alignment: .leading)
-              }
-              .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
-              .haruTooltip(String(localized: "Refresh events"))
-
-              Button(role: .destructive) {
-                calendar.disconnect()
-                showingFilterPopover = false
-              } label: {
-                Label("Disconnect Apple Calendar", systemImage: "xmark.circle")
-                  .frame(maxWidth: .infinity, alignment: .leading)
-              }
-              .buttonStyle(.haru(.destructive, scale: .compact, expand: true))
-              .haruTooltip(String(localized: "Disconnect Apple Calendar"))
+              NativeChoice(label: "Refresh events", title: "Refresh events", symbol: "arrow.clockwise",
+                expand: true, action: { calendar.refresh(); showingFilterPopover = false })
+              NativeChoice(label: "Disconnect Apple Calendar", title: "Disconnect Apple Calendar",
+                symbol: "xmark.circle", tint: .red, expand: true, wraps: true,
+                action: { calendar.disconnect(); showingFilterPopover = false })
             }
           } else {
-            Button {
-              showingFilterPopover = false
-              Task { await calendar.connect() }
-            } label: {
-              Label("Connect Apple Calendar…", systemImage: "calendar.badge.plus")
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.haru(.primary, scale: .compact, expand: true))
+            NativeChoice(label: "Connect Apple Calendar…", title: "Connect Apple Calendar…",
+              symbol: "calendar.badge.plus", expand: true, wraps: true, action: {
+                showingFilterPopover = false
+                Task { await calendar.connect() }
+              })
             .haruTooltip(String(localized: "Connect Apple Calendar…"))
           }
         }
@@ -462,14 +421,7 @@
               .font(.caption)
               .foregroundStyle(.secondary)
             Spacer(minLength: 4)
-            Button {
-              calendar.error = nil
-            } label: {
-              Image(systemName: "xmark")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-            }
-            .buttonStyle(.plain)
+            NativeChoice(label: "Dismiss", title: "", symbol: "xmark", action: { calendar.error = nil })
             .haruTooltip(String(localized: "Dismiss"))
           }
           .padding(8)
@@ -479,8 +431,8 @@
 
         if !embedded { contextualScheduleStrip }
 
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: 12) {
+        TaskViewport {
+          VStack(alignment: .leading, spacing: 12) {
             if !pendingReviews.isEmpty {
               CalendarChanges(w: w, calendar: calendar)
             }
@@ -491,6 +443,7 @@
             case .week:
               #if os(macOS)
                 if wide {
+                  weekRanges
                   expandedSidebarWeekGrid
                 } else {
                   ForEach(calendar.days, id: \.self) { day in
@@ -530,7 +483,7 @@
           .padding(.bottom, 12)
           .padding(.trailing, inspectorInset + (embedded ? 12 : 0))
         }
-        .scrollIndicators(.automatic)
+        .calendarDragSurface()
       }
       .padding(.leading, 12)
       .padding(.trailing, embedded ? 0 : 12)
@@ -539,13 +492,18 @@
       .padding(.bottom, 8)
       // Week cells own their hover state. Matrix and list proposals must
       // not rebuild the calendar while a task crosses between views.
-      .onReceive(dragCoordinator.$proposal) { _ in
-        let proposal = dragCoordinator.proposal(for: dragScope)
-        if case .timeBlockPreview = proposal { timePreview = proposal }
-        else if timePreview != .none { timePreview = .none }
-      }
-      .onReceive(dragCoordinator.$activeTaskIDs) { ids in
-        if calendar.span == .day && timelineMode && timedTaskID != ids.first { timedTaskID = ids.first }
+      // @Published emits before assignment. Revision fires after both the
+      // scoped proposal and its payload have settled, including cancellation.
+      .onReceive(dragCoordinator.$stateRevision) { _ in
+        // Other panes still need the payload for hover and release. Only
+        // the source pane should collapse rows before a destination is hit.
+        liftedIDs = dragCoordinator.suppressedSourceTaskIDs(in: dragScope)
+        timedTaskIDs = dragCoordinator.activeTaskIDs
+        movingEvent = dragCoordinator.activeEventPayload
+        movingHabit = dragCoordinator.activeHabitID
+        let next = dragCoordinator.proposal(for: dragScope)
+        if case .timeBlockPreview = next { timePreview = next }
+        else { timePreview = .none }
       }
       .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
         calendar.refresh()
@@ -562,28 +520,11 @@
 
     private func unscheduledSection(_ tasks: [Todo]) -> some View {
       VStack(alignment: .leading, spacing: 6) {
-        Button {
-          withAnimation(.snappy(duration: 0.16)) { unscheduledExpanded.toggle() }
-        } label: {
-          HStack(spacing: 6) {
-            Image(systemName: unscheduledExpanded ? "chevron.down" : "chevron.right")
-              .font(.system(size: 9.5, weight: .semibold))
-              .foregroundStyle(.tertiary)
-              .frame(width: 12)
-            Text("Unscheduled tasks")
-              .font(.system(size: 12, weight: .semibold))
-              .foregroundStyle(unscheduledDropTargeted ? Kind.tasks.tint : .secondary)
-            Spacer()
-            Text("\(tasks.count)")
-              .font(.system(size: 11, weight: .medium).monospacedDigit())
-              .foregroundStyle(.secondary)
-              .padding(.horizontal, 6)
-              .padding(.vertical, 1.5)
-              .background(HaruColors.primaryTone(opacity: 0.06), in: Capsule())
-          }
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        NativeChoice(label: "Unscheduled tasks", title: "Unscheduled tasks · \(tasks.count)",
+          symbol: unscheduledExpanded ? "chevron.down" : "chevron.right",
+          tint: unscheduledDropTargeted ? Kind.tasks.tint : .secondary, expand: true, action: {
+            withAnimation(.snappy(duration: 0.16)) { unscheduledExpanded.toggle() }
+          })
         .haruTooltip(unscheduledExpanded ? "Hide unscheduled tasks" : "Show unscheduled tasks")
 
         if unscheduledExpanded {
@@ -594,16 +535,8 @@
               .padding(.horizontal, 4)
               .padding(.vertical, 2)
           } else {
-            VStack(alignment: .leading, spacing: 3) {
-              if unscheduledDropTargeted {
-                DropInsertionGapView(
-                  indentLevel: 0,
-                  leadingBase: 0,
-                  height: dragCoordinator.draggedItemHeight ?? 28
-                )
-              }
+            VStack(alignment: .leading, spacing: 0) {
               ForEach(tasks.prefix(16)) { row in
-                let suppressed = dragCoordinator.isSourceSuppressed(row.id, in: dragScope)
                 SourceSizedDragSource(
                   payload: { row.referenceText },
                   onBegin: { size in
@@ -616,56 +549,34 @@
                       showsBlockButton: calendar.connected, measured: size)
                   }
                 ) {
-                  HStack(spacing: 6) {
-                    Circle()
-                      .stroke(HaruColors.secondaryTone(opacity: 0.5), lineWidth: 1.2)
-                      .frame(width: 10, height: 10)
-                    Text(row.name)
-                      .font(.system(size: 12))
-                      .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if calendar.connected {
-                      Button {
-                        calendar.prepare(row, day: calendar.date)
-                      } label: {
-                        Image(systemName: "calendar.badge.plus")
-                          .font(.system(size: 11))
-                          .foregroundStyle(.secondary)
-                      }
-                      .buttonStyle(.plain)
-                      .haruTooltip(String(localized: "Schedule time block"))
-                    }
-                  }
-                  .padding(.horizontal, 8)
-                  .padding(.vertical, 5)
+                  CalendarLine(style: .tray, name: row.name,
+                    block: calendar.connected ? { calendar.prepare(row, day: calendar.date) } : nil)
                   .background(HaruColors.primaryTone(opacity: 0.035), in: .rect(cornerRadius: 6))
                   .contentShape(Rectangle())
                 }
-                .frame(height: suppressed ? 0 : nil)
-                .clipped()
-                .opacity(suppressed ? 0 : 1)
+                .calendarLanding(unscheduledDropTargeted && timedTaskIDs.contains(row.id), id: row.id, moving: liftedIDs.contains(row.id), spacing: 3)
               }
             }
-            .animation(reduceMotion ? nil : DragDropTuning.displacementSpring, value: unscheduledDropTargeted)
+            .coordinateSpace(name: "calendarRows")
           }
         }
       }
       .padding(6)
-      .background(
-        unscheduledDropTargeted ? Kind.tasks.tint.opacity(0.1) : Color.clear,
-        in: .rect(cornerRadius: 8)
-      )
-      .overlay(
-        RoundedRectangle(cornerRadius: 8)
-          .stroke(unscheduledDropTargeted ? Kind.tasks.tint.opacity(0.5) : Color.clear, lineWidth: 1.2)
-      )
-      .haruStringDrop { values, _ in
-        let dropped = w.droppedTasks(from: values)
-        let scheduled = dropped.filter { $0.planned != nil }
+      // Keep the tray reachable at the original pointer position as the
+      // last agenda row collapses. The scroll viewport still clips hits.
+      .calendarStringDrop(bottomInset: 44) { values, _ in
+        let dropped = w.droppedTasks(from: values, expandSelection: dragCoordinator.localPayload != nil)
+        let scheduled = dropped.filter { $0.scheduledStart != nil }
         guard !scheduled.isEmpty else { return false }
         var spec = TaskMoveSpec()
         spec.schedule = .clear
-        return w.commitTaskDrop(scheduled, spec: spec, actionLabel: "schedule")
+        let ids = scheduled.map(\.id)
+        let ok = w.commitTaskDrop(scheduled, spec: spec, actionLabel: "schedule") { success in
+          if success { trayOrder = ids + trayOrder.filter { !ids.contains($0) } }
+          returning.removeAll { ids.contains($0.id) }
+        }
+        if ok { returning.append(contentsOf: scheduled) }
+        return ok
       } isTargeted: { targeted in
         unscheduledDropTargeted = targeted
       }
@@ -673,47 +584,42 @@
 
     private var yearOverviewGrid: some View {
       let cal = Calendar.current
-      return LazyVGrid(
-        columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3),
-        spacing: 8
-      ) {
-        ForEach(calendar.months, id: \.self) { monthStart in
-          let isCurrentMonth = cal.isDate(monthStart, equalTo: Date(), toGranularity: .month)
-          let isSelectedMonth = cal.isDate(monthStart, equalTo: calendar.date, toGranularity: .month)
-          let hasSelectedTask = isSelectedTaskMonth(monthStart)
-          let taskCount = index.monthCounts[monthStart, default: 0]
-          Button {
-            withAnimation(.snappy(duration: 0.16)) {
-              calendar.date = monthStart
-              calendar.span = .month
-            }
-          } label: {
-            VStack(alignment: .leading, spacing: 4) {
-              Text(monthStart, format: .dateTime.month(.abbreviated))
-                .font(.system(size: 12, weight: isSelectedMonth || isCurrentMonth || hasSelectedTask ? .semibold : .medium))
-                .foregroundStyle(isCurrentMonth || hasSelectedTask ? Kind.tasks.tint : .primary)
-              Text(taskCount == 0 ? "—" : "\(taskCount) \(taskCount == 1 ? "task" : "tasks")")
-                .font(.system(size: 10.5).monospacedDigit())
-                .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
-            .background(
-              isSelectedMonth || hasSelectedTask ? Kind.tasks.tint.opacity(0.12) : HaruColors.primaryTone(opacity: 0.04),
-              in: .rect(cornerRadius: 8)
-            )
-            .overlay(
-              RoundedRectangle(cornerRadius: 8)
-                .stroke(
-                  hasSelectedTask
-                    ? Kind.tasks.tint.opacity(0.65)
-                    : isCurrentMonth ? Kind.tasks.tint.opacity(0.35) : Color.clear,
-                  lineWidth: hasSelectedTask ? 1.5 : 1)
-            )
+      return TaskCalendarGrid(dates: calendar.months, columns: 3, columnSpacing: 6, rowSpacing: 8) { monthStart in
+        let isCurrentMonth = cal.isDate(monthStart, equalTo: Date(), toGranularity: .month)
+        let isSelectedMonth = cal.isDate(monthStart, equalTo: calendar.date, toGranularity: .month)
+        let hasSelectedTask = isSelectedTaskMonth(monthStart)
+        let taskCount = index.monthCounts[monthStart, default: 0]
+        Button {
+          withAnimation(.snappy(duration: 0.16)) {
+            calendar.date = monthStart
+            calendar.span = .month
           }
-          .buttonStyle(.plain)
-          .haruTooltip(monthStart.formatted(.dateTime.month(.wide).year()))
+        } label: {
+          VStack(alignment: .leading, spacing: 4) {
+            Text(monthStart, format: .dateTime.month(.abbreviated))
+              .font(.system(size: 12, weight: isSelectedMonth || isCurrentMonth || hasSelectedTask ? .semibold : .medium))
+              .foregroundStyle(isCurrentMonth || hasSelectedTask ? Kind.tasks.tint : .primary)
+            Text(taskCount == 0 ? "—" : "\(taskCount) \(taskCount == 1 ? "task" : "tasks")")
+              .font(.system(size: 10.5).monospacedDigit())
+              .foregroundStyle(.secondary)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(8)
+          .background(
+            isSelectedMonth || hasSelectedTask ? Kind.tasks.tint.opacity(0.12) : HaruColors.primaryTone(opacity: 0.04),
+            in: .rect(cornerRadius: 8)
+          )
+          .overlay(
+            RoundedRectangle(cornerRadius: 8)
+              .stroke(
+                hasSelectedTask
+                  ? Kind.tasks.tint.opacity(0.65)
+                  : isCurrentMonth ? Kind.tasks.tint.opacity(0.35) : Color.clear,
+                lineWidth: hasSelectedTask ? 1.5 : 1)
+          )
         }
+        .buttonStyle(.plain)
+        .haruTooltip(monthStart.formatted(.dateTime.month(.wide).year()))
       }
     }
 
@@ -722,69 +628,37 @@
       let leading =
         (cal.component(.weekday, from: calendar.interval?.start ?? calendar.date) - cal.firstWeekday
           + 7) % 7
-      return LazyVGrid(
-        columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 7), spacing: 3
-      ) {
-        ForEach(0..<7, id: \.self) { index in
-          Text(cal.veryShortStandaloneWeekdaySymbols[(index + cal.firstWeekday - 1) % 7])
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(.tertiary)
-        }
-        ForEach((-leading)..<0, id: \.self) { _ in Color.clear.frame(height: 1) }
-        ForEach(calendar.days, id: \.self) { day in
-          let selected = cal.isDate(day, inSameDayAs: calendar.date)
-          let isToday = cal.isDateInToday(day)
-          let matchesTask = isSelectedTaskDay(day)
-          let busy = !planned(day).isEmpty || index.events[day] != nil
-          let isTargeted = targetedDay.map { cal.isDate($0, inSameDayAs: day) } == true
-          Button {
-            calendar.date = day
-          } label: {
-            VStack(spacing: 2) {
-              Text(day, format: .dateTime.day())
-                .font(.system(size: 12, weight: selected || isToday || matchesTask ? .semibold : .regular))
-              Circle().fill(selected ? HaruColors.onPrimaryAction : Kind.tasks.tint)
-                .frame(width: matchesTask ? 4.5 : 3.5, height: matchesTask ? 4.5 : 3.5)
-                .opacity(busy || matchesTask ? 1 : 0)
+      return TaskCalendarGrid(dates: calendar.days, columns: 7, columnSpacing: 2, rowSpacing: 3,
+        leading: leading, weekday: { index in
+          AnyView(
+            Text(cal.veryShortStandaloneWeekdaySymbols[(index + cal.firstWeekday - 1) % 7])
+              .font(.system(size: 10.5, weight: .medium))
+              .foregroundStyle(.tertiary)
+          )
+        }) { day in
+        let selected = cal.isDate(day, inSameDayAs: calendar.date)
+        let isToday = cal.isDateInToday(day)
+        let matchesTask = isSelectedTaskDay(day)
+        let busy = !planned(day).isEmpty || index.events[day] != nil
+        let isTargeted = targetedDay.map { cal.isDate($0, inSameDayAs: day) } == true
+        let title = day.formatted(date: .complete, time: .omitted)
+        let item = CalendarButtons.Item(title: day.formatted(.dateTime.day()), label: title,
+          value: busy ? "Has events" : "No events", selected: selected, current: isToday,
+          focused: isTargeted || (matchesTask && !selected), interior: isTargeted || matchesTask,
+          dots: busy || matchesTask ? 1 : 0, action: { calendar.date = day })
+        CalendarButtons(columns: 1, height: touchSize, gap: 0, items: [item])
+          .frame(maxWidth: .infinity, minHeight: touchSize, maxHeight: touchSize)
+          .haruTooltip(title)
+          .background { if isTargeted { Landing() } }
+          .calendarStringDrop { values, _ in
+            scheduleDroppedTasks(values, on: day)
+          } isTargeted: { targeted in
+            if targeted {
+              targetedDay = day
+            } else if targetedDay.map({ cal.isDate($0, inSameDayAs: day) }) == true {
+              targetedDay = nil
             }
-            .frame(maxWidth: .infinity, minHeight: touchSize)
-            .foregroundStyle(selected ? HaruColors.onPrimaryAction : (isToday || matchesTask) ? Kind.tasks.tint : Color.primary)
-            .background(
-              isTargeted
-                ? Kind.tasks.tint.opacity(0.22)
-                : selected
-                  ? Kind.tasks.stamp
-                  : matchesTask
-                    ? Kind.tasks.tint.opacity(0.16)
-                    : isToday ? Kind.tasks.tint.opacity(0.11) : .clear,
-              in: .rect(cornerRadius: 7)
-            )
-            .overlay(
-              RoundedRectangle(cornerRadius: 7)
-                .stroke(
-                  isTargeted
-                    ? Kind.tasks.tint
-                    : matchesTask && !selected
-                      ? Kind.tasks.tint.opacity(0.7)
-                      : isToday && !selected ? Kind.tasks.tint.opacity(0.4) : .clear,
-                  lineWidth: isTargeted || matchesTask ? 1.5 : 1)
-            )
-            .contentShape(Rectangle())
-          }.buttonStyle(.plain)
-          .haruTooltip(day.formatted(date: .complete, time: .omitted))
-            .accessibilityLabel(day.formatted(date: .complete, time: .omitted))
-            .accessibilityValue(busy ? "Has events" : "No events")
-            .accessibilityAddTraits(cal.isDate(day, inSameDayAs: calendar.date) ? .isSelected : [])
-            .haruStringDrop { values, _ in
-              scheduleDroppedTasks(values, on: day)
-            } isTargeted: { targeted in
-              if targeted {
-                targetedDay = day
-              } else if targetedDay.map({ cal.isDate($0, inSameDayAs: day) }) == true {
-                targetedDay = nil
-              }
-            }
-        }
+          }
       }
     }
 
@@ -798,6 +672,11 @@
 
     private func planned(_ day: Date, targeted: Bool? = nil) -> [Todo] {
       var rows = index.tasks[day] ?? []
+      // Keep the vacated slot closed until the new index takes over.
+      rows.removeAll { row in
+        returning.contains { $0.id == row.id } ||
+          (scheduling?.day != day && scheduling?.rows.contains { $0.id == row.id } == true)
+      }
       let additions: [Todo]
       if let scheduling, scheduling.day == day {
         additions = scheduling.rows
@@ -805,8 +684,9 @@
         additions = dragCoordinator.activeTaskIDs.compactMap { w.item($0) }
       } else { return rows }
       let existing = Set(rows.map(\.id))
-      rows.append(contentsOf: additions.filter { !existing.contains($0.id) })
-      return rows
+      // Match CalendarDayIndex while the schedule write is pending.
+      let wanted = existing.union(additions.map(\.id))
+      return tasks.filter { wanted.contains($0.id) }
     }
 
     private func eventColor(_ event: AppleCalendar.Appointment) -> Color {
@@ -834,7 +714,7 @@
 
     private func scheduleDroppedTasks(_ values: [String], on day: Date) -> Bool {
       if let result = w.dropHabit(values, on: day, timed: false) { return result }
-      let dropped = w.droppedTasks(from: values)
+      let dropped = w.droppedTasks(from: values, expandSelection: dragCoordinator.localPayload != nil)
       guard !dropped.isEmpty else { return false }
       var spec = TaskMoveSpec()
       spec.schedule = .set(day)
@@ -866,7 +746,28 @@
           content(targeted)
             .padding(.horizontal, 3)
             .contentShape(Rectangle())
-            .haruStringDrop { values, _ in drop(values) } isTargeted: { targeted = $0 }
+            .calendarStringDrop { values, _ in drop(values) } isTargeted: { targeted = $0 }
+        }
+      }
+
+      private var weekRanges: some View {
+        let days = calendar.days
+        let rows = days.flatMap { index.tasks[$0] ?? [] }
+        var seen = Set<UUID>()
+        let ranges = rows.filter { $0.taskDate?.kind == .dayRange && seen.insert($0.id).inserted }
+        return VStack(spacing: 3) {
+          ForEach(ranges) { task in
+            let covered = days.indices.filter { i in index.tasks[days[i]]?.contains { $0.id == task.id } == true }
+            if let first = covered.first, let last = covered.last {
+              GeometryReader { proxy in
+                let unit = proxy.size.width / CGFloat(days.count)
+                dayTaskRow(task, on: days[first], selectedID: selectedTask?.id)
+                  .frame(width: unit * CGFloat(last - first + 1), height: 28)
+                  .background(Kind.tasks.tint.opacity(0.14), in: .rect(cornerRadius: 5))
+                  .offset(x: unit * CGFloat(first))
+              }.frame(height: 28)
+            }
+          }
         }
       }
 
@@ -877,8 +778,8 @@
             WeekDropDay(drop: { scheduleDroppedTasks($0, on: day) }) { isTargeted in
               let isToday = cal.isDateInToday(day)
               let events = dayEvents(on: day)
-              let tasks = planned(day, targeted: isTargeted)
-              LazyVStack(alignment: .leading, spacing: 5) {
+              let tasks = planned(day, targeted: isTargeted).filter { $0.taskDate?.kind != .dayRange }
+              LazyVStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 4) {
                   VStack(alignment: .leading, spacing: 1) {
                     Text(day, format: .dateTime.weekday(.abbreviated))
@@ -889,19 +790,12 @@
                       .foregroundStyle(isToday ? Kind.tasks.tint : .primary)
                   }
                   Spacer(minLength: 2)
-                  Button {
-                    w.openCalendarComposer(date: day)
-                  } label: {
-                    Image(systemName: "plus")
-                      .font(.system(size: 10, weight: .medium))
-                      .foregroundStyle(.tertiary)
-                      .frame(width: 18, height: 18)
-                      .contentShape(Rectangle())
-                  }
-                  .buttonStyle(.plain)
+                  NativeChoice(label: "Add task on \(day.formatted(date: .abbreviated, time: .omitted))",
+                    title: "", symbol: "plus", action: { w.openCalendarComposer(date: day) })
                   .haruTooltip(String(localized: "Add task on \(day.formatted(date: .abbreviated, time: .omitted))"))
                 }
-                Divider().opacity(0.4)
+                .padding(.bottom, 5)
+                Divider().opacity(0.4).padding(.bottom, 5)
                 ForEach(events) { event in
                   let accent = eventColor(event)
                   SourceSizedDragSource(
@@ -943,9 +837,9 @@
                     .background(accent.opacity(0.1), in: .rect(cornerRadius: 5))
                     .contentShape(Rectangle())
                   }
+                  .padding(.bottom, 5)
                 }
                 ForEach(tasks) { task in
-                  let suppressed = dragCoordinator.isSourceSuppressed(task.id, in: dragScope)
                   SourceSizedDragSource(
                     payload: { task.referenceText },
                     onBegin: { size in
@@ -957,37 +851,20 @@
                       CalendarTaskChipPreview(name: task.name, measured: size)
                     }
                   ) {
-                    HStack(spacing: 4) {
-                      TaskStateControl(w: w, row: task, size: 11, hitTarget: 16)
-                      Button { w.jump(task) } label: {
-                        Text(task.name)
-                          .font(.system(size: 11))
-                          .foregroundStyle(.primary)
-                          .lineLimit(1)
-                          .truncationMode(.tail)
-                          .frame(maxWidth: .infinity, alignment: .leading)
-                      }.buttonStyle(.plain)
-                      .haruTooltip(task.name)
-                    }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 3)
+                    CalendarLine(style: .week, name: task.name,
+                      status: ScheduleStatus(w: w, task: task).choice,
+                      statusEnabled: !task.trashed && !Privacy.shared.locked,
+                      hint: w.statePresentation(for: task).accessibilityHint, open: { w.jump(task) })
                     .background(HaruColors.primaryTone(opacity: 0.035), in: .rect(cornerRadius: 5))
                     .contentShape(Rectangle())
                   }
-                  .frame(height: suppressed ? 0 : nil)
-                  .clipped()
-                  .opacity(suppressed ? 0 : 1)
+                  .haruContextMenu { Button("Due date") { w.present(.schedule, [task]) } }
+                  .calendarLanding(isTargeted && dragCoordinator.activeTaskIDs.contains(task.id), id: task.id, moving: liftedIDs.contains(task.id), spacing: 5)
                 }
-                if isTargeted {
-                  DropInsertionGapView(
-                    indentLevel: 0,
-                    leadingBase: 0,
-                    height: min(32, dragCoordinator.draggedItemHeight ?? 24)
-                  )
-                }
+
                 Spacer(minLength: 16)
               }
-              .animation(reduceMotion ? nil : DragDropTuning.displacementSpring, value: isTargeted)
+              .coordinateSpace(name: "calendarRows")
               .padding(7)
               .frame(maxWidth: .infinity, minHeight: 280, alignment: .topLeading)
               .background(
@@ -1016,122 +893,130 @@
         let leading =
           (cal.component(.weekday, from: calendar.interval?.start ?? calendar.date) - cal.firstWeekday
             + 7) % 7
-        return LazyVGrid(
-          columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 7),
-          spacing: 4
-        ) {
-          ForEach(0..<7, id: \.self) { index in
-            Text(cal.shortStandaloneWeekdaySymbols[(index + cal.firstWeekday - 1) % 7])
-              .font(.system(size: 10.5, weight: .semibold))
-              .foregroundStyle(.secondary)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .padding(.leading, 4)
+        return TaskCalendarGrid(dates: calendar.days, columns: 7, columnSpacing: 4, rowSpacing: 4,
+          leading: leading, weekday: { index in
+            AnyView(
+              Text(cal.shortStandaloneWeekdaySymbols[(index + cal.firstWeekday - 1) % 7])
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 4)
+            )
+          }) { day in
+          let isToday = cal.isDateInToday(day)
+          let isSelected = cal.isDate(day, inSameDayAs: calendar.date)
+          let isTargeted = targetedDay.map { cal.isDate($0, inSameDayAs: day) } == true
+          let events = dayEvents(on: day)
+          let tasks = planned(day)
+          let totalCount = events.count + tasks.count
+          let overflowCount = max(0, totalCount - 3)
+          VStack(alignment: .leading, spacing: 0) {
+            Text(day, format: .dateTime.day())
+              .font(.system(size: 11.5, weight: isToday || isSelected ? .bold : .medium).monospacedDigit())
+              .foregroundStyle(isToday ? Kind.tasks.tint : .primary)
+              .padding(.bottom, 3)
+            ForEach(events.prefix(2)) { event in
+              let accent = eventColor(event)
+              SourceSizedDragSource(
+                payload: { eventDragPayload(event) },
+                onBegin: { _ in
+                  let mins = max(15, Int(event.end.timeIntervalSince(event.start) / 60))
+                  dragCoordinator.beginEventDrag(payload: event.identifier,
+                    durationMinutes: mins, sourceScope: dragScope)
+                },
+                onEnd: { ok in
+                  if dragCoordinator.activeEventPayload == event.identifier {
+                    dragCoordinator.endDrag(committed: ok)
+                  }
+                },
+                preview: { size in
+                  CalendarEventLinePreview(title: event.title, accent: accent, measured: size)
+                }
+              ) {
+                Text(event.title)
+                  .font(.system(size: 10))
+                  .lineLimit(1)
+                  .padding(.horizontal, 3.5)
+                  .padding(.vertical, 1.5)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(accent.opacity(0.13), in: .rect(cornerRadius: 3.5))
+              }
+              .padding(.bottom, 3)
+            }
+            ForEach(tasks.prefix(max(0, 3 - min(2, events.count)))) { task in
+              SourceSizedDragSource(
+                payload: { task.referenceText },
+                onBegin: { size in
+                  dragCoordinator.beginTaskDrag(ids: [task.id], itemHeight: size.height,
+                    itemWidth: size.width, sourceKind: .other, sourceScope: dragScope)
+                },
+                onEnd: { dragCoordinator.endDrag(committed: $0) },
+                preview: { size in
+                  CalendarTaskLinePreview(name: task.name, measured: size)
+                }
+              ) {
+                CalendarLine(style: .month, name: task.name)
+              }
+              .calendarLanding(isTargeted && dragCoordinator.activeTaskIDs.contains(task.id), id: task.id, moving: liftedIDs.contains(task.id), spacing: 3)
+            }
+            if overflowCount > 0 {
+              Text("+\(overflowCount)")
+                .font(.system(size: 9.5))
+                .foregroundStyle(.tertiary)
+            }
+            Spacer(minLength: 0)
           }
-          ForEach((-leading)..<0, id: \.self) { _ in Color.clear.frame(height: 1) }
-          ForEach(calendar.days, id: \.self) { day in
-            let isToday = cal.isDateInToday(day)
-            let isSelected = cal.isDate(day, inSameDayAs: calendar.date)
-            let isTargeted = targetedDay.map { cal.isDate($0, inSameDayAs: day) } == true
-            let events = dayEvents(on: day)
-            let tasks = planned(day)
-            let totalCount = events.count + tasks.count
-            let overflowCount = max(0, totalCount - 3)
-            VStack(alignment: .leading, spacing: 3) {
-              Text(day, format: .dateTime.day())
-                .font(.system(size: 11.5, weight: isToday || isSelected ? .bold : .medium).monospacedDigit())
-                .foregroundStyle(isToday ? Kind.tasks.tint : .primary)
-              ForEach(events.prefix(2)) { event in
-                let accent = eventColor(event)
-                SourceSizedDragSource(
-                  payload: { eventDragPayload(event) },
-                  onBegin: { _ in
-                    let mins = max(15, Int(event.end.timeIntervalSince(event.start) / 60))
-                    dragCoordinator.beginEventDrag(payload: event.identifier,
-                      durationMinutes: mins, sourceScope: dragScope)
-                  },
-                  onEnd: { ok in
-                    if dragCoordinator.activeEventPayload == event.identifier {
-                      dragCoordinator.endDrag(committed: ok)
-                    }
-                  },
-                  preview: { size in
-                    CalendarEventLinePreview(title: event.title, accent: accent, measured: size)
-                  }
-                ) {
-                  Text(event.title)
-                    .font(.system(size: 10))
-                    .lineLimit(1)
-                    .padding(.horizontal, 3.5)
-                    .padding(.vertical, 1.5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(accent.opacity(0.13), in: .rect(cornerRadius: 3.5))
-                }
-              }
-              ForEach(tasks.prefix(max(0, 3 - min(2, events.count)))) { task in
-                SourceSizedDragSource(
-                  payload: { task.referenceText },
-                  onBegin: { size in
-                    dragCoordinator.beginTaskDrag(ids: [task.id], itemHeight: size.height,
-                      itemWidth: size.width, sourceKind: .other, sourceScope: dragScope)
-                  },
-                  onEnd: { dragCoordinator.endDrag(committed: $0) },
-                  preview: { size in
-                    CalendarTaskLinePreview(name: task.name, measured: size)
-                  }
-                ) {
-                  Text(task.name)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-              }
-              if overflowCount > 0 {
-                Text("+\(overflowCount)")
-                  .font(.system(size: 9.5))
-                  .foregroundStyle(.tertiary)
-              }
-              Spacer(minLength: 0)
-            }
-            .padding(5)
-            .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
-            .background(
-              isTargeted
-                ? AnyShapeStyle(Kind.tasks.tint.opacity(0.14))
-                : isSelected
-                  ? AnyShapeStyle(Kind.tasks.tint.opacity(0.08))
-                  : isToday
-                    ? AnyShapeStyle(Kind.tasks.tint.opacity(0.04))
-                    : AnyShapeStyle(HaruColors.primaryTone(opacity: 0.025)),
-              in: .rect(cornerRadius: 7)
-            )
-            .overlay(
-              RoundedRectangle(cornerRadius: 7)
-                .stroke(
-                  isTargeted
-                    ? Kind.tasks.tint
-                    : isSelected
-                      ? Kind.tasks.tint.opacity(0.5)
-                      : isToday ? Kind.tasks.tint.opacity(0.3) : HaruColors.primaryTone(opacity: 0.06),
-                  lineWidth: isTargeted ? 1.5 : 1)
-            )
-            .contentShape(Rectangle())
-            .onTapGesture {
-              calendar.date = day
-            }
-            .haruStringDrop { values, _ in
-              scheduleDroppedTasks(values, on: day)
-            } isTargeted: { targeted in
-              if targeted {
-                targetedDay = day
-              } else if targetedDay.map({ cal.isDate($0, inSameDayAs: day) }) == true {
-                targetedDay = nil
-              }
+          .coordinateSpace(name: "calendarRows")
+          .padding(5)
+          .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+          .background(
+            isTargeted
+              ? AnyShapeStyle(Kind.tasks.tint.opacity(0.14))
+              : isSelected
+                ? AnyShapeStyle(Kind.tasks.tint.opacity(0.08))
+                : isToday
+                  ? AnyShapeStyle(Kind.tasks.tint.opacity(0.04))
+                  : AnyShapeStyle(HaruColors.primaryTone(opacity: 0.025)),
+            in: .rect(cornerRadius: 7)
+          )
+          .overlay(
+            RoundedRectangle(cornerRadius: 7)
+              .stroke(
+                isTargeted
+                  ? Kind.tasks.tint
+                  : isSelected
+                    ? Kind.tasks.tint.opacity(0.5)
+                    : isToday ? Kind.tasks.tint.opacity(0.3) : HaruColors.primaryTone(opacity: 0.06),
+                lineWidth: isTargeted ? 1.5 : 1)
+          )
+          .contentShape(Rectangle())
+          .onTapGesture {
+            calendar.date = day
+          }
+          .calendarStringDrop { values, _ in
+            scheduleDroppedTasks(values, on: day)
+          } isTargeted: { targeted in
+            if targeted {
+              targetedDay = day
+            } else if targetedDay.map({ cal.isDate($0, inSameDayAs: day) }) == true {
+              targetedDay = nil
             }
           }
         }
       }
     #endif
+
+    private func eventOptions(_ event: AppleCalendar.Appointment, task: Todo) -> [NativeChoice.Item] {
+      var options = [NativeChoice.Item(title: String(localized: "Adjust duration…")) {
+        resizingEventID = resizingEventID == event.id ? nil : event.id
+      }]
+      if !calendar.reviews.contains(where: { $0.id == event.identifier }) {
+        options.append(.init(title: String(localized: "Track edits on this device")) {
+          calendar.adopt(event, task: task)
+        })
+      }
+      return options
+    }
 
     func dayView(_ day: Date, showDayHeading: Bool) -> some View {
       let cal = Calendar.current
@@ -1155,36 +1040,23 @@
               .foregroundStyle(isToday ? Kind.tasks.tint : .secondary)
             }
             Spacer()
-            if calendar.span == .day && (calendar.connected || !habits.isEmpty) {
-              Button {
-                withAnimation(.snappy(duration: 0.16)) { timelineMode.toggle() }
-              } label: {
-                Image(systemName: timelineMode ? "list.bullet" : "clock")
-                  .font(.system(size: 11, weight: .medium))
-                  .foregroundStyle(timelineMode ? Kind.tasks.tint : .secondary)
-                  .frame(width: 22, height: 20)
-                  .contentShape(Rectangle())
-              }
-              .buttonStyle(.plain)
+            if calendar.span == .day {
+              NativeChoice(label: timelineMode ? "Compact agenda view" : "Hourly timeline view",
+                title: "", symbol: timelineMode ? "list.bullet" : "clock",
+                tint: timelineMode ? Kind.tasks.tint : .secondary, action: {
+                  withAnimation(.snappy(duration: 0.16)) { timelineMode.toggle() }
+                })
               .haruTooltip(timelineMode ? "Switch to compact agenda" : "Switch to hourly timeline")
               .accessibilityLabel(timelineMode ? "Compact agenda view" : "Hourly timeline view")
             }
-            Button {
-              w.openCalendarComposer(date: day)
-            } label: {
-              Image(systemName: "plus")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 20, height: 20)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            NativeChoice(label: "Add task on \(day.formatted(date: .abbreviated, time: .omitted))",
+              title: "", symbol: "plus", action: { w.openCalendarComposer(date: day) })
             .haruTooltip(String(localized: "Add task on this day"))
             .accessibilityLabel("Add task on \(day.formatted(date: .abbreviated, time: .omitted))")
           }
         }
 
-        if calendar.span == .day && timelineMode && (calendar.connected || !habits.isEmpty) {
+        if calendar.span == .day && timelineMode {
           HabitRows(w: w, rows: habits.filter { $0.plannedTime == nil }, agenda: true)
           dayTimelineView(day, events: events, tasks: tasks, habits: habits.filter { $0.plannedTime != nil })
         } else {
@@ -1193,78 +1065,17 @@
         ForEach(events) { event in
           let accent = eventColor(event)
           VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .top, spacing: 8) {
-              // Compact time column
-              VStack(alignment: .trailing, spacing: 1) {
-                if event.allDay {
-                  Text("All day")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                } else {
-                  Text(event.start.formatted(date: .omitted, time: .shortened))
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                  Text(event.end.formatted(date: .omitted, time: .shortened))
-                    .font(.system(size: 10).monospacedDigit())
-                    .foregroundStyle(.tertiary)
-                }
-              }
-              .frame(width: 52, alignment: .trailing)
-
-              // Subtle calendar color bar
-              RoundedRectangle(cornerRadius: 1.5)
-                .fill(accent.opacity(0.8))
-                .frame(width: 2.5)
-                .padding(.vertical, 1)
-
-              // Entry title & subtle metadata
-              VStack(alignment: .leading, spacing: 2) {
-                if let id = event.task, let task = w.item(id) {
-                  Button {
-                    w.receive(Kind.tasks.entityURL(task.id, canonical: true))
-                  } label: {
-                    Text(event.title)
-                      .font(.system(size: 12.5, weight: .medium))
-                      .foregroundStyle(.primary)
-                      .multilineTextAlignment(.leading)
-                      .lineLimit(2)
-                  }
-                  .buttonStyle(.plain)
-                  .haruTooltip(event.title)
-                } else {
-                  Text(event.title)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(2)
-                }
-                Text(event.calendar)
-                  .font(.system(size: 10.5))
-                  .foregroundStyle(.tertiary)
-                  .lineLimit(1)
-              }
-              Spacer(minLength: 0)
-
-              if let id = event.task, let task = w.item(id), !event.allDay {
-                HaruActionPopover {
-                  HaruButton("Adjust duration…") {
-                    resizingEventID = resizingEventID == event.id ? nil : event.id
-                  }
-                  if !calendar.reviews.contains(where: { $0.id == event.identifier }) {
-                    HaruButton("Track edits on this device") {
-                      calendar.adopt(event, task: task)
-                    }
-                  }
-                } label: {
-                  Image(systemName: "ellipsis")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 18, height: 18)
-                    .contentShape(Rectangle())
-                }
-                .haruTooltip(String(localized: "Event options"))
-                .accessibilityLabel("Event options")
-                .fixedSize()
+            let linked = event.task.flatMap { w.item($0) }
+            HStack(spacing: 4) {
+              NativeAgendaEvent(event: event, accent: accent, open: linked.map { task in
+                { w.receive(Kind.tasks.entityURL(task.id, canonical: true)) }
+              })
+              .haruTooltip(event.title)
+              if let task = linked, !event.allDay {
+                NativeChoice(label: String(localized: "Event options"), title: "", symbol: "ellipsis",
+                  items: eventOptions(event, task: task))
+                  .fixedSize()
+                  .haruTooltip(String(localized: "Event options"))
               }
             }
 
@@ -1291,7 +1102,9 @@
           .contentShape(Rectangle())
           .sourceDragSource(
             payload: { eventDragPayload(event) },
-            onBegin: { _ in dragCoordinator.beginEventDrag(payload: event.identifier) },
+            onBegin: { _ in
+              dragCoordinator.beginEventDrag(payload: event.identifier)
+            },
             onEnd: { ok in
               if dragCoordinator.activeEventPayload == event.identifier {
                 dragCoordinator.endDrag(committed: ok)
@@ -1312,29 +1125,24 @@
         }
 
         // Planned / untimed tasks section (targeted drop zone for date scheduling — keeps deadline separate)
-        LazyVStack(alignment: .leading, spacing: 4) {
+        LazyVStack(alignment: .leading, spacing: 0) {
           ForEach(tasks) { task in
             dayTaskRow(task, on: day, selectedID: selectedID)
+              .calendarLanding(isTargeted && dragCoordinator.activeTaskIDs.contains(task.id), id: task.id, moving: liftedIDs.contains(task.id), spacing: 4)
           }
 
-          if isTargeted {
-            DropInsertionGapView(
-              indentLevel: 0,
-              leadingBase: 0,
-              height: dragCoordinator.draggedItemHeight ?? 30
-            )
-          } else if tasks.isEmpty && events.isEmpty && habits.isEmpty {
-            Text("No events or planned tasks")
+          if tasks.isEmpty && events.isEmpty && habits.isEmpty {
+            Text("No events or scheduled tasks")
               .font(.system(size: 11.5))
               .foregroundStyle(.tertiary)
               .padding(.horizontal, 4)
               .padding(.vertical, 2)
           }
         }
-        .animation(reduceMotion ? nil : DragDropTuning.displacementSpring, value: isTargeted)
+        .coordinateSpace(name: "calendarRows")
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
-        .haruStringDrop { values, _ in
+        .calendarStringDrop { values, _ in
           scheduleDroppedTasks(values, on: day)
         } isTargeted: { targeted in
           withAnimation(reduceMotion ? nil : DragDropTuning.displacementSpring) {
@@ -1350,6 +1158,28 @@
       .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func resizeHandle(_ task: Todo, leading: Bool, hourHeight: CGFloat) -> some View {
+      func adjusted(_ offset: CGFloat) -> TaskDate? {
+        guard let original = task.taskDate, original.kind == .timeRange else { return nil }
+        let step = Double(DragDropTuning.calendarSnapMinutes)
+        let seconds = (Double(offset / hourHeight) * 60 / step).rounded() * step * 60
+        let start = leading ? original.start.addingTimeInterval(seconds) : original.start
+        let end = leading ? original.due : original.due.addingTimeInterval(seconds)
+        return start < end ? TaskDate(start, end: end, timed: true) : nil
+      }
+      return Capsule().fill(Kind.tasks.tint.opacity(0.6)).frame(width: 24, height: 3)
+        .frame(width: 44, height: 10).contentShape(Rectangle())
+        .overlay {
+          ScheduleTracking(mode: .vertical) { drag, ended in
+            let next = adjusted(drag.dy)
+            taskResize = ended ? nil : next.map { (task.id, $0) }
+            if ended, !drag.cancelled, let next, next != task.taskDate {
+              w.change([task], "schedule", .taskDate(next))
+            }
+          }
+        }
+    }
+
     /// Proportional hourly timeline for direct timeboxing, 15-minute snapping, conflict indication,
     /// and edge-drag resizing.
     private func dayTimelineView(
@@ -1358,8 +1188,7 @@
       tasks: [Todo], habits: [HabitProgress]
     ) -> some View {
       let cal = Calendar.current
-      let startHour = min(6, (habits.compactMap(\.plannedMinute).min() ?? 360) / 60)
-      let endHour = min(24, max(22, habits.map { (($0.plannedMinute ?? 0) + ($0.record.habit?.duration ?? 30) + 59) / 60 }.max() ?? 22))
+      let startHour = 0, endHour = 24
       let hourHeight: CGFloat = 52
       let totalHours = endHour - startHour
       let gridHeight = CGFloat(totalHours) * hourHeight
@@ -1384,9 +1213,48 @@
         return CGFloat(offsetMinutes) / 60.0 * hourHeight
       }
 
-      let activeDraggedTask: Todo? = timedTaskID.flatMap { w.item($0) }
-      let previewMinutes = max(15,
-        dragCoordinator.activeEventDurationMinutes ?? activeDraggedTask?.duration ?? 30)
+      let dayStart = cal.startOfDay(for: day)
+      let dayEnd = cal.dateInterval(of: .day, for: day)!.end
+      func taskHeight(_ start: Date, _ end: Date) -> CGFloat {
+        let top = yForDate(max(dayStart, start))
+        let bottom = end >= dayEnd ? gridHeight : yForDate(end)
+        return max(26, bottom - top)
+      }
+      let dragged = timedTaskIDs.compactMap { w.item($0) }
+      // Position the existing rows from the proposal. Keep the model untouched until release.
+      let snapStart: Date? = {
+        guard case .timeBlockPreview(let target, let start, _, _) = timePreview,
+          cal.isDate(target, inSameDayAs: day) else { return nil }
+        return start
+      }()
+      let projected = snapStart.map { TaskDate.hourlyDrops(dragged, at: $0) } ?? []
+      let datesByID = Dictionary(uniqueKeysWithValues: zip(dragged.map(\.id), projected))
+      let timed = tasks.filter { $0.taskDate?.timed == true }
+      let incoming = dragged.filter { row in
+        guard let date = datesByID[row.id], date.start < dayEnd else { return false }
+        return !timed.contains { $0.id == row.id }
+      }
+      let previewMinutes = dragCoordinator.activeEventDurationMinutes
+        ?? (dragged.isEmpty ? 30 : dragged.reduce(0) { $0 + ($1.hourlyDrop(at: day).reservedMinutes ?? 0) })
+
+      func updatePreview(_ loc: CGPoint) {
+        // The first drag update may arrive before the source publishes a new layout.
+        let minutes = dragCoordinator.activeEventDurationMinutes ?? previewMinutes
+        let start = dateForY(loc.y)
+        let end = start.addingTimeInterval(TimeInterval(minutes * 60))
+        DragCard.shared.inHours = true
+        let movingID = dragCoordinator.activeEventPayload
+        let conflict = tasks.contains { row in
+          guard !timedTaskIDs.contains(row.id), let date = row.taskDate, date.kind == .timeRange else { return false }
+          return date.start < end && date.due > start
+        } || timedEvents.contains {
+          $0.identifier != movingID && $0.start < end && $0.end > start
+        }
+        dragCoordinator.updateProposal(
+          .timeBlockPreview(day: day, start: start, durationMinutes: minutes, hasConflict: conflict),
+          from: dragScope
+        )
+      }
 
       return VStack(alignment: .leading, spacing: 6) {
         if !allDayEvents.isEmpty || !tasks.isEmpty {
@@ -1401,65 +1269,69 @@
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(accent.opacity(0.14), in: .rect(cornerRadius: 5))
             }
-            ForEach(tasks) { task in
-              dayTaskRow(task, on: day, selectedID: selectedID)
+            let due = tasks.filter { $0.taskDate?.timed != true }
+            if !due.isEmpty {
+              DueRows(tasks: due) { task in
+                AnyView(dayTaskRow(task, on: day, selectedID: selectedID, dueOnly: true))
+              }
             }
           }
           .padding(.bottom, 4)
         }
 
-        ZStack(alignment: .topLeading) {
-          // Hour lines & labels
-          VStack(spacing: 0) {
-            ForEach(startHour..<endHour, id: \.self) { hour in
-              HStack(alignment: .top, spacing: 6) {
-                Text(String(format: "%02d:00", hour))
-                  .font(.system(size: 10, weight: .medium).monospacedDigit())
-                  .foregroundStyle(.tertiary)
-                  .frame(width: 34, alignment: .trailing)
-                  .offset(y: -5)
-                Rectangle()
-                  .fill(HaruColors.primaryTone(opacity: 0.07))
-                  .frame(height: 0.5)
-              }
-              .frame(height: hourHeight, alignment: .top)
-            }
-          }
+        HourColumns(history: hourColumns) {
+          ScheduleDrawing.hours(startHour..<endHour, pitch: hourHeight)
+            .frame(maxWidth: .infinity).frame(height: gridHeight).allowsHitTesting(false)
 
           // Existing timed events
+          ForEach(timed + incoming) { task in
+            let projectedDate = datesByID[task.id]
+            if let date = projectedDate ?? (taskResize?.id == task.id ? taskResize?.date : task.taskDate) {
+              let top = yForDate(max(date.start, dayStart))
+              let height = taskHeight(date.start, date.due)
+              dayTaskRow(task, on: day, selectedID: selectedID)
+                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
+                .background(Kind.tasks.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+                .overlay(alignment: .leading) {
+                  if date.kind == .instant { Circle().fill(Kind.tasks.tint).frame(width: 6, height: 6) }
+                }
+                .overlay(alignment: .top) {
+                  if date.kind == .timeRange && date.start >= dayStart {
+                    resizeHandle(task, leading: true, hourHeight: hourHeight)
+                  }
+                }
+                .overlay(alignment: .bottom) {
+                  if date.kind == .timeRange && date.due <= dayEnd {
+                    resizeHandle(task, leading: false, hourHeight: hourHeight)
+                  }
+                }
+                .overlay(alignment: .trailing) {
+                  if projectedDate != nil {
+                    Text(date.start, style: .time).font(.caption.monospacedDigit()).padding(.trailing, 40)
+                  }
+                }
+                .background { if projectedDate != nil { Landing() } }
+                .hourPosition(top, height, key: 0, id: "task:" + task.id.uuidString,
+                  hidden: liftedIDs.contains(task.id) && snapStart == nil)
+            }
+          }
           ForEach(timedEvents) { event in
             let accent = eventColor(event)
-            let topY = max(0, yForDate(event.start))
+            let proposed = movingEvent == event.identifier ? snapStart : nil
+            let displayedStart = proposed ?? event.start
+            let topY = max(0, yForDate(displayedStart))
             let baseMinutes = max(15, Int(event.end.timeIntervalSince(event.start) / 60))
             let displayMinutes = liveResizeMinutes[event.id] ?? baseMinutes
             let blockHeight = max(22, CGFloat(displayMinutes) / 60.0 * hourHeight)
 
             ZStack(alignment: .bottom) {
-              HStack(alignment: .top, spacing: 6) {
-                RoundedRectangle(cornerRadius: 1.5)
-                  .fill(accent)
-                  .frame(width: 3)
-                VStack(alignment: .leading, spacing: 1) {
-                  Text(event.title)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                  if blockHeight >= 34 {
-                    Text("\(event.start.formatted(date: .omitted, time: .shortened)) · \(displayMinutes)m")
-                      .font(.system(size: 10).monospacedDigit())
-                      .foregroundStyle(.secondary)
-                  }
-                }
-                Spacer(minLength: 2)
-              }
-              .padding(.horizontal, 6)
-              .padding(.vertical, 4)
-              .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-              .background(accent.opacity(0.14), in: .rect(cornerRadius: 6))
-              .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                  .stroke(accent.opacity(0.4), lineWidth: 0.8)
-              )
+              let stamp = "\(displayedStart.formatted(date: .omitted, time: .shortened)) · \(displayMinutes)m"
+              ScheduleDrawing.event(event.title, detail: stamp, tint: accent)
+              .frame(maxWidth: .infinity, maxHeight: .infinity)
+              .accessibilityElement(children: .ignore)
+              .accessibilityLabel(event.title)
+              .accessibilityValue(stamp)
+              .contentShape(Rectangle())
               .sourceDragSource(
                 payload: { eventDragPayload(event) },
                 onBegin: { _ in
@@ -1482,50 +1354,36 @@
 
               // Direct-manipulation bottom edge resize handle for Haru task blocks
               if let taskID = event.task, let task = w.item(taskID) {
-                Rectangle()
-                  .fill(Color.clear)
-                  .frame(height: 8)
-                  .contentShape(Rectangle())
-                  .gesture(
-                    DragGesture(minimumDistance: 2)
-                      .onChanged { value in
-                        let deltaMinutes = Int((value.translation.height / hourHeight) * 60)
-                        let snap = DragDropTuning.calendarSnapMinutes
-                        let snapped = max(15, ((baseMinutes + deltaMinutes) / snap) * snap)
-                        liveResizeMinutes[event.id] = snapped
-                      }
-                      .onEnded { _ in
-                        if let finalMinutes = liveResizeMinutes.removeValue(forKey: event.id),
-                          finalMinutes != baseMinutes
-                        {
-                          calendar.resize(event, task: task, minutes: finalMinutes)
-                        }
-                      }
-                  )
+                ScheduleTracking(mode: .vertical) { value, ended in
+                  let delta = Int((value.dy / hourHeight) * 60)
+                  let snap = DragDropTuning.calendarSnapMinutes
+                  let minutes = max(15, ((baseMinutes + delta) / snap) * snap)
+                  liveResizeMinutes[event.id] = ended ? nil : minutes
+                  if ended, !value.cancelled, minutes != baseMinutes {
+                    calendar.resize(event, task: task, minutes: minutes)
+                  }
+                }
+                .frame(height: 8)
               }
             }
             .frame(height: blockHeight)
-            .padding(.leading, 42)
-            .padding(.trailing, 4)
-            .offset(y: topY)
+            .background { if proposed != nil { Landing() } }
+            .hourPosition(topY, blockHeight, key: 1, id: "event:" + event.identifier)
           }
 
           ForEach(habits) { habit in
-            if let time = habit.plannedTime {
+            if let originalTime = habit.plannedTime {
+              // String record IDs need not parse as UUIDs. Two missing UUIDs never identify a drag.
+              let habitPayload = "haru-habit|" + habit.record.id + "|" + HabitGoal.dayKey(day)
+              let proposed = movingHabit != nil && dragCoordinator.localPayload == habitPayload ? snapStart : nil
+              let time = proposed ?? originalTime
               let durationMinutes = max(15, habit.record.habit?.duration ?? 30)
               let height = max(30, CGFloat(durationMinutes) * hourHeight / 60)
-              HStack(spacing: 6) {
-                HabitCell(w: w, progress: habit)
-                Button(habit.record.name) { w.openHabit(habit.record) }.buttonStyle(.plain).lineLimit(1)
-                Spacer()
-                Text(time, style: .time).font(.caption)
-              }
-              .padding(.horizontal, 6).frame(height: height)
+              TimedHabitLine(w: w, progress: habit, time: time)
+                .frame(height: height)
               .background(Kind.tasks.tint.opacity(0.12), in: .rect(cornerRadius: 6))
-              .padding(.leading, 42).padding(.trailing, 4)
-              .offset(y: max(0, yForDate(time)))
               .sourceDragSource(
-                payload: { "haru-habit|" + habit.record.id + "|" + HabitGoal.dayKey(day) },
+                payload: { habitPayload },
                 onBegin: { _ in
                   dragCoordinator.beginHabitDrag(
                     id: UUID(uuidString: habit.record.id) ?? UUID(),
@@ -1542,84 +1400,21 @@
                     measured: size)
                 }
               )
+              .background { if proposed != nil { Landing() } }
+              .hourPosition(max(0, yForDate(time)), height, key: 2, id: habitPayload)
             }
           }
 
-          // Provisional time block preview while hovering a dragged task/event
-          if case .timeBlockPreview(let previewDay, let start, let durationMinutes, let hasConflict) =
-            timePreview,
-            cal.isDate(previewDay, inSameDayAs: day)
-          {
-            let topY = max(0, yForDate(start))
-            let blockHeight = max(26, CGFloat(durationMinutes) / 60.0 * hourHeight)
-            let end = start.addingTimeInterval(TimeInterval(durationMinutes * 60))
-            let tint: Color = hasConflict ? HaruColors.statusWaiting : Kind.tasks.tint
-
-            HStack(alignment: .top, spacing: 6) {
-              RoundedRectangle(cornerRadius: 1.5)
-                .fill(tint)
-                .frame(width: 3)
-              VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 4) {
-                  Image(systemName: "circle")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(tint)
-                  Text(activeDraggedTask?.name ?? "Time block")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                }
-                Text(
-                  "\(start.formatted(date: .omitted, time: .shortened)) – \(end.formatted(date: .omitted, time: .shortened))"
-                    + (hasConflict ? " · Conflict" : "")
-                )
-                .font(.system(size: 10, weight: .medium).monospacedDigit())
-                .foregroundStyle(hasConflict ? HaruColors.statusWaiting : tint)
-              }
-              Spacer(minLength: 2)
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, minHeight: blockHeight, maxHeight: blockHeight, alignment: .topLeading)
-            .background(tint.opacity(0.15), in: .rect(cornerRadius: 6))
-            .overlay(
-              RoundedRectangle(cornerRadius: 6)
-                .stroke(tint.opacity(0.75), style: StrokeStyle(lineWidth: 1.2, dash: [4, 2]))
-            )
-            .padding(.leading, 42)
-            .padding(.trailing, 4)
-            .offset(y: topY)
-            .allowsHitTesting(false)
-          }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: snapStart)
         .frame(height: gridHeight)
         .contentShape(Rectangle())
-        .onDrop(
+        .calendarHourlyDrop(
           of: [.plainText, .utf8PlainText, .text, .url],
           delegate: SpatialStringDropDelegate(
-            onEntered: { loc in
-              let start = dateForY(loc.y)
-              let end = start.addingTimeInterval(TimeInterval(previewMinutes * 60))
-              let movingID = dragCoordinator.activeEventPayload
-              let conflict = timedEvents.contains {
-                $0.identifier != movingID && $0.start < end && $0.end > start
-              }
-              dragCoordinator.updateProposal(
-                .timeBlockPreview(day: day, start: start, durationMinutes: previewMinutes, hasConflict: conflict),
-                from: dragScope
-              )
-            },
+            onEntered: updatePreview,
             onUpdated: { loc in
-              let start = dateForY(loc.y)
-              let end = start.addingTimeInterval(TimeInterval(previewMinutes * 60))
-              let movingID = dragCoordinator.activeEventPayload
-              let conflict = timedEvents.contains {
-                $0.identifier != movingID && $0.start < end && $0.end > start
-              }
-              dragCoordinator.updateProposal(
-                .timeBlockPreview(day: day, start: start, durationMinutes: previewMinutes, hasConflict: conflict),
-                from: dragScope
-              )
+              updatePreview(loc)
               return .move
             },
             onExited: {
@@ -1640,25 +1435,20 @@
               } else if let eventID = dragCoordinator.activeEventPayload {
                 ok = calendar.moveEvent(identifier: eventID, to: start)
               } else {
-                let dropped = w.droppedTasks(from: values)
+                let dropped = w.droppedTasks(from: values, expandSelection: dragCoordinator.localPayload != nil)
                 if dropped.isEmpty {
                   ok = false
                 } else {
-                  var cursor = start
-                  var anySucceeded = false
-                  for task in dropped {
-                    let minutes = max(15, task.duration ?? 30)
-                    if calendar.createTimeBlock(for: task, start: cursor, minutes: minutes) {
-                      anySucceeded = true
-                      cursor = cursor.addingTimeInterval(TimeInterval(minutes * 60))
-                    }
-                  }
-                  ok = anySucceeded
+                  let dates = TaskDate.hourlyDrops(dropped, at: start)
+                  var changes = [String: TaskDate]()
+                  for (task, date) in zip(dropped, dates) { changes[task.id.uuidString] = date }
+                  ok = w.change(dropped, "schedule", .taskDates(changes), fromDrop: true)
                 }
               }
-              if !local {
-                dragCoordinator.endDrag(committed: ok)
-              }
+              dragCoordinator.clearProposalIfMatching(from: dragScope) { _ in true }
+              timePreview = .none
+              timedTaskIDs = []
+              if !local { dragCoordinator.endDrag(committed: ok) }
               return ok
             }
           )
@@ -1666,26 +1456,15 @@
       }
     }
 
-    private func dayTaskRow(_ task: Todo, on day: Date, selectedID: UUID?) -> some View {
+    private func dayTaskRow(_ task: Todo, on day: Date, selectedID: UUID?, dueOnly: Bool = false) -> some View {
       let isCurrentTask = task.id == selectedID
       let isDueOnDay = task.date.map { Calendar.current.isDate($0, inSameDayAs: day) } == true
-      let suppressed = dragCoordinator.isSourceSuppressed(task.id, in: dragScope)
 
-      return HStack(spacing: 8) {
-        TaskStateControl(w: w, row: task, size: 13, hitTarget: 20)
-        AgendaTitle(name: task.name, current: isCurrentTask, due: isDueOnDay) { w.jump(task) }
-          .haruTooltip(task.name)
-        Spacer(minLength: 4)
-        if calendar.connected {
-          TaskRowSymbol(name: "calendar.badge.plus", label: String(localized: "Block time"), size: 11,
-            tint: isCurrentTask ? Kind.tasks.tint : HaruColors.secondaryTone(opacity: 0.6)) {
-              calendar.prepare(task, day: day)
-            }
-            .haruTooltip(String(localized: "Block time"))
-        }
-      }
-      .padding(.vertical, 4)
-      .padding(.horizontal, 6)
+      return CalendarLine(style: .agenda, name: task.name, current: isCurrentTask, due: isDueOnDay,
+        status: ScheduleStatus(w: w, task: task).choice,
+        statusEnabled: !task.trashed && !Privacy.shared.locked,
+        hint: w.statePresentation(for: task).accessibilityHint, open: { w.jump(task) },
+        block: calendar.connected ? { calendar.prepare(task, day: day) } : nil)
       .background {
         if isCurrentTask {
           RoundedRectangle(cornerRadius: 6)
@@ -1695,12 +1474,16 @@
       }
       .contentShape(Rectangle())
       .sourceDragSource(
-        payload: { task.referenceText },
+        payload: { dueOnly ? "haru-due|" + task.id.uuidString : task.referenceText },
         onBegin: { size in
+          if dueOnly { Regions.shared.dueID = task.id; return }
           dragCoordinator.beginTaskDrag(ids: [task.id], itemHeight: size.height,
             itemWidth: size.width, sourceKind: .other, sourceScope: dragScope)
         },
-        onEnd: { dragCoordinator.endDrag(committed: $0) },
+        onEnd: { ok in
+          if dueOnly { Regions.shared.dueID = nil; Regions.shared.leave() }
+          else { dragCoordinator.endDrag(committed: ok) }
+        },
         preview: { size in
           CalendarAgendaTaskPreview(
             name: task.name,
@@ -1710,9 +1493,7 @@
             measured: size)
         }
       )
-      .frame(height: suppressed ? 0 : nil)
-      .clipped()
-      .opacity(suppressed ? 0 : 1)
+      .calendarDateAction(task, in: w)
     }
   }
 

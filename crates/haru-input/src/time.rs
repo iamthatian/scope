@@ -41,7 +41,10 @@ impl When {
 
 #[derive(Default)]
 struct Plan {
-    planned: When,
+    when: When,
+    end_day: Option<NaiveDate>,
+    end_time: Option<NaiveTime>,
+    timed_duration: bool,
     calendar: Option<String>,
     deadline: When,
     alarm: When,
@@ -151,6 +154,45 @@ impl Plan {
             let w = &values[i..];
             let edit = |n: usize, k| tokens[i].edit(&tokens[i + n - 1], k);
             if !search {
+                if let Some((left, right)) = w.get(1).and_then(|v| v.split_once(['-', '–'])) {
+                    if w[0].starts_with('M') {
+                        if let (Some((a, _)), Some((b, _))) = (
+                            date(&[w[0], left], today, locale),
+                            date(&[w[0], right], today, locale),
+                        ) {
+                            if a <= b && a.month() == b.month() && a.year() == b.year() {
+                                self.when.day = Some(a);
+                                self.end_day = Some(b);
+                                self.edits.push(edit(2, "taskDate"));
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if let Some((left, right)) = w[0].split_once(['-', '–']) {
+                    let suffix = if right.ends_with("am") {
+                        "am"
+                    } else if right.ends_with("pm") {
+                        "pm"
+                    } else {
+                        ""
+                    };
+                    let first = if left.parse::<u32>().is_ok() {
+                        format!("{left}{suffix}")
+                    } else {
+                        left.to_string()
+                    };
+                    if let (Some((a, _)), Some((b, _))) = (clock(&[&first]), clock(&[right])) {
+                        if a != b {
+                            self.when.time = Some(a);
+                            self.end_time = Some(b);
+                            self.edits.push(edit(1, "time"));
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
                 if w[0] == "ASK" {
                     self.request = Some(edit(1, "reminder"));
                     i += 1;
@@ -164,8 +206,8 @@ impl Plan {
                         date(rest, today, locale),
                     ) {
                         let delta = if w[2] == "BEFORE" { -count } else { count };
-                        self.planned.day = event.checked_add_signed(chrono::Duration::days(delta));
-                        self.edits.push(edit(n + 3, "planned"));
+                        self.when.day = event.checked_add_signed(chrono::Duration::days(delta));
+                        self.edits.push(edit(n + 3, "taskDate"));
                         i += n + 3;
                         continue;
                     }
@@ -183,7 +225,7 @@ impl Plan {
                         self.relative = instant
                     }
                     self.edits
-                        .push(edit(n, if alarm { "reminder" } else { "planned" }));
+                        .push(edit(n, if alarm { "reminder" } else { "taskDate" }));
                     i += n;
                     continue;
                 }
@@ -238,21 +280,19 @@ impl Plan {
                 }
                 due = matches!(w[0], "BY" | "UNTIL" | "DUE") || suffix;
                 if search {
-                    self.planned.day = Some(d)
+                    self.when.day = Some(d)
                 } else if due {
                     self.deadline.day = Some(d)
                 } else {
                     self.calendar = holidays::annual_key(&w[prefix..], locale, d);
-                    self.planned.day = Some(d)
+                    self.when.day = Some(d)
                 }
                 self.edits.push(edit(
                     count,
                     if search {
                         "start"
-                    } else if due {
-                        "date"
                     } else {
-                        "planned"
+                        "taskDate"
                     },
                 ));
                 i += count;
@@ -272,11 +312,8 @@ impl Plan {
                 let mut count = n + by;
                 let suffix = w.get(count) == Some(&"DUE");
                 count += usize::from(suffix);
-                if suffix && !due && self.planned.day.is_some() && self.rule.is_none() {
-                    self.deadline.day = self.planned.day.take();
-                    if let Some(last) = self.edits.last_mut().filter(|e| e.2 == "planned") {
-                        last.2 = "date"
-                    }
+                if suffix && !due && self.when.day.is_some() && self.rule.is_none() {
+                    self.deadline.day = self.when.day.take();
                 }
                 if by > 0 || suffix {
                     due = true
@@ -284,7 +321,7 @@ impl Plan {
                 if due {
                     self.deadline.time = Some(t)
                 } else {
-                    self.planned.time = Some(t)
+                    self.when.time = Some(t)
                 }
                 self.edits.push(edit(count, "time"));
                 i += count;
@@ -294,7 +331,7 @@ impl Plan {
                 let when = if due {
                     &mut self.deadline
                 } else {
-                    &mut self.planned
+                    &mut self.when
                 };
                 if when.day.is_some() || self.rule.is_some() {
                     when.time = Some(t);
@@ -307,8 +344,10 @@ impl Plan {
             if let Some((m, n)) = crate::duration::amount(&w[skip..]) {
                 let count = skip + n + usize::from(w.get(skip + n) == Some(&"동안"));
                 if !matches!(w.get(count), Some(&("ago" | "BEFORE" | "LATER"))) {
+                    self.timed_duration =
+                        skip == 1 && self.when.time.is_some() && self.end_time.is_none();
                     self.duration = Some(m);
-                    self.edits.push(edit(count, "duration"));
+                    self.edits.push(edit(count, "estimate"));
                     i += count;
                     continue;
                 }
@@ -332,9 +371,7 @@ pub fn parse(
     let tz: Tz = zone.parse()?;
     let local = now.with_timezone(&tz);
     let today = local.date_naive();
-    let stamp = |d: NaiveDate, t: NaiveTime| {
-        wall_time(&tz, d.and_time(t), Gap::Reject)
-    };
+    let stamp = |d: NaiveDate, t: NaiveTime| wall_time(&tz, d.and_time(t), Gap::Reject);
     let mut plan = Plan::default();
     // No phrase may bridge a dismissed token, code span or newline.
     for run in words.chunk_by(|a, b| {
@@ -346,7 +383,7 @@ pub fn parse(
         plan.scan(&tokens, now, today, locale, search)
     }
     if search {
-        if let Some(d) = plan.planned.day {
+        if let Some(d) = plan.when.day {
             fields["start"] = json!(stamp(d, NaiveTime::MIN)?);
             fields["end"] = json!(stamp(d.succ_opt().ok_or("Date overflow")?, NaiveTime::MIN)?)
         }
@@ -355,17 +392,17 @@ pub fn parse(
         }
     } else {
         if let Some(m) = plan.duration {
-            fields["duration"] = json!(m)
+            fields["estimate"] = json!(m)
         }
         if let Some((rule, edit)) = plan.rule {
             plan.edits.push(edit);
-            let mut start = plan.planned.day.unwrap_or(today);
-            if plan.planned.day.is_none() && plan.planned.time.is_some_and(|t| t <= local.time()) {
+            let mut start = plan.when.day.unwrap_or(today);
+            if plan.when.day.is_none() && plan.when.time.is_some_and(|t| t <= local.time()) {
                 start = start.succ_opt().ok_or("Date overflow")?;
             }
             let first = rule.first(start).ok_or("Invalid recurrence anchor")?;
-            plan.planned.day = Some(first);
-            let at = stamp(first, plan.planned.time.unwrap_or_default())?;
+            plan.when.day = Some(first);
+            let at = stamp(first, plan.when.time.unwrap_or_default())?;
             let days = if rule.mask == 0 {
                 1 << first.weekday().num_days_from_monday()
             } else {
@@ -388,19 +425,15 @@ pub fn parse(
             }
             fields["recurrence"] = value
         }
-        if let Some((day, time)) = plan.planned.resolve(today, local.time()) {
-            fields["planned"] = json!(stamp(day, time)?);
-        } else if let Some(at) = plan.relative {
-            fields["planned"] = json!(at.timestamp() - APPLE_EPOCH)
-        }
-        if let Some((day, time)) = plan.deadline.resolve(today, local.time()) {
-            fields["date"] = json!(stamp(day, time)?)
-        }
+        let due = plan.deadline.resolve(today, local.time());
+        let date = due.or_else(|| plan.when.resolve(today, local.time()));
+        let at = if let Some((day, time)) = date {
+            Some(stamp(day, time)?)
+        } else {
+            plan.relative.map(|at| at.timestamp() - APPLE_EPOCH)
+        };
         if let Some((minutes, edit)) = plan.offset {
-            if let Some(at) = fields["planned"]
-                .as_i64()
-                .or_else(|| fields["date"].as_i64())
-            {
+            if let Some(at) = at {
                 fields["reminder"] = json!(at - minutes * 60);
                 plan.edits.push(edit)
             }
@@ -408,22 +441,55 @@ pub fn parse(
             fields["reminder"] = json!(at.timestamp() - APPLE_EPOCH)
         } else {
             if plan.alarm.time.is_some() && plan.alarm.day.is_none() {
-                plan.alarm.day = plan.planned.day.or(plan.deadline.day)
+                plan.alarm.day = date.map(|(day, _)| day)
             }
             if let Some((day, time)) = plan.alarm.resolve(today, local.time()) {
                 fields["reminder"] = json!(stamp(day, time)?)
             }
         }
-    }
-    if let Some(request) = plan.request {
-        if let Some(at) = fields["planned"]
-            .as_i64()
-            .or_else(|| fields["date"].as_i64())
-        {
-            if fields["reminder"].is_null() {
-                fields["reminder"] = json!(at);
+        if let Some(at) = at {
+            if let Some(request) = plan.request {
+                if fields["reminder"].is_null() {
+                    fields["reminder"] = json!(at);
+                }
+                plan.edits.push(request);
             }
-            plan.edits.push(request);
+            let timed = if due.is_some() {
+                plan.deadline.time.is_some()
+            } else {
+                plan.when.time.is_some() || plan.relative.is_some()
+            };
+            let end = if due.is_some() {
+                None
+            } else if let Some(time) = plan.end_time {
+                let (day, first) = plan
+                    .when
+                    .resolve(today, local.time())
+                    .ok_or("Missing range start")?;
+                let day = if time < first {
+                    day.succ_opt().ok_or("Date overflow")?
+                } else {
+                    day
+                };
+                Some(stamp(day, time)?)
+            } else if let Some(day) = plan.end_day {
+                Some(stamp(day, plan.when.time.unwrap_or_default())?)
+            } else if plan.timed_duration {
+                fields.as_object_mut().unwrap().remove("estimate");
+                plan.duration.map(|m| at + i64::from(m) * 60)
+            } else {
+                None
+            };
+            let kind = match (timed, end.is_some()) {
+                (false, false) => "day",
+                (false, true) => "dayRange",
+                (true, false) => "instant",
+                (true, true) => "timeRange",
+            };
+            fields["taskDate"] = json!({"kind":kind,"start":at,"zone":zone});
+            if let Some(end) = end {
+                fields["taskDate"]["end"] = json!(end);
+            }
         }
     }
     // Several semantic components may share one compact written word. Dismiss

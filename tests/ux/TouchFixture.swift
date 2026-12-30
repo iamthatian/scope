@@ -137,8 +137,8 @@ import SwiftUI
     #else
     let route = CommandLine.arguments.first { ["matrix","timeline","board"].contains($0) } ?? "timeline"
     win.route = route
-    let task = Todo(title: "Sample", planned: Date(), duration: 60, revision: 1)
-    let other = Todo(title: "Second", planned: task.planned, duration: 60, revision: 1)
+    let task = Todo(title: "Sample", taskDate: TaskDate(.now, end: Date().addingTimeInterval(3600), timed: true), estimate: 60, revision: 1)
+    let other = Todo(title: "Second", taskDate: task.taskDate, estimate: 60, revision: 1)
     try! TaskAccess.create(route == "board" ? [task, other] : [task])
     let w = TaskList()
     w.browse(.all)
@@ -160,7 +160,7 @@ import SwiftUI
     default:
       win.rootViewController = UIHostingController(rootView: TaskSchedule(w: w, open: { _ in }))
       win.region = CGRect(x: 286, y: 164, width: 109, height: 68)
-      win.verify = { w.item(task.id).map { $0.planned != task.planned && $0.revision > 1 } ?? false }
+      win.verify = { w.item(task.id).map { $0.scheduledStart != task.scheduledStart && $0.revision > 1 } ?? false }
     }
     #endif
     win.makeKeyAndVisible()

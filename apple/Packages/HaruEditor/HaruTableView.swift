@@ -38,23 +38,26 @@ final class HaruTableLayout {
   /// User-dragged column widths keyed by column index.
   private(set) var manualWidths: [Int: CGFloat] = [:]
 
+  private var sampledWidths: (minimum: [CGFloat], preferred: [CGFloat], populated: [Bool])?
+  private var measuredWidths: [CGFloat] = []
+  private var fittingWidths: [CGFloat] = []
   private var cachedTable: HaruTableBlock?
   private var cachedAvailableWidth: CGFloat = 0
   private var cachedFontSize: CGFloat = 0
   private var cachedManualWidths: [Int: CGFloat] = [:]
   private var cellAttrCache: [CellCacheKey: NSAttributedString] = [:]
   private var cellWidthCache: [CellCacheKey: CGFloat] = [:]
-  private var cellHeightCache: [CellHeightKey: CGFloat] = [:]
+  private var cellHeightCache: [CellHeightKey: (height: CGFloat, fittingWidth: CGFloat)] = [:]
 
   private struct CellCacheKey: Hashable {
-    let markdown: String
+    let cell: HaruTableCell
     let isHeader: Bool
     let alignment: HaruTableAlignment
     let fontSizeHalf: Int
   }
 
   private struct CellHeightKey: Hashable {
-    let markdown: String
+    let cell: HaruTableCell
     let isHeader: Bool
     let alignment: HaruTableAlignment
     let fontSizeHalf: Int
@@ -68,7 +71,7 @@ final class HaruTableLayout {
     baseFont: NSFont
   ) -> CGFloat {
     let key = CellCacheKey(
-      markdown: cell.markdown, isHeader: isHeader,
+      cell: cell, isHeader: isHeader,
       alignment: alignment, fontSizeHalf: Int((baseFont.pointSize * 2).rounded()))
     if let hit = cellWidthCache[key] {
       HaruEditorTrace.count("table.width.cacheHits")
@@ -83,14 +86,16 @@ final class HaruTableLayout {
     return width
   }
 
+  func restoreWidths(_ widths: [Int: CGFloat]?) {
+    manualWidths = widths ?? [:]
+  }
+
   func setManualWidth(_ width: CGFloat, forColumn col: Int) {
     manualWidths[col] = max(Self.minColumnWidth, round(width))
-    cachedTable = nil
   }
 
   func resetManualWidth(forColumn col: Int) {
     manualWidths.removeValue(forKey: col)
-    cachedTable = nil
   }
 
   func adjustManualWidthsForColumnInsert(at index: Int) {
@@ -100,7 +105,6 @@ final class HaruTableLayout {
       next[col >= index ? col + 1 : col] = w
     }
     manualWidths = next
-    cachedTable = nil
   }
 
   func adjustManualWidthsForColumnDelete(at index: Int) {
@@ -110,7 +114,6 @@ final class HaruTableLayout {
       next[col > index ? col - 1 : col] = w
     }
     manualWidths = next
-    cachedTable = nil
   }
 
   func adjustManualWidthsForColumnMove(from src: Int, to dst: Int) {
@@ -128,7 +131,6 @@ final class HaruTableLayout {
       }
     }
     manualWidths = next
-    cachedTable = nil
   }
 
   func attributedString(
@@ -138,7 +140,7 @@ final class HaruTableLayout {
     baseFont: NSFont
   ) -> NSAttributedString {
     let key = CellCacheKey(
-      markdown: cell.markdown,
+      cell: cell,
       isHeader: isHeader,
       alignment: alignment,
       fontSizeHalf: Int((baseFont.pointSize * 2).rounded())
@@ -164,9 +166,8 @@ final class HaruTableLayout {
     if manualWidths.keys.contains(where: { $0 >= cols }) {
       manualWidths = manualWidths.filter { $0.key < cols }
     }
-    if cachedTable == table,
-      abs(cachedAvailableWidth - width) < 0.5,
-      abs(cachedFontSize - baseFont.pointSize) < 0.1,
+    let sameContent = cachedTable == table && abs(cachedFontSize - baseFont.pointSize) < 0.1
+    if sameContent, abs(cachedAvailableWidth - width) < 0.5,
       cachedManualWidths == manualWidths
     {
       HaruEditorTrace.count("table.compute.cacheHits")
@@ -186,29 +187,40 @@ final class HaruTableLayout {
     var minWidths = Array(repeating: Self.minColumnWidth, count: cols)
     var prefWidths = Array(repeating: Self.minColumnWidth, count: cols)
     var hasContent = Array(repeating: false, count: cols)
-    let sampleCount = min(rows, 120)
-    for r in 0..<sampleCount {
-      let isHeader = r == 0
-      let row = table.row(at: r)
-      for c in 0..<cols {
-        let md = row.cells[c].markdown
-        if !md.isEmpty { hasContent[c] = true }
-        let attr = attributedString(
-          for: row.cells[c], isHeader: isHeader, alignment: table.alignments[c], baseFont: baseFont)
-        let natural = ceil(intrinsicWidth(
-          for: row.cells[c], isHeader: isHeader, alignment: table.alignments[c], baseFont: baseFont)) + hPad + 2
-        prefWidths[c] = max(prefWidths[c], min(natural, width * 0.65))
-        let text = attr.string
-        if !text.isEmpty {
-          let firstToken = text.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? text
-          let tokenW = ceil(
-            (String(firstToken.prefix(12)) as NSString).size(
-              withAttributes: [.font: HaruDocumentTypography.tableFont(header: isHeader, base: baseFont)]
-            ).width
-          ) + hPad
-          minWidths[c] = max(minWidths[c], min(tokenW, 136))
+    if sameContent, let sampledWidths {
+      (minWidths, prefWidths, hasContent) = sampledWidths
+    } else {
+      let sampleCount = min(rows, 120)
+      for r in 0..<sampleCount {
+        let isHeader = r == 0
+        let row = table.row(at: r)
+        for c in 0..<cols {
+          if !row.cells[c].text.isEmpty { hasContent[c] = true }
+          let attr = attributedString(
+            for: row.cells[c], isHeader: isHeader, alignment: table.alignments[c], baseFont: baseFont)
+          let natural = ceil(intrinsicWidth(
+            for: row.cells[c], isHeader: isHeader, alignment: table.alignments[c], baseFont: baseFont)) + hPad + 2
+          prefWidths[c] = max(prefWidths[c], natural)
+          let text = attr.string
+          if rows > sampleCount && !text.isEmpty && text.utf16.count <= 12 {
+            // Keep compact values together in large tables. When the
+            // columns no longer fit, the existing grid scrolls horizontally.
+            minWidths[c] = max(minWidths[c], min(natural, 136))
+          } else if !text.isEmpty {
+            let firstToken = text.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? text
+            let tokenW = ceil(
+              (String(firstToken.prefix(12)) as NSString).size(
+                withAttributes: [.font: HaruDocumentTypography.tableFont(header: isHeader, base: baseFont)]
+              ).width
+            ) + hPad
+            minWidths[c] = max(minWidths[c], min(tokenW, 136))
+          }
         }
       }
+      sampledWidths = (minWidths, prefWidths, hasContent)
+    }
+    for c in 0..<cols {
+      prefWidths[c] = max(Self.minColumnWidth, min(prefWidths[c], width * 0.65))
     }
     for c in 0..<cols where !hasContent[c] {
       prefWidths[c] = max(minWidths[c], min(Self.emptyColumnPreferredWidth, width * 0.45))
@@ -272,6 +284,16 @@ final class HaruTableLayout {
     }
     totalWidth = cx
 
+    // Each measured line still fits when a column narrows no further than
+    // its widest rendered line. Widening beyond the measured width can
+    // combine lines, so measure again in that case.
+    if sameContent, measuredWidths.count == cols, fittingWidths.count == cols,
+      allocated.indices.allSatisfy({ allocated[$0] >= fittingWidths[$0] && allocated[$0] <= measuredWidths[$0] }) {
+      HaruEditorTrace.count("table.height.reusedRows", UInt64(rows))
+      return
+    }
+    measuredWidths = allocated
+    fittingWidths = Array(repeating: Self.minColumnWidth, count: cols)
     // Pass 2: Measure wrapped height per cell to compute uniform row height per row.
     rowHeights = Array(repeating: Self.minRowHeight, count: rows)
     rowY = Array(repeating: 0, count: rows)
@@ -283,33 +305,35 @@ final class HaruTableLayout {
       var maxCellH: CGFloat = 0
       for c in 0..<cols {
         let contentW = max(24, allocated[c] - hPad)
-        let cellText = row.cells[c].markdown
+        let cellText = row.cells[c].text
         if cellText.isEmpty { continue }
         let attr = attributedString(
           for: row.cells[c], isHeader: isHeader, alignment: table.alignments[c], baseFont: baseFont)
         let singleW = intrinsicWidth(
           for: row.cells[c], isHeader: isHeader, alignment: table.alignments[c], baseFont: baseFont)
+        let single = singleW <= contentW && !cellText.contains("\n")
         let heightKey = CellHeightKey(
-          markdown: cellText, isHeader: isHeader, alignment: table.alignments[c],
+          cell: row.cells[c], isHeader: isHeader, alignment: table.alignments[c],
           fontSizeHalf: Int((baseFont.pointSize * 2).rounded()),
-          widthHalf: Int((contentW * 2).rounded()))
+          widthHalf: single ? 0 : Int((contentW * 2).rounded()))
         let cellH: CGFloat
         HaruEditorTrace.count("table.height.measuredCells")
-        if singleW <= contentW && !cellText.contains("\n") {
-          cellH = ceil(attr.size().height)
-        } else if let cached = cellHeightCache[heightKey] {
+        if let cached = cellHeightCache[heightKey] {
           HaruEditorTrace.count("table.height.cacheHits")
-          cellH = cached
+          fittingWidths[c] = max(fittingWidths[c], cached.fittingWidth)
+          cellH = cached.height
         } else {
           HaruEditorTrace.count("table.height.cacheMisses")
-          let rect = attr.boundingRect(
+          let rect = single ? NSRect(origin: .zero, size: attr.size()) : attr.boundingRect(
             with: NSSize(width: contentW, height: .greatestFiniteMagnitude),
             options: measureOptions,
             context: nil
           )
+          let fitting = min(allocated[c], ceil(rect.width) + hPad)
+          fittingWidths[c] = max(fittingWidths[c], fitting)
           cellH = ceil(rect.height)
           if cellHeightCache.count > 16384 { cellHeightCache.removeAll(keepingCapacity: true) }
-          cellHeightCache[heightKey] = cellH
+          cellHeightCache[heightKey] = (cellH, fitting)
         }
         if cellH > maxCellH { maxCellH = cellH }
       }
@@ -390,7 +414,7 @@ final class HaruTableLayout {
 /// First-class TextKit 2 attachment representing a structured `HaruTableBlock` in `NSTextStorage`.
 @MainActor
 final class HaruTableAttachment: NSTextAttachment {
-  var table: HaruTableBlock
+  var table: HaruTableBlock { didSet { layout.restoreWidths(table.widths) } }
   var baseFont: NSFont
   var isEditable: Bool = true
   let layout = HaruTableLayout()
@@ -408,6 +432,7 @@ final class HaruTableAttachment: NSTextAttachment {
     self.table = table
     self.baseFont = baseFont
     super.init(data: nil, ofType: nil)
+    layout.restoreWidths(table.widths)
     self.allowsTextAttachmentView = true
   }
 
@@ -1105,6 +1130,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     attachment.layout.setManualWidth(width, forColumn: col)
     recomputeLayoutNow()
     if finished {
+      commitTableMutation(attachment.table)
       attachment.onReflow?()
     }
   }
@@ -1112,6 +1138,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   private func handleColumnReset(col: Int) {
     guard attachment.isEditable else { return }
     attachment.layout.resetManualWidth(forColumn: col)
+    commitTableMutation(attachment.table)
     recomputeLayoutNow()
     attachment.onReflow?()
   }
@@ -1226,6 +1253,9 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   }
 
   private func commitTableMutation(_ updated: HaruTableBlock) {
+    var updated = updated
+    let widths = attachment.layout.manualWidths.filter { $0.key < updated.columnCount }
+    updated.widths = widths.isEmpty ? nil : widths
     guard updated != attachment.table else { return }
     // Capture all interaction state before committing so committing a cell
     // never clears the active cell, cell selection or control ownership.
@@ -1353,13 +1383,17 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   }
 
   private func applyRectangularPaste(_ grid: [[String]]) -> Bool {
+    pasteCells(grid.map { $0.map { HaruTableCell($0) } })
+  }
+
+  private func pasteCells(_ grid: [[HaruTableCell]]) -> Bool {
     guard attachment.isEditable else { return false }
     let origin = cellSelection.map { HaruTableCellPos(row: $0.minRow, col: $0.minCol) }
       ?? activeCell
       ?? HaruTableCellPos(row: 0, col: 0)
     isEditingCell = false
     cellEditor.isHidden = true
-    let updated = attachment.table.pastingGrid(grid, atRow: origin.row, col: origin.col)
+    let updated = attachment.table.pastingCells(grid, atRow: origin.row, col: origin.col)
     commitTableMutation(updated)
     cellSelection = HaruTableCellRange(
       anchor: origin,
@@ -1447,15 +1481,8 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   }
 
   @objc func copy(_ sender: Any?) {
-    let sel = cellSelection
-    let tsv = attachment.table.toTSV(in: sel)
-    let html = attachment.table.toHTML(in: sel)
-    let md = sel == nil ? attachment.table.toMarkdown() : tsv
-    let item = NSPasteboardItem()
-    item.setString(md, forType: .string)
-    item.setString(md, forType: Formatting.standardMarkdown)
-    item.setString(tsv, forType: Formatting.tsvType)
-    item.setData(Data(html.utf8), forType: .html)
+    guard let table = attachment.table.selected(cellSelection) else { return }
+    let item = Formatting.clipboardItem(table.attributedPayload())
     let board = NSPasteboard.general
     board.clearContents()
     board.writeObjects([item])
@@ -1470,12 +1497,14 @@ final class HaruTableView: NSView, NSTextViewDelegate {
 
   @objc func paste(_ sender: Any?) {
     guard attachment.isEditable, let item = NSPasteboard.general.pasteboardItems?.first else { return }
-    if let htmlData = item.data(forType: .html),
-      let md = Formatting.markdown(html: htmlData),
-      let parsed = HaruTableBlock.fromMarkdown(md)
+    if let fragment = Formatting.readNativeFragment(item), fragment.text == "\u{fffc}",
+      let table = fragment.richBlocks.blocks.first?.objects.first?.table
     {
-      let grid = [parsed.header.cells.map(\.markdown)] + parsed.rows.map { $0.cells.map(\.markdown) }
-      _ = applyRectangularPaste(grid)
+      _ = pasteCells(([table.header] + table.rows).map(\.cells))
+      return
+    }
+    if let md = Formatting.read(item), let parsed = HaruTableBlock.fromMarkdown(md) {
+      _ = pasteCells(([parsed.header] + parsed.rows).map(\.cells))
       return
     }
     if let tsv = item.string(forType: Formatting.tsvType) ?? item.string(forType: .string),
@@ -1502,10 +1531,11 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     beginEditing(cell: HaruTableCellPos(row: 0, col: nextCol))
   }
 
+  private let tableDropdown = EditorDropdown()
+
   @objc private func openTableMenu(_ sender: NSButton) {
     commitCellIfNeeded()
     interaction.menuPresented = true
-    defer { interaction.menuPresented = false }
     let pos = activeCell ?? cellSelection?.focus ?? HaruTableCellPos(row: 1, col: 0)
     let menu = NSMenu()
     func add(_ title: String, _ action: Selector, enabled: Bool = true) {
@@ -1534,7 +1564,9 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     add("Copy as TSV", #selector(menuCopyTSV(_:)))
     menu.addItem(.separator())
     add("Delete Table", #selector(menuDeleteTable(_:)))
-    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+    tableDropdown.show(menu, from: sender) { [weak self] in
+      self?.interaction.menuPresented = false
+    }
   }
 
   private func menuPos(_ sender: NSMenuItem) -> HaruTableCellPos {
@@ -1816,7 +1848,7 @@ private final class HaruTableGridCanvas: NSView {
           dy: HaruTableLayout.verticalPadding
         )
         let cell = row.cells[c]
-        if cell.markdown.isEmpty {
+        if cell.text.isEmpty {
           if isHeader {
             let pStyle = NSMutableParagraphStyle()
             pStyle.alignment = table.alignments[c].textAlignment

@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct Product: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @AppStorage("NotesSidebarWidth") private var sidebarWidth = 194.0
   @Environment(\.openWindow) private var openWindow
   private typealias PaneState<Value> = SwiftUI.State<Value>
   @PaneState private var activePane: UUID?
@@ -65,12 +67,12 @@ struct Product: View {
 
   var body: some View {
     GeometryReader { geometry in
-      let room = geometry.size.width >= (w.splitID == nil ? 945 : 1140)
-      HStack(spacing: 0) {
-        if !w.focusMode && room && libraryVisible {
-          libraryColumn
-          Divider()
-        }
+      let room = geometry.size.width >= (w.splitID == nil ? 945 : 1140) + sidebarWidth - 194
+      DesktopWorkspace(visible: !w.focusMode && room && libraryVisible,
+                       width: $sidebarWidth, limits: 194...284) {
+        libraryColumn
+      } content: {
+        HStack(spacing: 0) {
         if !w.focusMode && w.scope != .trash && !w.hiddenIndex
           && (w.splitID == nil || geometry.size.width >= 920)
         {
@@ -113,7 +115,7 @@ struct Product: View {
             ActiveFilters(w: w)
             Group {
               if w.gallery {
-                LibraryGallery(w: w, rows: rows)
+                LibraryGallery(w: w, rows: rows, actions: { AnyView(noteMenu($0)) })
               } else {
                 LibraryRows(w: w, rows: rows, open: { w.choose($0.id, in: w.visible) },
                   actions: { AnyView(noteMenu($0)) })
@@ -152,7 +154,7 @@ struct Product: View {
                       sidebarVisible: false,
                       onToggleSidebar: {
                         if room {
-                          withAnimation(.snappy(duration: 0.2)) { libraryVisible.toggle() }
+                          withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) { libraryVisible.toggle() }
                         } else {
                           compactLibrary = true
                         }
@@ -247,7 +249,7 @@ struct Product: View {
                     WindowChrome.TrailingGroup(
                       rightSidebarVisible: false,
                       onToggleRightSidebar: {
-                        withAnimation(.snappy(duration: 0.2)) {
+                        withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) {
                           w.inspecting = row
                         }
                       }
@@ -305,16 +307,20 @@ struct Product: View {
         if !w.focusMode, let inspected = w.inspecting, let live = w.item(inspected.id), !live.trashed {
           Divider()
           NoteInspector(w: w, row: live, onClose: {
-            withAnimation(.snappy(duration: 0.2)) { w.inspecting = nil }
+            withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) { w.inspecting = nil }
           })
           .id(live.id)
           .frame(width: 296)
           .background(Paper(sidebar: true))
           .transition(.move(edge: .trailing).combined(with: .opacity))
         }
+        }
+        .animation(HaruMotion.sidebar(reduceMotion: reduceMotion), value: w.inspecting != nil && !w.focusMode)
+        .animation(HaruMotion.sidebar(reduceMotion: reduceMotion), value: w.hiddenIndex)
       }
     }
-    .sheet(isPresented: $compactLibrary) { libraryColumn.frame(height: 490).haruTooltipHost() }
+    .ignoresSafeArea(.container, edges: .top)
+    .sheet(isPresented: $compactLibrary) { libraryColumn.frame(width: 194, height: 490).haruTooltipHost() }
     .sheet(item: $w.openBoardTarget) { NoteBoard(w: w, id: $0.id).haruTooltipHost() }
     .sheet(
       isPresented: Binding(
@@ -427,7 +433,7 @@ struct Product: View {
         WindowChrome.LeadingGroup(
           sidebarVisible: true,
           onToggleSidebar: {
-            withAnimation(.snappy(duration: 0.2)) {
+            withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) {
               if compactLibrary { compactLibrary = false } else { libraryVisible.toggle() }
             }
           },
@@ -438,7 +444,9 @@ struct Product: View {
         )
         Spacer()
       }
-      .padding(.top, 2)
+      .padding(.leading, compactLibrary ? 0 : WindowChrome.trafficLightClearance - 14)
+      .frame(height: WindowChrome.barHeight)
+      .windowDragBackground()
 
       SidebarOutline(items: libraryItems, spacing: 3)
       VStack(alignment: .leading, spacing: 2) {
@@ -449,7 +457,7 @@ struct Product: View {
           browse(.trash)
         }
       }
-    }.padding(14).frame(width: 194).background(Paper(sidebar: true))
+    }.padding([.horizontal, .bottom], 14).background(Paper(sidebar: true))
   }
   private var libraryItems: [SidebarItem] {
     func link(_ id: String, _ title: String, _ icon: String, selected: Bool = false,
@@ -467,7 +475,7 @@ struct Product: View {
     var folders = SidebarItem("folders", String(localized: "Folders"), style: .caption, height: 34)
     folders.add = .init(label: String(localized: "New folder")) {
       renamingFolderID = nil
-      withAnimation(.snappy(duration: 0.16)) { creatingFolder = true }
+      withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) { creatingFolder = true }
     }
     var items = [
       all,
@@ -636,6 +644,7 @@ private struct SplitPicker: View {
     VStack(alignment: .leading, spacing: 16) {
       Text("Choose another note").font(.title2.bold())
       TextField("Find a note", text: $query).textFieldStyle(.roundedBorder).focused($searching)
+        .focusEffectDisabled()
         .onSubmit { if let first = choices.first { w.selected = first.id } }
       if choices.isEmpty {
         Text("No other notes in this view").foregroundStyle(.secondary)

@@ -177,7 +177,7 @@ struct HaruSwitch: View {
   var body: some View {
     Toggle(isOn: $isOn) { Text(title) }
       .toggleStyle(HaruSwitchStyle(scale: scale, expand: expand))
-      .haruTooltip(String(localized: title))
+
   }
 }
 

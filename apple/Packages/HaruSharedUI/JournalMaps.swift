@@ -100,7 +100,6 @@
             HaruSegmentedTabs(
               items: MapDateFilter.allCases.map { .init($0, title: $0.rawValue) },
               selection: $dateFilter,
-              tint: Kind.journal.tint,
               expand: true
             )
           }

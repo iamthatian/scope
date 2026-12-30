@@ -33,16 +33,16 @@ fn all_languages() {
         for (text, expected) in [
             (
                 format!("{tomorrow} {alarm}"),
-                json!({"planned":at,"reminder":at-600}),
+                json!({"start":at,"reminder":at-600}),
             ),
             (
                 weekly.to_owned(),
-                json!({"planned":next,"recurrence":{"unit":"week","interval":1,"days":1}}),
+                json!({"start":next,"recurrence":{"unit":"week","interval":1,"days":1}}),
             ),
-            (relative.to_owned(), json!({"planned":next+2*86400})),
+            (relative.to_owned(), json!({"start":next+2*86400})),
             (
                 absolute.to_owned(),
-                json!({"planned":stamp("2027-01-05T00:00:00+09:00")}),
+                json!({"start":stamp("2027-01-05T00:00:00+09:00")}),
             ),
             (
                 interval.to_owned(),
@@ -50,7 +50,7 @@ fn all_languages() {
             ),
             (
                 deadline.to_owned(),
-                json!({"date":stamp("2027-01-01T00:00:00+09:00")}),
+                json!({"start":stamp("2027-01-01T00:00:00+09:00")}),
             ),
         ] {
             let p = run(&text, code);
@@ -61,11 +61,11 @@ fn all_languages() {
                     for (field, value) in v.as_object().unwrap() {
                         valid &= &f[k][field] == value
                     }
-                    valid &= f[k]["anchor"] == f["planned"]
-                        && f[k]["cursor"] == f["planned"]
+                    valid &= f[k]["anchor"] == f["taskDate"]["start"]
+                        && f[k]["cursor"] == f["taskDate"]["start"]
                         && f[k]["zone"] == "Asia/Seoul";
                 } else {
-                    valid &= &f[k] == v
+                    valid &= if k == "start" { &f["taskDate"][k] } else { &f[k] } == v
                 }
             }
             if !valid {
@@ -81,16 +81,16 @@ fn all_languages() {
 fn standalone_times_and_elapsed_offsets() {
     for phrase in ["45분 후", "in 45 minutes"] {
         assert_eq!(
-            run(phrase, "ko")["fields"],
-            json!({"planned":stamp("2026-12-27T10:45:00+09:00")})
+            run(phrase, "ko")["fields"]["taskDate"]["start"],
+            stamp("2026-12-27T10:45:00+09:00")
         );
     }
     assert_eq!(
-        run("3시 45분", "ko")["fields"]["planned"],
+        run("3시 45분", "ko")["fields"]["taskDate"]["start"],
         stamp("2026-12-28T03:45:00+09:00")
     );
     assert_eq!(
-        run("at 3pm", "en")["fields"]["planned"],
+        run("at 3pm", "en")["fields"]["taskDate"]["start"],
         stamp("2026-12-27T15:00:00+09:00")
     );
 }
@@ -103,7 +103,7 @@ fn calendar_order_and_leap_years() {
         ("de-DE", "2027-04-03T00:00:00+09:00"),
     ] {
         assert_eq!(
-            run("03/04/2027", locale)["fields"]["planned"],
+            run("03/04/2027", locale)["fields"]["taskDate"]["start"],
             stamp(stamp_text)
         );
     }
@@ -123,7 +123,7 @@ fn calendar_order_and_leap_years() {
         assert_eq!(p["fields"], json!({}), "{p}");
     }
     assert_eq!(
-        run("February 29", "en")["fields"]["planned"],
+        run("February 29", "en")["fields"]["taskDate"]["start"],
         stamp("2028-02-29T00:00:00+09:00")
     );
 }
@@ -136,7 +136,7 @@ fn clocks_and_reminder_boundaries() {
     ] {
         let p = run(text, "ko");
         assert_eq!(
-            p["fields"]["planned"],
+            p["fields"]["taskDate"]["start"],
             stamp("2026-12-28T00:10:00+09:00"),
             "{p}"
         );
@@ -166,7 +166,10 @@ fn clocks_and_reminder_boundaries() {
         stamp("2026-12-28T14:00:00+09:00"),
         "{p}"
     );
-    assert_eq!(p["fields"]["planned"], stamp("2026-12-28T15:00:00+09:00"));
+    assert_eq!(
+        p["fields"]["taskDate"]["start"],
+        stamp("2026-12-28T15:00:00+09:00")
+    );
     let p = run("remind me in two hours", "en");
     assert_eq!(p["fields"]["reminder"], stamp("2026-12-27T12:00:00+09:00"));
 }
@@ -181,7 +184,10 @@ fn recurrence_modifiers() {
     ] {
         let p = run(text, "");
         assert_eq!(p["fields"]["recurrence"]["days"], 5, "{text} {p}");
-        assert_eq!(p["fields"]["planned"], stamp("2026-12-28T09:00:00+09:00"));
+        assert_eq!(
+            p["fields"]["taskDate"]["start"],
+            stamp("2026-12-28T09:00:00+09:00")
+        );
         assert_eq!(p["title"], "📌 X");
     }
     let p = run(
@@ -196,7 +202,7 @@ fn recurrence_modifiers() {
     for text in ["monthly on the 31st", "매월 31일", "毎月31日", "每月31号"] {
         let p = run(text, "");
         assert_eq!(
-            p["fields"]["planned"],
+            p["fields"]["taskDate"]["start"],
             stamp("2026-12-31T00:00:00+09:00"),
             "{text} {p}"
         );
@@ -227,7 +233,10 @@ fn compact_titles_and_utf16() {
     ] {
         let p = run(phrase, "");
         assert_eq!(p["title"], format!("📌 X {title}"), "{p}");
-        assert_eq!(p["fields"]["planned"], stamp("2026-12-28T15:00:00+09:00"));
+        assert_eq!(
+            p["fields"]["taskDate"]["start"],
+            stamp("2026-12-28T15:00:00+09:00")
+        );
         assert_eq!(p["spans"][0]["start"], 5);
         assert_eq!(
             p["spans"][0]["length"],
@@ -246,9 +255,15 @@ fn time_zone_boundaries() {
         haru_input::analyze(Domain::Tasks, &input, now.parse().unwrap()).unwrap()
     };
     let p = query("Call in 45 minutes", "2026-03-08T06:45:00Z");
-    assert_eq!(p["fields"]["planned"], stamp("2026-03-08T03:30:00-04:00"));
+    assert_eq!(
+        p["fields"]["taskDate"]["start"],
+        stamp("2026-03-08T03:30:00-04:00")
+    );
     let p = query("Call tomorrow at 1:30am", "2026-10-31T10:00:00Z");
-    assert_eq!(p["fields"]["planned"], stamp("2026-11-01T01:30:00-04:00"));
+    assert_eq!(
+        p["fields"]["taskDate"]["start"],
+        stamp("2026-11-01T01:30:00-04:00")
+    );
 }
 
 #[test]
@@ -282,12 +297,17 @@ fn language_repeats_and_relative_times() {
             }
         }
         for (phrase, k, t) in [
-            (in_two, "planned", "2026-12-27T12:00:00+09:00"),
-            (noon, "planned", "2026-12-27T12:00:00+09:00"),
+            (in_two, "start", "2026-12-27T12:00:00+09:00"),
+            (noon, "start", "2026-12-27T12:00:00+09:00"),
             (reminder, "reminder", "2026-12-28T00:00:00+09:00"),
         ] {
             let p = run(phrase, locale);
-            if p["title"] != "📌 X" || p["fields"][k] != stamp(t) {
+            let actual = if k == "start" {
+                &p["fields"]["taskDate"][k]
+            } else {
+                &p["fields"][k]
+            };
+            if p["title"] != "📌 X" || actual != &json!(stamp(t)) {
                 errors.push(format!(
                     "{locale} {phrase} -> {} {}",
                     p["title"], p["fields"]
@@ -304,7 +324,7 @@ fn context_sensitive_units_and_dates() {
     for phrase in ["다음 주", "来週", "下周", "next week"] {
         let p = run(phrase, "ko");
         assert_eq!(
-            p["fields"]["planned"],
+            p["fields"]["taskDate"]["start"],
             stamp("2026-12-28T00:00:00+09:00"),
             "{p}"
         );
@@ -336,7 +356,7 @@ fn explicit_dayparts() {
     ] {
         let p = run(text, "");
         assert_eq!(
-            p["fields"]["planned"],
+            p["fields"]["taskDate"]["start"],
             stamp("2026-12-27T18:00:00+09:00"),
             "{text} {p}"
         );
@@ -345,13 +365,13 @@ fn explicit_dayparts() {
     for text in ["tonight at 8", "오늘 밤 8시", "今晚八点"] {
         let p = run(text, "");
         assert_eq!(
-            p["fields"]["planned"],
+            p["fields"]["taskDate"]["start"],
             stamp("2026-12-27T20:00:00+09:00"),
             "{text} {p}"
         );
     }
     assert_eq!(
-        run("3 days from now", "en")["fields"]["planned"],
+        run("3 days from now", "en")["fields"]["taskDate"]["start"],
         stamp("2026-12-30T00:00:00+09:00")
     );
 }
@@ -365,4 +385,30 @@ fn only_the_applied_recurrence_is_removed() {
     assert_eq!(p["title"], "📌 X Weekly", "{p}");
     assert_eq!(p["fields"]["recurrence"]["days"], 1);
     assert_eq!(p["fields"]["reminder"], stamp("2026-12-28T15:20:00+09:00"));
+}
+
+#[test]
+fn unified_capture() {
+    for (phrase, kind, minutes, estimate) in [
+        ("tomorrow", "day", None, None),
+        ("Friday at 5pm", "instant", None, None),
+        ("for 45m", "", None, Some(45)),
+        ("tomorrow 9-10am", "timeRange", Some(60), None),
+        ("Jan 4-8 for 6h", "dayRange", Some(5760), Some(360)),
+        ("tomorrow at 9am for 45m", "timeRange", Some(45), None),
+        ("tomorrow 11pm-1am", "timeRange", Some(120), None),
+    ] {
+        let plan = run(phrase, "en");
+        let date = &plan["fields"]["taskDate"];
+        assert_eq!(date["kind"].as_str().unwrap_or(""), kind, "{plan}");
+        assert_eq!(plan["fields"]["estimate"], json!(estimate), "{plan}");
+        if let Some(n) = minutes {
+            assert_eq!(
+                date["end"].as_i64().unwrap() - date["start"].as_i64().unwrap(),
+                n * 60,
+                "{plan}"
+            );
+        }
+        assert_eq!(plan["title"], "📌 X", "{plan}");
+    }
 }

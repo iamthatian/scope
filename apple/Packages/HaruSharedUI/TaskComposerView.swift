@@ -219,7 +219,6 @@
     @SwiftUI.State private var showStatusPopover = false
     @SwiftUI.State private var showPriorityPopover = false
     @SwiftUI.State private var showTagPopover = false
-    @SwiftUI.State private var showDeadlinePopover = false
     @SwiftUI.State private var showRecurrencePopover = false
     @SwiftUI.State private var showParentPopover = false
     @SwiftUI.State private var showReminderPopover = false
@@ -267,7 +266,7 @@
 
     private var hasAnyPopoverOpen: Bool {
       showDestinationPopover || showSchedulePopover || showStatusPopover || showPriorityPopover
-        || showTagPopover || showDeadlinePopover || showRecurrencePopover || showParentPopover
+        || showTagPopover || showRecurrencePopover || showParentPopover
         || showReminderPopover || showDurationPopover
     }
 
@@ -278,7 +277,6 @@
       showStatusPopover = false
       showPriorityPopover = false
       showTagPopover = false
-      showDeadlinePopover = false
       showRecurrencePopover = false
       showParentPopover = false
       showReminderPopover = false
@@ -395,9 +393,6 @@
             }
             if !assignedTags.isEmpty {
               tagsChip
-            }
-            if let deadline = coordinator.effectiveDeadline {
-              deadlineChip(deadline)
             }
             if let recurrence = coordinator.effectiveRecurrence {
               recurrenceChip(recurrence)
@@ -720,13 +715,13 @@
             coordinator.selectDestination(id == "__inbox__" ? nil : id, in: w)
             showDestinationPopover = false
           }, onDismiss: { showDestinationPopover = false }
-        ).frame(width: 300)
+        ).frame(width: HaruMetrics.Menu.width)
       }
     }
 
     private var scheduleChip: some View {
-      let planned = coordinator.effectivePlanned
-      let label = planned.map { formatSchedule($0, hasTime: coordinator.effectiveHasTime) }
+      let planned = coordinator.effectiveTaskDate?.start
+      let label = coordinator.effectiveTaskDate?.label
       return Button {
         showSchedulePopover.toggle()
       } label: {
@@ -749,24 +744,16 @@
         )
       }
       .buttonStyle(.plain)
-      .haruTooltip(String(localized: "Schedule date"), description: label)
+      .haruTooltip(String(localized: "Due date"), description: label)
       .accessibilityLabel(label.map { "Scheduled \($0)" } ?? "Schedule")
       .haruContextMenu(enabled: planned != nil) {
-        HaruButton("Clear schedule", role: .destructive) { coordinator.setPlanned(nil) }
+        HaruButton("Clear schedule", role: .destructive) { coordinator.setTaskDate(nil) }
       }
       .haruAnchoredPopover(id: "composer-schedule", isPresented: $showSchedulePopover, edge: .bottom) {
-        ComposerSchedulePopover(
-          planned: coordinator.effectivePlanned,
-          hasTime: coordinator.effectiveHasTime,
-          onSelect: { date, timed in
-            coordinator.setPlanned(date, hasTime: timed)
-            showSchedulePopover = false
-          },
-          onClear: {
-            coordinator.setPlanned(nil)
-            showSchedulePopover = false
-          }
-        )
+        TaskDateEditor(coordinator.effectiveTaskDate) { value in
+          coordinator.setTaskDate(value)
+          showSchedulePopover = false
+        }
       }
     }
 
@@ -872,43 +859,6 @@
       }
     }
 
-    private func deadlineChip(_ date: Date) -> some View {
-      let label = formatSchedule(date, hasTime: false)
-      return Button {
-        showDeadlinePopover.toggle()
-      } label: {
-        HStack(spacing: 4) {
-          Image(systemName: "calendar.badge.exclamationmark")
-            .font(.system(size: 11.5))
-          Text("Due \(label)")
-            .font(.system(size: 12.5, weight: .medium))
-        }
-        .foregroundStyle(HaruColors.statusWaiting)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4.5)
-        .background(HaruColors.statusWaiting.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
-      }
-      .buttonStyle(.plain)
-      .haruTooltip(String(localized: "Deadline"), description: label)
-      .accessibilityLabel("Deadline: \(label)")
-      .haruContextMenu {
-        HaruButton("Clear deadline", role: .destructive) { coordinator.setDeadline(nil) }
-      }
-      .haruAnchoredPopover(id: "composer-deadline", isPresented: $showDeadlinePopover, edge: .bottom) {
-        ComposerDeadlinePopover(
-          deadline: coordinator.effectiveDeadline,
-          onSelect: { date in
-            coordinator.setDeadline(date)
-            showDeadlinePopover = false
-          },
-          onClear: {
-            coordinator.setDeadline(nil)
-            showDeadlinePopover = false
-          }
-        )
-      }
-    }
-
     private func recurrenceChip(_ rule: RepeatRule) -> some View {
       let summary = formatRecurrence(rule)
       return Button {
@@ -934,7 +884,7 @@
       .haruAnchoredPopover(id: "composer-recurrence", isPresented: $showRecurrencePopover, edge: .bottom) {
         ComposerRecurrencePopover(
           current: coordinator.effectiveRecurrence,
-          anchor: coordinator.effectivePlanned ?? Date(),
+          anchor: coordinator.effectiveTaskDate?.start ?? Date(),
           onSelect: { rule in
             coordinator.setRecurrence(rule)
             showRecurrencePopover = false
@@ -1061,9 +1011,6 @@
         HaruButton("Labels", systemImage: "tag") {
           showTagPopover = true
         }
-        HaruButton("Deadline", systemImage: "calendar.badge.exclamationmark") {
-          showDeadlinePopover = true
-        }
         HaruButton("Recurrence", systemImage: "repeat") {
           showRecurrencePopover = true
         }
@@ -1149,25 +1096,6 @@
         )
       }
       .haruAnchoredPopover(
-        id: "composer-deadline-extra",
-        isPresented: Binding(
-          get: { showDeadlinePopover && coordinator.effectiveDeadline == nil },
-          set: { if !$0 { showDeadlinePopover = false } }
-        ), edge: .bottom
-      ) {
-        ComposerDeadlinePopover(
-          deadline: coordinator.effectiveDeadline,
-          onSelect: { date in
-            coordinator.setDeadline(date)
-            showDeadlinePopover = false
-          },
-          onClear: {
-            coordinator.setDeadline(nil)
-            showDeadlinePopover = false
-          }
-        )
-      }
-      .haruAnchoredPopover(
         id: "composer-recurrence-extra",
         isPresented: Binding(
           get: { showRecurrencePopover && coordinator.effectiveRecurrence == nil },
@@ -1176,7 +1104,7 @@
       ) {
         ComposerRecurrencePopover(
           current: coordinator.effectiveRecurrence,
-          anchor: coordinator.effectivePlanned ?? Date(),
+          anchor: coordinator.effectiveTaskDate?.start ?? Date(),
           onSelect: { rule in
             coordinator.setRecurrence(rule)
             showRecurrencePopover = false
@@ -1311,99 +1239,6 @@
 
   // MARK: - Schedule Popover
 
-  private struct ComposerSchedulePopover: View {
-    let planned: Date?
-    let hasTime: Bool
-    let onSelect: (Date, Bool) -> Void
-    let onClear: () -> Void
-
-    @SwiftUI.State private var date: Date
-    @SwiftUI.State private var includeTime: Bool
-
-    init(
-      planned: Date?, hasTime: Bool,
-      onSelect: @escaping (Date, Bool) -> Void, onClear: @escaping () -> Void
-    ) {
-      self.planned = planned
-      self.hasTime = hasTime
-      self.onSelect = onSelect
-      self.onClear = onClear
-      _date = SwiftUI.State(initialValue: planned ?? Date())
-      _includeTime = SwiftUI.State(initialValue: hasTime)
-    }
-
-    var body: some View {
-      VStack(alignment: .leading, spacing: 0) {
-        HaruDatePickerContent(
-          selectedDate: planned,
-          configuration: HaruDatePickerConfiguration(
-            allowsClearing: planned != nil,
-            allowsTime: includeTime,
-            allowsNaturalLanguage: true,
-            presets: HaruDatePreset.standardTaskPresets,
-            dismissOnSelect: !includeTime
-          ),
-          onClear: planned != nil ? onClear : nil,
-          onSelect: { picked in
-            date = picked
-            onSelect(picked, includeTime)
-          }
-        )
-
-        Divider().overlay(HaruColors.borderSubtle)
-
-        HStack {
-          Button {
-            includeTime.toggle()
-          } label: {
-            Label(includeTime ? "Remove time" : "Add time", systemImage: "clock")
-              .font(HaruTypography.supporting)
-              .foregroundStyle(includeTime ? HaruColors.textSecondary : HaruColors.textTertiary)
-          }
-          .buttonStyle(.haru(.ghost, scale: .compact))
-          .haruTooltip(includeTime ? "Remove time" : "Add time")
-
-          Spacer()
-        }
-        .padding(.horizontal, HaruCalendarMetrics.horizontalPadding)
-        .padding(.vertical, 8)
-      }
-    }
-  }
-
-  // MARK: - Deadline Popover
-
-  private struct ComposerDeadlinePopover: View {
-    let deadline: Date?
-    let onSelect: (Date) -> Void
-    let onClear: () -> Void
-
-    init(deadline: Date?, onSelect: @escaping (Date) -> Void, onClear: @escaping () -> Void) {
-      self.deadline = deadline
-      self.onSelect = onSelect
-      self.onClear = onClear
-    }
-
-    var body: some View {
-      HaruDatePickerContent(
-        selectedDate: deadline,
-        configuration: HaruDatePickerConfiguration(
-          allowsClearing: deadline != nil,
-          allowsTime: false,
-          allowsNaturalLanguage: true,
-          presets: HaruDatePreset.standardTaskPresets,
-          dismissOnSelect: true
-        ),
-        onClear: deadline != nil ? onClear : nil,
-        onSelect: { picked in
-          onSelect(picked)
-        }
-      )
-    }
-  }
-
-  // MARK: - Status, Priority, Recurrence, Duration, Reminder, Parent Popovers
-
   private struct ComposerStatusPopover: View {
     let stages: [Stage]
     let selectedID: String
@@ -1439,6 +1274,9 @@
   }
 
   struct ComposerPriorityPopover: View {
+    #if HARU_BENCH && os(iOS)
+      @MainActor static var didPresent: ((ComposerPriorityPopover) -> Void)?
+    #endif
     let selected: Int?
     let onSelect: (Int?) -> Void
 
@@ -1451,6 +1289,9 @@
       }
       .padding(8)
       .frame(width: 170)
+      #if HARU_BENCH && os(iOS)
+        .onAppear { Self.didPresent?(self) }
+      #endif
     }
 
     private func priorityRow(_ glyph: TaskPriorityGlyph) -> some View {
@@ -1661,7 +1502,6 @@
                 .contentShape(Rectangle())
               }
               .buttonStyle(.plain)
-              .haruTooltip(task.name)
             }
           }
         }

@@ -43,7 +43,7 @@ import AppKit
       of: view,
       padding: 10,
       cornerRadius: 10,
-      surface: boardColor(HaruColors.surfaceBase).withAlphaComponent(0.95)
+      surface: boardColor(HaruColors.surfaceBase).withAlphaComponent(1)
     ) ?? boardPreview(task)
   }
 
@@ -118,6 +118,8 @@ import AppKit
     var tooltip: Bool { true }
     var onHoverChanged: ((Bool) -> Void)?
     private var cardHovered = false
+    private var previewFields: BoardFields?
+    private weak var taskTitle: Trigger?
     private var hovered: Trigger?
     private var down: Trigger?
     private var focus: Trigger?
@@ -172,7 +174,14 @@ import AppKit
       }
       hovered = next
       needsDisplay = true
-      _ = haruRequestTooltip(id: tipID, content: HaruTooltipContent(title: next.tip), in: next.frame)
+      guard next !== taskTitle else { return }
+      var tip = HaruTooltipContent(title: next.tip)
+      if let key = next.key, let source = previewFields,
+        let preview = source.w.propertyPreview(key, for: source.row) {
+        tip = preview
+      }
+      tip.preferredPlacement = .top
+      _ = haruRequestTooltip(id: tipID, content: tip, in: next.frame)
     }
 
     func clearHover() {
@@ -378,7 +387,7 @@ import AppKit
       badges = fields.badges
       if hasPriority {
         let glyph = fields.priorityGlyph
-        let priority = trigger("Priority: \(glyph.title)", glyph.title, action: {})
+        let priority = trigger("Change priority: \(glyph.title)", action: {})
         priority.setAccessibilityLabel("Priority: \(glyph.title)")
         priority.symbol = TaskGlyphImages.priority(glyph, size: 12, scale: scale)
         priority.capsule = false
@@ -419,7 +428,9 @@ import AppKit
       }
       check.symbol = image(statePresentation.symbol, size: 15, tint: lifecycleTint)
       check.enabled = !trash && environment.isEnabled
+      previewFields = fields
       let title = trigger(row.name, action: face.open)
+      taskTitle = title
       title.capsule = false
       title.tintedTag = false
       title.hoverOnly = false

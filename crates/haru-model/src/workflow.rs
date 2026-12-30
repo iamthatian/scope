@@ -304,8 +304,8 @@ pub fn record(before: &Value, row: &mut Value, now: f64) {
         "completed",
         "canceled",
         "priority",
-        "date",
-        "planned",
+        "taskDate",
+        "estimate",
         "dependencies",
         "parentID",
         "milestoneID",
@@ -351,8 +351,8 @@ impl Context<'_> {
                         && row["trashed"] != true
                         && !self.blocked.contains(id)
                         && row["someday"] != true
-                        && row["start"]
-                            .as_f64()
+                        && crate::task_date::get(row)
+                            .map(|d| d.start)
                             .is_none_or(|s| s < self.dates["1"].as_f64().unwrap_or(0.))
                 }
                 "blocked" => self.blocked.contains(id),
@@ -365,22 +365,40 @@ impl Context<'_> {
                 "tag" => row["tagIDs"].as_array().is_some_and(|a| a.contains(arg)),
                 "status" => status == arg.as_str().unwrap_or(""),
                 "milestoneID" | "collectionID" => row[key] == *arg,
-                "effort" | "priority" | "duration" | "planned" | "date" | "modified" | "start" => {
+                "effort" | "priority" | "duration" | "estimate" | "reserved" | "planned"
+                | "date" | "modified" | "start" => {
                     let number = arg
                         .as_str()
                         .and_then(|a| a.parse::<i64>().ok())
                         .unwrap_or_default();
                     let days = number.clamp(-365, 365);
+                    let date = crate::task_date::get(row);
+                    let value = match key {
+                        "duration" | "estimate" => {
+                            crate::task_date::estimate(row).map(|m| m as f64)
+                        }
+                        "reserved" => date.and_then(|d| d.minutes()).map(|m| m as f64),
+                        "planned" | "date" | "start" => date.map(|d| d.due()),
+                        _ => row[key].as_f64(),
+                    };
                     if op == "empty" {
-                        row[key].is_null()
-                    } else if let Some(n) = row[key].as_f64() {
+                        value.is_none()
+                    } else if let Some(n) = value {
                         if matches!(key, "planned" | "date" | "modified" | "start") {
                             let a = self.dates[days.to_string()].as_f64().unwrap_or(0.);
                             let b = self.dates[(days + 1).to_string()].as_f64().unwrap_or(a);
                             match op {
+                                "before"
+                                    if days == 0
+                                        && key == "date"
+                                        && date.is_some_and(|d| d.timed()) =>
+                                {
+                                    n < self.dates["now"].as_f64().unwrap_or(a)
+                                }
                                 "before" => n < a,
                                 "through" => n < b,
                                 "after" => n >= b,
+                                _ if key != "modified" => date.is_some_and(|d| d.overlaps(a, b)),
                                 _ => n >= a && n < b,
                             }
                         } else {
@@ -720,6 +738,7 @@ pub fn restructure(
                     .filter_map(|d| ids.get(d.as_str()?))
                     .collect::<Vec<_>>());
                 for key in [
+                    "taskDate",
                     "planned",
                     "date",
                     "reminder",
@@ -737,7 +756,7 @@ pub fn restructure(
         "checklist" => {
             let mut parent = root.clone();
             let mut body = String::new();
-            let rich = (root["richVersion"] == 1)
+            let rich = (root["richVersion"] == 2)
                 .then(|| crate::rich::Fragment::from_row(root))
                 .transpose()?;
             let mut remaining = crate::rich::Fragment::default();
@@ -809,7 +828,7 @@ pub fn restructure(
                 return Err(crate::Error::Conflict("Original changed. Choose it again."));
             }
             let mut original = target.clone();
-            if target["richVersion"] == 1 || root["richVersion"] == 1 {
+            if target["richVersion"] == 2 || root["richVersion"] == 2 {
                 let mut combined = crate::rich::Fragment::from_row(target)?;
                 combined.push("\n\n", None);
                 combined.push(field(root, "title")?, Some(("heading", "3")));

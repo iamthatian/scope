@@ -16,6 +16,9 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
     let mut timeline = vec![];
     let mut dependencies = vec![];
     let mut focus = 0.;
+    let mut reserved = 0.;
+    let mut estimates = 0;
+    let mut ongoing = 0;
     let mut sessions = 0;
     let mut longest = 0_f64;
     let mut skipped = 0;
@@ -46,6 +49,32 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
                 focus += b - a;
             }
         }
+        if row["canceled"].is_null() {
+            let mut measure = |date: crate::task_date::TaskDate| -> Result<()> {
+                if date.overlaps(start, end) {
+                    if date.timed() {
+                        reserved += (date.due().min(end) - date.start.max(start)).max(0.);
+                    }
+                    let minutes = crate::task_date::estimate(row).unwrap_or_default();
+                    if date.days_until(date.due())? > 0 {
+                        ongoing += minutes;
+                    } else {
+                        estimates += minutes;
+                    }
+                }
+                Ok(())
+            };
+            if let Some(date) = crate::task_date::get(row) {
+                measure(date)?;
+            }
+            for event in row["history"].as_array().into_iter().flatten() {
+                if event["skipped"] == false && event["at"] != row["completed"] {
+                    if let Some(date) = crate::task_date::get(event) {
+                        measure(date)?;
+                    }
+                }
+            }
+        }
         let mut count = usize::from(within(&row["completed"]));
         for event in row["history"].as_array().into_iter().flatten() {
             if event["skipped"] == true && within(&event["at"]) {
@@ -65,7 +94,7 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
         if row["completed"].is_number() || row["canceled"].is_number() {
             continue;
         }
-        if within(&row["planned"]) || within(&row["date"]) {
+        if crate::task_date::get(row).is_some_and(|d| d.overlaps(start, end)) {
             upcoming.push(id)
         }
         if scope.as_ref().is_some_and(|s| !s.contains(id)) {
@@ -74,14 +103,13 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
         let state = row["status"].as_str().unwrap_or_default().trim();
         board.entry(state.into()).or_default().push(id);
         let deps: Vec<_> = dag.effective(row).filter(|d| !done.contains(d)).collect();
-        // Availability and deadline constrain planning but neither allocates work.
-        let begin = row["planned"].as_f64();
-        if begin.is_some() || row["date"].is_number() {
-            let finish = begin.map(|at| at + 60. * row["duration"].as_f64().unwrap_or(0.));
-            timeline.push(json!({"id":id,"start":begin,"end":finish,"deadline":row["date"],"prerequisites":deps}));
+        let date = crate::task_date::get(row);
+        if let Some(d) = date {
+            let range = d.end.is_some();
+            timeline.push(json!({"id":id,"start":range.then_some(d.start),"end":d.end,"deadline":(!range).then_some(d.start),"prerequisites":deps}));
         }
         if !deps.is_empty() || row["waiting"] == true {
-            dependencies.push(json!({"id":id,"prerequisites":deps,"at":row["planned"].as_f64().or_else(||row["date"].as_f64())}));
+            dependencies.push(json!({"id":id,"prerequisites":deps,"at":date.map(|d|d.start)}));
         }
     }
     let placement = |item: &Value| {
@@ -98,7 +126,7 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
             .total_cmp(&b["at"].as_f64().unwrap_or(f64::INFINITY))
     });
     Ok(
-        json!({"insights":insights(rows,v),"timeline":timeline,"board":board,"done":finished,"planned":upcoming,"dependencies":dependencies,"focus":focus,"count":completions,"sessionCount":sessions,"longest":longest,"skips":skipped}),
+        json!({"reserved":reserved,"estimates":estimates,"ongoing":ongoing,"insights":insights(rows,v),"timeline":timeline,"board":board,"done":finished,"planned":upcoming,"dependencies":dependencies,"focus":focus,"count":completions,"sessionCount":sessions,"longest":longest,"skips":skipped}),
     )
 }
 #[test]
@@ -109,10 +137,14 @@ fn deadline_does_not_allocate_work() {
         {"id":"c","trashed":false,"start":10}
     ]);
     let report = review(rows.as_array().unwrap(), &json!({"dayStart":5,"dayEnd":12})).unwrap();
-    assert_eq!(report["timeline"], json!([
-        {"id":"b","start":null,"end":null,"deadline":20,"prerequisites":[]},
-        {"id":"a","start":30.0,"end":330.0,"deadline":800,"prerequisites":[]}
-    ]));
+    assert_eq!(
+        report["timeline"],
+        json!([
+            {"id":"c","start":null,"end":null,"deadline":10.0,"prerequisites":[]},
+            {"id":"b","start":null,"end":null,"deadline":20.0,"prerequisites":[]},
+            {"id":"a","start":null,"end":null,"deadline":800.0,"prerequisites":[]}
+        ])
+    );
 }
 
 #[test]
@@ -126,7 +158,7 @@ fn week_and_dependencies() {
     assert_eq!(r["board"]["Next"], json!(["b"]));
     assert_eq!(
         r["timeline"],
-        json!([{"id":"b","start":12.0,"end":12.0,"deadline":null,"prerequisites":["missing"]}])
+        json!([{"id":"b","start":null,"end":null,"deadline":12.0,"prerequisites":["missing"]}])
     );
     assert_eq!(r["dependencies"][0]["prerequisites"], json!(["missing"]));
 }
@@ -167,7 +199,7 @@ fn insights(rows: &[Value], v: &Value) -> Value {
                 added[i] += 1;
             }
             let weight = row["effort"].as_u64().unwrap_or(1);
-            let duration = row["duration"].as_u64().unwrap_or(0);
+            let duration = crate::task_date::estimate(row).unwrap_or(0);
             let completed = row["completed"].as_f64();
             for event in row["history"].as_array().into_iter().flatten() {
                 if event["skipped"] == false && event["at"].as_f64() != completed {

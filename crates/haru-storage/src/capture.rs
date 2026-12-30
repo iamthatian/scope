@@ -115,9 +115,16 @@ impl Store {
                 || v["batch"] == true
                 || !v["id"].is_null()
                 || !v["title"].as_str().unwrap_or("").is_empty()
-                || ["planned", "priority", "collectionID", "tagIDs"]
-                    .iter()
-                    .any(|k| !v[*k].is_null())
+                || [
+                    "planned",
+                    "taskDate",
+                    "estimate",
+                    "priority",
+                    "collectionID",
+                    "tagIDs",
+                ]
+                .iter()
+                .any(|k| !v[*k].is_null())
             {
                 return Err("Interpret only a new task without explicit metadata".into());
             }
@@ -152,6 +159,8 @@ impl Store {
                     "id",
                     "media",
                     "planned",
+                    "taskDate",
+                    "estimate",
                     "priority",
                     "collectionID",
                     "tagIDs",
@@ -221,11 +230,24 @@ impl Store {
                 "reminder",
                 "recurrence",
                 "duration",
+                "estimate",
                 "dependencies",
+                "taskDate",
             ] {
+                if v["taskDate"].is_object() && matches!(key, "planned" | "date") {
+                    continue;
+                }
+                if key == "duration" && v[key].is_number() {
+                    rows[0]["estimate"] = v[key].clone();
+                    continue;
+                }
                 if !v[key].is_null() {
                     rows[0][key] = v[key].clone();
                 }
+            }
+            if rows[0]["planned"].is_number() || rows[0]["date"].is_number() {
+                let date = haru_model::task_date::read(&rows[0])?;
+                haru_model::task_date::set(&mut rows[0], date)?;
             }
         }
         self.commit_receipted(&rows, false, &files, None, Some((id, &digest)))?;

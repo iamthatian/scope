@@ -2,7 +2,7 @@ import SwiftUI
 
 // MARK: - HaruCalendarGrid
 
-/// Full-width 7-column SwiftUI calendar grid backed by Foundation's `Calendar`.
+/// Full-width 7-column native calendar grid backed by Foundation's `Calendar`.
 /// Supports single-date and range selection, disabled date constraints, hover/focus states,
 /// and optional feature-layer day decorations.
 struct HaruCalendarGrid: View {
@@ -18,13 +18,6 @@ struct HaruCalendarGrid: View {
   let dayDecoration: ((Date) -> CalendarDayDecoration?)?
   let onHoverDate: (Date?) -> Void
   let onSelect: (Date) -> Void
-
-  private var columns: [GridItem] {
-    Array(
-      repeating: GridItem(.flexible(minimum: 0), spacing: HaruCalendarMetrics.cellSpacing),
-      count: 7
-    )
-  }
 
   private var month: CalendarMonth {
     CalendarMonth(calendar: calendar, date: visibleMonth)
@@ -87,49 +80,30 @@ struct HaruCalendarGrid: View {
   }
 
   var body: some View {
-    let weekdayLabels = month.orderedVeryShortWeekdaySymbols
-    let weekdayFullNames = month.orderedWeekdaySymbols
-    let days = month.days(fixedWeeks: fixedWeeks)
-
-    VStack(spacing: 4) {
-      // Weekday header row
-      LazyVGrid(columns: columns, spacing: HaruCalendarMetrics.cellSpacing) {
-        ForEach(Array(weekdayLabels.enumerated()), id: \.offset) { index, symbol in
-          Text(symbol)
-            .font(HaruCalendarMetrics.weekdayFont)
-            .foregroundStyle(HaruColors.textTertiary)
-            .frame(maxWidth: .infinity)
-            .frame(height: 20)
-            .accessibilityLabel(
-              weekdayFullNames.indices.contains(index) ? weekdayFullNames[index] : symbol
-            )
-        }
-      }
-
-      // Day grid
-      LazyVGrid(columns: columns, spacing: HaruCalendarMetrics.cellSpacing) {
-        ForEach(days, id: \.self) { date in
-          let day = makeDay(for: date)
-          let isHovered = hoveredDate.map { calendar.isDate($0, inSameDayAs: date) } ?? false
-          HaruCalendarDayCell(
-            day: day,
-            calendar: calendar,
-            isHovered: isHovered,
-            onHoverChanged: { hovering in
-              if hovering {
-                onHoverDate(date)
-              } else if isHovered {
-                onHoverDate(nil)
-              }
-            },
-            onSelect: {
-              onSelect(date)
-            }
-          )
-        }
-      }
+    let formatter = DateFormatter()
+    formatter.calendar = calendar
+    formatter.locale = calendar.locale ?? .current
+    formatter.timeZone = calendar.timeZone
+    formatter.dateStyle = .full
+    let items = month.days(fixedWeeks: fixedWeeks).map { date -> CalendarButtons.Item in
+      let day = makeDay(for: date)
+      var parts = [String]()
+      if day.isToday { parts.append(String(localized: "Today")) }
+      if day.isRangeStart { parts.append(String(localized: "Range start")) }
+      if day.isRangeEnd { parts.append(String(localized: "Range end")) }
+      if day.isOutsideMonth { parts.append(String(localized: "Outside current month")) }
+      return CalendarButtons.Item(title: String(day.dayNumber), label: formatter.string(from: date),
+        value: parts.joined(separator: ", "), selected: day.isSelected, current: day.isToday,
+        outside: day.isOutsideMonth, disabled: day.isDisabled, focused: day.isFocused,
+        interior: day.isInSelectedRange, dots: day.decoration?.dotCount ?? 0,
+        dotColor: day.decoration?.customColor, hover: { inside in
+          if inside { onHoverDate(date) } else if hoveredDate == date { onHoverDate(nil) }
+        }, action: { onSelect(date) })
     }
-    .frame(maxWidth: .infinity)
+    let grid = CalendarButtons(columns: 7, height: HaruCalendarMetrics.dayCellHeight,
+      gap: HaruCalendarMetrics.cellSpacing, weekdays: month.orderedVeryShortWeekdaySymbols,
+      names: month.orderedWeekdaySymbols, items: items)
+    return grid.frame(maxWidth: .infinity).frame(height: grid.total)
   }
 }
 

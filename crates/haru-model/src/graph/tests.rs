@@ -7,10 +7,10 @@ fn run(domain: Domain, rows: &[Value], q: Value) -> Snapshot {
 #[test]
 fn directional_focus_and_critical_path() {
     let mut rows = vec![
-        json!({"id":"a","duration":10,"completed":1}),
-        json!({"id":"b","duration":5,"dependencies":["a"]}),
-        json!({"id":"c","duration":20,"dependencies":["a"]}),
-        json!({"id":"d","duration":15,"dependencies":["c","b","a"]}),
+        json!({"id":"a","estimate":10,"completed":1}),
+        json!({"id":"b","estimate":5,"dependencies":["a"]}),
+        json!({"id":"c","estimate":20,"dependencies":["a"]}),
+        json!({"id":"d","estimate":15,"dependencies":["c","b","a"]}),
     ];
     let full = run(Domain::Tasks, &rows, json!({}));
     assert_eq!(full.critical_minutes, Some(45));
@@ -35,7 +35,7 @@ fn directional_focus_and_critical_path() {
     );
     assert_eq!(incoming.order, ["Tasks/b", "Tasks/c", "Tasks/d"]);
     assert_eq!(incoming.edges.len(), 2);
-    rows[0]["duration"] = Value::Null;
+    rows[0]["estimate"] = Value::Null;
     assert!(run(Domain::Tasks, &rows, json!({}))
         .critical_minutes
         .is_none());

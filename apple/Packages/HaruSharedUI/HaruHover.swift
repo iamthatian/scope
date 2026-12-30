@@ -2,16 +2,6 @@ import SwiftUI
 
 enum NavigationSource { case pointer, keyboard }
 
-struct PointerMotionTracker {
-  private var last: CGPoint?
-
-  mutating func moved(to point: CGPoint) -> Bool {
-    guard point != last else { return false }
-    last = point
-    return true
-  }
-}
-
 struct HoverState<ID: Hashable> {
   private(set) var hoveredID: ID?
 
@@ -58,6 +48,15 @@ extension HoverTarget {
   func exitTooltip() { clearHover() }
 }
 
+/// Direct window dispatch bypasses the application event monitor. Normal
+/// moves arrive through both paths and share the router's point filter.
+class HaruPointerWindow: NSWindow {
+  override func sendEvent(_ event: NSEvent) {
+    if event.type == .mouseMoved { WindowPointerRouter.windowMovedPointer(event, in: self) }
+    super.sendEvent(event)
+  }
+}
+
 @MainActor final class WindowPointerRouter: NSObject {
   private static var routers: [ObjectIdentifier: WindowPointerRouter] = [:]
   private static var monitor: Any?
@@ -68,10 +67,14 @@ extension HoverTarget {
   private weak var row: (any HoverTarget)?
   private weak var scope: HoverScope?
   private weak var tip: (any HoverTarget)?
-  private var tracker = PointerMotionTracker()
+  private var lastPoint: CGPoint?
   private let acceptedMoves: Bool
   private var trackingScroller = false
   private var tooltipPoint: CGPoint?
+
+  fileprivate static func windowMovedPointer(_ event: NSEvent, in window: NSWindow) {
+    routers[ObjectIdentifier(window)]?.route(event)
+  }
 
   static func attach(_ target: any HoverTarget, to window: NSWindow) {
     let key = ObjectIdentifier(window)
@@ -169,8 +172,21 @@ extension HoverTarget {
     if let window = NSApp?.keyWindow { routers[ObjectIdentifier(window)]?.clear() }
   }
 
-  // NSTrackingArea sends both selectors. Resolve on entry even before the
-  // first mouseMoved event, as when a window opens under the pointer.
+  /// Re-evaluates pointer hover after a drag ends so the row currently under
+  /// the cursor immediately regains its hover state and selection checkbox.
+  static func dragEnded() {
+    DispatchQueue.main.async {
+      guard NSEvent.pressedMouseButtons == 0,
+        let window = NSApp?.keyWindow,
+        let router = routers[ObjectIdentifier(window)] else { return }
+      let point = window.mouseLocationOutsideOfEventStream
+      if let content = window.contentView, content.bounds.contains(content.convert(point, from: nil)) {
+        router.resolve(point)
+      }
+    }
+  }
+
+  // A window can open under a stationary pointer.
   @objc(mouseEntered:) func mouseEntered(with event: NSEvent) { resolve(event.locationInWindow) }
   @objc(mouseExited:) func mouseExited(with event: NSEvent) { clear() }
 
@@ -186,7 +202,7 @@ extension HoverTarget {
     scope?.state.move(to: nil)
     scope = nil
     cancelTooltip()
-    tracker = PointerMotionTracker()
+    lastPoint = nil
   }
 
   private func route(_ event: NSEvent) {
@@ -194,7 +210,7 @@ extension HoverTarget {
     case .mouseMoved:
       trackingScroller = false
       guard let window, window.isKeyWindow || window.parent?.isKeyWindow == true,
-        tracker.moved(to: event.locationInWindow) else { return }
+        lastPoint != event.locationInWindow else { return }
       resolve(event.locationInWindow)
     case .leftMouseDown:
       // Scrollbar tracking is content motion, not a drag session.
@@ -215,6 +231,7 @@ extension HoverTarget {
   #endif
 
   private func resolve(_ point: CGPoint) {
+    lastPoint = point
     tooltipPoint = point
     #if HARU_HOVER_PROFILE
     let start = CACurrentMediaTime()

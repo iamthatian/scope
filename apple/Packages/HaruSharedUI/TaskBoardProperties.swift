@@ -2,7 +2,7 @@
   import SwiftUI
 
   enum TaskLinePriority: Int {
-    case created, parent, secondary, add, effort, estimate, milestone, labels, project, planned, priority, status, blocked, due, date
+    case created, parent, secondary, add, effort, estimate, milestone, labels, project, priority, status, blocked, date
   }
 
   #if os(iOS)
@@ -24,15 +24,12 @@
     @SwiftUI.State private var showEmpty = false
 
     var hasEmptyProperties: Bool {
-      let missingDate = properties.contains(.date)
-        ? row.planned == nil && row.date == nil
-        : (properties.contains(.planned) && row.planned == nil)
-          || (properties.contains(.due) && row.date == nil)
+      let missingDate = properties.contains(.date) && row.taskDate == nil
       return (properties.contains(.project) && row.collectionID == nil)
         || (properties.contains(.labels) && (row.tagIDs ?? []).isEmpty)
         || (properties.contains(.milestone) && row.milestoneID == nil && w.project(row)?.milestones.isEmpty == false)
         || missingDate
-        || (properties.contains(.estimate) && row.duration == nil)
+        || (properties.contains(.estimate) && row.estimate == nil)
         || (properties.contains(.effort) && row.effort == nil)
     }
 
@@ -82,12 +79,9 @@
         .rank(priority == 0 ? .secondary : .priority))
       }
       if properties.contains(.date) {
-        if showEmpty || w.taskDatePresentation(for: row) != nil {
+        if showEmpty || row.taskDate != nil {
           values.append(dateProperty().rank(.date))
         }
-      } else {
-        if properties.contains(.planned), showEmpty || row.planned != nil { values.append(dateProperty(planned: true).rank(.planned)) }
-        if properties.contains(.due), showEmpty || row.date != nil { values.append(dateProperty(planned: false).rank(.due)) }
       }
       if properties.contains(.project), showEmpty || row.collectionID != nil,
         showEmpty || row.collectionID != w.currentProject?.id { values.append(projectProperty.rank(.project)) }
@@ -107,15 +101,15 @@
               shown.wrappedValue = false
               w.change([row], "milestone", id.isEmpty ? nil : .project(id))
             }, onDismiss: { shown.wrappedValue = false }
-          ).frame(width: 240)
+          ).frame(width: HaruMetrics.Menu.width)
         }
         .rank(.milestone))
       }
-      if properties.contains(.estimate), showEmpty || row.duration != nil {
-        values.append(PropertyControl(title: TaskPropertyKey.estimate.title, icon: "clock", value: row.duration.map { formatTaskDuration($0) }) { shown in
-          ComposerDurationPopover(selected: row.duration) { minutes in
+      if properties.contains(.estimate), showEmpty || row.estimate != nil {
+        values.append(PropertyControl(title: TaskPropertyKey.estimate.title, icon: "clock", value: row.estimate.map { formatTaskDuration($0) }) { shown in
+          ComposerDurationPopover(selected: row.estimate) { minutes in
             shown.wrappedValue = false
-            w.binding(row, \.duration).wrappedValue = minutes
+            w.binding(row, \.estimate).wrappedValue = minutes
           }
         }
         .rank(.estimate))
@@ -131,7 +125,7 @@
               shown.wrappedValue = false
               w.binding(row, \.effort).wrappedValue = points == 0 ? nil : points
             }, onDismiss: { shown.wrappedValue = false }
-          ).frame(width: 180)
+          ).frame(width: HaruMetrics.Menu.compactWidth)
         }
         .rank(.effort))
       }
@@ -151,7 +145,7 @@
             shown.wrappedValue = false
             if id != (row.collectionID ?? "__inbox__") { w.assign(row, to: id == "__inbox__" ? nil : id) }
           }, onDismiss: { shown.wrappedValue = false }
-        ).frame(width: 260)
+        ).frame(width: HaruMetrics.Menu.width)
       }
     }
 
@@ -180,56 +174,15 @@
     }
 
     private func dateProperty() -> PropertyControl {
-      let presentation = w.taskDatePresentation(for: row)
-      let field = presentation?.field ?? .planned
-      let command = field == .planned ? "schedule" : "deadline"
-      let date = presentation?.date
-      let overdue = field == .due && row.completed == nil && row.canceled == nil
-        && date.map { $0 < Calendar.current.startOfDay(for: .now) } == true
-      return PropertyControl(
-        title: TaskPropertyKey.date.title,
-        icon: presentation?.hasAdditional == true ? "calendar.badge.clock" : "calendar",
-        value: date.map { $0.formatted(.dateTime.month().day()) + (presentation?.hasAdditional == true ? " +" : "") },
-        tint: overdue ? HaruColors.statusOverdue : .secondary
+      let overdue = row.completed == nil && row.canceled == nil && row.taskDate?.overdue() == true
+      return PropertyControl(title: TaskPropertyKey.date.title, icon: "calendar",
+        value: row.taskDate?.label, tint: overdue ? HaruColors.statusOverdue : .secondary
       ) { shown in
-        HaruDatePickerContent(
-          selectedDate: date, configuration: .init(allowsClearing: date != nil),
-          onClear: {
-            shown.wrappedValue = false
-            w.change([row], command)
-          }, onDismiss: { shown.wrappedValue = false },
-          onSelect: { next in
-            shown.wrappedValue = false
-            w.change([row], command, .date(next))
-          }
-        )
+        TaskDateEditor(row.taskDate) { next in
+          if w.change([row], "schedule", next.map(TaskValue.taskDate)) { shown.wrappedValue = false }
+        }
       }
     }
-
-    private func dateProperty(planned: Bool) -> PropertyControl {
-      let date = planned ? row.planned : row.date
-      let command = planned ? "schedule" : "deadline"
-      let overdue = !planned && row.completed == nil && row.canceled == nil
-        && date.map { $0 < Calendar.current.startOfDay(for: .now) } == true
-      return PropertyControl(
-        title: planned ? TaskPropertyKey.planned.title : TaskPropertyKey.due.title, icon: planned ? "calendar" : "flag.checkered",
-        value: date.map { $0.formatted(.dateTime.month().day()) },
-        tint: overdue ? HaruColors.statusOverdue : .secondary
-      ) { shown in
-        HaruDatePickerContent(
-          selectedDate: date, configuration: .init(allowsClearing: date != nil),
-          onClear: {
-            shown.wrappedValue = false
-            w.change([row], command)
-          }, onDismiss: { shown.wrappedValue = false },
-          onSelect: { next in
-            shown.wrappedValue = false
-            w.change([row], command, .date(next))
-          }
-        )
-      }
-    }
-
   }
 
   struct PropertyControl: Identifiable {

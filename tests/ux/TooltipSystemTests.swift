@@ -320,6 +320,21 @@ struct TooltipSystemTests {
     check(local.y + overlay.minY - tooltipSize.height / 2 == toolbarBottom + 3,
       "tooltip clears the toolbar by three points regardless of title bar height")
 
+    let row = CGRect(x: 12, y: 200, width: 180, height: 29)
+    for size in [tooltipSize, CGSize(width: 280, height: 132)] {
+      let preview = TooltipPlacementSolver.resolve(anchorRect: row, tooltipSize: size,
+        containerBounds: bounds, preferred: .trailing)
+      check(preview.edge == .trailing && preview.frame.minX == row.maxX + 7,
+        "sidebar previews clear the entire row")
+      check(preview.frame.midY == row.midY, "short and rich previews center on the same row")
+    }
+    let narrow = TooltipPlacementSolver.resolve(anchorRect: row, tooltipSize: CGSize(width: 260, height: 96),
+      containerBounds: CGRect(x: 0, y: 0, width: 340, height: 500), preferred: .trailing)
+    check(narrow.edge == .bottom && !narrow.frame.intersects(row), "narrow sidebar falls back below")
+    let lower = CGRect(x: 500, y: 425, width: 32, height: 20)
+    let auto = TooltipPlacementSolver.resolve(anchorRect: lower, tooltipSize: tooltipSize, containerBounds: bounds)
+    check(auto.edge == .top && auto.frame.maxY == lower.minY - 7, "lower controls prefer above")
+
     // Near top edge preferring .top -> must flip to .bottom.
     let topAnchor = CGRect(x: 380, y: 8, width: 28, height: 28)
     let flippedDown = TooltipPlacementSolver.resolve(

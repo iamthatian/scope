@@ -59,9 +59,9 @@ struct Args {
     view: Option<String>,
     #[arg(long)]
     date: Option<String>,
-    /// Planned day or RFC 3339 instant for a task
-    #[arg(long)]
-    planned: Option<String>,
+    /// Due day or RFC 3339 instant for a task
+    #[arg(long, alias = "planned")]
+    due: Option<String>,
     #[arg(long)]
     fields: Option<String>,
     #[arg(long)]
@@ -309,11 +309,11 @@ fn run(a: Args) -> Result<()> {
     if !args["fields"].is_null() && !args["fields"].is_object() {
         return Err("Expected a fields object".into());
     }
-    if let Some(s) = &a.planned {
+    if let Some(s) = &a.due {
         if d != Domain::Tasks || !matches!(op, "create" | "update") {
-            return Err("--planned requires tasks create or update".into());
+            return Err("--due requires tasks create or update".into());
         }
-        args["fields"]["planned"] = json!(s);
+        args["fields"]["date"] = json!(s);
     }
     if let Some(n) = a.limit {
         args["limit"] = json!(n)

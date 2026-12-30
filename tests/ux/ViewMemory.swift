@@ -17,8 +17,8 @@ import AppKit
       w.browse(group: "parent")
       w.layout = .board
       w.boardGrouping = "Priority"
-      w.listProperties = [.due, .labels, .estimate]
-      w.boardProperties = [.status, .planned, .subtasks]
+      w.listProperties = [.date, .labels, .estimate]
+      w.boardProperties = [.status, .date, .subtasks]
       w.includeSublists = false
       w.showCompletedInList = true
       w.setSort("priority")
@@ -44,8 +44,8 @@ import AppKit
       w.useViewAsDefault()
       let fresh = TaskList()
       fresh.browse(group: "parent")
-      precondition(fresh.layout == .board && fresh.boardProperties == [.status, .planned, .subtasks] && fresh.boardGrouping == "Priority")
-      precondition(fresh.listProperties == [.due, .labels, .estimate])
+      precondition(fresh.layout == .board && fresh.boardProperties == [.status, .date, .subtasks] && fresh.boardGrouping == "Priority")
+      precondition(fresh.listProperties == [.date, .labels, .estimate])
       precondition(!fresh.includeSublists && fresh.showCompletedInList)
       precondition(fresh.filter.sort == "priority" && fresh.filter.grouping == "Section")
       precondition(fresh.filter.text.isEmpty)
@@ -60,7 +60,7 @@ import AppKit
       fresh.browse(.inbox)
       fresh.filter.starred = true
       fresh.layout = .board
-      fresh.boardProperties = [.planned]
+      fresh.boardProperties = [.date]
       precondition(fresh.saveView(named: "Pinned"), fresh.error ?? "Save view failed")
       let pinned = fresh.savedViews[0]
       precondition(!fresh.viewModified)
@@ -72,7 +72,7 @@ import AppKit
       fresh.browse(.inbox)
       precondition(fresh.selectedViewID == pinned.id && fresh.viewModified && !fresh.filter.starred)
       fresh.selectView(pinned)
-      precondition(fresh.layout == .board && fresh.filter.starred && fresh.boardProperties == [.planned])
+      precondition(fresh.layout == .board && fresh.filter.starred && fresh.boardProperties == [.date])
       fresh.setSort("priority")
       precondition(fresh.saveView(named: pinned.name, updating: pinned))
       precondition(!fresh.viewModified)

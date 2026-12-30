@@ -72,7 +72,7 @@ import AppKit
         case "board":
           precondition((updated.boardRank! > (w.item(ids[1])?.boardRank ?? Int.max)) == forward)
         case "matrix": precondition(w.plan.matrix[forward ? 0 : 3].contains(row.id))
-        default: precondition(Calendar.current.isDate(updated.planned!, inSameDayAs: destination))
+        default: precondition(Calendar.current.isDate(updated.scheduledStart!, inSameDayAs: destination))
         }
         print(mode, step, "accept", (response-start)*1000, "revision", (saved-start)*1000)
         fflush(stdout)

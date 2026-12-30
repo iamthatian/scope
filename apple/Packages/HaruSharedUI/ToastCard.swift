@@ -29,7 +29,7 @@ struct ToastCard: View {
               .font(.subheadline.weight(.medium))
             #endif
             .foregroundStyle(.primary)
-            .lineLimit(2)
+            .lineLimit(3)
             .fixedSize(horizontal: false, vertical: true)
 
           if hasDescription, let description = toast.description {
@@ -44,7 +44,6 @@ struct ToastCard: View {
               .fixedSize(horizontal: false, vertical: true)
           }
         }
-        .layoutPriority(1)
 
         if let action = toast.action {
           actionButton(action)
@@ -84,7 +83,7 @@ struct ToastCard: View {
     .padding(.horizontal, ToastStyle.horizontalPadding)
     .padding(.vertical, ToastStyle.verticalPadding)
     .frame(minHeight: ToastStyle.minHeight, alignment: .leading)
-    .fixedSize(horizontal: !hasDescription && toast.progress == nil, vertical: false)
+    .fixedSize(horizontal: false, vertical: true)
     #if os(macOS)
       .frame(maxWidth: ToastStyle.desktopMaxWidth, alignment: .leading)
     #else

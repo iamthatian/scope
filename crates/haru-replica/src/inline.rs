@@ -27,6 +27,8 @@ pub const KEYS: [&str; haru_model::rich::KINDS.len()] = [
     "haru.tableRow",
     "haru.html",
     "haru.payload",
+    "haru.blockId",
+    "haru.objectId",
 ];
 const TOKENS: [&str; 7] = ["**", "*", "~~", "`", "[", "==", "++"];
 #[derive(Default, PartialEq)]
@@ -251,7 +253,7 @@ impl Runs {
     }
     pub fn rich_edit(text: &LoroText, row: &serde_json::Value) -> Result<()> {
         let body = haru_model::field(row, "body")?;
-        let runs = haru_model::rich::runs(row)?;
+        let runs = haru_model::rich::replica_runs(row)?;
         let mut positions = vec![0usize];
         for (i, c) in body.chars().enumerate() {
             if c.len_utf16() == 2 {

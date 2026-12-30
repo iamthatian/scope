@@ -231,12 +231,8 @@ struct EntityEmbedCandidate: Identifiable, Hashable {
         parts.append("Canceled")
       } else if let done = todo.completed {
         parts.append("Done " + done.formatted(date: .abbreviated, time: .omitted))
-      } else if let planned = todo.planned {
-        parts.append("Planned " + planned.formatted(date: .abbreviated, time: .omitted))
-      } else if let due = todo.date {
-        parts.append("Due " + due.formatted(date: .abbreviated, time: .omitted))
-      } else {
-        parts.append("Haru Tasks")
+      } else if let date = todo.taskDate {
+        parts.append(date.label)
       }
       return EntityEmbedSnapshot(
         ref: ref,
@@ -313,10 +309,8 @@ struct EntityEmbedCandidate: Identifiable, Hashable {
       return (
         rows.map { row in
           let sub: String
-          if let planned = row.planned {
-            sub = planned.formatted(date: .abbreviated, time: .omitted)
-          } else if let due = row.date {
-            sub = "Due " + due.formatted(date: .abbreviated, time: .omitted)
+          if let date = row.taskDate {
+            sub = date.label
           } else {
             sub = row.completed != nil ? "Completed" : "Task"
           }

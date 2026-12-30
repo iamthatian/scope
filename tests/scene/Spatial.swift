@@ -1,4 +1,13 @@
 import Foundation
+import SwiftUI
+
+// The isolated geometry fixture links the renderer without the app theme.
+enum HaruColors {
+  static let statusBlocked = Color.red, statusDone = Color.green, statusNeutral = Color.gray
+  static let statusActive = Color.orange, navProjects = Color.purple, navHabits = Color.green
+  static let accent = Color.blue, onDarkSurface = Color.white
+  static func domainAccent(for kind: Kind) -> Color { .blue }
+}
 
 enum Kind: String, Decodable, Sendable { case tasks, journal }
 struct EntityRef {
@@ -121,6 +130,28 @@ struct EntityRef {
         }
         var geometry = GraphGeometry(layout)
         let build = Date().timeIntervalSince(start)
+        if count == 2000 && shape == "sparse" {
+          let scene = GraphInteraction()
+          scene.geometry = geometry
+          precondition(layout.matchingKeys("").isEmpty)
+          precondition(layout.matchingKeys("READY") == layout.keys)
+          var scans = [Double]()
+          var selections = [Double]()
+          for i in 0..<100 {
+            let query = "task " + String(1000 + i)
+            let start = CACurrentMediaTime()
+            let keys = layout.matchingKeys(query)
+            let found = CACurrentMediaTime()
+            scene.locate(keys[0])
+            let end = CACurrentMediaTime()
+            precondition(keys == [String(1000 + i)] && scene.selection == Set(keys))
+            scans.append((found - start) * 1000)
+            selections.append((end - found) * 1000)
+          }
+          for (name, times) in [("filter", scans.sorted()), ("locate", selections.sorted())] {
+            print(count, name, "p50 / p95 ms", times[49], times[94])
+          }
+        }
         var grid = GraphGrid()
         for r in layout.boxes.values {
           precondition(!grid.intersects(r))

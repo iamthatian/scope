@@ -1,3 +1,4 @@
+use crate::task_date::{self, TaskDate};
 use crate::{field, organization::schedule, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -182,23 +183,9 @@ pub fn plan_rows(request: &Value, rows: &[Value], compact: bool) -> Result<Value
             "Inbox" => row["collectionID"].is_null(),
             "Waiting" => !in_archived_list && waiting,
             "Someday" => !in_archived_list && later,
-            "Today" => {
-                let deadline_end = row["collectionID"]
-                    .as_str()
-                    .and_then(|project| request["deadlineEnds"][project].as_f64())
-                    .unwrap_or(end);
-                !in_archived_list
-                    && !later
-                    && (date.is_some_and(|d| d < end)
-                        || row["date"].as_f64().is_some_and(|d| d < deadline_end))
-            }
+            "Today" => !in_archived_list && !later && date.is_some_and(|d| d < end),
             "Upcoming" => !in_archived_list && !later && date.is_some_and(|d| d >= end),
-            "Anytime" => {
-                !in_archived_list
-                    && !later
-                    && !waiting
-                    && row["start"].as_f64().is_none_or(|d| d < end)
-            }
+            "Anytime" => !in_archived_list && !later && !waiting && date.is_none_or(|d| d < end),
             "Project" => match &allowed_collections {
                 Some(set) => row["collectionID"]
                     .as_str()
@@ -309,7 +296,7 @@ pub fn plan_rows(request: &Value, rows: &[Value], compact: bool) -> Result<Value
     let sort = request["sort"].as_str().filter(|k| {
         matches!(
             *k,
-            "priority" | "planned" | "date" | "duration" | "effort" | "modified"
+            "priority" | "estimate" | "planned" | "date" | "duration" | "effort" | "modified"
         )
     });
     let manual = match scope {
@@ -337,7 +324,11 @@ pub fn plan_rows(request: &Value, rows: &[Value], compact: bool) -> Result<Value
             let (row, date) = visible[id];
             let primary = sort
                 .and_then(|key| {
-                    let n = row[key].as_f64()?;
+                    let n = match key {
+                        "date" | "planned" => task_date::get(row)?.due(),
+                        "duration" | "estimate" => task_date::estimate(row)? as f64,
+                        _ => row[key].as_f64()?,
+                    };
                     Some(if matches!(key, "priority" | "modified" | "effort") {
                         -n
                     } else {
@@ -427,10 +418,32 @@ pub fn plan_rows(request: &Value, rows: &[Value], compact: bool) -> Result<Value
         });
     }
     let mut result = json!({"dependencyConflicts":dag.conflicts,"requestedStages":requested,"stages":stages,"reverse":reverse,"children":context.children,"milestones":milestones,"effort":effort,"order":order,"upcoming":upcoming,"depth":depth,"progress":counts,"blocked":blocked,"matrix":matrix,"alerts":alerts,"reminders":reminders,"places":places});
+    if !request["availability"].is_null() {
+        let blocked: HashSet<_> = blocked.into_iter().collect();
+        let candidates = order
+            .iter()
+            .filter(|id| !blocked.contains(**id))
+            .map(|id| visible[id].0);
+        result["suggestedDates"] = task_date::allocate(&request["availability"], rows, candidates)?;
+    }
     if board_delta {
         result["boardInsertions"] = Value::Array(insertions);
     }
     Ok(result)
+}
+
+#[test]
+fn suggest_only_free_intervals() {
+    let result = plan(&json!({"scope":"All","dayEnd":7200,
+        "availability":{"start":0,"end":7200,"zone":"UTC","busy":[{"start":0,"end":600}]},
+        "rows":[{"id":"a","estimate":30},{"id":"b","estimate":90},{"id":"c","waiting":true},
+            {"id":"d","taskDate":{"kind":"timeRange","zone":"UTC","start":900,"end":1800}}]
+    }))
+    .unwrap();
+    let dates = &result["suggestedDates"];
+    assert_eq!(dates.as_object().unwrap().len(), 1);
+    assert_eq!(dates["a"]["start"], 1800.);
+    assert_eq!(dates["a"]["end"], 3600.);
 }
 
 #[test]
@@ -530,11 +543,11 @@ fn closed_cards_require_an_explicit_filter_and_are_never_available() {
     assert_eq!(plan(&q).unwrap()["order"], json!(["c"]));
 }
 #[test]
-fn deadline_preview_preserves_planning_and_someday() {
+fn future_dates_only_appear_upcoming() {
     let mut request = json!({"scope":"Today","dayEnd":10,"rows":[{"id":"a","collectionID":"p","date":12},{"id":"b","collectionID":"p","date":13},{"id":"c","collectionID":"p","date":12,"someday":true},{"id":"d","collectionID":"q","date":12}]});
     assert_eq!(plan(&request).unwrap()["order"], json!([]));
     request["deadlineEnds"] = json!({"p":13});
-    assert_eq!(plan(&request).unwrap()["order"], json!(["a"]));
+    assert_eq!(plan(&request).unwrap()["order"], json!([]));
     request["scope"] = json!("Upcoming");
     assert!(plan(&request).unwrap()["order"]
         .as_array()
@@ -663,34 +676,21 @@ pub fn validate_task(row: &Value) -> Result<()> {
 // Relative changes run against each revision-checked row in the existing batch.
 // Only the current occurrence moves. Its nominal recurrence cursor stays intact.
 fn edit_interval(row: &mut Value, edit: &Value) -> Result<()> {
-    use crate::recurrence::{local, resolve};
-    let zone: chrono_tz::Tz = field(edit, "zone")?.parse()?;
     let days = edit["days"].as_i64().ok_or("Missing day offset")?;
-    let shift = |at: f64, count: i64| -> Result<f64> {
-        let delta = chrono::TimeDelta::try_days(count).ok_or("Invalid offset")?;
-        let time = local(at, zone)?.checked_add_signed(delta).ok_or("Invalid date")?;
-        Ok(resolve(zone, time)? + (at - at.floor()))
-    };
-    let start = row["planned"].as_f64().or_else(|| row["start"].as_f64())
-        .ok_or("Task is no longer scheduled")?;
-    let end = match row["duration"].as_f64() {
-        Some(minutes) => start + minutes * 60.,
-        None => shift(resolve(zone, local(start, zone)?.date().into())?, 1)?,
-    };
-    let (left, right) = match field(edit, "edge")? {
-        "move" => (shift(start, days)?, None),
-        "leading" => (shift(start, days)?, Some(end)),
-        "trailing" => (start, Some(shift(end, days)?)),
+    let date = task_date::read(row)?.ok_or("Task is no longer scheduled")?;
+    let next = match field(edit, "edge")? {
+        "move" => date.moved(date.shifted(date.start, days)?)?,
+        "leading" if date.end.is_some() => TaskDate {
+            start: date.shifted(date.start, days)?,
+            ..date
+        },
+        "trailing" if date.end.is_some() => TaskDate {
+            end: Some(date.shifted(date.due(), days)?),
+            ..date
+        },
         _ => return Err("Invalid schedule edit".into()),
     };
-    if let Some(right) = right {
-        let minutes = ((right - left) / 60.).round() as i64;
-        if !(1..=i32::MAX as i64).contains(&minutes) {
-            return Err("The end must follow the start".into());
-        }
-        row["duration"] = json!(minutes);
-    }
-    row["planned"] = json!(left);
+    task_date::set(row, Some(next))?;
     row["someday"] = json!(false);
     Ok(())
 }
@@ -700,17 +700,22 @@ fn relative_schedule_edits() {
     let zone = chrono_tz::America::New_York;
     let at = |day| crate::recurrence::resolve(zone, chrono::NaiveDate::from_ymd_opt(2026, 3, day)
         .unwrap().and_hms_opt(9, 30, 0).unwrap()).unwrap();
-    let mut task = json!({"id":"a","revision":0,"trashed":false,"date":at(9),
-        "planned":at(7),"duration":45,"recurrence":{"cursor":at(7)}});
+    let mut task = json!({"id":"a","revision":0,"trashed":false,"taskDate":TaskDate::new(at(7),Some(at(7)+2700.),true,zone).unwrap(),"estimate":120,"recurrence":{"cursor":at(7)}});
     let edit = |edge, days| json!({"zone":"America/New_York","days":days,"edge":edge});
     change(&mut task, "schedule", 1., &edit("move", 1), 0).unwrap();
-    assert_eq!(task["planned"], at(8));
-    assert_eq!(task["duration"], 45);
+    assert_eq!(task["taskDate"]["start"], at(8));
+    assert_eq!(task["estimate"], 120);
     change(&mut task, "schedule", 2., &edit("leading", -1), 0).unwrap();
-    assert_eq!(task["duration"], 23 * 60 + 45);
+    assert_eq!(
+        task_date::get(&task).unwrap().minutes().unwrap(),
+        23 * 60 + 45
+    );
     change(&mut task, "schedule", 3., &edit("trailing", 2), 0).unwrap();
-    assert_eq!(task["duration"], 71 * 60 + 45);
-    assert_eq!(task["date"], at(9));
+    assert_eq!(
+        task_date::get(&task).unwrap().minutes().unwrap(),
+        71 * 60 + 45
+    );
+    assert_eq!(task["estimate"], 120);
     assert_eq!(task["recurrence"]["cursor"], at(7));
     assert!(change(&mut task, "schedule", 4., &edit("leading", 4), 0).is_err());
 }
@@ -740,7 +745,7 @@ pub fn change(row: &mut Value, command: &str, now: f64, value: &Value, rank: usi
         "unpin" => row["pinned"] = json!(false),
         "subscribe" => row["subscribed"] = Value::Null,
         "unsubscribe" => row["subscribed"] = json!(false),
-        "deadline" => row["date"] = value.clone(),
+
         "parent" => row["parentID"] = value.clone(),
         "milestone" => row["milestoneID"] = value.clone(),
         "require" | "release" => {
@@ -823,9 +828,19 @@ pub fn change(row: &mut Value, command: &str, now: f64, value: &Value, rank: usi
             row["previousActiveStatus"] = Value::Null;
         }
         "importBlock" => crate::calendar::apply(row, value)?,
-        "schedule" if value.is_object() => edit_interval(row, value)?,
-        "schedule" if value.is_number() || value.is_null() => {
-            row["planned"] = value.clone();
+        "schedule" if value.get("edge").is_some() => edit_interval(row, value)?,
+        "schedule" | "deadline" => {
+            let date = if let Some(dates) = value.get("byID") {
+                let date = dates
+                    .get(field(row, "id")?)
+                    .ok_or("Missing task interval")?;
+                Some(serde_json::from_value(date.clone())?)
+            } else if value.is_number() {
+                task_date::read(&json!({"date":value}))?
+            } else {
+                serde_json::from_value(value.clone())?
+            };
+            task_date::set(row, date)?;
             row["someday"] = json!(false);
         }
         "dependencies" if value.is_array() => row["dependencies"] = value.clone(),
@@ -862,7 +877,11 @@ pub fn change(row: &mut Value, command: &str, now: f64, value: &Value, rank: usi
         "repeat" if row["completed"].is_null() => {
             if !value.is_null() {
                 let anchor = value["anchor"].as_f64().ok_or("Missing first date")?;
-                row["planned"] = json!(anchor);
+                let date = match task_date::read(row)? {
+                    Some(date) => date.moved(anchor)?,
+                    None => TaskDate::new(anchor, None, true, field(value, "zone")?.parse()?)?,
+                };
+                task_date::set(row, Some(date))?;
                 row["recurrence"] = value.clone();
                 row["recurrence"]["cursor"] = json!(anchor);
                 row["recurrence"]["index"] = json!(0);

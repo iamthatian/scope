@@ -132,7 +132,7 @@ struct CompactItem: View {
         #endif
         Spacer(minLength: 0)
         #if TASKS
-          if !inlineTaskProperties, let duration = row.duration, !typeSize.isAccessibilitySize {
+          if !inlineTaskProperties, let duration = row.estimate, !typeSize.isAccessibilitySize {
             Text("\(duration) min").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
               .fixedSize()
           }
@@ -157,7 +157,7 @@ struct CompactItem: View {
           ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())) {
             if let id = row.collectionID { Label(w.catalog.label(id), systemImage: "folder") }
             #if TASKS
-              if typeSize.isAccessibilitySize, let duration = row.duration { Text("\(duration) min") }
+              if typeSize.isAccessibilitySize, let duration = row.estimate { Text("\(duration) min") }
               TaskSummary(row: row, scope: w.scope, sectionDate: w.headingDay(for: row))
             #elseif JOURNAL
               if w.history || w.scope == .trash { Text(row.date, style: .time) }

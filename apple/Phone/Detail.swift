@@ -4,29 +4,28 @@ import UIKit
 struct PhoneDetail: View {
   @ObservedObject var w: AppModel
   let id: UUID
+  var closePane: (() -> Void)? = nil
   let open: (UUID) -> Void
   @Environment(\.dismiss) private var dismiss
   @Environment(\.dynamicTypeSize) private var typeSize
-  @FocusState private var editingTitle: Bool
+  #if TASKS || NOTES
+  @ViewState private var editingTitle = false
+  #endif
   @ViewState private var showingProperties = false
 
+  private func closeDetail() {
+    if let closePane { closePane() } else { dismiss() }
+  }
+
   private func document(_ row: Row) -> some View {
-    ScrollView {
+    TaskViewport { documentBody(row) }.id(row.id).environment(\.nativeInspectorControls, true)
+  }
+
+  private func documentBody(_ row: Row) -> some View {
       VStack(alignment: .leading, spacing: 18) {
         #if JOURNAL
           VStack(alignment: .leading, spacing: 10) {
-            TextField(
-              row.date.formatted(date: .long, time: .omitted),
-              text: Binding(
-                get: { w.item(id)?.title ?? "" },
-                set: { newValue in
-                  let trimmed = newValue.trimmingCharacters(in: .newlines)
-                  w.binding(row, \.title).wrappedValue = trimmed.isEmpty ? nil : trimmed
-                }),
-              axis: .vertical
-            )
-            .font(.system(.title, weight: .bold))
-            .focused($editingTitle)
+            EntryTitleField(w: w, row: row).id(row.id)
 
             HaruDatePicker(
               label: "Entry date and time",
@@ -41,7 +40,7 @@ struct PhoneDetail: View {
             }
 
             if row.revision > 0 || !row.body.isEmpty || row.hasCustomTitle {
-              EntryMetadataBar(w: w, row: row)
+              EntryMetadataBar(w: w, row: row).id(row.id)
             }
           }
         #else
@@ -58,19 +57,15 @@ struct PhoneDetail: View {
           HStack {
             #if TASKS
               TaskStateControl(w: w, row: row, size: 22, hitTarget: 44)
+              TaskTitleField(text: w.binding(row, \.title), editing: $editingTitle)
+            #else
+              TaskTitleField(text: w.binding(row, \.title), editing: $editingTitle,
+                placeholder: "Add title", accessibilityTitle: "Add title", style: .title1)
             #endif
-            TextField(
-              w.kind == .notes ? "Add title" : "Task", text: w.binding(row, \.title),
-              axis: .vertical
-            )
-            .font(w.kind == .tasks ? .title2.bold() : .title.bold())
-            .focused($editingTitle)
-            Button {
-              w.binding(row, \.pinned).wrappedValue = !row.pinned
-            } label: {
-              Image(systemName: row.pinned ? "pin.fill" : "pin").frame(
-                minWidth: 44, minHeight: 44)
-            }
+            NativeChoice(label: row.pinned ? "Unpin" : "Pin", title: "",
+              symbol: row.pinned ? "pin.fill" : "pin", action: {
+                w.binding(row, \.pinned).wrappedValue = !row.pinned
+              }).frame(width: 44)
             .haruTooltip(row.pinned ? "Unpin" : "Pin").accessibilityLabel(row.pinned ? "Unpin" : "Pin")
           }
         #endif
@@ -94,7 +89,6 @@ struct PhoneDetail: View {
           }.foregroundStyle(.secondary)
         #endif
       }.padding(.horizontal, 20).padding(.vertical, 12).disabled(row.trashed)
-    }
   }
 
   var body: some View {
@@ -122,7 +116,7 @@ struct PhoneDetail: View {
         }
       #endif
       .navigationBarTitleDisplayMode(.inline)
-      .toolbar(.hidden, for: .tabBar)
+      .toolbar(closePane == nil ? .hidden : .automatic, for: .tabBar)
       #if TASKS
         .taskPanels(w)
         .onChange(of: w.scheduleID, initial: true) {
@@ -132,16 +126,7 @@ struct PhoneDetail: View {
           }
         }
         .sheet(isPresented: $showingProperties) {
-          NavigationStack {
-            TaskPropertiesInspector(w: w, row: row)
-              .navigationTitle("Properties")
-              .navigationBarTitleDisplayMode(.inline)
-              .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                  HaruButton("Done") { showingProperties = false }
-                }
-              }
-          }
+          PhoneProperties(content: TaskPropertiesInspector(w: w, row: row)) { showingProperties = false }
           .presentationDetents([.medium, .large])
           .sheet(item: $w.repeatTask) { task in RepeatEditor(w: w, task: task).haruTooltipHost() }.haruTooltipHost()
         }
@@ -158,6 +143,12 @@ struct PhoneDetail: View {
         .sheet(item: $w.inspecting) { note in NoteInspector(w: w, row: note).haruTooltipHost() }
       #endif
       .toolbar {
+        if let closePane {
+          ToolbarItem(placement: .topBarLeading) {
+            Button(action: closePane) { Label("Back", systemImage: "chevron.backward") }
+              .keyboardShortcut(.cancelAction)
+          }
+        }
         #if TASKS
           if !row.trashed {
             ToolbarItem(placement: .topBarTrailing) {
@@ -192,7 +183,7 @@ struct PhoneDetail: View {
               if row.revision > 0 && !row.trashed {
                 HaruButton("View connections", systemImage: "arrow.triangle.branch") {
                   w.showGraph(row.id)
-                  dismiss()
+                  closeDetail()
                 }
               }
               HaruButton("Duplicate") { w.duplicate(row) }
@@ -202,7 +193,7 @@ struct PhoneDetail: View {
                 row.trashed ? "Restore" : "Move to Trash", role: row.trashed ? nil : .destructive
               ) {
                 w.trash(row)
-                if w.item(row.id)?.trashed != row.trashed { dismiss() }
+                if w.item(row.id)?.trashed != row.trashed { closeDetail() }
               }
               .keyboardShortcut(.delete, modifiers: .command)
             }
@@ -225,3 +216,24 @@ struct PhoneDetail: View {
     }
   }
 }
+
+#if TASKS
+private struct PhoneProperties<Content: View>: UIViewControllerRepresentable {
+  let content: Content
+  let done: () -> Void
+
+  func makeUIViewController(context: Context) -> UINavigationController {
+    let host = UIHostingController(rootView: AnyView(content.environment(\.self, context.environment)))
+    host.navigationItem.title = String(localized: "Properties")
+    host.navigationItem.largeTitleDisplayMode = .never
+    host.navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .done,
+      primaryAction: UIAction { [done] _ in done() })
+    return UINavigationController(rootViewController: host)
+  }
+
+  func updateUIViewController(_ navigation: UINavigationController, context: Context) {
+    let host = navigation.viewControllers.first as? UIHostingController<AnyView>
+    host?.rootView = AnyView(content.environment(\.self, context.environment))
+  }
+}
+#endif

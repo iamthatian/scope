@@ -16,8 +16,8 @@ import SwiftUI
       ].enumerated() {
         try Storage.write(
           Todo(
-            title: name, body: i == 3 ? "Start at Hyehwamun before sunset." : "", planned: now,
-            duration: [15, 30, 10, 60, 5, 15, 5][i], pinned: i == 1, revision: 1))
+            title: name, body: i == 3 ? "Start at Hyehwamun before sunset." : "", taskDate: TaskDate(now),
+            estimate: [15, 30, 10, 60, 5, 15, 5][i], pinned: i == 1, revision: 1))
       }
     #elseif NOTES
       let notes = [

@@ -175,6 +175,7 @@ pub fn operation(mut group: Value, items: Vec<Value>, v: &Value) -> Result<Vec<V
                 }
                 copy["body"] = json!(crate::recurrence::reset(field(&task, "body")?));
                 for key in [
+                    "taskDate",
                     "planned",
                     "date",
                     "start",

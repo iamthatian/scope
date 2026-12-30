@@ -10,6 +10,12 @@ APPLE = Path(__file__).resolve().parents[1] / "apple"
 # reads AppKit's text services as data for the Haru action list.
 SYSTEM_MENUS = {"Packages/HaruSharedUI/LibrarySettings.swift": "struct LibraryActions"}
 PRIMITIVES = {
+    # Shared button menus and submenus. Feature code still goes through NativeChoice.
+    **{api: "Packages/HaruSharedUI/NativeChoice.swift" for api in (
+        "NSMenu", "NSMenuItem", "UIMenu", "showsMenuAsPrimaryAction"
+    )},
+    "NSSegmentedControl": "Packages/HaruSharedUI/NativePanel.swift",
+    "UISegmentedControl": "Packages/HaruSharedUI/NativePanel.swift",
     "Slider": "Packages/HaruSharedUI/HaruNumericInputs.swift",
     "ColorPicker": "Packages/HaruSharedUI/HaruVisualPickers.swift",
 }
@@ -74,12 +80,12 @@ def audit(path):
                 allowed = False
             if api == "Menu":
                 allowed = SYSTEM_MENUS.get(name, "") in stack
-            if api == "NSMenu":
+            if api == "NSMenu" and not allowed:
                 allowed = name in {
                     "Packages/HaruEditor/EditorContextActions.swift",
                     "Packages/HaruEditor/ListTextView.swift",
                 } and not re.match(r"\s*[.(]", source[match.end():])
-            if api == "NSMenuItem":
+            if api == "NSMenuItem" and not allowed:
                 # The Find panel uses an action sender carrying the finder tag.
                 allowed = name == "Packages/HaruEditor/ListTextView.swift" and any(
                     scope in stack for scope in ("func showFind", "func showReplace")

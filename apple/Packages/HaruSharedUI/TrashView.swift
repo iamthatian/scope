@@ -207,6 +207,7 @@ struct HaruTrashView<Record: Entity>: View {
               .foregroundStyle(.secondary)
             TextField("Search Trash", text: $searchQuery)
               .textFieldStyle(.plain)
+              .focusEffectDisabled()
               .font(.system(size: 13.5))
             if !searchQuery.isEmpty {
               Button {
@@ -436,22 +437,28 @@ struct HaruTrashView<Record: Entity>: View {
 
   private func trashRow(_ entry: TrashEntry<Record>, hovering: Bool) -> some View {
     let selected = selectedEntryIDs.contains(entry.id)
-    let showCheckbox = !selectedEntryIDs.isEmpty || hovering
+    #if os(macOS)
+      let showCheckbox = selected || hovering
+      let allowCheckboxHitTesting = showCheckbox || !selectedEntryIDs.isEmpty
+    #else
+      let showCheckbox = !selectedEntryIDs.isEmpty || hovering
+      let allowCheckboxHitTesting = showCheckbox
+    #endif
 
-    return HStack(spacing: 10) {
+    return HStack(spacing: 8) {
       Button {
         toggleSelection(entry)
       } label: {
-        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-          .font(.system(size: 15))
+        Image(systemName: selected ? "checkmark.square.fill" : "square")
+          .font(.system(size: 14))
           .foregroundStyle(selected ? library.kind.tint : HaruColors.secondaryTone(opacity: 0.6))
-          .frame(width: 20, height: 20)
+          .frame(width: 24, height: 24)
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
       .haruTooltip(selected ? "Deselect" : "Select")
       .opacity(showCheckbox ? 1 : 0)
-      .allowsHitTesting(showCheckbox)
+      .allowsHitTesting(allowCheckboxHitTesting)
       .accessibilityLabel(selected ? "Deselect \(entry.title)" : "Select \(entry.title)")
 
       switch entry {
@@ -464,18 +471,24 @@ struct HaruTrashView<Record: Entity>: View {
           .font(.system(size: 14, weight: .medium))
           .foregroundStyle(.primary)
           .lineLimit(1)
+          .truncationMode(.tail)
+          .layoutPriority(1)
         Text(containerSubtitle(record, count: count))
           .font(.system(size: 12))
           .foregroundStyle(.secondary)
           .lineLimit(1)
+          .truncationMode(.tail)
       case .item(let row):
         Text(row.name)
           .font(.system(size: 14))
           .foregroundStyle(.primary)
           .lineLimit(1)
+          .truncationMode(.tail)
+          .frame(minWidth: 72, alignment: .leading)
+          .layoutPriority(1)
       }
 
-      Spacer(minLength: 12)
+      Spacer(minLength: 10)
 
       HStack(spacing: 8) {
         if case .item(let row) = entry, let location = library.originalLocationName(for: row) {
@@ -487,43 +500,45 @@ struct HaruTrashView<Record: Entity>: View {
               .font(.system(size: 11.5, weight: .medium))
               .foregroundStyle(.secondary)
               .lineLimit(1)
+              .truncationMode(.tail)
           }
+          .frame(maxWidth: 140, alignment: .leading)
           .padding(.horizontal, 7)
-          .padding(.vertical, 2.5)
+          .padding(.vertical, 2)
           .background(HaruColors.primaryTone(opacity: 0.035), in: Capsule())
           .overlay(Capsule().stroke(HaruColors.primaryTone(opacity: 0.09), lineWidth: 0.75))
         }
 
-        if entry.deletedAt != .distantPast {
+        if hovering || selected {
+          HaruButton("Restore") {
+            requestRestore([entry])
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          .fixedSize(horizontal: true, vertical: false)
+          .layoutPriority(2)
+        } else if entry.deletedAt != .distantPast {
           Text(entry.deletedAt.formatted(date: .omitted, time: .shortened))
-            .font(.system(size: 11.5).monospacedDigit())
+            .font(.system(size: 10.5).monospacedDigit())
             .foregroundStyle(.tertiary)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: 54, alignment: .trailing)
+            .layoutPriority(2)
         }
-
-        HaruButton("Restore") {
-          requestRestore([entry])
-        }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .opacity(hovering || selected ? 1 : 0)
-        .allowsHitTesting(hovering || selected)
       }
-      .fixedSize(horizontal: true, vertical: false)
     }
-    .padding(.horizontal, 24)
-    .padding(.vertical, 8)
-    .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+    .padding(.horizontal, 22)
+    .padding(.vertical, 5)
+    .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
     .background(
-      selected
-        ? library.kind.tint.opacity(0.11)
-        : (hovering ? HaruColors.primaryTone(opacity: 0.028) : Color.clear)
+      RoundedRectangle(cornerRadius: 7, style: .continuous)
+        .fill(
+          selected
+            ? library.kind.tint.opacity(0.10)
+            : (hovering ? HaruColors.primaryTone(opacity: 0.03) : Color.clear)
+        )
+        .padding(.horizontal, 14)
     )
-    .overlay(alignment: .bottom) {
-      Rectangle()
-        .fill(HaruColors.primaryTone(opacity: 0.055))
-        .frame(height: 0.5)
-        .padding(.leading, 24)
-    }
     .contentShape(Rectangle())
     .draggable(dragPayload(for: entry))
     .onTapGesture {

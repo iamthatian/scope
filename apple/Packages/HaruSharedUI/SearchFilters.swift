@@ -23,49 +23,42 @@ struct SearchFilters<Record: Entity>: View {
   }
   var body: some View {
     NavigationStack {
-      Form {
-        Section {
+      TaskViewport {
+        VStack(alignment: .leading, spacing: 14) {
           HaruSearchField(
             text: $draft.criteria.text,
             placeholder: "Contains…",
             variant: .subtle,
             scale: .regular
           )
-          Toggle("Title only", isOn: $draft.criteria.titleOnly)
+          NativePanel("Title only", isOn: $draft.criteria.titleOnly)
           picker(library.kind.primary, $draft.criteria.collection)
           picker(.tag, $draft.criteria.tag)
-          Toggle(
+          NativePanel(
             "Include nested groups and \(library.kind.tagPlural)",
             isOn: Binding(
               get: { draft.criteria.descendants == true }, set: { draft.criteria.descendants = $0 })
           )
-          Toggle("Has attachments", isOn: $draft.criteria.filesOnly)
+          NativePanel("Has attachments", isOn: $draft.criteria.filesOnly)
           if library.kind != .journal {
-            Toggle("Pinned only", isOn: $draft.criteria.starred)
+            NativePanel("Pinned only", isOn: $draft.criteria.starred)
           }
-        } footer: {
+
           Text(
             "Use quotes for an exact phrase, ㅅㅇ for 서울, or a trailing ~ for a typo, like meetign~.")
-        }
-        Section(library.kind == .journal ? "Entry date" : "Last modified") {
+          .font(.caption).foregroundStyle(.secondary)
+          Divider()
+          Text(library.kind == .journal ? "Entry date" : "Last modified").font(.headline)
           date("From", $draft.criteria.start, exclusive: false)
           date("Through", $draft.criteria.end, exclusive: true)
-        }
-        #if TASKS
+          #if TASKS
           TaskCriteria(criteria: $draft.criteria, catalog: library.catalog)
-        #endif
-        Section {
-          #if !TASKS
+          #else
           if draft.record.revision == 0 {
-            Toggle(library.kind == .tasks ? "Save as filter" : "Save as a view", isOn: $saving)
+            NativePanel(library.kind == .tasks ? "Save as filter" : "Save as a view", isOn: $saving)
           }
           if saving || draft.record.revision > 0 {
-            HaruTextField(
-              title: library.kind == .tasks ? "Filter name" : "View name",
-              text: $draft.record.name,
-              placeholder: library.kind == .tasks ? "Filter name" : "View name",
-              variant: .form
-            )
+            PopoverField(text: $draft.record.name, placeholder: "View name", autoFocus: false, submit: {})
             if draft.record.revision > 0 {
               HaruButton(
                 library.kind == .tasks ? "Delete filter" : "Delete saved search",
@@ -92,8 +85,9 @@ struct SearchFilters<Record: Entity>: View {
             HaruFieldMessage(validation: .error(message))
           }
         }
+        .padding(16)
       }
-      .formStyle(.grouped)
+      .environment(\.nativeInspectorControls, true)
       .haruDomainTheme(library.kind)
       .haruPresentationScope()
       .navigationTitle("Filters")

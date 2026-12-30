@@ -21,7 +21,11 @@ impl Cache {
             map.retain(|k, _| {
                 matches!(
                     k.as_str(),
-                    "id" | "habitOwner" | "planned"
+                    "id" | "habitOwner"
+                        | "taskDate"
+                        | "estimate"
+                        | "recurrence"
+                        | "planned"
                         | "start"
                         | "date"
                         | "completed"

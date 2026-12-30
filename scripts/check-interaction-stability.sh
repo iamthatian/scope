@@ -7,7 +7,8 @@ src=${1:-apple}
 {
   echo 'import AppKit'
   sed -n '/^  enum MenuCorridor {/,/^  }/p' apple/Packages/HaruSharedUI/HaruSelectionViews.swift
-  echo 'enum Proposal { case none, insertionGap(String, Int, Int, Int) }'
+  echo 'struct Destination { let containerID: String; let anchorID: UUID }'
+  echo 'enum Proposal { case none, insertionGap(String, Int, Int, Int), taskDestination(Destination) }'
   echo 'struct DragSessionCoordinator { static let shared = Self(); let proposal = Proposal.none }'
   cat tests/ux/InteractionStability.swift
   echo 'extension TableFixture {'

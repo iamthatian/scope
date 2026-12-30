@@ -47,6 +47,7 @@ private struct HaruButtonBody<Label: View>: View {
   @SwiftUI.State private var isHovered = false
   @Environment(\.isEnabled) private var isEnabled
   @Environment(\.haruAccent) private var accent
+  @Environment(\.colorScheme) private var scheme
   @Environment(\.haruPrimaryFill) private var primaryFill
   @Environment(\.colorSchemeContrast) private var contrast
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -108,7 +109,7 @@ private struct HaruButtonBody<Label: View>: View {
   private var horizontalPadding: CGFloat {
     if isIconOnly { return 0 }
     switch scale {
-    case .compact: return 9
+    case .compact: return HaruMetrics.inputHorizontalPadding
     case .regular: return 12
     case .large: return 16
     }
@@ -117,6 +118,7 @@ private struct HaruButtonBody<Label: View>: View {
   private var foregroundColor: Color {
     switch variant {
     case .primary:
+      if contrast != .increased && (scheme == .dark || accent == HaruColors.accent) { return HaruColors.canvasInk }
       return HaruColors.onPrimaryAction
     case .secondary:
       return HaruColors.textPrimary
@@ -134,9 +136,10 @@ private struct HaruButtonBody<Label: View>: View {
   private var backgroundColor: Color {
     switch variant {
     case .primary:
-      if isPressed { return primaryFill.opacity(0.84) }
-      if isHovered { return primaryFill.opacity(0.92) }
-      return primaryFill
+      let fill = contrast == .increased ? primaryFill : accent
+      if isPressed { return fill.opacity(0.84) }
+      if isHovered { return fill.opacity(0.92) }
+      return fill
     case .secondary:
       if isPressed { return HaruColors.surfacePressed }
       if isHovered { return HaruColors.surfaceHover }
@@ -258,14 +261,13 @@ struct HaruToggleButton: View {
         Text(title)
       }
     }
-    .haruTooltip(title)
     .buttonStyle(.haru(.toggle(isOn: isOn), scale: scale))
     .accessibilityAddTraits(isOn ? .isSelected : [])
     .accessibilityValue(isOn ? "On" : "Off")
   }
 }
 
-/// A titled button shares one localized title between its label and hover help.
+/// A visible text label needs no duplicate hover help.
 /// Use row, navigation, and sidebar for full-width interactive rows.
 struct HaruButton: View {
   private let title: String
@@ -298,7 +300,6 @@ struct HaruButton: View {
         Text(title)
       }
     }
-    .haruTooltip(title)
   }
 }
 
@@ -336,7 +337,7 @@ private struct HaruNavigationButton: View {
   @Environment(\.haruAccent) private var accent
 
   var body: some View {
-    HaruButton.row(tooltip: title, action: action) {
+    Button(action: action) {
       HStack(spacing: HaruMetrics.iconTextSpacing + 2) {
         Image(systemName: icon)
           .font(.system(size: HaruMetrics.iconSize))
@@ -347,7 +348,11 @@ private struct HaruNavigationButton: View {
           .font(.system(size: HaruMetrics.smallIconSize))
           .foregroundStyle(HaruColors.textSecondary).accessibilityHidden(true)
       }
+      .frame(minHeight: HaruMetrics.Settings.rowHeight)
+      .contentShape(Rectangle())
     }
+    .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
+    .padding(.horizontal, -HaruMetrics.inputHorizontalPadding)
   }
 }
 

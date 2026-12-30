@@ -10,6 +10,8 @@ struct HaruSelectionOption<ID: Hashable>: Identifiable {
   var taskPriorityGlyph: TaskPriorityGlyph? = nil
   var color: Color? = nil
   var section: String? = nil
+  /// Optional parent identity for browse-mode hierarchical menus.
+  var parentID: ID? = nil
   var keywords: [String] = []
   var isEnabled: Bool = true
   var disabledReason: String? = nil
@@ -22,6 +24,7 @@ struct HaruSelectionOption<ID: Hashable>: Identifiable {
     taskPriorityGlyph: TaskPriorityGlyph? = nil,
     color: Color? = nil,
     section: String? = nil,
+    parentID: ID? = nil,
     keywords: [String] = [],
     isEnabled: Bool = true,
     disabledReason: String? = nil
@@ -33,6 +36,7 @@ struct HaruSelectionOption<ID: Hashable>: Identifiable {
     self.taskPriorityGlyph = taskPriorityGlyph
     self.color = color
     self.section = section
+    self.parentID = parentID
     self.keywords = keywords
     self.isEnabled = isEnabled
     self.disabledReason = disabledReason

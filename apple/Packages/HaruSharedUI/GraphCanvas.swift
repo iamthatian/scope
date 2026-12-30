@@ -1,20 +1,82 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+private typealias GraphImage = NSImage
+#else
+import UIKit
+private typealias GraphImage = UIImage
+#endif
 
-// Resolved text uses the canvas environment. Reuse it during pan and drag, and
-// discard the cache when typography, appearance, or the projection changes.
-private final class GraphTextCache {
-  var titles: [String: GraphicsContext.ResolvedText] = [:]
-  var icons: [String: GraphicsContext.ResolvedText] = [:]
-  var scheme: ColorScheme?
-  var version = -1
+/// Share Core Graphics drawing between the UIKit surface and AppKit fallback.
+/// The accelerated Mac renderer still owns its display link.
+struct GraphPaint {
+  let context: CGContext
+  func fill(_ path: Path, _ color: Color) {
+    context.setFillColor(ChartColor(color).cgColor)
+    context.addPath(path.cgPath)
+    context.fillPath()
+  }
+  func stroke(_ path: Path, _ color: Color, width: CGFloat, dash: [CGFloat] = []) {
+    context.setStrokeColor(ChartColor(color).cgColor)
+    context.setLineWidth(width)
+    context.setLineCap(.round)
+    context.setLineJoin(.round)
+    context.setLineDash(phase: 0, lengths: dash)
+    context.addPath(path.cgPath)
+    context.strokePath()
+  }
+}
 
-  func prepare(_ appearance: ColorScheme, _ revision: Int) {
-    if scheme != appearance || version != revision {
+@MainActor private final class GraphTextCache {
+  private var titles: [String: NSAttributedString] = [:]
+  private var icons: [String: GraphImage] = [:]
+  private var scheme: ColorScheme?
+  private var tint: Color?
+  private var version = -1
+
+  func prepare(_ appearance: ColorScheme, _ revision: Int, _ color: Color) {
+    if scheme != appearance || version != revision || tint != color {
       scheme = appearance
       version = revision
+      tint = color
       titles.removeAll(keepingCapacity: true)
       icons.removeAll(keepingCapacity: true)
     }
+  }
+
+  func title(_ node: GraphSnapshot.Node) -> NSAttributedString {
+    if let title = titles[node.key] { return title }
+    let style = NSMutableParagraphStyle()
+    style.lineBreakMode = .byTruncatingTail
+    let done = node.state == "completed"
+    let title = NSAttributedString(string: node.title, attributes: [
+      .paragraphStyle: style, .font: ChartFont.systemFont(ofSize: 13, weight: .medium),
+      .foregroundColor: ChartColor(done ? Color.secondary : Color.primary),
+      .strikethroughStyle: done ? NSUnderlineStyle.single.rawValue : 0
+    ])
+    titles[node.key] = title
+    return title
+  }
+
+  func icon(_ symbol: String, key: String, color: Color, size: CGFloat, center: CGPoint) {
+    if icons[key] == nil {
+      #if os(macOS)
+      let config = NSImage.SymbolConfiguration(pointSize: size, weight: .regular)
+        .applying(.init(paletteColors: [NSColor(color)]))
+      icons[key] = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+      #else
+      icons[key] = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: size))?
+        .withTintColor(UIColor(color), renderingMode: .alwaysOriginal)
+      #endif
+    }
+    guard let icon = icons[key] else { return }
+    let rect = CGRect(x: center.x - icon.size.width / 2, y: center.y - icon.size.height / 2,
+                      width: icon.size.width, height: icon.size.height)
+    #if os(macOS)
+    icon.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    #else
+    icon.draw(in: rect)
+    #endif
   }
 }
 
@@ -25,11 +87,10 @@ struct GraphCanvas: View {
   let action: (GraphAction) -> Void
   @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
   @Environment(\.colorScheme) private var scheme
-  @GraphState private var pinch: CGFloat?
   @GraphState private var cache = GraphTextCache()
 
   var body: some View {
-    Canvas { context, size in
+    NativeDrawing { context, size, _ in
       #if os(macOS)
         if scene.surface?.accelerated == true { return }
       #endif
@@ -37,7 +98,7 @@ struct GraphCanvas: View {
         let started = CACurrentMediaTime()
         defer { GraphAppProfile.shared.drawn(started) }
       #endif
-      GraphTrace.measure("Render") { draw(&context, size) }
+      GraphTrace.measure("Render") { draw(context, size) }
     }
     .contentShape(Rectangle())
     #if os(macOS)
@@ -46,28 +107,7 @@ struct GraphCanvas: View {
         .accessibilityHidden(true)
       }
     #else
-      .gesture(
-        DragGesture(minimumDistance: 0).onChanged { v in
-          guard pinch == nil else { return }
-          if !scene.dragging { scene.begin(v.startLocation) }
-          scene.drag(v.location)
-        }.onEnded { scene.finish($0.location, action: action) }
-      )
-      .simultaneousGesture(
-        MagnifyGesture().onChanged { v in
-          if pinch == nil {
-            if scene.dragging { scene.cancel() }
-            pinch = scene.camera.scale
-          }
-          scene.camera.zoom((pinch ?? 1) * v.magnification, at: v.startLocation)
-          scene.redraw()
-        }.onEnded { _ in pinch = nil }
-      )
-      .simultaneousGesture(
-        SpatialTapGesture(count: 2).onEnded {
-          if let key = scene.hit($0.location) { action(.open(key)) }
-        }
-      )
+      .overlay { GraphTouch(scene: scene, action: action).accessibilityHidden(true) }
       .contextMenu {
         if let k = scene.selection.first {
           Button("Task actions") { action(.menu(k, scene.midpoint)) }
@@ -109,7 +149,8 @@ struct GraphCanvas: View {
     return ([node.state] + links).joined(separator: ", ")
   }
 
-  private func draw(_ ctx: inout GraphicsContext, _ size: CGSize) {
+  private func draw(_ context: CGContext, _ size: CGSize) {
+    let ctx = GraphPaint(context: context)
     let camera = scene.camera
     let s = camera.scale
     let g = scene.layout
@@ -117,8 +158,8 @@ struct GraphCanvas: View {
       origin: camera.world(.zero), size: CGSize(width: size.width / s, height: size.height / s)
     )
     .insetBy(dx: -90 / s, dy: -48 / s)
-    ctx.translateBy(x: camera.offset.x, y: camera.offset.y)
-    ctx.scaleBy(x: s, y: s)
+    context.translateBy(x: camera.offset.x, y: camera.offset.y)
+    context.scaleBy(x: s, y: s)
     var normal = Path()
     var subtle = Path()
     var active = Path()
@@ -159,20 +200,16 @@ struct GraphCanvas: View {
       }
     }
     let fade: Double = scene.overview ? 0.55 : 1
-    ctx.stroke(subtle, with: .color(HaruColors.secondaryTone(opacity: 0.36 * fade)), lineWidth: 1 / s)
-    ctx.stroke(
-      normal, with: .color(HaruColors.secondaryTone(opacity: 0.68 * fade)),
-      style: StrokeStyle(lineWidth: 1.35 / s, lineCap: .round, lineJoin: .round))
-    ctx.stroke(
-      active, with: .color(tint.opacity(0.85)),
-      style: StrokeStyle(lineWidth: 1.9 / s, lineCap: .round, lineJoin: .round))
+    ctx.stroke(subtle, HaruColors.secondaryTone(opacity: 0.36 * fade), width: 1 / s)
+    ctx.stroke(normal, HaruColors.secondaryTone(opacity: 0.68 * fade), width: 1.35 / s)
+    ctx.stroke(active, tint.opacity(0.85), width: 1.9 / s)
     if let (p, q) = scene.cable {
       var path = Path()
       path.move(to: p)
       path.addCurve(
         to: q, control1: CGPoint(x: (p.x + q.x) / 2, y: p.y),
         control2: CGPoint(x: (p.x + q.x) / 2, y: q.y))
-      ctx.stroke(path, with: .color(tint), lineWidth: 2 / s)
+      ctx.stroke(path, tint, width: 2 / s)
     }
     let fill = HaruColors.graphSurface
     var labels: [String] = []
@@ -182,7 +219,7 @@ struct GraphCanvas: View {
     var blocked = Path()
     var highlighted = Path()
     let font: CGFloat = 13
-    cache.prepare(scheme, scene.revision)
+    cache.prepare(scheme, scene.revision, tint)
     for key in g.keys {
       guard let r = g.boxes[key], visible.intersects(r), let n = g.nodes[key] else { continue }
       let chosen = scene.selection.contains(key)
@@ -209,33 +246,19 @@ struct GraphCanvas: View {
         continue
       }
       let border = Path(roundedRect: r, cornerRadius: 7)
-      ctx.fill(border, with: .color(fill))
-      if chosen || match { ctx.fill(border, with: .color(tint.opacity(0.09))) }
+      ctx.fill(border, fill)
+      if chosen || match { ctx.fill(border, tint.opacity(0.09)) }
       ctx.stroke(
-        border, with: .color(chosen || match ? tint : HaruColors.secondaryTone(opacity: hot ? 0.65 : 0.28)),
-        lineWidth: (chosen ? 1.8 : 1) / s)
+        border, chosen || match ? tint : HaruColors.secondaryTone(opacity: hot ? 0.65 : 0.28),
+        width: (chosen ? 1.8 : 1) / s)
       let symbol = appearance.symbol
       let iconKey = (chosen || match ? "selected." : n.state + ".") + symbol
-      if cache.icons[iconKey] == nil {
-        cache.icons[iconKey] = ctx.resolve(
-          Text(Image(systemName: symbol)).font(.system(size: font)).foregroundColor(color))
-      }
-      ctx.draw(cache.icons[iconKey]!, at: CGPoint(x: r.minX + 19, y: r.midY))
-      if cache.titles[key] == nil {
-        cache.titles[key] = ctx.resolve(
-          Text(n.title).font(.system(size: font, weight: .medium))
-            .strikethrough(n.state == "completed").foregroundColor(
-              n.state == "completed" ? .secondary : .primary))
-      }
-      ctx.draw(
-        cache.titles[key]!,
-        in: CGRect(
-          x: r.minX + 36, y: r.midY - font * 0.64, width: r.width - 46, height: font * 1.28))
+      cache.icon(symbol, key: iconKey, color: color, size: font, center: CGPoint(x: r.minX + 19, y: r.midY))
+      let title = cache.title(n)
+      let h = ceil(title.size().height)
+      title.draw(in: CGRect(x: r.minX + 36, y: r.midY - h / 2, width: max(0, r.width - 46), height: h))
       if g.hiddenPrerequisites.contains(key) {
-        ctx.draw(
-          Text(Image(systemName: "checkmark.circle.fill")).font(.system(size: 11))
-            .foregroundColor(.secondary),
-          at: CGPoint(x: r.minX, y: r.minY))
+        cache.icon("checkmark.circle.fill", key: "prerequisite", color: .secondary, size: 11, center: r.origin)
       }
       #if TASKS
         #if os(macOS)
@@ -247,36 +270,37 @@ struct GraphCanvas: View {
           for x in [r.minX, r.maxX] {
             ctx.fill(
               Path(ellipseIn: CGRect(x: x - 4 / s, y: r.midY - 4 / s, width: 8 / s, height: 8 / s)),
-              with: .color(tint))
+              tint)
           }
         }
       #endif
     }
     if scene.overview {
-      ctx.fill(dots, with: .color(.secondary))
-      ctx.fill(activeDots, with: .color(HaruColors.statusActive))
-      ctx.stroke(completed, with: .color(HaruColors.statusDone), lineWidth: 1 / s)
-      ctx.fill(blocked, with: .color(HaruColors.statusBlocked))
-      ctx.fill(highlighted, with: .color(tint))
+      ctx.fill(dots, .secondary)
+      ctx.fill(activeDots, HaruColors.statusActive)
+      ctx.stroke(completed, HaruColors.statusDone, width: 1 / s)
+      ctx.fill(blocked, HaruColors.statusBlocked)
+      ctx.fill(highlighted, tint)
     }
     for key in labels {
       let r = g.boxes[key]!
-      let text = ctx.resolve(
-        Text(String(g.nodes[key]!.title.prefix(32))).font(.system(size: 12 / s, weight: .medium)))
-      let size = text.measure(in: CGSize(width: 260 / s, height: 18 / s))
+      let text = NSAttributedString(string: String(g.nodes[key]!.title.prefix(32)),
+        attributes: [.font: ChartFont.systemFont(ofSize: 12 / s, weight: .medium),
+                     .foregroundColor: ChartColor(Color.primary)])
+      let size = CGSize(width: min(260 / s, ceil(text.size().width)), height: ceil(text.size().height))
       let box = CGRect(
         x: r.midX - size.width / 2, y: r.maxY + 6 / s, width: size.width, height: size.height)
       ctx.fill(
         Path(roundedRect: box.insetBy(dx: -4 / s, dy: -2 / s), cornerRadius: 4 / s),
-        with: .color(fill))
-      ctx.draw(text, in: box)
+        fill)
+      text.draw(in: box)
     }
     if let r = scene.marquee {
       let region = Path(
         CGRect(
           origin: camera.world(r.origin), size: CGSize(width: r.width / s, height: r.height / s)))
-      ctx.fill(region, with: .color(tint.opacity(0.09)))
-      ctx.stroke(region, with: .color(tint), lineWidth: 1 / s)
+      ctx.fill(region, tint.opacity(0.09))
+      ctx.stroke(region, tint, width: 1 / s)
     }
   }
 
@@ -284,11 +308,12 @@ struct GraphCanvas: View {
     let r = scene.layout.bounds
     let scale = min(144 / max(1, r.width), 92 / max(1, r.height))
     let origin = CGPoint(x: 76 - r.midX * scale, y: 50 - r.midY * scale)
-    return Canvas { c, _ in
-      c.translateBy(x: origin.x, y: origin.y)
-      c.scaleBy(x: scale, y: scale)
+    return NativeDrawing { context, _, _ in
+      let c = GraphPaint(context: context)
+      context.translateBy(x: origin.x, y: origin.y)
+      context.scaleBy(x: scale, y: scale)
       for (key, box) in scene.layout.boxes {
-        c.fill(Path(box), with: .color(scene.selection.contains(key) ? tint : .secondary))
+        c.fill(Path(box), scene.selection.contains(key) ? tint : .secondary)
       }
       let camera = scene.camera
       c.stroke(
@@ -297,18 +322,17 @@ struct GraphCanvas: View {
             origin: camera.world(.zero),
             size: CGSize(
               width: scene.size.width / camera.scale,
-              height: scene.size.height / camera.scale))), with: .color(tint),
-        lineWidth: 1.5 / scale)
+              height: scene.size.height / camera.scale))), tint,
+        width: 1.5 / scale)
     }
     .frame(width: 152, height: 100).background(.regularMaterial, in: .rect(cornerRadius: 8))
     .clipped()
-    .contentShape(Rectangle()).gesture(
-      DragGesture(minimumDistance: 0).onChanged {
-        scene.camera.center(
-          CGPoint(x: ($0.location.x - origin.x) / scale, y: ($0.location.y - origin.y) / scale),
+    .overlay {
+      GraphMapInput { point in
+        scene.camera.center(CGPoint(x: (point.x - origin.x) / scale, y: (point.y - origin.y) / scale),
           at: scene.midpoint)
         scene.redraw()
       }
-    ).accessibilityLabel("Graph overview")
+    }.accessibilityLabel("Graph overview")
   }
 }

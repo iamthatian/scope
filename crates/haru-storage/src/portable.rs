@@ -76,7 +76,7 @@ pub fn capture(
             {
                 return Err(haru_model::Error::Conflict("Destination changed"));
             }
-            if rich_input || current["richVersion"] == 1 {
+            if rich_input || current["richVersion"] == 2 {
                 use haru_model::rich::Fragment;
                 let mut prior = Fragment::from_row(&current)?;
                 let mut added = Fragment::from_row(&json!({"body":text}))?;
@@ -262,7 +262,7 @@ fn rich_capture_and_append() {
             .unwrap();
         let row = &rows[0];
         assert_eq!(row["body"], "Hello 🌱");
-        assert_eq!(row["richVersion"], 1);
+        assert_eq!(row["richVersion"], 2);
         let more = json!([{"id":"two","title":"","body":"=={blue}OK==","richInput":true}]);
         db.capture(&json!({"now":2,"id":"one","revision":row["revision"],"data":more.to_string(),"prepend":true})).unwrap();
         let result = db.get("one").unwrap();

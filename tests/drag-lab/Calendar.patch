@@ -1,0 +1,373 @@
+--- CalendarPanel.swift
++++ CalendarPanel.swift
+@@ -67,12 +67,12 @@
+     @CalendarPanelState private var initialized = false
+     @CalendarPanelState private var showingDatePicker = false
+     @CalendarPanelState private var showingFilterPopover = false
+-    @CalendarPanelState private var unscheduledExpanded = false
++    @CalendarPanelState private var unscheduledExpanded = true
+     @CalendarPanelState private var resizingEventID: String?
+     @CalendarPanelState private var targetedDay: Date?
+     @CalendarPanelState private var scheduling: (day: Date, rows: [Todo])?
+     @CalendarPanelState private var unscheduledDropTargeted = false
+-    @CalendarPanelState private var timelineMode = false
++    @CalendarPanelState private var timelineMode = LabMode.hourly
+     @CalendarPanelState private var liveResizeMinutes: [String: Int] = [:]
+     private var dragCoordinator: DragSessionCoordinator { .shared }
+     private var dragScope: DropPresentationID {
+@@ -129,6 +129,7 @@
+       let base = w.visible.filter { row in
+         row.scheduledStart == nil && row.completed == nil && row.canceled == nil && !row.trashed
+       }
++      guard LabMode.native else { return base }
+       let hovering = unscheduledDropTargeted
+         ? timedTaskIDs.compactMap { w.item($0) }.filter { $0.scheduledStart != nil } : []
+       let pinned = trayOrder.compactMap { id in base.first { $0.id == id } }
+@@ -495,6 +496,7 @@
+       // @Published emits before assignment. Revision fires after both the
+       // scoped proposal and its payload have settled, including cancellation.
+       .onReceive(dragCoordinator.$stateRevision) { _ in
++        guard LabMode.native else { return }
+         // Other panes still need the payload for hover and release. Only
+         // the source pane should collapse rows before a destination is hit.
+         liftedIDs = dragCoordinator.suppressedSourceTaskIDs(in: dragScope)
+@@ -505,12 +507,21 @@
+         if case .timeBlockPreview = next { timePreview = next }
+         else { timePreview = .none }
+       }
++      .onReceive(dragCoordinator.$proposal) { _ in
++        guard !LabMode.native else { return }
++        let proposal = dragCoordinator.proposal(for: dragScope)
++        if case .timeBlockPreview = proposal { timePreview = proposal }
++        else if timePreview != .none { timePreview = .none }
++      }
++      .onReceive(dragCoordinator.$activeTaskIDs) { ids in
++        if !LabMode.native && calendar.span == .day && timelineMode && timedTaskIDs != ids { timedTaskIDs = ids }
++      }
+       .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
+         calendar.refresh()
+       }
+       .onAppear {
+         if !calendar.connected { try? calendar.connectAuthorized() }
+-        if !initialized && !calendar.connected { calendar.span = .day }
++        
+         initialized = true
+       }
+       .onChange(of: w.items) { if calendar.connected { calendar.reviewLinks() } }
+@@ -535,8 +546,16 @@
+               .padding(.horizontal, 4)
+               .padding(.vertical, 2)
+           } else {
+-            VStack(alignment: .leading, spacing: 0) {
++            VStack(alignment: .leading, spacing: LabMode.native ? 0 : 3) {
++              if unscheduledDropTargeted && !LabMode.native {
++                DropInsertionGapView(
++                  indentLevel: 0,
++                  leadingBase: 0,
++                  height: dragCoordinator.draggedItemHeight ?? 28
++                )
++              }
+               ForEach(tasks.prefix(16)) { row in
++                let suppressed = !LabMode.native && dragCoordinator.isSourceSuppressed(row.id, in: dragScope)
+                 SourceSizedDragSource(
+                   payload: { row.referenceText },
+                   onBegin: { size in
+@@ -555,13 +574,25 @@
+                   .contentShape(Rectangle())
+                 }
+                 .calendarLanding(unscheduledDropTargeted && timedTaskIDs.contains(row.id), id: row.id, moving: liftedIDs.contains(row.id), spacing: 3)
++                .frame(height: suppressed ? 0 : nil)
++                .clipped()
++                .opacity(suppressed ? 0 : 1)
+               }
+             }
+             .coordinateSpace(name: "calendarRows")
++            .animation(reduceMotion || LabMode.native ? nil : DragDropTuning.displacementSpring, value: unscheduledDropTargeted)
+           }
+         }
+       }
+       .padding(6)
++      .background(
++        unscheduledDropTargeted && !LabMode.native ? Kind.tasks.tint.opacity(0.1) : Color.clear,
++        in: .rect(cornerRadius: 8)
++      )
++      .overlay(
++        RoundedRectangle(cornerRadius: 8)
++          .stroke(unscheduledDropTargeted && !LabMode.native ? Kind.tasks.tint.opacity(0.5) : Color.clear, lineWidth: 1.2)
++      )
+       // Keep the tray reachable at the original pointer position as the
+       // last agenda row collapses. The scroll viewport still clips hits.
+       .calendarStringDrop(bottomInset: 44) { values, _ in
+@@ -570,6 +601,7 @@
+         guard !scheduled.isEmpty else { return false }
+         var spec = TaskMoveSpec()
+         spec.schedule = .clear
++        guard LabMode.native else { return w.commitTaskDrop(scheduled, spec: spec, actionLabel: "schedule") }
+         let ids = scheduled.map(\.id)
+         let ok = w.commitTaskDrop(scheduled, spec: spec, actionLabel: "schedule") { success in
+           if success { trayOrder = ids + trayOrder.filter { !ids.contains($0) } }
+@@ -649,7 +681,7 @@
+         CalendarButtons(columns: 1, height: touchSize, gap: 0, items: [item])
+           .frame(maxWidth: .infinity, minHeight: touchSize, maxHeight: touchSize)
+           .haruTooltip(title)
+-          .background { if isTargeted { Landing() } }
++          .background { if LabMode.native && isTargeted { Landing() } }
+           .calendarStringDrop { values, _ in
+             scheduleDroppedTasks(values, on: day)
+           } isTargeted: { targeted in
+@@ -672,10 +704,12 @@
+ 
+     private func planned(_ day: Date, targeted: Bool? = nil) -> [Todo] {
+       var rows = index.tasks[day] ?? []
+-      // Keep the vacated slot closed until the new index takes over.
+-      rows.removeAll { row in
+-        returning.contains { $0.id == row.id } ||
+-          (scheduling?.day != day && scheduling?.rows.contains { $0.id == row.id } == true)
++      if LabMode.native {
++        // Keep the vacated slot closed until the new index takes over.
++        rows.removeAll { row in
++          returning.contains { $0.id == row.id } ||
++            (scheduling?.day != day && scheduling?.rows.contains { $0.id == row.id } == true)
++        }
+       }
+       let additions: [Todo]
+       if let scheduling, scheduling.day == day {
+@@ -684,9 +718,13 @@
+         additions = dragCoordinator.activeTaskIDs.compactMap { w.item($0) }
+       } else { return rows }
+       let existing = Set(rows.map(\.id))
+-      // Match CalendarDayIndex while the schedule write is pending.
+-      let wanted = existing.union(additions.map(\.id))
+-      return tasks.filter { wanted.contains($0.id) }
++      if LabMode.native {
++        // Use the same order as CalendarDayIndex, including during the write.
++        let wanted = existing.union(additions.map(\.id))
++        return tasks.filter { wanted.contains($0.id) }
++      }
++      rows.append(contentsOf: additions.filter { !existing.contains($0.id) })
++      return rows
+     }
+ 
+     private func eventColor(_ event: AppleCalendar.Appointment) -> Color {
+@@ -779,7 +817,7 @@
+               let isToday = cal.isDateInToday(day)
+               let events = dayEvents(on: day)
+               let tasks = planned(day, targeted: isTargeted).filter { $0.taskDate?.kind != .dayRange }
+-              LazyVStack(alignment: .leading, spacing: 0) {
++              LazyVStack(alignment: .leading, spacing: LabMode.native ? 0 : 5) {
+                 HStack(spacing: 4) {
+                   VStack(alignment: .leading, spacing: 1) {
+                     Text(day, format: .dateTime.weekday(.abbreviated))
+@@ -794,8 +832,8 @@
+                     title: "", symbol: "plus", action: { w.openCalendarComposer(date: day) })
+                   .haruTooltip(String(localized: "Add task on \(day.formatted(date: .abbreviated, time: .omitted))"))
+                 }
+-                .padding(.bottom, 5)
+-                Divider().opacity(0.4).padding(.bottom, 5)
++                .padding(.bottom, LabMode.native ? 5 : 0)
++                Divider().opacity(0.4).padding(.bottom, LabMode.native ? 5 : 0)
+                 ForEach(events) { event in
+                   let accent = eventColor(event)
+                   SourceSizedDragSource(
+@@ -837,9 +875,10 @@
+                     .background(accent.opacity(0.1), in: .rect(cornerRadius: 5))
+                     .contentShape(Rectangle())
+                   }
+-                  .padding(.bottom, 5)
++                  .padding(.bottom, LabMode.native ? 5 : 0)
+                 }
+                 ForEach(tasks) { task in
++                  let suppressed = !LabMode.native && dragCoordinator.isSourceSuppressed(task.id, in: dragScope)
+                   SourceSizedDragSource(
+                     payload: { task.referenceText },
+                     onBegin: { size in
+@@ -860,11 +899,21 @@
+                   }
+                   .haruContextMenu { Button("Due date") { w.present(.schedule, [task]) } }
+                   .calendarLanding(isTargeted && dragCoordinator.activeTaskIDs.contains(task.id), id: task.id, moving: liftedIDs.contains(task.id), spacing: 5)
+-                }
+-
++                  .frame(height: suppressed ? 0 : nil)
++                  .clipped()
++                  .opacity(suppressed ? 0 : 1)
++                }
++                if isTargeted && !LabMode.native {
++                  DropInsertionGapView(
++                    indentLevel: 0,
++                    leadingBase: 0,
++                    height: min(32, dragCoordinator.draggedItemHeight ?? 24)
++                  )
++                }
+                 Spacer(minLength: 16)
+               }
+               .coordinateSpace(name: "calendarRows")
++              .animation(reduceMotion || LabMode.native ? nil : DragDropTuning.displacementSpring, value: isTargeted)
+               .padding(7)
+               .frame(maxWidth: .infinity, minHeight: 280, alignment: .topLeading)
+               .background(
+@@ -910,11 +959,11 @@
+           let tasks = planned(day)
+           let totalCount = events.count + tasks.count
+           let overflowCount = max(0, totalCount - 3)
+-          VStack(alignment: .leading, spacing: 0) {
++          VStack(alignment: .leading, spacing: LabMode.native ? 0 : 3) {
+             Text(day, format: .dateTime.day())
+               .font(.system(size: 11.5, weight: isToday || isSelected ? .bold : .medium).monospacedDigit())
+               .foregroundStyle(isToday ? Kind.tasks.tint : .primary)
+-              .padding(.bottom, 3)
++              .padding(.bottom, LabMode.native ? 3 : 0)
+             ForEach(events.prefix(2)) { event in
+               let accent = eventColor(event)
+               SourceSizedDragSource(
+@@ -941,7 +990,7 @@
+                   .frame(maxWidth: .infinity, alignment: .leading)
+                   .background(accent.opacity(0.13), in: .rect(cornerRadius: 3.5))
+               }
+-              .padding(.bottom, 3)
++              .padding(.bottom, LabMode.native ? 3 : 0)
+             }
+             ForEach(tasks.prefix(max(0, 3 - min(2, events.count)))) { task in
+               SourceSizedDragSource(
+@@ -1125,13 +1174,19 @@
+         }
+ 
+         // Planned / untimed tasks section (targeted drop zone for date scheduling — keeps deadline separate)
+-        LazyVStack(alignment: .leading, spacing: 0) {
++        LazyVStack(alignment: .leading, spacing: LabMode.native ? 0 : 4) {
+           ForEach(tasks) { task in
+             dayTaskRow(task, on: day, selectedID: selectedID)
+               .calendarLanding(isTargeted && dragCoordinator.activeTaskIDs.contains(task.id), id: task.id, moving: liftedIDs.contains(task.id), spacing: 4)
+           }
+ 
+-          if tasks.isEmpty && events.isEmpty && habits.isEmpty {
++          if isTargeted && !LabMode.native {
++            DropInsertionGapView(
++              indentLevel: 0,
++              leadingBase: 0,
++              height: dragCoordinator.draggedItemHeight ?? 30
++            )
++          } else if tasks.isEmpty && events.isEmpty && habits.isEmpty {
+             Text("No events or scheduled tasks")
+               .font(.system(size: 11.5))
+               .foregroundStyle(.tertiary)
+@@ -1140,6 +1195,7 @@
+           }
+         }
+         .coordinateSpace(name: "calendarRows")
++        .animation(reduceMotion || LabMode.native ? nil : DragDropTuning.displacementSpring, value: isTargeted)
+         .frame(maxWidth: .infinity, alignment: .leading)
+         .contentShape(Rectangle())
+         .calendarStringDrop { values, _ in
+@@ -1223,7 +1279,7 @@
+       let dragged = timedTaskIDs.compactMap { w.item($0) }
+       // Position the existing rows from the proposal. Keep the model untouched until release.
+       let snapStart: Date? = {
+-        guard case .timeBlockPreview(let target, let start, _, _) = timePreview,
++        guard LabMode.native, case .timeBlockPreview(let target, let start, _, _) = timePreview,
+           cal.isDate(target, inSameDayAs: day) else { return nil }
+         return start
+       }()
+@@ -1239,10 +1295,10 @@
+ 
+       func updatePreview(_ loc: CGPoint) {
+         // The first drag update may arrive before the source publishes a new layout.
+-        let minutes = dragCoordinator.activeEventDurationMinutes ?? previewMinutes
++        let minutes = LabMode.native ? (dragCoordinator.activeEventDurationMinutes ?? previewMinutes) : previewMinutes
+         let start = dateForY(loc.y)
+         let end = start.addingTimeInterval(TimeInterval(minutes * 60))
+-        DragCard.shared.inHours = true
++        if LabMode.native { DragCard.shared.inHours = true }
+         let movingID = dragCoordinator.activeEventPayload
+         let conflict = tasks.contains { row in
+           guard !timedTaskIDs.contains(row.id), let date = row.taskDate, date.kind == .timeRange else { return false }
+@@ -1270,16 +1326,19 @@
+                 .background(accent.opacity(0.14), in: .rect(cornerRadius: 5))
+             }
+             let due = tasks.filter { $0.taskDate?.timed != true }
+-            if !due.isEmpty {
++            if LabMode.native && !due.isEmpty {
+               DueRows(tasks: due) { task in
+                 AnyView(dayTaskRow(task, on: day, selectedID: selectedID, dueOnly: true))
+               }
++            } else {
++              ForEach(due) { task in dayTaskRow(task, on: day, selectedID: selectedID) }
+             }
+           }
+           .padding(.bottom, 4)
+         }
+ 
+-        HourColumns(history: hourColumns) {
++        let layout = LabMode.native ? AnyLayout(HourColumns(history: hourColumns)) : AnyLayout(ZStackLayout(alignment: .topLeading))
++        layout {
+           ScheduleDrawing.hours(startHour..<endHour, pitch: hourHeight)
+             .frame(maxWidth: .infinity).frame(height: gridHeight).allowsHitTesting(false)
+ 
+@@ -1312,7 +1371,7 @@
+                 }
+                 .background { if projectedDate != nil { Landing() } }
+                 .hourPosition(top, height, key: 0, id: "task:" + task.id.uuidString,
+-                  hidden: liftedIDs.contains(task.id) && snapStart == nil)
++                  hidden: liftedIDs.contains(task.id) && snapStart == nil && LabMode.native)
+             }
+           }
+           ForEach(timedEvents) { event in
+@@ -1405,6 +1464,26 @@
+             }
+           }
+ 
++          // Provisional time block preview while hovering a dragged task/event
++          if !LabMode.native, case .timeBlockPreview(let previewDay, let start, let durationMinutes, let hasConflict) =
++            timePreview,
++            cal.isDate(previewDay, inSameDayAs: day)
++          {
++            let fallback = TaskDate(start, end: start.addingTimeInterval(Double(durationMinutes) * 60), timed: true)
++            let dates = dragged.isEmpty ? [fallback] : TaskDate.hourlyDrops(dragged, at: start)
++            let tint: Color = hasConflict ? HaruColors.statusWaiting : Kind.tasks.tint
++            ForEach(dates.indices, id: \.self) { i in
++              let date = dates[i]
++              if date.start < dayEnd {
++                let height = taskHeight(date.start, date.due)
++                ScheduleDrawing.event(dragged.isEmpty ? date.label : dragged[i].name,
++                  detail: dragged.isEmpty ? "" : date.label, tint: tint, preview: true)
++                  .frame(maxWidth: .infinity).frame(height: height)
++                  .hourPosition(yForDate(date.start), height, key: movingEvent != nil ? 1 : movingHabit != nil ? 2 : 0)
++                  .allowsHitTesting(false)
++              }
++            }
++          }
+         }
+         .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: snapStart)
+         .frame(height: gridHeight)
+@@ -1445,9 +1524,11 @@
+                   ok = w.change(dropped, "schedule", .taskDates(changes), fromDrop: true)
+                 }
+               }
+-              dragCoordinator.clearProposalIfMatching(from: dragScope) { _ in true }
+-              timePreview = .none
+-              timedTaskIDs = []
++              if LabMode.native {
++                dragCoordinator.clearProposalIfMatching(from: dragScope) { _ in true }
++                timePreview = .none
++                timedTaskIDs = []
++              }
+               if !local { dragCoordinator.endDrag(committed: ok) }
+               return ok
+             }
+@@ -1459,6 +1540,7 @@
+     private func dayTaskRow(_ task: Todo, on day: Date, selectedID: UUID?, dueOnly: Bool = false) -> some View {
+       let isCurrentTask = task.id == selectedID
+       let isDueOnDay = task.date.map { Calendar.current.isDate($0, inSameDayAs: day) } == true
++      let suppressed = !LabMode.native && dragCoordinator.isSourceSuppressed(task.id, in: dragScope)
+ 
+       return CalendarLine(style: .agenda, name: task.name, current: isCurrentTask, due: isDueOnDay,
+         status: ScheduleStatus(w: w, task: task).choice,
+@@ -1494,6 +1576,9 @@
+         }
+       )
+       .calendarDateAction(task, in: w)
++      .frame(height: suppressed ? 0 : nil)
++      .clipped()
++      .opacity(suppressed ? 0 : 1)
+     }
+   }
+ 

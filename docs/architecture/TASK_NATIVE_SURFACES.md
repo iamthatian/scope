@@ -9,7 +9,7 @@
 - [PriorityMatrix](../../apple/Apps/Tasks/PriorityMatrix.swift) uses a flipped scroll document. It mounts a viewport of task rows and a small margin. A prefix sum tree stores corrections to estimated heights so a scroll thumb jump need not measure every skipped title. Each quadrant uses a layer fill and border to avoid allocating a bitmap as tall as the document.
 - Board keeps its native card, column and scrolling implementation. The window schedules idle projection preparation. The benchmark disables preparation and checks that Board starts uncached.
 
-The app still uses SwiftUI for the enclosing chrome, navigation, inspector, shared sheets and other destinations. The phone implementation is separate. This change does not replace the entire app shell.
+The [native workspace](NATIVE_WORKSPACES.md) supplies the AppKit sidebar split. AppKit owns inspector switching and the editor, Calendar and Timeline scroll views. Native controls render property choices, agenda events and schedule marks. SwiftUI hosts sidebar controls, property grouping, specialized popovers, shared sheets and gesture overlays. On iOS, UIKit owns tab selection, compact record navigation, and the List, Board and Matrix collection views.
 
 ## Measurement
 

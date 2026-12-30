@@ -2,7 +2,7 @@ import SwiftUI
 #if canImport(HaruScene)
   import Metal
   // A linked renderer can still run without a GPU. Draw the first frame
-  // in Canvas instead of waiting for a failed Metal layer submission.
+  // in Core Graphics instead of waiting for a failed Metal layer submission.
   private let needsGraphCanvas = MTLCreateSystemDefaultDevice() == nil
 #endif
 
@@ -159,7 +159,8 @@ private struct GraphEdgeCanvas: View {
   let zoom: CGFloat
 
   var body: some View {
-    Canvas { context, size in
+    NativeDrawing { context, size, _ in
+      let paint = GraphPaint(context: context)
       context.translateBy(x: origin.x, y: origin.y)
       context.scaleBy(x: zoom, y: zoom)
       let visible = CGRect(
@@ -177,10 +178,7 @@ private struct GraphEdgeCanvas: View {
           ? edge.blocking || edge.source == selection || edge.target == selection
           : highlight[edge.source] == edge.target
         let color: Color = active ? tint : HaruColors.secondaryTone(opacity: selection == nil ? 0.6 : 0.32)
-        let style = StrokeStyle(
-          lineWidth: active ? 2.4 : 1.5, lineCap: .round, lineJoin: .round,
-          dash: edge.kind == "blocks" ? [] : [5, 4])
-        context.stroke(path, with: .color(color), style: style)
+        paint.stroke(path, color, width: active ? 2.4 : 1.5, dash: edge.kind == "blocks" ? [] : [5, 4])
         let tip = points[points.count - 1]
         let tail = points[points.count - 2]
         let angle = atan2(tip.y - tail.y, tip.x - tail.x)
@@ -191,7 +189,7 @@ private struct GraphEdgeCanvas: View {
             to: CGPoint(x: tip.x - 9 * cos(angle + delta), y: tip.y - 9 * sin(angle + delta)))
         }
         arrow.closeSubpath()
-        context.fill(arrow, with: .color(color))
+        paint.fill(arrow, color)
       }
     }.allowsHitTesting(false).accessibilityHidden(true)
   }

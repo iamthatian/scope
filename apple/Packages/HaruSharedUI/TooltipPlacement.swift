@@ -37,7 +37,10 @@ enum TooltipPlacementSolver {
       )
     }
 
-    let order = candidateOrder(for: preferred)
+    // Keep automatic hints on the side with more vertical room. Explicit
+    // placements keep toolbars, sidebar rows and metadata stable as they scroll.
+    let automatic: TooltipPlacement = anchorRect.midY > usable.midY ? .top : .bottom
+    let order = candidateOrder(for: preferred == .automatic ? automatic : preferred)
 
     // 1. Prefer the first candidate edge that fits cleanly without overlapping the anchor.
     for edge in order {
@@ -55,11 +58,12 @@ enum TooltipPlacementSolver {
       }
     }
 
-    // 2. Fallback: pick the edge with the most available space along its primary axis, then clamp.
-    let bestEdge = order.max { lhs, rhs in
-      availableSpace(for: lhs, anchorRect: anchorRect, usable: usable)
-        < availableSpace(for: rhs, anchorRect: anchorRect, usable: usable)
-    } ?? .bottom
+    // 2. Choose the smallest shortfall after accounting for the measured bubble size.
+    func remaining(_ edge: TooltipPlacement) -> CGFloat {
+      let extent = edge == .leading || edge == .trailing ? tooltipSize.width : tooltipSize.height
+      return availableSpace(for: edge, anchorRect: anchorRect, usable: usable) - extent
+    }
+    let bestEdge = order.max { remaining($0) < remaining($1) } ?? .bottom
 
     let fallback = rawFrame(
       for: bestEdge,

@@ -13,7 +13,11 @@ fn stamp(day: &str) -> i64 {
 }
 fn check(locale: &str, text: &str, day: &str) {
     let p = parse(text, locale);
-    assert_eq!(p["fields"]["planned"], stamp(day), "{text} -> {p}");
+    assert_eq!(
+        p["fields"]["taskDate"]["start"],
+        stamp(day),
+        "{text} -> {p}"
+    );
     assert_eq!(p["title"], "📌 Review", "{text} -> {p}");
 }
 #[test]
@@ -106,7 +110,7 @@ fn localized_calendars() {
             (lunch, "2026-12-27T13:00"),
         ] {
             let p = parse(text, locale);
-            if p["fields"] != json!({"planned":stamp(date)}) || p["title"] != "📌 Review" {
+            if p["fields"]["taskDate"]["start"] != stamp(date) || p["title"] != "📌 Review" {
                 errors.push(format!("{locale} {text} -> {} {}", p["title"], p["fields"]));
             }
         }

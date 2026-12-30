@@ -150,9 +150,16 @@ impl Store {
                 .as_str()
                 .filter(|p| p.starts_with("group:"))
             {
-                if ["status", "priority", "date", "planned", "completed"]
-                    .iter()
-                    .any(|k| before[*k] != row[*k])
+                if [
+                    "status",
+                    "priority",
+                    "taskDate",
+                    "date",
+                    "planned",
+                    "completed",
+                ]
+                .iter()
+                .any(|k| before[*k] != row[*k])
                 {
                     haru_model::rules::apply(&self.get(p)?, &before, enriched, now, None)?;
                 }
@@ -311,8 +318,10 @@ impl Store {
             habit = payload;
             task["habitOwner"] = habit["id"].clone();
         } else {
-            if source["kind"] != "habit" || source["habit"]["stopped"] == true
-                || !payload["recurrence"].is_object() || !payload["planned"].is_number()
+            if source["kind"] != "habit"
+                || source["habit"]["stopped"] == true
+                || !payload["recurrence"].is_object()
+                || haru_model::task_date::read(&payload)?.is_none()
             {
                 return Err("Choose an active habit and a fixed schedule".into());
             }
@@ -328,13 +337,20 @@ impl Store {
             }
             task["title"] = source["name"].clone();
             task["body"] = source["habit"]["details"].clone();
-            task["richVersion"] = 1.into();
-            task["richRuns"] = source["habit"]["detailRuns"].as_array().cloned().unwrap_or_default().into();
+            let marks = source["habit"]["detailRuns"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            haru_model::rich::set_runs(&mut task, serde_json::from_value(Value::Array(marks))?);
             task["collectionID"] = source["habit"]["listID"].clone();
-            task["tagIDs"] = source["habit"]["labels"].as_array().cloned().unwrap_or_default().into();
-            task["planned"] = payload["planned"].clone();
+            task["tagIDs"] = source["habit"]["labels"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into();
+            haru_model::task_date::set(&mut task, haru_model::task_date::read(&payload)?)?;
             task["recurrence"] = payload["recurrence"].clone();
-            task["duration"] = source["habit"]["duration"].clone();
+            task["estimate"] = source["habit"]["duration"].clone();
             task["reminder"] = payload["reminder"].clone();
             task["snoozedUntil"] = Value::Null;
             source["habit"]["stopped"] = true.into();
@@ -889,7 +905,12 @@ impl Store {
                 // Only change axes crossed by this task, preserving overdue dates and high priorities.
                 let source = haru_model::productivity::quadrant(row, end);
                 if source % 2 != destination % 2 {
-                    row["date"] = if destination % 2 == 0 { now.into() } else { Value::Null };
+                    let date = if destination % 2 == 0 {
+                        haru_model::task_date::read(&serde_json::json!({"date":now}))?
+                    } else {
+                        None
+                    };
+                    haru_model::task_date::set(row, date)?;
                 }
                 if (source < 2) != (destination < 2) {
                     row["priority"] = if destination < 2 { 2.into() } else { 1.into() };
@@ -900,10 +921,23 @@ impl Store {
             }
 
             if let Some(schedule_val) = spec.get("schedule") {
-                if schedule_val.is_number() || schedule_val.is_null() {
-                    row["planned"] = schedule_val.clone();
-                    row["someday"] = serde_json::json!(false);
+                let mut date = if schedule_val.is_number() {
+                    haru_model::task_date::read(&serde_json::json!({"date":schedule_val}))?
+                } else {
+                    serde_json::from_value(schedule_val.clone())?
+                };
+                if let (Some(old), Some(target)) =
+                    (haru_model::task_date::read(row)?, date.as_mut())
+                {
+                    if old.end.is_some() && !target.timed() {
+                        let last = old.due() - if old.timed() { 0.001 } else { 0. };
+                        let days = old.days_until(last)?;
+                        target.end = Some(target.shifted(target.start, days)?);
+                        target.kind = haru_model::task_date::Kind::DayRange;
+                    }
                 }
+                haru_model::task_date::set(row, date)?;
+                row["someday"] = serde_json::json!(false);
             }
 
             if let Some(milestone_val) = spec.get("milestone") {
@@ -2056,6 +2090,28 @@ mod task_move_tests {
     }
 
     #[test]
+    fn batch_date_edits_undo_and_redo_as_one_change() {
+        let mut store = temp_store("task-date");
+        seed_task(&mut store, "a", "First", None, 0);
+        seed_task(&mut store, "b", "Second", None, 1);
+        let date = json!({"kind":"timeRange","start":100.0,"end":3700.0,"zone":"UTC"});
+        let request = json!({"command":"schedule","now":20.0,"targets":[
+            {"id":"a","revision":1},{"id":"b","revision":1}],"value":date});
+        let undo = store.change_selection(&request, true).unwrap();
+        for id in ["a", "b"] {
+            assert_eq!(store.get(id).unwrap()["taskDate"], date);
+        }
+        let (redo, _) = store.reverse_stack(&undo, 30.0, vec![]).unwrap();
+        for id in ["a", "b"] {
+            assert!(store.get(id).unwrap()["taskDate"].is_null());
+        }
+        store.reverse_stack(&redo, 40.0, vec![]).unwrap();
+        for id in ["a", "b"] {
+            assert_eq!(store.get(id).unwrap()["taskDate"], date);
+        }
+    }
+
+    #[test]
     fn matrix_move_preserves_matching_axes_and_undo_restores_selection() {
         let mut store = temp_store("matrix");
         seed_task(&mut store, "a", "Overdue", None, 0);
@@ -2080,7 +2136,7 @@ mod task_move_tests {
         assert_eq!(first["date"], 150.0);
         assert_eq!(first["priority"], 2);
         let second = store.get("b").unwrap();
-        assert_eq!(second["date"], 200.0);
+        assert_eq!(second["taskDate"]["start"], 200.0);
         assert_eq!(second["priority"], 3);
         assert_eq!(second["pinned"], true);
         store.reverse_stack(&token, 210.0, vec![]).unwrap();
@@ -2093,7 +2149,7 @@ mod task_move_tests {
         let delegated = store.get("b").unwrap();
         assert_eq!(delegated["pinned"], false);
         assert_eq!(delegated["priority"], 1);
-        assert_eq!(delegated["date"], 200.0);
+        assert_eq!(delegated["taskDate"]["start"], 200.0);
     }
 
     #[test]

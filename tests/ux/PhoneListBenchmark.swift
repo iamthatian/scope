@@ -4,10 +4,14 @@
 
 private struct Fixture: View {
   #if TASKS && HARU_NATIVE_RECORDS
+    private let matrix = ProcessInfo.processInfo.environment["HARU_MATRIX_TEST"] == "1"
     private let board = ProcessInfo.processInfo.environment["HARU_BOARD_TEST"] == "1"
   #endif
   @SwiftUI.State private var session: PhoneSession?
   @SwiftUI.State private var running = false
+  #if NOTES && HARU_NATIVE_RECORDS
+    @SwiftUI.State private var status = ""
+  #endif
   var body: some View {
     Group {
       if let session {
@@ -15,7 +19,9 @@ private struct Fixture: View {
         NavigationStack {
           Group {
             #if TASKS && HARU_NATIVE_RECORDS
-              if board {
+              if matrix {
+                PriorityMatrix(w: w, open: { w.selected = $0.id })
+              } else if board {
                 TaskBoard(w: w, open: { w.selected = $0.id })
               } else {
                 PhoneHome(w: w, session: session)
@@ -32,9 +38,24 @@ private struct Fixture: View {
         Color.clear
       }
     }
+    #if NOTES && HARU_NATIVE_RECORDS
+    .overlay(alignment: .bottom) {
+      if !status.isEmpty { Text(status).font(.caption).accessibilityIdentifier("noteProbe").allowsHitTesting(false) }
+    }
+    #endif
     .task {
       if running { return }
       running = true
+      #if NOTES && HARU_NATIVE_RECORDS
+        if ProcessInfo.processInfo.environment["HARU_NOTE_DRAG"] == "1" {
+          let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+          setenv("HARU_TEST_DIR", root.path, 1)
+        }
+      #endif
+      #if HARU_DISPLAY_AUDIT
+        setenv("HARU_TEST_DIR", URL.temporaryDirectory.appending(path: UUID().uuidString).path, 1)
+        setenv("HARU_BENCH_COUNT", "1000", 1)
+      #endif
       guard ProcessInfo.processInfo.environment["HARU_TEST_DIR"] != nil else { return }
       do { try UXWorkload.seed() } catch {
         write("FAIL seed")
@@ -42,13 +63,20 @@ private struct Fixture: View {
       }
       let s = PhoneSession()
       s.library.browse(.all)
+      #if JOURNAL
+        s.library.chooseMode(.timeline)
+      #endif
       #if NOTES
         if ProcessInfo.processInfo.environment["HARU_GALLERY_TEST"] == "1" { s.library.gallery = true }
       #endif
       #if TASKS && HARU_NATIVE_RECORDS
+        // UXWorkload seeds ordinary tasks. Only workflow tasks have a status
+        // picker, while the priority editor is available on both kinds.
         if board {
-          s.library.boardProperties.insert(.status)
           s.library.layout = .board
+          s.library.boardProperties.insert(.priority)
+        } else if !matrix {
+          s.library.listProperties.insert(.priority)
         }
       #endif
       self.session = s
@@ -69,7 +97,30 @@ private struct Fixture: View {
           return found
         }
       #endif
+      #if JOURNAL && HARU_NATIVE_RECORDS
+        let months = s.library.timelineMonths
+        guard let list = get(window).compactMap({ $0 as? UICollectionView }).first(where: { $0.numberOfSections > 1 }),
+          list.numberOfItems(inSection: 1) == s.library.visible.count + months.count,
+          list.visibleCells.contains(where: { $0.accessibilityTraits.contains(.header) && $0.accessibilityLabel == months.first?.title })
+        else { write("FAIL Journal month sections"); return }
+      #endif
       #if TASKS && HARU_NATIVE_RECORDS
+        if matrix {
+          let w = s.library
+          guard let view = get(window).compactMap({ $0 as? UICollectionView }).first(where: {
+            $0.collectionViewLayout is PhoneMatrixLayout
+          }), view.numberOfSections == 4,
+            let button = controls(view).first(where: { $0 is PhoneMatrixRow.Detail }),
+            let cell = view.visibleCells.first(where: { button.isDescendant(of: $0) }),
+            let path = view.indexPath(for: cell), path.item > 0 else {
+            write("FAIL matrix viewport")
+            return
+          }
+          let expected = w.matrixRows()[path.section][path.item - 1].id
+          button.sendActions(for: .touchUpInside)
+          write(w.selected == expected ? "Matrix open passed" : "FAIL matrix open")
+          return
+        }
         if board {
           let w = s.library
           let buttons = controls(window)
@@ -85,19 +136,40 @@ private struct Fixture: View {
           }
           detail.sendActions(for: .touchUpInside)
           guard w.selected == id else { write("FAIL board open"); return }
-          guard let status = buttons.first(where: { $0.accessibilityLabel == TaskPropertyKey.status.title })
-          else { write("FAIL board status"); return }
-          status.sendActions(for: .touchUpInside)
-          try? await Task.sleep(for: .milliseconds(900))
-          guard let editor = window.rootViewController?.presentedViewController else {
-            write("FAIL board editor")
-            return
-          }
-          editor.dismiss(animated: false)
+          // Selection can reconfigure a visible column. Wait for the next
+          // layout and find the current control on the selected card.
           try? await Task.sleep(for: .milliseconds(400))
-          controls(window).first { $0.accessibilityIdentifier == "haru.board.complete.\(id)" }?
-            .sendActions(for: .touchUpInside)
+          guard let current = controls(window).first(where: { $0.accessibilityIdentifier == name }),
+            let card = current.superview,
+            let priority = controls(card).first(where: { $0.isEnabled && $0.accessibilityLabel == TaskPropertyKey.priority.title })
+          else { write("FAIL board priority"); return }
+          // A cell-hosted popover need not be presented by the window root.
+          // Verify the real editor appears and its selection updates this card.
+          var editor: ComposerPriorityPopover?
+          ComposerPriorityPopover.didPresent = { editor = $0 }
+          defer { ComposerPriorityPopover.didPresent = nil }
+          priority.sendActions(for: .touchUpInside)
+          for _ in 0..<60 {
+            if editor != nil { break }
+            try? await Task.sleep(for: .milliseconds(100))
+          }
+          guard let editor else { write("FAIL board editor"); return }
           try? await Task.sleep(for: .milliseconds(500))
+          editor.onSelect(3)
+          for _ in 0..<30 {
+            if w.item(id)?.priority == 3 { break }
+            try? await Task.sleep(for: .milliseconds(100))
+          }
+          guard w.item(id)?.priority == 3 else { write("FAIL board priority edit"); return }
+          try? await Task.sleep(for: .milliseconds(500))
+          guard let completion = controls(window).first(where: {
+            $0.accessibilityIdentifier == "haru.board.complete.\(id)"
+          }) else { write("FAIL missing board completion control"); return }
+          completion.sendActions(for: .touchUpInside)
+          for _ in 0..<30 {
+            if w.item(id)?.completed != nil { break }
+            try? await Task.sleep(for: .milliseconds(100))
+          }
           write(w.item(id)?.completed != nil ? "Board open, editor, completion passed" : "FAIL board completion")
           return
         }
@@ -109,6 +181,9 @@ private struct Fixture: View {
         return
       }
       let w = s.library
+      #if HARU_DISPLAY_AUDIT
+      write(await DisplayAudit().run(scroll, window: window, model: w))
+      #else
       var log =
         "\(type(of: scroll)) \(scroll.bounds) \(scroll.contentSize) count \(w.visible.count)"
       @MainActor func measure(_ name: String, _ count: Int, action: @MainActor (Int) -> Void) async
@@ -126,6 +201,57 @@ private struct Fixture: View {
         log +=
           "\n\(name) n\(count) p50 \(samples[count/2]) p95 \(samples[Int(0.95 * Double(count))])"
       }
+      #if NOTES && HARU_NATIVE_RECORDS
+        if w.gallery {
+          guard let card = controls(window).first(where: { $0.accessibilityIdentifier?.hasPrefix("haru.row.") == true }),
+                card.accessibilityCustomActions?.isEmpty == false else {
+            write("FAIL missing gallery actions")
+            return
+          }
+        }
+      #endif
+      #if NOTES && HARU_NATIVE_RECORDS
+        if ProcessInfo.processInfo.environment["HARU_NOTE_DRAG"] == "1" {
+          guard let grid = scroll as? UICollectionView else { write("FAIL collection"); return }
+          let pool = NSHashTable<PhoneRecordCell>.weakObjects()
+          let top = grid.contentOffset
+          var samples = [Int]()
+          var previous = [ObjectIdentifier: String]()
+          var rebound = 0
+          for _ in 0..<3 {
+            for i in 0..<16 {
+              let end = max(0, grid.contentSize.height - grid.bounds.height)
+              grid.contentOffset.y = end * CGFloat((i * 7) % 16) / 16
+              grid.layoutIfNeeded()
+              try? await Task.sleep(for: .milliseconds(45))
+              for case let cell as PhoneRecordCell in grid.visibleCells {
+                pool.add(cell)
+                guard let control = cell.contentView.subviews.compactMap({ $0 as? UIControl }).first(where: { $0.accessibilityIdentifier?.hasPrefix("haru.row.") == true }),
+                      let id = control.accessibilityIdentifier, let note = w.item(UUID(uuidString: String(id.dropFirst(9)))),
+                      control.accessibilityLabel?.contains(note.name) == true else {
+                  write("FAIL stale note"); return
+                }
+                if let old = previous.updateValue(id, forKey: ObjectIdentifier(cell)), old != id { rebound += 1 }
+              }
+            }
+            NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: UIApplication.shared)
+            grid.contentOffset = top
+            grid.layoutIfNeeded()
+            try? await Task.sleep(for: .milliseconds(150))
+            samples.append(pool.allObjects.count)
+          }
+          guard rebound > 0, samples.max()! < w.visible.count else { write("FAIL reuse"); return }
+          status = "Ready \(w.visible.count) notes, cells \(samples), rebound \(rebound)"
+          for _ in 0..<300 {
+            if let target = w.items.first(where: { !$0.links.isEmpty }), let link = target.links.first {
+              status = "Linked \(link.target.id) to \(target.id)"
+              return
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+          }
+          return
+        }
+      #endif
       let y = scroll.contentOffset.y
       await measure("scroll", 100) { i in
         scroll.setContentOffset(
@@ -190,11 +316,11 @@ private struct Fixture: View {
         }
         minus.sendActions(for: .touchUpInside)
         try? await Task.sleep(for: .milliseconds(350))
-        guard let status = button(TaskPropertyKey.status.title) else {
-          write(log + "\nFAIL status")
+        guard let priority = button(TaskPropertyKey.priority.title) else {
+          write(log + "\nFAIL priority")
           return
         }
-        status.sendActions(for: .touchUpInside)
+        priority.sendActions(for: .touchUpInside)
         try? await Task.sleep(for: .milliseconds(900))
         guard let panel = window.rootViewController?.presentedViewController else {
           write(log + "\nFAIL editor " + report())
@@ -204,10 +330,81 @@ private struct Fixture: View {
         try? await Task.sleep(for: .milliseconds(400))
         log += "\nexpand, collapse, editor passed"
       #endif
+      #if JOURNAL && HARU_NATIVE_RECORDS
+        guard let entry = w.item(first) else { write("FAIL missing entry"); return }
+        let host = UIHostingController(rootView: EntryTitleField(w: w, row: entry))
+        host.view.frame = CGRect(x: 0, y: 80, width: 340, height: 72)
+        window.addSubview(host.view)
+        defer { host.view.removeFromSuperview() }
+        try? await Task.sleep(for: .milliseconds(250))
+        guard let field = get(host.view).compactMap({ $0 as? UITextView }).first,
+          field.isEditable, let delegate = field.delegate else { write("FAIL Journal title"); return }
+        for title in ["Journal test", "", entry.title ?? ""] {
+          field.text = title
+          delegate.textViewDidChange?(field)
+          guard w.item(first)?.title == (title.isEmpty ? nil : title) else { write("FAIL title binding"); return }
+        }
+        log += "\nJournal months and title editing passed"
+        guard JournalLocationAccess(.authorizedWhenInUse) == .locate,
+              JournalLocationAccess(.notDetermined) == .ask,
+              JournalLocationAccess(.denied) == .settings,
+              JournalLocationAccess(.restricted) == .settings else { write("FAIL Journal location access"); return }
+        let bar = UIHostingController(rootView: EntryMetadataBar(w: w, row: entry))
+        bar.view.frame = CGRect(x: 0, y: 100, width: 160, height: 60)
+        window.addSubview(bar.view)
+        try? await Task.sleep(for: .milliseconds(250))
+        guard let strip = get(bar.view).first as? JournalControls.Surface,
+              strip.contentSize.width > strip.bounds.width,
+              controls(strip).contains(where: { $0.accessibilityLabel == String(localized: "Mood") })
+        else { write("FAIL Journal scrolling metadata"); return }
+        bar.view.removeFromSuperview()
+        log += "\nJournal metadata and location access passed"
+        let panel = UIHostingController(rootView: PlacePicker(w: w, row: entry))
+        panel.view.frame = CGRect(x: 0, y: 0, width: 330, height: 560)
+        window.addSubview(panel.view)
+        defer { panel.view.removeFromSuperview() }
+        try? await Task.sleep(for: .milliseconds(300))
+        @MainActor func button(_ label: String) -> UIControl? {
+          controls(panel.view).first { $0.accessibilityLabel == label }
+        }
+        button(String(localized: "Paste map link"))?.sendActions(for: .touchUpInside)
+        try? await Task.sleep(for: .milliseconds(300))
+        guard let url = button(String(localized: "Map URL")) as? UITextField else {
+          write(log + "\nFAIL missing map URL field"); return
+        }
+        url.text = "https://maps.apple.com/?ll=12.5,23.5&q=Fixture"
+        url.sendActions(for: .editingChanged)
+        try? await Task.sleep(for: .milliseconds(300))
+        button(String(localized: "Add"))?.sendActions(for: .touchUpInside)
+        try? await Task.sleep(for: .milliseconds(300))
+        guard w.item(entry.id)?.resolvedPlaces.contains(where: { $0.name == "Fixture" && $0.latitude == 12.5 }) == true else {
+          write(log + "\nFAIL map link"); return
+        }
+        let other = w.visible.first { $0.id != entry.id }!
+        let recent = PlaceEntry(name: "Recent fixture", recordedAt: Date())
+        w.setPlaces([recent], for: other)
+        try? await Task.sleep(for: .milliseconds(300))
+        button(recent.name)?.sendActions(for: .touchUpInside)
+        try? await Task.sleep(for: .milliseconds(300))
+        let copy = w.item(first)?.resolvedPlaces.last
+        guard copy?.name == recent.name && copy?.id != recent.id else { write("FAIL recent place"); return }
+        button(String(localized: "Remove location"))?.sendActions(for: .touchUpInside)
+        try? await Task.sleep(for: .milliseconds(300))
+        guard w.item(first)?.resolvedPlaces.count == 1 else { write("FAIL remove place"); return }
+        w.setPlaces(other.resolvedPlaces, for: other)
+        button(String(localized: "Clear"))?.sendActions(for: .touchUpInside)
+        guard w.item(entry.id)?.resolvedPlaces.isEmpty == true else { write(log + "\nFAIL clearing places"); return }
+        w.setPlaces(entry.resolvedPlaces, for: entry)
+        log += "\nJournal map link and clear passed"
+      #endif
       write(log)
+      #endif
     }
   }
   func write(_ msg: String) {
+    #if NOTES && HARU_NATIVE_RECORDS
+      if msg.hasPrefix("FAIL") { status = msg }
+    #endif
     try? Data(msg.utf8).write(
       to: URL.documentsDirectory.appending(path: "result.txt"), options: .atomic)
   }

@@ -26,8 +26,44 @@ struct HaruEmbedDescriptor: Equatable, Sendable {
   let embedID: String
   let mediaKey: String
   let title: String
+  let subtitle: String?
   let transcript: String?
   let displayFraction: Double
+  let aspectRatio: CGFloat?
+  let isUnavailable: Bool
+
+  init(
+    embedID: String,
+    mediaKey: String,
+    title: String,
+    subtitle: String? = nil,
+    transcript: String?,
+    displayFraction: Double,
+    aspectRatio: CGFloat? = nil,
+    isUnavailable: Bool = false
+  ) {
+    self.embedID = embedID
+    self.mediaKey = mediaKey
+    self.title = title
+    self.subtitle = subtitle
+    self.transcript = transcript
+    self.displayFraction = displayFraction
+    self.aspectRatio = aspectRatio
+    self.isUnavailable = isUnavailable
+  }
+
+  func matches(_ existing: HaruEmbedAttachment) -> Bool {
+    guard existing.embedID == embedID,
+      existing.mediaKey == mediaKey,
+      existing.title == title,
+      existing.transcript == transcript,
+      existing.aspectRatio == aspectRatio,
+      existing.isUnavailable == isUnavailable,
+      existing.resizing || existing.displayFraction == displayFraction
+    else { return false }
+    if let subtitle, existing.subtitle != subtitle { return false }
+    return true
+  }
 }
 
 /// Native TextKit 2 inline embed referencing a structured attachment record by ID.
@@ -37,6 +73,7 @@ final class HaruEmbedAttachment: NSTextAttachment {
     ((HaruEmbedAttachment, AnyObject?, any NSTextLocation, NSTextContainer?) -> NSTextAttachmentViewProvider?)?
   let embedID: String
   var mediaKey: String
+  @MainActor var videoSession: InlineVideoSession?
   var cacheScope: String = ""
   var title: String
   var subtitle: String
@@ -44,9 +81,13 @@ final class HaruEmbedAttachment: NSTextAttachment {
   var displayFraction: Double = 1
   var resizing = false
   var onResize: ((Double) -> Void)?
+  var expanded = false
+  var bookmark: WebBookmark?
+  var restoreLink: ((URL, String) -> Void)?
   var onReflow: (() -> Void)?
   #if os(macOS)
     weak var mediaHost: NSView?
+    weak var attachmentContent: NSView?
     var onMove: ((CGImage?, CGPoint, Bool) -> Void)?
   #endif
   var aspectRatio: CGFloat?
@@ -64,6 +105,7 @@ final class HaruEmbedAttachment: NSTextAttachment {
   var onSelect: (() -> Void)?
   var onCopy: (() -> Void)?
   var onCrop: (() -> Void)?
+  var previewOrigin: (() -> CGRect?)?
   var onPreview: (() -> Void)?
   var onSaveCopy: (() -> Void)?
   var onRemoveEmbed: (() -> Void)?
@@ -74,8 +116,11 @@ final class HaruEmbedAttachment: NSTextAttachment {
       embedID: embedID,
       mediaKey: mediaKey,
       title: title,
+      subtitle: subtitle,
       transcript: transcript,
-      displayFraction: displayFraction
+      displayFraction: displayFraction,
+      aspectRatio: aspectRatio,
+      isUnavailable: isUnavailable
     )
   }
 
@@ -131,6 +176,96 @@ final class HaruEmbedAttachment: NSTextAttachment {
       return UIFont(descriptor: descriptor, size: font.pointSize)
     #endif
   }
+  private static func semanticFont(_ attrs: [NSAttributedString.Key: Any], base: EditorFont) -> EditorFont {
+    func mark(_ name: String) -> String? { attrs[RichRun.key(name)] as? String }
+    var font = base
+    let isFence = mark("fence") != nil && mark("payload") == nil
+    let isInlineCode = !isFence && mark("code") != nil
+    let isTableHeader = mark("tableHeader") != nil
+    let isTableRow = mark("tableRow") != nil
+
+    if let level = mark("heading").flatMap(Int.init) {
+      font = HaruDocumentTypography.headingFont(level: level, base: base)
+    }
+    if isTableHeader || isTableRow {
+      font = HaruDocumentTypography.tableFont(header: isTableHeader, base: base)
+    }
+    if isFence { font = HaruDocumentTypography.codeBlockFont(base: base) }
+    else if isInlineCode { font = HaruDocumentTypography.inlineCodeFont(base: base) }
+    if mark("math") != nil { font = emphasis(font, bold: false) }
+    if mark("footnote") != nil || ["sup", "sub"].contains(mark("html") ?? "") {
+      font = HaruDocumentTypography.captionFont(base: base)
+    }
+    if mark("bold") != nil || mark("term") != nil {
+      if mark("heading") == nil && !isFence && !isInlineCode && !isTableHeader && !isTableRow && mark("italic") == nil {
+        font = HaruDocumentTypography.boldBodyFont(for: base)
+      } else {
+        font = emphasis(font, bold: true)
+      }
+    }
+    if mark("italic") != nil { font = emphasis(font, bold: false) }
+    return font
+  }
+
+  /// A weight or slant change leaves paragraph structure, syntax colors,
+  /// table payloads and attachments intact. Keep their existing presentation.
+  static func repaintEmphasis(_ storage: NSMutableAttributedString, in range: NSRange,
+    key: NSAttributedString.Key, base: EditorFont, adding value: Any?) {
+    let marker = NSAttributedString.Key(key == RichRun.key("bold") ? "HaruStyle**" : "HaruStyle*")
+    let bold = key == RichRun.key("bold")
+    let body = HaruDocumentTypography.boldBodyFont(for: base)
+    let normal: [NSAttributedString.Key: Any] = [key: "1", marker: true, .font: body]
+    // Syntax colors can split a single font into thousands of runs. Group
+    // ordinary text by font, preserving the original dictionaries in place.
+    if bold, value != nil, range.length >= 4096 {
+      // A single diagram must not force every paragraph through semanticFont.
+      // Walk protected ranges once, then intersect them with descending font spans.
+      var protected: [NSRange] = []
+      for attribute in [checkMarker, .attachment] {
+        storage.enumerateAttribute(attribute, in: range) { value, span, _ in
+          if value != nil { protected.append(span) }
+        }
+      }
+      protected.sort { $0.location < $1.location }
+      storage.enumerateAttribute(.font, in: range, options: .reverse) { font, span, _ in
+        while let last = protected.last, last.location >= NSMaxRange(span) { protected.removeLast() }
+        if let font = font as? EditorFont, font == base || font == body,
+          protected.last.map({ NSMaxRange($0) <= span.location }) ?? true {
+          storage.addAttributes(normal, range: span)
+        } else {
+          applyRuns(span)
+        }
+      }
+    } else {
+      applyRuns(range)
+    }
+
+    func applyRuns(_ range: NSRange) {
+      storage.enumerateAttributes(in: range, options: [.reverse, .longestEffectiveRangeNotRequired]) { attrs, span, _ in
+        var updated = attrs
+        updated[key] = value
+        updated[marker] = value == nil ? nil : true
+        if attrs[checkMarker] == nil && attrs[.attachment] == nil {
+          updated[.font] = semanticFont(updated, base: base)
+        }
+        storage.setAttributes(updated, range: span)
+      }
+    }
+  }
+
+  static func dividerRects(in storage: NSTextStorage, visible: NSRange, layout: NSTextLayoutManager,
+    origin: CGPoint, width: CGFloat, draw: (CGRect, NSRange) -> Void) {
+    guard let manager = layout.textContentManager, width > 0 else { return }
+    storage.enumerateAttribute(RichRun.key("rule"), in: visible) { value, span, _ in
+      guard value != nil, let loc = manager.location(manager.documentRange.location, offsetBy: span.location),
+        let end = manager.location(loc, offsetBy: 1), let line = NSTextRange(location: loc, end: end) else { return }
+      layout.enumerateTextSegments(in: line, type: .standard, options: .rangeNotRequired) { _, frame, _, _ in
+        draw(CGRect(x: origin.x, y: floor(origin.y + frame.midY), width: width, height: 1), span)
+        return false
+      }
+    }
+  }
+
   static let checkMarker = NSAttributedString.Key("HaruCheckMarker")
   static let syntax = NSAttributedString.Key("HaruSyntax")
   static let linkSpan = NSAttributedString.Key("HaruLinkSpan")
@@ -420,46 +555,11 @@ final class HaruEmbedAttachment: NSTextAttachment {
   }
 
   static func html(_ rich: NSAttributedString) -> Data {
-    var hasEmbed = false
-    rich.enumerateAttribute(.attachment, in: NSRange(location: 0, length: rich.length)) { value, _, stop in
-      if value is HaruEmbedAttachment {
-        hasEmbed = true
-        stop.pointee = true
-      }
-    }
-    if hasEmbed || !RichDocument.runs(in: rich).isEmpty {
-      return Data(semanticHTML(rich).utf8)
-    }
-    return Data(render(rich, html: true).utf8)
+    Data(EditorTransfer(rich).html.utf8)
   }
 
-  private static func mimeType(for filename: String, data: Data) -> String {
-    if data.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "image/png" }
-    if data.starts(with: [0xFF, 0xD8, 0xFF]) { return "image/jpeg" }
-    if data.starts(with: [0x47, 0x49, 0x46, 0x38]) { return "image/gif" }
-    if data.count >= 12,
-      String(data: data[0..<4], encoding: .ascii) == "RIFF",
-      String(data: data[8..<12], encoding: .ascii) == "WEBP"
-    {
-      return "image/webp"
-    }
-    let ext = (filename as NSString).pathExtension.lowercased()
-    switch ext {
-    case "png": return "image/png"
-    case "jpg", "jpeg": return "image/jpeg"
-    case "gif": return "image/gif"
-    case "webp": return "image/webp"
-    case "heic": return "image/heic"
-    case "tiff", "tif": return "image/tiff"
-    default: return "application/octet-stream"
-    }
-  }
-
-  private static func escapeHTML(_ value: String) -> String {
-    value.replacingOccurrences(of: "&", with: "&amp;")
-      .replacingOccurrences(of: "<", with: "&lt;")
-      .replacingOccurrences(of: ">", with: "&gt;")
-      .replacingOccurrences(of: "\"", with: "&quot;")
+  static func visualHTML(_ rich: NSAttributedString) -> String {
+    render(rich, html: true)
   }
 
   private static func maxBacktickRun(in s: String) -> Int {
@@ -476,171 +576,9 @@ final class HaruEmbedAttachment: NSTextAttachment {
     return best
   }
 
-  /// Exports Haru's semantic RichRun document to clean, standards-compliant HTML for clipboard round-trip.
-  private static func semanticHTML(_ rich: NSAttributedString) -> String {
-    let text = rich.string as NSString
-    guard text.length > 0 else { return "" }
-
-    func inlineHTML(in range: NSRange) -> String {
-      guard range.length > 0 else { return "" }
-      var out = ""
-      rich.enumerateAttributes(in: range) { attrs, span, _ in
-        if let embed = attrs[.attachment] as? HaruEmbedAttachment {
-          if embed.kindRaw == "image",
-            let bytes = embed.loadData?(),
-            bytes.count <= 8 * 1024 * 1024
-          {
-            let mime = Self.mimeType(for: embed.title, data: bytes)
-            let b64 = bytes.base64EncodedString()
-            out += "<img src=\"data:\(mime);base64,\(b64)\" alt=\"\(escapeHTML(embed.title))\">"
-          } else if !embed.title.isEmpty {
-            out += "<span>\(escapeHTML(embed.title))</span>"
-          }
-          return
-        }
-        var segment = escapeHTML(text.substring(with: span))
-        segment = segment.replacingOccurrences(of: "\u{fffc}", with: "")
-        segment = segment.replacingOccurrences(of: "\u{2028}", with: "<br>")
-        func has(_ k: String) -> Bool { attrs[RichRun.key(k)] != nil }
-        if has("code") { segment = "<code>\(segment)</code>" }
-        if has("bold") { segment = "<strong>\(segment)</strong>" }
-        if has("italic") { segment = "<em>\(segment)</em>" }
-        if has("strike") { segment = "<s>\(segment)</s>" }
-        if has("underline") { segment = "<u>\(segment)</u>" }
-        if has("highlight") { segment = "<mark>\(segment)</mark>" }
-        if let url = attrs[RichRun.key("url")] as? String {
-          segment = "<a href=\"\(escapeHTML(url))\">\(segment)</a>"
-        }
-        out += segment
-      }
-      return out
-    }
-
-    var lines: [NSRange] = []
-    var pos = 0
-    while pos < text.length {
-      let line = text.lineRange(for: NSRange(location: pos, length: 0))
-      lines.append(line)
-      pos = NSMaxRange(line)
-    }
-
-    var html = ""
-    var i = 0
-    while i < lines.count {
-      let line = lines[i]
-      let contentLen = line.length > 0 && text.character(at: NSMaxRange(line) - 1) == 10
-        ? line.length - 1 : line.length
-      let contentRange = NSRange(location: line.location, length: contentLen)
-      let firstAttrs = contentLen > 0 ? rich.attributes(at: line.location, effectiveRange: nil) : [:]
-
-      if let lang = firstAttrs[RichRun.key("fence")] as? String, firstAttrs[RichRun.key("payload")] == nil {
-        var codeLines: [String] = []
-        while i < lines.count {
-          let l = lines[i]
-          let cl = l.length > 0 && text.character(at: NSMaxRange(l) - 1) == 10 ? l.length - 1 : l.length
-          let isFence = cl > 0
-            ? (rich.attribute(RichRun.key("fence"), at: l.location, effectiveRange: nil) != nil
-               && rich.attribute(RichRun.key("payload"), at: l.location, effectiveRange: nil) == nil)
-            : (l.location < text.length && rich.attribute(RichRun.key("fence"), at: l.location, effectiveRange: nil) != nil)
-          guard isFence else { break }
-          codeLines.append(escapeHTML(text.substring(with: NSRange(location: l.location, length: cl))))
-          i += 1
-        }
-        let classAttr = lang.isEmpty ? "" : " class=\"language-\(escapeHTML(lang))\""
-        html += "<pre><code\(classAttr)>\(codeLines.joined(separator: "\n"))</code></pre>"
-        continue
-      }
-
-      if firstAttrs[RichRun.key("tableHeader")] != nil,
-        let payload = firstAttrs[RichRun.key("payload")] as? String,
-        let table = HaruTableBlock.fromPayload(payload)
-      {
-        html += table.toHTML()
-        i += 1
-        continue
-      }
-
-      if firstAttrs[RichRun.key("tableHeader")] != nil || firstAttrs[RichRun.key("tableRow")] != nil {
-        html += "<table>"
-        var inBody = false
-        while i < lines.count {
-          let l = lines[i]
-          let cl = l.length > 0 && text.character(at: NSMaxRange(l) - 1) == 10 ? l.length - 1 : l.length
-          guard cl > 0 else { break }
-          let isHeader = rich.attribute(RichRun.key("tableHeader"), at: l.location, effectiveRange: nil) != nil
-          let isRow = rich.attribute(RichRun.key("tableRow"), at: l.location, effectiveRange: nil) != nil
-          guard isHeader || isRow else { break }
-          if isHeader {
-            html += "<thead><tr>"
-          } else {
-            if !inBody { html += "<tbody>"; inBody = true }
-            html += "<tr>"
-          }
-          let tag = isHeader ? "th" : "td"
-          let rowStr = text.substring(with: NSRange(location: l.location, length: cl)) as NSString
-          var cellStart = 0
-          while cellStart <= rowStr.length {
-            let tab = rowStr.range(of: "\t", range: NSRange(location: cellStart, length: rowStr.length - cellStart))
-            let cellEnd = tab.location == NSNotFound ? rowStr.length : tab.location
-            let cellRange = NSRange(location: l.location + cellStart, length: cellEnd - cellStart)
-            html += "<\(tag)>\(inlineHTML(in: cellRange))</\(tag)>"
-            if tab.location == NSNotFound { break }
-            cellStart = NSMaxRange(tab)
-          }
-          html += isHeader ? "</tr></thead>" : "</tr>"
-          i += 1
-        }
-        if inBody { html += "</tbody>" }
-        html += "</table>"
-        continue
-      }
-
-      if let levelStr = firstAttrs[RichRun.key("heading")] as? String, let level = Int(levelStr), (1...6).contains(level) {
-        html += "<h\(level)>\(inlineHTML(in: contentRange))</h\(level)>"
-        i += 1
-        continue
-      }
-
-      if firstAttrs[RichRun.key("rule")] != nil {
-        html += "<hr>"
-        i += 1
-        continue
-      }
-
-      if firstAttrs[RichRun.key("quote")] != nil {
-        html += "<blockquote><p>\(inlineHTML(in: contentRange))</p></blockquote>"
-        i += 1
-        continue
-      }
-
-      let raw = text.substring(with: contentRange)
-      if raw.trimmingCharacters(in: .whitespaces).isEmpty {
-        i += 1
-        continue
-      }
-      if raw.hasPrefix("• ") {
-        html += "<ul>"
-        while i < lines.count {
-          let l = lines[i]
-          let cl = l.length > 0 && text.character(at: NSMaxRange(l) - 1) == 10 ? l.length - 1 : l.length
-          let r = NSRange(location: l.location, length: cl)
-          let s = text.substring(with: r)
-          guard s.hasPrefix("• ") else { break }
-          let itemRange = NSRange(location: r.location + 2, length: max(0, r.length - 2))
-          html += "<li>\(inlineHTML(in: itemRange))</li>"
-          i += 1
-        }
-        html += "</ul>"
-        continue
-      }
-      html += "<p>\(inlineHTML(in: contentRange))</p>"
-      i += 1
-    }
-    return html
-  }
-
   static func markdown(_ rich: NSAttributedString) -> String {
-    render(rich, html: false)
+    if !RichDocument.runs(in: rich).isEmpty { return EditorTransfer(rich).markdown }
+    return render(rich, html: false)
   }
 
   private static func render(_ rich: NSAttributedString, html: Bool) -> String {
@@ -732,24 +670,27 @@ final class HaruEmbedAttachment: NSTextAttachment {
 final class HaruCodeTokenRecord: NSObject {
   let tokens: [HaruCodeHighlightCache.Token]
 
+  // Text storage hashes this attribute for each visual run it touches.
+  // Compute once for the immutable token list, including during async paint.
+  private let tokenHash: Int
+
   init(tokens: [HaruCodeHighlightCache.Token]) {
     self.tokens = tokens
-  }
-
-  override func isEqual(_ object: Any?) -> Bool {
-    guard let other = object as? HaruCodeTokenRecord else { return false }
-    return tokens == other.tokens
-  }
-
-  override var hash: Int {
     var hasher = Hasher()
     for token in tokens {
       hasher.combine(token.start)
       hasher.combine(token.length)
       hasher.combine(token.kind)
     }
-    return hasher.finalize()
+    tokenHash = hasher.finalize()
   }
+
+  override func isEqual(_ object: Any?) -> Bool {
+    guard let other = object as? HaruCodeTokenRecord else { return false }
+    return self === other || (tokenHash == other.tokenHash && tokens == other.tokens)
+  }
+
+  override var hash: Int { tokenHash }
 }
 
 extension Formatting {
@@ -979,7 +920,6 @@ extension Formatting {
       let full = NSRange(location: 0, length: text.length)
       var cursor = text.lineRange(for: NSRange(location: all.location, length: 0)).location
       let limit = NSMaxRange(all)
-      var lastCheckedFence = -1
       while cursor < limit, cursor < text.length {
         let line = text.lineRange(for: NSRange(location: cursor, length: 0))
         if storage.attribute(fenceKey, at: cursor, effectiveRange: nil) != nil,
@@ -987,29 +927,32 @@ extension Formatting {
         {
           var fenceRun = NSRange()
           _ = storage.attribute(fenceKey, at: cursor, longestEffectiveRange: &fenceRun, in: full)
-          if fenceRun.location != lastCheckedFence {
-            lastCheckedFence = fenceRun.location
-            if let metrics = codeBlockMetrics(storage, text: text, fenceRange: fenceRun) {
-              var stored = storage.attribute(codeBlockDigits, at: cursor, effectiveRange: nil) as? Int
-              if stored == nil, line.length > 0 {
-                stored = storage.attribute(codeBlockDigits, at: NSMaxRange(line) - 1, effectiveRange: nil) as? Int
-              }
-              if stored == nil {
-                stored = storage.attribute(codeBlockDigits, at: metrics.lastLineStart, effectiveRange: nil) as? Int
-              }
-              if stored != metrics.digits {
-                var blockStart = metrics.firstLineStart
-                var blockEnd = metrics.lineEnd
-                if blockStart > 0 {
-                  blockStart = text.lineRange(for: NSRange(location: blockStart - 1, length: 0)).location
-                }
-                if blockEnd < text.length {
-                  blockEnd = NSMaxRange(text.lineRange(for: NSRange(location: blockEnd, length: 0)))
-                }
-                expanded = NSUnionRange(
-                  expanded, NSRange(location: blockStart, length: blockEnd - blockStart))
-              }
+          if let metrics = codeBlockMetrics(storage, text: text, fenceRange: fenceRun) {
+            var stored = storage.attribute(codeBlockDigits, at: cursor, effectiveRange: nil) as? Int
+            if stored == nil, line.length > 0 {
+              stored = storage.attribute(codeBlockDigits, at: NSMaxRange(line) - 1, effectiveRange: nil) as? Int
             }
+            if stored == nil {
+              stored = storage.attribute(codeBlockDigits, at: metrics.lastLineStart, effectiveRange: nil) as? Int
+            }
+            if stored != metrics.digits {
+              var blockStart = metrics.firstLineStart
+              var blockEnd = metrics.lineEnd
+              if blockStart > 0 {
+                blockStart = text.lineRange(for: NSRange(location: blockStart - 1, length: 0)).location
+              }
+              if blockEnd < text.length {
+                blockEnd = NSMaxRange(text.lineRange(for: NSRange(location: blockEnd, length: 0)))
+              }
+              expanded = NSUnionRange(
+                expanded, NSRange(location: blockStart, length: blockEnd - blockStart))
+            }
+          }
+          // A highlighted fence can contain thousands of attribute fragments.
+          // Query its effective range once, then skip every line it owns.
+          if NSMaxRange(fenceRun) > NSMaxRange(line) {
+            cursor = NSMaxRange(text.lineRange(for: NSRange(location: NSMaxRange(fenceRun) - 1, length: 0)))
+            continue
           }
         }
         if NSMaxRange(line) <= cursor { break }
@@ -1034,37 +977,24 @@ extension Formatting {
     let markers = ["bold": "**", "italic": "*", "strike": "~~", "code": "`", "highlight": "==", "underline": "++"]
     storage.enumerateAttributes(in: all, options: .reverse) { attrs, range, _ in
       func mark(_ name: String) -> String? { attrs[RichRun.key(name)] as? String }
-      var font = base
+      let font = semanticFont(attrs, base: base)
       let isFence = mark("fence") != nil && mark("payload") == nil
       let isInlineCode = !isFence && mark("code") != nil
-      let isTableHeader = mark("tableHeader") != nil
-      let isTableRow = mark("tableRow") != nil
-
-      if let level = mark("heading").flatMap(Int.init) {
-        font = HaruDocumentTypography.headingFont(level: level, base: base)
-      }
-      if isTableHeader || isTableRow {
-        font = HaruDocumentTypography.tableFont(header: isTableHeader, base: base)
-      }
       if isFence {
-        font = HaruDocumentTypography.codeBlockFont(base: base)
         storage.addAttribute(codeBlockLine, value: true, range: range)
         #if !os(macOS)
           storage.addAttribute(.backgroundColor, value: EditorColor.quaternaryLabelColor, range: range)
         #endif
       } else if isInlineCode {
-        font = HaruDocumentTypography.inlineCodeFont(base: base)
         storage.addAttribute(inlineCodePill, value: true, range: range)
         #if !os(macOS)
           storage.addAttribute(.backgroundColor, value: EditorColor.quaternaryLabelColor, range: range)
         #endif
       }
-      if mark("math") != nil {
-        font = emphasis(font, bold: false)
+      if mark("math") == "1" {
         storage.addAttribute(inlineCodePill, value: true, range: range)
       }
       if mark("footnote") != nil || ["sup", "sub"].contains(mark("html") ?? "") {
-        font = HaruDocumentTypography.captionFont(base: base)
         let offset = base.pointSize * (mark("html") == "sub" ? -0.2 : 0.32)
         storage.addAttribute(.baselineOffset, value: offset, range: range)
         if mark("footnote") != nil {
@@ -1074,23 +1004,17 @@ extension Formatting {
       if mark("wiki") != nil || mark("image") != nil {
         storage.addAttributes([.underlineStyle: 1, .foregroundColor: EditorColor.linkColor], range: range)
       }
-      if mark("bold") != nil || mark("term") != nil {
-        if mark("heading") == nil && !isFence && !isInlineCode && !isTableHeader && !isTableRow && mark("italic") == nil {
-          font = HaruDocumentTypography.boldBodyFont(for: base)
-        } else {
-          font = emphasis(font, bold: true)
-        }
-      }
-      if mark("italic") != nil { font = emphasis(font, bold: false) }
       storage.addAttribute(.font, value: font, range: range)
-      if let quoteVal = mark("quote") {
+      if let quoteVal = mark("quote"), mark("tableHeader") == nil, mark("tableRow") == nil, mark("payload") == nil {
         if ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"].contains(quoteVal) {
           storage.addAttribute(calloutKind, value: quoteVal, range: range)
         } else {
           storage.addAttribute(.foregroundColor, value: EditorColor.secondaryLabelColor, range: range)
           storage.addAttribute(quoteBlockLine, value: true, range: range)
         }
-      } else if mark("definition") != nil || mark("rule") != nil {
+      } else if mark("rule") != nil {
+        storage.addAttribute(.foregroundColor, value: EditorColor.clear, range: range)
+      } else if mark("definition") != nil {
         storage.addAttribute(.foregroundColor, value: EditorColor.secondaryLabelColor, range: range)
       }
       if mark("strike") != nil { storage.addAttribute(.strikethroughStyle, value: 1, range: range) }
@@ -1099,7 +1023,12 @@ extension Formatting {
         storage.addAttribute(.backgroundColor, value: color.color.withAlphaComponent(0.34), range: range)
       }
       if let target = mark("url"), let url = URL(string: target) {
-        storage.addAttributes([.link: url, .foregroundColor: EditorColor.linkColor], range: range)
+        if url.scheme == "haru-date" {
+          storage.addAttributes([.backgroundColor: EditorColor.systemTeal.withAlphaComponent(0.16),
+            .foregroundColor: EditorColor.systemTeal], range: range)
+        } else {
+          storage.addAttributes([.link: url, .foregroundColor: EditorColor.linkColor], range: range)
+        }
       }
       for (name, marker) in markers where mark(name) != nil {
         storage.addAttribute(.init("HaruStyle" + marker), value: true, range: range)
@@ -1129,6 +1058,9 @@ extension Formatting {
           storage.attribute(RichRun.key("payload"), at: line.location, effectiveRange: nil) == nil
         {
           return .codeBlock
+        }
+        if line.location < text.length, storage.attribute(RichRun.key("quote"), at: line.location, effectiveRange: nil) != nil {
+          return .quote
         }
         return .empty
       }
@@ -1393,6 +1325,8 @@ extension Formatting {
       let paintedEnd = NSMaxRange(lines[group[group.count - 1]].range)
       let paintedRange = NSRange(location: paintedStart, length: paintedEnd - paintedStart)
 
+      let language = (storage.attribute(RichRun.key("fence"), at: blockStart, effectiveRange: nil) as? String) ?? ""
+      let editingSource = language == "mermaid-source" || language == "latex-source"
       for lineIdx in group {
         let lineRange = lines[lineIdx].range
         let firstLine = lineRange.location == metrics.firstLineStart
@@ -1419,7 +1353,8 @@ extension Formatting {
           base: base,
           isFirstBlock: lineRange.location == 0,
           previousAfter: previousAfter,
-          nextIsEmpty: nextIsEmpty
+          nextIsEmpty: nextIsEmpty,
+          showLineNumbers: editingSource ? false : nil
         )
         storage.addAttribute(.paragraphStyle, value: codeStyle, range: lineRange)
         storage.addAttribute(codeBlockDigits, value: metrics.digits, range: lineRange)
@@ -1428,7 +1363,7 @@ extension Formatting {
       // Apply Tree-sitter semantic foreground colors (never modifying font, geometry, or RichRuns).
       // Cached tokens are diffed against the previously painted tokens for this block;
       // only changed spans and lines cleared by this paint receive attributes.
-      let language = (storage.attribute(RichRun.key("fence"), at: blockStart, effectiveRange: nil) as? String) ?? ""
+      if editingSource { continue }
       let source = text.substring(with: blockRange)
       let tokens: [HaruCodeHighlightCache.Token]?
       if let tokenProvider {
@@ -1529,40 +1464,13 @@ extension Formatting {
       part.append(NSAttributedString(string: " "))
       return (tail, part)
     case "row", "column":
-      var line = text.lineRange(for: NSRange(location: selection.location, length: 0))
-      func alignment(_ line: NSRange, _ kind: String) -> String? {
-        guard line.length > 0 else { return nil }
-        return storage.attribute(RichRun.key(kind), at: line.location, effectiveRange: nil) as? String
-      }
-      guard let columns = alignment(line, "tableRow") ?? alignment(line, "tableHeader"),
-        (1...1024).contains(columns.count) else { return nil }
-      if command == "row" {
-        let row = NSMutableAttributedString(string: "\n")
-        row.append(NSAttributedString(string: Array(repeating: " ", count: columns.count).joined(separator: "\t"),
-          attributes: [RichRun.key("tableRow"): columns]))
-        let end = NSMaxRange(line) - (text.character(at: NSMaxRange(line)-1) == 10 ? 1 : 0)
-        return (NSRange(location: end, length: 0), row)
-      }
-      while line.location > 0 && alignment(line, "tableRow") != nil {
-        line = text.lineRange(for: NSRange(location: line.location-1, length: 0))
-      }
-      guard alignment(line, "tableHeader") == columns else { return nil }
-      let start = line.location
-      let part = NSMutableAttributedString(string: "")
-      repeat {
-        let header = line.location == start
-        let newline = text.character(at: NSMaxRange(line)-1) == 10
-        let row = NSMutableAttributedString(attributedString: storage.attributedSubstring(from:
-          NSRange(location: line.location, length: line.length - (newline ? 1 : 0))))
-        row.append(NSAttributedString(string: header ? "\tColumn \(columns.count+1)" : "\t "))
-        row.addAttribute(RichRun.key(header ? "tableHeader" : "tableRow"), value: columns + "n",
-          range: NSRange(location: 0, length: row.length))
-        part.append(row)
-        if newline { part.append(NSAttributedString(string: "\n")) }
-        line = text.lineRange(for: NSRange(location: NSMaxRange(line), length: 0))
-        if !newline { return (NSRange(location: start, length: storage.length-start), part) }
-      } while alignment(line, "tableRow") == columns
-      return (NSRange(location: start, length: line.location-start), part)
+      let line = text.lineRange(for: NSRange(location: selection.location, length: 0))
+      guard line.length > 0, text.character(at: line.location) == 0xfffc,
+        let table = HaruTablePayload.table(in: storage.attribute(RichRun.key("payload"), at: line.location, effectiveRange: nil))
+      else { return nil }
+      let updated = command == "row" ? table.insertingRow(at: table.totalRowCount)
+        : table.insertingColumn(at: table.columnCount)
+      return (NSRange(location: line.location, length: 1), updated.attributedPayload())
     default: return nil
     }
   }
@@ -1570,29 +1478,24 @@ extension Formatting {
   static func styled(_ storage: NSAttributedString, selection: NSRange, action: WritingAction)
     -> (NSRange, NSMutableAttributedString)? {
     if action.command == "divider" {
-      let part = NSMutableAttributedString(string: "\n────────────\n")
-      part.addAttribute(RichRun.key("rule"), value: "1", range: NSRange(location: 1, length: part.length - 2))
+      let text = storage.string as NSString
+      let newline = selection.location > 0 && text.character(at: selection.location - 1) != 10
+      let part = NSMutableAttributedString(string: newline ? "\n" : "")
+      part.append(NSAttributedString(string: "────────────", attributes: [RichRun.key("rule"): "1"]))
+      part.append(NSAttributedString(string: "\n"))
       return (selection, part)
     }
     if action.command == "table" {
       let text = storage.string as NSString
-      let columns = 3
-      let alignment = String(repeating: "n", count: columns)
-      let cells = Array(repeating: "", count: columns).joined(separator: "\t")
+      guard selection.location >= 0, NSMaxRange(selection) <= text.length else { return nil }
       let part = NSMutableAttributedString()
-      let atLineStart = selection.location == 0
-        || (selection.location <= text.length && text.character(at: selection.location - 1) == 10)
-      if !atLineStart { part.append(NSAttributedString(string: "\n")) }
-      let header = NSMutableAttributedString(string: cells)
-      header.addAttribute(RichRun.key("tableHeader"), value: alignment,
-        range: NSRange(location: 0, length: header.length))
-      part.append(header)
-      part.append(NSAttributedString(string: "\n"))
-      let row = NSMutableAttributedString(string: cells)
-      row.addAttribute(RichRun.key("tableRow"), value: alignment,
-        range: NSRange(location: 0, length: row.length))
-      part.append(row)
-      part.append(NSAttributedString(string: "\n"))
+      if selection.location > 0, text.character(at: selection.location - 1) != 10 {
+        part.append(NSAttributedString(string: "\n"))
+      }
+      part.append(HaruTableBlock.empty(columns: 3).attributedPayload())
+      if NSMaxRange(selection) == text.length || text.character(at: NSMaxRange(selection)) != 10 {
+        part.append(NSAttributedString(string: "\n"))
+      }
       return (selection, part)
     }
     let block = action.command == "paragraph" || action.command == "code"
@@ -1615,8 +1518,8 @@ extension Formatting {
         part.addAttribute(RichRun.key("fence"), value: "", range: NSRange(location: 0, length: part.length))
       } else if action.marker.hasPrefix("#") {
         part.addAttribute(RichRun.key("heading"), value: String(action.marker.count - 1), range: all)
-      } else if action.marker == "> " {
-        part.addAttribute(RichRun.key("quote"), value: "1", range: all)
+      } else if action.marker.hasPrefix("> ") {
+        part.addAttribute(RichRun.key("quote"), value: action.marker == "> " ? "1" : "NOTE", range: all)
       } else if ["- [ ] ", "• ", "1. "].contains(action.marker) {
         let token = action.marker == "- [ ] " ? "☐ " : action.marker
         let lines = (part.string as NSString)
@@ -1655,10 +1558,15 @@ extension Formatting {
   static func input(_ value: String, in storage: NSAttributedString, target: NSRange,
                     replaceRich: (NSRange, NSAttributedString) -> Void,
                     setMark: (NSAttributedString.Key, String) -> Void) -> Bool {
+    // Ordinary keystrokes cannot complete a shortcut. Avoid materializing
+    // the paragraph prefix or asking the Markdown importer about them.
+    if value.isEmpty { return false }
+    if value.utf16.count == 1,
+      ![" ", "\n", ":", "*", "_", "~", "=", "+", "`", ")", "]", ">", "$", "^", ";"].contains(value)
+    { return false }
     let s = storage.string as NSString
     guard NSMaxRange(target) <= s.length else { return false }
-    if target.location > 0,
-      RichDocument.isCode(storage, at: target.location - 1) {
+    if RichDocument.isCode(storage, at: target.location) {
       if value == "\n", target.length == 0 {
         let lineRange = s.lineRange(for: target)
         let line = NSRange(location: lineRange.location, length: target.location - lineRange.location)
@@ -1673,6 +1581,7 @@ extension Formatting {
       return false
     }
     if value.count > 1 {
+      if RichDocument.insertionContext(in: storage, at: target.location) == .quote { return false }
       replaceRich(target, RichDocument.pasted(value).attributed())
       return true
     }
@@ -1716,10 +1625,29 @@ extension Formatting {
       replaceRich(target, NSAttributedString(string: "\n"))
       return true
     }
-    if value == "\n", before.hasPrefix("☐ ") || before.hasPrefix("☑ ") || before.hasPrefix("• ") {
-      if before.utf16.count == 2 { replaceRich(prefix, NSAttributedString(string: "")) }
-      else { replaceRich(target, NSAttributedString(string: before.hasPrefix("•") ? "\n• " : "\n☐ ")) }
-      return true
+    if value == "\n", prefix.location == line.location {
+      let indent = before.prefix { $0 == " " || $0 == "\t" }
+      let item = before.dropFirst(indent.count)
+      let digits = item.prefix { $0.isASCII && $0.isNumber }
+      var marker: String?
+      var markerLength = 2
+      if item.hasPrefix("☐ ") || item.hasPrefix("☑ ") { marker = "☐ " }
+      else if item.hasPrefix("• ") { marker = "• " }
+      else if !digits.isEmpty, digits.count <= 9, let number = Int(digits) {
+        let suffix = item.dropFirst(digits.count).prefix(2)
+        if suffix == ". " || suffix == ") " {
+          marker = String(number + 1) + suffix
+          markerLength += digits.count
+        }
+      }
+      if let marker {
+        if item.count == markerLength, NSMaxRange(prefix) == s.length || s.character(at: NSMaxRange(prefix)) == 10 {
+          replaceRich(prefix, NSAttributedString(string: ""))
+        } else {
+          replaceRich(target, NSAttributedString(string: "\n" + indent + marker))
+        }
+        return true
+      }
     }
     if value == " " {
       if before == "- [ ]" || before == "• [ ]" || before == "• [x]" || before == "- [x]" {
@@ -1746,6 +1674,7 @@ extension Formatting {
       if line.location > 0 && (separator || definition || table) {
         let prior = s.lineRange(for: NSRange(location: line.location - 1, length: 0))
         if table && !separator {
+          guard storage.attribute(RichRun.key("payload"), at: prior.location, effectiveRange: nil) == nil else { return false }
           let alignment = (storage.attribute(RichRun.key("tableHeader"), at: prior.location, effectiveRange: nil)
             ?? storage.attribute(RichRun.key("tableRow"), at: prior.location, effectiveRange: nil)) as? String
           guard let alignment, !alignment.isEmpty, !before.contains("\u{fffc}") else { return false }
@@ -1766,7 +1695,11 @@ extension Formatting {
           }
           row.addAttribute(RichRun.key("tableRow"), value: alignment, range: NSRange(location: 0, length: row.length))
           row.append(NSAttributedString(string: "\n"))
-          replaceRich(prefix, row)
+          // Finish the pending Markdown header and first body row together.
+          let complete = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: prior))
+          complete.append(row)
+          let document = RichDocument(body: complete.string, runs: RichDocument.runs(in: complete), embeds: [])
+          replaceRich(NSUnionRange(prior, prefix), document.attributed())
           return true
         }
         if prior.length <= 8192 && storage.attribute(RichRun.key("fence"), at: prior.location, effectiveRange: nil) == nil {
@@ -1799,7 +1732,7 @@ extension Formatting {
       guard let map = try? JSONDecoder().decode(Mapping.self, from: Data(json.utf8)) else { return false }
       for (i, run) in previous.enumerated() {
         let a = map.offsets[2*i], b = map.offsets[2*i+1]
-        if b > a { part.addAttribute(run.key, value: run.value, range: NSRange(location: a, length: b-a)) }
+        if b > a { run.apply(to: part, in: NSRange(location: a, length: b-a)) }
       }
     }
     if value == "\n", !part.string.hasSuffix("\n") { part.append(NSAttributedString(string: "\n")) }
@@ -1808,4 +1741,144 @@ extension Formatting {
     return true
   }
 
+}
+
+extension Formatting {
+  /// Returns true when a rich-mode character edit is ordinary prose typing inside
+  /// an existing body paragraph with no semantic formatting or block classification
+  /// changes, so we can skip repainting attributes and disrupting TextKit 2 layout.
+  static func isOrdinaryBodyProseEdit(_ span: NSRange, in storage: NSAttributedString) -> Bool {
+    guard span.length > 0, NSMaxRange(span) <= storage.length
+    else { return false }
+    let ns = (storage as? NSMutableAttributedString).map { $0.mutableString as NSString } ?? (storage.string as NSString)
+    // Empty and body paragraphs have identical typography. When Return
+    // appends a clean body line, native typing already supplied its style.
+    if span.length == 1, NSMaxRange(span) == ns.length, ns.character(at: span.location) == 10,
+      span.location > 0, ns.character(at: span.location - 1) == 10,
+      let style = storage.attribute(.paragraphStyle, at: span.location, effectiveRange: nil) as? NSParagraphStyle,
+      let font = storage.attribute(.font, at: span.location, effectiveRange: nil) as? EditorFont,
+      style == HaruDocumentTypography.defaultBodyStyle(base: font),
+      storage.attribute(RichRun.key("fence"), at: span.location, effectiveRange: nil) == nil,
+      storage.attribute(RichRun.key("quote"), at: span.location, effectiveRange: nil) == nil,
+      storage.attribute(RichRun.key("heading"), at: span.location, effectiveRange: nil) == nil
+    { return true }
+    let inserted = ns.substring(with: span)
+    for scalar in inserted.unicodeScalars {
+      if scalar == "\n" || scalar == "\r" || scalar == "\t"
+        || scalar.value == 0xFFFC || scalar.value == 0x2610 || scalar.value == 0x2611
+      {
+        return false
+      }
+    }
+    let line = ns.lineRange(for: span)
+    let lineEnd = line.length > 0 && ns.character(at: NSMaxRange(line) - 1) == 10
+      ? NSMaxRange(line) - 1 : NSMaxRange(line)
+    let contentLength = lineEnd - line.location
+    // If the line was previously empty, neighbor paragraph spacing may depend on nextIsEmpty.
+    guard contentLength > span.length else { return false }
+    let specialKeys: [NSAttributedString.Key] = [
+      .attachment, .link,
+      RichRun.key("fence"), RichRun.key("heading"), RichRun.key("quote"),
+      RichRun.key("tableHeader"), RichRun.key("tableRow"), RichRun.key("rule"),
+      RichRun.key("code"), RichRun.key("url"), RichRun.key("footnote"),
+      RichRun.key("math"), RichRun.key("wiki"), RichRun.key("image"),
+      Formatting.checkMarker, Formatting.inlineCodePill,
+      Formatting.codeBlockLine, Formatting.quoteBlockLine,
+      Formatting.calloutKind, Formatting.tableColumnStops,
+    ]
+    var hasSpecial = false
+    storage.enumerateAttributes(in: line, options: []) { attrs, _, stop in
+      for key in specialKeys where attrs[key] != nil {
+        hasSpecial = true
+        stop.pointee = true
+        return
+      }
+    }
+    return !hasSpecial
+  }
+
+  /// Plan the entire slash command before touching the live document. A
+  /// footnote replaces the trigger and the tail in one attributed patch.
+  static func slashInsertion(_ command: String, in storage: NSAttributedString, trigger: NSRange)
+    -> EditorReplacement?
+  {
+    guard command == "formula" || command == "footnote",
+      trigger.location >= 0, trigger.length >= 0, trigger.location <= storage.length - trigger.length,
+      let (range, part) = insertion(command, label: nil, storage: storage,
+        selection: NSRange(location: NSMaxRange(trigger), length: 0)),
+      range.location == NSMaxRange(trigger)
+    else { return nil }
+    return EditorReplacement(NSRange(location: trigger.location, length: trigger.length + range.length),
+      part, select: command == "formula")
+  }
+
+  static func slashStyle(_ action: WritingAction, in storage: NSAttributedString,
+    trigger triggerRange: NSRange, base: EditorFont
+  ) -> (EditorReplacement, [NSAttributedString.Key: Any]?)? {
+    guard triggerRange.location >= 0, triggerRange.length >= 0,
+      triggerRange.location <= storage.length - triggerRange.length else { return nil }
+    if action.command == "divider" || action.command == "table" {
+      guard let (range, part) = styled(storage, selection: triggerRange, action: action) else { return nil }
+      return (EditorReplacement(range, part), nil)
+    }
+    let ns = storage.string as NSString
+    let lineRange = ns.lineRange(for: triggerRange)
+    guard lineRange.location != NSNotFound, NSMaxRange(lineRange) <= storage.length else { return nil }
+    let relTrigger = NSRange(location: triggerRange.location - lineRange.location, length: triggerRange.length)
+    let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: lineRange))
+    guard NSMaxRange(relTrigger) <= part.length else { return nil }
+    part.replaceCharacters(in: relTrigger, with: "")
+
+    let hasTrailingNewline = part.length > 0 && (part.string as NSString).character(at: part.length - 1) == 10
+    let contentLen = hasTrailingNewline ? part.length - 1 : part.length
+    let contentRange = NSRange(location: 0, length: contentLen)
+
+    let blockKeys = action.command == "code"
+      ? ["heading", "quote", "fence", "bold", "italic", "strike", "underline", "highlight", "code", "link", "url", "math", "footnote", "wiki", "image"]
+      : ["heading", "quote", "fence"]
+    for name in blockKeys {
+      part.removeAttribute(RichRun.key(name), range: NSRange(location: 0, length: part.length))
+    }
+
+    var postTypingAttributes: [NSAttributedString.Key: Any]? = nil
+    var targetCaretOffset = lineRange.location + relTrigger.location
+
+    if action.command == "code" {
+      for attr in [NSAttributedString.Key.link, .backgroundColor, .underlineStyle, .strikethroughStyle, .baselineOffset] {
+        part.removeAttribute(attr, range: NSRange(location: 0, length: part.length))
+      }
+      if part.length == 0 { part.append(NSAttributedString(string: "\n")) }
+      part.addAttribute(RichRun.key("fence"), value: "", range: NSRange(location: 0, length: part.length))
+      postTypingAttributes = HaruDocumentTypography.codeTypingAttributes(language: "", base: base, lineCount: 1, firstLine: true)
+    } else if action.marker.hasPrefix("#") {
+      let level = max(1, min(6, action.marker.count - 1))
+      if contentLen > 0 {
+        part.addAttribute(RichRun.key("heading"), value: String(level), range: contentRange)
+      }
+      var attrs = HaruDocumentTypography.defaultTypingAttributes(base: base)
+      attrs[RichRun.key("heading")] = String(level)
+      attrs[.font] = HaruDocumentTypography.headingFont(level: level, base: base)
+      postTypingAttributes = attrs
+    } else if action.marker.hasPrefix("> ") {
+      if part.length == 0 { part.append(NSAttributedString(string: "\n")) }
+      let quoteRange = NSRange(location: 0, length: part.length)
+      if part.length > 0 {
+        part.addAttribute(RichRun.key("quote"), value: action.marker == "> " ? "1" : "NOTE", range: quoteRange)
+      }
+      var attrs = HaruDocumentTypography.defaultTypingAttributes(base: base)
+      attrs[RichRun.key("quote")] = action.marker == "> " ? "1" : "NOTE"
+      postTypingAttributes = attrs
+    } else if ["- [ ] ", "• ", "1. "].contains(action.marker) {
+      let token = action.marker == "- [ ] " ? "☐ " : action.marker
+      let partNS = part.string as NSString
+      let prefix = partNS.range(of: #"^(?:[☐☑•]|\d+\.) "#, options: .regularExpression)
+      let old = prefix.location == NSNotFound ? NSRange(location: 0, length: 0) : prefix
+      part.replaceCharacters(in: old, with: token)
+      targetCaretOffset = lineRange.location + token.utf16.count + max(0, relTrigger.location - old.length)
+    }
+
+    let caret = min(max(0, targetCaretOffset), storage.length - lineRange.length + part.length)
+    return (EditorReplacement(lineRange, part, selection: NSRange(location: caret, length: 0)),
+      postTypingAttributes)
+  }
 }

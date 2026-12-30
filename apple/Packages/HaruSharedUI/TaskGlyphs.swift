@@ -172,10 +172,10 @@
     let accessibilityHint: String
     let tooltip: String
 
-    /// Regular incomplete tasks show a subtle checkmark preview on hover.
-    /// Workflow tasks NEVER show a completion preview because clicking opens a menu.
+    /// Completion controls use subtle accent ring/fill hover styling rather than
+    /// previewing a completed checkmark before the user acts.
     var showsCompletionPreviewOnHover: Bool {
-      !isWorkflow && !isCompleted && !isCanceled
+      false
     }
 
     /// Returns the inline status text to display for a given view mode.
@@ -268,9 +268,9 @@
   }
 
   /// Unified SwiftUI circular task state control.
-  /// - Regular tasks: left-click toggles completion; hover shows a subtle checkmark preview.
-  /// - Workflow tasks: left-click ALWAYS opens the workflow status picker in every state;
-  ///   hover emphasizes the current glyph without a completion checkmark preview.
+  /// - Regular tasks: left-click toggles completion with tactile ring/fill/scale states
+  ///   (never previewing a completed checkmark on hover).
+  /// - Workflow tasks: left-click ALWAYS opens the workflow status picker in every state.
   struct TaskStateControl: View {
     @ObservedObject var w: TaskList
     let row: Todo
@@ -279,28 +279,81 @@
     var interactive: Bool = true
     var disabled: Bool = false
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @SwiftUI.State private var hovered = false
+    @SwiftUI.State private var pressed = false
+    @SwiftUI.State private var settleScale: CGFloat = 1.0
     @SwiftUI.State private var showingPicker = false
 
     private var presentation: TaskStatePresentation {
       w.statePresentation(for: row)
     }
 
-    private var activeSymbol: String {
-      if hovered && presentation.showsCompletionPreviewOnHover {
-        return "checkmark.circle"
-      }
-      return presentation.symbol
+    private var isRegularCircular: Bool {
+      !presentation.isWorkflow && !presentation.isCanceled
     }
 
     private var activeTint: Color {
-      if hovered && presentation.showsCompletionPreviewOnHover {
-        return HaruColors.statusDone.opacity(0.75)
+      if presentation.isCompleted {
+        return HaruColors.statusDone
       }
-      if hovered && presentation.isWorkflow {
-        return presentation.tint == .secondary ? .primary : presentation.tint
+      if presentation.isCanceled {
+        return HaruColors.secondaryTone(opacity: 0.7)
       }
-      return presentation.tint
+      if presentation.isWorkflow {
+        if hovered && interactive && !disabled {
+          return presentation.tint == .secondary ? Kind.tasks.tint : presentation.tint
+        }
+        return presentation.tint
+      }
+      return (hovered && interactive && !disabled)
+        ? Kind.tasks.tint
+        : HaruColors.secondaryTone(opacity: 0.48)
+    }
+
+    private var hoverFillColor: Color {
+      guard hovered && interactive && !disabled && !presentation.isCompleted && !presentation.isCanceled else {
+        return .clear
+      }
+      return (presentation.isWorkflow && presentation.tint != .secondary ? presentation.tint : Kind.tasks.tint)
+        .opacity(0.14)
+    }
+
+    private var currentScale: CGFloat {
+      guard !reduceMotion else { return 1.0 }
+      if pressed && interactive && !disabled { return 0.88 }
+      return settleScale
+    }
+
+    @ViewBuilder
+    private func glyphBody(for current: TaskStatePresentation) -> some View {
+      if isRegularCircular {
+        ZStack {
+          Circle()
+            .fill(current.isCompleted ? HaruColors.statusDone : hoverFillColor)
+            .scaleEffect(current.isCompleted ? 1.0 : (hovered ? 1.0 : 0.7))
+          Circle()
+            .strokeBorder(activeTint, lineWidth: max(1.35, size * 0.1))
+          if current.isCompleted {
+            Image(systemName: "checkmark")
+              .font(.system(size: max(8, size * 0.56), weight: .bold))
+              .foregroundStyle(Color.white)
+              .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
+          }
+        }
+        .frame(width: size, height: size)
+      } else {
+        ZStack {
+          if hovered && interactive && !disabled && !current.isCompleted && !current.isCanceled {
+            Circle()
+              .fill(hoverFillColor)
+              .frame(width: size + 2, height: size + 2)
+          }
+          Image(systemName: current.symbol)
+            .font(.system(size: size, weight: current.isCompleted ? .semibold : .regular))
+            .foregroundStyle(activeTint)
+        }
+      }
     }
 
     var body: some View {
@@ -314,18 +367,41 @@
           showingPicker = true
         }
       } label: {
-        Image(systemName: activeSymbol)
-          .font(.system(size: size, weight: current.isCompleted ? .semibold : .regular))
-          .foregroundStyle(activeTint)
-          .scaleEffect(hovered && interactive && !disabled ? 1.06 : 1.0)
+        glyphBody(for: current)
+          .scaleEffect(currentScale)
           .frame(width: hitTarget, height: hitTarget)
           .contentShape(Rectangle())
-          .animation(.easeOut(duration: 0.1), value: hovered)
-          .animation(.easeOut(duration: 0.16), value: current.symbol)
+          .animation(reduceMotion ? nil : .easeOut(duration: hovered ? 0.10 : 0.12), value: hovered)
+          .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: pressed)
+          .animation(reduceMotion ? nil : .easeOut(duration: current.isCompleted ? 0.18 : 0.14), value: current.isCompleted)
       }
       .buttonStyle(.plain)
       .disabled(!interactive || disabled || row.trashed)
       .onHover { hovered = $0 }
+      .simultaneousGesture(
+        DragGesture(minimumDistance: 0)
+          .onChanged { _ in
+            guard interactive && !disabled && !row.trashed else { return }
+            if !pressed { pressed = true }
+          }
+          .onEnded { _ in
+            if pressed { pressed = false }
+          }
+      )
+      .onChange(of: current.isCompleted) { _, nowCompleted in
+        guard !reduceMotion, nowCompleted else {
+          settleScale = 1.0
+          return
+        }
+        withAnimation(.easeOut(duration: 0.09)) {
+          settleScale = 1.06
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
+          withAnimation(.easeOut(duration: 0.09)) {
+            settleScale = 1.0
+          }
+        }
+      }
       .accessibilityLabel(current.accessibilityLabel)
       .accessibilityHint(current.accessibilityHint)
       .haruTooltip(interactive && !row.trashed ? current.tooltip : "")
@@ -475,21 +551,6 @@
       }
       #endif
     }
-  }
-
-  enum TaskDateField: Equatable {
-    case planned
-    case due
-  }
-
-  /// One visible task Date, with enough context to keep both legacy fields
-  /// editable until they are migrated.
-  struct TaskDatePresentation: Equatable {
-    let date: Date
-    let field: TaskDateField
-    let hasAdditional: Bool
-    let planned: Date?
-    let due: Date?
   }
 
   enum TaskDisclosureMetrics {

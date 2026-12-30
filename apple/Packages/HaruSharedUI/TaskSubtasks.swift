@@ -11,7 +11,6 @@
     case manual
     case priority
     case dueDate
-    case plannedDate
     case title
     case modified
 
@@ -20,7 +19,6 @@
       case .manual: String(localized: "Manual")
       case .priority: String(localized: "Priority")
       case .dueDate: String(localized: "Due date")
-      case .plannedDate: String(localized: "Planned date")
       case .title: String(localized: "Title")
       case .modified: String(localized: "Modified")
       }
@@ -59,13 +57,7 @@
 
     var visibleProperties: Set<TaskPropertyKey> {
       get {
-        var keys = Set(visiblePropertyRawValues.compactMap(TaskPropertyKey.init(rawValue:)))
-        if keys.contains(.planned) || keys.contains(.due) {
-          keys.insert(.date)
-          keys.remove(.planned)
-          keys.remove(.due)
-        }
-        return keys
+        TaskPropertyKey.migrated(Set(visiblePropertyRawValues))
       }
       set { visiblePropertyRawValues = newValue.map(\.rawValue).sorted() }
     }
@@ -121,7 +113,7 @@
           ) { prefs.completed = $0 }
         }
 
-        Toggle("Nested subtasks", isOn: $prefs.nested)
+        NativePanel("Nested subtasks", isOn: $prefs.nested)
           .font(HaruTypography.compactControl)
           .toggleStyle(.switch)
           .controlSize(.mini)
@@ -136,6 +128,7 @@
       }
       .padding(12)
       .frame(width: 286)
+      .environment(\.nativeInspectorControls, true)
     }
   }
 
@@ -198,17 +191,6 @@
       case .dueDate:
         tasks.sorted {
           switch ($0.date, $1.date) {
-          case let (d0?, d1?):
-            if d0 != d1 { return d0 < d1 }
-            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-          case (_?, nil): return true
-          case (nil, _?): return false
-          case (nil, nil): return ($0.position ?? Int.max, $0.name) < ($1.position ?? Int.max, $1.name)
-          }
-        }
-      case .plannedDate:
-        tasks.sorted {
-          switch ($0.planned, $1.planned) {
           case let (d0?, d1?):
             if d0 != d1 { return d0 < d1 }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
@@ -442,8 +424,10 @@
                   .clipped()
                   .opacity(suppressed ? 0 : 1)
                 }
+                .transition(.offset(y: -6).combined(with: .opacity))
               }
             }
+            .transition(.offset(y: -6).combined(with: .opacity))
             .animation(reduceMotion ? nil : DragDropTuning.displacementSpring, value: dropTargetID)
           }
 
@@ -674,12 +658,11 @@
     }
 
     private var dateColor: Color {
-      guard let presentation = w.taskDatePresentation(for: child) else { return .secondary }
-      if presentation.field == .due, !isCompleted, !isCanceled,
-        presentation.date < Calendar.current.startOfDay(for: Date()) {
+      guard let presentation = child.taskDate else { return .secondary }
+      if !isCompleted, !isCanceled, presentation.overdue() {
         return HaruColors.statusOverdue
       }
-      if !isCompleted, !isCanceled, Calendar.current.isDateInToday(presentation.date) {
+      if !isCompleted, !isCanceled, Calendar.current.isDateInToday(presentation.due) {
         return Kind.tasks.tint
       }
       return .secondary
@@ -714,7 +697,7 @@
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .opacity(hovering || isSelected || w.selecting || voiceOver ? 1 : 0)
+            .opacity(hovering || isSelected || voiceOver ? 1 : 0)
             .allowsHitTesting(hovering || isSelected || w.selecting || voiceOver)
             .accessibilityLabel(isSelected ? "Deselect \(child.name)" : "Select \(child.name)")
           #else
@@ -864,7 +847,7 @@
           Image(systemName: "hand.raised.fill")
             .font(.system(size: 10))
             .foregroundStyle(HaruColors.statusOverdue)
-            .haruTooltip(String(localized: "Blocked"))
+            .haruTooltip(w.blockedTooltipDetail(for: child) ?? String(localized: "Blocked"), placement: .top)
         }
 
         if visible.contains(.labels), !assignedTags.isEmpty {
@@ -882,14 +865,14 @@
             .lineLimit(1)
         }
 
-        if visible.contains(.estimate), let duration = child.duration {
+        if visible.contains(.estimate), let duration = child.estimate {
           Text(formatDuration(duration))
             .font(.caption.monospacedDigit())
             .foregroundStyle(.tertiary)
         }
 
-        if visible.contains(.date), let presentation = w.taskDatePresentation(for: child) {
-          Text(verbatim: formatCompactDate(presentation.date) + (presentation.hasAdditional ? " +" : ""))
+        if visible.contains(.date), let presentation = child.taskDate {
+          Text(verbatim: presentation.label)
             .font(.caption.monospacedDigit())
             .foregroundStyle(dateColor)
         }
@@ -910,7 +893,6 @@
     let onExpand: () -> Void
     let onPasteLines: ([String]) -> Void
 
-    @FocusState private var iosFocused: Bool
 
     var body: some View {
       HStack(spacing: 6) {
@@ -934,11 +916,9 @@
           )
           .frame(height: 22)
         #else
-          TextField(placeholder, text: $text)
-            .font(.callout)
-            .focused($iosFocused)
-            .submitLabel(.done)
-            .onSubmit(onSubmitAndContinue)
+          PopoverField(text: $text, placeholder: placeholder, inline: true, escape: onCancel,
+            submit: onSubmitAndContinue)
+            .id(focusNonce)
             .onChange(of: text) { _, newValue in
               let lines = newValue
                 .components(separatedBy: .newlines)
@@ -948,33 +928,14 @@
                 onPasteLines(lines)
               }
             }
-            .onAppear {
-              DispatchQueue.main.async { iosFocused = true }
-            }
-            .onChange(of: focusNonce) {
-              DispatchQueue.main.async { iosFocused = true }
-            }
         #endif
 
-        Button(action: onExpand) {
-          Image(systemName: "arrow.up.left.and.arrow.down.right")
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .frame(width: 22, height: 22)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        NativeChoice(label: "Expand subtask composer", title: "",
+          symbol: "arrow.up.left.and.arrow.down.right", action: onExpand)
         .haruTooltip(String(localized: "Expand composer"))
         .accessibilityLabel("Expand subtask composer")
 
-        Button(action: onCancel) {
-          Image(systemName: "xmark")
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(.tertiary)
-            .frame(width: 20, height: 22)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        NativeChoice(label: "Cancel subtask creation", title: "", symbol: "xmark", action: onCancel)
         .haruTooltip(String(localized: "Cancel"))
         .accessibilityLabel("Cancel subtask creation")
       }

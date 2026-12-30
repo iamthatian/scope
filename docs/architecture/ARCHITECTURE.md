@@ -18,6 +18,8 @@ V1 ships three independently purchasable applications. Tasks, Notes and Journal 
 
 Share persistence and replication libraries. Keep each product’s schemas, state and navigation independent.
 
+See [Native workspaces](NATIVE_WORKSPACES.md) for pane ownership, migration status and verification.
+
 ## **2. High-level system architecture**
 
 No developer-operated servers. Each Apple device maintains its own local replica of the user's data.
@@ -571,6 +573,8 @@ Projects, tags, search, attachments and references are shared services, not addi
 Focus can initially be a functionality of Tasks, with Tracker aggregating the resulting sessions. It does not require its own app.
 
 ## **18. Shared editor**
+
+See [Editor transactions](EDITOR_TRANSACTIONS.md) for the current native editing lifecycle and benchmark commands.
 
 Notes, Journal, task descriptions and textual Doodle cards should reuse one editing system.
 

@@ -124,10 +124,15 @@ pub fn blob_keys(row: &Value) -> impl Iterator<Item = &str> {
         .flat_map(|m| m.values())
         .filter_map(|item| item["key"].as_str())
         .chain(
-            row["richRuns"]
+            row["richBlocks"]
                 .as_array()
                 .into_iter()
                 .flatten()
+                .flat_map(|b| {
+                    let cells = crate::rich::table_cells(b)
+                        .flat_map(|c| c["runs"].as_array().into_iter().flatten());
+                    b["marks"].as_array().into_iter().flatten().chain(cells)
+                })
                 .filter(|r| r["kind"] == "url" || r["kind"] == "image")
                 .filter_map(|r| r["value"].as_str()?.strip_prefix("haru-file:")),
         )
@@ -146,8 +151,15 @@ pub fn has_attachments(row: &Value) -> bool {
 /// Render a document's body with inline embeds expanded to Markdown links for
 /// plain-Markdown export, plus any unembedded shelf attachments appended.
 pub fn export_markdown(row: &Value) -> String {
+    export_markdown_with_labels(row, &std::collections::BTreeMap::new())
+}
+
+pub(crate) fn export_markdown_with_labels(
+    row: &Value,
+    labels: &std::collections::BTreeMap<&str, &str>,
+) -> String {
     let projected;
-    let row = if row["richVersion"] == 1 {
+    let row = if row["richVersion"] == 2 {
         projected = crate::rich::export(row);
         &projected
     } else {
@@ -184,6 +196,8 @@ pub fn export_markdown(row: &Value) -> String {
                 Domain::Journal => "Journal entry",
             };
             out.push_str(&format!("[{label}]({})", domain.link(uuid)));
+        } else if let Some(label) = labels.get(id.as_str()) {
+            out.push_str(label);
         }
         last = byte + '\u{fffc}'.len_utf8();
     }

@@ -54,6 +54,13 @@ import SwiftUI
   private var item: SidebarItem?
   private var inset: CGFloat = 0
   private var environment = EnvironmentValues()
+  private struct GlyphKey: Equatable {
+    let name: String
+    let size: CGFloat
+    let weight: NSFont.Weight
+    let color: NSColor
+  }
+  private var glyphKey: GlyphKey?
   private var glyph: NSImage?
   private static func paragraph(alignment: NSTextAlignment) -> NSParagraphStyle {
     let paragraph = NSMutableParagraphStyle()
@@ -133,17 +140,7 @@ import SwiftUI
     }
     let editing = next.editor != nil
     let project = next.style == .project
-    glyph = nil
-    if !project, let name = next.icon, let image = symbol(name, font.pointSize, next.style == .compose ? .semibold : .regular) {
-      let color: NSColor
-      if let iconTint = next.iconTint {
-        color = NSColor(iconTint)
-      } else {
-        let subdued = next.isFooter ? NSColor.secondaryLabelColor.withAlphaComponent(0.8) : .secondaryLabelColor
-        color = (next.style == .note && !next.isFooter) || next.selected ? NSColor(next.tint) : subdued
-      }
-      glyph = image.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color]).applying(.preferringMonochrome()))
-    }
+    updateGlyph(for: next)
     primary = button(primary, heading || editing ? nil : next.title) { [weak self] in self?.item?.activate() }
     // The primary hit region sits behind every accessory, including when it
     // is recreated after inline editing and the icon control is still mounted.
@@ -154,16 +151,35 @@ import SwiftUI
     primary?.setAccessibilityValue(next.count > 0 ? String(next.count) : "")
     primary?.direct = next.drag != nil
     icon = button(icon, next.editIcon != nil ? String(localized: "Edit icon and color for \(next.title)") : nil,
-      next.icon, size: 13, color: NSColor(next.iconTint ?? next.tint)) { [weak self] in self?.item?.editIcon?() }
+      next.icon, size: 14, weight: .medium, color: resolvedColor(next.iconTint ?? next.tint)) { [weak self] in self?.item?.editIcon?() }
     let expandTitle = next.expanded ? String(localized: "Collapse \(next.title)") : String(localized: "Expand \(next.title)")
     disclosure = button(disclosure, next.toggle != nil && !editing ? expandTitle : nil,
       next.expanded ? "arrowtriangle.down.fill" : (rtl ? "arrowtriangle.left.fill" : "arrowtriangle.right.fill"),
-      size: 7) { [weak self] in self?.item?.toggle?() }
+      size: 7, color: decorativeControlColor) { [weak self] in self?.item?.toggle?() }
+    if let disclosure, !reused, old?.expanded != next.expanded, window?.isVisible == true,
+      !environment.accessibilityReduceMotion {
+      // Rotate the new glyph from its previous direction without moving its hit area.
+      disclosure.wantsLayer = true
+      // AppKit anchors the backing layer at a corner. Keep its anchor intact
+      // and rotate around the button center in the flipped cell coordinates.
+      let center = CGPoint(x: disclosure.bounds.midX, y: disclosure.bounds.midY)
+      let start: CGFloat = next.expanded != rtl ? -.pi / 2 : .pi / 2
+      let turn = CAKeyframeAnimation(keyPath: "transform")
+      turn.values = (0...10).map { step in
+        let transform = CGAffineTransform(translationX: center.x, y: center.y)
+          .rotated(by: start * CGFloat(10 - step) / 10)
+          .translatedBy(x: -center.x, y: -center.y)
+        return NSValue(caTransform3D: CATransform3DMakeAffineTransform(transform))
+      }
+      turn.duration = 0.16
+      turn.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      disclosure.layer?.add(turn, forKey: "disclosure")
+    }
     let trailingTitle = project && (editing || next.menu != nil) ? (editing ? String(localized: "Confirm rename") :
       String(localized: "Actions for \(next.title)")) : next.add?.label
     trailing = button(trailing, trailingTitle, project ? (editing ? "checkmark.circle.fill" : "ellipsis") : "plus",
       size: project ? (editing ? 16 : 12) : 10, weight: editing ? .medium : .semibold,
-      color: editing ? NSColor(next.tint) : .secondaryLabelColor) { [weak self] in
+      color: editing ? resolvedColor(next.tint) : decorativeControlColor) { [weak self] in
         guard let self else { return }
         if let editor = self.editor {
           guard (editor.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
@@ -176,6 +192,90 @@ import SwiftUI
     if editing { mountEditor() } else { discardEditor() }
     needsLayout = true
     needsDisplay = true
+  }
+
+  private var decorativeControlColor: NSColor {
+    #if TASKS || NOTES || JOURNAL
+      resolvedColor(HaruColors.decorativeControl)
+    #else
+      .tertiaryLabelColor
+    #endif
+  }
+
+  private var primaryTextColor: NSColor {
+    #if TASKS || NOTES || JOURNAL
+      NSColor(HaruColors.textPrimary)
+    #else
+      .labelColor
+    #endif
+  }
+
+  private var secondaryTextColor: NSColor {
+    #if TASKS || NOTES || JOURNAL
+      NSColor(HaruColors.textSecondary)
+    #else
+      .secondaryLabelColor
+    #endif
+  }
+
+  private var tertiaryTextColor: NSColor {
+    #if TASKS || NOTES || JOURNAL
+      NSColor(HaruColors.textTertiary)
+    #else
+      .tertiaryLabelColor
+    #endif
+  }
+
+  private func resolvedColor(_ color: Color) -> NSColor {
+    var out = NSColor(color)
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      out = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
+    }
+    return out
+  }
+
+  private func updateGlyph(for next: SidebarItem) {
+    guard next.style != .project, let name = next.icon else {
+      glyphKey = nil
+      glyph = nil
+      return
+    }
+    let glyphSize: CGFloat = next.isFooter ? 13.5 : (next.style == .compose ? 13 : 14.5)
+    let glyphWeight: NSFont.Weight = next.style == .compose ? .semibold : .medium
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      let color: NSColor
+      if let iconTint = next.iconTint {
+        color = NSColor(iconTint).usingColorSpace(.sRGB) ?? NSColor(iconTint)
+      } else {
+        let subdued = next.isFooter ? secondaryTextColor.withAlphaComponent(0.85) : secondaryTextColor
+        let chosen = (next.style == .note && !next.isFooter) || next.selected ? NSColor(next.tint) : subdued
+        color = chosen.usingColorSpace(.sRGB) ?? chosen
+      }
+      // Resolve dynamic colors before comparing across appearance changes.
+      let key = GlyphKey(name: name, size: glyphSize, weight: glyphWeight, color: color)
+      guard glyphKey != key else { return }
+      glyph = symbol(name, glyphSize, glyphWeight)?.withSymbolConfiguration(
+        NSImage.SymbolConfiguration(paletteColors: [color]))
+      glyphKey = glyph == nil ? nil : key
+    }
+  }
+
+  private func refreshAppearanceColors() {
+    guard let item else { return }
+    updateGlyph(for: item)
+    icon?.contentTintColor = resolvedColor(item.iconTint ?? item.tint)
+    disclosure?.contentTintColor = decorativeControlColor
+    if item.editor != nil {
+      trailing?.contentTintColor = resolvedColor(item.tint)
+    } else if trailing?.reveal != true {
+      trailing?.contentTintColor = decorativeControlColor
+    }
+    needsDisplay = true
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    refreshAppearanceColors()
   }
 
   private func symbol(_ name: String, _ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSImage? {
@@ -242,7 +342,13 @@ import SwiftUI
         #else
         color = NSColor.labelColor.withAlphaComponent(0.095)
         #endif
-      } else { color = NSColor.labelColor.withAlphaComponent(0.06) }
+      } else {
+        #if TASKS || NOTES || JOURNAL
+        color = NSColor(HaruColors.surfaceHover)
+        #else
+        color = NSColor.labelColor.withAlphaComponent(0.06)
+        #endif
+      }
       color.setFill()
       shape.fill()
       if targeted && !(item.isFooter && (item.icon == "trash" || item.icon == "trash.fill")) {
@@ -271,7 +377,7 @@ import SwiftUI
       let caption = item.style == .caption
       label(caption ? item.title.localizedUppercase : item.title, at: row.minX + (caption ? 9 : 10),
         end: row.maxX - (trailing == nil ? 0 : 34), y: caption ? row.maxY - 8 : 11,
-        font: font, color: .secondaryLabelColor)
+        font: font, color: tertiaryTextColor)
       return
     }
     if let image = glyph {
@@ -285,17 +391,17 @@ import SwiftUI
     if item.count > 0 {
       let small = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
       let length = ceil((String(item.count) as NSString).size(withAttributes: [.font: small]).width)
-      label(String(item.count), at: end - length - 2, end: end, y: row.midY, font: small, color: .secondaryLabelColor)
+      label(String(item.count), at: end - length - 2, end: end, y: row.midY, font: small, color: tertiaryTextColor)
       end -= length + 10
     }
     label(item.title, at: titleX, end: end, y: row.midY, font: font,
-      color: (item.isFooter && !item.selected) || item.style == .create ? .secondaryLabelColor : .labelColor)
+      color: (item.isFooter && !item.selected) || item.style == .create ? secondaryTextColor : primaryTextColor)
   }
 
   private func revealActions() {
     guard let trailing else { return }
     let visible = !trailing.reveal || hovering || panel != nil || window?.firstResponder === trailing
-    if trailing.reveal { trailing.contentTintColor = panel != nil ? .labelColor : .secondaryLabelColor }
+    if trailing.reveal { trailing.contentTintColor = panel != nil ? primaryTextColor : secondaryTextColor }
     trailing.alphaValue = visible ? 1 : 0
     trailing.setAccessibilityHidden(false)
   }
@@ -323,12 +429,12 @@ import SwiftUI
     hint = text
     #if TASKS || NOTES || JOURNAL
     var tip = HaruTooltipContent(title: text)
-    #if TASKS
-    if item.style == .compose, let commands = environment.haruCommandRegistry {
-      tip = HaruTooltipContent.command(.newTask, titleOverride: text).resolved(using: commands)
+    if control === primary {
+      guard let preview = item.tooltip?() else { return }
+      tip = preview
     }
-    #endif
-    _ = haruRequestTooltip(id: tipID, content: tip, in: control.frame,
+    tip.preferredPlacement = rtl ? .leading : .trailing
+    _ = haruRequestTooltip(id: tipID, content: tip, in: row,
       coordinator: environment.haruTooltipCoordinator)
     #endif
   }
@@ -465,6 +571,7 @@ import SwiftUI
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
+    if window != nil { refreshAppearanceColors() }
     #if TASKS
     if window != nil {
       MacDragController.shared.register(.init(view: self,
@@ -497,6 +604,7 @@ import SwiftUI
   }
 
   private func clear() {
+    disclosure?.layer?.removeAnimation(forKey: "disclosure")
     closeMenu()
     clearHover()
     target(false)

@@ -23,7 +23,7 @@ extension TaskList {
       return
     }
     let calendar = Calendar.current
-    let start = task.planned ?? rule.cursor
+    let start = task.scheduledStart ?? rule.cursor
     var goal = HabitGoal(from: HabitGoal.dayKey(max(start, Date())))
     if rule.unit != "day" {
       goal.schedule = .weekdays
@@ -38,7 +38,7 @@ extension TaskList {
     habit.detailRuns = task.richRuns
     habit.labels = task.tagIDs
     habit.endDay = rule.until.map { HabitGoal.dayKey($0) }
-    habit.duration = task.duration
+    habit.duration = task.estimate
     habit.plannedMinute = minute(start) == 0 ? nil : minute(start)
     habit.reminderMinute = task.reminder.map(minute)
     let row = CollectionRecord(habit: habit, kind: .habit, name: task.name, revision: 1)
@@ -74,7 +74,7 @@ extension TaskList {
     if let end = habit.endDay.flatMap(HabitGoal.localDate) {
       rule.until = calendar.date(bySettingHour: 23, minute: 59, second: 59, of: end)
     }
-    var payload = Todo(id: id, title: record.name, planned: planned, recurrence: rule)
+    var payload = Todo(id: id, title: record.name, taskDate: TaskDate(planned, timed: true), recurrence: rule)
     if let reminder = habit.reminderMinute {
       payload.reminder = calendar.date(bySettingHour: reminder / 60, minute: reminder % 60, second: 0, of: day)
     }

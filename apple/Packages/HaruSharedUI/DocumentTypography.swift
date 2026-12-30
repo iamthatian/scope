@@ -65,8 +65,11 @@
 
   /// Dynamic line-number gutter width (minimum 24 pt, expands for 3+ digit line counts).
   static func codeGutterWidth(lineCount: Int, scale s: CGFloat) -> CGFloat {
-    let digits = max(2, String(max(1, lineCount)).count)
-    return max(24 * s, CGFloat(digits) * 8.5 * s + 8 * s)
+    codeGutterWidth(digits: String(max(1, lineCount)).count, scale: s)
+  }
+
+  static func codeGutterWidth(digits: Int, scale s: CGFloat) -> CGFloat {
+    return max(24 * s, CGFloat(max(2, digits)) * 8.5 * s + 8 * s)
   }
 
   /// Leading text indent inside a code block: left card padding (12) + optional gutter + gap.
@@ -195,7 +198,9 @@
     let s = scale(for: base)
     let desired = desiredSpacing(for: kind, scale: s)
     let before: CGFloat
-    if isFirstBlock {
+    if case .quote(true, _) = kind {
+      before = desired.before
+    } else if isFirstBlock {
       before = 0
     } else if case .tableRow = kind {
       before = desired.before
@@ -232,12 +237,12 @@
       style.minimumLineHeight = roundToHalf(22 * s)
       style.lineHeightMultiple = 1.2
     case .body, .empty:
-      style.minimumLineHeight = roundToHalf(22 * s)
+      style.minimumLineHeight = roundToHalf(20 * s)
       style.maximumLineHeight = 0
-      style.lineHeightMultiple = 1.38
+      style.lineHeightMultiple = 1.18
     case .listItem(let indent, _, _):
       style.minimumLineHeight = roundToHalf(22 * s)
-      style.lineHeightMultiple = 1.38
+      style.lineHeightMultiple = 1.18
       let levelIndent = CGFloat(indent) * 18 * s
       style.firstLineHeadIndent = levelIndent
       style.headIndent = levelIndent + 18 * s
@@ -258,10 +263,11 @@
       style.headIndent = 12
       style.tailIndent = -12
     case .quote:
-      style.minimumLineHeight = roundToHalf(22 * s)
-      style.lineHeightMultiple = 1.38
-      style.firstLineHeadIndent = 16
-      style.headIndent = 16
+      style.minimumLineHeight = roundToHalf(20 * s)
+      style.lineHeightMultiple = 1.18
+      style.firstLineHeadIndent = 18
+      style.headIndent = 18
+      style.tailIndent = -14
     case .rule:
       style.minimumLineHeight = roundToHalf(16 * s)
     }
@@ -312,7 +318,8 @@
       base: base,
       isFirstBlock: firstLine,
       previousAfter: 0,
-      nextIsEmpty: false
+      nextIsEmpty: false,
+      showLineNumbers: ["latex-source", "mermaid-source"].contains(language) ? false : nil
     ).style
     return [
       .font: codeBlockFont(base: base),
@@ -604,9 +611,9 @@
     guard !lang.isEmpty, !source.isEmpty else { return [] }
     let key = key(language: lang, source: source)
     if let hit = lookup(key) { return hit }
-    // Small blocks parse cheaper than a task hop and keep immediate feedback
-    // while typing; large blocks move to an incremental background session.
-    if source.utf8.count <= 4096 {
+    // Even a one-line block can compile a new Tree-sitter query. Only
+    // parse synchronously when the language already has a cached result.
+    if source.utf8.count <= 4096, cache.keys.contains(where: { $0.language == lang }) {
       return tokens(language: language, source: source)
     }
     let sessionKey = SessionKey(storage: storage, slot: slot)

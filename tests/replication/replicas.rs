@@ -523,7 +523,7 @@ fn v5_upgrade_keeps_outbound_history() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        11
+        14
     );
     drop(conn);
 }
@@ -755,9 +755,8 @@ fn schedule_batch_replicates_and_rejects_a_stale_drag() {
     for (id, at) in [("a", 100.), ("b", 500.)] {
         let mut task = row(Domain::Tasks);
         task["id"] = json!(id);
-        task["planned"] = json!(at);
-        task["duration"] = json!(45);
-        task["date"] = json!(900.);
+        task["taskDate"] = json!({"kind":"timeRange","start":at,"end":at+2700.,"zone":"UTC"});
+        task["estimate"] = json!(120);
         local.save(&task).unwrap();
     }
     send(&mut local, &mut remote);
@@ -767,23 +766,24 @@ fn schedule_batch_replicates_and_rejects_a_stale_drag() {
     });
     let undo = local.change_selection(&movement, true).unwrap();
     send(&mut local, &mut remote);
-    assert_eq!(remote.get("a").unwrap()["planned"], 86500.);
-    assert_eq!(remote.get("b").unwrap()["planned"], 86900.);
-    assert_eq!(remote.get("b").unwrap()["date"], 900.);
+    assert_eq!(remote.get("a").unwrap()["taskDate"]["start"], 86500.);
+    assert_eq!(remote.get("b").unwrap()["taskDate"]["start"], 86900.);
+    assert_eq!(remote.get("b").unwrap()["taskDate"]["end"], 89600.);
+    assert_eq!(remote.get("b").unwrap()["estimate"], 120);
     local.reverse_selection(&undo, 3.).unwrap();
     send(&mut local, &mut remote);
-    assert_eq!(remote.get("a").unwrap()["planned"], 100.);
-    assert_eq!(remote.get("b").unwrap()["planned"], 500.);
+    assert_eq!(remote.get("a").unwrap()["taskDate"]["start"], 100.);
+    assert_eq!(remote.get("b").unwrap()["taskDate"]["start"], 500.);
     let mut pending_drag = movement;
     for target in pending_drag["targets"].as_array_mut().unwrap() {
         target["revision"] = local.get(target["id"].as_str().unwrap()).unwrap()["revision"].clone();
     }
     let mut changed = remote.get("b").unwrap();
     changed["revision"] = json!(changed["revision"].as_u64().unwrap() + 1);
-    changed["planned"] = json!(600.);
+    changed["taskDate"]["start"] = json!(600.);
     remote.save(&changed).unwrap();
     send(&mut remote, &mut local);
     assert!(local.change_selection(&pending_drag, true).is_err());
-    assert_eq!(local.get("a").unwrap()["planned"], 100.);
-    assert_eq!(local.get("b").unwrap()["planned"], 600.);
+    assert_eq!(local.get("a").unwrap()["taskDate"]["start"], 100.);
+    assert_eq!(local.get("b").unwrap()["taskDate"]["start"], 600.);
 }

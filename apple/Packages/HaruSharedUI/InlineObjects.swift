@@ -352,6 +352,23 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
     #endif
   }
 
+  // Layout only. The serialized payload always remains the original source.
+  static let sourceHeight = NSAttributedString.Key("HaruSourceHeight")
+
+  private static func centerPreview(_ storage: NSMutableAttributedString, at index: Int, height: CGFloat) {
+    let text = storage.string as NSString
+    guard index == 0 || text.character(at: index - 1) == 10,
+      index + 1 == text.length || text.character(at: index + 1) == 10 else { return }
+    let line = text.lineRange(for: NSRange(location: index, length: 0))
+    let floor = storage.attribute(sourceHeight, at: index, effectiveRange: nil) as? CGFloat ?? 0
+    let style = NSMutableParagraphStyle()
+    style.alignment = .center
+    style.paragraphSpacingBefore = max(14, (max(56, floor) - height) / 2)
+    // TextKit omits spacing before the first paragraph of the document.
+    style.paragraphSpacing = index == 0 ? max(14, max(56, floor) - height) : style.paragraphSpacingBefore
+    storage.addAttribute(.paragraphStyle, value: style, range: line)
+  }
+
   static func install(_ storage: NSMutableAttributedString, session: RenderSession,
                       visible: @escaping @MainActor (Int) -> Bool, dark: Bool, font: EditorFont, width: CGFloat,
                       local: ((String) -> Data?)?, scope: NSRange? = nil,
@@ -363,11 +380,12 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
     } else {
       scanRange = all
     }
+    let text = storage.string as NSString
     var pending = [ObjectAttachment]()
     let maxWidth = min(520, max(64, width - 16))
     storage.enumerateAttribute(RichRun.key("payload"), in: scanRange, options: .reverse) { value, range, _ in
       guard let raw = value as? String else { return }
-      for i in range.location..<NSMaxRange(range) where (storage.string as NSString).character(at: i) == 0xfffc {
+      for i in range.location..<NSMaxRange(range) where text.character(at: i) == 0xfffc {
         let attrs = storage.attributes(at: i, effectiveRange: nil)
         let fence = (attrs[RichRun.key("fence")] as? String)?.lowercased()
         let diagram = fence == "mermaid"
@@ -375,8 +393,10 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
         let math = (attrs[RichRun.key("math")] as? String) ?? (formulaFence ? "2" : nil)
         let target = attrs[RichRun.key("image")] as? String
         guard diagram || math != nil || target != nil, !(attrs[.attachment] is HaruEmbedAttachment) else { continue }
+        let blockPreview = diagram || math == "2"
         let id = "\(dark)|\(diagram)|\(target ?? "")|\(math ?? "")|\(font.pointSize)|\(maxWidth)"
         if let current = attrs[.attachment] as? ObjectAttachment, current.identity == id, current.payload == raw {
+          if blockPreview { centerPreview(storage, at: i, height: current.bounds.height) }
           current.index = i
           if current.fetch != nil && (diagram || math != nil) { pending.append(current) }
           continue
@@ -456,6 +476,7 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
                 guard current as? ObjectAttachment === object else { return }
                 object.image = image
                 object.bounds = bounds
+                if blockPreview { centerPreview(storage, at: r.location, height: bounds.height) }
                 storage.addAttribute(.attachment, value: object, range: r)
                 stop.pointee = true
                 reflow(r)
@@ -489,6 +510,7 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
             }
           }
         }
+        if blockPreview { centerPreview(storage, at: i, height: object.bounds.height) }
         storage.addAttribute(.attachment, value: object, range: location)
       }
     }

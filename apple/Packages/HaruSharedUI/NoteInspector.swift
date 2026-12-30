@@ -35,11 +35,13 @@
   }
 
   struct NoteInspector: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var w: Notebook
     let row: Note
     var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @GraphState private var graph = false
+    @GraphState private var editingAliases = false
     @GraphState private var tab: NoteSidebarTab = .details
     @StateObject private var draft: MetadataDraft
     init(w: Notebook, row: Note, onClose: (() -> Void)? = nil) {
@@ -76,12 +78,10 @@
         } else {
           NavigationStack {
             VStack(spacing: 0) {
-              HaruSegmentedTabs(
-                items: NoteSidebarTab.allCases.map { .init($0, title: $0.rawValue) },
-                selection: $tab,
-                tint: Kind.notes.tint,
-                expand: true
-              )
+              let tabs = NoteSidebarTab.allCases
+              NativePanel([.segments("Note details", tabs.map(\.rawValue), tabs.firstIndex(of: tab) ?? 0) {
+                tab = tabs[$0]
+              }])
               .padding(.horizontal, 14)
               .padding(.vertical, 10)
               Divider()
@@ -100,6 +100,7 @@
           #endif
         }
       }
+      .environment(\.nativeInspectorControls, true)
       .haruDomainTheme(.notes)
       .haruPresentationScope()
       .sheet(isPresented: $graph) {
@@ -114,7 +115,6 @@
         ContextHeader(
           items: NoteSidebarTab.allCases.map { .init($0, title: $0.rawValue) },
           selection: $tab,
-          tint: Kind.notes.tint,
           onClose: onClose
         )
 
@@ -123,7 +123,7 @@
     }
 
     private var inspectorContent: some View {
-      ScrollView {
+      TaskViewport {
         VStack(alignment: .leading, spacing: 14) {
           switch tab {
           case .details:
@@ -139,6 +139,7 @@
           }
         }
         .padding(14)
+        .animation(HaruMotion.taskChange(reduceMotion: reduceMotion), value: tab)
       }
     }
 
@@ -178,13 +179,13 @@
           Text("Aliases")
             .font(HaruTypography.sectionCaption)
             .foregroundStyle(HaruColors.textSecondary)
-          HaruExpandingTextField(
-            title: "Aliases",
-            text: $draft.aliases,
-            placeholder: "One name per line",
-            variant: .subtle,
-            lineLimit: 2...5
-          )
+          #if os(macOS)
+          TaskTitleField(text: $draft.aliases, editing: $editingAliases, size: 13, completed: false,
+            placeholder: "One name per line", accessibilityTitle: "Aliases", multiline: true)
+          #else
+          TaskTitleField(text: $draft.aliases, editing: $editingAliases,
+            placeholder: "One name per line", accessibilityTitle: "Aliases", style: .callout, bold: false)
+          #endif
         }
 
         VStack(alignment: .leading, spacing: 8) {
@@ -193,12 +194,8 @@
               .font(HaruTypography.sectionCaption)
               .foregroundStyle(HaruColors.textSecondary)
             Spacer()
-            Button {
-              draft.properties.append(NoteProperty())
-            } label: {
-              Label("Add", systemImage: "plus")
-            }
-            .buttonStyle(.haru(.ghost, scale: .compact))
+            NativeChoice(label: "Add", title: "Add", symbol: "plus",
+              action: { draft.properties.append(NoteProperty()) })
             .haruTooltip(String(localized: "Add"))
           }
 
@@ -227,13 +224,7 @@
           ForEach($draft.properties) { $prop in
             VStack(alignment: .leading, spacing: 6) {
               HStack(spacing: 6) {
-                HaruTextField(
-                  title: "Property name",
-                  text: $prop.name,
-                  placeholder: "Name",
-                  variant: .subtle,
-                  scale: .compact
-                )
+                PopoverField(text: $prop.name, placeholder: "Name", label: "Property name", autoFocus: false, submit: {})
                 HaruSelect(
                   label: "Type",
                   selection: prop.kind,
@@ -248,13 +239,8 @@
                     prop.value = ""
                   }
                 }
-                HaruIconButton(
-                  systemImage: "minus.circle",
-                  label: "Remove property",
-                  scale: .compact
-                ) {
-                  draft.properties.removeAll { $0.id == prop.id }
-                }
+                NativeChoice(label: "Remove property", title: "", symbol: "minus.circle",
+                  action: { [id = prop.id] in draft.properties.removeAll { $0.id == id } })
               }
               if prop.kind == "reference" {
                 HaruReferencePicker(
@@ -287,13 +273,8 @@
                   }
                 }
               } else {
-                HaruTextField(
-                  title: prop.name.isEmpty ? "Value" : prop.name,
-                  text: $prop.value,
-                  placeholder: prop.kind == "number" ? "0" : "Value",
-                  variant: .subtle,
-                  scale: .compact
-                )
+                PopoverField(text: $prop.value, placeholder: prop.kind == "number" ? "0" : "Value",
+                  label: prop.name.isEmpty ? "Value" : prop.name, autoFocus: false, submit: {})
               }
             }
             .padding(8)
@@ -338,17 +319,9 @@
 
     private var graphTab: some View {
       VStack(alignment: .leading, spacing: 12) {
-        Button {
-          graph = true
-        } label: {
-          Label("Open connection graph", systemImage: "point.3.connected.trianglepath.dotted")
-            .font(.callout.weight(.medium))
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 7)
-            .background(Kind.notes.tint.opacity(0.12), in: .rect(cornerRadius: 8))
-            .foregroundStyle(Kind.notes.tint)
-        }
-        .buttonStyle(.plain)
+        NativeChoice(label: "Open connection graph", title: "Open connection graph",
+          symbol: "point.3.connected.trianglepath.dotted", tint: Kind.notes.tint, expand: true,
+          action: { graph = true })
         .haruTooltip(String(localized: "Open connection graph"))
 
         if draft.related.incoming.isEmpty && draft.related.outgoing.isEmpty
@@ -392,23 +365,8 @@
           VStack(spacing: 4) {
             ForEach(ids, id: \.self) { id in
               if let note = w.item(id) {
-                Button {
-                  save(note)
-                } label: {
-                  HStack(spacing: 8) {
-                    Image(systemName: icon).font(.caption).foregroundStyle(Kind.notes.tint)
-                    Text(note.name).font(.callout).lineLimit(1)
-                    Spacer()
-                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
-                  }
-                  .padding(.horizontal, 10).padding(.vertical, 7)
-                  .background(Paper(), in: .rect(cornerRadius: 8))
-                  .overlay(
-                    RoundedRectangle(cornerRadius: 8).stroke(HaruColors.primaryTone(opacity: 0.07), lineWidth: 1)
-                  )
-                  .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                RelationshipRow(destination: NativeChoice(label: note.name, title: note.name, symbol: icon,
+                  tint: Kind.notes.tint, expand: true, action: { save(note) }))
                 .haruTooltip(note.name)
               }
             }

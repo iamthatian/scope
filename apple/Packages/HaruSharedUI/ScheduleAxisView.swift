@@ -20,21 +20,24 @@ struct ScheduleAxisView: View {
           .frame(width: geometry.size.width + step + 80, height: geometry.size.height)
           .offset(x: start - left)
         if header {
-          ForEach(titles(width: geometry.size.width)) { title in
-            ViewThatFits(in: .horizontal) {
-              Text(title.text).font(.system(size: 11, weight: .semibold)).fixedSize()
-              Color.clear
+          ScheduleDrawing { _, size, _ in
+            for title in titles(width: size.width) {
+              let text = NSAttributedString(string: title.text, attributes: [
+                .font: ChartFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: ChartColor(Color.primary)
+              ])
+              if text.size().width <= title.available {
+                text.draw(at: CGPoint(x: title.x + 5, y: 10 - text.size().height / 2))
+              }
             }
-            .frame(width: title.available, height: 20, alignment: .leading)
-            .offset(x: title.x + 5)
           }
+          .frame(width: geometry.size.width, height: 20)
         }
       }
     }.clipped().allowsHitTesting(false)
   }
 
-  private struct Title: Identifiable {
-    let id: Date
+  private struct Title {
     let text: String
     let x: CGFloat
     let available: CGFloat
@@ -49,7 +52,7 @@ struct ScheduleAxisView: View {
       let right = axis.x(interval.end) - left
       guard right > x, interval.end > day else { break }
       let title = annual ? day.formatted(.dateTime.year()) : day.formatted(.dateTime.month(.abbreviated).year())
-      result.append(Title(id: interval.start, text: title, x: x, available: max(0, right - x - 8)))
+      result.append(Title(text: title, x: x, available: max(0, right - x - 8)))
       x = right
       day = interval.end
     }
@@ -64,8 +67,7 @@ private struct ScheduleAxisStrip: View, Equatable {
   let weekends: Bool
   let header: Bool
 
-  private struct Tick: Identifiable {
-    let id: Int
+  private struct Tick {
     let text: String
     let x: CGFloat
     var today = false
@@ -79,25 +81,26 @@ private struct ScheduleAxisStrip: View, Equatable {
     var ticks: [Tick] = []
   }
 
-  // Keep the axis in the normal SwiftUI layer tree. A Canvas here starts
-  // a separate Metal rendering pool even for an empty schedule.
   var body: some View {
-    GeometryReader { geometry in
-      let drawing = drawing(in: geometry.size)
-      ZStack(alignment: .topLeading) {
-        drawing.weekends.fill(HaruColors.secondaryTone(opacity: 0.035))
-        drawing.minor.fill(HaruColors.primaryTone(opacity: 0.035))
-        drawing.major.fill(HaruColors.primaryTone(opacity: 0.095))
-        drawing.today.fill(Kind.tasks.tint.opacity(header ? 0.16 : 0.68))
-        ForEach(drawing.ticks) { tick in
-          Text(tick.text)
-            .font(.system(size: 11, weight: tick.today ? .bold : .regular))
-            .foregroundStyle(tick.today ? Kind.tasks.tint : Color.secondary)
-            .fixedSize()
-            .position(x: tick.x, y: 29)
-        }
-      }.frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
-    }.clipped().allowsHitTesting(false)
+    ScheduleDrawing { context, size, _ in
+      let drawing = drawing(in: size)
+      func paint(_ path: Path, _ color: Color) {
+        context.setFillColor(ChartColor(color).cgColor)
+        context.addPath(path.cgPath)
+        context.fillPath()
+      }
+      paint(drawing.weekends, HaruColors.secondaryTone(opacity: 0.035))
+      paint(drawing.minor, HaruColors.primaryTone(opacity: 0.035))
+      paint(drawing.major, HaruColors.primaryTone(opacity: 0.095))
+      paint(drawing.today, Kind.tasks.tint.opacity(header ? 0.16 : 0.68))
+      for tick in drawing.ticks {
+        let text = NSAttributedString(string: tick.text, attributes: [
+          .font: ChartFont.systemFont(ofSize: 11, weight: tick.today ? .bold : .regular),
+          .foregroundColor: ChartColor(tick.today ? Kind.tasks.tint : Color.secondary)
+        ])
+        text.draw(at: CGPoint(x: tick.x - text.size().width / 2, y: 29 - text.size().height / 2))
+      }
+    }
   }
 
   private func drawing(in size: CGSize) -> Drawing {
@@ -132,7 +135,7 @@ private struct ScheduleAxisStrip: View, Equatable {
           let label = annual ? day.formatted(.dateTime.month(.abbreviated)) :
             zoom == .week && axis.unit >= 60 ? day.formatted(.dateTime.weekday(.abbreviated).day()) :
             day.formatted(.dateTime.day())
-          result.ticks.append(Tick(id: 2 * i + 1, text: label, x: cx, today: isToday))
+          result.ticks.append(Tick(text: label, x: cx, today: isToday))
           previousLabel = cx
         }
       } else {

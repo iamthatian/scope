@@ -56,6 +56,7 @@ struct HaruTextField: View {
   var variant: HaruInputVariant = .subtle
   var scale: HaruControlScale = .regular
   var leadingIcon: String? = nil
+  var leadingIconColor: Color? = nil
   var showClearButton: Bool = false
   var validation: HaruFieldValidation = .valid
   var onSubmit: (() -> Void)? = nil
@@ -69,7 +70,7 @@ struct HaruTextField: View {
         if let leadingIcon {
           Image(systemName: leadingIcon)
             .font(.system(size: HaruMetrics.iconSize))
-            .foregroundStyle(isFocused ? HaruColors.textPrimary : HaruColors.textTertiary)
+            .foregroundStyle(leadingIconColor ?? (isFocused ? HaruColors.textPrimary : HaruColors.textTertiary))
             .accessibilityHidden(true)
         }
 
@@ -137,7 +138,8 @@ struct HaruInlineEditor: View {
   @SwiftUI.State private var draft: String
   @SwiftUI.State private var validation: HaruFieldValidation = .valid
   @SwiftUI.State private var isHovered = false
-  @FocusState private var isFocused: Bool
+  @SwiftUI.State private var isFocused = false
+  @FocusState private var multilineFocus: Bool
 
   init(
     label: String,
@@ -160,16 +162,20 @@ struct HaruInlineEditor: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
-      TextField(
-        label,
-        text: $draft,
-        prompt: Text(placeholder).foregroundStyle(HaruColors.textTertiary),
-        axis: axis
-      )
-      .textFieldStyle(.plain)
-      .font(font)
-      .foregroundStyle(HaruColors.textPrimary)
-      .focused($isFocused)
+      Group {
+        if axis == .horizontal {
+          PopoverField(text: $draft, placeholder: placeholder, label: label, autoFocus: false,
+            inline: true, endOnSubmit: true, focusChanged: { isFocused = $0 }, escape: revert, submit: {})
+        } else {
+          TextField(label, text: $draft,
+            prompt: Text(placeholder).foregroundStyle(HaruColors.textTertiary), axis: axis)
+            .textFieldStyle(.plain)
+            .font(font)
+            .foregroundStyle(HaruColors.textPrimary)
+            .focused($multilineFocus)
+            .onChange(of: multilineFocus) { isFocused = multilineFocus }
+        }
+      }
       .padding(.vertical, 3)
       .haruInputChrome(
         variant: .inline,
@@ -226,6 +232,7 @@ struct HaruInlineEditor: View {
       draft = value
     }
     if endEditing {
+      multilineFocus = false
       isFocused = false
     }
   }
@@ -233,6 +240,7 @@ struct HaruInlineEditor: View {
   private func revert() {
     draft = value
     validation = .valid
+    multilineFocus = false
     isFocused = false
   }
 }

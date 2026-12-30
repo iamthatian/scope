@@ -139,7 +139,22 @@ pub fn references(row: &Value) -> Vec<Reference> {
             context: Some(preview(&excerpt, 140)),
         });
     };
-    if row["richVersion"] == 1 {
+    if row["richVersion"] == 2 {
+        let mut base = 0;
+        for block in row["richBlocks"].as_array().into_iter().flatten() {
+            if !body.is_char_boundary(base) { break; }
+            for cell in crate::rich::table_cells(block) {
+                for mark in cell["runs"].as_array().into_iter().flatten() {
+                    if matches!(mark["kind"].as_str(), Some("url" | "image" | "wiki")) {
+                        add(mark["value"].as_str().unwrap_or_default(), base);
+                    }
+                }
+                for (_, target) in haru_api::links::bare(cell["text"].as_str().unwrap_or_default()) {
+                    add(target, base);
+                }
+            }
+            base += block["text"].as_str().unwrap_or_default().len();
+        }
         let runs = crate::rich::runs(row).unwrap_or_default();
         for mark in &runs {
             if matches!(mark.kind.as_str(), "url"|"image"|"wiki") {

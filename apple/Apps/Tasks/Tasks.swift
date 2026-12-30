@@ -38,7 +38,7 @@ private struct SidebarResizeHandle: View {
 
   var body: some View {
     Rectangle()
-      .fill(hovering || dragStartWidth != nil ? Kind.tasks.tint.opacity(0.4) : Color.clear)
+      .fill(hovering || dragStartWidth != nil ? Kind.tasks.tint.opacity(0.4) : HaruColors.divider)
       .frame(width: hovering || dragStartWidth != nil ? 2 : 1)
       .frame(width: 5)
       .frame(maxHeight: .infinity)
@@ -66,6 +66,7 @@ struct Product: View {
   @ObservedObject var w: AppModel
   private var owner: TaskList { w.sourceLibrary as? TaskList ?? w }
   private var isSecondary: Bool { w.sourceLibrary != nil }
+  @Environment(\.layoutDirection) private var layoutDirection
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @StateObject private var calendar = AppleCalendar()
   // Tasks has one main Window. Keep its local layout even when macOS
@@ -128,15 +129,13 @@ struct Product: View {
     }
   }
 
-  private func sidebarTopControls(visible: Bool, compact: Bool = false) -> some View {
+  private func sidebarTopControls(visible: Bool, compact: Bool, needsRoom: Bool) -> some View {
     let w = owner.activePane
     return WindowChrome.LeadingGroup(
       sidebarVisible: visible,
       onToggleSidebar: {
-        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
-          if compact && !visible && owner.secondPane == nil { w.rightSidebarVisible = false }
-          sidebar = !visible
-        }
+        if needsRoom && !visible { w.rightSidebarVisible = false }
+        sidebar = !visible
       },
       canGoBack: w.canGoBack || w.selected != nil,
       canGoForward: w.canGoForward,
@@ -159,13 +158,12 @@ struct Product: View {
     TaskUtilities(w: w, owner: owner)
   }
 
-  @ViewBuilder private func pane(showNavigation: Bool, compactWindow: Bool, availableMainAndRight: CGFloat, contentInset: CGFloat) -> some View {
+  @ViewBuilder private func pane(showNavigation: Bool, headerPadding: CGFloat, availableMainAndRight: CGFloat, contentInset: CGFloat) -> some View {
     let habitDays = availableMainAndRight - contentInset < 440 ? 1 : availableMainAndRight - contentInset < 680 ? 3 : 7
     if let habit = w.selectedHabit {
       VStack(spacing: 0) {
         WindowChrome.EdgeRow(
-          leadingCollapsed: !showNavigation && !isSecondary,
-          leading: { if !showNavigation { sidebarTopControls(visible: false, compact: compactWindow) } },
+          leadingCollapsed: false,
           center: {
             TaskBreadcrumb(w: w, ancestors: [.habits]) {
               Text(verbatim: habit.name)
@@ -181,6 +179,7 @@ struct Product: View {
               headerUtilities
             }
           })
+          .padding(.leading, headerPadding)
         HabitDetail(w: w, record: habit).id(habit.id).contentMargins(.trailing, contentInset, for: .scrollContent)
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -190,11 +189,9 @@ struct Product: View {
       TaskDetailView(
         w: w,
         row: activeTask,
-        sidebar: showNavigation,
+        headerPadding: headerPadding,
+        paneWidth: availableMainAndRight,
         contentInset: contentInset,
-        collapsedControls: {
-          sidebarTopControls(visible: false, compact: compactWindow)
-        },
         headerUtilities: {
           headerUtilities
         }
@@ -210,12 +207,7 @@ struct Product: View {
         } else {
         // Minimal edge-anchored window chrome — no background, no connecting bar, no divider.
         WindowChrome.EdgeRow(
-          leadingCollapsed: !showNavigation && !isSecondary,
-          leading: {
-            if !showNavigation {
-              sidebarTopControls(visible: false, compact: compactWindow)
-            }
-          },
+          leadingCollapsed: false,
           center: {
             HStack(spacing: 6) {
               if let root = w.item(w.graphFocus) {
@@ -277,16 +269,15 @@ struct Product: View {
                 HStack(spacing: 8) {
                   HaruSegmentedTabs(
                     items: [
-                      .init(Scope.done, title: "Completed", icon: "checkmark.circle"),
-                      .init(Scope.canceled, title: "Canceled", icon: "xmark.circle"),
-                      .init(Scope.habitHistory, title: "Habits", icon: "repeat.circle"),
-                      .init(Scope.sessionHistory, title: "Sessions", icon: "timer"),
+                      .init(Scope.done, title: "Completed"),
+                      .init(Scope.canceled, title: "Canceled"),
+                      .init(Scope.habitHistory, title: "Habits"),
+                      .init(Scope.sessionHistory, title: "Sessions"),
                     ],
                     selection: Binding(
                       get: { w.scope },
                       set: { w.browse($0) }
-                    ),
-                    tint: Kind.tasks.tint
+                    )
                   )
                   Button {
                     w.show(.review)
@@ -342,6 +333,7 @@ struct Product: View {
             headerUtilities
           }
         )
+        .padding(.leading, headerPadding)
         }
 
         Group {
@@ -444,28 +436,23 @@ struct Product: View {
     }
   }
 
-  private func navigation(width resolvedSidebarWidth: CGFloat) -> some View {
+  private func navigation() -> some View {
     let w = owner.activePane
     return VStack(alignment: .leading, spacing: 0) {
-      HStack(spacing: 4) {
-        sidebarTopControls(visible: true)
-        Spacer(minLength: 0)
-      }
-      .padding(.leading, isSecondary ? 14 : 76)
-      .padding(.trailing, 10)
-      .frame(height: WindowChrome.barHeight)
+      Color.clear.frame(height: WindowChrome.barHeight).windowDragBackground()
       TaskSidebarOutline(composer: w.composer) { presented in
         SidebarOutline(items: navigationItems(composerPresented: presented), spacing: 2, inset: 12)
       }
       VStack(alignment: .leading, spacing: 2) {
-        Divider().padding(.bottom, 6).padding(.horizontal, 6).opacity(0.45)
+        HaruColors.divider.frame(height: 1).padding(.bottom, 6).padding(.horizontal, 6)
         SidebarFooter("History", icon: TaskNavigationAppearance.history.symbol, style: .task,
           tint: Kind.tasks.tint, iconTint: TaskNavigationAppearance.history.color,
-          selected: w.isHistory, drop: completeDroppedTasks) {
+          tooltip: "Drop tasks here to mark them complete", selected: w.isHistory, drop: completeDroppedTasks) {
           if !w.isHistory { w.browse(.done) }
         }
         SidebarFooter("Trash", icon: TaskNavigationAppearance.trash.symbol, style: .task,
           tint: Kind.tasks.tint, iconTint: TaskNavigationAppearance.trash.color,
+          tooltip: "Drop tasks here to move them to Trash",
           selected: w.scope == .trash && w.group.isEmpty, drop: trashDroppedTasks) {
           w.browse(.trash)
         }
@@ -473,20 +460,21 @@ struct Product: View {
       .padding(.horizontal, 12)
       .padding(.bottom, 12)
     }
-      .frame(width: resolvedSidebarWidth).background(Paper(sidebar: true))
+      .background(Paper(sidebar: true))
   }
 
-  private func workspace(width mainWidth: CGFloat, showNavigation: Bool) -> some View {
+  private func workspace(width mainWidth: CGFloat, showNavigation: Bool, headerPadding: CGFloat) -> some View {
     let inspectorWidth = min(300, max(254, mainWidth - 365))
     let floating = mainWidth < 570
+    let direction: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
     let inset = w.rightSidebarVisible && !floating ? inspectorWidth + 24 : 0
-    return pane(showNavigation: showNavigation, compactWindow: mainWidth < 540 || w.rightSidebarVisible && mainWidth < 900,
+    return pane(showNavigation: showNavigation, headerPadding: headerPadding,
            availableMainAndRight: mainWidth, contentInset: inset)
         .frame(width: mainWidth)
         .overlayPreferenceValue(TaskControlsBottom.self) { bottom in
-          if w.rightSidebarVisible {
-            GeometryReader { pane in
-              let top = bottom.map { pane[$0].y } ?? WindowChrome.barHeight
+          GeometryReader { pane in
+            let top = bottom.map { pane[$0].y } ?? WindowChrome.barHeight
+            TaskSidebarSlide(visible: w.rightSidebarVisible, offset: direction * (inspectorWidth + 28)) {
               Group {
                 if w.arrangingTasks && w.paneLayout == .timeline {
                   ScheduleArrangement(w: w)
@@ -501,9 +489,12 @@ struct Product: View {
               .clipShape(.rect(cornerRadius: 12))
               .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(HaruColors.borderSubtle).allowsHitTesting(false))
               .shadow(color: .black.opacity(floating ? 0.18 : 0.06), radius: 9, y: 3)
-              .padding(.top, top + 4).padding(.bottom, 16).padding(.trailing, 16)
-              .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+              .frame(maxHeight: .infinity, alignment: .top)
             }
+            .frame(width: inspectorWidth)
+            .padding(.top, top + 4).padding(.bottom, 16).padding(.trailing, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .allowsHitTesting(w.rightSidebarVisible)
           }
         }
     .clipped()
@@ -515,31 +506,61 @@ struct Product: View {
   var body: some View {
     GeometryReader { geometry in
       let navWidth = min(290, max(210, sidebarWidth))
-      let showNavigation = !isSecondary && sidebar && (w.secondPane != nil || !w.rightSidebarVisible || geometry.size.width >= navWidth + 660)
-      let workspaceWidth = max(1, geometry.size.width - (showNavigation ? navWidth + 1 : 0))
-      let usable = max(1, workspaceWidth - 1)
-      let minimum = min(480, usable / 2)
-      let leftWidth = min(usable - minimum, max(minimum, splitFraction * usable))
-      HStack(spacing: 0) {
-        if showNavigation {
-          navigation(width: navWidth)
-          SidebarResizeHandle(width: $sidebarWidth, minWidth: 210, maxWidth: 290)
-        }
-        workspace(width: w.secondPane == nil ? workspaceWidth : leftWidth, showNavigation: showNavigation || isSecondary)
-        if let second = w.secondPane {
-          SidebarResizeHandle(
-            width: Binding(get: { leftWidth }, set: { splitFraction = $0 / usable }),
-            minWidth: minimum, maxWidth: usable - minimum
-          )
-          .background(HaruColors.borderSubtle)
-          .zIndex(1)
-          .accessibilityLabel("Resize panes")
-          .accessibilityAdjustableAction { direction in
-            splitFraction = min(usable - minimum, max(minimum, leftWidth + (direction == .increment ? 24 : -24))) / usable
+      let needsRoom = w.secondPane == nil && w.rightSidebarVisible && geometry.size.width < navWidth + 660
+      let showNavigation = !isSecondary && sidebar && !needsRoom
+      let header = TaskHeaderLayout(windowWidth: geometry.size.width, split: w.secondPane != nil)
+      // Keep AppKit's divider and saved width, but commit the document size only once.
+      DesktopWorkspace(visible: showNavigation, width: $sidebarWidth, limits: 210...290, animateDivider: false) {
+        Paper()
+      } content: {
+        GeometryReader { area in
+          let workspaceWidth = max(1, area.size.width)
+          let usable = max(1, workspaceWidth - 1)
+          let minimum = min(480, usable / 2)
+          let leftWidth = min(usable - minimum, max(minimum, splitFraction * usable))
+          HStack(spacing: 0) {
+            workspace(width: w.secondPane == nil ? workspaceWidth : leftWidth,
+                      showNavigation: showNavigation || isSecondary,
+                      headerPadding: isSecondary ? 0 : header.padding(at: geometry.size.width - workspaceWidth))
+            if let second = w.secondPane {
+              SidebarResizeHandle(
+                width: Binding(get: { leftWidth }, set: { splitFraction = $0 / usable }),
+                minWidth: minimum, maxWidth: usable - minimum
+              )
+              .background(HaruColors.borderSubtle)
+              .zIndex(1)
+              .accessibilityLabel("Resize panes")
+              .accessibilityAdjustableAction { direction in
+                splitFraction = min(usable - minimum, max(minimum, leftWidth + (direction == .increment ? 24 : -24))) / usable
+              }
+              AnyView(Product(w: second))
+                .taskComposerHost(second)
+                .frame(width: usable - leftWidth)
+            }
           }
-          AnyView(Product(w: second))
-            .taskComposerHost(second)
-            .frame(width: usable - leftWidth)
+        }
+        .overlayPreferenceValue(TrashSelectionBarKey.self) { trashBar in
+          SelectionDock(w: w, trashBar: trashBar)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        }
+      }
+      .overlay(alignment: .leading) {
+        if !isSecondary {
+          TaskSidebarSlide(visible: showNavigation, offset: layoutDirection == .rightToLeft ? navWidth : -navWidth,
+                           retainContents: true) {
+            navigation()
+          }
+          .frame(width: navWidth)
+          .allowsHitTesting(showNavigation)
+        }
+      }
+      // Keep a single set of controls in window coordinates while AppKit moves both columns.
+      .overlay(alignment: .topLeading) {
+        if !isSecondary {
+          sidebarTopControls(visible: showNavigation, compact: header.compact, needsRoom: needsRoom)
+            .fixedSize()
+            .frame(height: WindowChrome.barHeight)
+            .padding(.leading, WindowChrome.trafficLightClearance)
         }
       }
       .onChange(of: w.group) { editingSummary = nil }
@@ -576,10 +597,6 @@ struct Product: View {
     .onChange(of: splitState) {
       guard !isSecondary, resumedSplit else { return }
       savedSplit = splitState.flatMap { try? JSONEncoder().encode($0) }
-    }
-    .overlayPreferenceValue(TrashSelectionBarKey.self) { trashBar in
-      SelectionDock(w: w, trashBar: trashBar)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     }
     .sheet(item: $w.repeatTask) {
       RepeatEditor(w: w, task: $0).haruTooltipHost()
@@ -685,12 +702,20 @@ struct Product: View {
     let newTitle = w.scope == .habits ? String(localized: "New habit") : String(localized: "New task")
     var items = [SidebarItem("compose", newTitle, icon: "plus", style: .compose,
       tint: tint, selected: composerPresented) { w.openComposer() }]
+    items[0].tooltip = { .command(.newTask, titleOverride: newTitle) }
     for scope in [Scope.inbox, .today, .upcoming] {
       let active = w.scope == scope && w.group.isEmpty && w.namedView == nil && w.paneLayout != .projects
       let appearance = scope.navigationAppearance
       var item = SidebarItem("scope:" + scope.rawValue, scope.label, icon: appearance.symbol,
         style: .task, tint: tint, selected: active) { w.browse(scope) }
       item.iconTint = appearance.color
+      item.tooltip = {
+        switch scope {
+        case .inbox: .init(title: String(localized: "Tasks without a list"))
+        case .today: .init(title: String(localized: "Review today’s tasks and overdue work"))
+        default: .init(title: String(localized: "Tasks scheduled after today"))
+        }
+      }
       item.canDrop = { values in
         !w.droppedTasks(from: values, includeTrashed: true).isEmpty
           || !w.droppedCalendarEvents(from: values).isEmpty
@@ -704,6 +729,7 @@ struct Product: View {
         style: .task, tint: tint, selected: w.namedView == "calendar" && w.paneLayout == .calendar) {
         w.openCalendar()
       }
+      item.tooltip = { .init(title: String(localized: "See tasks alongside calendar events")) }
       item.iconTint = appearance.color
       items.append(item)
     }
@@ -714,6 +740,7 @@ struct Product: View {
       var item = SidebarItem("scope:" + scope.rawValue, scope.label, icon: appearance.symbol,
         style: .task, tint: tint, selected: active) { w.browse(scope) }
       item.iconTint = appearance.color
+      item.tooltip = { .init(title: String(localized: "Browse tasks across all lists and the inbox")) }
       item.drop = { dropOnSidebarScope(scope, values: $0) }
       items.append(item)
     }
@@ -721,6 +748,7 @@ struct Product: View {
       let appearance = TaskNavigationAppearance.projects
       var item = SidebarItem("projects", String(localized: "Projects"), icon: appearance.symbol,
         style: .task, tint: tint, selected: w.paneLayout == .projects) { w.openPortfolio() }
+      item.tooltip = { .init(title: String(localized: "Compare project progress and target dates")) }
       item.iconTint = appearance.color
       items.append(item)
     }
@@ -728,6 +756,7 @@ struct Product: View {
       let appearance = Scope.habits.navigationAppearance
       var item = SidebarItem("habits", Scope.habits.label, icon: appearance.symbol,
         style: .task, tint: tint, selected: w.scope == .habits) { w.browse(.habits) }
+      item.tooltip = { .init(title: String(localized: "Check in and review habit streaks")) }
       item.iconTint = appearance.color
       items.append(item)
     }
@@ -769,6 +798,7 @@ struct Product: View {
       var item = SidebarItem("project:" + list.id, list.name, icon: list.listIconName, style: .project,
         tint: Kind.tasks.tint, selected: w.group == list.id, depth: depth, children: descendants,
         expanded: expanded) { w.browse(group: list.id) }
+      item.tooltip = { w.listPreview(list) }
       item.iconTint = list.listTintColor
       item.editIcon = { appearanceList = list }
       if hasChildren {
@@ -801,7 +831,6 @@ struct Product: View {
               .stroke(HaruColors.primaryTone(opacity: 0.12), lineWidth: 0.75)
           )
           .shadow(color: HaruColors.blackOverlay(opacity: 0.14), radius: 8, y: 3)
-          .opacity(DragDropTuning.previewOpacity)
         )
       }
       item.canDrop = { values in
@@ -994,15 +1023,15 @@ private struct TaskSidebarOutline: View {
 
 
 
-struct TaskDetailView<CollapsedControls: View, HeaderUtilities: View>: View {
+struct TaskDetailView<HeaderUtilities: View>: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject var w: AppModel
   let row: Row
-  let sidebar: Bool
+  let headerPadding: CGFloat
+  let paneWidth: CGFloat
   let contentInset: CGFloat
-  @ViewBuilder let collapsedControls: () -> CollapsedControls
   @ViewBuilder let headerUtilities: () -> HeaderUtilities
-  @FocusState private var editingTitle: Bool
+  @SwiftUI.State private var editingTitle = false
   @SwiftUI.State private var exportingMarkdown = false
   @SwiftUI.State private var markdownDocument: MarkdownBundle?
   @SwiftUI.State private var exportingPDF = false
@@ -1020,16 +1049,23 @@ struct TaskDetailView<CollapsedControls: View, HeaderUtilities: View>: View {
     VStack(spacing: 0) {
       // Edge-anchored window chrome only — no toolbar background or divider.
       WindowChrome.EdgeRow(
-        leadingCollapsed: !sidebar && w.sourceLibrary == nil,
-        leading: {
-          if !sidebar {
-            collapsedControls()
-          }
-        },
+        leadingCollapsed: false,
         center: {
           TaskBreadcrumb(w: w, ancestors: Array(w.ownership(of: row).dropLast())) {
-            TaskBreadcrumbTitleButton(title: row.name) { editingTitle = true }
-              .haruTooltip("Edit task title")
+            TaskBreadcrumbTitleButton(
+              title: row.name,
+              identifier: w.catalog.identifier(for: row)
+            ) { editingTitle = true }
+            .haruTooltip("Edit task title")
+            .contextMenu {
+              HaruButton("Edit task title", systemImage: "pencil") {
+                editingTitle = true
+              }
+              TaskIdentifierActions(w: w, row: row)
+              HaruButton("Copy link", systemImage: "link") {
+                w.copyLinks([row])
+              }
+            }
           }
         },
         trailing: {
@@ -1164,8 +1200,12 @@ struct TaskDetailView<CollapsedControls: View, HeaderUtilities: View>: View {
             }
         }
       )
+      .padding(.leading, headerPadding)
 
-      ScrollView {
+      // Measure from the fixed trailing edge. Both sidebar toggles can change
+      // the document's leading edge without changing the window width.
+      let margin = max(0, paneWidth - contentInset - HaruMetrics.documentWidth - 80) / 2
+      TaskViewport(documentOrigin: margin - paneWidth) {
         let sectionSpacing = HaruMetrics.sectionGap
         VStack(alignment: .leading, spacing: sectionSpacing) {
           if row.trashed {
@@ -1197,20 +1237,8 @@ struct TaskDetailView<CollapsedControls: View, HeaderUtilities: View>: View {
 
             VStack(alignment: .leading, spacing: sectionSpacing) {
               VStack(alignment: .leading, spacing: 6) {
-                if let identifier = w.catalog.identifier(for: row) {
-                  Button { w.copyIdentifier(row) } label: {
-                    Text(verbatim: identifier).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                  }
-                  .buttonStyle(.plain)
-                  .haruTooltip("Copy identifier")
-                }
-                TextField("Task title", text: w.binding(row, \.title), axis: .vertical)
-                  .focused($editingTitle)
-                  .textFieldStyle(.plain)
-                  .focusEffectDisabled(true)
-                  .font(.system(size: titleFontSize, weight: .semibold))
-                  .strikethrough(isCompleted || row.canceled != nil, color: .secondary)
-                  .foregroundStyle(isCompleted || row.canceled != nil ? .secondary : .primary)
+                TaskTitleField(text: w.binding(row, \.title), editing: $editingTitle,
+                  size: titleFontSize, completed: isCompleted || row.canceled != nil)
                   .disabled(row.trashed)
                 if row.canceled != nil && !row.trashed {
                   HStack(spacing: 8) {
@@ -1252,8 +1280,8 @@ struct TaskDetailView<CollapsedControls: View, HeaderUtilities: View>: View {
         .padding(.top, 20)
         .padding(.bottom, 64)
         .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.trailing, contentInset)
       }
-      .contentMargins(.trailing, contentInset, for: .scrollContent)
       .overlay(alignment: .topTrailing) {
         if findSession.isPresented {
           HaruDocumentFindBar(session: findSession, tint: Kind.tasks.tint)

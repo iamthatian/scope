@@ -46,10 +46,9 @@
           let sortOptions: [HaruSelectionOption<String?>] = [
             HaruSelectionOption(id: nil, title: "Default"),
             HaruSelectionOption(id: "priority", title: "Priority"),
-            HaruSelectionOption(id: "date", title: "Deadline"),
-            HaruSelectionOption(id: "planned", title: "Planned"),
+            HaruSelectionOption(id: "date", title: "Due date"),
             HaruSelectionOption(id: "effort", title: "Effort"),
-            HaruSelectionOption(id: "duration", title: "Duration"),
+            HaruSelectionOption(id: "duration", title: "Estimate"),
             HaruSelectionOption(id: "modified", title: "Modified"),
           ]
           HaruSelect(

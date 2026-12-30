@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct Product: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @AppStorage("JournalSidebarWidth") private var sidebarWidth = 230.0
   static let kind = Kind.journal
   static let width: CGFloat = 1140
   @ObservedObject var w: AppModel
@@ -13,7 +15,7 @@ struct Product: View {
     WindowChrome.LeadingGroup(
       sidebarVisible: sidebarVisible,
       onToggleSidebar: {
-        withAnimation(.snappy(duration: 0.2)) { sidebarVisible.toggle() }
+        withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) { sidebarVisible.toggle() }
       },
       canGoBack: w.canGoBack || openedEntryID != nil,
       canGoForward: w.canGoForward,
@@ -36,7 +38,7 @@ struct Product: View {
     WindowChrome.TrailingGroup(
       rightSidebarVisible: rightSidebarVisible,
       onToggleRightSidebar: {
-        withAnimation(.snappy(duration: 0.2)) { rightSidebarVisible.toggle() }
+        withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) { rightSidebarVisible.toggle() }
       }
     )
   }
@@ -79,8 +81,7 @@ struct Product: View {
   }
 
   var body: some View {
-    HStack(spacing: 0) {
-      if sidebarVisible {
+    DesktopWorkspace(visible: sidebarVisible, width: $sidebarWidth, limits: 200...320) {
         VStack(alignment: .leading, spacing: 0) {
           HStack(spacing: 4) {
             sidebarTopControls
@@ -89,13 +90,13 @@ struct Product: View {
           .padding(.leading, WindowChrome.trafficLightClearance)
           .padding(.trailing, 10)
           .frame(height: WindowChrome.barHeight)
+          .windowDragBackground()
 
           JournalSidebar(w: w, onSelectMode: { openedEntryID = nil })
         }
-        .frame(width: 230)
         .background(Paper(sidebar: true))
-        Divider()
-      }
+    } content: {
+      HStack(spacing: 0) {
 
       VStack(spacing: 0) {
         // Minimal edge-anchored window chrome — no enclosing background or horizontal divider.
@@ -187,13 +188,15 @@ struct Product: View {
           tab: $rightSidebarTab,
           openedEntryID: $openedEntryID,
           onClose: {
-            withAnimation(.snappy(duration: 0.2)) { rightSidebarVisible = false }
+            withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) { rightSidebarVisible = false }
           }
         )
         .frame(width: 296)
         .background(Paper(sidebar: true))
         .transition(.move(edge: .trailing).combined(with: .opacity))
       }
+      }
+      .animation(HaruMotion.sidebar(reduceMotion: reduceMotion), value: rightSidebarVisible)
     }
     .ignoresSafeArea(.container, edges: .top)
     .onAppear {
@@ -232,6 +235,7 @@ private enum JournalRightTab: String, CaseIterable, Hashable {
 }
 
 private struct JournalRightSidebar: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject var w: Diary
   @Binding var tab: JournalRightTab
   @Binding var openedEntryID: UUID?
@@ -253,7 +257,6 @@ private struct JournalRightSidebar: View {
       ContextHeader(
         items: JournalRightTab.allCases.map { .init($0, title: $0.rawValue) },
         selection: $tab,
-        tint: Kind.journal.tint,
         onClose: onClose
       )
 
@@ -332,6 +335,7 @@ private struct JournalRightSidebar: View {
           }
         }
         .padding(14)
+        .animation(HaruMotion.taskChange(reduceMotion: reduceMotion), value: tab)
       }
     }
   }
@@ -423,6 +427,7 @@ struct JournalSidebar: View {
     .background(Paper(sidebar: true))
     .alert("New Journal", isPresented: $creatingJournal) {
       TextField("Journal name", text: $newJournalName)
+        .focusEffectDisabled()
       Button("Create") {
         let trimmed = newJournalName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -436,6 +441,7 @@ struct JournalSidebar: View {
       set: { if !$0 { renamingJournal = nil } }
     )) {
       TextField("Journal name", text: $renameText)
+        .focusEffectDisabled()
       Button("Save") {
         if let journal = renamingJournal {
           _ = w.renameJournal(journal, to: renameText)
@@ -560,27 +566,14 @@ struct JournalTimeline: View {
         Text(w.journalID.map { w.catalog.label($0) } ?? String(localized: "Timeline"))
           .font(.title2.bold())
         Spacer()
-        Button {
-          w.openPalette(.search)
-        } label: {
-          Image(systemName: "magnifyingglass")
-            .foregroundStyle(w.paletteMode == .search ? Kind.journal.tint : .secondary)
-            .haruToolPill(active: w.paletteMode == .search, tint: Kind.journal.tint)
-        }
-        .buttonStyle(.plain)
-        .haruTooltip(command: .search, title: String(localized: "Search journal"))
-        .accessibilityLabel("Search journal")
+        NativeChoice(label: String(localized: "Search journal"), title: "", symbol: "magnifyingglass",
+          tint: w.paletteMode == .search ? Kind.journal.tint : .secondary, action: { w.openPalette(.search) })
+          .haruTooltip(command: .search, title: String(localized: "Search journal"))
         if w.scope != .trash {
-          Button {
-            w.create(today: true)
-          } label: {
-            Label("New Entry", systemImage: "square.and.pencil")
-              .font(.callout.weight(.medium))
-              .haruToolPill(tint: Kind.journal.tint)
-          }
-          .buttonStyle(.plain)
-          .haruTooltip(String(localized: "New Entry"))
-          .accessibilityLabel("New Entry")
+          let title = String(localized: "New Entry")
+          NativeChoice(label: title, title: title, symbol: "square.and.pencil",
+            tint: Kind.journal.tint, action: { w.create(today: true) })
+            .haruTooltip(title)
         }
       }
       ActiveFilters(w: w)
@@ -714,48 +707,21 @@ struct JournalEditorPane: View {
         VStack(alignment: .leading, spacing: 10) {
           // Editable entry title + single New Entry action
           HStack(alignment: .firstTextBaseline, spacing: 10) {
-            TextField(
-              row.date.formatted(date: .long, time: .omitted),
-              text: Binding(
-                get: { w.item(row.id)?.title ?? "" },
-                set: { newValue in
-                  let trimmed = newValue.trimmingCharacters(in: .newlines)
-                  w.binding(row, \.title).wrappedValue = trimmed.isEmpty ? nil : trimmed
-                })
-            )
-            .textFieldStyle(.plain)
-            .font(.system(size: 28, weight: .bold))
-            .disabled(row.trashed)
-            .accessibilityLabel("Entry title")
+            EntryTitleField(w: w, row: row).id(row.id).disabled(row.trashed)
 
             if showNewEntryButton && w.scope != .trash {
-              Button {
-                w.create(today: true)
-              } label: {
-                Image(systemName: "square.and.pencil")
-                  .haruToolPill(tint: Kind.journal.tint)
-              }
-              .buttonStyle(.plain)
+              NativeChoice(label: "New Entry", title: "", symbol: "square.and.pencil",
+                tint: Kind.journal.tint, action: { w.create(today: true) })
               .haruTooltip(String(localized: "New Entry"))
               .accessibilityLabel("New Entry")
             }
           }
 
           // Independently editable date & time
-          Button {
-            editingDate.toggle()
-          } label: {
-            HStack(spacing: 6) {
-              Text(row.date, format: .dateTime.weekday(.wide).month(.wide).day().year())
-              Text("·")
-              Text(row.date, style: .time)
-              Image(systemName: "chevron.down")
-                .font(.caption2)
-            }
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.secondary)
-          }
-          .buttonStyle(.plain)
+          let dateTitle = row.date.formatted(.dateTime.weekday(.wide).month(.wide).day().year())
+            + " · " + row.date.formatted(date: .omitted, time: .shortened)
+          NativeChoice(label: String(localized: "Change entry date and time"), title: dateTitle,
+            symbol: "calendar", placeholder: true, action: { editingDate.toggle() })
           .disabled(row.trashed)
           .haruTooltip(String(localized: "Change entry date and time"))
           .haruAnchoredPopover(id: "journal-entry-date-\(row.id)", isPresented: $editingDate, edge: .bottom) {
@@ -778,7 +744,7 @@ struct JournalEditorPane: View {
 
           // Compact independent metadata dropdowns (Mood, Activities, Location)
           if row.revision > 0 || !row.body.isEmpty || row.hasCustomTitle {
-            EntryMetadataBar(w: w, row: row)
+            EntryMetadataBar(w: w, row: row).id(row.id)
           }
         }
         .padding(.bottom, 4)

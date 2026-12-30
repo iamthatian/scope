@@ -391,7 +391,7 @@ impl ListTree {
                 }
             } else {
                 open_count += 1;
-                if let Some(d) = row["duration"].as_u64() {
+                if let Some(d) = crate::task_date::estimate(row) {
                     open_duration += d;
                     estimated_open += 1;
                 } else {
@@ -402,12 +402,9 @@ impl ListTree {
                 }
             }
 
-            for key in ["start", "planned"] {
-                if let Some(t) = row[key].as_f64() {
-                    derived_start = Some(derived_start.map_or(t, |cur| cur.min(t)));
-                }
-            }
-            if let Some(t) = row["date"].as_f64() {
+            if let Some(date) = crate::task_date::get(row) {
+                derived_start = Some(derived_start.map_or(date.start, |cur| cur.min(date.start)));
+                let t = date.due();
                 derived_target = Some(derived_target.map_or(t, |cur| cur.max(t)));
             }
         }

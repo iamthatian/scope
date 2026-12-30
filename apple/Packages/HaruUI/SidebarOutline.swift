@@ -31,6 +31,7 @@ import SwiftUI
   let expanded: Bool
   let height: CGFloat
   let activate: () -> Void
+  var tooltip: (() -> HaruTooltipContent)?
   var iconTint: Color?
   var isFooter = false
   var add: Accessory?
@@ -77,12 +78,13 @@ import SwiftUI
 struct SidebarFooter: NSViewRepresentable {
   private let item: SidebarItem
   init(_ title: String, icon: String, style: SidebarItem.Style, tint: Color,
-    iconTint: Color? = nil, selected: Bool, drop: @escaping ([String]) -> Bool,
+    iconTint: Color? = nil, tooltip: String? = nil, selected: Bool, drop: @escaping ([String]) -> Bool,
     activate: @escaping () -> Void
   ) {
     var model = SidebarItem(icon, title, icon: icon, style: style, tint: tint, selected: selected,
       height: style == .note ? 31 : style == .journal ? 28 : 27, activate: activate)
     model.iconTint = iconTint
+    if let tooltip { model.tooltip = { .init(title: tooltip) } }
     model.isFooter = true
     model.drop = drop
     item = model
@@ -184,17 +186,21 @@ struct SidebarOutline: NSViewRepresentable {
       roots = reconcile(model.items, previous: roots)
       nodes = next
       if structureChanged { outline.reloadData() }
+      let animate = !structureChanged && outline.window?.isVisible == true && !environment.accessibilityReduceMotion
       func expand(_ rows: [Node]) {
         for node in rows where !node.children.isEmpty {
           if node.item.expanded {
-            if !outline.isItemExpanded(node) { outline.expandItem(node) }
+            if !outline.isItemExpanded(node) { (animate ? outline.animator() : outline).expandItem(node) }
             expand(node.children)
           } else if outline.isItemExpanded(node) {
-            outline.collapseItem(node)
+            (animate ? outline.animator() : outline).collapseItem(node)
           }
         }
       }
-      expand(roots)
+      NSAnimationContext.runAnimationGroup { context in
+        context.duration = animate ? 0.16 : 0
+        expand(roots)
+      }
       if !structureChanged {
         if !resized.isEmpty {
           outline.noteHeightOfRows(withIndexesChanged: IndexSet(resized.map { outline.row(forItem: $0) }.filter { $0 >= 0 }))

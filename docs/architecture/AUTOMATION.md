@@ -11,7 +11,7 @@ cargo build --release --locked -p haru-cli
 HARU="$PWD/target/release/haru"
 ROOT=$(mktemp -d)
 "$HARU" --root "$ROOT" notes create --title Ideas --body "Test note"
-"$HARU" --root "$ROOT" tasks create "Check release notes" --planned today
+"$HARU" --root "$ROOT" tasks create "Check release notes" --due today
 "$HARU" --root "$ROOT" tasks list --view today --json
 "$HARU" --root "$ROOT" --grant journal:write journal append "First entry"
 "$HARU" --root "$ROOT" --grant journal:read journal entries --date today
@@ -74,7 +74,7 @@ haru notes update ID --revision 3 --fields '{"pinned":true,"aliases":["Plan"]}'
 haru notes related ID
 haru notes history ID
 haru notes group --input '{"kind":"folder","name":"Research"}'
-haru tasks create "Write report" --planned tomorrow --fields '{"priority":2}'
+haru tasks create "Write report" --due tomorrow --fields '{"priority":2}'
 haru tasks complete ID --revision 1
 haru tasks taskChange --input '{"targets":[{"id":"ID","revision":2}],"command":"focus"}'
 haru tasks organize --input '{"targets":[{"id":"ID","revision":3}],"command":"tag","name":"group:UUID"}'
@@ -106,6 +106,8 @@ haru tasks taskChange --input '{"targets":[{"id":"DEPENDENT","revision":2}],"com
 Use the existing `release` command to remove a prerequisite. Pass unqualified local IDs as inputs. Join output nodes and edges by their domain-qualified keys. The default graph includes up to 500 nodes, nearest first when focused. Check `truncated` before interpreting results. Direction is `incoming`, `outgoing` or `both`. Depth accepts 0 through 12. A project or `ids` selects the starting set. Use depth zero for the induced subgraph. A single `focus` overrides the starting set.
 
 Clients that supply their own layout can request `"flow":"spatial"` for up to 2,000 nodes. This skips server-side placement and routing. Ignore the geometry fields and use the domain-qualified keys to build a scene. In this flow, the `all` projection omits project membership edges and project nodes, so a focused traversal cannot reach siblings through their shared project. Task parent edges are still available through `parentOf`.
+
+For task scheduling, pass `availability` to `schedule` with `start`, `end`, an IANA `zone` and optional `busy` intervals. Times are seconds since 2001-01-01 00:00 UTC. Include existing scheduled tasks in `rows` so the planner can avoid their reserved time. The response maps task IDs to proposed `taskDate` values in `suggestedDates`. Each eligible task uses its estimate or 30 minutes and must fit into one gap. To accept a suggestion, pass that value as `fields.taskDate` to `update` with the task's current revision.
 
 The dependencies projection orders prerequisites before dependents. The `ready` array describes unblocked, open tasks outside Someday and active work. It does not apply a calendar window. The critical path is the longest duration-weighted chain in the displayed DAG, including completed work. Missing estimates or truncation suppress the estimate. Synced cycles are reported in `conflicts`. The planner ignores back edges from a depth-first walk ordered by stable IDs. Removing a conflict is an explicit, revision-checked edit.
 

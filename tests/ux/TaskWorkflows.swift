@@ -25,6 +25,12 @@ import SwiftUI
         == true)
     _ = NSApplication.shared
     let env = ProcessInfo.processInfo.environment
+    if env["HARU_SCHEDULE_ONLY"] == "1" {
+      checkScheduleLayout()
+      try scheduleTests()
+      try checkTaskSnapshots()
+      return
+    }
     if let size = env["HARU_FIRST_ONLY"].flatMap(Int.init) {
       precondition([100,5000].contains(size))
       let start = ProcessInfo.processInfo.systemUptime
@@ -126,13 +132,13 @@ import SwiftUI
     let root = Todo(
       title: "Review print proofs",
       body: "Call the printer\n- [ ] Check margins\n- [x] Check stock\n- [ ] Confirm sizes",
-      duration: 30, priority: 3, effort: 3, milestoneID: plan.milestones[0].id, autoFinish: true,
+      estimate: 30, priority: 3, effort: 3, milestoneID: plan.milestones[0].id, autoFinish: true,
       revision: 1, collectionID: p.id)
     let waiting = Todo(
       title: "Send files to the print shop", dependencies: [root.id.uuidString], status: "backlog",
       revision: 1, collectionID: p.id)
     let alert = Date(timeIntervalSinceReferenceDate: 999999999)
-    let extra = Todo(title: "Buy envelopes", duration: 10, reminder: alert, alertMinutes: [5, 60], revision: 1, collectionID: p.id)
+    let extra = Todo(title: "Buy envelopes", estimate: 10, reminder: alert, alertMinutes: [5, 60], revision: 1, collectionID: p.id)
     _ = try TaskAccess.create([root, waiting, extra])
     w.reload()
     check(w.visible.count == 3 && w.plan.blocked.contains(waiting.id), "Load tasks")
@@ -431,13 +437,13 @@ import SwiftUI
     check(w.plan.effort?[p.id] == [5, 7], "Weighted progress")
     check(w.change([w.item(waiting.id)!], "stage", .stage(plan.stages[3])), "Custom stage")
     check(w.item(waiting.id)?.focusStart != nil, "Focus")
-    check(w.item(waiting.id)?.duration == 40, "Apply stage rule")
+    check(w.item(waiting.id)?.estimate == 40, "Apply stage rule")
     w.reverseChange()
     check(
-      w.item(waiting.id)?.duration == nil && w.item(waiting.id)?.focusStart == nil,
+      w.item(waiting.id)?.estimate == nil && w.item(waiting.id)?.focusStart == nil,
       "Undo stage and rule")
     w.reverseChange(redo: true)
-    check(TaskList().item(waiting.id)?.duration == 40, "Reopen with stage rule result")
+    check(TaskList().item(waiting.id)?.estimate == 40, "Reopen with stage rule result")
     check(w.change([w.item(waiting.id)!], "stage", .stage(doneStage)), "Done")
     check(
       w.item(waiting.id)?.sessions?.count == 1 && w.plan.progress[p.id] == [4, 5],
@@ -469,7 +475,7 @@ import SwiftUI
       let today = Calendar.current.startOfDay(for: .now)
       func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: today)! }
       func sample(_ title: String, _ from: Int, _ to: Int, _ list: String, due: Bool = false) -> ScheduleMark {
-        let row = Todo(title: title, date: due ? day(from) : nil, planned: due ? nil : day(from))
+        let row = Todo(title: title, taskDate: TaskDate(day(from), end: due ? nil : day(to)))
         return ScheduleMark(id: row.id.uuidString, title: title, start: day(from), last: day(to),
           kind: due ? .deadline : .work, task: row, group: list, heading: list,
           tint: list == "Print" ? .indigo : .teal)
@@ -499,7 +505,7 @@ import SwiftUI
         width: 920, height: 540, name: "task-timeline")
       try await renderBoard(fresh, width: 1050, height: 580, name: "board")
       let listProperties = fresh.listProperties
-      fresh.listProperties = [.status, .priority, .planned, .due, .estimate, .project, .subtasks]
+      fresh.listProperties = [.status, .priority, .date, .estimate, .project, .subtasks]
       try await renderNative(ListSettings(fresh), width: 310, height: 480, name: "list-display", dark: true)
       let previewSection = TaskSection(day: nil, rows: Array(fresh.visible.prefix(6)))
       for width: CGFloat in [420, 960] {
@@ -587,14 +593,14 @@ import SwiftUI
     check(
       fresh.template(tree.id, revision: tree.revision, saving: false)
         && fresh.items.count == count + 3, "Instantiate task tree")
-    let a = Todo(title: "Confirm copy", duration: 10, completed: Date(), revision: 1)
-    let b = Todo(title: "Approve artwork", duration: 20, revision: 1)
+    let a = Todo(title: "Confirm copy", estimate: 10, completed: Date(), revision: 1)
+    let b = Todo(title: "Approve artwork", estimate: 20, revision: 1)
     let c = Todo(
       title: "Prepare files", body: "See [artwork](" + b.referenceText + ")",
-      duration: 15, dependencies: [a.id.uuidString, b.id.uuidString], revision: 1)
+      estimate: 15, dependencies: [a.id.uuidString, b.id.uuidString], revision: 1)
     let d = Todo(
       title: "Send to printer", body: "Print [files](" + c.referenceText + ")",
-      duration: 5, dependencies: [a.id.uuidString, c.id.uuidString], revision: 1)
+      estimate: 5, dependencies: [a.id.uuidString, c.id.uuidString], revision: 1)
     _ = try TaskAccess.create([a, b, c, d])
     fresh.reload()
     let chain = try graph(d.id, flow: "vertical")
@@ -641,7 +647,7 @@ import SwiftUI
     }
     try await automationTests(fresh)
     unifiedListSystemTests(fresh)
-    let timer = Todo(title: "Pomodoro", date: Date(), priority: 3, revision: 1)
+    let timer = Todo(title: "Pomodoro", taskDate: TaskDate(.now), priority: 3, revision: 1)
     _ = try TaskAccess.create([timer])
     let app = TaskList()
     check(app.plan.matrix.first?.contains(timer.id) == true, "Important and urgent task")
@@ -858,6 +864,29 @@ import SwiftUI
     var weekly = HabitGoal(from: HabitGoal.dayKey(start), schedule: .weekly, target: 150, unit: .minutes)
     let record = CollectionRecord(habit: HabitDefinition(goals: [weekly]), kind: .habit, name: "Exercise")
     check(w.saveGroup(record), "Weekly habit")
+    var history = Catalog()
+    for offset in 0..<2000 {
+      let owner = offset < 30 ? record.id : "other"
+      let day = HabitGoal.dayKey(calendar.date(byAdding: .day, value: -offset, to: today)!)
+      let log = HabitCheckIn(habitID: owner, day: day, amount: offset)
+      history.records.append(CollectionRecord(checkIn: log, id: owner + ":" + day, kind: .habitDay, name: ""))
+    }
+    let logs = HabitIndex(history, activityFor: record.id).activity
+    check(logs.map(\.amount) == Array(1..<30), "Activity newest first, skipping empty and unrelated days")
+    let stack = NSStackView()
+    stack.orientation = .vertical
+    let cache = HabitActivityRows.Coordinator()
+    func page(_ count: Int) {
+      HabitActivityRows(entries: logs.prefix(count), habit: record.habit)
+        .update(stack, locale: .current, cache: cache)
+      check(stack.arrangedSubviews.count == count, "Activity page size")
+    }
+    page(12)
+    let top = stack.arrangedSubviews.first
+    page(24)
+    check(stack.arrangedSubviews.first === top, "Retain previous page")
+    page(1)
+    page(0)
     let first = HabitIndex(w.catalog).progress(record, on: start)!
     check(w.checkIn(first, amount: 90), "Backdate")
     let second = calendar.date(byAdding: .day, value: 1, to: start)!
@@ -930,33 +959,67 @@ import SwiftUI
     let calendar = Calendar.current
     let day = calendar.startOfDay(for: .now)
     func date(_ n: Int) -> Date { calendar.date(byAdding: .day, value: n, to: day)! }
-    let a = Todo(title: "Plan", date: date(1), planned: day, duration: 30, revision: 1)
+    let point = Todo(title: "Midnight", taskDate: TaskDate(day, timed: true))
+    let allDay = Todo(title: "All day", taskDate: TaskDate(day), estimate: 45)
+    precondition(point.taskDate!.overdue(at: day.addingTimeInterval(1)))
+    precondition(!allDay.taskDate!.overdue(at: day.addingTimeInterval(1)))
+    precondition(point.hourlyDrop(at: day).kind == .instant)
+    let interval = allDay.hourlyDrop(at: day)
+    precondition(interval.reservedMinutes == 45)
+    precondition(interval.onDay(day).kind == .dayRange)
+    let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: day)!
+    var draft = TaskDateDraft(nil)
+    precondition(draft.value?.kind == .day)
+    draft.range = true
+    draft.pick(tomorrow)
+    precondition(draft.value == nil)
+    draft.pick(day)
+    precondition(draft.value == TaskDate(day, end: tomorrow))
+    draft.timed = true
+    precondition(draft.value?.kind == .timeRange)
+    draft.range = false
+    precondition(draft.value?.kind == .instant)
+    let range = Todo(title: "Both days", taskDate: TaskDate(day, end: tomorrow))
+    let index = CalendarDayIndex(tasks: [range], events: [], days: [day, tomorrow], year: false)
+    precondition(index.tasks[day]?.first?.id == range.id && index.tasks[tomorrow]?.first?.id == range.id)
+    let legacy = LegacySchedule(date: tomorrow, planned: day, duration: 120)
+    precondition(legacy.needsReview && legacy.resolved?.kind == .day)
+    let encoded = try JSONEncoder().encode(point)
+    let decoded = try JSONDecoder().decode(Todo.self, from: encoded)
+    precondition(decoded.taskDate == point.taskDate)
+    let plan = InputPlan.read("Review tomorrow 9-10am", .tasks, "capture", [])
+    precondition(plan?.fields.taskDate?.reservedMinutes == 60)
+    let a = Todo(title: "Plan", taskDate: TaskDate(day, end: day.addingTimeInterval(1800), timed: true), estimate: 30, revision: 1)
     let tooltip = ScheduleMark(id: a.id.uuidString, title: a.title, start: day, last: day,
       kind: .work, task: a).tooltip
     precondition(tooltip.title == a.title)
-    let interval = (day..<day.addingTimeInterval(1800)).formatted(.interval.year().month().day().hour().minute())
-    precondition(tooltip.details == [
-      HaruTooltipDetail(label: String(localized: "Scheduled"), value: interval, systemImage: "calendar"),
-      HaruTooltipDetail(label: String(localized: "Deadline"),
-        value: date(1).formatted(date: .abbreviated, time: .omitted), systemImage: "flag")
-    ])
-    let b = Todo(title: "Ship", planned: date(3), revision: 1)
+    precondition(tooltip.details.first?.value == a.taskDate?.label)
+    let b = Todo(title: "Ship", taskDate: TaskDate(date(3)), revision: 1)
     _ = try TaskAccess.create([a, b])
     let w = TaskList()
     w.browse(.all)
     w.layout = .timeline
     let old = [w.item(a.id)!, w.item(b.id)!]
-    w.editSchedule(old, edge: .move, days: 2)
-    let reader = TaskList()
-    precondition(reader.item(a.id)?.planned == date(2) && reader.item(b.id)?.planned == date(5))
-    precondition(reader.item(a.id)?.date == date(1) && reader.item(a.id)?.duration == 30)
+    let drops = TaskDate.hourlyDrops(old, at: day)
+    precondition(drops[1].start == drops[0].due)
+    let slot = TaskDate.firstSlot(in: DateInterval(start: day, end: tomorrow),
+      busy: [DateInterval(start: day, end: drops[1].due)], minutes: 45)
+    precondition(slot?.start == drops[1].due && slot?.reservedMinutes == 45)
+    precondition(w.change(old, "schedule", .taskDates([a.id.uuidString: drops[0], b.id.uuidString: drops[1]])))
+    precondition(w.item(b.id)?.taskDate == drops[1])
     w.reverseChange()
-    precondition(w.item(a.id)?.planned == day && w.item(b.id)?.planned == date(3))
+    precondition(w.item(b.id)?.taskDate == b.taskDate)
+    w.editSchedule([w.item(a.id)!, w.item(b.id)!], edge: .move, days: 2)
+    let reader = TaskList()
+    precondition(reader.item(a.id)?.scheduledStart == date(2) && reader.item(b.id)?.scheduledStart == date(5))
+    precondition(reader.item(a.id)?.date == date(2).addingTimeInterval(1800) && reader.item(a.id)?.estimate == 30)
+    w.reverseChange()
+    precondition(w.item(a.id)?.scheduledStart == day && w.item(b.id)?.scheduledStart == date(3))
     let stale = w.item(a.id)!
     w.editSchedule([stale], edge: .trailing, days: 2)
-    precondition(w.item(a.id)?.duration == calendar.dateComponents([.minute], from: day, to: date(2)).minute! + 30)
+    precondition(w.item(a.id)?.estimate == 30 && w.item(a.id)?.taskDate?.reservedMinutes == calendar.dateComponents([.minute], from: day, to: date(2)).minute! + 30)
     w.editSchedule([stale, w.item(b.id)!], edge: .move, days: 1)
-    precondition(w.error != nil && w.item(b.id)?.planned == date(3))
+    precondition(w.error != nil && w.item(b.id)?.scheduledStart == date(3))
     w.error = nil
     w.browse(.inbox)
     precondition(!w.supportsTimeline && w.layout != .timeline)
@@ -976,7 +1039,7 @@ import SwiftUI
     w.openComposer()
     precondition(w.composer.isPresented, "Composer opens")
     precondition(w.composer.effectiveProjectID == nil, "Today inherits Inbox")
-    precondition(w.composer.effectivePlanned != nil, "Today inherits scheduled today")
+    precondition(w.composer.effectiveTaskDate?.start != nil, "Today inherits scheduled today")
     // Empty/inherited-only draft discards immediately on dismiss
     w.composer.dismiss()
     precondition(!w.composer.isPresented, "Composer dismisses")
@@ -987,17 +1050,17 @@ import SwiftUI
     let planned = Calendar.current.startOfDay(for: Date())
     let quick = TaskCreationContext(
       origin: .boardGroup, projectId: haru.id, statusId: "started",
-      planned: planned.timeIntervalSinceReferenceDate)
+      taskDate: TaskDate(planned))
     precondition(!w.createInlineTask("  ", context: quick))
     precondition(w.createInlineTask("  Board quick add  ", context: quick))
     precondition(!w.composer.isPresented && w.items.contains {
       $0.title == "Board quick add" && $0.collectionID == haru.id
-        && $0.status == "started" && $0.planned == planned
+        && $0.status == "started" && $0.scheduledStart == planned
     })
     var expanded = quick
     expanded.initialTitle = "Board draft"
     w.openComposer(expanded)
-    precondition(w.composer.draft.title == "Board draft" && w.composer.effectivePlanned == planned)
+    precondition(w.composer.draft.title == "Board draft" && w.composer.effectiveTaskDate?.start == planned)
     precondition(w.composer.effectiveProjectID == haru.id, "Inherits project")
     precondition(w.composer.effectiveStatusID == "started", "Inherits non-default status")
 
@@ -1174,9 +1237,9 @@ import SwiftUI
     )
     precondition(regularPresentation.interaction == .toggleCompletion
       && !regularPresentation.isWorkflow
-      && regularPresentation.showsCompletionPreviewOnHover
+      && !regularPresentation.showsCompletionPreviewOnHover
       && regularPresentation.statusLabel(mode: .always) == nil,
-      "Regular tasks toggle completion, show hover completion preview, and never display fake status labels"
+      "Regular tasks toggle completion, never preview a completed checkmark on hover, and never display fake status labels"
     )
     let workflowTodoPresentation = TaskStatePresentation.resolve(
       taskName: "Calendar integration", completed: false, canceled: false,
@@ -1215,34 +1278,121 @@ import SwiftUI
       && TaskDisclosureMetrics.width(for: "2/5") == TaskDisclosureMetrics.width(for: "2/5"),
       "Disclosure width stays fixed for count and chevron artwork")
 
-    let dateSample = Todo(title: "Date sample", date: Date(timeIntervalSinceReferenceDate: 900_000),
-      planned: Date(timeIntervalSinceReferenceDate: 800_000))
-    let dateList = TaskList()
-    let effective = dateList.taskDatePresentation(for: dateSample)
-    precondition(effective?.field == .planned && effective?.date == dateSample.planned && effective?.hasAdditional == true,
-      "Different planned and due dates present the effective primary date plus an indicator")
-    dateList.filter.sort = "date"
-    precondition(dateList.taskDatePresentation(for: dateSample)?.field == .due,
-      "Due sorting makes the due date primary")
-    dateList.filter.sort = "planned"
-    precondition(dateList.taskDatePresentation(for: dateSample)?.field == .planned,
-      "Planned sorting makes the planned date primary")
-    let day = Calendar.current.startOfDay(for: .now)
-    let sameDay = Todo(title: "Same day", date: day.addingTimeInterval(7200),
-      planned: day.addingTimeInterval(3600))
-    precondition(dateList.taskDatePresentation(for: sameDay)?.hasAdditional == false,
-      "Same-day planned and due values collapse into one Date")
-    let plannedOnly = Todo(title: "Planned only", planned: day)
-    let dueOnly = Todo(title: "Due only", date: day)
-    precondition(dateList.taskDatePresentation(for: plannedOnly)?.date == day
-      && dateList.taskDatePresentation(for: dueOnly)?.date == day,
-      "Either legacy date alone presents as the unified Date")
-    precondition(Set<TaskPropertyKey>.defaultList.contains(.date)
-      && !Set<TaskPropertyKey>.defaultList.contains(.planned)
-      && !Set<TaskPropertyKey>.defaultList.contains(.due),
-      "Default list properties expose Date instead of duplicate legacy date keys")
+    precondition(Set<TaskPropertyKey>.defaultList.contains(.date))
     precondition(TaskPropertyKey.migrated(["planned"]).contains(.date),
       "Saved planned visibility migrates to Date")
+
+    // 2b. Deterministic task row geometry & overflow invariants
+    do {
+      let cell = AppKitTaskCell(frame: CGRect(x: 0, y: 0, width: 640, height: 34))
+      let artwork = AppKitTaskCell.Artwork()
+      let style = TaskCellStyle(BoardStyle(displayScale: 2, dark: false, rtl: false))
+      let allProps: Set<TaskPropertyKey> = [.priority, .identifier, .date, .project, .labels, .created, .subtasks, .blocked]
+      let sampleSection = TaskSection(day: nil, label: "Tasks", rows: [])
+
+      let geomProject = CollectionRecord(kind: .project, color: "blue", icon: "folder", name: "Design System Overhaul")
+      let geomTag = CollectionRecord(kind: .tag, color: "orange", name: "High Impact UI")
+      _ = w.saveGroup(geomProject)
+      _ = w.saveGroup(geomTag)
+
+      // Build a real nested hierarchy (depth 0 -> 1 -> 2 -> 3 -> 4) with subtasks
+      var chain = [Todo]()
+      var parentID: String? = nil
+      for level in 0...4 {
+        let t = Todo(
+          title: level == 4
+            ? "Audit and consolidate horizontal row layout across active, history, and trash surfaces"
+            : "Nested level \(level) parent container task",
+          taskDate: TaskDate(Date().addingTimeInterval(3600), end: Date().addingTimeInterval(86400), timed: true),
+          priority: 3,
+          parentID: parentID,
+          focusStart: level == 4 ? Date().addingTimeInterval(-420) : nil,
+          reminder: Date().addingTimeInterval(1800),
+          created: Date().addingTimeInterval(-86400 * 5),
+          revision: 1,
+          collectionID: geomProject.id,
+          tagIDs: [geomTag.id]
+        )
+        chain.append(t)
+        parentID = t.id.uuidString
+      }
+      // Give the deepest node a child so subtask disclosure is also populated
+      let leafChild = Todo(title: "Leaf subtask", parentID: chain.last!.id.uuidString, revision: 1, collectionID: geomProject.id)
+      _ = try! TaskAccess.create(chain + [leafChild])
+      w.browse(.all)
+      w.reload()
+      for t in chain { w.expandSubtree(of: t.id) }
+
+      let widths: [CGFloat] = [320, 480, 640, 800, 1200]
+
+      func assertNonOverlapping(_ snap: TaskRowLayoutSnapshot, context: String) {
+        if let tf = snap.titleFrame {
+          precondition(tf.maxX <= snap.trailingMinX + 0.5,
+            "Title overflowed trailing region (\(tf.maxX) > \(snap.trailingMinX)) in \(context)")
+        }
+        let sorted = snap.parts.sorted { $0.frame.minX < $1.frame.minX }
+        for i in 0..<max(0, sorted.count - 1) {
+          let a = sorted[i]
+          let b = sorted[i + 1]
+          precondition(a.frame.maxX <= b.frame.minX + 0.5,
+            "Overlapping parts \(a.kind)(\(a.frame)) and \(b.kind)(\(b.frame)) in \(context)")
+        }
+      }
+
+      for width in widths {
+        for level in [0, 2, 4] {
+          let row = chain[level]
+          cell.frame = CGRect(x: 0, y: 0, width: width, height: 34)
+          cell.configure(w, row: row, section: sampleSection, properties: allProps,
+            width: width, artwork: artwork, style: style)
+          let snap = cell.layoutSnapshot()
+          assertNonOverlapping(snap, context: "active w=\(width) d=\(level)")
+          if width <= 480 {
+            precondition(!snap.overflowPropertyIDs.isEmpty,
+              "Omitted properties must be exposed in overflow at w=\(width) d=\(level)")
+          }
+          let beforeTitle = snap.titleFrame
+          let beforeTrailing = snap.trailingMinX
+          cell.movePointer(to: CGPoint(x: width / 2, y: 17))
+          let hoveredSnap = cell.layoutSnapshot()
+          precondition(hoveredSnap.titleFrame == beforeTitle && hoveredSnap.trailingMinX == beforeTrailing,
+            "Row hover must not shift geometry at w=\(width) d=\(level)")
+          cell.clearHover()
+        }
+      }
+
+      // History presentation: normal contrast (no strikethrough), protected right-aligned timestamp,
+      // and zero overlap even on very short titles at narrow widths.
+      let completedTask = Todo(
+        title: "Milk",
+        taskDate: TaskDate(Date().addingTimeInterval(-3600), timed: true),
+        completed: Date().addingTimeInterval(-600),
+        revision: 1,
+        collectionID: geomProject.id,
+        tagIDs: [geomTag.id]
+      )
+      w.browse(.all)
+      cell.frame = CGRect(x: 0, y: 0, width: 480, height: 34)
+      cell.configure(w, row: completedTask, section: sampleSection, properties: allProps,
+        width: 480, artwork: artwork, style: style)
+      precondition(cell.layoutSnapshot().titleHasStrikethrough == true,
+        "Completed task outside History retains strikethrough")
+
+      w.browse(.done)
+      for width in widths {
+        cell.frame = CGRect(x: 0, y: 0, width: width, height: 34)
+        cell.configure(w, row: completedTask, section: sampleSection, properties: allProps,
+          width: width, artwork: artwork, style: style)
+        let snap = cell.layoutSnapshot()
+        precondition(snap.isHistory && snap.mode == .completed && snap.titleHasStrikethrough == false,
+          "History rows render completed titles without strikethrough")
+        precondition(snap.parts.contains(where: { $0.kind == "time" }),
+          "History rows display completion timestamp in protected lane at w=\(width)")
+        assertNonOverlapping(snap, context: "history w=\(width)")
+      }
+      w.browse(.inbox)
+      print("PASS deterministic task row geometry, History styling, hover stability and overflow invariants")
+    }
 
     // 3. Real hierarchy: selection, collapse preservation, hidden count, and keyboard navigation
     w.browse(.inbox)
@@ -1551,7 +1701,7 @@ import SwiftUI
     let destination = w.secondPane!
     let dropped = destination.droppedTasks(from: [attached.referenceText])
     precondition(destination.commitTaskMove(dropped, spec: move, actionLabel: "schedule"))
-    precondition(w.item(attached.id)?.planned == targetDay && w.item(attached.id)?.title == attached.title)
+    precondition(w.item(attached.id)?.scheduledStart == targetDay && w.item(attached.id)?.title == attached.title)
     w.toggleSplit()
     print("PASS contextual selection, pane sharing, attachments and focus session lifecycle")
   }
@@ -1599,7 +1749,7 @@ import SwiftUI
     w.binding(old, \.githubURL).wrappedValue = "https://github.com/example/project/pull/25"
     precondition(!watcher.accept("merged", for: old, in: w))
     precondition(w.item(pr.id)?.githubWatch == nil && w.item(pr.id)?.githubState == nil)
-    w.binding(w.item(next.id)!, \.date).wrappedValue = Date()
+    w.binding(w.item(next.id)!, \.taskDate).wrappedValue = TaskDate(.now)
     precondition(w.item(next.id)?.pinned == true)
     precondition(w.change([w.item(next.id)!], "priority", .number(3)))
     precondition(w.item(next.id)?.focusStart != nil)
@@ -1627,7 +1777,7 @@ import SwiftUI
 
     // 3. Parent lists accept direct tasks AND aggregate descendant tasks without duplicating
     let directTask = Todo(title: "Renew passport", revision: 1, collectionID: l1.id)
-    let childTask = Todo(title: "Do laundry", duration: 30, revision: 1, collectionID: l2.id)
+    let childTask = Todo(title: "Do laundry", estimate: 30, revision: 1, collectionID: l2.id)
     let doneChildTask = Todo(title: "Clean sink", completed: Date(), revision: 1, collectionID: l3.id)
     _ = try! TaskAccess.create([directTask, childTask, doneChildTask])
     w.reload()
@@ -1658,7 +1808,7 @@ import SwiftUI
     // 5. Remembered per-list local layout
     w.layout = .board
     w.listProperties = []
-    w.boardProperties = [.planned, .labels, .created]
+    w.boardProperties = [.date, .labels, .created]
     w.boardGrouping = "Priority"
     w.hiddenBoardColumnIDs.insert("0")
     w.boardGrouping = "Tag"
@@ -2045,12 +2195,13 @@ import SwiftUI
       preconditionFailure("Nested fitsContent selection did not show formatting panel on mouse up")
     }
     let initialY = nestedPanel.frame.origin.y
-    // In non-flipped outerDoc, decreasing clip origin.y by 40pt shifts content UP by 40pt in screen coords.
-    outerScroll.contentView.scroll(to: NSPoint(x: 0, y: 480))
+    // In non-flipped outerDoc (innerScroll at y=500..720), increasing clip origin.y from 520 to 560
+    // shifts content DOWN by 40pt in screen coords while keeping room above Line 2 inside outerScroll.
+    outerScroll.contentView.scroll(to: NSPoint(x: 0, y: 560))
     outerScroll.reflectScrolledClipView(outerScroll.contentView)
     let scrolledY = nestedPanel.frame.origin.y
-    precondition(abs((scrolledY - initialY) - 40) < 4,
-      "Expected bar to stick to selected text during ancestor scroll (delta=\(scrolledY - initialY))")
+    precondition(abs((initialY - scrolledY) - 40) < 4,
+      "Expected bar to stick to selected text during ancestor scroll (delta=\(initialY - scrolledY))")
     // Scroll selected text completely out of viewport: bar must hide rather than float over unrelated text.
     outerScroll.contentView.scroll(to: NSPoint(x: 0, y: 0))
     outerScroll.reflectScrolledClipView(outerScroll.contentView)

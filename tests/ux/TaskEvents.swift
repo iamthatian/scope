@@ -156,10 +156,10 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
       task.tagIDs = (0..<3).map { tags[(i + $0) % tags.count].id }
       task.status = Stage.standard[i % 5].id
       task.priority = 1 + (i / 5) % 3
-      task.duration = 15 * (1 + i % 8)
+      task.estimate = 15 * (1 + i % 8)
       task.effort = 1 + i % 5
-      task.planned = now.addingTimeInterval(Double(i % 8) * 3600)
-      task.date = now.addingTimeInterval(Double(1 + i % 6) * 86400)
+      let start = now.addingTimeInterval(Double(i % 8) * 3600)
+      task.taskDate = TaskDate(start, end: now.addingTimeInterval(Double(1 + i % 6) * 86400), timed: true)
       task.position = i
       if i % 5 != 0 { task.parentID = items[i % 5 == 2 ? i - 1 : i - i % 5].id.uuidString }
       if i % 5 == 4 { task.dependencies = [items[i - 1].id.uuidString] }
@@ -182,7 +182,7 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
       else if env["HARU_DENSE"] == "1" { try seedDense() }
       else if env["HARU_DATED"] == "1" {
         try TaskAccess.create((0..<UXWorkload.count).map {
-          Todo(title: "Task \($0)", planned: Date(), duration: 60, revision: 1)
+          Todo(title: "Task \($0)", taskDate: TaskDate(.now, end: Date().addingTimeInterval(3600), timed: true), estimate: 60, revision: 1)
         })
       } else if env["HARU_TWO_GROUPS"] == "1" {
         try TaskAccess.create((0..<UXWorkload.count).map { i in
@@ -1209,13 +1209,75 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
       print("passive hits passed")
     }
     if phases.contains("rowHits") {
+      let list = scrolls(window.contentView!).first { $0.documentView is NSTableView }!
+      let table = list.documentView as! NSTableView
       let id = w.sections.first!.rows.first!.id
-      click(window, CGPoint(x: 319, y: 578))
+      let leading = TaskLeadingLayout(showsPriority: w.listProperties.contains(.priority))
+      let firstTitlePoint = table.convert(
+        CGPoint(x: leading.contentX(depth: 0) + 12, y: table.rect(ofRow: 1).midY), to: nil)
+      click(window, firstTitlePoint)
       pump(0.4)
       precondition(w.editingRowID == id, "Title tap did not enter editing")
+      if let editor = window.firstResponder as? NSTextView {
+        precondition(editor.selectedRange().length == 0,
+          "Inline rename click should place a caret rather than select all (range=\(editor.selectedRange()))")
+      } else {
+        preconditionFailure("Inline rename editor did not become first responder")
+      }
       w.editingRowID = nil
       pump(0.4)
-      click(window, CGPoint(x: 620, y: 578))
+
+      // Clicking a visible row away from center must rename inline without
+      // scrolling/jump-centering and should place a caret rather than select all.
+      let targetScrollY = min(200, max(0, table.bounds.height - table.visibleRect.height))
+      table.scroll(NSPoint(x: 0, y: targetScrollY))
+      pump(0.35)
+      let scrollBefore = table.visibleRect.minY
+      let visibleRows = table.rows(in: table.visibleRect)
+      let rowToRename = (visibleRows.location..<NSMaxRange(visibleRows)).first { idx in
+        guard let cell = table.view(atColumn: 0, row: idx, makeIfNecessary: false) else { return false }
+        let r = table.rect(ofRow: idx)
+        return cell.identifier?.rawValue == "appkit-task"
+          && r.minY >= table.visibleRect.minY + 120
+          && r.midY < table.visibleRect.midY - 60
+      }!
+      let cell = table.view(atColumn: 0, row: rowToRename, makeIfNecessary: false) as! AppKitTaskCell
+      let rowTaskID = cell.task!
+      let titleName = w.item(rowTaskID)!.name
+      let titleElement = (cell.accessibilityChildren()?.compactMap { $0 as? NSAccessibilityElement } ?? [])
+        .first { $0.accessibilityLabel() == titleName }!
+      let titleRect = titleElement.accessibilityFrameInParentSpace()
+      let titlePoint = cell.convert(CGPoint(x: titleRect.minX + min(18, titleRect.width / 2), y: titleRect.midY), to: nil)
+      click(window, titlePoint)
+      pump(0.4)
+      precondition(w.editingRowID == rowTaskID, "Title click did not start inline rename")
+      precondition(abs(table.visibleRect.minY - scrollBefore) < 0.5,
+        "Inline rename scrolled the list from \(scrollBefore) to \(table.visibleRect.minY)")
+      if let editor = window.firstResponder as? NSTextView {
+        precondition(editor.selectedRange().length == 0,
+          "Inline rename click should place a caret rather than select all (range=\(editor.selectedRange()))")
+      } else {
+        preconditionFailure("Inline rename editor did not become first responder")
+      }
+      w.editingRowID = nil
+      pump(0.25)
+
+      // Programmatic/keyboard inline rename on an already-visible row must
+      // also keep the viewport stationary rather than jump-centering.
+      let programmaticScrollBefore = table.visibleRect.minY
+      w.editingRowID = rowTaskID
+      pump(0.35)
+      precondition(abs(table.visibleRect.minY - programmaticScrollBefore) < 0.5,
+        "Programmatic inline rename scrolled an already-visible row from \(programmaticScrollBefore) to \(table.visibleRect.minY)")
+      w.editingRowID = nil
+      pump(0.2)
+
+      // Scroll back and verify whitespace click opens the task.
+      table.scroll(NSPoint(x: 0, y: 0))
+      pump(0.35)
+      let firstWhitespacePoint = table.convert(
+        CGPoint(x: table.bounds.width - 40, y: table.rect(ofRow: 1).midY), to: nil)
+      click(window, firstWhitespacePoint)
       pump(0.4)
       precondition(w.selected == id, "Row whitespace did not open task")
       print("row hits passed")
@@ -1459,7 +1521,7 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
         if layout == .timeline {
           if env["HARU_IDLE"] == "1" { pump(3); memory("timeline-idle") }
           if env["HARU_DATED"] == "1" {
-            precondition(w.scheduleRows.filter { $0.planned != nil }.count == UXWorkload.count)
+            precondition(w.scheduleRows.filter { $0.scheduledStart != nil }.count == UXWorkload.count)
             if env["HARU_AXIS"] == "horizontal" { scroll("timeline-x", window: window, horizontal: true) }
             else { scroll("timeline-y", window: window) }
           } else {

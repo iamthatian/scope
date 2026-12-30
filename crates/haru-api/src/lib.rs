@@ -51,7 +51,7 @@ patch! {
     title:String, body:String, collectionID:String, tagIDs:Vec<String>, pinned:bool,
     archived:bool, aliases:Vec<String>, properties:Vec<Map>, manualRank:u64, board:Map,
     date:DateInput, activities:Vec<String>, mood:String, place:String, favorite:bool,
-    planned:DateInput, start:DateInput, priority:u8, duration:u32, parentID:String,
+    taskDate:Map, estimate:u32, planned:DateInput, start:DateInput, priority:u8, duration:u32, parentID:String,
     reminder:DateInput, alertMinutes:Vec<u32>, tracking:String, placeAlert:Map, waiting:bool, someday:bool, todayRank:i64, listRank:i64,
     section:String, effort:u8, position:u64, milestone:bool, milestoneID:String,
     autoFinish:bool, dependencies:Vec<String>, recurrence:Map,
@@ -222,6 +222,7 @@ impl Fields {
                     Domain::Tasks => matches!(
                         key,
                         "date"
+                            | "taskDate" | "estimate"
                             | "planned"
                             | "start"
                             | "priority"
@@ -379,13 +380,14 @@ commands! {
     DailySummary "dailySummary" ALL Read true "Day activity with IDs and counts. Includes modified items and task completions." {date:Option<String>}
     AppendDay "appendDay" J Write true "Append to a single entry on a day, creating an entry if absent. Multiple matches require an explicit ID." {date:Option<String>,body:String}
     Get "get" ALL Read true "Fetch a full item or collection by id. Tasks also accept short references such as HR-104." {id:String}
-    Create "create" ALL Write true "Create an item. Optional fields include collectionID, tagIDs, planned, priority, mood, favorite and aliases as applicable. Times are Apple reference seconds or ISO dates." {title:Option<String>,body:Option<String>,fields:Option<Box<Fields>>,media:Option<Media>}
+    Create "create" ALL Write true "Create an item. Optional fields include collectionID, tagIDs, taskDate, estimate, priority, mood, favorite and aliases as applicable. Times are Apple reference seconds or ISO dates." {title:Option<String>,body:Option<String>,fields:Option<Box<Fields>>,media:Option<Media>}
     Update "update" ALL Write true "Patch an item or group at its observed revision. Null removes optional fields." {id:String,revision:i64,fields:Box<Fields>,media:Option<Media>}
     Append "append" ALL Write true "Append text to a specific revision." {id:String,revision:i64,body:String}
     Group "group" ALL Write false "Create a folder, project, area, journal, tag, template or saved search." {kind:String,name:String,fields:Option<Box<Fields>>}
     Complete "complete" T Write true "Complete the observed task occurrence by UUID or short reference (HR-104). Never reopens a completed task." {id:String,revision:i64}
     Audit "audit" ALL Read false "Recent external writes, with actor, operation and committed revisions." {limit:Option<u32>}
     Generation "generation" ALL Read false "Local change counter for subscriptions." {}
+    DocumentRecovery "documentRecovery" PRIVATE Internal false "Review or retry quarantined documents." {command:String,ticket:Option<i64>}
     LibraryStatus "libraryStatus" ALL Read false "Check integrity and pending replication." {}
     Recognized "recognized" ALL Read false "Read local attachment recognition text." {name:String}
     Recognize "recognize" ALL Write false "Index attachment text locally." {name:String,data:String}
@@ -398,7 +400,7 @@ commands! {
     Markdown "markdown" ALL Read false "Export selected revisions as Markdown pages with media." {targets:Vec<Target>}
     CaptureDraft "captureDraft" PRIVATE Internal false "Local capture queue" {command:String,name:String,id:Option<String>,revision:Option<i64>,data:Option<String>}
     CapturePlan "capturePlan" ALL Read true "Suggest a destination locally without changing text" {locale:Option<String>,body:String,zone:Option<String>}
-    QuickAdd "quickAdd" ALL Write false "Create or append once with a stable request UUID and optional source and files. For a single new task pass parseZone (IANA) to interpret the first line." {locale:Option<String>,requestID:String,body:String,parseZone:Option<String>,batch:Option<bool>,prepend:Option<bool>,title:Option<String>,url:Option<String>,id:Option<String>,revision:Option<i64>,media:Option<Media>,priority:Option<u8>,planned:Option<f64>,tagIDs:Option<Vec<String>>,collectionID:Option<String>}
+    QuickAdd "quickAdd" ALL Write false "Create or append once with a stable request UUID and optional source and files. For a single new task pass parseZone (IANA) to interpret the first line." {locale:Option<String>,requestID:String,body:String,parseZone:Option<String>,batch:Option<bool>,prepend:Option<bool>,title:Option<String>,url:Option<String>,id:Option<String>,revision:Option<i64>,media:Option<Media>,priority:Option<u8>,planned:Option<f64>,taskDate:Option<Map>,estimate:Option<u32>,tagIDs:Option<Vec<String>>,collectionID:Option<String>}
     Capture "capture" ALL Write false "Import text, HTML or third-party sources. data is a JSON array encoded as a string." {data:String,names:Option<Vec<String>>,media:Option<Media>,id:Option<String>,revision:Option<i64>}
     ExportGroups "exportGroups" ALL Read false "Export selected items' organizational ancestors." {names:Vec<String>}
     ExportFiles "exportFiles" ALL Read false "Export files referenced by Markdown bodies." {bodies:Vec<String>}
@@ -441,7 +443,7 @@ commands! {
     TickTick "tickTick" T Read true "Preview TickTick backup CSV without writing." {body:String,zone:String}
     CaptureTitles "captureTitles" T Read true "Parse task titles from pasted lines." {body:String}
     Outline "outline" ALL Read true "Build the document outline." {body:String}
-    Schedule "schedule" T Read true "Plan supplied tasks using the native scheduling engine." {rows:Vec<Map>,scope:String,day_end:f64,sequential:Option<Vec<String>>,rule:Option<Map>,dates:Option<Map>,workflows:Option<Map>,deadline_ends:Option<Map>,sort:Option<String>,include_closed:Option<bool>}
+    Schedule "schedule" T Read true "Plan supplied tasks. Optional availability {start, end, zone, busy: [{start,end}]} returns suggestedDates keyed by task ID for unscheduled, unblocked work in list order. Use Apple reference seconds and an IANA zone. Suggestions do not edit tasks." {rows:Vec<Map>,scope:String,day_end:f64,sequential:Option<Vec<String>>,rule:Option<Map>,dates:Option<Map>,workflows:Option<Map>,deadline_ends:Option<Map>,sort:Option<String>,include_closed:Option<bool>,availability:Option<Map>}
     ShiftList "shiftList" ALL Read true "Indent or outdent a list." {body:String,line:u32,inward:bool}
     NormalizeLists "normalizeLists" ALL Read true "Normalize list numbering." {before:String,body:String}
     ListMarker "listMarker" ALL Read true "Parse a list marker." {line:String}

@@ -6,8 +6,9 @@ struct InputPlan: Decodable, Sendable {
   struct Fields: Decodable, Sendable {
     var collectionID: String?
     var tagIDs, dependencies: [String]?
-    var priority, duration: Int?
-    var planned, date, reminder, start, end: Date?
+    var priority, estimate: Int?
+    var taskDate: TaskDate?
+    var reminder, start, end: Date?
     var recurrence: RepeatRule?
     var filesOnly: Bool?
   }
@@ -44,9 +45,8 @@ struct InputPlan: Decodable, Sendable {
     if let ids = fields.dependencies {
       task.dependencies = Array(Set((task.dependencies ?? []) + ids)).sorted()
     }
-    task.duration = fields.duration ?? task.duration
-    task.date = fields.date ?? task.date
-    task.planned = fields.planned ?? task.planned
+    task.estimate = fields.estimate ?? task.estimate
+    task.taskDate = fields.taskDate ?? task.taskDate
     task.reminder = fields.reminder ?? task.reminder
     task.recurrence = fields.recurrence ?? task.recurrence
   }
@@ -282,15 +282,15 @@ extension InputPlan {
       let expected = calendar.date(from: DateComponents(
         year: date[0], month: date[1], day: date[2], hour: 15, minute: 30))
       guard let plan = read("Review " + check.0 + " 15:30 10분 전 알림", .tasks, "capture", []),
-        plan.title == "Review", let start = plan.fields.planned, start == expected,
+        plan.title == "Review", let start = plan.fields.taskDate?.start, start == expected,
         plan.fields.reminder == start.addingTimeInterval(-600)
       else { return "FAIL calendar case \(index)" }
     }
     guard let next = read("Review US: next business day", .tasks, "capture", []),
-      next.title == "Review", let work = next.fields.planned,
+      next.title == "Review", let work = next.fields.taskDate?.start,
       (2...6).contains(calendar.component(.weekday, from: work)),
       let half = read("Review 반 시간 후", .tasks, "capture", []),
-      let planned = half.fields.planned, abs(planned.timeIntervalSinceNow - 1800) < 10
+      let planned = half.fields.taskDate?.start, abs(planned.timeIntervalSinceNow - 1800) < 10
     else { return "FAIL business day or relative time" }
     return "PASS calendar cases=\(checks.count + 2)"
   }

@@ -48,9 +48,8 @@
     var projectId: String?
     var statusId: String?
     var parentId: String?
-    var planned: Double?
-    var hasTime: Bool = false
-    var duration: Int?
+    var taskDate: TaskDate?
+    var estimate: Int?
     var priority: Int?
     var labelIds: [String] = []
     var section: String?
@@ -91,9 +90,8 @@
     let statusId: String?
     let defaultStatusId: String
     let parentId: String?
-    let planned: Double?
-    let hasTime: Bool
-    let duration: Int?
+    let taskDate: TaskDate?
+    let estimate: Int?
     let priority: Int?
     let labelIds: [String]
     let section: String?
@@ -108,9 +106,8 @@
     let milestoneId: String?
     let labelIds: [String]
     let priority: Int?
-    let planned: Double?
-    let deadline: Double?
-    let duration: Int?
+    let taskDate: TaskDate?
+    let estimate: Int?
     let recurrence: RepeatRule?
   }
 
@@ -147,13 +144,11 @@
 
     var projectID: DraftProperty<String> = .empty
     var statusID: DraftProperty<String> = .empty
-    var planned: DraftProperty<Date> = .empty
-    var hasTime: Bool = false
-    var deadline: DraftProperty<Date> = .empty
+    var taskDate: DraftProperty<TaskDate> = .empty
     var priority: DraftProperty<Int> = .empty
     var tagIDs: DraftProperty<[String]> = .empty
     var recurrence: DraftProperty<RepeatRule> = .empty
-    var duration: DraftProperty<Int> = .empty
+    var estimate: DraftProperty<Int> = .empty
     var reminder: DraftProperty<Date> = .empty
     var alertMinutes: [Int]? = nil
     var parentID: DraftProperty<String> = .empty
@@ -172,8 +167,8 @@
         return true
       }
       let explicitSources: [PropertySource] = [
-        projectID.source, statusID.source, planned.source, deadline.source,
-        priority.source, tagIDs.source, recurrence.source, duration.source,
+        projectID.source, statusID.source, taskDate.source,
+        priority.source, tagIDs.source, recurrence.source, estimate.source,
         reminder.source, parentID.source, section.source, milestoneID.source,
       ]
       if explicitSources.contains(.explicit) || explicitSources.contains(.explicitlyCleared) {
@@ -291,32 +286,11 @@
       }
     }
 
-    var effectivePlanned: Date? {
-      switch draft.planned.source {
-      case .explicit: return draft.planned.value
+    var effectiveTaskDate: TaskDate? {
+      switch draft.taskDate.source {
+      case .explicit: return draft.taskDate.value
       case .explicitlyCleared: return nil
-      default:
-        if let nlp = nlpPlan?.fields.planned { return nlp }
-        return draft.planned.value
-      }
-    }
-
-    var effectiveHasTime: Bool {
-      if draft.planned.source == .explicit { return draft.hasTime }
-      if let nlp = nlpPlan?.fields.planned {
-        let comps = Calendar.current.dateComponents([.hour, .minute], from: nlp)
-        return (comps.hour ?? 0) != 0 || (comps.minute ?? 0) != 0
-      }
-      return draft.hasTime
-    }
-
-    var effectiveDeadline: Date? {
-      switch draft.deadline.source {
-      case .explicit: return draft.deadline.value
-      case .explicitlyCleared: return nil
-      default:
-        if let nlp = nlpPlan?.fields.date { return nlp }
-        return draft.deadline.value
+      default: return nlpPlan?.fields.taskDate ?? draft.taskDate.value
       }
     }
 
@@ -353,12 +327,12 @@
     }
 
     var effectiveDuration: Int? {
-      switch draft.duration.source {
-      case .explicit: return draft.duration.value
+      switch draft.estimate.source {
+      case .explicit: return draft.estimate.value
       case .explicitlyCleared: return nil
       default:
-        if let nlp = nlpPlan?.fields.duration, nlp > 0 { return nlp }
-        return draft.duration.value
+        if let nlp = nlpPlan?.fields.estimate, nlp > 0 { return nlp }
+        return draft.estimate.value
       }
     }
 
@@ -481,13 +455,10 @@
       if let parent = resolved.parentId {
         next.parentID = .inherited(parent)
       }
-      if let planned = resolved.planned {
-        next.planned = .inherited(Date(timeIntervalSinceReferenceDate: planned))
-        next.hasTime = resolved.hasTime
+      if let date = resolved.taskDate {
+        next.taskDate = .inherited(date)
       }
-      if let duration = resolved.duration {
-        next.duration = .inherited(duration)
-      }
+      if let estimate = resolved.estimate { next.estimate = .inherited(estimate) }
       if let priority = resolved.priority {
         next.priority = .inherited(priority)
       }
@@ -691,23 +662,8 @@
       validationError = nil
     }
 
-    func setPlanned(_ date: Date?, hasTime: Bool = false) {
-      if let date {
-        draft.planned = .explicit(date)
-        draft.hasTime = hasTime
-      } else {
-        draft.planned = .cleared
-        draft.hasTime = false
-      }
-      validationError = nil
-    }
-
-    func setDeadline(_ date: Date?) {
-      if let date {
-        draft.deadline = .explicit(date)
-      } else {
-        draft.deadline = .cleared
-      }
+    func setTaskDate(_ date: TaskDate?) {
+      draft.taskDate = date.map { .explicit($0) } ?? .cleared
       validationError = nil
     }
 
@@ -743,9 +699,9 @@
 
     func setDuration(_ minutes: Int?) {
       if let minutes, minutes > 0 {
-        draft.duration = .explicit(minutes)
+        draft.estimate = .explicit(minutes)
       } else {
-        draft.duration = .cleared
+        draft.estimate = .cleared
       }
       validationError = nil
     }
@@ -874,9 +830,8 @@
         title: finalTitle,
         body: draft.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
           ? "" : draft.description,
-        date: effectiveDeadline,
-        planned: effectivePlanned,
-        duration: effectiveDuration,
+        taskDate: effectiveTaskDate,
+        estimate: effectiveDuration,
         priority: effectivePriority,
         parentID: effectiveParentID,
         recurrence: effectiveRecurrence,
@@ -913,10 +868,6 @@
         if let rich = draft.media {
           task.attachments = rich.records.isEmpty ? nil : rich.records
           task.embeds = rich.placements.isEmpty ? nil : rich.placements
-          if let runs = rich.runs {
-            task.richRuns = runs
-            task.richVersion = 1
-          }
           for file in rich.records.values {
             guard let bytes = draft.files?[file.id] else { throw CocoaError(.fileReadCorruptFile) }
             media[file.key] = bytes
@@ -933,7 +884,10 @@
           task.embeds = (task.embeds ?? []) + [embed]
           task.body += "\u{fffc}\n"
         }
-        task.importLegacyBody()
+        // File insertions append to the draft. Build the block index after all
+        // placements are final, keeping the draft's existing mark offsets.
+        if let runs = draft.media?.runs { task.richRuns = runs }
+        else { task.initializeRichBody() }
         rowsToCreate[0] = task
         let token = try TaskAccess.create(rowsToCreate, requestID: draft.operationID.uuidString, media: media)
         w.remember(token, action: "capture")
@@ -989,9 +943,8 @@
         milestoneId: effectiveMilestoneID,
         labelIds: effectiveTagIDs,
         priority: effectivePriority,
-        planned: effectivePlanned?.timeIntervalSinceReferenceDate,
-        deadline: effectiveDeadline?.timeIntervalSinceReferenceDate,
-        duration: effectiveDuration,
+        taskDate: effectiveTaskDate,
+        estimate: effectiveDuration,
         recurrence: effectiveRecurrence
       )
     }
@@ -1012,7 +965,7 @@
       }
       return ResolvedCreationContext(
         origin: context.origin ?? .inbox, projectId: nil, statusId: nil, defaultStatusId: "ready",
-        parentId: nil, planned: nil, hasTime: false, duration: nil, priority: nil, labelIds: [],
+        parentId: nil, taskDate: nil, estimate: nil, priority: nil, labelIds: [],
         section: nil, milestoneId: nil)
     }
 
@@ -1164,7 +1117,7 @@
       case .inbox, .all, .habits, .habitHistory, .sessionHistory:
         return TaskCreationContext(origin: .inbox)
       case .today:
-        return TaskCreationContext(origin: .today, planned: Date().timeIntervalSinceReferenceDate)
+        return TaskCreationContext(origin: .today, taskDate: TaskDate(.now))
       case .upcoming:
         return TaskCreationContext(origin: .upcoming)
       case .done, .canceled:
@@ -1272,9 +1225,8 @@
       let ctx = TaskCreationContext(
         origin: .calendar,
         projectId: group.isEmpty ? nil : group,
-        planned: date.timeIntervalSinceReferenceDate,
-        hasTime: hasTime,
-        duration: duration
+        taskDate: TaskDate(date, end: hasTime ? duration.map { date.addingTimeInterval(Double($0) * 60) } : nil,
+          timed: hasTime)
       )
       composer.open(in: self, context: ctx)
     }

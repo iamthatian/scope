@@ -145,7 +145,10 @@ extension ListTextView {
     // Never replace inline attachment characters.
     guard !existing.contains("\u{fffc}") else { return false }
     guard shouldChangeText(in: range, replacementString: replacement) else { return false }
+    let map = EditorPositionMap(removed: range, insertedLength: replacement.utf16.count)
+    let selection = map.map(selectedRange())
     storage.replaceCharacters(in: range, with: replacement)
+    setSelectedRange(selection)
     didChangeText()
     return true
   }
@@ -170,17 +173,24 @@ extension ListTextView {
       }
       .sorted { $0.location > $1.location }
 
-    guard !validMatches.isEmpty else { return false }
+    guard !validMatches.isEmpty, zip(validMatches, validMatches.dropFirst()).allSatisfy({
+      NSMaxRange($1) <= $0.location
+    }) else { return false }
 
     let values = validMatches.map { NSValue(range: $0) }
     let replacements = Array(repeating: replacement, count: validMatches.count)
     guard shouldChangeText(inRanges: values, replacementStrings: replacements) else { return false }
 
+    var selection = selectedRange()
+    beginNativeBatch()
+    let length = replacement.utf16.count
     storage.beginEditing()
     for range in validMatches {
+      selection = EditorPositionMap(removed: range, insertedLength: length).map(selection)
       storage.replaceCharacters(in: range, with: replacement)
     }
     storage.endEditing()
+    setSelectedRange(selection)
     didChangeText()
     return true
   }

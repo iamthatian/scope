@@ -290,6 +290,7 @@ private final class GalleryTile: NSCollectionViewItem {
 struct LibraryGallery: NSViewRepresentable {
   @ObservedObject var w: Notebook
   let rows: [Note]
+  let actions: (Note) -> AnyView
 
   func makeCoordinator() -> Coordinator { Coordinator() }
   func makeNSView(context: Context) -> NSScrollView {
@@ -378,7 +379,7 @@ struct LibraryGallery: NSViewRepresentable {
           open: { [weak w] note in
             guard let w else { return }
             w.choose(note.id, in: w.visible)
-          })
+          }, actions: model.actions)
       } else {
         tile.face.configure(.continuation, w, environment, width: tile.view.bounds.width)
       }

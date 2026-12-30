@@ -44,7 +44,6 @@ struct ScheduleDisplay: View {
               allowNesting: true) { w.scheduleGrouping = $0 }
           }
           Toggle("Color by list", isOn: $w.timelineColors)
-          Toggle("Show deadlines", isOn: $w.timelineDeadlines)
           Toggle("Show completed", isOn: $w.timelineCompleted)
           Toggle("Shade weekends", isOn: $w.timelineWeekends)
         }.toggleStyle(.switch).controlSize(.small).padding(12).frame(width: 240)
@@ -61,7 +60,7 @@ struct TaskSchedule: View {
     let grouping = w.scheduleGrouping
     let tasks = rows.flatMap { marks($0, list: lists[$0.collectionID ?? ""], grouping: grouping) }
     ScheduleGrid(w: w, marks: tasks + w.habitScheduleMarks(),
-      unscheduled: rows.lazy.filter { $0.planned == nil && $0.completed == nil }.count, open: open)
+      unscheduled: rows.lazy.filter { $0.scheduledStart == nil && $0.completed == nil }.count, open: open)
       .id(w.scheduleScope)
       .overlay {
         if rows.isEmpty && w.hasActiveFilter && !w.searchLoading {
@@ -76,7 +75,7 @@ struct TaskSchedule: View {
   }
 
   private func marks(_ row: Todo, list: CollectionRecord?, grouping: String) -> [ScheduleMark] {
-    guard row.planned != nil || (w.timelineDeadlines && row.date != nil) else { return [] }
+    guard let date = row.taskDate else { return [] }
     let id = row.id.uuidString
     let heading: String
     let group: String
@@ -97,16 +96,8 @@ struct TaskSchedule: View {
     default: heading = ""; group = ""
     }
     let tint = w.timelineColors && list?.color != nil ? list?.listTintColor ?? .secondary : Color.secondary
-    var result = [ScheduleMark]()
-    if let start = row.planned {
-      let last = start.addingTimeInterval(max(0, Double(row.duration ?? 0) * 60 - 0.001))
-      result.append(.init(id: id, title: row.name, start: start, last: last, kind: .work,
-        task: row, group: group, heading: heading, tint: tint))
-    }
-    if w.timelineDeadlines, let due = row.date {
-      result.append(.init(id: id + ".due", title: row.name, start: due, last: due, kind: .deadline,
-        task: row, group: group, heading: heading))
-    }
+    let result = [ScheduleMark(id: id, title: row.name, start: date.start, last: date.last,
+      kind: date.end == nil ? .deadline : .work, task: row, group: group, heading: heading, tint: tint)]
     return result
   }
 }
@@ -136,7 +127,7 @@ struct ScheduleArrangement: View {
   @SwiftUI.State private var search = ""
   @SwiftUI.State private var selection = Set<UUID>()
   var body: some View {
-    let rows = w.scheduleRows.filter { $0.planned == nil && $0.completed == nil }
+    let rows = w.scheduleRows.filter { $0.scheduledStart == nil && $0.completed == nil }
     let selected = rows.filter { selection.contains($0.id) }
     VStack(spacing: 12) {
       HStack {
@@ -154,9 +145,7 @@ struct ScheduleArrangement: View {
       }.buttonStyle(.plain)
       HaruSearchField(text: $search, placeholder: "Search tasks")
       if !selected.isEmpty {
-        HaruDatePicker(label: "Schedule", date: nil, placeholder: "Schedule \(selected.count) tasks") { day in
-          if w.change(selected, "schedule", .date(day)) { selection.removeAll() }
-        }
+        HaruButton("Due date", systemImage: "calendar") { w.present(.schedule, selected) }
       }
       ScrollView {
         LazyVStack(spacing: 4) {
@@ -167,10 +156,8 @@ struct ScheduleArrangement: View {
               TaskCompletionButton(w: w, row: row)
               RecordAction(title: row.name, lines: 2, callout: true) {
                 if !selection.insert(row.id).inserted { selection.remove(row.id) }
-              }.haruTooltip(row.name)
-              HaruDatePicker(label: "Schedule", date: nil, placeholder: "Date") {
-                w.change([row], "schedule", .date($0))
-              }.fixedSize()
+              }
+              HaruButton("Due date", systemImage: "calendar") { w.present(.schedule, [row]) }.fixedSize()
             }
             .padding(6).background(Kind.tasks.tint.opacity(selection.contains(row.id) ? 0.12 : 0), in: .rect(cornerRadius: 6))
             .sourceDragSource(

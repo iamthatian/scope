@@ -113,11 +113,8 @@ pub struct TaskCreationContext {
     pub project_id: Option<String>,
     pub status_id: Option<String>,
     pub parent_id: Option<String>,
-    /// Apple reference timestamp (seconds since 2001-01-01)
-    pub planned: Option<f64>,
-    #[serde(default)]
-    pub has_time: bool,
-    pub duration: Option<i64>,
+    pub task_date: Option<crate::task_date::TaskDate>,
+    pub estimate: Option<i64>,
     pub priority: Option<u8>,
     #[serde(default)]
     pub label_ids: Vec<String>,
@@ -281,9 +278,8 @@ pub struct ResolvedCreationContext {
     /// The canonical default status for the resolved destination (for reference / comparison).
     pub default_status_id: String,
     pub parent_id: Option<String>,
-    pub planned: Option<f64>,
-    pub has_time: bool,
-    pub duration: Option<i64>,
+    pub task_date: Option<crate::task_date::TaskDate>,
+    pub estimate: Option<i64>,
     pub priority: Option<u8>,
     pub label_ids: Vec<String>,
     pub section: Option<String>,
@@ -291,7 +287,7 @@ pub struct ResolvedCreationContext {
 }
 
 /// Resolves semantic creation context into validated inherited defaults.
-/// Never infers deadline from scheduled date, never creates completed/canceled tasks
+/// Never creates completed/canceled tasks
 /// from completed groups, and falls back to Inbox for archived/deleted/search/trash contexts.
 pub fn resolve_context(
     context: &TaskCreationContext,
@@ -365,21 +361,16 @@ pub fn resolve_context(
         None
     };
 
-    // 4. Resolve schedule (planned date/time & optional duration)
-    let (resolved_planned, resolved_has_time, resolved_duration) = match origin {
-        CreationOrigin::Today => (Some(context.planned.unwrap_or(now)), false, None),
-        CreationOrigin::Upcoming | CreationOrigin::BoardGroup => (context.planned, false, None),
-        CreationOrigin::Calendar => (
-            context.planned,
-            context.planned.is_some() && context.has_time,
-            if context.planned.is_some() && context.has_time {
-                context.duration.filter(|&d| d > 0)
-            } else {
-                None
-            },
-        ),
-        _ => (None, false, None),
-    };
+    // Native callers supply the selected civil day in the user's time zone.
+    let task_date = context.task_date.or_else(|| {
+        if origin != CreationOrigin::Today {
+            return None;
+        }
+        let zone = chrono_tz::UTC;
+        let day = crate::recurrence::local(now, zone).ok()?.date();
+        let start = crate::recurrence::resolve(zone, day.into()).ok()?;
+        crate::task_date::TaskDate::new(start, None, false, zone).ok()
+    });
 
     // 5. Resolve explicit group priority / labels / section / milestone
     let resolved_priority = match origin {
@@ -428,9 +419,8 @@ pub fn resolve_context(
         status_id: resolved_status_id,
         default_status_id,
         parent_id: resolved_parent_id,
-        planned: resolved_planned,
-        has_time: resolved_has_time,
-        duration: resolved_duration,
+        task_date,
+        estimate: context.estimate.filter(|n| *n > 0),
         priority: resolved_priority,
         label_ids: resolved_labels,
         section: resolved_section,
@@ -449,9 +439,8 @@ pub struct TaskDraftInput {
     #[serde(default)]
     pub label_ids: Vec<String>,
     pub priority: Option<u8>,
-    pub planned: Option<f64>,
-    pub deadline: Option<f64>,
-    pub duration: Option<i64>,
+    pub task_date: Option<crate::task_date::TaskDate>,
+    pub estimate: Option<i64>,
     pub recurrence: Option<Value>,
 }
 
@@ -470,7 +459,7 @@ pub struct DestinationRevalidation {
 }
 
 /// Revalidates project-dependent properties when the user switches destination project.
-/// Retains schedule, deadline, priority, description, and workspace-compatible labels.
+/// Retains date, estimate, priority, description, and workspace-compatible labels.
 pub fn revalidate_destination(
     draft: &TaskDraftInput,
     new_project_id: Option<&str>,
@@ -572,6 +561,9 @@ pub fn validate_draft(
 ) -> DraftValidationResult {
     let mut errors = Vec::new();
 
+    if draft.task_date.is_some_and(|d| d.check().is_err()) {
+        errors.push("Invalid task date.".to_string());
+    }
     if draft.title.trim().is_empty() {
         errors.push("Enter a task title.".to_string());
     }
@@ -687,7 +679,8 @@ mod tests {
     #[test]
     fn context_resolution_table() {
         let catalog = sample_catalog();
-        let now = 800_000_000.0;
+        let now = 799_977_600.0;
+        let day = |at| crate::task_date::TaskDate::new(at, None, false, chrono_tz::UTC).unwrap();
 
         // Inbox -> Inbox, no properties
         let r = resolve_context(
@@ -697,7 +690,7 @@ mod tests {
         );
         assert_eq!(r.project_id, None);
         assert_eq!(r.status_id, None);
-        assert_eq!(r.planned, None);
+        assert_eq!(r.task_date, None);
 
         // Today -> Inbox, scheduled today
         let r = resolve_context(
@@ -706,21 +699,21 @@ mod tests {
             now,
         );
         assert_eq!(r.project_id, None);
-        assert_eq!(r.planned, Some(now));
-        assert!(!r.has_time);
+        assert_eq!(r.task_date, Some(day(now)));
+        assert!(!r.task_date.unwrap().timed());
 
         // Upcoming with focused date group -> Inbox + group date
         let r = resolve_context(
             &TaskCreationContext {
                 origin: Some(CreationOrigin::Upcoming),
-                planned: Some(now + 86400.0),
+                task_date: Some(day(now + 86400.0)),
                 ..Default::default()
             },
             &catalog,
             now,
         );
         assert_eq!(r.project_id, None);
-        assert_eq!(r.planned, Some(now + 86400.0));
+        assert_eq!(r.task_date, Some(day(now + 86400.0)));
 
         // Project -> Current project, default status (not shown as non-default)
         let r = resolve_context(
@@ -742,7 +735,7 @@ mod tests {
                 origin: Some(CreationOrigin::BoardGroup),
                 project_id: Some("proj-haru".into()),
                 status_id: Some("started".into()),
-                planned: Some(now),
+                task_date: Some(day(now)),
                 ..Default::default()
             },
             &catalog,
@@ -750,7 +743,7 @@ mod tests {
         );
         assert_eq!(r.project_id.as_deref(), Some("proj-haru"));
         assert_eq!(r.status_id.as_deref(), Some("started"));
-        assert_eq!(r.planned, Some(now));
+        assert_eq!(r.task_date, Some(day(now)));
 
         // Board focused column (Done) -> never silently creates completed task
         let r = resolve_context(
@@ -770,18 +763,24 @@ mod tests {
             &TaskCreationContext {
                 origin: Some(CreationOrigin::Calendar),
                 project_id: Some("proj-haru".into()),
-                planned: Some(now + 3600.0),
-                has_time: true,
-                duration: Some(45),
+                task_date: Some(
+                    crate::task_date::TaskDate::new(
+                        now + 3600.,
+                        Some(now + 6300.),
+                        true,
+                        chrono_tz::UTC,
+                    )
+                    .unwrap(),
+                ),
+                estimate: Some(120),
                 ..Default::default()
             },
             &catalog,
             now,
         );
         assert_eq!(r.project_id.as_deref(), Some("proj-haru"));
-        assert_eq!(r.planned, Some(now + 3600.0));
-        assert!(r.has_time);
-        assert_eq!(r.duration, Some(45));
+        assert_eq!(r.task_date.unwrap().minutes(), Some(45));
+        assert_eq!(r.estimate, Some(120));
 
         // Subtask -> inherits parent's project + parent_id
         let r = resolve_context(
@@ -857,9 +856,16 @@ mod tests {
             milestone_id: Some("ms-1".into()),
             label_ids: vec!["tag-eng".into(), "tag-deleted".into()],
             priority: Some(3),
-            planned: Some(800_000_000.0),
-            deadline: Some(800_100_000.0),
-            duration: Some(30),
+            task_date: Some(
+                crate::task_date::TaskDate::new(
+                    800_000_000.,
+                    Some(800_100_000.),
+                    true,
+                    chrono_tz::UTC,
+                )
+                .unwrap(),
+            ),
+            estimate: Some(30),
             recurrence: None,
         };
 

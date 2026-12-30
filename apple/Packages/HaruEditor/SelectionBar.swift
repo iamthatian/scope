@@ -102,8 +102,16 @@ extension WritingAction {
 extension ListTextView {
   func applyStyle(_ action: WritingAction) {
     guard isEditable, !hasMarkedText(), selectedRanges.count == 1 else { return }
+    if action.command == "createTask" {
+      (enclosingScrollView as? WritingScrollView)?.suggestions?.createTask()
+      return
+    }
     if richEditing, action.command != "link", let storage = textStorage {
       let range = selectedRange()
+      if action.command == "table" {
+        executeSlashStyle(action, replacing: range)
+        return
+      }
       if range.length > 0, applyInlineAttributes(action, in: range) {
         return
       }
@@ -126,6 +134,12 @@ extension ListTextView {
     }
   }
 
+  func insertBookmark(_ url: URL, label: String) {
+    guard isEditable, richEditing, !sourceMode, !hasMarkedText(),
+      let bytes = WebBookmark(url: url, label: label).data else { return }
+    attach?(bytes, (url.host ?? "Link") + ".webloc")
+  }
+
   func presentLinkControls(range: NSRange, urlString: String) {
     linkPopover?.close()
     guard let window, let storage = textStorage, NSMaxRange(range) <= storage.length else { return }
@@ -140,6 +154,15 @@ extension ListTextView {
       initialLabel: label,
       initialURL: urlString,
       isEditable: isEditable,
+      onBookmark: richEditing && attach != nil && WebBookmark.url(urlString) != nil ? { [weak self, weak popover] in
+        popover?.close()
+        guard let self, let storage = self.textStorage, NSMaxRange(range) <= storage.length,
+          (storage.string as NSString).substring(with: range) == label,
+          storage.attribute(RichRun.key("url"), at: range.location, effectiveRange: nil) as? String == urlString,
+          let url = WebBookmark.url(urlString) else { return }
+        self.setSelectedRange(range)
+        self.insertBookmark(url, label: label)
+      } : nil,
       onOpen: { [weak popover] in
         popover?.close()
         if let url = URL(string: urlString) { NSWorkspace.shared.open(url) }
@@ -308,6 +331,7 @@ private struct FloatingToolbarHost: View {
 final class WritingScrollView: NSScrollView {
   weak var tooltipCoordinator: TooltipCoordinator?
   var toolbarTint: Color = .accentColor
+  weak var suggestions: EditorSuggestions?
   var reposition: (() -> Void)?
   private var palette: NSPanel?
   private var toolbarModel: FloatingToolbarModel?
@@ -343,8 +367,21 @@ final class WritingScrollView: NSScrollView {
     )
   }
 
+  // A fitted editor has no independent vertical scroll position. AppKit
+  // can move the clip directly while compensating for changes in document
+  // height, bypassing constrainBoundsRect. Correct that before presentation.
+  private var resettingClip = false
+  private func alignFittedDocument() {
+    guard !hasVerticalScroller, !resettingClip, let documentView,
+      documentView.isFlipped, abs(contentView.bounds.minY) > 0.5 else { return }
+    resettingClip = true
+    defer { resettingClip = false }
+    contentView.setBoundsOrigin(NSPoint(x: contentView.bounds.minX, y: 0))
+  }
+
   override func layout() {
     super.layout()
+    alignFittedDocument()
     layoutSearchOverlay()
   }
 
@@ -367,6 +404,13 @@ final class WritingScrollView: NSScrollView {
     removeScrollObservers()
     guard let window else { return }
     let center = NotificationCenter.default
+
+    contentView.postsBoundsChangedNotifications = true
+    scrollObservers.append(center.addObserver(
+      forName: NSView.boundsDidChangeNotification, object: contentView, queue: nil
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.alignFittedDocument() }
+    })
 
     // Observe every enclosing scroll view's clip view so `fitsContent` editors
     // nested inside SwiftUI ScrollViews keep the bar glued to the selected text.
@@ -404,12 +448,26 @@ final class WritingScrollView: NSScrollView {
     }
   }
 
+  private var positioningSuggestions = false
+
+  // Inner and outer clips can both notify during the same layout pass.
+  // Wait for final geometry before asking TextKit for the insertion segment.
+  private func repositionSuggestions() {
+    guard suggestions?.hasVisibleSuggestions == true, !positioningSuggestions else { return }
+    positioningSuggestions = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.positioningSuggestions = false
+      self.reposition?()
+    }
+  }
+
   private func handleAncestorScroll() {
+    repositionSuggestions()
     guard palette != nil, !isPerformingToolbarAction, toolbarState != .performingCommand else {
       return
     }
     repositionForScroll()
-    reposition?()
   }
 
   func dismissPalette(reason: String = "unspecified") {
@@ -460,7 +518,7 @@ final class WritingScrollView: NSScrollView {
     if palette != nil, !isPerformingToolbarAction, toolbarState != .performingCommand {
       repositionForScroll()
     }
-    reposition?()
+    repositionSuggestions()
   }
 
   /// Called when a mouse drag selection finishes (`mouseUp`) so the bar appears
@@ -521,6 +579,9 @@ final class WritingScrollView: NSScrollView {
   /// Computes exact visual selection rects in `WritingScrollView` coordinates using TextKit 2
   /// highlight segments (avoiding `firstRect(forCharacterRange:)` paragraphSpacingBefore inflation).
   private func selectionGeometry(in editor: ListTextView, range: NSRange) -> (firstLine: NSRect, bounds: NSRect)? {
+    // Toolbar positioning only needs the part of the selection on screen.
+    let range = NSIntersectionRange(range, editor.visibleTextRange(for: editor.visibleRect))
+    guard range.length > 0 else { return nil }
     if let layout = editor.textLayoutManager,
       let content = layout.textContentManager,
       let start = content.location(content.documentRange.location, offsetBy: range.location),
@@ -720,7 +781,6 @@ final class WritingScrollView: NSScrollView {
         return
       }
       let isInlineToggle = action.command == "wrap" || action.command == "highlight"
-      let previousSelection = self.selectionGeometry(in: editor, range: activeRange)?.bounds
       self.isPerformingToolbarAction = true
       self.toolbarState = .performingCommand
       defer {
@@ -736,14 +796,10 @@ final class WritingScrollView: NSScrollView {
       let newStates = WritingAction.bar.map { $0.state(in: storage, selection: postRange) }
       if model.states != newStates { model.states = newStates }
       self.presentedRange = postRange
-      // Keep the toolbar rock-solid under the pointer for inline style toggles unless
-      // the selected text actually shifted vertically (e.g. wrapped onto another line).
-      if isInlineToggle,
-        let prev = previousSelection,
-        let next = self.selectionGeometry(in: editor, range: postRange)?.bounds,
-        abs(next.minY - prev.minY) <= 4,
-        abs(next.maxY - prev.maxY) <= 4
-      {
+      // Keep the toolbar rock-solid under the pointer for inline style toggles (Bold,
+      // Italic, Underline, Strike, Code, Highlight) just like Linear — never shift or
+      // query partially-invalidated TextKit 2 fragments mid-click.
+      if isInlineToggle {
         return
       }
       self.positionPalette(animated: false, lockPlacement: true)
@@ -819,63 +875,42 @@ struct FloatingEditorToolbar: View {
     ScrollView(.horizontal) {
       HStack(spacing: 1) {
         if choosingColor {
-          Button { choosingColor = false } label: {
-            Image(systemName: "chevron.left").frame(width: 26, height: 26)
-          }.buttonStyle(.plain).accessibilityLabel("Formatting")
+          NativeChoice(label: "Formatting", title: "", symbol: "chevron.left",
+            action: { choosingColor = false }).frame(width: 26, height: 26)
           ForEach(WritingAction.colors) { color in
-            Button { perform(color) } label: {
-              Group {
-                if let shade = HighlightShade(rawValue: color.marker) {
-                  Circle().fill(Color(shade.color)).frame(width: 16, height: 16)
-                } else {
-                  Image(systemName: "eraser")
-                }
-              }.frame(width: 28, height: 26).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel(color.title).haruTooltip(color.title)
+            let shade = HighlightShade(rawValue: color.marker)
+            NativeChoice(label: color.title, title: "", symbol: shade == nil ? "eraser" : "circle.fill",
+              tint: shade.map { Color($0.color) }, action: { perform(color); choosingColor = false })
+              .frame(width: 28, height: 26).haruTooltip(color.title)
           }
         } else {
           ForEach(WritingAction.bar.indices, id: \.self) { index in
             let action = WritingAction.bar[index]
             let state = states[index]
-            if action.marker == "==" {
-              Button { choosingColor = true } label: {
-                Image(systemName: "highlighter").frame(width: 29, height: 26)
-                  .background(
-                    .primary.opacity(hoveredIndex == index ? 0.17 : 0), in: .rect(cornerRadius: 6)
-                  )
-                  .background(.tint.opacity(state == .on ? 0.22 : 0), in: .rect(cornerRadius: 6))
-                  .contentShape(Rectangle())
-              }
-              .buttonStyle(.plain)
-              .onHover { inside in
-                if inside { hoveredIndex = index }
-                else if hoveredIndex == index { hoveredIndex = nil }
-              }
-              .accessibilityLabel("Highlight color")
-              .haruTooltip("Highlight color")
+            if let choices = action.choices, action.marker != "==" {
+              NativeChoice(label: action.title, title: action.command == "textStyles" ? "Aa" : "",
+                symbol: action.command == "textStyles" ? nil : action.symbol, items: choices.map { item in
+                  .init(title: item.title, symbol: item.symbol) { perform(item) }
+                })
+                .frame(width: 29, height: 26).haruTooltip(action.title)
             } else {
-              Button {
-                perform(action)
-              } label: {
-                Label(action.title, systemImage: action.symbol)
-                  .labelStyle(.iconOnly).font(.body.weight(.medium))
-                  .frame(width: 29, height: 26)
-                  .background(
-                    .primary.opacity(hoveredIndex == index ? 0.17 : 0), in: .rect(cornerRadius: 6)
-                  )
-                  .background(.tint.opacity(state == .on ? 0.22 : 0), in: .rect(cornerRadius: 6))
-                  .overlay(alignment: .bottom) {
-                    if state == .mixed { Capsule().fill(.tint).frame(width: 10, height: 2) }
-                  }
-                  .contentShape(Rectangle())
-              }
-              .buttonStyle(.plain)
-              .onHover { inside in
-                if inside { hoveredIndex = index }
-                else if hoveredIndex == index { hoveredIndex = nil }
-              }
-              .haruTooltip(action.tooltip(placement: tooltipEdge), group: "editor-formatting")
-              .accessibilityValue(state.rawValue)
+              let highlight = action.marker == "=="
+              NativeChoice(label: highlight ? "Highlight color" : action.title, title: "",
+                symbol: highlight ? "highlighter" : action.symbol, action: {
+                  if highlight { choosingColor = true } else { perform(action) }
+                })
+                .frame(width: 29, height: 26)
+                .background(.primary.opacity(hoveredIndex == index ? 0.17 : 0), in: .rect(cornerRadius: 6))
+                .background(.tint.opacity(state == .on ? 0.22 : 0), in: .rect(cornerRadius: 6))
+                .overlay(alignment: .bottom) {
+                  if state == .mixed { Capsule().fill(.tint).frame(width: 10, height: 2).allowsHitTesting(false) }
+                }
+                .onHover { inside in
+                  if inside { hoveredIndex = index }
+                  else if hoveredIndex == index { hoveredIndex = nil }
+                }
+                .haruTooltip(action.tooltip(placement: tooltipEdge), group: "editor-formatting")
+                .accessibilityValue(state.rawValue)
             }
             if action.command == "link" { Divider().frame(height: 16).padding(.horizontal, 2) }
           }
@@ -896,6 +931,7 @@ private struct LinkControlsView: View {
   let initialLabel: String
   let initialURL: String
   let isEditable: Bool
+  let onBookmark: (() -> Void)?
   let onOpen: () -> Void
   let onCopy: () -> Void
   let onSave: (String, String) -> Void
@@ -909,6 +945,7 @@ private struct LinkControlsView: View {
     initialLabel: String,
     initialURL: String,
     isEditable: Bool,
+    onBookmark: (() -> Void)?,
     onOpen: @escaping () -> Void,
     onCopy: @escaping () -> Void,
     onSave: @escaping (String, String) -> Void,
@@ -917,6 +954,7 @@ private struct LinkControlsView: View {
     self.initialLabel = initialLabel
     self.initialURL = initialURL
     self.isEditable = isEditable
+    self.onBookmark = onBookmark
     self.onOpen = onOpen
     self.onCopy = onCopy
     self.onSave = onSave
@@ -928,11 +966,8 @@ private struct LinkControlsView: View {
   var body: some View {
     if editing {
       VStack(alignment: .leading, spacing: 8) {
-        TextField("Label", text: $labelText)
-          .textFieldStyle(.roundedBorder)
-        TextField("URL", text: $urlText)
-          .textFieldStyle(.roundedBorder)
-          .onSubmit { onSave(labelText, urlText) }
+        PopoverField(text: $labelText, placeholder: "Label", submit: { onSave(labelText, urlText) })
+        PopoverField(text: $urlText, placeholder: "URL", autoFocus: false, submit: { onSave(labelText, urlText) })
         HStack {
           Spacer()
           Button("Cancel") { editing = false }
@@ -944,43 +979,61 @@ private struct LinkControlsView: View {
       .frame(width: 280)
     } else {
       HStack(spacing: 6) {
-        Button(action: onOpen) {
-          HStack(spacing: 4) {
-            Image(systemName: "arrow.up.right.square")
-            Text(initialURL)
-              .lineLimit(1)
-              .truncationMode(.middle)
-              .frame(maxWidth: 200, alignment: .leading)
-          }
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.tint)
-        .help("Open link")
-
+        NativeChoice(label: "Open link", title: initialURL, symbol: "arrow.up.right.square", action: onOpen)
+          .frame(maxWidth: 200).help("Open link")
         Divider().frame(height: 14)
-
-        Button(action: onCopy) {
-          Image(systemName: "doc.on.doc")
-        }
-        .buttonStyle(.plain)
-        .help("Copy link")
-
+        NativeChoice(label: "Copy link", title: "", symbol: "doc.on.doc", action: onCopy).help("Copy link")
         if isEditable {
-          Button { editing = true } label: {
-            Image(systemName: "pencil")
+          if let onBookmark {
+            NativeChoice(label: "Show as bookmark", title: "", symbol: "bookmark", action: onBookmark).help("Show as bookmark")
           }
-          .buttonStyle(.plain)
-          .help("Edit link")
-
-          Button(action: onRemove) {
-            Image(systemName: "link.badge.minus")
-          }
-          .buttonStyle(.plain)
-          .help("Remove link")
+          NativeChoice(label: "Edit link", title: "", symbol: "pencil", action: { editing = true }).help("Edit link")
+          NativeChoice(label: "Remove link", title: "", symbol: "link.badge.minus", action: onRemove).help("Remove link")
         }
       }
       .padding(.horizontal, 10)
       .padding(.vertical, 6)
     }
+  }
+}
+
+extension ListTextView {
+  func presentWritingObject(at point: NSPoint, clicks: Int) -> Bool {
+    guard let storage = textStorage, let window else { return false }
+    let insertion = characterIndexForInsertion(at: point)
+    for index in [insertion, insertion - 1] {
+      guard let (object, range) = WritingObject.read(storage, at: index),
+        !object.diagram || clicks == 1 else { continue }
+      let rect = firstRect(forCharacterRange: range, actualRange: nil)
+      guard convert(window.convertFromScreen(rect), from: nil).contains(point) else { continue }
+      editWritingObject(object, replacing: range)
+      return true
+    }
+    return false
+  }
+
+  func editWritingObject(_ object: WritingObject, replacing range: NSRange) {
+    guard let window, let storage = textStorage, NSMaxRange(range) <= storage.length else { return }
+    if !object.isDate && object.value != "1" && richEditing { editSource(object, replacing: range); return }
+    let original = string
+    let previous = WritingObject.read(storage, at: range.location)?.0
+    linkPopover?.close()
+    let rect = firstRect(forCharacterRange: range, actualRange: nil)
+    let anchor = convert(window.convertFromScreen(rect), from: nil)
+    let popover = NSPopover()
+    popover.behavior = .transient
+    popover.contentViewController = NSHostingController(rootView:
+      WritingObjectEditor(object, expand: { [weak window] vector in
+        if let window { DiagramViewer.open(vector, from: window) }
+      }) { [weak self, weak popover] part in
+        popover?.close()
+        guard let self else { return }
+        self.window?.makeFirstResponder(self)
+        guard let part, self.isEditable, !self.hasMarkedText(), self.string.utf8.elementsEqual(original.utf8),
+          let storage = self.textStorage, WritingObject.read(storage, at: range.location)?.0 == previous else { return }
+        self.replaceRich(range, with: part)
+      })
+    linkPopover = popover
+    popover.show(relativeTo: anchor, of: self, preferredEdge: .maxY)
   }
 }

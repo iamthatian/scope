@@ -76,6 +76,15 @@ struct GraphLayout: Sendable {
   var hiddenPrerequisites = Set<String>()
   var bounds: CGRect { boxes.values.reduce(.null) { $0.union($1) } }
 
+  func matchingKeys(_ query: String) -> [String] {
+    guard !query.isEmpty else { return [] }
+    return keys.filter { key in
+      guard let node = nodes[key] else { return false }
+      return node.title.localizedStandardContains(query) || node.id.localizedStandardContains(query)
+        || node.state.localizedStandardContains(query)
+    }
+  }
+
   init() {}
   init(
     _ graph: GraphSnapshot, focus: String?, aspect: CGFloat, isolated: Bool,

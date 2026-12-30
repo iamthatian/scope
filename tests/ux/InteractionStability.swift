@@ -24,6 +24,8 @@ import AppKit
   let parent = (sections: [Section(id: "inbox")], other: false)
   var items = (0..<10_000).map { _ in Item.task(0, UUID()) }
   var editing: UUID?
+  var destination: Proposal = .none
+  func scopedProposal() -> Proposal { destination }
   func numberOfRows(in tableView: NSTableView) -> Int { items.count }
 
   func check() {
@@ -39,11 +41,14 @@ import AppKit
     scroll.layoutSubtreeIfNeeded()
     table.scroll(NSPoint(x: 0, y: 3407))
     precondition(table.visibleRect.minY > 3000)
-    for phase in ["insert", "delete", "edit"] {
+    for phase in ["insert", "delete", "edit", "drag"] {
       let top = table.rows(in: table.visibleRect).location
-      let index = top + (phase == "delete" ? 1 : phase == "edit" ? 4 : 0)
+      let index = top + (phase == "delete" ? 1 : phase == "edit" ? 4 : phase == "drag" ? 6 : 0)
       let reference = items[index]
       if phase == "edit", case .task(_, let id) = reference { editing = id }
+      if phase == "drag", case .task(_, let id) = reference {
+        destination = .taskDestination(Destination(containerID: "inbox", anchorID: id))
+      }
       let offset = table.rect(ofRow: index).minY - table.visibleRect.minY
       #if !BASELINE
       let anchors = viewportAnchors(table)

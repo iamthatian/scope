@@ -2,24 +2,18 @@
   import SwiftUI
 
   enum TaskPropertyKey: String, CaseIterable {
-    case status, priority, project, labels, planned, due, date, milestone, estimate, effort
+    case status, priority, project, labels, date, milestone, estimate, effort
     case identifier, parent, subtasks, blocked, created
 
-    /// User-facing property settings. The separate planned/due keys remain
-    /// decodable for legacy views and lossless field migration.
     static let displayKeys: [TaskPropertyKey] = [
       .priority, .status, .identifier, .labels, .date, .project, .subtasks, .blocked,
       .estimate, .effort, .milestone, .created,
     ]
 
     static func migrated(_ stored: Set<String>) -> Set<TaskPropertyKey> {
-      var keys = Set(stored.compactMap(TaskPropertyKey.init(rawValue:)))
-      if keys.contains(.planned) || keys.contains(.due) {
-        keys.insert(.date)
-        keys.remove(.planned)
-        keys.remove(.due)
-      }
-      return keys
+      Set(stored.compactMap { key in
+        ["planned", "due"].contains(key) ? .date : TaskPropertyKey(rawValue: key)
+      })
     }
 
     var title: String {
@@ -28,9 +22,7 @@
       case .priority: String(localized: "Priority")
       case .project: String(localized: "Source list")
       case .labels: String(localized: "Labels")
-      case .date: String(localized: "Date")
-      case .planned: String(localized: "Planned date")
-      case .due: String(localized: "Due date")
+      case .date: String(localized: "Due date")
       case .milestone: String(localized: "Milestone")
       case .estimate: String(localized: "Estimate")
       case .effort: String(localized: "Effort")

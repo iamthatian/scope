@@ -6,7 +6,6 @@ struct HabitRoutine: View {
   let record: CollectionRecord
   let index: HabitIndex
   @SwiftUI.State private var draft = ""
-  @FocusState private var focused: Bool
 
   var body: some View {
     let steps = record.habit?.steps ?? []
@@ -15,15 +14,14 @@ struct HabitRoutine: View {
     VStack(alignment: .leading, spacing: 8) {
       Text("Routine").font(.headline)
       ForEach(steps) { step in
-        Button {
+        NativeChoice(label: step.title, title: step.title,
+          symbol: done.contains(step.id) ? "checkmark.circle.fill" : "circle", expand: true, action: {
           guard let today else { return }
           let next = done.symmetricDifference([step.id])
           let complete = steps.allSatisfy { next.contains($0.id) }
           w.checkIn(today, amount: complete ? 1 : 0, steps: Array(next))
-        } label: {
-          Label(step.title, systemImage: done.contains(step.id) ? "checkmark.circle.fill" : "circle")
-            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        })
+          .accessibilityValue(done.contains(step.id) ? "Completed" : "Incomplete")
           .disabled(today == nil || record.habit?.paused == true || today?.goal.target != 1 || today?.goal.unit != .count)
           .haruContextMenu {
             HaruButton("Remove step", systemImage: "minus.circle", role: .destructive) {
@@ -33,16 +31,20 @@ struct HabitRoutine: View {
       }
       if w.addingHabitStep == record.id {
         HStack {
-          TextField("Step name", text: $draft).focused($focused).onSubmit { add() }
-            .textFieldStyle(.plain).onAppear { focused = true }
-          Button("Add") { add() }.disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-          Button("Cancel") { w.addingHabitStep = nil; draft = "" }
+          PopoverField(text: $draft, placeholder: "Step name", escape: cancel, submit: add)
+          NativeChoice(label: "Add", title: "Add", action: add)
+            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          NativeChoice(label: "Cancel", title: "Cancel", action: cancel)
         }
       } else {
-        Button { w.addingHabitStep = record.id } label: { Label("Add step", systemImage: "plus") }
-          .buttonStyle(.plain).foregroundStyle(.secondary)
+        NativeChoice(label: "Add step", title: "Add step", symbol: "plus", action: { w.addingHabitStep = record.id })
       }
     }.disabled(record.habit?.stopped == true)
+  }
+
+  private func cancel() {
+    w.addingHabitStep = nil
+    draft = ""
   }
 
   private func add() {

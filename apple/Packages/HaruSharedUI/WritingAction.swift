@@ -64,12 +64,27 @@ struct WritingAction: Identifiable {
     switch alias {
     case "table": return table
     case "fence": return code
-    case "hr": return divider
+    case "hr", "divider": return divider
+    case "callout": return callout
     default: return (paragraphs + lists).first { $0.marker == insertion }
     }
   }
   static let all = inline + lists + paragraphs
-  static let bar = inline + [headings[0]] + lists
+  static let textStyles = [paragraphs[0]] + headings
+  static let callout = WritingAction("Callout", "exclamationmark.bubble", "paragraph", "> [!NOTE] ", "")
+  static let task = WritingAction("Create task from selection", "plus.circle", "createTask", "", "")
+  static let insert = WritingAction("Insert", "plus", "insert", "", "")
+  static let bar = [
+    WritingAction("Text style", "textformat", "textStyles", "", ""),
+    WritingAction("Lists", "list.bullet", "lists", "", "")
+  ] + inline + [paragraphs[1], callout, code, task]
+
+  var choices: [WritingAction]? {
+    if command == "textStyles" { return Self.textStyles }
+    if command == "lists" { return Self.lists }
+    if marker == "==" { return Self.colors }
+    return nil
+  }
   var attribute: NSAttributedString.Key { .init("HaruStyle" + marker) }
 
   enum State: String {

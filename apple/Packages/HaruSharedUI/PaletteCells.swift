@@ -14,6 +14,7 @@ final class PaletteResultCell: NSView {
   private var pressed: String?
   private var activate: ((PaletteItem) -> Void)?
   private var hover: ((String) -> Void)?
+  private var compact = false
   private var contrast = false
   private var rtl = false
   override init(frame: NSRect) {
@@ -27,11 +28,12 @@ final class PaletteResultCell: NSView {
   }
   required init?(coder: NSCoder) { nil }
 
-  func configure(item: PaletteItem?, heading: String?, highlighted: Bool, environment: EnvironmentValues,
+  func configure(item: PaletteItem?, heading: String?, highlighted: Bool, compact: Bool = false, environment: EnvironmentValues,
     hover: @escaping (String) -> Void, activate: @escaping (PaletteItem) -> Void) {
     if item?.id != self.item?.id { cancelTip(); pressed = nil }
     self.item = item
     self.heading = heading
+    self.compact = compact
     self.highlighted = highlighted
     self.hover = hover
     self.activate = activate
@@ -49,7 +51,7 @@ final class PaletteResultCell: NSView {
     needsLayout = true
   }
 
-  private var targetRect: CGRect { CGRect(x: 8, y: 0, width: max(0, bounds.width - 16), height: max(0, bounds.height - 2)) }
+  private var targetRect: CGRect { compact ? bounds : CGRect(x: 8, y: 0, width: max(0, bounds.width - 16), height: max(0, bounds.height - 2)) }
   override func layout() { super.layout(); region.frame = targetRect }
   override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
   override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -110,18 +112,21 @@ final class PaletteResultCell: NSView {
       NSBezierPath(roundedRect: area, xRadius: 6, yRadius: 6).fill()
     }
     let sub = item.subtitle?.isEmpty == false
-    var start: CGFloat = 18
-    var end = bounds.width - 18
+    var start: CGFloat = compact ? HaruMetrics.Menu.rowInset : 18
+    var end = bounds.width - start
     let danger = NSColor(HaruColors.destructive)
     if let symbol = item.icon {
-      let tint: NSColor = item.isDestructive ? danger : (highlighted ? .labelColor : .secondaryLabelColor)
-      let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular).applying(.init(paletteColors: [tint]))
+      let trailing = compact && (symbol == "checkmark" || symbol == "chevron.right")
+      let tint: NSColor = trailing && symbol == "checkmark" ? NSColor(HaruColors.accent) : item.isDestructive ? danger : (highlighted ? .labelColor : .secondaryLabelColor)
+      let config = NSImage.SymbolConfiguration(pointSize: compact ? HaruMetrics.Menu.accessorySize : 14, weight: .regular).applying(.init(paletteColors: [tint]))
       if let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config) {
         let size = icon.size
-        icon.draw(in: rect(start + 9 - size.width/2, (sub ? 17 : area.midY) - size.height/2, size.width, size.height),
+        let center = trailing ? end - HaruMetrics.Menu.iconSize / 2 : start + (compact ? HaruMetrics.Menu.iconSize / 2 : 9)
+        icon.draw(in: rect(center - size.width/2, (sub ? 17 : area.midY) - size.height/2, size.width, size.height),
           from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
       }
-      start += 28
+      if trailing { end -= HaruMetrics.Menu.iconColumn }
+      else { start += compact ? HaruMetrics.Menu.iconColumn : 28 }
     }
     if let shortcut = item.shortcut, !shortcut.isEmpty {
       for token in HaruKeyboardShortcut(parsing: shortcut).tokens.reversed() {
@@ -153,7 +158,7 @@ final class PaletteResultCell: NSView {
     }
     let more = item.kind == .showAllSearch
     let color: NSColor = item.isDestructive ? danger : (more ? .secondaryLabelColor : .labelColor)
-    label(text(item.title, 13.5, color, more ? .medium : .regular), start, sub ? 16 : area.midY, end-start)
+    label(text(item.title, compact ? HaruMetrics.Menu.textSize : 13.5, color, more ? .medium : .regular), start, sub ? 16 : area.midY, end-start)
     if sub, let subtitle = item.subtitle { label(text(subtitle, 11.5, .secondaryLabelColor), start, 33, end-start) }
   }
 }

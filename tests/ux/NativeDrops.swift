@@ -145,7 +145,7 @@ private final class Samples: NSObject, SCStreamOutput, @unchecked Sendable {
     #if TASKS
     if CommandLine.arguments.last == "seed" {
       try TaskAccess.create((0..<UXWorkload.count).map {
-        Todo(title: "Task \($0)", planned: Date(), duration: 60, revision: 1)
+        Todo(title: "Task \($0)", taskDate: TaskDate(.now, end: Date().addingTimeInterval(3600), timed: true), estimate: 60, revision: 1)
       })
       return
     }
@@ -291,7 +291,7 @@ private final class Samples: NSObject, SCStreamOutput, @unchecked Sendable {
         precondition(changed.contains { w.stage($0).id == "backlog" })
       case "calendar", "timeline", "list-calendar":
         precondition(changed.contains { row in
-          guard let now = row.planned, let was = old[row.id]?.planned else { return false }
+          guard let now = row.scheduledStart, let was = old[row.id]?.scheduledStart else { return false }
           if let expectedDay { return Calendar.current.isDate(now, inSameDayAs: expectedDay) }
           return !Calendar.current.isDate(now, inSameDayAs: was)
         })

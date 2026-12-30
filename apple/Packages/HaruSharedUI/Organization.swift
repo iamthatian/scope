@@ -69,7 +69,6 @@ struct TagPickerPopover: View {
   let onToggle: (CollectionRecord) -> Void
   var onCreate: ((String) -> Void)? = nil
   @SwiftUI.State private var search = ""
-  @FocusState private var searchFocused: Bool
 
   private var trimmedSearch: String {
     search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -93,13 +92,8 @@ struct TagPickerPopover: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      HaruSearchField(
-        text: $search,
-        placeholder: "Search or create \(domain.tagSingular)…",
-        variant: .subtle,
-        scale: .compact,
-        autoFocus: true,
-        onSubmit: {
+      PopoverField(text: $search, placeholder: "Search or create \(domain.tagSingular)…", search: true,
+        submit: {
           if canCreate, let onCreate {
             let name = trimmedSearch
             search = ""
@@ -118,63 +112,31 @@ struct TagPickerPopover: View {
           .padding(.vertical, 12)
       } else {
         ScrollView {
-          VStack(alignment: .leading, spacing: 2) {
+          LazyVStack(alignment: .leading, spacing: 2) {
             ForEach(matchingTags) { tag in
               let active = selectedIDs.contains(tag.id)
-              Button {
-                onToggle(tag)
-              } label: {
-                HStack(spacing: 8) {
-                  if tag.color != nil {
-                    TagDot(color: tag.color, size: 7)
-                  } else {
-                    Circle()
-                      .strokeBorder(HaruColors.secondaryTone(opacity: 0.45), lineWidth: 1)
-                      .frame(width: 7, height: 7)
-                  }
-                  Text(catalog.label(tag.id))
-                    .font(.callout)
-                    .lineLimit(1)
-                  Spacer()
-                  if active {
-                    Image(systemName: "checkmark")
-                      .font(.caption.weight(.semibold))
-                      .foregroundStyle(tint)
-                  }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(active ? tint.opacity(0.1) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
-              }
-              .buttonStyle(.plain)
-              .haruTooltip(tag.name)
+              let title = catalog.label(tag.id)
+              PopoverOption(title: title, symbol: tag.color == nil ? "circle" : "circle.fill",
+                tint: TagColor.resolved(tag.color) ?? .secondary, selected: active, accent: tint,
+                action: { onToggle(tag) })
+                .background(active ? tint.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                .haruTooltip(tag.name)
             }
           }
         }
+        #if os(macOS)
         .frame(height: min(220, CGFloat(matchingTags.count) * 30))
+        #else
+        .frame(height: min(220, CGFloat(matchingTags.count) * 46))
+        #endif
         if canCreate, let onCreate {
           if !matchingTags.isEmpty { Divider() }
-          Button {
+          let title = String(localized: "Create \"\(trimmedSearch)\"")
+          NativeChoice(label: title, title: title, symbol: "plus.circle.fill", tint: tint, expand: true, action: {
             let name = trimmedSearch
             search = ""
             onCreate(name)
-          } label: {
-            HStack(spacing: 6) {
-              Image(systemName: "plus.circle.fill")
-                .font(.callout)
-                .foregroundStyle(tint)
-              Text("Create \"\(trimmedSearch)\"")
-                .font(.callout.weight(.medium))
-                .foregroundStyle(tint)
-                .lineLimit(1)
-              Spacer()
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
+          })
           .haruTooltip(String(localized: "Create tag"))
         }
 
@@ -183,7 +145,6 @@ struct TagPickerPopover: View {
     .padding(10)
     .frame(width: 240)
     .fixedSize(horizontal: false, vertical: true)
-    .onAppear { searchFocused = true }
   }
 }
 
@@ -631,211 +592,5 @@ struct OrganizationMenu: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain).haruTooltip(title)
-  }
-}
-
-struct ScheduleFields: View {
-  @Binding var start: Date?
-  @Binding var planned: Date?
-  @Binding var deadline: Date?
-  @Binding var duration: Int?
-  @Binding var priority: Int?
-  @Binding var reminder: Date?
-  @Binding var alertMinutes: [Int]?
-  @Binding var snoozedUntil: Date?
-  @AppStorage("taskDefaultPriority") private var defaultPriority = 0
-  @AppStorage("taskDefaultDuration") private var defaultDuration = 0
-  @AppStorage("taskDefaultEarlyAlert") private var defaultEarlyAlert = 0
-  @AppStorage("taskSnoozeMinutes") private var snoozeMinutes = 10
-
-  private var tomorrow: Date {
-    Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
-  }
-  private var nextWeek: Date {
-    Calendar.current.date(byAdding: .day, value: 7, to: Date()) ?? Date()
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      // Quick planned-date presets
-      VStack(alignment: .leading, spacing: 6) {
-        Text("Quick plan").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-        HStack(spacing: 6) {
-          quickChip("Today", icon: "sun.max") { planned = Date() }
-          quickChip("Tomorrow", icon: "sunrise") { planned = tomorrow }
-          quickChip("+1 Week", icon: "calendar") { planned = nextWeek }
-          if planned != nil {
-            quickChip("Clear", icon: "xmark") { planned = nil }
-          }
-        }
-      }
-
-      Divider()
-
-      VStack(alignment: .leading, spacing: 8) {
-        date("Start", $start)
-        date("Planned", $planned)
-        date("Deadline", $deadline)
-      }
-
-      Divider()
-
-      VStack(alignment: .leading, spacing: 8) {
-        HStack {
-          Text("Reminder").foregroundStyle(.secondary).frame(width: 64, alignment: .leading)
-          HaruDatePicker(
-            label: "Reminder",
-            date: reminder,
-            placeholder: "Set reminder",
-            includeTime: true,
-            variant: .subtle,
-            scale: .compact,
-            popoverID: "org-template-reminder",
-            onClear: {
-              reminder = nil
-              alertMinutes = nil
-            },
-            onSelect: { next in
-              if reminder == nil {
-                alertMinutes = defaultEarlyAlert > 0 ? [defaultEarlyAlert] : nil
-              }
-              reminder = next
-            }
-          )
-          Spacer()
-        }
-        if reminder != nil {
-          HaruPropertyRow(label: "Early alerts", labelWidth: 76) {
-            let alertOptions: [HaruSelectionOption<Int>] = [5, 10, 15, 30, 60, 120, 1440, 2880].map { minutes in
-              HaruSelectionOption(
-                id: minutes,
-                title: minutes >= 1440
-                  ? (minutes == 1440 ? "1 day before" : "2 days before") : "\(minutes) min before"
-              )
-            }
-            HaruMultiSelect(
-              label: "Early alerts",
-              selectedIDs: Set(alertMinutes ?? []),
-              options: alertOptions,
-              placeholder: "None",
-              variant: .subtle,
-              scale: .compact,
-              searchable: false,
-              popoverID: "org-early-alerts",
-              allowNesting: true,
-              onToggle: { minutes in
-                var values = Set(alertMinutes ?? [])
-                if values.contains(minutes) { values.remove(minutes) } else { values.insert(minutes) }
-                alertMinutes = values.isEmpty ? nil : values.sorted()
-              },
-              onClear: { alertMinutes = nil }
-            )
-          }
-        }
-        if let until = snoozedUntil, until > Date() {
-          HaruButton(verbatim: "Cancel snooze until " + until.formatted()) { snoozedUntil = nil }
-            .buttonStyle(.bordered).controlSize(.small)
-        }
-      }
-
-      Divider()
-
-      HStack {
-        Text("Estimate").foregroundStyle(.secondary)
-        Spacer()
-        TextField(
-          "Min",
-          value: Binding<Int?>(
-            get: { duration },
-            set: { value in
-              if let value {
-                if value > 0 && value <= Int32.max { duration = value }
-              } else {
-                duration = nil
-              }
-            }), format: .number
-        )
-        .textFieldStyle(.roundedBorder)
-        .frame(width: 72)
-        Text("min").foregroundStyle(.secondary)
-        if duration != nil {
-          HaruButton("Clear", systemImage: "xmark.circle.fill") { duration = nil }
-            .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
-        }
-      }
-
-      HaruSegmentedControl(
-        segments: [.init(nil, title: "None"), .init(1, title: "Low"), .init(2, title: "Medium"), .init(3, title: "High")],
-        selection: $priority,
-        expand: true
-      )
-      .accessibilityElement(children: .contain)
-      .accessibilityLabel("Priority")
-
-      Divider()
-
-      HaruActionPopover {
-        Text("Defaults on this device").font(.headline)
-        defaultSetting("New task priority", $defaultPriority, [0, 1, 2, 3]) {
-          ["None", "Low", "Medium", "High"][$0]
-        }
-        defaultSetting("New task estimate", $defaultDuration, [0, 5, 15, 30, 45, 60, 90, 120]) {
-          $0 == 0 ? "None" : "\($0) min"
-        }
-        defaultSetting("New reminder early alert", $defaultEarlyAlert, [0, 5, 10, 15, 30]) {
-          $0 == 0 ? "None" : "\($0) min before"
-        }
-        defaultSetting("Snooze", $snoozeMinutes, [5, 10, 15, 30, 60, 120]) { "\($0) min" }
-      } label: {
-        Label("Defaults on this device", systemImage: "chevron.down")
-      }
-      .haruTooltip(String(localized: "Defaults on this device"))
-      .font(.caption)
-      .foregroundStyle(.secondary)
-    }
-    .padding(16)
-    .frame(width: 330)
-  }
-
-  private func defaultSetting(
-    _ label: String, _ value: Binding<Int>, _ values: [Int], title: (Int) -> String
-  ) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
-      Text(label).font(.caption)
-      HaruSelect(
-        label: label, selection: value.wrappedValue,
-        options: values.map { .init(id: $0, title: title($0)) },
-        expand: true, allowNesting: true
-      ) { value.wrappedValue = $0 }
-    }
-  }
-
-  private func quickChip(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      Label(title, systemImage: icon)
-        .font(.caption.weight(.medium))
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(HaruColors.primaryTone(opacity: 0.06), in: Capsule())
-    }
-    .buttonStyle(.plain)
-    .haruTooltip(title)
-  }
-
-  func date(_ title: String, _ value: Binding<Date?>) -> some View {
-    HStack {
-      Text(title).foregroundStyle(.secondary).frame(width: 64, alignment: .leading)
-      HaruDatePicker(
-        label: title,
-        date: value.wrappedValue,
-        placeholder: "Set " + title.lowercased(),
-        variant: .subtle,
-        scale: .compact,
-        popoverID: "org-date-\(title.lowercased())",
-        onClear: { value.wrappedValue = nil },
-        onSelect: { value.wrappedValue = $0 }
-      )
-      Spacer()
-    }
   }
 }

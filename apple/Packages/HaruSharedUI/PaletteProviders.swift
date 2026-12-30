@@ -716,45 +716,10 @@ private func openAppSettings(_ library: AppModel) {
           }
         }
 
-        if paletteMatches(query, "Reschedule", "Plan for", "Schedule", "Date") {
-          actions.append(
-            PaletteItem(
-              id: "tasks.reschedule",
-              title: "Reschedule",
-              icon: "calendar",
-              kind: .action,
-              keywords: ["Plan for", "Schedule", "Date"],
-              isContextual: true,
-              action: .drillIn(
-                .list(title: "Reschedule…", placeholder: "Choose a day…") { [w] dateQuery in
-                  let cal = Calendar.current
-                  let today = cal.startOfDay(for: Date())
-                  let tomorrow = cal.date(byAdding: .day, value: 1, to: today) ?? today
-                  let nextWeek = cal.date(byAdding: .day, value: 7, to: today) ?? today
-                  let presets: [(String, String, Date?)] = [
-                    ("Today", "sun.max", today),
-                    ("Tomorrow", "sunrise", tomorrow),
-                    ("Next week", "calendar.badge.plus", nextWeek),
-                    ("Clear planned date", "xmark.circle", nil),
-                  ]
-                  let items = presets.compactMap { title, icon, targetDate -> PaletteItem? in
-                    guard paletteMatches(dateQuery, title) else { return nil }
-                    return PaletteItem(
-                      id: "tasks.reschedule.\(title)",
-                      title: title,
-                      detail: targetDate?.formatted(.dateTime.weekday(.abbreviated).month().day()),
-                      icon: icon,
-                      kind: .item,
-                      action: .execute {
-                        _ = w.change(rows, "schedule", targetDate.map { .date($0) })
-                      }
-                    )
-                  }
-                  return [PaletteSection(id: "dates", title: "", items: items)]
-                }
-              )
-            )
-          )
+        if paletteMatches(query, "Reschedule", "Due date", "Schedule", "Date") {
+          actions.append(PaletteItem(id: "tasks.reschedule", title: "Due date", icon: "calendar",
+            kind: .action, keywords: ["Reschedule", "Schedule", "Date"], isContextual: true,
+            action: .execute { w.present(.schedule, rows) }))
         }
 
         if paletteMatches(query, "Prioritize", "Priority", "High", "Medium", "Low") {

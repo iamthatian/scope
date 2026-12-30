@@ -17,19 +17,19 @@ struct SearchActions<Record: Entity>: View {
   }
 
   private var genericFilters: some View {
-    ScrollView {
+    TaskViewport {
       VStack(alignment: .leading, spacing: 10) {
         filterControls
         if w.filter != SearchFilter() {
-          HaruButton("Clear filters") { w.clearViewFilters() }
+          NativePanel("Clear filters") { w.clearViewFilters() }
         }
       }
       .buttonStyle(.haru(.ghost, expand: true))
       .labelStyle(.titleAndIcon)
       .padding(12)
     }
-    .frame(width: 280)
-    .frame(maxHeight: 480)
+    .environment(\.nativeInspectorControls, true)
+    .frame(width: 280, height: min(480, 190 + CGFloat(w.catalog.groups(.search).count) * 48))
   }
 
   @ViewBuilder private var filterControls: some View {
@@ -43,23 +43,20 @@ struct SearchActions<Record: Entity>: View {
       ) { w.filter.tag = $0 }
       Divider()
     }
-    HaruButton(
-      w.kind == .journal ? "Favorites only" : "Pinned only",
-      systemImage: w.filter.starred ? "checkmark.circle.fill" : "star"
-    ) { w.filter.starred.toggle() }
-    HaruButton(
-      "With attachments", systemImage: w.filter.filesOnly ? "checkmark.circle.fill" : "paperclip"
-    ) { w.filter.filesOnly.toggle() }
+    NativePanel([
+      .flag(w.kind == .journal ? "Favorites only" : "Pinned only", $w.filter.starred),
+      .flag("With attachments", $w.filter.filesOnly)
+    ])
     Divider()
     if w.filter.advanced || w.filter.tag != nil || w.filter.rule != nil || w.filter.grouping != nil
     {
-      HaruButton("Save as view…", systemImage: "bookmark") {
+      NativePanel("Save as view…") {
         let suggestedName = w.filter.tag.map { w.catalog.label($0) } ?? "Filtered view"
         onDismiss()
         w.editingSearch = CollectionRecord(kind: .search, filter: w.filter, name: suggestedName)
       }
     }
-    HaruButton("All filters…") {
+    NativePanel("All filters…") {
       onDismiss()
       w.editingSearch = CollectionRecord(kind: .search, filter: w.filter, name: "")
     }
@@ -67,14 +64,12 @@ struct SearchActions<Record: Entity>: View {
     if !searches.isEmpty {
       Section("Saved views") {
         ForEach(searches) { record in
-          HaruButton(
-            verbatim: record.name,
-            systemImage: record.filter?.favorite == true
-              ? "star.fill" : "line.3.horizontal.decrease.circle"
-          ) {
-            guard let f = record.filter else { return }
-            w.openNamedView("search." + record.id, criteria: f)
-          }
+          NativeChoice(label: record.name, title: record.name,
+            symbol: record.filter?.favorite == true ? "star.fill" : "line.3.horizontal.decrease.circle",
+            expand: true, action: {
+              guard let filter = record.filter else { return }
+              w.openNamedView("search." + record.id, criteria: filter)
+            })
         }
         HaruSelect<String>(
           label: "Edit saved views", selection: nil,
@@ -137,8 +132,6 @@ struct SearchActions<Record: Entity>: View {
     @SwiftUI.State private var naming = false
     @SwiftUI.State private var category: String?
     @SwiftUI.State private var search = ""
-    @SwiftUI.State private var cursor = 0
-    @SwiftUI.State private var source: NavigationSource = .keyboard
     @Environment(\.dismiss) private var dismiss
 
     private struct Option: Identifiable {
@@ -151,7 +144,7 @@ struct SearchActions<Record: Entity>: View {
       [
         Option(id: "status", title: "Status"), Option(id: "priority", title: "Priority"),
         Option(id: "tag", title: "Label"), Option(id: "collectionID", title: "List"),
-        Option(id: "planned", title: "Planned date"), Option(id: "date", title: "Due date"),
+        Option(id: "date", title: "Due date"),
         Option(id: "recurring", title: "Recurrence"), Option(id: "dependencies", title: "Dependencies"),
         Option(id: "starred", title: "Pinned"), Option(id: "filesOnly", title: "With attachments")
       ]
@@ -169,11 +162,8 @@ struct SearchActions<Record: Entity>: View {
           .filter { seen.insert($0.id).inserted }.map { choice($0.name, $0.id) }
       case "priority":
         return [choice("High", "3"), choice("Medium", "2"), choice("Low", "1"), choice("None", op: "empty")]
-      case "planned":
-        return [choice("Today", "0"), choice("Tomorrow", "1"), choice("This week", "6", op: "through"),
-                choice("Unscheduled", op: "empty")]
       case "date":
-        return [choice("Overdue", "0", op: "before"), choice("Today", "0"),
+        return [choice("Overdue", "0", op: "before"), choice("Today", "0"), choice("Tomorrow", "1"),
                 choice("This week", "6", op: "through"), choice("No due date", op: "empty")]
       case "recurring":
         return [choice("Recurring"), choice("Non-recurring", exclude: true)]
@@ -189,7 +179,7 @@ struct SearchActions<Record: Entity>: View {
 
     private func back() {
       if category == nil { close() }
-      else { category = nil; search = ""; cursor = 0 }
+      else { category = nil; search = "" }
     }
 
     private func close() {
@@ -203,7 +193,6 @@ struct SearchActions<Record: Entity>: View {
         w.replaceCondition(option.id)
       } else {
         category = option.id
-        cursor = 0
         search = ""
       }
     }
@@ -212,7 +201,6 @@ struct SearchActions<Record: Entity>: View {
       if ["blocked", "blocking", "waiting", "available"].contains(id) { category = "dependencies" }
       else if categories.contains(where: { $0.id == id }) { category = id }
       else { advanced() }
-      cursor = 0
       search = ""
     }
 
@@ -234,74 +222,46 @@ struct SearchActions<Record: Entity>: View {
         search.isEmpty || $0.title.localizedStandardContains(search)
       }
       let conditions = w.filterConditions
-      return VStack(alignment: .leading, spacing: 6) {
+      let conditionRows = category == nil ? min(3, conditions.count) : 0
+      let fixedRows = category == nil ? 2 + conditionRows : 1
+      let separators = category == nil ? (conditionRows > 0 ? 2 : 1) : 0
+      let available = HaruMetrics.Menu.listHeight - CGFloat(fixedRows) * HaruMetrics.Menu.rowHeight
+        - CGFloat(separators) * HaruMetrics.borderWidth - CGFloat(1 + 2 * separators) * HaruMetrics.Menu.searchGap
+      return VStack(alignment: .leading, spacing: HaruMetrics.Menu.searchGap) {
         HStack {
           if category != nil {
             HaruButton("Back", systemImage: "chevron.left", action: back).labelStyle(.iconOnly)
           }
           Text(categories.first { $0.id == category }?.title ?? "Filters").font(.headline)
           Spacer()
-          Button("Reset") { w.clearFilterCriteria(); category = nil; search = ""; cursor = 0 }
+          Button("Reset") { w.clearFilterCriteria(); category = nil; search = "" }
             .disabled(!w.hasActiveFilter)
-        }.frame(height: 30)
+        }.padding(.horizontal, HaruMetrics.Menu.rowInset).frame(height: HaruMetrics.Menu.rowHeight)
         if category == nil && !conditions.isEmpty {
           ScrollView {
             VStack(spacing: 0) {
               ForEach(conditions) { condition in
                 HStack {
-                  Button { edit(condition.id) } label: {
-                    Text(condition.label).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                  }.haruTooltip(condition.label)
-                  Button { w.replaceCondition(condition.id) } label: {
-                    Image(systemName: "xmark").font(.caption).frame(width: 24, height: 28)
-                  }.accessibilityLabel("Remove \(condition.label)")
-                }.frame(height: 30)
+                  NativeChoice(label: condition.label, title: condition.label, expand: true,
+                    action: { edit(condition.id) }).haruTooltip(condition.label)
+                  NativeChoice(label: "Remove \(condition.label)", title: "", symbol: "xmark",
+                    action: { w.replaceCondition(condition.id) }).frame(width: 28)
+                }.padding(.horizontal, HaruMetrics.Menu.rowInset).frame(height: HaruMetrics.Menu.rowHeight)
               }
             }
-          }.frame(height: CGFloat(min(4, conditions.count)) * 30)
+          }.frame(height: CGFloat(conditionRows) * HaruMetrics.Menu.rowHeight)
           Divider()
         }
-        HaruSearchField(text: $search, placeholder: category == nil ? "Add filter" : "Search values",
-          autoFocus: true, onSubmit: {
-            if options.indices.contains(cursor) { select(options[cursor]) }
-          }, onEscape: back)
-          .onChange(of: search) { source = .keyboard; cursor = 0 }
-          .onKeyPress(keys: [.upArrow, .downArrow]) { key in
-            guard !options.isEmpty, !HaruIMEState.hasMarkedText else { return .ignored }
-            source = .keyboard
-            cursor = (cursor + (key.key == .downArrow ? 1 : -1) + options.count) % options.count
-            return .handled
-          }
-        ScrollViewReader { proxy in
-          ScrollView {
-            LazyVStack(spacing: 0) {
-              if options.isEmpty { Text("No results").foregroundStyle(.secondary).frame(height: 30) }
-              ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
-                let checked = isSelected(option, conditions)
-                Button { select(option) } label: {
-                  HStack {
-                    Text(option.title).lineLimit(1)
-                    Spacer()
-                    if checked { Image(systemName: "checkmark").foregroundStyle(Kind.tasks.tint) }
-                    else if category == nil { Image(systemName: "chevron.right").foregroundStyle(.secondary) }
-                  }
-                  .padding(.horizontal, 6).frame(height: 30)
-                  .background(cursor == index ? Kind.tasks.tint.opacity(0.10) : Color.clear, in: .rect(cornerRadius: 6))
-                  .contentShape(Rectangle())
-                }
-                .accessibilityAddTraits(checked ? .isSelected : [])
-                .haruHover(navigation: true) { inside in
-                  guard inside, source != .pointer || cursor != index else { return }
-                  source = .pointer
-                  cursor = index
-                }
-                .id(option.id)
-              }
-            }
-          }
-          .onChange(of: cursor) { if source == .keyboard, options.indices.contains(cursor) { proxy.scrollTo(options[cursor].id) } }
-          .onChange(of: category) { if let first = options.first { proxy.scrollTo(first.id) } }
-        }.frame(height: 150)
+        let results = options.map { option in
+          PickerResults.Result(id: option.id, title: option.title, detail: nil,
+            icon: isSelected(option, conditions) ? "checkmark" : category == nil ? "chevron.right" : nil)
+        }
+        PickerResults(results: results, placeholder: category == nil ? "Add filter" : "Search values",
+          empty: "No results", query: $search, escape: back, compact: true,
+          listHeight: min(max(HaruMetrics.Menu.rowHeight, available),
+            CGFloat(results.count) * HaruMetrics.Menu.rowHeight)) { id in
+            if let option = options.first(where: { $0.id == id }) { select(option) }
+          }.id(category)
         if category == nil {
           Divider()
           HStack {
@@ -310,13 +270,13 @@ struct SearchActions<Record: Entity>: View {
             if w.canSaveView {
               Button(w.selectedView == nil ? "Save view…" : "Save as new view…") { naming = true }
             }
-          }.frame(height: 30)
+          }.padding(.horizontal, HaruMetrics.Menu.rowInset).frame(height: HaruMetrics.Menu.rowHeight)
         }
       }
       .buttonStyle(.plain)
       .font(HaruTypography.compactControl)
-      .padding(12)
-      .frame(width: 310)
+      .padding(HaruMetrics.Menu.padding)
+      .frame(width: HaruMetrics.Menu.width)
       .fixedSize(horizontal: false, vertical: true)
       #if os(macOS)
         .onExitCommand(perform: back)
@@ -336,7 +296,6 @@ struct SearchActions<Record: Entity>: View {
     var editing: CollectionRecord? = nil
     let close: () -> Void
     @SwiftUI.State private var name = ""
-    @FocusState private var focused: Bool
 
     var body: some View {
       VStack(alignment: .leading, spacing: 10) {
@@ -345,9 +304,7 @@ struct SearchActions<Record: Entity>: View {
           Text("Save the current configuration in \(w.viewDestination).")
             .foregroundStyle(.secondary)
         }
-        TextField("View name", text: $name)
-          .focused($focused)
-          .onSubmit(commit)
+        PopoverField(text: $name, placeholder: "View name", submit: commit)
         if let error = w.error { Text(error).foregroundStyle(HaruColors.validationError) }
         HStack {
           Spacer()
@@ -359,12 +316,24 @@ struct SearchActions<Record: Entity>: View {
       }
       .padding(14)
       .frame(width: 300)
-      .onAppear { name = editing?.name ?? ""; focused = true }
+      .onAppear { name = editing?.name ?? "" }
     }
 
     private func commit() {
       let success = editing.map { w.renameView($0, to: name) } ?? w.saveView(named: name)
       if success { close() }
+    }
+  }
+
+  private struct SavedViewSurface<Rows: View>: View {
+    let order: [String]
+    @ViewBuilder let rows: (SavedMove) -> Rows
+    @SwiftUI.State private var session = SavedMove()
+
+    var body: some View {
+      rows(session)
+        .onChange(of: order) { session.end() }
+        .onDisappear { session.end() }
     }
   }
 
@@ -376,22 +345,16 @@ struct SearchActions<Record: Entity>: View {
 
     var body: some View {
       if !w.savedViews.isEmpty {
-        Button { showing.toggle() } label: {
-          HStack(spacing: 5) {
-            Text(verbatim: w.selectedView?.name ?? String(localized: "Default")).lineLimit(1)
+        let name = w.selectedView?.name ?? String(localized: "Default")
+        NativeChoice(label: name, title: name, symbol: "chevron.down", placeholder: true,
+          action: { showing.toggle() })
+          .frame(maxWidth: 160, alignment: .leading)
+          .overlay(alignment: .trailing) {
             if w.viewModified {
               Circle().fill(Kind.tasks.tint).frame(width: 6, height: 6)
-                .accessibilityLabel("Unsaved changes")
+                .accessibilityLabel("Unsaved changes").allowsHitTesting(false)
             }
-            Image(systemName: "chevron.down").font(.caption2)
           }
-          .font(HaruTypography.compactControl)
-          .foregroundStyle(.secondary)
-          .padding(.horizontal, 5)
-          .frame(maxWidth: 160, alignment: .leading)
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
         .accessibilityHint("Switch or manage saved views")
         .haruAnchoredPopover(id: "tasks-saved-views", isPresented: $showing) {
           if naming {
@@ -410,41 +373,38 @@ struct SearchActions<Record: Entity>: View {
         Text("Views in \(w.viewDestination)").font(.headline).lineLimit(1)
         if let selected = w.selectedView, w.viewModified {
           Text("Unsaved changes").foregroundStyle(.secondary)
-          Button("Update \(selected.name)") {
+          NativePanel("Update \(selected.name)") {
             if w.saveView(named: selected.name, updating: selected) { showing = false }
           }
-          Button("Revert changes") { w.selectView(selected); showing = false }
+          NativePanel("Revert changes") { w.selectView(selected); showing = false }
           Divider()
         }
         choice(nil)
-        ScrollView {
-          VStack(spacing: 2) {
-            ForEach(w.savedViews) { record in
-              HStack {
-                choice(record)
-                HaruActionPopover {
-                  Button("Rename…") { editing = record; naming = true }
-                  Button("Duplicate") { w.duplicateView(record) }
-                  Button("Delete view", role: .destructive) {
-                    if w.deleteView(record) && w.savedViews.isEmpty { showing = false }
+        let records = w.savedViews
+        let order = records.map(\.id)
+        SavedViewSurface(order: order) { reorder in
+          CalendarDragSurface {
+            TaskViewport {
+              VStack(spacing: 2) {
+                ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
+                  HStack {
+                    choice(record)
+                    NativeChoice(label: "View actions", title: "", symbol: "ellipsis",
+                      items: actions(records, at: index)).fixedSize()
                   }
-                } label: {
-                  Label("View actions", systemImage: "ellipsis").labelStyle(.iconOnly)
-                    .frame(width: 26, height: 26).contentShape(Rectangle())
+                  .savedViewReorder(record.id, name: record.name, session: reorder, order: order) { w.moveView($0, to: record.id) }
                 }
-                .fixedSize()
-              }
-              .draggable(record.id)
-              .dropDestination(for: String.self) { ids, _ in
-                guard let id = ids.first else { return false }
-                return w.moveView(id, to: record.id)
               }
             }
           }
         }
-        .frame(height: min(260, CGFloat(w.savedViews.count) * 34))
+        #if os(macOS)
+        .frame(height: min(260, CGFloat(records.count) * 30))
+        #else
+        .frame(height: min(260, CGFloat(records.count) * 48))
+        #endif
         Divider()
-        Button(w.selectedView == nil ? "New view…" : "Save as new view…") { naming = true }
+        NativePanel(w.selectedView == nil ? "New view…" : "Save as new view…") { naming = true }
         if let error = w.error { Text(error).foregroundStyle(HaruColors.validationError) }
       }
       .font(HaruTypography.compactControl)
@@ -453,19 +413,43 @@ struct SearchActions<Record: Entity>: View {
       .frame(width: 280)
     }
 
-    private func choice(_ record: CollectionRecord?) -> some View {
-      Button { w.selectView(record); showing = false } label: {
-        HStack {
-          Image(systemName: "checkmark").foregroundStyle(Kind.tasks.tint)
-            .opacity(w.selectedViewID == record?.id ? 1 : 0)
-          Text(verbatim: record?.name ?? String(localized: "Default")).lineLimit(1)
-          Spacer()
-          if let record { Text(record.viewPresentation?.layout ?? record.filter?.layout ?? "List").foregroundStyle(.secondary) }
-        }
-        .frame(height: 30)
-        .contentShape(Rectangle())
+    private func actions(_ records: [CollectionRecord], at index: Int) -> [NativeChoice.Item] {
+      let id = records[index].id
+      func current() -> CollectionRecord? { w.savedViews.first { $0.id == id } }
+      var items: [NativeChoice.Item] = [
+        .init(title: "Rename…", symbol: "pencil") { if let record = current() { editing = record; naming = true } },
+        .init(title: "Duplicate", symbol: "plus.square.on.square") { if let record = current() { w.duplicateView(record) } }
+      ]
+      for neighbor in [index - 1, index + 1] where records.indices.contains(neighbor) {
+        let target = records[neighbor].id
+        let up = neighbor < index
+        items.append(.init(title: up ? "Move up" : "Move down", symbol: up ? "arrow.up" : "arrow.down") {
+          _ = w.moveView(id, to: target)
+        })
       }
-      .accessibilityAddTraits(w.selectedViewID == record?.id ? .isSelected : [])
+      items.append(.init(title: "Delete view", symbol: "trash", destructive: true) {
+        if let record = current(), w.deleteView(record) && w.savedViews.isEmpty { showing = false }
+      })
+      return items
+    }
+
+    private func choice(_ record: CollectionRecord?) -> some View {
+      let name = record?.name ?? String(localized: "Default")
+      let selected = w.selectedViewID == record?.id
+      return HStack {
+        NativeChoice(label: name, title: name, symbol: selected ? "checkmark" : nil,
+          tint: Kind.tasks.tint, expand: true, action: {
+            if let record {
+              guard let current = w.savedViews.first(where: { $0.id == record.id }) else { return }
+              w.selectView(current)
+            } else { w.selectView(nil) }
+            showing = false
+          })
+          .accessibilityAddTraits(selected ? .isSelected : [])
+        if let record {
+          Text(record.viewPresentation?.layout ?? record.filter?.layout ?? "List").foregroundStyle(.secondary)
+        }
+      }
     }
   }
 #endif

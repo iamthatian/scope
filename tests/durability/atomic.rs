@@ -103,7 +103,7 @@ fn task_batch_and_dependencies() {
     assert_eq!(db.get("a").unwrap()["revision"], 1);
     req["targets"][1]["revision"] = json!(1);
     run(&mut db, &req).unwrap();
-    assert_eq!(db.get("b").unwrap()["planned"], 123);
+    assert_eq!(db.get("b").unwrap()["taskDate"]["start"], 123.0);
     let plan =
         haru_model::tasks::plan(&json!({"scope":"Waiting","dayEnd":200,"rows":db.rows().unwrap()}))
             .unwrap();
@@ -163,7 +163,7 @@ fn projects_preserve_graph_and_advance_atomically() {
     run(&mut db, &advance).unwrap();
     assert!(run(&mut db, &advance).is_err());
     let t = db.get("child").unwrap();
-    assert_eq!(t["planned"], 604800.);
+    assert_eq!(t["taskDate"]["start"], 604800.);
     assert_eq!(t["body"], "- [ ] Work");
     assert_eq!(t["history"][0]["at"], 20);
     assert!(t["completed"].is_null());
@@ -410,8 +410,10 @@ fn calendar_import_is_undoable_and_link_state_is_local() {
     let undo = run(&mut db, &cmd).unwrap()["name"].clone();
     assert!(run(&mut db, &cmd).is_err());
     let task = db.get("a").unwrap();
-    assert_eq!(task["date"], 88);
-    assert_eq!(task["planned"], 12.0);
+    assert_eq!(task["legacySchedule"]["date"], 88);
+    assert_eq!(task["taskDate"]["start"], 12.0);
+    assert_eq!(task["taskDate"]["end"], 3312.0);
+    assert!(task["estimate"].is_null());
     assert!(!task.to_string().contains("private-id"));
     run(
         &mut db,
@@ -561,4 +563,46 @@ fn trash_lifecycle_collections_restore_and_purge_tombstones() {
     .unwrap();
     assert_eq!(db.get("t3").unwrap()["trashed"], false);
     assert!(db.get("t3").unwrap()["collectionID"].is_null());
+}
+
+#[test]
+fn native_load_preserves_an_unreadable_row_and_resumes_after_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.sqlite");
+    let mut store = Store::open(path.to_str().unwrap(), Domain::Notes).unwrap();
+    store
+        .capture(&json!({"now":1,"data":json!([
+        {"id":"a","title":"A","body":"from history"},
+        {"id":"b","title":"B","body":"unaffected"}
+    ]).to_string()}))
+        .unwrap();
+    let before = store.version().unwrap();
+    let raw = rusqlite::Connection::open(path).unwrap();
+    raw.execute_batch("UPDATE notes SET data=json_set(data,'$.richVersion',99) WHERE id='a'")
+        .unwrap();
+    let load = run(&mut store, &json!({"action":"load"})).unwrap();
+    assert_eq!(load["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(load["recoveryIDs"], json!(["a"]));
+    assert!(load["version"].as_i64().unwrap() > before);
+    assert!(run(&mut store, &json!({"action":"backup"})).is_err());
+    let tickets = run(
+        &mut store,
+        &json!({"action":"documentRecovery","command":"list"}),
+    )
+    .unwrap();
+    let ticket = &tickets["rows"][0]["ticket"];
+    assert!(run(
+        &mut store,
+        &json!({"action":"documentRecovery","command":"local","ticket":ticket})
+    )
+    .is_err());
+    assert_eq!(store.recovery_count().unwrap(), 1);
+    run(
+        &mut store,
+        &json!({"action":"documentRecovery","command":"history","ticket":ticket}),
+    )
+    .unwrap();
+    let backup = run(&mut store, &json!({"action":"backup"})).unwrap();
+    assert_eq!(backup["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(store.get("a").unwrap()["body"], "from history");
 }

@@ -24,14 +24,14 @@ fn multilingual() {
     assert_eq!(f["priority"], 3);
     assert_eq!(f["collectionID"], "work");
     assert_eq!(f["tagIDs"], json!(["tag"]));
-    assert_eq!(f["duration"], 45);
-    let at = chrono::DateTime::parse_from_rfc3339("2026-12-28T15:00:00+09:00")
+    assert_eq!(f["estimate"], 45);
+    let due = chrono::DateTime::parse_from_rfc3339("2027-01-01T00:00:00+09:00")
         .unwrap()
         .timestamp()
         - 978307200;
-    assert_eq!(f["planned"], at);
-    assert_eq!(f["reminder"], at - 600);
-    assert!(f["date"].as_i64().unwrap() > at);
+    assert_eq!(f["taskDate"]["start"], due);
+    assert_eq!(f["reminder"], due - 600);
+    assert!(f.get("planned").is_none() && f.get("date").is_none());
 }
 #[test]
 fn safe_prose() {
@@ -171,7 +171,7 @@ fn localized_durations() {
         "45 menit",
     ] {
         let p = plan(Tasks, json!({"body":format!("📚 공부 {phrase}")}));
-        assert_eq!(p["fields"]["duration"], 45, "{p} {phrase}");
+        assert_eq!(p["fields"]["estimate"], 45, "{p} {phrase}");
         assert_eq!(p["title"], "📚 공부");
         assert_eq!(p["spans"][0]["start"], 6);
         assert_eq!(p["spans"][0]["text"], phrase);
@@ -192,7 +192,7 @@ fn localized_durations() {
         "1 hora y 30 minutos",
     ] {
         let p = plan(Tasks, json!({"body":format!("Run {phrase}")}));
-        assert_eq!(p["fields"]["duration"], 90, "{phrase} {p}");
+        assert_eq!(p["fields"]["estimate"], 90, "{phrase} {p}");
         assert_eq!(p["title"], "Run");
         assert_eq!(p["spans"][0]["text"], phrase);
         assert_eq!(
@@ -226,8 +226,8 @@ fn local_clock_duration_and_reminder_are_distinct() {
                 json!({"body":format!("회의 내일 {clock} 1시간 {reminder}")}),
             );
             assert_eq!(p["title"], "회의", "{p}");
-            assert_eq!(p["fields"]["planned"], expected);
-            assert_eq!(p["fields"]["duration"], 60);
+            assert_eq!(p["fields"]["taskDate"]["start"], expected);
+            assert_eq!(p["fields"]["estimate"], 60);
             assert_eq!(p["fields"]["reminder"], expected - 600);
         }
     }
@@ -235,8 +235,8 @@ fn local_clock_duration_and_reminder_are_distinct() {
         Tasks,
         json!({"body":"운동 내일 오후 3시 45분 동안 10분 전 알림"}),
     );
-    assert_eq!(p["fields"]["duration"], 45);
-    assert_eq!(p["fields"]["planned"], expected - 2700);
+    assert_eq!(p["fields"]["estimate"], 45);
+    assert_eq!(p["fields"]["taskDate"]["start"], expected - 2700);
 }
 
 #[test]

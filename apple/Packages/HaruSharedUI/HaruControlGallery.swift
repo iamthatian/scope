@@ -75,18 +75,16 @@
         HStack(spacing: 12) {
           HaruSegmentedTabs(
             items: [
-              .init(Kind.tasks, title: "Tasks", icon: Kind.tasks.symbol),
-              .init(Kind.notes, title: "Notes", icon: Kind.notes.symbol),
-              .init(Kind.journal, title: "Journal", icon: Kind.journal.symbol),
+              .init(Kind.tasks, title: "Tasks"),
+              .init(Kind.notes, title: "Notes"),
+              .init(Kind.journal, title: "Journal"),
             ],
-            selection: $domain,
-            tint: domain.tint
+            selection: $domain
           )
 
           HaruSegmentedTabs(
             items: HaruControlScale.allCases.map { .init($0, title: $0.rawValue.capitalized) },
-            selection: $scale,
-            tint: domain.tint
+            selection: $scale
           )
         }
       }

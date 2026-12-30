@@ -26,7 +26,7 @@ fn restart_and_recover_legacy_documents() -> Result<()> {
         assert_eq!(rich::export(&before)["body"], legacy);
         let mut bad = before.clone();
         bad["revision"] = json!(3);
-        bad["richRuns"][0]["length"] = json!(u64::MAX);
+        bad["richBlocks"][0]["marks"][0]["length"] = json!(u64::MAX);
         assert!(db.save(&bad).is_err());
         assert_eq!(db.get("one")?, before);
         db.version_content(&json!({"id":"one","version":1,"revision":2,"now":3}), true)?;
@@ -82,16 +82,16 @@ fn extension_roundtrip() -> Result<()> {
             "See [[Roadmap|milestones]] or [[Other]]",
             "See milestones or Other",
         ),
-        ("![Chart](https://example.com/p.png \"Sales\")", "Chart"),
-        ("![[plan.png]]", "plan.png"),
+        ("![Chart](https://example.com/p.png \"Sales\")", "\u{fffc}"),
+        ("![[plan.png]]", "\u{fffc}"),
         ("[Guide][doc]\n\n[doc]: /docs \"Title\"", "Guide\n\n"),
         ("<https://example.com>", "https://example.com"),
-        ("$x+1$ and $$a=b$$", "x+1 and a=b"),
+        ("$x+1$ and $$a=b$$", "\u{fffc} and \u{fffc}"),
         ("See [^a].\n\n[^a]: Long **note**", "See a.\n\na Long note"),
         ("Term\n:   Meaning", "Term\nMeaning"),
         (
             "| A | **B** |\n|:---|---:|\n| 🌱 | [link](https://example.com) |",
-            "A\tB\n🌱\tlink",
+            "\u{fffc}",
         ),
         ("---", "────────────"),
         (
@@ -149,11 +149,13 @@ fn html_and_inline_objects() -> Result<()> {
         rich::input("use \x60<div>code</div>\x60", &[])["body"],
         "use <div>code</div>"
     );
-    let row = json!({"id":"one","richVersion":1,"body":"🌱 \u{fffc} \u{fffc}","richRuns":[
+    let mut row = json!({"id":"one","body":"🌱 \u{fffc} \u{fffc}","richRuns":[
       {"kind":"image","start":3,"length":1,"value":"haru-file:key"},
       {"kind":"payload","start":3,"length":1,"value":"\"Chart\""},
       {"kind":"math","start":5,"length":1,"value":"2"},
       {"kind":"payload","start":5,"length":1,"value":serde_json::to_string(r"\frac{1}{2}").unwrap()}]});
+    let marks = row.as_object_mut().unwrap().remove("richRuns").unwrap();
+    rich::set_runs(&mut row, serde_json::from_value(marks)?);
     for domain in [Domain::Notes, Domain::Tasks, Domain::Journal] {
         let doc = haru_replica::Document::restore(None)?;
         let saved = doc.edit(domain, &row, 1)?;
@@ -188,13 +190,13 @@ flowchart LR
         )?;
         let mut row = db.get("one")?;
         row["body"] = json!("\u{fffc}\n\n\u{fffc}");
-        row["richVersion"] = json!(1);
-        row["richRuns"] = json!([
+        let marks = json!([
             {"kind":"fence","start":0,"length":1,"value":"mermaid"},
             {"kind":"payload","start":0,"length":1,"value":json!(chart).to_string()},
             {"kind":"math","start":3,"length":1,"value":"2"},
             {"kind":"payload","start":3,"length":1,"value":json!(math).to_string()}
         ]);
+        rich::set_runs(&mut row, serde_json::from_value(marks)?);
         row["revision"] = json!(2);
         row["modified"] = json!(2);
         db.save(&row)?;
@@ -206,5 +208,34 @@ flowchart LR
             format!("```mermaid\n{chart}\n```\n\n$${math}$$")
         );
     }
+    Ok(())
+}
+
+#[test]
+fn valid_v1_is_rejected_without_rewriting_rows() -> Result<()> {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("notes.sqlite");
+    let open = || Store::open(path.to_str().unwrap(), Domain::Notes);
+    drop(open()?);
+    let raw = rusqlite::Connection::open(&path)?;
+    raw.pragma_update(None, "user_version", 12)?;
+    for (id, length) in [("one", 2), ("two", 2)] {
+        let row = json!({"id":id,"revision":1,"body":"🌱","richVersion":1,
+            "richRuns":[{"kind":"bold","start":0,"length":length,"value":"1"}]});
+        raw.execute("INSERT INTO notes VALUES(?,1,?)", [id, &row.to_string()])?;
+    }
+    assert!(open().is_err());
+    assert_eq!(
+        raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        12
+    );
+    assert_eq!(
+        raw.query_row(
+            "SELECT count(*) FROM notes WHERE json_extract(data,'$.richVersion')=1",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        2
+    );
     Ok(())
 }

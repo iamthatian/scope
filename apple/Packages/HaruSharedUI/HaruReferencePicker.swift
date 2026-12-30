@@ -17,7 +17,7 @@ struct HaruReferencePicker<ID: Hashable>: View {
   var variant: HaruInputVariant = .inline
   var scale: HaruControlScale = .compact
   var popoverID: String? = nil
-  var popoverWidth: CGFloat = 260
+  var popoverWidth: CGFloat = HaruMetrics.Menu.width
   var expand: Bool = false
   var onQueryChanged: ((String) async throws -> [HaruSelectionOption<ID>])? = nil
   var onClear: (() -> Void)? = nil
@@ -31,6 +31,7 @@ struct HaruReferencePicker<ID: Hashable>: View {
   @SwiftUI.State private var searchError: String? = nil
   @SwiftUI.State private var highlightedID: ID? = nil
   @SwiftUI.State private var source: NavigationSource = .keyboard
+  @SwiftUI.State private var collapsedIDs: Set<ID> = []
   @SwiftUI.State private var searchTask: Task<Void, Never>? = nil
   @SwiftUI.State private var fallbackID = UUID().uuidString
 
@@ -52,22 +53,42 @@ struct HaruReferencePicker<ID: Hashable>: View {
 
   private var displayedOptions: [HaruSelectionOption<ID>] {
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let base: [HaruSelectionOption<ID>]
     if let asyncResults, !trimmed.isEmpty {
-      return asyncResults
+      base = asyncResults
+    } else if trimmed.isEmpty {
+      if recentIDs.isEmpty {
+        base = options
+      } else {
+        let recentSet = Set(recentIDs)
+        let recents = recentIDs.compactMap { id in options.first(where: { $0.id == id }) }
+        let rest = options.filter { !recentSet.contains($0.id) }
+        base = recents + rest
+      }
+    } else {
+      let state = HaruSelectionState<ID>(query: query)
+      base = state.filteredOptions(from: options).map { option in
+        guard let parentID = option.parentID, let parent = options.first(where: { $0.id == parentID }) else { return option }
+        var result = option
+        result.subtitle = parent.title
+        return result
+      }
     }
-    if trimmed.isEmpty {
-      if recentIDs.isEmpty { return options }
-      let recentSet = Set(recentIDs)
-      let recents = recentIDs.compactMap { id in options.first(where: { $0.id == id }) }
-      let rest = options.filter { !recentSet.contains($0.id) }
-      return recents + rest
-    }
-    let state = HaruSelectionState<ID>(query: query)
-    return state.filteredOptions(from: options)
+    guard trimmed.isEmpty else { return base }
+    let hidden = Set(base.compactMap { option -> ID? in
+      var parent = option.parentID
+      var visited = Set<ID>()
+      while let id = parent, visited.insert(id).inserted {
+        if collapsedIDs.contains(id) { return option.id }
+        parent = options.first(where: { $0.id == id })?.parentID
+      }
+      return nil
+    })
+    return base.filter { !hidden.contains($0.id) }
   }
 
   var body: some View {
-    Button {
+    PropertyTrigger {
       isPresented.toggle()
     } label: {
       HaruSelectionTrigger(
@@ -102,16 +123,13 @@ struct HaruReferencePicker<ID: Hashable>: View {
 
   private var popoverBody: some View {
     let visible = displayedOptions
-    return VStack(alignment: .leading, spacing: 6) {
-      HaruSearchField(
-        text: $query,
-        placeholder: searchPlaceholder,
-        variant: .subtle,
-        scale: .compact,
-        autoFocus: true,
-        onSubmit: { commitHighlighted(in: visible) },
-        onEscape: { isPresented = false }
-      )
+    let parents = Set(options.compactMap(\.parentID))
+    let browsing = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return VStack(alignment: .leading, spacing: HaruMetrics.Menu.searchGap) {
+      PopoverField(text: $query, placeholder: searchPlaceholder, search: true, inline: true,
+        move: { moveHighlight(by: $0, in: visible) }, escape: { isPresented = false }) { commitHighlighted(in: visible) }
+        .padding(.horizontal, HaruMetrics.Menu.rowInset)
+        .frame(height: HaruMetrics.Menu.searchHeight)
 
       if isLoading {
         HStack(spacing: 8) {
@@ -135,12 +153,17 @@ struct HaruReferencePicker<ID: Hashable>: View {
       } else {
         ScrollViewReader { proxy in
           ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
+            LazyVStack(alignment: .leading, spacing: HaruMetrics.Menu.rowSpacing) {
               ForEach(visible) { option in
                 HaruSelectionRow(
                   option: option,
                   isSelected: selection == option.id,
                   isHighlighted: highlightedID == option.id,
+                  hierarchyDepth: browsing ? depth(of: option) : 0,
+                  hasChildren: browsing && parents.contains(option.id),
+                  isExpanded: !collapsedIDs.contains(option.id),
+                  reservesDisclosure: browsing && !parents.isEmpty,
+                  onDisclosure: { toggleDisclosure(option.id) },
                   onSelect: {
                     onSelect(option.id)
                     isPresented = false
@@ -155,7 +178,7 @@ struct HaruReferencePicker<ID: Hashable>: View {
               }
             }
           }
-          .frame(maxHeight: 280)
+          .frame(maxHeight: HaruMetrics.Menu.listHeight)
           .fixedSize(horizontal: false, vertical: true)
           .onChange(of: highlightedID) { _, newID in
             if source == .keyboard, let newID { proxy.scrollTo(newID, anchor: .center) }
@@ -165,7 +188,7 @@ struct HaruReferencePicker<ID: Hashable>: View {
 
       footerBar
     }
-    .padding(HaruMetrics.popoverPadding)
+    .padding(HaruMetrics.Menu.padding)
     .onKeyPress(.downArrow) {
       guard !HaruIMEState.hasMarkedText else { return .ignored }
       moveHighlight(by: 1, in: visible)
@@ -187,6 +210,23 @@ struct HaruReferencePicker<ID: Hashable>: View {
     .onAppear {
       reconcileHighlight(in: visible)
     }
+  }
+
+  private func depth(of option: HaruSelectionOption<ID>) -> Int {
+    var depth = 0
+    var parent = option.parentID
+    var visited = Set<ID>()
+    while let id = parent, visited.insert(id).inserted {
+      depth += 1
+      parent = options.first(where: { $0.id == id })?.parentID
+    }
+    return depth
+  }
+
+  private func toggleDisclosure(_ id: ID) {
+    if collapsedIDs.contains(id) { collapsedIDs.remove(id) }
+    else { collapsedIDs.insert(id) }
+    reconcileHighlight(in: displayedOptions)
   }
 
   @ViewBuilder
@@ -316,24 +356,15 @@ struct HaruAutocomplete<ID: Hashable>: View {
           isPresented = false
         }
       },
-      onEscape: { isPresented = false }
+      onEscape: { isPresented = false },
+      onMove: { delta in
+        guard isPresented else { return }
+        var session = HaruSelectionState<ID>(highlightedID: highlightedID)
+        source = .keyboard
+        session.moveHighlight(by: delta, in: matches)
+        highlightedID = session.highlightedID
+      }
     )
-    .onKeyPress(.downArrow) {
-      guard isPresented, !HaruIMEState.hasMarkedText else { return .ignored }
-      var session = HaruSelectionState<ID>(highlightedID: highlightedID)
-      source = .keyboard
-      session.moveHighlight(by: 1, in: matches)
-      highlightedID = session.highlightedID
-      return .handled
-    }
-    .onKeyPress(.upArrow) {
-      guard isPresented, !HaruIMEState.hasMarkedText else { return .ignored }
-      var session = HaruSelectionState<ID>(highlightedID: highlightedID)
-      source = .keyboard
-      session.moveHighlight(by: -1, in: matches)
-      highlightedID = session.highlightedID
-      return .handled
-    }
     .onChange(of: query) { _, newValue in
       let hasText = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       isPresented = hasText && !matches.isEmpty
@@ -348,7 +379,7 @@ struct HaruAutocomplete<ID: Hashable>: View {
     ) {
       ScrollViewReader { proxy in
         ScrollView {
-          LazyVStack(alignment: .leading, spacing: 2) {
+          LazyVStack(alignment: .leading, spacing: HaruMetrics.Menu.rowSpacing) {
             ForEach(matches) { option in
               HaruSelectionRow(
                 option: option,
@@ -371,9 +402,9 @@ struct HaruAutocomplete<ID: Hashable>: View {
           if source == .keyboard, let id { proxy.scrollTo(id) }
         }
       }
-      .padding(HaruMetrics.popoverPadding)
-      .frame(width: 240)
-      .frame(maxHeight: 240)
+      .padding(HaruMetrics.Menu.padding)
+      .frame(width: HaruMetrics.Menu.width)
+      .frame(maxHeight: HaruMetrics.Menu.maxHeight)
       .fixedSize(horizontal: false, vertical: true)
     }
   }

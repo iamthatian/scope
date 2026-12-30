@@ -25,6 +25,9 @@ cleanup() {
 trap cleanup EXIT
 app="$dir/$product.app"
 id="dev.haru.nativebench.$product"
+if [[ "$product" == Notes && "${HARU_NOTE_DRAG:-0}" == 1 ]]; then
+  id=dev.haru.phase5.notes.reuse
+fi
 mkdir "$app"
 
 # Mount just the list while retaining the actual PhoneHome state and observation.
@@ -39,13 +42,16 @@ source = source[:start] + "  var body: some View { itemList }\n  private " + sou
 Path(fixture).write_text(source + "\n" + Path("tests/ux/PhoneListBenchmark.swift").read_text())
 Path(app, "Info.plist").write_bytes(plistlib.dumps(dict(
     CFBundleIdentifier=identifier, CFBundleExecutable=name, CFBundleName=name, CFBundlePackageType="APPL",
-    CFBundleShortVersionString="1.0", CFBundleVersion="1", MinimumOSVersion="17.0", UIDeviceFamily=[1],
-    UILaunchScreen={}, UIApplicationSceneManifest={"UIApplicationSupportsMultipleScenes":False, "UISceneConfigurations":{}})))
+    CFBundleShortVersionString="1.0", CFBundleVersion="1", MinimumOSVersion="17.0", UIDeviceFamily=[1,2],
+    CADisableMinimumFrameDurationOnPhone=True, UILaunchScreen={}, UIApplicationSceneManifest={"UIApplicationSupportsMultipleScenes":False, "UISceneConfigurations":{}})))
 PY
 sources=(apple/Phone/*.swift)
 flags=()
 if [[ -e apple/Packages/HaruSharedUI/TaskPropertyStripPhone.swift ]]; then flags=(-D HARU_NATIVE_STRIP); fi
 if [[ -e apple/Phone/RecordViewport.swift ]]; then flags+=(-D HARU_NATIVE_RECORDS); fi
+if [[ "${HARU_AUDIT:-0}" == 1 ]]; then
+  flags+=(-D HARU_DISPLAY_AUDIT -gline-tables-only tests/ux/DisplayAudit.swift)
+fi
 xcrun swiftc -O -whole-module-optimization -num-threads 2 -parse-as-library \
   -module-cache-path build/modules -sdk "$SDKROOT" -target arm64-apple-ios17.0-simulator \
   "${flags[@]}" -D ${product:u} -D HARU_BENCH -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
@@ -58,9 +64,23 @@ codesign -s - -f "$app"
 device=$(xcrun simctl create HaruPhoneListBench "${HARU_BENCH_DEVICE:-com.apple.CoreSimulator.SimDeviceType.iPhone-17}")
 xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
+if [[ "${HARU_AUDIT:-0}" == 1 && "${HARU_TRACE:-0}" == 1 ]]; then
+  xcrun xctrace record --device "$device" --template 'Time Profiler' --time-limit 25s \
+    --output "$PWD/build/mobile-$product-$(date +%s).trace" --launch -- "$id"
+  xcrun simctl terminate "$device" "$id" 2>/dev/null || true
+  xcrun simctl uninstall "$device" "$id"
+  xcrun simctl install "$device" "$app"
+fi
+if [[ "$id" == dev.haru.phase5.notes.reuse ]]; then
+  cp -R tests/ux/TouchDrops.xcodeproj "$dir/"
+  cp tests/ux/NoteLibraryDrag.swift "$dir/TouchDrops.swift"
+  xcodebuild -project "$dir/TouchDrops.xcodeproj" -scheme TouchDrops -derivedDataPath "$dir/dd" \
+    -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO test
+  exit
+fi
 container=$(xcrun simctl get_app_container "$device" "$id" data)
 mkdir -p "$container/Documents/fixture"
-launch=$(SIMCTL_CHILD_HARU_BOARD_TEST="${HARU_BOARD_TEST:-0}" SIMCTL_CHILD_HARU_GALLERY_TEST="${HARU_GALLERY_TEST:-0}" SIMCTL_CHILD_HARU_TEST_DIR="$container/Documents/fixture" xcrun simctl launch \
+launch=$(SIMCTL_CHILD_HARU_MATRIX_TEST="${HARU_MATRIX_TEST:-0}" SIMCTL_CHILD_HARU_BOARD_TEST="${HARU_BOARD_TEST:-0}" SIMCTL_CHILD_HARU_GALLERY_TEST="${HARU_GALLERY_TEST:-0}" SIMCTL_CHILD_HARU_TEST_DIR="$container/Documents/fixture" xcrun simctl launch \
   --stdout="$dir/stdout" --stderr="$dir/stderr" "$device" "$id")
 result="$container/Documents/result.txt"
 for i in {1..90}; do [[ -s "$result" ]] && break; sleep 1; done

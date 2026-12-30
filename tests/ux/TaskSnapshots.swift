@@ -6,7 +6,7 @@ import SwiftUI
 @MainActor func checkTaskSnapshots() throws {
   let today = Date()
   let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: today)!
-  let row = Todo(title: "Proofs", date: tomorrow, planned: today, revision: 1)
+  let row = Todo(title: "Proofs", taskDate: TaskDate(today, end: tomorrow), revision: 1)
   for scheme in [ColorScheme.light, .dark] {
     let content = VStack(alignment: .leading, spacing: 8) {
       TaskSummary(row: row, scope: .all)

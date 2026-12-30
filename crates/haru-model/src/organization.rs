@@ -213,7 +213,19 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
             }
         }
     }
+    if !row["taskDate"].is_null() {
+        if domain != Domain::Tasks
+            || kind.is_some()
+            || ["date", "planned", "start", "duration"]
+                .iter()
+                .any(|k| !row[*k].is_null())
+        {
+            return Err("Conflicting task dates".into());
+        }
+        crate::task_date::read(row)?;
+    }
     for key in [
+        "estimate",
         "planned",
         "start",
         "duration",
@@ -226,7 +238,7 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
         }
         let valid = match key {
             "date" => domain != Domain::Notes && row[key].is_number(),
-            "duration" => row[key]
+            "duration" | "estimate" => row[key]
                 .as_u64()
                 .is_some_and(|n| n > 0 && n <= i32::MAX as u64),
             "priority" => row[key].as_u64().is_some_and(|n| n <= 3),
@@ -392,33 +404,8 @@ pub fn paths(rows: &[Value]) -> BTreeMap<String, String> {
     result
 }
 
-// Date boundaries come from the platform calendar, including short/long DST days.
-// A deferred task stays out of Today unless its deadline is already pressing.
-pub fn schedule(row: &Value, end: f64) -> Option<f64> {
-    let planned = row["planned"].as_f64();
-    let start = row["start"].as_f64();
-    let deadline = row["date"].as_f64();
-    let action = match (planned, start) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        _ => planned.or(start.filter(|t| *t >= end)),
-    };
-    match (action, deadline) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        _ => action.or(deadline),
-    }
-}
-#[test]
-fn independent_dates() {
-    assert_eq!(
-        schedule(&json!({"start":10,"planned":1,"date":20}), 5.),
-        Some(10.)
-    );
-    assert_eq!(
-        schedule(&json!({"start":10,"planned":12,"date":4}), 5.),
-        Some(4.)
-    );
-    assert_eq!(schedule(&json!({"start":1}), 5.), None);
-    assert_eq!(schedule(&json!({"planned":2,"date":10}), 5.), Some(2.));
+pub fn schedule(row: &Value, _end: f64) -> Option<f64> {
+    crate::task_date::get(row).map(|d| d.start)
 }
 
 pub fn purge_entity(row: &mut Value) {

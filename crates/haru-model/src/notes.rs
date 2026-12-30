@@ -240,7 +240,7 @@ pub fn extract(mut row: Value, v: &Value) -> Result<[Value; 2]> {
         note["tagIDs"] = row["tagIDs"].clone();
     }
     let label = title.replace(['[', ']'], " ");
-    if row["richVersion"] == 1 {
+    if row["richVersion"] == 2 {
         use crate::rich::Fragment;
         let doc = Fragment::from_row(&row)?;
         let mut selected = Fragment::default();

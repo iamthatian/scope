@@ -1,6 +1,35 @@
 #if TASKS && os(macOS)
 import AppKit
 
+extension TaskList {
+  // Resolve expensive details only on entry, never while measuring rows.
+  func propertyPreview(_ key: TaskLinePriority, for row: Todo) -> HaruTooltipContent? {
+    switch key {
+    case .project:
+      guard let list = propertyRecord(row.collectionID) else { return nil }
+      return listPreview(list)
+    case .labels:
+      let labels = (row.tagIDs ?? []).compactMap { propertyRecord($0)?.name }
+      guard !labels.isEmpty else { return nil }
+      return .init(title: String(localized: "Edit labels"), description: labels.joined(separator: "\n"))
+    case .date:
+      var facts = [HaruTooltipDetail]()
+      func add(_ name: String, _ date: Date?, _ icon: String) {
+        guard let date else { return }
+        let time: Date.FormatStyle.TimeStyle = date == Calendar.current.startOfDay(for: date) ? .omitted : .shortened
+        facts.append(.init(label: name, value: date.formatted(date: .complete, time: time), systemImage: icon))
+      }
+      if let date = row.taskDate {
+        facts.append(.init(label: String(localized: "Due date"), value: date.label, systemImage: "calendar"))
+      }
+      add(String(localized: "Reminder"), row.reminder, "bell")
+      guard !facts.isEmpty else { return nil }
+      return .init(title: String(localized: "Edit dates"), details: facts)
+    default: return nil
+    }
+  }
+}
+
 struct BoardChip {
   let id: TaskLinePriority
   let title: String
@@ -48,18 +77,12 @@ struct BoardChip {
   }
 
   var hasEmptyProperties: Bool {
-    let dates: Bool
-    if properties.contains(.date) {
-      dates = row.planned == nil && row.date == nil
-    } else {
-      dates = (properties.contains(.planned) && row.planned == nil)
-        || (properties.contains(.due) && row.date == nil)
-    }
+    let dates = properties.contains(.date) && row.taskDate == nil
     return dates
       || (properties.contains(.project) && row.collectionID == nil)
       || (properties.contains(.labels) && (row.tagIDs ?? []).isEmpty)
       || (properties.contains(.milestone) && row.milestoneID == nil && w.project(row)?.milestones.isEmpty == false)
-      || (properties.contains(.estimate) && row.duration == nil)
+      || (properties.contains(.estimate) && row.estimate == nil)
       || (properties.contains(.effort) && row.effort == nil)
   }
 
@@ -119,24 +142,11 @@ struct BoardChip {
     // Priority and lifecycle are leading structural controls. Status text and
     // priority pills are never repeated in the trailing property flow.
     if properties.contains(.date) {
-      if let presentation = w.taskDatePresentation(for: row) {
-        let overdue = presentation.field == .due && row.completed == nil && row.canceled == nil
-          && presentation.date < Calendar.current.startOfDay(for: .now)
-        let label = formatTaskShortDate(presentation.date) + (presentation.hasAdditional ? " +" : "")
-        add(.date, .date, presentation.hasAdditional ? "calendar.badge.clock" : "calendar", label,
-          overdue ? boardColor(HaruColors.statusOverdue) : .secondaryLabelColor)
+      if let date = row.taskDate {
+        let overdue = row.completed == nil && row.canceled == nil && date.overdue()
+        add(.date, .date, "calendar", date.label, overdue ? boardColor(HaruColors.statusOverdue) : .secondaryLabelColor)
       } else if showEmpty {
         add(.date, .date, "calendar", nil)
-      }
-    } else {
-      if properties.contains(.planned), showEmpty || row.planned != nil {
-        add(.planned, .planned, "calendar", row.planned.map { formatTaskShortDate($0) })
-      }
-      if properties.contains(.due), showEmpty || row.date != nil {
-        let overdue = row.completed == nil && row.canceled == nil
-          && row.date.map { $0 < Calendar.current.startOfDay(for: .now) } == true
-        add(.due, .due, "flag.checkered", row.date.map { formatTaskShortDate($0) },
-          overdue ? boardColor(HaruColors.statusOverdue) : .secondaryLabelColor)
       }
     }
     let sourceIsSectionContext = section?.listID != nil && section?.listID == row.collectionID
@@ -161,8 +171,8 @@ struct BoardChip {
       let milestones = w.project(row)?.milestones, !milestones.isEmpty {
       add(.milestone, .milestone, "diamond", milestones.first { $0.id == row.milestoneID }?.name)
     }
-    if properties.contains(.estimate), showEmpty || row.duration != nil {
-      add(.estimate, .estimate, "clock", row.duration.map { formatTaskDuration($0) })
+    if properties.contains(.estimate), showEmpty || row.estimate != nil {
+      add(.estimate, .estimate, "clock", row.estimate.map { formatTaskDuration($0) })
     }
     if properties.contains(.effort), showEmpty || row.effort != nil {
       add(.effort, .effort, "chart.bar", row.effort.map { "\($0) pt" })

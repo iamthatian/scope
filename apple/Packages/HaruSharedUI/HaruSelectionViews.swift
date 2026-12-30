@@ -3,7 +3,7 @@ import SwiftUI
 extension HaruSelectionOption {
   var tooltip: HaruTooltipContent {
     let detail = isEnabled ? subtitle : (disabledReason ?? String(localized: "Unavailable"))
-    return HaruTooltipContent(title: title, description: detail)
+    return HaruTooltipContent(title: detail == nil ? "" : title, description: detail)
   }
 }
 
@@ -89,6 +89,11 @@ struct HaruSelectionRow<ID: Hashable>: View {
   let isSelected: Bool
   let isHighlighted: Bool
   var multiSelect: Bool = false
+  var hierarchyDepth: Int = 0
+  var hasChildren: Bool = false
+  var isExpanded: Bool = true
+  var reservesDisclosure = false
+  var onDisclosure: (() -> Void)? = nil
   let onSelect: () -> Void
   let onHoverChanged: (Bool) -> Void
 
@@ -96,84 +101,94 @@ struct HaruSelectionRow<ID: Hashable>: View {
   @Environment(\.colorSchemeContrast) private var contrast
 
   var body: some View {
-    Button {
-      guard option.isEnabled else { return }
-      onSelect()
-    } label: {
-      HStack(spacing: HaruMetrics.iconTextSpacing + 2) {
-        if let glyph = option.taskPriorityGlyph {
-          TaskPriorityGlyphView(glyph: glyph, size: 12)
-            .frame(width: 16, alignment: .center)
-            .accessibilityHidden(true)
-        } else if let systemImage = option.systemImage {
-          Image(systemName: systemImage)
-            .font(.system(size: HaruMetrics.iconSize, weight: .medium))
-            .foregroundStyle(
-              option.isEnabled
-                ? (option.color ?? HaruColors.textSecondary)
-                : HaruColors.textTertiary
-            )
-            .frame(width: 16, alignment: .center)
-            .accessibilityHidden(true)
-        } else if let dotColor = option.color {
-          Circle()
-            .fill(option.isEnabled ? dotColor : HaruColors.textTertiary)
-            .frame(width: 8, height: 8)
-            .frame(width: 16, alignment: .center)
-            .accessibilityHidden(true)
+    let detail = option.isEnabled ? option.subtitle : (option.disabledReason ?? option.subtitle)
+    HStack(spacing: 0) {
+      if hasChildren, let onDisclosure {
+        Button(action: onDisclosure) {
+          Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(HaruColors.textTertiary)
+            .frame(width: HaruMetrics.Menu.iconSize, height: HaruMetrics.Menu.rowHeight)
         }
-
-        VStack(alignment: .leading, spacing: 1) {
+        .buttonStyle(.plain)
+        .accessibilityLabel(isExpanded ? "Collapse \(option.title)" : "Expand \(option.title)")
+      } else {
+        Color.clear.frame(width: reservesDisclosure ? HaruMetrics.Menu.iconSize : 0)
+      }
+      Button {
+        if option.isEnabled { onSelect() }
+      } label: {
+        HStack(spacing: HaruMetrics.Menu.iconTextSpacing) {
+          if option.taskPriorityGlyph != nil || option.systemImage != nil || option.color != nil {
+            rowIcon.frame(width: HaruMetrics.Menu.iconSize, height: HaruMetrics.Menu.iconSize)
+          }
           Text(option.title)
-            .font(HaruTypography.input)
+            .font(.system(size: HaruMetrics.Menu.textSize, weight: isSelected ? .medium : .regular))
             .foregroundStyle(option.isEnabled ? HaruColors.textPrimary : HaruColors.textTertiary)
             .lineLimit(1)
-          if let detail = option.isEnabled ? option.subtitle : (option.disabledReason ?? option.subtitle) {
+            .truncationMode(.tail)
+          if let detail, !detail.isEmpty {
             Text(detail)
-              .font(HaruTypography.supporting)
+              .font(.system(size: HaruMetrics.Menu.textSize))
               .foregroundStyle(HaruColors.textTertiary)
               .lineLimit(1)
+              .truncationMode(.tail)
+          }
+          Spacer(minLength: 0)
+          if isSelected {
+            Image(systemName: "checkmark")
+              .font(.system(size: HaruMetrics.Menu.accessorySize, weight: .semibold))
+              .foregroundStyle(accent)
+              .frame(width: HaruMetrics.Menu.iconSize)
+              .accessibilityHidden(true)
+          } else {
+            Color.clear.frame(width: HaruMetrics.Menu.iconSize, height: 1)
           }
         }
-
-        Spacer(minLength: 8)
-
-        if isSelected {
-          Image(systemName: "checkmark")
-            .font(.system(size: HaruMetrics.smallIconSize, weight: .semibold))
-            .foregroundStyle(accent)
-            .accessibilityHidden(true)
-        }
+        .padding(.horizontal, HaruMetrics.Menu.rowInset)
+        .frame(maxWidth: .infinity, minHeight: HaruMetrics.Menu.rowHeight, maxHeight: HaruMetrics.Menu.rowHeight, alignment: .leading)
+        .contentShape(RoundedRectangle(cornerRadius: HaruMetrics.Menu.rowRadius, style: .continuous))
       }
-      .padding(.horizontal, 8)
-      .frame(minHeight: HaruMetrics.compactControlHeight)
+      .buttonStyle(.plain)
+      .accessibilityLabel(option.title)
+      .accessibilityValue(isSelected ? "Selected" : (detail ?? ""))
+      .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+    .padding(.leading, CGFloat(hierarchyDepth) * HaruMetrics.Menu.hierarchyIndent)
+    .frame(height: HaruMetrics.Menu.rowHeight)
       .background {
         if isHighlighted && option.isEnabled {
-          RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius - 1, style: .continuous)
+          RoundedRectangle(cornerRadius: HaruMetrics.Menu.rowRadius, style: .continuous)
             .fill(HaruColors.surfaceHover)
         }
       }
       .overlay {
         if isHighlighted && option.isEnabled && contrast == .increased {
-          RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius - 1, style: .continuous)
+          RoundedRectangle(cornerRadius: HaruMetrics.Menu.rowRadius, style: .continuous)
             .strokeBorder(HaruColors.borderStrong, lineWidth: 1)
         }
       }
-      .contentShape(RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius - 1, style: .continuous))
-    }
-    .buttonStyle(.plain)
     .disabled(!option.isEnabled)
     .haruTooltip(option.tooltip)
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel(option.title)
-    .accessibilityValue(isSelected ? "Selected" : "")
     .accessibilityHint(option.isEnabled ? "" : (option.disabledReason ?? "Unavailable"))
-    .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     #if os(macOS)
       .haruHover(navigation: true) { hovering in
         onHoverChanged(hovering)
       }
     #endif
+  }
+
+  @ViewBuilder private var rowIcon: some View {
+    if let priority = option.taskPriorityGlyph {
+      TaskPriorityGlyphView(glyph: priority, size: HaruMetrics.Menu.iconSize)
+    } else if let symbol = option.systemImage {
+      Image(systemName: symbol)
+        .resizable().scaledToFit().fontWeight(.medium)
+        .foregroundStyle(option.color ?? HaruColors.textSecondary)
+        .accessibilityHidden(true)
+    } else if let color = option.color {
+      Circle().fill(color).frame(width: 9, height: 9).accessibilityHidden(true)
+    }
   }
 }
 
@@ -189,7 +204,7 @@ struct HaruSelectionList<ID: Hashable, Footer: View>: View {
   var searchPlaceholder: String = "Search…"
   var emptyMessage: String = "No options available"
   var noResultsMessage: String = "No matching options"
-  var maxHeight: CGFloat = 280
+  var maxHeight: CGFloat = HaruMetrics.Menu.listHeight
   let onSelect: (ID) -> Void
   var onDismiss: (() -> Void)? = nil
   @ViewBuilder let footer: () -> Footer
@@ -204,7 +219,7 @@ struct HaruSelectionList<ID: Hashable, Footer: View>: View {
     searchPlaceholder: String = "Search…",
     emptyMessage: String = "No options available",
     noResultsMessage: String = "No matching options",
-    maxHeight: CGFloat = 280,
+    maxHeight: CGFloat = HaruMetrics.Menu.listHeight,
     onSelect: @escaping (ID) -> Void,
     onDismiss: (() -> Void)? = nil,
     @ViewBuilder footer: @escaping () -> Footer = { EmptyView() }
@@ -230,17 +245,12 @@ struct HaruSelectionList<ID: Hashable, Footer: View>: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
+    VStack(alignment: .leading, spacing: HaruMetrics.Menu.searchGap) {
       if searchable {
-        HaruSearchField(
-          text: $state.query,
-          placeholder: searchPlaceholder,
-          variant: .subtle,
-          scale: .compact,
-          autoFocus: true,
-          onSubmit: { commitHighlighted() },
-          onEscape: { onDismiss?() }
-        )
+        PopoverField(text: $state.query, placeholder: searchPlaceholder, search: true, inline: true,
+          move: { state.moveHighlight(by: $0, in: visibleOptions) }, escape: onDismiss) { commitHighlighted() }
+          .padding(.horizontal, HaruMetrics.Menu.rowInset)
+          .frame(height: HaruMetrics.Menu.searchHeight)
       }
 
       if visibleOptions.isEmpty {
@@ -252,7 +262,7 @@ struct HaruSelectionList<ID: Hashable, Footer: View>: View {
       } else {
         ScrollViewReader { proxy in
           ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
+            LazyVStack(alignment: .leading, spacing: HaruMetrics.Menu.rowSpacing) {
               ForEach(visibleOptions) { option in
                 HaruSelectionRow(
                   option: option,
@@ -283,7 +293,7 @@ struct HaruSelectionList<ID: Hashable, Footer: View>: View {
 
       footer()
     }
-    .padding(HaruMetrics.popoverPadding)
+    .padding(HaruMetrics.Menu.padding)
     .focusable(!searchable)
     .focusEffectDisabled(true)
     .onKeyPress(.downArrow) {
@@ -334,7 +344,7 @@ struct HaruSelect<ID: Hashable>: View {
   var scale: HaruControlScale = .compact
   var searchable: Bool = false
   var popoverID: String? = nil
-  var popoverWidth: CGFloat = 220
+  var popoverWidth: CGFloat? = nil
   var expand: Bool = false
   var allowNesting: Bool = false
   let onSelect: (ID) -> Void
@@ -347,8 +357,27 @@ struct HaruSelect<ID: Hashable>: View {
     return options.first { $0.id == selection }
   }
 
+  @Environment(\.nativeInspectorControls) private var native
+
   var body: some View {
-    Button {
+    if native && !searchable {
+      let selected = selectedOption
+      NativeChoice(label: label, title: selected?.title ?? placeholder,
+        symbol: selected?.systemImage ?? (selected?.color == nil || selected?.taskPriorityGlyph != nil ? nil : "circle.fill"),
+        priority: selected?.taskPriorityGlyph, tint: selected?.color, placeholder: selected == nil, expand: expand,
+        items: options.map { option in
+          NativeChoice.Item(title: option.title, symbol: option.systemImage, priority: option.taskPriorityGlyph,
+            tint: option.color, checked: option.id == selection, enabled: option.isEnabled,
+            help: option.disabledReason ?? option.subtitle, group: option.section) { onSelect(option.id) }
+        })
+        .haruTooltip(label, description: selected?.title)
+    } else {
+      picker
+    }
+  }
+
+  private var picker: some View {
+    PropertyTrigger {
       isPresented.toggle()
     } label: {
       HaruSelectionTrigger(
@@ -383,7 +412,7 @@ struct HaruSelect<ID: Hashable>: View {
         },
         onDismiss: { isPresented = false }
       )
-      .frame(width: popoverWidth)
+      .frame(width: popoverWidth ?? (searchable ? HaruMetrics.Menu.width : HaruMetrics.Menu.compactWidth))
     }
   }
 }
@@ -402,7 +431,7 @@ struct HaruMultiSelect<ID: Hashable>: View {
   var searchable: Bool = true
   var maxVisibleChips: Int = 2
   var popoverID: String? = nil
-  var popoverWidth: CGFloat = 240
+  var popoverWidth: CGFloat = HaruMetrics.Menu.width
   var allowNesting: Bool = false
   let onToggle: (ID) -> Void
   var onClear: (() -> Void)? = nil
@@ -521,7 +550,7 @@ struct HaruOptionGrid<ID: Hashable>: View {
   var variant: HaruInputVariant = .inline
   var scale: HaruControlScale = .compact
   var popoverID: String? = nil
-  var popoverWidth: CGFloat = 260
+  var popoverWidth: CGFloat = HaruMetrics.Menu.width
   var allowNesting: Bool = false
   let onSelect: (ID) -> Void
   var onClear: (() -> Void)? = nil
@@ -640,9 +669,9 @@ struct HaruActionPopover<Content: View, Trigger: View>: View {
 
 private enum HaruActionLayout {
   #if os(macOS)
-    static let spacing: CGFloat = 2
-    static let groupSpacing: CGFloat = 2
-    static let inset = HaruMetrics.surfaceInset
+    static let spacing = HaruMetrics.Menu.rowSpacing
+    static let groupSpacing = spacing
+    static let inset = HaruMetrics.Menu.padding
     static let minimumWidth: CGFloat = 176
   #else
     static let spacing: CGFloat = 6
@@ -712,6 +741,15 @@ private enum HaruActionLayout {
   }
 #endif
 
+struct CloseHaruActionList {
+  let perform: () -> Void
+  func callAsFunction() { perform() }
+}
+
+extension EnvironmentValues {
+  @Entry var closeHaruActionList = CloseHaruActionList(perform: {})
+}
+
 struct HaruActionList<Content: View>: View {
   #if os(macOS)
     @SwiftUI.State private var openSubmenu: UUID?
@@ -734,10 +772,11 @@ struct HaruActionList<Content: View>: View {
         .labelStyle(.titleAndIcon)
       #endif
       .toggleStyle(.switch)
+      .environment(\.closeHaruActionList, CloseHaruActionList(perform: close))
       .buttonStyle(HaruCommandRowStyle(close: close))
     }
     .scrollBounceBehavior(.basedOnSize)
-    .frame(minWidth: HaruActionLayout.minimumWidth, maxWidth: 280, maxHeight: 400)
+    .frame(minWidth: HaruActionLayout.minimumWidth, maxWidth: max(HaruActionLayout.minimumWidth, HaruMetrics.Menu.width), maxHeight: HaruMetrics.Menu.maxHeight)
     .fixedSize(horizontal: true, vertical: true)
     #if os(iOS)
       .presentationDetents([.medium, .large])
@@ -805,8 +844,8 @@ private struct HaruActionRowStyle: ButtonStyle {
         configuration.label
           .font(HaruTypography.input)
           .foregroundStyle(configuration.role == .destructive ? HaruColors.destructive : HaruColors.textPrimary)
-          .padding(.horizontal, HaruMetrics.inputHorizontalPadding)
-          .frame(maxWidth: .infinity, minHeight: HaruMetrics.minHitTarget, alignment: .leading)
+          .padding(.horizontal, HaruMetrics.Menu.rowInset)
+          .frame(maxWidth: .infinity, minHeight: HaruMetrics.Menu.rowHeight, alignment: .leading)
           .contentShape(Rectangle())
           .background(
             configuration.isPressed ? HaruColors.surfacePressed :
@@ -930,7 +969,6 @@ struct HaruActionGroup<Content: View>: View {
     VStack(alignment: .leading, spacing: HaruActionLayout.groupSpacing) {
       Button { expanded.toggle() } label: { label }
         .buttonStyle(HaruActionRowStyle())
-        .haruTooltip(title)
         .accessibilityValue(expanded ? "Expanded" : "Collapsed")
 
       if expanded {
@@ -946,68 +984,50 @@ struct HaruActionGroup<Content: View>: View {
   }
 }
 
-/// Refined segmented tab bar with SF Symbols, hover highlights, and elevated active pill.
+/// Text tabs with a neutral capsule behind the current selection.
 struct HaruSegmentedTabs<Option: Hashable>: View {
   struct Item: Identifiable {
     let value: Option
     let title: String
-    let icon: String?
     let help: String?
     var id: Option { value }
-    init(_ value: Option, title: String, icon: String? = nil, help: String? = nil) {
+    init(_ value: Option, title: String, help: String? = nil) {
       self.value = value
       self.title = title
-      self.icon = icon
       self.help = help
     }
   }
 
   let items: [Item]
   @Binding var selection: Option
-  var tint: Color = .accentColor
   var expand = false
   @SwiftUI.State private var hovered: Option?
 
   var body: some View {
-    HStack(spacing: 2) {
+    HStack(spacing: 4) {
       ForEach(items) { item in
         let active = selection == item.value
         let isHovered = hovered == item.value
         Button {
-          withAnimation(.snappy(duration: 0.18)) { selection = item.value }
+          selection = item.value
         } label: {
-          HStack(spacing: 5) {
-            if let icon = item.icon {
-              Image(systemName: icon)
-                .font(.system(size: 12, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? tint : .secondary)
+          Text(item.title)
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(active ? Color.primary : Color.secondary)
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: expand ? .infinity : nil, minHeight: 24)
+            .background {
+              if active {
+                Capsule().fill(HaruColors.primaryTone(opacity: 0.09))
+              } else if isHovered {
+                Capsule().strokeBorder(HaruColors.primaryTone(opacity: 0.2), lineWidth: 1)
+              }
             }
-            Text(item.title)
-              .font(.system(size: 12.5, weight: active ? .semibold : .medium))
-              .foregroundStyle(active ? Color.primary : Color.secondary)
-              .lineLimit(1)
-          }
-          .padding(.horizontal, expand ? 10 : 7)
-          .padding(.vertical, 5)
-          .frame(maxWidth: expand ? .infinity : nil)
-          .background {
-            if active {
-              RoundedRectangle(cornerRadius: 7)
-                .fill(Paper())
-                .shadow(color: HaruColors.blackOverlay(opacity: 0.08), radius: 2, y: 1)
-                .overlay(
-                  RoundedRectangle(cornerRadius: 7)
-                    .stroke(HaruColors.primaryTone(opacity: 0.08), lineWidth: 0.75)
-                )
-            } else if isHovered {
-              RoundedRectangle(cornerRadius: 7)
-                .fill(HaruColors.primaryTone(opacity: 0.05))
-            }
-          }
-          .contentShape(RoundedRectangle(cornerRadius: 7))
+            .contentShape(.capsule)
         }
         .buttonStyle(.plain)
-        .haruTooltip(item.help ?? item.title)
+        .haruTooltip(item.help ?? "")
         .accessibilityAddTraits(active ? .isSelected : [])
         #if os(macOS)
           .onHover { hovering in
@@ -1016,8 +1036,5 @@ struct HaruSegmentedTabs<Option: Hashable>: View {
         #endif
       }
     }
-    .padding(3)
-    .background(HaruColors.primaryTone(opacity: 0.055), in: .rect(cornerRadius: 9))
-    .overlay(RoundedRectangle(cornerRadius: 9).stroke(HaruColors.primaryTone(opacity: 0.06), lineWidth: 0.75))
   }
 }

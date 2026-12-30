@@ -15,6 +15,7 @@ struct AgendaTitle {
   let name: String
   let current: Bool
   let due: Bool
+  var size: CGFloat = 12.5
   let open: () -> Void
   private var badge: String { String(localized: "Due") }
   private var accessibility: String { due ? name + ", " + badge : name }
@@ -46,7 +47,7 @@ extension TaskRowSymbol: NSViewRepresentable {
   }
 }
 
-extension AgendaTitle: NSViewRepresentable {
+@MainActor extension AgendaTitle {
   final class Control: NSButton {
     var open: (() -> Void)?
     @objc func activate() { open?() }
@@ -69,27 +70,27 @@ extension AgendaTitle: NSViewRepresentable {
       }
     }
   }
-  func makeNSView(context: Context) -> Control {
+  func makeControl() -> Control {
     let button = Control(frame: .zero)
     button.isBordered = false
     button.target = button
     button.action = #selector(Control.activate)
     return button
   }
-  func updateNSView(_ button: Control, context: Context) {
+  func configure(_ button: Control, enabled: Bool) {
     button.open = open
-    button.isEnabled = context.environment.isEnabled
+    button.isEnabled = enabled
     button.setAccessibilityLabel(accessibility)
     button.text = NSAttributedString(string: name, attributes: [
-      .font: NSFont.systemFont(ofSize: 12.5, weight: current ? .semibold : .regular), .foregroundColor: NSColor.labelColor])
+      .font: NSFont.systemFont(ofSize: size, weight: current ? .semibold : .regular), .foregroundColor: NSColor.labelColor])
     button.badge = due ? NSAttributedString(string: badge, attributes: [
       .font: NSFont.systemFont(ofSize: 10, weight: .semibold), .foregroundColor: NSColor(HaruColors.statusWaiting)]) : nil
     button.needsDisplay = true
   }
-  func sizeThatFits(_ proposal: ProposedViewSize, nsView: Control, context: Context) -> CGSize? {
+  func width(_ nsView: Control) -> CGFloat {
     let size = nsView.text.size()
     let width = ceil(size.width) + (due ? nsView.badgeWidth + 6 : 0)
-    return CGSize(width: min(width, proposal.width ?? width), height: ceil(size.height))
+    return width
   }
 }
 #elseif os(iOS)
@@ -116,7 +117,7 @@ extension TaskRowSymbol: UIViewRepresentable {
   }
 }
 
-extension AgendaTitle: UIViewRepresentable {
+@MainActor extension AgendaTitle {
   final class Control: UIControl {
     var open: (() -> Void)?
     let name = UILabel(), badge = UILabel()
@@ -146,21 +147,21 @@ extension AgendaTitle: UIViewRepresentable {
       badge.layer.cornerRadius = h/2
     }
   }
-  func makeUIView(context: Context) -> Control { Control() }
-  func updateUIView(_ view: Control, context: Context) {
+  func makeControl() -> Control { Control() }
+  func configure(_ view: Control, enabled: Bool) {
     view.open = open
-    view.isEnabled = context.environment.isEnabled
-    view.name.font = .systemFont(ofSize: 12.5, weight: current ? .semibold : .regular)
+    view.isEnabled = enabled
+    view.name.font = .systemFont(ofSize: size, weight: current ? .semibold : .regular)
     view.name.text = name
     view.badge.text = badge
     view.badge.isHidden = !due
     view.accessibilityLabel = accessibility
     view.setNeedsLayout()
   }
-  func sizeThatFits(_ proposal: ProposedViewSize, uiView: Control, context: Context) -> CGSize? {
+  func width(_ uiView: Control) -> CGFloat {
     let size = uiView.name.intrinsicContentSize
     let width = ceil(size.width) + (due ? uiView.badgeWidth + 6 : 0)
-    return CGSize(width: min(width, proposal.width ?? width), height: ceil(size.height))
+    return width
   }
 }
 #endif

@@ -1,24 +1,6 @@
 #if TASKS
 import SwiftUI
 
-private struct ScheduleHoverSurface: View {
-  let enabled: Bool
-  @SwiftUI.State private var hover: CGPoint?
-
-  var body: some View {
-    Color.clear.contentShape(Rectangle())
-      .overlay(alignment: .topLeading) {
-        if enabled, let hover {
-          Image(systemName: "plus.circle.fill").foregroundStyle(Kind.tasks.tint)
-            .offset(x: hover.x - 8, y: hover.y - 8).allowsHitTesting(false)
-        }
-      }
-      .onContinuousHover { phase in
-        if case .active(let point) = phase { hover = point } else { hover = nil }
-      }
-  }
-}
-
 // Only this subtree depends on the vertical render window. A vertical
 // sweep should not lay out the date header, toolbar or axis again.
 private struct ScheduleRows<Content: View>: View {
@@ -49,6 +31,7 @@ struct ScheduleGrid: View {
     var x: CGFloat = 0
     var y: CGFloat = 0
   }
+  @SwiftUI.State private var proxy = ScheduleScrollProxy()
   @SwiftUI.State private var live = ScrollPosition()
   @SwiftUI.State private var horizontal: CGFloat = 0
   @SwiftUI.State private var renderedY: CGFloat = 0
@@ -59,7 +42,7 @@ struct ScheduleGrid: View {
   @SwiftUI.State private var settling: ScheduleDrag?
   @SwiftUI.State private var drag: ScheduleDrag?
   @SwiftUI.State private var cancelled = false
-  @GestureState private var magnification: CGFloat = 1
+  @SwiftUI.State private var magnification: CGFloat = 1
   @FocusState private var focused: Bool
   private let radius: CGFloat = 100_000
   #if os(macOS)
@@ -81,7 +64,7 @@ struct ScheduleGrid: View {
       let axis = ScheduleAxis(calendar: calendar, origin: anchor, unit: unit)
       let left = (horizontal / base.unit + fraction) * unit - size.width / 2
       let rect = CGRect(origin: CGPoint(x: left, y: 0), size: size)
-      ScrollViewReader { proxy in
+      Group {
         VStack(alignment: .leading, spacing: 0) {
           toolbar(axis, rect, days)
             #if os(macOS)
@@ -98,7 +81,13 @@ struct ScheduleGrid: View {
               .frame(width: size.width)
             if let layout {
               ScheduleRows(y: $renderedY) { y in
-                scroll(layout, axis, rect.offsetBy(dx: 0, dy: y), proxy)
+                scroll(layout, axis, rect.offsetBy(dx: 0, dy: y), proxy) { scale, ended in
+                  magnification = ended ? 1 : scale
+                  if ended && drag == nil {
+                    let final = ScheduleZoom.visibleDays(baseDays, magnification: scale)
+                    if final != baseDays { changeZoom(final, base, size.width) }
+                  }
+                }
               }
               if marks.isEmpty {
                 VStack(spacing: 5) {
@@ -112,21 +101,11 @@ struct ScheduleGrid: View {
               }
             }
           }.frame(width: geo.size.width, height: size.height, alignment: .leading).clipped()
-            .coordinateSpace(name: "scheduleViewport")
             .focusable().focused($focused)
             #if os(macOS)
             .focusEffectDisabled()
             #endif
             .onKeyPress { key in handle(key, rect, proxy) }
-            .simultaneousGesture(MagnifyGesture(minimumScaleDelta: 0.002)
-              .updating($magnification) { value, scale, _ in
-                if drag == nil { scale = value.magnification }
-              }
-              .onEnded { value in
-                guard drag == nil else { return }
-                let final = ScheduleZoom.visibleDays(baseDays, magnification: value.magnification)
-                if final != baseDays { changeZoom(final, base, size.width) }
-              })
             .task(id: edgeDirection(rect)) {
               let step = edgeDirection(rect)
               guard step != 0 else { return }
@@ -206,12 +185,13 @@ struct ScheduleGrid: View {
       HaruButton("Previous", systemImage: "chevron.left") { anchor = axis.day(-page) }.labelStyle(.iconOnly)
       Button("Today") { jump(.now, axis, rect) }.haruTooltip(command: .returnToToday)
       HaruButton("Next", systemImage: "chevron.right") { anchor = axis.day(page) }.labelStyle(.iconOnly)
-      HaruSelect(label: "Zoom", selection: preset,
-        options: ScheduleZoom.allCases.map { HaruSelectionOption(id: $0, title: $0.title) },
-        placeholder: Duration.seconds(page * 86400).formatted(.units(allowed: [.days], width: .abbreviated)),
-        variant: .subtle, scale: .compact, popoverID: "schedule-zoom") {
-          changeZoom(CGFloat($0.rawValue), axis, rect.width)
-        }
+      let title = preset?.title ?? Duration.seconds(page * 86400).formatted(.units(allowed: [.days], width: .abbreviated))
+      NativeChoice(label: String(localized: "Zoom"), title: title, symbol: "chevron.up.chevron.down",
+        items: ScheduleZoom.allCases.map { level in
+          NativeChoice.Item(title: level.title, checked: preset == level) {
+            changeZoom(CGFloat(level.rawValue), axis, rect.width)
+          }
+        })
       if unscheduled > 0 {
         Button {
           w.arrangingTasks = true
@@ -242,15 +222,14 @@ struct ScheduleGrid: View {
     if openProject == nil { w.timelineScale = Double(days) } else { zoom = days }
   }
 
-  private func scrollTo(_ x: CGFloat, _ y: CGFloat, _ rect: CGRect, _ proxy: ScrollViewProxy) {
-    let range = max(1, (layout?.height ?? 0) - rect.height)
-    proxy.scrollTo("scheduleSurface", anchor: UnitPoint(x: min(1, max(0, 0.5 + x / (2 * radius))),
-      y: min(1, max(0, y / range))))
+  private func scrollTo(_ x: CGFloat, _ y: CGFloat, _ rect: CGRect, _ proxy: ScheduleScrollProxy) {
+    let range = max(0, (layout?.height ?? 0) - rect.height)
+    proxy.move?(CGPoint(x: radius + min(radius, max(-radius, x)), y: min(range, max(0, y))))
   }
 
   private func scroll(_ layout: ScheduleLayout, _ axis: ScheduleAxis, _ rect: CGRect,
-    _ proxy: ScrollViewProxy) -> some View {
-    let zero = radius + horizontal - rect.minX
+    _ proxy: ScheduleScrollProxy, zoom: @escaping (CGFloat, Bool) -> Void) -> some View {
+    let zero = -rect.minX
     let height = max(layout.height, rect.height)
     let visible = rect.insetBy(dx: -240, dy: -pitch * 4)
     let motion = drag ?? settling
@@ -258,17 +237,27 @@ struct ScheduleGrid: View {
     var blocks = layout.visible(in: visible, projectedTo: axis)
     // The gesture owner must stay mounted while edge scrolling past its old date.
     if let source = drag?.source, !blocks.contains(where: { $0.id == source.id }) { blocks.append(source) }
-    return ScrollView([.horizontal, .vertical]) {
+    let extent = TimelineExtent(
+      size: CGSize(width: 2 * radius + rect.width + inspectorInset, height: height),
+      slice: CGRect(x: radius + horizontal, y: rect.minY, width: rect.width, height: rect.height),
+      proxy: proxy, dragging: drag != nil, zoom: zoom
+    ) { offset in
+      live.x = offset.x - radius
+      live.y = offset.y
+      if horizontal != live.x { horizontal = live.x }
+      if renderedY != live.y { renderedY = live.y }
+    }
+    return TaskViewport(timeline: extent) {
       ZStack(alignment: .topLeading) {
-        ScheduleHoverSurface(enabled: drag == nil && openProject == nil)
-          .onTapGesture { point in
+        ScheduleTracking(enabled: openProject == nil && magnification == 1,
+          insertionTint: drag == nil && openProject == nil && magnification == 1 ? Kind.tasks.tint : nil,
+          tap: { point in
             focused = true
             if w.selecting || w.highlighted != nil { clearSelection(); return }
             #if os(macOS)
-            create(axis.date(point.x - zero), nil, point.y)
+            create(axis.date(point.x - zero), nil, point.y + rect.minY)
             #endif
-          }
-          .modifier(ScheduleGesture(enabled: openProject == nil) { update(nil, .move, $0, $1, axis, rect) })
+        }) { update(nil, .move, $0, $1, axis, rect) }
         ForEach(layout.headers.filter { visible.minY...visible.maxY ~= $0.y }) { header in
           Button {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
@@ -280,7 +269,7 @@ struct ScheduleGrid: View {
               Text(header.title).font(.system(size: 12, weight: .medium))
               Rectangle().fill(HaruColors.borderSubtle).frame(height: 1)
             }.frame(width: rect.width, height: 30).contentShape(Rectangle())
-          }.buttonStyle(.plain).offset(x: zero + rect.minX, y: header.y)
+          }.buttonStyle(.plain).offset(y: header.y - rect.minY)
         }
         ForEach(blocks) { block in
           let mark = block.mark
@@ -296,44 +285,23 @@ struct ScheduleGrid: View {
               update(block, edge, value, ended, axis, current)
             })
             .equatable()
-            .offset(x: zero + block.x + (moving ? shift : 0), y: block.y)
+            .offset(x: zero + block.x + (moving ? shift : 0), y: block.y - rect.minY)
         }
-      }.frame(width: 2 * radius + rect.width, height: height, alignment: .topLeading)
-        // Keep the scroll range at two radii while the scroller spans the whole pane.
-        .frame(width: inspectorInset > 0 ? radius + horizontal + rect.width : nil, alignment: .leading)
+      }.frame(width: rect.width, height: rect.height, alignment: .topLeading)
         .clipped()
         .contentShape(Rectangle())
-        .frame(width: 2 * radius + rect.width + inspectorInset, alignment: .leading)
-        .id("scheduleSurface")
-        .onGeometryChange(for: CGPoint.self) { geo in
-          let frame = geo.frame(in: .named("scheduleViewport"))
-          return CGPoint(x: -frame.minX - radius, y: -frame.minY)
-        } action: { point in
-          live.x = point.x
-          live.y = point.y
-          if horizontal != point.x { horizontal = point.x }
-          // Keep two spare rows beyond either edge and bound work per refresh.
-          if drag != nil || abs(point.y - renderedY) >= pitch * 2 {
-            renderedY = point.y
-          }
-        }
         .haruStringDrop { values, point in
           let ids = values.flatMap { $0.split(whereSeparator: \.isNewline) }.compactMap { EntityRef.taskID(String($0)) }
-          let eligible = Dictionary(uniqueKeysWithValues: w.scheduleRows.filter { $0.planned == nil && $0.completed == nil }.map { ($0.id, $0) })
+          let eligible = Dictionary(uniqueKeysWithValues: w.scheduleRows.filter { $0.scheduledStart == nil && $0.completed == nil }.map { ($0.id, $0) })
           let rows = Set(ids).compactMap { eligible[$0] }
           guard rows.count == ids.count else { return false }
-          guard point.x - radius - horizontal <= rect.width, openProject == nil, !rows.isEmpty, rows.allSatisfy({ $0.planned == nil }),
+          guard point.x <= rect.width, openProject == nil, !rows.isEmpty, rows.allSatisfy({ $0.scheduledStart == nil }),
             !Privacy.shared.locked else { return false }
           var spec = TaskMoveSpec()
           spec.schedule = .set(axis.date(point.x - zero))
           return w.commitTaskDrop(rows, spec: spec, actionLabel: "schedule")
         }
     }
-    .defaultScrollAnchor(UnitPoint(x: 0.5, y: 0))
-    .scrollIndicators(.hidden, axes: .horizontal)
-    #if os(iOS)
-    .scrollDisabled(drag != nil)
-    #endif
   }
 
   private func select(_ mark: ScheduleMark) {
@@ -367,10 +335,8 @@ struct ScheduleGrid: View {
     let group = layout?.headers.last(where: { $0.y <= y })?.id
     let list = w.scheduleGrouping == "List" ? group : nil
     let destination = list == "inbox" ? nil : list ?? (w.group.isEmpty ? nil : w.group)
-    let minutes = end.flatMap { calendar.date(byAdding: .day, value: 1, to: $0) }
-      .flatMap { calendar.dateComponents([.minute], from: start, to: $0).minute }
     w.composer.open(in: w, context: TaskCreationContext(origin: .calendar, projectId: destination,
-      planned: start.timeIntervalSinceReferenceDate, hasTime: minutes != nil, duration: minutes))
+      taskDate: TaskDate(start, end: end, calendar: calendar)))
   }
 
   private func edgeDirection(_ rect: CGRect) -> CGFloat {
@@ -378,8 +344,9 @@ struct ScheduleGrid: View {
     return drag.direction(width: rect.width)
   }
 
-  private func update(_ block: ScheduleLayout.Block?, _ edge: ScheduleEdit.Edge, _ value: DragGesture.Value,
+  private func update(_ block: ScheduleLayout.Block?, _ edge: ScheduleEdit.Edge, _ value: SchedulePointer,
     _ ended: Bool, _ axis: ScheduleAxis, _ rect: CGRect) {
+    if value.cancelled || magnification != 1 { drag = nil; cancelled = false; return }
     if cancelled { if ended { cancelled = false }; return }
     if drag == nil {
       focused = true
@@ -387,7 +354,7 @@ struct ScheduleGrid: View {
       if let task = block?.mark.task {
         if w.selection.contains(task.id) && edge == .move {
           rows = layout?.order.filter { w.selection.contains($0.id) } ?? []
-          guard rows.count == w.selection.count && rows.allSatisfy({ $0.planned != nil }) else { return }
+          guard rows.count == w.selection.count && rows.allSatisfy({ $0.scheduledStart != nil }) else { return }
         } else { rows = [task]; w.endSelection(); w.highlighted = task.id }
       } else { rows = [] }
       drag = ScheduleDrag(source: block, edge: edge, rows: rows, first: rect.minX + value.startLocation.x,
@@ -444,23 +411,17 @@ struct ScheduleGrid: View {
     #else
     let labelY = y < 30 ? y + pitch : y - 26
     #endif
-    return ZStack(alignment: .topLeading) {
-      if current.source == nil || current.edge != .move {
-        RoundedRectangle(cornerRadius: 6).fill(Kind.tasks.tint.opacity(0.28))
-          .frame(width: max(4, right - left), height: 28).offset(x: left - rect.minX, y: y + 3)
-      }
-      Group {
-        let start = axis.date(left + 0.001)
-        let last = axis.date(max(left + 0.001, right - 0.01))
-        if start == last { Text(start, format: .dateTime.month(.abbreviated).day()) }
-        else { Text(start..<last, format: .interval.month(.abbreviated).day()) }
-      }
-        .font(.caption.weight(.medium)).padding(5).background(.regularMaterial, in: .rect(cornerRadius: 5))
-        .offset(x: min(max(0, current.pointer - 55), max(0, rect.width - 130)), y: labelY)
-    }.frame(width: rect.width, height: rect.height, alignment: .topLeading)
+    let start = axis.date(left + 0.001)
+    let end = axis.date(max(left + 0.001, right - 0.01))
+    let title = start == end ? start.formatted(.dateTime.month(.abbreviated).day())
+      : (start..<end).formatted(.interval.month(.abbreviated).day())
+    let span = CGRect(x: left - rect.minX, y: y + 3, width: max(4, right - left), height: 28)
+    return ScheduleDrawing.dragPreview(title, at: CGPoint(x: current.pointer, y: labelY),
+      span: current.source == nil || current.edge != .move ? span : nil, tint: Kind.tasks.tint)
+      .frame(width: rect.width, height: rect.height)
   }
 
-  private func handle(_ key: KeyPress, _ rect: CGRect, _ proxy: ScrollViewProxy) -> KeyPress.Result {
+  private func handle(_ key: KeyPress, _ rect: CGRect, _ proxy: ScheduleScrollProxy) -> KeyPress.Result {
     if key.key == .escape {
       if drag != nil { cancelled = true; drag = nil } else { clearSelection() }
       return .handled

@@ -1,5 +1,4 @@
-//! Version one stores visible text, UTF-16 ranges, and separate embed identities.
-//! Markdown is an interchange format. A missing version denotes a legacy record.
+//! Markdown interchange and native projections for semantic document v2.
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -8,7 +7,7 @@ use std::collections::BTreeMap;
 mod extensions;
 mod html;
 
-pub const KINDS: [&str; 23] = [
+pub const KINDS: [&str; 25] = [
     "bold",
     "italic",
     "strike",
@@ -32,6 +31,8 @@ pub const KINDS: [&str; 23] = [
     "tableRow",
     "html",
     "payload",
+    "blockId",
+    "objectId",
 ];
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
@@ -41,43 +42,9 @@ pub struct Run {
     pub value: String,
 }
 
-pub fn runs(row: &Value) -> Result<Vec<Run>> {
-    if row.get("richVersion").is_none() && row.get("richRuns").is_none() {
-        return Ok(vec![]);
-    }
-    if row["richVersion"] != 1 {
-        return Err("Unsupported rich document version".into());
-    }
-    let mut runs: Vec<Run> = serde_json::from_value(row["richRuns"].clone())?;
-    let text = crate::field(row, "body")?;
-    let mut boundaries = vec![true];
-    for c in text.chars() {
-        if c.len_utf16() == 2 {
-            boundaries.push(false)
-        }
-        boundaries.push(true)
-    }
-    runs.sort_by_key(|r| (r.kind.clone(), r.start));
-    let mut last = ("", 0);
-    for r in &runs {
-        let end = r
-            .start
-            .checked_add(r.length)
-            .ok_or("Invalid document range")?;
-        if !KINDS.contains(&r.kind.as_str())
-            || r.length == 0
-            || end >= boundaries.len()
-            || !boundaries[r.start]
-            || !boundaries[end]
-            || (last.0 == r.kind && r.start < last.1)
-            || r.value.contains(['\n', '\r'])
-        {
-            return Err("Invalid rich document run".into());
-        }
-        last = (&r.kind, end);
-    }
-    Ok(runs)
-}
+mod document;
+pub(crate) use document::table_cells;
+pub use document::{export_fragment, replica_runs, runs, set_runs, validate_fragment};
 
 // Match TeX delimiters without changing byte or UTF-16 positions. The
 // Markdown parser still decides whether the pair is inside a code span.
@@ -387,7 +354,7 @@ impl Fragment {
     pub fn from_row(row: &Value) -> Result<Self> {
         let mut body = crate::field(row, "body")?.to_owned();
         let mut embeds = crate::attachments::embeds(row);
-        let mut marks = runs(row)?;
+        let mut marks = replica_runs(row)?;
         if row.get("richVersion").is_none() {
             let doc = input(
                 &body,
@@ -400,6 +367,7 @@ impl Fragment {
                     .as_u64()
                     .ok_or("Invalid media placement")? as usize;
             }
+            document::import_objects(&mut body, &mut marks, &mut embeds)?;
         }
         Ok(Self {
             len: body.encode_utf16().count(),
@@ -445,8 +413,7 @@ impl Fragment {
     }
     pub fn write(self, row: &mut Value) {
         row["body"] = json!(self.body);
-        row["richVersion"] = json!(1);
-        row["richRuns"] = json!(self.marks);
+
         if !self.embeds.is_empty() || row.get("embeds").is_some() {
             row["embeds"] = Value::Array(
                 self.embeds
@@ -455,23 +422,37 @@ impl Fragment {
                     .collect(),
             );
         }
+        set_runs(row, self.marks);
     }
 }
-fn utf16_slice(text: &str, start_u16: usize, len_u16: usize) -> &str {
-    let Some(start) = haru_text::byte_at_utf16(text, start_u16) else {
-        return "";
-    };
-    let Some(end) = haru_text::byte_at_utf16(text, start_u16.saturating_add(len_u16)) else {
-        return &text[start..];
-    };
-    &text[start..end]
-}
-
 // Reopen crossing marks at their boundaries so Markdown stays balanced.
 pub fn export(row: &Value) -> Value {
     let Ok(runs) = runs(row) else {
         return row.clone();
     };
+    export_validated(row, &runs)
+}
+
+fn export_validated(row: &Value, runs: &[Run]) -> Value {
+    let body = row["body"].as_str().unwrap_or_default();
+    // Resolve both ends of every fence in one forward scan, even for crossing marks.
+    let mut boundaries = BTreeMap::new();
+    for run in runs.iter().filter(|r| r.kind == "fence") {
+        boundaries.insert(run.start, body.len());
+        boundaries.insert(run.start + run.length, body.len());
+    }
+    let mut chars = body.char_indices();
+    let mut offset = 0;
+    for (target, byte) in &mut boundaries {
+        for (index, c) in chars.by_ref() {
+            let start = offset;
+            offset += c.len_utf16();
+            if start == *target {
+                *byte = index;
+                break;
+            }
+        }
+    }
     let mut events = BTreeMap::<usize, Vec<(bool, usize)>>::new();
     for (i, r) in runs.iter().enumerate() {
         events.entry(r.start).or_default().push((true, i));
@@ -586,8 +567,7 @@ pub fn export(row: &Value) -> Value {
                 "html" if r.value == "escape" => return ("\\".into(), String::new()),
                 "quote" => return ("> ".into(), String::new()),
                 "fence" => {
-                    let body_str = row["body"].as_str().unwrap_or_default();
-                    let slice = utf16_slice(body_str, r.start, r.length);
+                    let slice = &body[boundaries[&r.start]..boundaries[&(r.start + r.length)]];
                     let mut max_ticks = 0usize;
                     let mut cur = 0usize;
                     for b in slice.bytes() {
@@ -738,7 +718,7 @@ pub fn export(row: &Value) -> Value {
             if let Some(source) = open.iter().find_map(|&i| {
                 let r = &runs[i];
                 (r.kind == "payload")
-                    .then(|| serde_json::from_str::<String>(&r.value).ok())
+                    .then(|| document::payload(&r.value))
                     .flatten()
             }) {
                 if let Some(i) = previous_block.filter(|i| open.contains(i)) {
@@ -792,11 +772,16 @@ pub fn export(row: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn projected(mut row: Value) -> Value {
+        let marks = row.as_object_mut().unwrap().remove("richRuns").unwrap();
+        set_runs(&mut row, serde_json::from_value(marks).unwrap());
+        row
+    }
     #[test]
     fn rich_roundtrip() {
         let source = "# Title\n- [ ] =={green}Ready 🌱==\n**Bold** [Docs](https://a.test) \u{fffc}";
         let mut row = input(source, &[source.encode_utf16().count() as u64 - 1]);
-        row["richVersion"] = json!(1);
+        row = projected(row);
         assert_eq!(row["body"], "Title\n☐ Ready 🌱\nBold Docs \u{fffc}");
         assert_eq!(
             row["offsets"][0],
@@ -806,18 +791,29 @@ mod tests {
         assert_eq!(export(&row)["body"], source);
     }
     #[test]
+    fn multiple_fences_after_non_bmp_characters() {
+        let row = projected(json!({
+            "body": "🌱\na```\n한글\nb````",
+            "richRuns": [
+                {"kind":"fence","start":3,"length":4,"value":"swift"},
+                {"kind":"fence","start":11,"length":5,"value":"rust"}
+            ]
+        }));
+        assert_eq!(export(&row)["body"], "🌱\n````swift\na```\n````\n한글\n`````rust\nb````\n`````");
+    }
+    #[test]
     fn inline_renderer_payloads_round_trip() {
         let chart = "flowchart LR\n  A[🌱] --> B{Ready?}\n  B -->|Yes| C[Ship]";
         let formula = r"\frac{x^2}{\sqrt{y}}";
-        let row = json!({
-            "richVersion": 1, "body": "\u{fffc}\n\n\u{fffc}",
+        let row = projected(json!({
+            "body": "\u{fffc}\n\n\u{fffc}",
             "richRuns": [
                 {"kind":"fence","start":0,"length":1,"value":"mermaid"},
                 {"kind":"payload","start":0,"length":1,"value":serde_json::to_string(chart).unwrap()},
                 {"kind":"math","start":3,"length":1,"value":"2"},
                 {"kind":"payload","start":3,"length":1,"value":serde_json::to_string(formula).unwrap()}
             ]
-        });
+        }));
         let exported = export(&row);
         let md = exported["body"].as_str().unwrap();
         assert_eq!(md, format!("```mermaid\n{chart}\n```\n\n$${formula}$$"));
@@ -829,15 +825,18 @@ mod tests {
                 && r["length"] == chart.encode_utf16().count()
         }));
 
-        let adjacent = json!({
-            "richVersion": 1, "body": "Before\u{fffc}\u{fffc}After",
+        let adjacent = projected(json!({
+            "body": "Before\u{fffc}\u{fffc}After",
             "richRuns": [
                 {"kind":"fence","start":6,"length":2,"value":"mermaid"},
                 {"kind":"payload","start":6,"length":2,"value":serde_json::to_string(chart).unwrap()}
             ]
-        });
+        }));
         let block = format!("```mermaid\n{chart}\n```");
-        assert_eq!(export(&adjacent)["body"], format!("Before\n{block}\n{block}\nAfter"));
+        assert_eq!(
+            export(&adjacent)["body"],
+            format!("Before\n{block}\n{block}\nAfter")
+        );
     }
 
     #[test]
@@ -845,7 +844,7 @@ mod tests {
         let source = "=={pink}**Bold**==\n> test\n> two\n~~~swift\n==raw==\n~~~";
         let mut row = input(source, &[]);
         assert_eq!(row["body"], "Bold\ntest\ntwo\n==raw==");
-        row["richVersion"] = json!(1);
+        row = projected(row);
         assert_eq!(runs(&row).unwrap().len(), 4);
         let exported = export(&row);
         assert_eq!(
@@ -856,8 +855,9 @@ mod tests {
     #[test]
     fn rich_extract_preserves_unicode_links_and_attachments() {
         let mut row = json!({"id":"source","body":"🌱 hello\n\u{fffc}","revision":1,"title":"A","trashed":false,
-            "richVersion":1,"richRuns":[{"kind":"bold","value":"1","start":3,"length":5}],
+            "richRuns":[{"kind":"bold","value":"1","start":3,"length":5}],
             "embeds":[{"offset":9,"id":"asset"}]});
+        row = projected(row);
         let request = json!({"revision":1,"location":3,"length":5,"now":2,"destination":"target"});
         let [note, original] = crate::notes::extract(row.clone(), &request).unwrap();
         assert_eq!(export(&note)["body"], "**hello**");
@@ -865,7 +865,7 @@ mod tests {
         assert!(crate::graph::references(&original)
             .iter()
             .any(|r| r.id == "target"));
-        row["richRuns"] = json!([]);
+        row["richBlocks"][0]["marks"] = json!([]);
         let doc = Fragment::from_row(&row).unwrap();
         let mut appended = Fragment::default();
         appended.push("🌱", Some(("italic", "1")));
@@ -877,26 +877,31 @@ mod tests {
 
     #[test]
     fn rich_reject_invalid() {
-        let mut row = json!({"body":"🌱","richVersion":1,"richRuns":[{"kind":"bold","start":0,"length":1,"value":"1"}]});
+        let mut row =
+            json!({"body":"🌱","richRuns":[{"kind":"bold","start":0,"length":1,"value":"1"}]});
+        row = projected(row);
         assert!(runs(&row).is_err());
-        row["richRuns"][0]["length"] = json!(2);
+        row["richBlocks"][0]["marks"][0]["length"] = json!(2);
         assert!(runs(&row).is_ok());
-        row["richVersion"] = json!(2);
+        row["richVersion"] = json!(1);
         assert!(runs(&row).is_err());
     }
 
     #[test]
     fn collapsed_table_payload_exports_clean_gfm() {
         let gfm = "| Task | Condition | Actionable? |\n| :--- | :--- | :---: |\n| Implement | No blockers | **Yes** |\n| 한글 | 파이프 \\| 확인 | No |";
-        let payload = serde_json::to_string(gfm).unwrap();
-        let row = json!({
+        let cell = |s: &str| json!({"text":s,"runs":[]});
+        let payload = json!({"alignments":["l","l","c"],
+            "header":{"cells":[cell("Task"),cell("Condition"),cell("Actionable?")]},
+            "rows":[{"cells":[cell("Implement"),cell("No blockers"),{"text":"Yes","runs":[{"kind":"bold","start":0,"length":3,"value":"1"}]}]},
+                {"cells":[cell("한글"),cell("파이프 | 확인"),cell("No")]}]}).to_string();
+        let row = projected(json!({
             "body": "Intro\n\u{fffc}\nAfter",
-            "richVersion": 1,
             "richRuns": [
                 {"kind": "tableHeader", "start": 6, "length": 1, "value": "llc"},
                 {"kind": "payload", "start": 6, "length": 1, "value": payload}
             ]
-        });
+        }));
         assert!(runs(&row).is_ok());
         let exported = export(&row);
         assert_eq!(exported["body"], format!("Intro\n{gfm}\n\nAfter"));
@@ -919,13 +924,12 @@ mod tests {
     #[test]
     fn fence_containing_triple_backticks_uses_longer_fence() {
         let code = "```swift\nlet a = 1\n```";
-        let row = json!({
+        let row = projected(json!({
             "body": code,
-            "richVersion": 1,
             "richRuns": [
                 {"kind": "fence", "start": 0, "length": code.encode_utf16().count(), "value": "markdown"}
             ]
-        });
+        }));
         let exported = export(&row);
         assert_eq!(exported["body"], format!("````markdown\n{code}\n````"));
     }
@@ -934,7 +938,7 @@ mod tests {
       #[test]
       fn rich_valid_offsets(text in "[a-z🌱한*~+ =#_\\n]{0,100}") {
         let mut row=input(&text,&[]);
-        row["richVersion"]=json!(1);
+        row = projected(row);
         runs(&row).unwrap();
         export(&row);
       }

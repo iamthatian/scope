@@ -469,7 +469,6 @@ struct HaruPeriodNavigator: View {
       HaruSegmentedTabs(
         items: HaruReviewPeriod.allCases.map { .init($0, title: $0.rawValue) },
         selection: $period,
-        tint: tint,
         expand: true
       )
       HStack(spacing: 6) {

@@ -91,18 +91,25 @@ import Observation
     func observeDrag() {
       dragSubscription = DragSessionCoordinator.shared.$stateRevision.sink { [weak self] _ in
         guard let self else { return }
+        let drag = DragSessionCoordinator.shared
         // While native settlement is animating into the frozen slot, keep the
         // table geometry frozen until `concludeDragOperation` / `endDrag`.
-        if DragSessionCoordinator.shared.phase == .settling, self.frozenSlot != nil {
+        if drag.phase == .settling, self.frozenSlot != nil {
           return
         }
-        if DragSessionCoordinator.shared.phase == .idle {
+        let hadSlot = self.activeSlot != nil
+        let wasSettling = self.frozenSlot != nil
+        if drag.phase == .idle {
           self.frozenDestination = nil
           self.frozenSlot = nil
           self.frozenScreenRect = nil
         }
-        let animated = DragSessionCoordinator.shared.phase != .idle
-        self.syncDragPresentation(animated: animated)
+        // Only skip row animation on a committed in-slot handoff (where the
+        // real cell replaces `.insertionSlot` 1:1). Cancelled drags—especially
+        // after leaving the list—animate smoothly back into place.
+        let isCommittedInSlotHandoff = drag.phase == .idle
+          && drag.lastDragCommitted && (hadSlot || wasSettling)
+        self.syncDragPresentation(animated: !isCommittedInSlotHandoff)
       }
     }
 
@@ -201,7 +208,6 @@ import Observation
     private var frozenScreenRect: NSRect?
     private var settledResult: Bool?
     private var scheduled = false
-    private var resetHeights = false
     private var visit: Int?
     private var revision: Int?
     private var selected: UUID?
@@ -213,8 +219,13 @@ import Observation
       scrolling = note.name == NSScrollView.willStartLiveScrollNotification
     }
 
+    private enum RevealMode {
+      case visible
+      case center
+    }
     private var restore: CGFloat?
     private var reveal: UUID?
+    private var revealMode: RevealMode = .center
     init(_ parent: TaskTableSurface) { self.parent = parent }
 
     func update(_ value: TaskTableSurface, style: BoardStyle) {
@@ -249,10 +260,13 @@ import Observation
         reveal = nil
       } else if editing != w.editingRowID, let target = w.editingRowID {
         reveal = target
+        revealMode = .visible
       } else if highlighted != w.highlighted, w.editingRowID == nil, let target = w.highlighted {
         reveal = target
+        revealMode = .center
       } else if selected != w.selected && w.restoredOffset == nil {
         reveal = w.selected
+        revealMode = .center
       }
       visit = w.visitNumber
       revision = w.viewportRevision
@@ -463,10 +477,10 @@ import Observation
         context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         table.beginUpdates()
         if !removed.isEmpty {
-          table.removeRows(at: removed, withAnimation: duration > 0 ? [.effectFade] : [])
+          table.removeRows(at: removed, withAnimation: duration > 0 ? [.slideUp, .effectFade] : [])
         }
         if !inserted.isEmpty {
-          table.insertRows(at: inserted, withAnimation: duration > 0 ? [.effectFade] : [])
+          table.insertRows(at: inserted, withAnimation: duration > 0 ? [.slideDown, .effectFade] : [])
         }
         table.endUpdates()
       }
@@ -655,8 +669,6 @@ import Observation
           guard let self else { return }
           self.editing = id
           self.highlighted = id
-          self.reveal = id
-          self.scheduleLayout()
         }
         cell.subtreeDragProvider = { [weak self] sourceCell, roots in
           self?.makeSubtreeDragBundle(from: sourceCell, roots: roots)
@@ -771,10 +783,11 @@ import Observation
     }
 
     private func invalidateSizes() {
+      // Unmeasured rows still use the same fixed fallback after a resize.
+      // Preserve pending reports across consecutive resizes in one run loop.
+      pendingHeightItems.formUnion(baseHeights.keys)
       baseHeights.removeAll(keepingCapacity: true)
-      pendingHeightItems.removeAll(keepingCapacity: true)
       layoutVersion += 1
-      resetHeights = true
       scheduleLayout()
     }
 
@@ -792,19 +805,12 @@ import Observation
       let visible = table.visibleRect
       let anchor = table.rows(in: visible).location
       var y: CGFloat?
-      if resetHeights || !pendingHeightItems.isEmpty {
+      if !pendingHeightItems.isEmpty {
         let top = items.indices.contains(anchor) ? table.rect(ofRow: anchor).minY : nil
-        let changed: IndexSet
-        if resetHeights {
-          changed = IndexSet(integersIn: items.indices)
-        } else {
-          var set = IndexSet()
-          for (row, item) in items.enumerated() where pendingHeightItems.contains(item) {
-            set.insert(row)
-          }
-          changed = set
+        var changed = IndexSet()
+        for (row, item) in items.enumerated() where pendingHeightItems.contains(item) {
+          changed.insert(row)
         }
-        resetHeights = false
         pendingHeightItems.removeAll(keepingCapacity: true)
         if !changed.isEmpty {
           NSAnimationContext.runAnimationGroup { context in
@@ -820,7 +826,19 @@ import Observation
         if case .task(_, reveal) = $0 { return true }
         return false
       }) {
-        y = table.rect(ofRow: row).midY - visible.height / 2
+        let rowRect = table.rect(ofRow: row)
+        switch revealMode {
+        case .center:
+          y = rowRect.midY - visible.height / 2
+        case .visible:
+          let minY = y ?? visible.minY
+          let maxY = minY + visible.height
+          if rowRect.minY < minY {
+            y = rowRect.minY
+          } else if rowRect.maxY > maxY {
+            y = rowRect.maxY - visible.height
+          }
+        }
       }
       restore = nil
       reveal = nil
@@ -1476,6 +1494,9 @@ final class TaskListTable: NSView, NSTextFieldDelegate {
     add.addSubview(plus)
     field.isBordered = false
     field.drawsBackground = false
+    // The containing add row draws the focus treatment while the text field
+    // remains the first responder. Avoid AppKit's separate editor ring.
+    field.focusRingType = .none
     field.font = .systemFont(ofSize: 14)
     field.placeholderString = "Add task"
     field.delegate = self
@@ -1496,9 +1517,11 @@ final class TaskListTable: NSView, NSTextFieldDelegate {
   func controlTextDidBeginEditing(_ note: Notification) { focus(true) }
   func controlTextDidEndEditing(_ note: Notification) { focus(false) }
   private func focus(_ value: Bool) {
-    add.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(value ? 0.015 : 0.04).cgColor
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      add.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(value ? 0.015 : 0.04).cgColor
+      add.layer?.borderColor = boardColor(Kind.tasks.tint).cgColor
+    }
     add.layer?.borderWidth = value ? 1 : 0
-    add.layer?.borderColor = boardColor(Kind.tasks.tint).cgColor
   }
   func deactivate() {
     source?.active = false
@@ -1877,6 +1900,16 @@ private final class ListAccessory: NSView {
       .foregroundColor: NSColor.tertiaryLabelColor,
     ]))
 
+    if let day = group.day, w.scope == .upcoming {
+      let work = TaskWorkload(group.rows, day: day)
+      var parts = [String]()
+      if work.estimated > 0 { parts.append(formatTaskDuration(work.estimated)) }
+      if work.ongoing > 0 { parts.append(formatTaskDuration(work.ongoing) + " ongoing") }
+      if !parts.isEmpty {
+        text.append(NSAttributedString(string: " · " + parts.joined(separator: " · "), attributes: [
+          .font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: NSColor.secondaryLabelColor]))
+      }
+    }
     let toggle = ensureDisclosureHeader(frame: CGRect(x: 22, y: y, width: max(1, width - 74), height: 26))
     toggle.configure(
       key: "section:\(group.id)",

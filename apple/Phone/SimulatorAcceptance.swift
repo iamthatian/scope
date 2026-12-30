@@ -207,7 +207,7 @@
         try store.saveCalendar(test, commit: true)
         defer { try? store.removeCalendar(test, commit: true) }
         try calendar.connectAuthorized()
-        row.date = Date(timeIntervalSinceReferenceDate: 900_000_000)
+        row.taskDate = TaskDate(Date(timeIntervalSinceReferenceDate: 900_000_000), timed: true)
         w.save(row)
         row = w.item(row.id)!
         let block = AppleCalendar.Draft(
@@ -250,8 +250,8 @@
         }
         let restored = AppModel().item(row.id)
         try require(
-          restored?.title == "From Calendar" && restored?.date == row.date
-            && restored?.duration == 45, "Event import and deadline")
+          restored?.title == "From Calendar" && restored?.scheduledStart == block.start
+            && restored?.taskDate?.reservedMinutes == 45, "Event import and time range")
         w.reverseChange()
         try require(w.item(row.id)?.title == "Conflict", "Undo event change")
         calendar.unlink(conflict)
@@ -269,8 +269,8 @@ extension Acceptance {
   static func scheduleSnapshots() async throws {
     let w = TaskList()
     let day = Calendar.current.startOfDay(for: .now)
-    let proof = Todo(title: "Review print proofs", planned: day, duration: 4320, revision: 1)
-    let due = Todo(title: "Send to printer", date: Calendar.current.date(byAdding: .day, value: 2, to: day), revision: 1)
+    let proof = Todo(title: "Review print proofs", taskDate: TaskDate(day, end: day.addingTimeInterval(4320 * 60), timed: true), revision: 1)
+    let due = Todo(title: "Send to printer", taskDate: TaskDate(Calendar.current.date(byAdding: .day, value: 2, to: day)!), revision: 1)
     let host = UIHostingController(rootView: AnyView(EmptyView()))
     guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.keyWindow
     else { throw Failure(message: "Missing test window") }
@@ -293,12 +293,102 @@ extension Acceptance {
     try await render(TaskSchedule(w: w, open: { _ in }), "empty", 360, false)
     _ = try TaskAccess.create([proof, due, Todo(title: "Choose paper", revision: 1)])
     w.reload()
+    func descendants(_ view: UIView) -> [UIView] {
+      [view] + view.subviews.flatMap(descendants)
+    }
+    var sample = proof
+    let file = AttachmentRecord(id: "sample", key: "fixture", name: "Proof.pdf", kind: .pdf)
+    sample.attachments = [file.id: file]
+    var inserted: String?
+    try await render(AttachmentShelf(library: w, row: sample, defaultExpanded: true, onEmbed: { inserted = $0.id }),
+      "shelf", 360, false)
+    let actions = descendants(host.view).compactMap { $0 as? NativeChoice.Button }
+    actions.first { $0.accessibilityLabel == "Insert inline" }?.sendActions(for: .touchUpInside)
+    try require(inserted == file.id && actions.contains { $0.menu?.children.isEmpty == false },
+      "Attachment actions or inline insertion missing")
+
+    let habit = CollectionRecord(habit: HabitDefinition(goals: [HabitGoal(from: "2020-01-01")]),
+      kind: .habit, name: "Review", revision: 1)
+    try await render(HabitDetail(w: w, record: habit), "history", 360, false)
+    let history = descendants(host.view).compactMap { $0 as? CalendarButtons.Grid }.first
+    let buttonsInGrid = history?.subviews.compactMap { $0 as? UIButton } ?? []
+    try require(buttonsInGrid.count == 35 && buttonsInGrid.filter(\.isEnabled).count >= 22, "Four-week history")
+    try require(buttonsInGrid.last?.bounds.height == 46, "History day sizing")
+
+    var picked: Date?
+    let grid = HaruCalendarGrid(calendar: .current, visibleMonth: day, referenceDate: day,
+      selectedDate: day, selectedRange: nil, focusedDate: nil, hoveredDate: nil, allowedDates: day...day,
+      fixedWeeks: true, dayDecoration: { _ in .workload(3) }, onHoverDate: { _ in }, onSelect: { picked = $0 })
+    try await render(grid, "dates", 360, false)
+    let dayButtons = descendants(host.view).compactMap { $0 as? CalendarButtons.Grid }.first?.subviews
+      .compactMap { $0 as? UIButton } ?? []
+    try require(dayButtons.count == 49 && dayButtons.filter { $0.isEnabled }.count == 1, "Date grid constraints")
+    dayButtons.first(where: { $0.isEnabled })?.sendActions(for: .touchUpInside)
+    try require(picked == day, "Native day button did not select the expected date")
+
+    try await render(TaskConnectionPicker(w: w, rows: [proof], tool: .related, close: {}),
+      "connections", 360, false)
+    let search = descendants(host.view).compactMap { $0 as? UISearchTextField }.first
+    if let search {
+      try require(search.bounds.height <= max(44, search.intrinsicContentSize.height),
+        "Connection search expanded into the results area")
+    }
+    search?.text = "printer"
+    search?.sendActions(for: .editingChanged)
+    try await Task.sleep(for: .milliseconds(250))
+    let results = descendants(host.view).compactMap { $0 as? UITableView }.first
+    try require(search != nil && results?.numberOfRows(inSection: 0) == 1, "Task connection filtering")
+    search?.resignFirstResponder()
+
+    let graph = GraphSnapshot(nodes: [("a", "Choose paper"), ("b", "Print proofs")].map {
+      .init(key: $0.0, id: $0.0, title: $0.1, state: $0.0 == "a" ? "completed" : "ready",
+        domain: .tasks, revision: 1, x: 0, y: 0)
+    }, edges: [.init(source: "a", target: "b", kind: "blocks", context: nil, blocking: false, points: [])],
+      conflicts: [], width: 520, height: 360, cardWidth: 160, cardHeight: 44, ready: ["b"],
+      order: ["a", "b"], criticalPath: [], criticalMinutes: nil, truncated: false)
+    let scene = GraphInteraction()
+    scene.geometry = GraphGeometry(GraphLayout(graph, focus: "b", aspect: 1.6, isolated: false,
+      hideCompleted: false, previous: [:], pins: [:]))
+    scene.size = CGSize(width: 640, height: 480)
+    scene.fit()
+    try await render(GraphCanvas(scene: scene, tint: .blue, minimap: true, action: { _ in }), "graph", 640, false)
+    try require(descendants(host.view).contains { $0 is GraphTouch.Surface }, "Missing graph input")
+    try require(descendants(host.view).contains { $0 is GraphMapInput.Surface }, "Missing graph overview")
+    let appointment = AppleCalendar.Appointment(id: "proof", title: proof.title, calendar: "Print",
+      identifier: "proof", start: day, end: day.addingTimeInterval(3600), allDay: false,
+      task: proof.id, calendarColor: nil)
+    var opened = false
+    try await render(NativeAgendaEvent(event: appointment, accent: .blue, open: { opened = true })
+      .padding(), "agenda", 360, false)
+    let agenda = descendants(host.view).compactMap { $0 as? NativeAgendaEvent.Row }.first
+    agenda?.sendActions(for: .touchUpInside)
+    try require(opened, "Linked event did not open")
+    let hourly = ZStack(alignment: .topLeading) {
+      ScheduleDrawing.hours(8..<16, pitch: 52).frame(height: 416)
+      ScheduleDrawing.event(proof.title, detail: "09:00 · 60m", tint: .blue)
+        .frame(height: 52).padding(.leading, 42).offset(y: 52)
+      ScheduleDrawing.event(due.title, detail: "10:30", tint: .orange, preview: true)
+        .frame(height: 26).padding(.leading, 42).offset(y: 130)
+    }
+    try await render(hourly, "hourly", 360, false)
+    try require(descendants(host.view).filter { $0 is ScheduleDrawing.Layer && $0.bounds.width > 0 }.count == 3,
+      "Missing hourly grid, event or preview")
+    try await render(TaskPropertiesInspector(w: w, row: proof).environment(w.feedback), "properties", 360, false)
+    let buttons = descendants(host.view).compactMap { $0 as? NativeChoice.Button }
+    try require(buttons.contains { $0.showsMenuAsPrimaryAction && $0.menu != nil }, "Missing inspector menu")
     for dark in [false, true] {
       try await render(ScheduleArrangement(w: w), "arrangement", 360, dark)
       for zoom in ScheduleZoom.allCases {
         w.timelineScale = Double(zoom.rawValue)
         for width: CGFloat in [360, 960] {
           try await render(TaskSchedule(w: w, open: { _ in }), zoom.title, width, dark)
+          try require(descendants(host.view).contains { $0 is ScheduleMarkView && $0.bounds.width > 0 },
+            "Missing native timeline mark")
+          try require(descendants(host.view).contains { ($0 as? ScheduleTracking.Surface)?.model?.open != nil },
+            "Missing mark interaction surface")
+          try require(descendants(host.view).contains { view in
+            view is UIScrollView && view.gestureRecognizers?.contains { $0 is UIPinchGestureRecognizer && $0.isEnabled } == true
+          }, "Missing native Timeline pinch")
         }
       }
     }

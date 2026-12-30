@@ -4,6 +4,12 @@ import ImageIO
 import PDFKit
 import SwiftUI
 
+#if HARU_BENCH
+@MainActor enum MediaLoadProbe {
+  static var prepared: ((String) -> Void)?
+}
+#endif
+
 #if os(macOS)
   import AppKit
 #else
@@ -13,6 +19,7 @@ import SwiftUI
 #if os(macOS)
   private final class HaruImagePointerView: NSView {
     var onSelect: (() -> Void)?
+    var opensBoard = false
     var onPreview: (() -> Void)?
     var onMove: ((CGPoint, Bool) -> Void)?
     weak var mediaHost: NSView?
@@ -40,7 +47,7 @@ import SwiftUI
       // Immediate selection on mouse-down without waiting for mouse-up,
       // double-click timeout, or thumbnail decoding.
       onSelect?()
-      if event.clickCount >= 2 {
+      if !opensBoard && event.clickCount >= 2 {
         handledDoubleClick = true
         onPreview?()
       }
@@ -60,7 +67,7 @@ import SwiftUI
     override func mouseUp(with event: NSEvent) {
       if dragging {
         onMove?(hostPoint(for: event), true)
-      }
+      } else if opensBoard && bounds.contains(convert(event.locationInWindow, from: nil)) { onPreview?() }
       downPointInWindow = nil
       dragging = false
       handledDoubleClick = false
@@ -87,12 +94,43 @@ import SwiftUI
     }
 
     private func configure(_ view: HaruImagePointerView) {
+      // Animate from the attachment in full-window viewer coordinates.
+      attachment.previewOrigin = { [weak view] in
+        guard let view, let window = view.window else { return nil }
+        let rect = view.convert(view.bounds, to: nil)
+        guard let root = window.contentView else { return nil }
+        let content = root.convert(root.bounds, to: nil)
+        guard content.intersects(rect) else { return nil }
+        return CGRect(x: rect.minX - content.minX, y: content.maxY - rect.maxY,
+                      width: rect.width, height: rect.height)
+      }
       view.mediaHost = attachment.mediaHost
       view.onSelect = { attachment.onSelect?() }
+      #if TASKS
+      view.opensBoard = attachment.title.hasSuffix(".haru.png")
+      #endif
       view.onPreview = { attachment.onPreview?() }
       view.onMove = { point, finished in
         attachment.onMove?(image, point, finished)
       }
+    }
+  }
+
+  // TextKit replaces the provider when an edit shifts its character offset.
+  // Give each provider a distinct shell so late removal of the old provider
+  // cannot detach the live player. Retain the content across one layout turn.
+  private final class AttachmentShell: NSView {
+    override func viewWillMove(toSuperview newSuperview: NSView?) {
+      if newSuperview == nil, let content = subviews.first {
+        DispatchQueue.main.async { withExtendedLifetime(content) {} }
+      }
+      super.viewWillMove(toSuperview: newSuperview)
+    }
+
+    func install(_ content: NSView) {
+      frame.size = content.frame.size
+      content.autoresizingMask = [.width, .height]
+      addSubview(content)
     }
   }
 
@@ -154,20 +192,54 @@ final class HaruAttachmentViewProvider: NSTextAttachmentViewProvider {
       super.loadView()
       return
     }
-    let card = InlineAttachmentCard(attachment: embed)
+    let media = embed.kindRaw == "image" || embed.kindRaw == "video"
+    #if os(macOS)
+    let reusable = media || embed.kindRaw == "bookmark" || embed.kindRaw == "pdf"
+    if reusable, let content = embed.attachmentContent {
+      let shell = AttachmentShell()
+      shell.install(content)
+      view = shell
+      HaruEditorTrace.count("attachment.reused")
+      return
+    }
+    #endif
+    let container = media ? MediaPreviewContainer(frame: .zero) : nil
+    container?.fraction = { [weak embed] in embed?.displayFraction ?? 1 }
+    let card = InlineAttachmentCard(attachment: embed, container: container)
     #if os(macOS)
       let hosting = HaruAttachmentHostView(rootView: card.focusEffectDisabled())
       hosting.identifier = NSUserInterfaceItemIdentifier("HaruAttachmentHost")
-      hosting.autoresizingMask = [.width, .height]
+      if media || embed.kindRaw == "bookmark" || embed.kindRaw == "pdf" { hosting.sizingOptions = [] }
       embed.mediaHost = hosting
-      view = hosting
+      let content: NSView = hosting
     #else
       let controller = UIHostingController(rootView: card)
       controller.view.backgroundColor = .clear
-      controller.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
       host = controller
-      view = controller.view
+      let content: UIView = controller.view
     #endif
+    #if os(macOS)
+    if reusable {
+      container?.addSubview(content)
+      let root = container ?? content
+      let shell = AttachmentShell()
+      shell.install(root)
+      embed.attachmentContent = root
+      view = shell
+      return
+    }
+    #endif
+    if let container {
+      container.addSubview(content)
+      view = container
+    } else {
+      #if os(macOS)
+      content.autoresizingMask = [.width, .height]
+      #else
+      content.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      #endif
+      view = content
+    }
   }
 
   override func attachmentBounds(
@@ -185,14 +257,17 @@ final class HaruAttachmentViewProvider: NSTextAttachmentViewProvider {
     let available = max(1, proposedLineFragment.width - 4)
     switch embed.kindRaw {
     case "image", "video":
-      let width = embed.mediaWidth(available)
+      let layout = MediaPreviewLayout(lineWidth: available, fraction: embed.displayFraction)
       let ratio = embed.kindRaw == "video" ? 16.0 / 9 : max(0.1, embed.aspectRatio ?? 1.5)
-      return CGRect(x: 0, y: 0, width: available, height: ceil(width / ratio) + 6)
+      return CGRect(x: 0, y: 0, width: available, height: layout.height(aspect: ratio))
     case "audio":
       let width = min(available, 380)
       let height: CGFloat = (embed.transcript?.isEmpty == false) ? 114 : 82
       return CGRect(x: 0, y: 0, width: width, height: height)
+    case "bookmark":
+      return CGRect(x: 0, y: 0, width: available, height: embed.expanded ? 440 : 92)
     case "pdf":
+      if embed.expanded { return CGRect(x: 0, y: 0, width: available, height: 480) }
       return CGRect(x: 0, y: 0, width: min(available, 380), height: 78)
     case "entity":
       let font = (attributes[.font] as? EditorFont) ?? EditorFont.systemFont(ofSize: 16)
@@ -413,7 +488,7 @@ final class HaruMediaPresentationCache {
 
 extension HaruEmbedAttachment {
   func mediaWidth(_ available: CGFloat) -> CGFloat {
-    min(available, max(136, available * displayFraction))
+    MediaPreviewLayout.width(available: available, fraction: displayFraction)
   }
 
   var imageCacheKey: MediaCacheKey {
@@ -428,18 +503,21 @@ extension HaruEmbedAttachment {
 struct InlineAttachmentCard: View {
   let attachment: HaruEmbedAttachment
   @State private var resizeStart: CGFloat?
-  @State private var liveWidth: CGFloat?
+  // The provider owns the container, which in turn retains this hosted card.
+  private let container: @MainActor () -> MediaPreviewContainer?
   @State private var image: CGImage?
+  @State private var readingPDF: Bool
   @State private var pdfThumb: CGImage?
   @State private var pdfPages: Int?
   @State private var unavailable = false
   @State private var loadedBytes: Data?
   @State private var selected = false
   @State private var hovering = false
-  @State private var copiedToast = false
   @StateObject private var audio = InlineAudioPlayer()
 
-  init(attachment: HaruEmbedAttachment) {
+  init(attachment: HaruEmbedAttachment, container: MediaPreviewContainer? = nil) {
+    _readingPDF = State(initialValue: attachment.expanded)
+    self.container = { [weak container] in container }
     self.attachment = attachment
     if attachment.kindRaw == "image" {
       _image = State(initialValue: HaruMediaPresentationCache.shared.cachedImage(for: attachment.imageCacheKey))
@@ -462,10 +540,38 @@ struct InlineAttachmentCard: View {
           switch attachment.kindRaw {
           case "image":
             scalableMedia { imageCard }
+          case "bookmark":
+            BookmarkCard(attachment: attachment)
           case "pdf":
+            #if os(macOS)
+            VStack(spacing: 4) {
+              HStack {
+                pdfCard
+                if attachment.onReflow != nil {
+                  Button(readingPDF ? "Close" : "Read") {
+                    readingPDF.toggle()
+                    attachment.expanded = readingPDF
+                    attachment.onReflow?()
+                  }
+                  #if HARU_BENCH
+                  .background(EmbedButtonMarker(name: readingPDF ? "Close" : "Read"))
+                  #endif
+                }
+              }
+              if readingPDF {
+                if let loadedBytes { InlinePDFReader(data: loadedBytes) }
+                else { ProgressView().frame(maxHeight: .infinity) }
+              }
+            }.task(id: readingPDF) {
+              guard readingPDF else { loadedBytes = nil; return }
+              let data = await fetchBytes()
+              if !Task.isCancelled { loadedBytes = data; unavailable = data == nil }
+            }
+            #else
             pdfCard
+            #endif
           case "video":
-            scalableMedia { InlineVideo(attachment: attachment) }
+            scalableMedia { InlineVideo(attachment: attachment).id(attachment.mediaKey) }
           case "audio":
             audioCard
           default:
@@ -487,9 +593,16 @@ struct InlineAttachmentCard: View {
       }
       .haruContextMenu {
         if attachment.kindRaw == "image" {
-          HaruButton("Copy image", systemImage: "doc.on.doc") { copyAsset() }
+          HaruButton("Copy image", systemImage: "doc.on.doc") { attachment.onCopy?() }
           if attachment.onCrop != nil {
             HaruButton("Crop image…", systemImage: "crop") { attachment.onCrop?() }
+          }
+        }
+        if let link = attachment.bookmark, let restore = attachment.restoreLink {
+          HaruButton("Show as link", systemImage: "link") { restore(link.url, link.title) }
+          HaruButton("Show full URL", systemImage: "globe") { restore(link.url, link.url.absoluteString) }
+          if let title = link.metadata?.title, !title.isEmpty {
+            HaruButton("Use page title", systemImage: "textformat") { restore(link.url, title) }
           }
         }
         if attachment.kindRaw == "sealed" {
@@ -506,36 +619,6 @@ struct InlineAttachmentCard: View {
       .task(id: attachment.mediaKey) {
         if attachment.kindRaw != "video" { await loadMedia() }
       }
-    }
-  }
-
-  private func copyAsset() {
-    if let onCopy = attachment.onCopy {
-      onCopy()
-      showCopiedToast()
-      return
-    }
-    guard let bytes = loadedBytes else { return }
-    #if os(macOS)
-      if let img = NSImage(data: bytes) {
-        let board = NSPasteboard.general
-        board.clearContents()
-        board.writeObjects([img])
-        showCopiedToast()
-      }
-    #else
-      if let img = UIImage(data: bytes) {
-        UIPasteboard.general.image = img
-        showCopiedToast()
-      }
-    #endif
-  }
-
-  private func showCopiedToast() {
-    withAnimation(.easeInOut(duration: 0.15)) { copiedToast = true }
-    Task { @MainActor in
-      try? await Task.sleep(for: .milliseconds(1300))
-      withAnimation(.easeInOut(duration: 0.2)) { copiedToast = false }
     }
   }
 
@@ -561,34 +644,32 @@ struct InlineAttachmentCard: View {
   }
 
   private func scalableMedia<Content: View>(@ViewBuilder content: @escaping () -> Content) -> some View {
-    GeometryReader { geometry in
-      let available = max(1, geometry.size.width)
-      let width = min(available, liveWidth ?? attachment.mediaWidth(available))
-      content()
-        .frame(width: width, height: max(1, geometry.size.height - 6))
-        .clipShape(.rect(cornerRadius: 10))
-        .overlay {
-          RoundedRectangle(cornerRadius: 10)
-            .strokeBorder(selected || resizeStart != nil ? Color.accentColor : .clear, lineWidth: 2)
-            .allowsHitTesting(false)
+    content()
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .clipShape(.rect(cornerRadius: 10))
+      .padding(6)
+      .overlay {
+        RoundedRectangle(cornerRadius: 14)
+          .strokeBorder(selected || resizeStart != nil ? Color.accentColor : .clear, lineWidth: 2)
+          .allowsHitTesting(false)
+      }
+      .overlay {
+        if attachment.onResize != nil && container() != nil && (hovering || selected || resizeStart != nil) {
+          HStack(spacing: 0) {
+            resizeHandle(-1)
+            Spacer(minLength: 0)
+            resizeHandle(1)
+          }.padding(.horizontal, -9)
         }
-        .overlay {
-          if attachment.onResize != nil && (hovering || selected || resizeStart != nil) {
-            HStack(spacing: 0) {
-              resizeHandle(-1, available: available)
-              Spacer()
-              resizeHandle(1, available: available)
-            }
-          }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }.coordinateSpace(name: "mediaHost")
+      }
+      .padding(.horizontal, container() == nil ? 6 : 0)
+      .padding(.vertical, container() == nil ? 4 : 0)
   }
 
-  private func resizeHandle(_ side: CGFloat, available: CGFloat) -> some View {
-    Capsule().fill(.black.opacity(0.55))
+  private func resizeHandle(_ side: CGFloat) -> some View {
+    Capsule().fill(Color.accentColor)
       .overlay(Capsule().stroke(.white.opacity(0.8), lineWidth: 1))
-      .frame(width: 5, height: 36)
+      .frame(width: 7, height: 38)
       .frame(width: 20, height: 52)
       .contentShape(Rectangle())
       #if os(macOS)
@@ -598,38 +679,46 @@ struct InlineAttachmentCard: View {
       #endif
       .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
         .onChanged { value in
+          guard let viewport = container() else { return }
+          let available = viewport.metrics.available
           if resizeStart == nil {
-            resizeStart = attachment.mediaWidth(available)
+            resizeStart = viewport.metrics.width
             attachment.resizing = true
             attachment.onSelect?()
           }
           let width = min(available, max(136, (resizeStart ?? available) + side * 2 * value.translation.width))
-          guard width != liveWidth else { return }
-          liveWidth = width
+          guard width != viewport.metrics.width else { return }
           attachment.displayFraction = width / available
+          viewport.placeCard()
           attachment.onReflow?()
         }
         .onEnded { _ in
           attachment.onResize?(attachment.displayFraction)
           attachment.resizing = false
           resizeStart = nil
-          liveWidth = nil
         })
       .accessibilityLabel("Resize media")
       .accessibilityAdjustableAction { direction in
         attachment.displayFraction = min(1, max(0.1, attachment.displayFraction + (direction == .increment ? 0.1 : -0.1)))
+        container()?.placeCard()
         attachment.onResize?(attachment.displayFraction)
         attachment.onReflow?()
       }
+  }
+
+  private var isBoard: Bool {
+    #if TASKS && os(macOS)
+    attachment.title.hasSuffix(".haru.png")
+    #else
+    false
+    #endif
   }
 
   private var imageCard: some View {
     ZStack(alignment: .topTrailing) {
       Group {
         if let image {
-          Image(decorative: image, scale: 1)
-            .resizable()
-            .scaledToFit()
+          MediaPreviewImage(image: image)
 
             .accessibilityLabel(attachment.title)
             .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -641,19 +730,21 @@ struct InlineAttachmentCard: View {
         }
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+      .overlay { if isBoard { RoundedRectangle(cornerRadius: 10).stroke(.quaternary).allowsHitTesting(false) } }
       .contentShape(Rectangle())
       #if os(macOS)
       .overlay {
         NativeImagePointerOverlay(attachment: attachment, image: image)
       }
       #else
+      .background(ImageOriginProbe(attachment: attachment))
       .onTapGesture(count: 2) { attachment.onPreview?() }
       .onTapGesture(count: 1) { attachment.onSelect?() }
       #endif
 
-      if hovering || selected {
+      if !isBoard && (hovering || selected) {
         HStack(spacing: 2) {
-          overlayButton("doc.on.doc", help: "Copy image") { copyAsset() }
+          overlayButton("doc.on.doc", help: "Copy image") { attachment.onCopy?() }
           if attachment.onCrop != nil {
             overlayButton("crop", help: "Crop image") { attachment.onCrop?() }
           }
@@ -672,24 +763,6 @@ struct InlineAttachmentCard: View {
         .transition(.opacity.animation(.easeInOut(duration: 0.12)))
       }
 
-      if copiedToast {
-        HStack(spacing: 5) {
-          Image(systemName: "checkmark.circle.fill")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(HaruColors.onDarkSurfaceSecondary)
-          Text("Copied")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(HaruColors.onDarkSurface)
-        }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(HaruColors.blackOverlay(opacity: 0.78), in: Capsule())
-        .overlay(Capsule().stroke(HaruColors.onDarkSurfaceBorder, lineWidth: 0.5))
-        .shadow(color: HaruColors.blackOverlay(opacity: 0.25), radius: 6, y: 2)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .padding(.bottom, 14)
-        .allowsHitTesting(false)
-        .transition(.opacity.combined(with: .scale(scale: 0.94)))
-      }
     }
   }
 
@@ -831,6 +904,9 @@ struct InlineAttachmentCard: View {
       if image != nil { return }
       if let hit = HaruMediaPresentationCache.shared.cachedImage(for: attachment.imageCacheKey) {
         image = hit
+        #if HARU_BENCH
+        MediaLoadProbe.prepared?(attachment.title)
+        #endif
         return
       }
       let thumb = await HaruMediaPresentationCache.shared.loadImage(key: attachment.imageCacheKey) {
@@ -838,6 +914,9 @@ struct InlineAttachmentCard: View {
       }
       if !Task.isCancelled {
         image = thumb
+        #if HARU_BENCH
+        if thumb != nil { MediaLoadProbe.prepared?(attachment.title) }
+        #endif
         if thumb == nil { unavailable = true }
       }
     case "pdf":
@@ -860,6 +939,9 @@ struct InlineAttachmentCard: View {
       guard let bytes = await fetchBytes() else { unavailable = true; return }
       loadedBytes = bytes
       unavailable = !audio.prepare(bytes)
+      #if HARU_BENCH
+      if !unavailable { MediaLoadProbe.prepared?(attachment.title) }
+      #endif
     default:
       break
     }
@@ -871,59 +953,373 @@ struct InlineAttachmentCard: View {
   }
 }
 
+#if os(macOS)
+// Reference AppKit's player directly so AVKit is linked even in standalone
+// editor hosts that otherwise only import the SwiftUI overlay.
+private struct InlinePlayer: NSViewRepresentable {
+  let player: AVPlayer
+
+  func makeNSView(context: Context) -> AVPlayerView {
+    let view = AVPlayerView()
+    view.controlsStyle = .inline
+    view.player = player
+    return view
+  }
+
+  func updateNSView(_ view: AVPlayerView, context: Context) {
+    if view.player !== player { view.player = player }
+  }
+}
+#else
+private struct InlinePlayer: View {
+  let player: AVPlayer
+  var body: some View { VideoPlayer(player: player) }
+}
+#endif
+
+// TextKit may replace the view provider while the same attachment stays
+// visible. Share in-flight preparation and keep the staged file with its player.
+@MainActor
+final class InlineVideoSession: ObservableObject {
+  @Published private(set) var player: AVPlayer?
+  @Published private(set) var unavailable = false
+  private var folder: URL?
+  private var loading: Task<Void, Never>?
+  private var eviction: Task<Void, Never>?
+  private var hosts = Set<UUID>()
+  let key: MediaCacheKey
+
+  init(key: MediaCacheKey) { self.key = key }
+
+  deinit {
+    loading?.cancel()
+    if let folder { try? FileManager.default.removeItem(at: folder) }
+  }
+
+  func attach(_ host: UUID, to attachment: HaruEmbedAttachment) {
+    hosts.insert(host)
+    eviction?.cancel()
+    eviction = nil
+    guard player == nil, loading == nil else { return }
+    unavailable = false
+    let asyncLoader = attachment.loadDataAsync
+    let loader = attachment.loadData
+    let title = attachment.title
+    loading = Task { [weak self] in
+      defer { if !Task.isCancelled { self?.loading = nil } }
+      let bytes: Data?
+      if let asyncLoader { bytes = await asyncLoader() } else { bytes = loader?() }
+      guard !Task.isCancelled, self != nil else { return }
+      guard let bytes else { self?.unavailable = true; return }
+      do {
+        let dir = try MediaStaging.make()
+        defer { if self?.folder != dir { try? FileManager.default.removeItem(at: dir) } }
+        let file = dir.appending(path: "video").appendingPathExtension((title as NSString).pathExtension.lowercased())
+        try await Task.detached(priority: .utility) { try bytes.write(to: file) }.value
+        try Task.checkCancellation()
+        let asset = AVURLAsset(url: file)
+        let playable = try await asset.load(.isPlayable)
+        guard let self, !Task.isCancelled else { return }
+        guard playable else { unavailable = true; return }
+        folder = dir
+        player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+        #if HARU_BENCH
+        MediaLoadProbe.prepared?(title)
+        #endif
+      } catch { if !Task.isCancelled { self?.unavailable = true } }
+    }
+  }
+
+  func detach(_ host: UUID) {
+    guard hosts.remove(host) != nil, hosts.isEmpty else { return }
+    player?.pause()
+    eviction = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(1))
+      guard !Task.isCancelled, let self, hosts.isEmpty else { return }
+      loading?.cancel()
+      loading = nil
+      player = nil
+      if let folder { try? FileManager.default.removeItem(at: folder) }
+      folder = nil
+    }
+  }
+}
+
 private struct InlineVideo: View {
   let attachment: HaruEmbedAttachment
-  @State private var player: AVPlayer?
-  @State private var folder: URL?
-  @State private var unavailable = false
+  @ObservedObject private var session: InlineVideoSession
+  @State private var host = UUID()
+
+  init(attachment: HaruEmbedAttachment) {
+    self.attachment = attachment
+    let key = MediaCacheKey(scope: attachment.cacheScope, assetKey: attachment.mediaKey, pixelSize: 0)
+    if let existing = attachment.videoSession, existing.key == key {
+      session = existing
+    } else {
+      let fresh = InlineVideoSession(key: key)
+      attachment.videoSession = fresh
+      session = fresh
+    }
+  }
 
   var body: some View {
     Group {
-      if let player {
-        VideoPlayer(player: player)
+      if let player = session.player {
+        InlinePlayer(player: player)
           .overlay(alignment: .topTrailing) {
             Button { player.pause(); attachment.onPreview?() } label: {
               Image(systemName: "arrow.up.left.and.arrow.down.right")
                 .padding(7).background(.black.opacity(0.65), in: Circle()).foregroundStyle(.white)
             }.buttonStyle(.plain).accessibilityLabel("Expand video").padding(8)
           }
-      } else if unavailable {
+      } else if session.unavailable {
         Button("Open video") { attachment.onPreview?() }
       } else {
         ProgressView()
       }
     }
     .accessibilityLabel(attachment.title)
-    .task(id: attachment.mediaKey) {
-      clean()
-      unavailable = false
-      let bytes: Data?
-      if let asyncLoader = attachment.loadDataAsync {
-        bytes = await asyncLoader()
-      } else {
-        bytes = attachment.loadData?()
-      }
-      guard let bytes else { unavailable = true; return }
-      let ext = (attachment.title as NSString).pathExtension.lowercased()
-      do {
-        let dir = try MediaStaging.make()
-        let file = dir.appending(path: "video").appendingPathExtension(ext)
-        defer { if folder != dir { try? FileManager.default.removeItem(at: dir) } }
-        try await Task.detached(priority: .utility) { try bytes.write(to: file) }.value
-        let asset = AVURLAsset(url: file)
-        guard try await asset.load(.isPlayable) else { unavailable = true; return }
-        try Task.checkCancellation()
-        folder = dir
-        player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
-      } catch { if !Task.isCancelled { unavailable = true } }
-    }
-    .onDisappear { clean() }
-  }
-
-  private func clean() {
-    player?.pause()
-    player = nil
-    if let folder { try? FileManager.default.removeItem(at: folder) }
-    folder = nil
+    .onAppear { session.attach(host, to: attachment) }
+    .onDisappear { session.detach(host) }
   }
 }
+
+#if os(iOS)
+private struct ImageOriginProbe: UIViewRepresentable {
+  let attachment: HaruEmbedAttachment
+  func makeUIView(context: Context) -> UIView { UIView() }
+  func updateUIView(_ view: UIView, context: Context) {
+    attachment.previewOrigin = { [weak view] in
+      guard let view, let window = view.window else { return nil }
+      return view.convert(view.bounds, to: window)
+    }
+  }
+}
+#endif
+
+// A standard Internet location remains useful when exported outside Haru.
+import LinkPresentation
+import WebKit
+
+struct WebBookmark {
+  let url: URL
+  let label: String
+  var metadata: LPLinkMetadata?
+  var thumbnail: CGImage?
+  var detail: String?
+
+  @MainActor mutating func loadPreview() async throws {
+    #if TASKS
+    if let github = GitHubReference(url.absoluteString) {
+      let issue = try await github.check()
+      let info = LPLinkMetadata()
+      info.title = issue.title
+      metadata = info
+      detail = github.label + " · " + issue.status
+      return
+    }
+    #endif
+    let provider = LPMetadataProvider()
+    provider.timeout = 10
+    let info = try await provider.startFetchingMetadata(for: url)
+    metadata = info
+    guard let item = info.imageProvider ?? info.iconProvider else { return }
+    thumbnail = await withCheckedContinuation { continuation in
+      item.loadDataRepresentation(forTypeIdentifier: "public.image") { data, _ in
+        guard let data, let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+          continuation.resume(returning: nil)
+          return
+        }
+        let options: [CFString: Any] = [
+          kCGImageSourceCreateThumbnailFromImageAlways: true,
+          kCGImageSourceCreateThumbnailWithTransform: true,
+          kCGImageSourceThumbnailMaxPixelSize: 192,
+        ]
+        continuation.resume(returning: CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary))
+      }
+    }
+  }
+
+  static func url(_ text: String) -> URL? {
+    let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard raw.utf8.count <= 8192, !raw.contains(where: { $0.isWhitespace }),
+      let url = URL(string: raw), ["https", "http"].contains(url.scheme?.lowercased()),
+      url.host?.isEmpty == false, url.user == nil, url.password == nil else { return nil }
+    return url
+  }
+
+  var data: Data? {
+    try? PropertyListSerialization.data(fromPropertyList: ["URL": url.absoluteString, "HaruLabel": label],
+      format: .binary, options: 0)
+  }
+
+  static func read(_ data: Data) -> Self? {
+    guard data.count <= 65536,
+      let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+      let raw = dict["URL"] as? String, let url = url(raw) else { return nil }
+    return Self(url: url, label: dict["HaruLabel"] as? String ?? "")
+  }
+
+  var title: String {
+    if !label.isEmpty && label != url.absoluteString { return label }
+    let parts = url.path.split(separator: "/")
+    let host = url.host?.lowercased() ?? ""
+    if host == "github.com", parts.count >= 2 {
+      let repo = parts.prefix(2).joined(separator: "/")
+      if parts.count >= 4, ["issues", "pull"].contains(parts[2]), let number = Int(parts[3]) {
+        return "\(repo) · \(parts[2] == "pull" ? "PR" : "Issue") #\(number)"
+      }
+      return repo
+    }
+    if host.hasSuffix(".slack.com"), parts.first == "archives" {
+      return parts.count > 2 ? "Slack message · \(host)" : "Slack channel · \(host)"
+    }
+    return url.absoluteString
+  }
+
+  var readerURL: URL {
+    let parts = url.path.split(separator: "/")
+    let id: String?
+    switch url.host?.lowercased() {
+    case "youtu.be": id = parts.first.map(String.init)
+    case "youtube.com", "www.youtube.com", "m.youtube.com":
+      if parts.first == "watch" {
+        id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "v" }?.value
+      } else if parts.count >= 2, ["shorts", "embed", "live"].contains(parts[0]) {
+        id = String(parts[1])
+      } else { id = nil }
+    default: id = nil
+    }
+    guard let id, id.count == 11, id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }),
+      let player = URL(string: "https://www.youtube-nocookie.com/embed/\(id)") else { return url }
+    return player
+  }
+}
+
+#if os(macOS)
+private struct InlinePDFReader: NSViewRepresentable {
+  let data: Data
+  func makeNSView(context: Context) -> PDFView {
+    let reader = PDFView()
+    reader.displayMode = .singlePageContinuous
+    reader.document = PDFDocument(data: data)
+    reader.autoScales = true
+    return reader
+  }
+  func updateNSView(_ view: PDFView, context: Context) {}
+}
+
+private struct BookmarkReader: NSViewRepresentable {
+  let url: URL
+  func makeNSView(context: Context) -> WKWebView {
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .nonPersistent()
+    let web = WKWebView(frame: .zero, configuration: config)
+    var request = URLRequest(url: url)
+    if url.host == "www.youtube-nocookie.com", let id = Bundle.main.bundleIdentifier {
+      request.setValue("https://\(id.lowercased())/", forHTTPHeaderField: "Referer")
+    }
+    web.load(request)
+    return web
+  }
+  func updateNSView(_ view: WKWebView, context: Context) {}
+  static func dismantleNSView(_ web: WKWebView, coordinator: ()) {
+    web.stopLoading()
+    web.pauseAllMediaPlayback()
+  }
+}
+#endif
+
+private struct BookmarkCard: View {
+  let attachment: HaruEmbedAttachment
+  @State private var bookmark: WebBookmark?
+  @State private var fetching = false
+  @State private var failed = false
+  @State private var expanded: Bool
+  @Environment(\.openURL) private var openURL
+
+  init(attachment: HaruEmbedAttachment) {
+    self.attachment = attachment
+    _bookmark = State(initialValue: attachment.bookmark)
+    _expanded = State(initialValue: attachment.expanded)
+  }
+
+  var body: some View {
+    VStack(spacing: 8) {
+      if let link = bookmark {
+        HStack(spacing: 10) {
+          if let thumbnail = link.thumbnail, !expanded {
+            Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
+              .frame(width: 72, height: 62).clipShape(RoundedRectangle(cornerRadius: 6))
+          }
+          Button { openURL(link.url) } label: {
+            VStack(alignment: .leading, spacing: 3) {
+              Text(link.metadata?.title ?? link.title).font(.headline).lineLimit(2)
+              Text(link.detail ?? link.url.host ?? "").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+          }.buttonStyle(.plain)
+          if fetching { ProgressView().controlSize(.small) }
+          if link.metadata == nil && !fetching {
+            Button(failed ? "Retry preview" : "Load preview") {
+              fetching = true
+              Task {
+                defer { fetching = false }
+                do {
+                  var result = link
+                  try await result.loadPreview()
+                  bookmark = result
+                  attachment.bookmark = result
+                } catch { failed = true }
+              }
+            }
+            #if HARU_BENCH && os(macOS)
+            .background(EmbedButtonMarker(name: "Load preview"))
+            #endif
+          }
+          #if os(macOS)
+          if attachment.onReflow != nil {
+            Button(expanded ? "Close" : "Embed") {
+              expanded.toggle()
+              attachment.expanded = expanded
+              attachment.onReflow?()
+            }
+            #if HARU_BENCH
+            .background(EmbedButtonMarker(name: expanded ? "Close" : "Embed"))
+            #endif
+          }
+          #endif
+        }
+        #if os(macOS)
+        if expanded { BookmarkReader(url: link.readerURL) }
+        #endif
+      } else {
+        Text(attachment.title).foregroundStyle(.secondary)
+      }
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+    .task(id: attachment.mediaKey) {
+      guard bookmark == nil else { return }
+      let bytes: Data?
+      if let load = attachment.loadDataAsync { bytes = await load() } else { bytes = attachment.loadData?() }
+      guard !Task.isCancelled, let bytes, let link = WebBookmark.read(bytes) else { return }
+      attachment.bookmark = link
+      bookmark = link
+    }
+  }
+}
+
+#if HARU_BENCH && os(macOS)
+// Expose geometry only. Tests still dispatch native mouse events through the window.
+private struct EmbedButtonMarker: NSViewRepresentable {
+  let name: String
+  final class Marker: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+  func makeNSView(context: Context) -> Marker { Marker() }
+  func updateNSView(_ view: Marker, context: Context) {
+    view.identifier = NSUserInterfaceItemIdentifier("EmbedTest." + name)
+  }
+}
+#endif

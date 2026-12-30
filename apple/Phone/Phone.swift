@@ -176,6 +176,7 @@ struct PhoneNavigation: View {
 }
 
 struct PhoneHome: View {
+  @Environment(\.horizontalSizeClass) private var sizeClass
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var typeSize
   @ObservedObject var w: AppModel
@@ -355,9 +356,18 @@ struct PhoneHome: View {
       }
     #else
       #if NOTES
-        gallery = w.gallery && !w.selecting
+        gallery = w.gallery
+        rows = w.visible.map { Item(.record("", $0.id)) }
+      #elseif JOURNAL
+        if w.history && w.query.isEmpty && w.scope != .trash {
+          for month in w.timelineMonths {
+            rows.append(Item(.month(month.key, month.title)))
+            for entry in month.entries { rows.append(Item(.record("", entry.id))) }
+          }
+        } else {
+          rows = w.visible.map { Item(.record("", $0.id)) }
+        }
       #endif
-      rows = w.visible.map { Item(.record("", $0.id)) }
     #endif
     if w.hasMoreSearch || w.searchLoading {
       tail.append(Item(.continuation))
@@ -365,7 +375,7 @@ struct PhoneHome: View {
     return PhoneListViewport(library: w, gallery: gallery, top: top, rows: rows, tail: tail,
       refresh: { await session.sync() },
       open: { id in
-        if !w.selecting { path.append(id) }
+        if !w.selecting { path = [id] }
         else if extending {
           w.selectRange(to: id, in: w.visible)
           extending = false
@@ -607,7 +617,24 @@ struct PhoneHome: View {
   #endif
 
   private var collection: some View {
-    NavigationStack(path: $path) {
+    #if TASKS
+      PhoneWorkspace(w: w, path: $path, habitID: habitDestination(calendar: false), habitPage: habitPage) {
+        collectionBody
+      }
+    #else
+      PhoneWorkspace(w: w, path: $path) { collectionBody }
+    #endif
+  }
+
+  #if TASKS
+    private func habitPage(_ id: String) -> AnyView {
+      AnyView(Group {
+        if let habit = w.selectedHabit { HabitPhonePage(w: w, record: habit).id(id) }
+      })
+    }
+  #endif
+
+  private var collectionBody: some View {
       Group {
         #if TASKS
           if w.scope == .habits {
@@ -682,16 +709,6 @@ struct PhoneHome: View {
         #endif
       }
       .onChange(of: w.selecting) { extending = false }
-      .onChange(of: path) {
-        w.selected = path.last
-        w.showingDetail = !path.isEmpty
-        #if JOURNAL
-          if path.isEmpty && !w.history && w.scope == .all {
-            w.history = true
-            w.focusBody = nil
-          }
-        #endif
-      }
       #if JOURNAL
         .onChange(of: w.day) {
           if path.isEmpty && !w.history, let id = w.selected, w.item(id)?.revision == 0 {
@@ -706,14 +723,6 @@ struct PhoneHome: View {
         showsInlineHeading ? "" : title
       )
       .navigationBarTitleDisplayMode(.inline)
-      #if TASKS
-      .navigationDestination(item: habitDestination(calendar: false)) { id in
-        if let habit = w.selectedHabit { HabitPhonePage(w: w, record: habit).id(id) }
-      }
-      #endif
-      .navigationDestination(for: UUID.self) { id in
-        PhoneDetail(w: w, id: id) { path = [$0] }.id(id)
-      }
       .safeAreaInset(edge: .bottom) {
         VStack(spacing: 8) {
           #if TASKS
@@ -730,7 +739,6 @@ struct PhoneHome: View {
         }
       }
       .toolbar { libraryToolbar }
-    }
   }
 
   private var directory: some View {
@@ -862,34 +870,29 @@ struct PhoneHome: View {
     }.sorted { $0.modified > $1.modified }
   }
 
-  var body: some View {
-    TabView(selection: navigation) {
-      #if TASKS
-        ZStack { if tab != .upcoming { collection } }
-          .tabItem {
-            Label(
-              w.scope == .today || w.scope == .upcoming ? "Today" : "Tasks",
-              systemImage: "checkmark.circle")
-          }.tag(Destination.collection)
-        ZStack { if tab == .upcoming { collection } }
-          .tabItem { Label("Upcoming", systemImage: "calendar.badge.clock") }.tag(
-            Destination.upcoming)
-        NavigationStack {
+  private var tabPages: [PhoneTab<Destination>] {
+    var pages = [PhoneTab<Destination>]()
+    #if TASKS
+      let label = w.scope == .today || w.scope == .upcoming ? String(localized: "Today") : String(localized: "Tasks")
+      pages.append(.init(.collection, label, "checkmark.circle") {
+        if tab != .upcoming { collection }
+      })
+      pages.append(.init(.upcoming, String(localized: "Upcoming"), "calendar.badge.clock") {
+        if tab == .upcoming { collection }
+      })
+      pages.append(.init(.calendar, String(localized: "Calendar"), "calendar") {
+        PhoneWorkspace(w: w, path: .constant([]), habitID: habitDestination(calendar: true), habitPage: habitPage) {
           CalendarPanel(w: w, calendar: calendar)
-            .navigationDestination(item: habitDestination(calendar: true)) { id in
-              if let habit = w.selectedHabit { HabitPhonePage(w: w, record: habit).id(id) }
-            }
         }
-          .tabItem { Label("Calendar", systemImage: "calendar") }.tag(Destination.calendar)
-        directory.tabItem { Label("Browse", systemImage: "square.grid.2x2") }.tag(
-          Destination.directory)
-      #elseif NOTES
-        directory.tabItem { Label("Library", systemImage: "books.vertical") }.tag(
-          Destination.directory)
-        collection.tabItem { Label("Notes", systemImage: "note.text") }.tag(Destination.collection)
-      #else
-        collection.tabItem { Label("Timeline", systemImage: "list.bullet.rectangle") }.tag(Destination.collection)
-        NavigationStack(path: $calendarPath) {
+      })
+      pages.append(.init(.directory, String(localized: "Browse"), "square.grid.2x2") { directory })
+    #elseif NOTES
+      pages.append(.init(.directory, String(localized: "Library"), "books.vertical") { directory })
+      pages.append(.init(.collection, String(localized: "Notes"), "note.text") { collection })
+    #else
+      pages.append(.init(.collection, String(localized: "Timeline"), "list.bullet.rectangle") { collection })
+      pages.append(.init(.calendar, String(localized: "Calendar"), "calendar") {
+        PhoneWorkspace(w: w, path: $calendarPath, appendLinks: true) {
           JournalCalendar(
             w: w,
             open: { entry in
@@ -902,40 +905,63 @@ struct PhoneHome: View {
             }
           )
           .navigationTitle("Calendar")
-          .navigationDestination(for: UUID.self) { id in
-            PhoneDetail(w: w, id: id) { calendarPath.append($0) }
-          }
-        }.tabItem { Label("Calendar", systemImage: "calendar") }.tag(Destination.calendar)
-        NavigationStack(path: $mediaPath) {
+        }
+      })
+      pages.append(.init(.media, String(localized: "Media"), "photo.on.rectangle") {
+        PhoneWorkspace(w: w, path: $mediaPath, appendLinks: true) {
           JournalMedia(w: w) { entry in
             w.selectEntry(entry)
             mediaPath = [entry.id]
           }
           .navigationTitle("Media")
-          .navigationDestination(for: UUID.self) { id in
-            PhoneDetail(w: w, id: id) { mediaPath.append($0) }
-          }
-        }.tabItem { Label("Media", systemImage: "photo.on.rectangle") }.tag(Destination.media)
-        NavigationStack(path: $mapsPath) {
+        }
+      })
+      pages.append(.init(.maps, String(localized: "Maps"), "map") {
+        PhoneWorkspace(w: w, path: $mapsPath, appendLinks: true) {
           JournalMaps(w: w) { entry in
             w.selectEntry(entry)
             mapsPath = [entry.id]
           }
           .navigationTitle("Maps")
-          .navigationDestination(for: UUID.self) { id in
-            PhoneDetail(w: w, id: id) { mapsPath.append($0) }
-          }
-        }.tabItem { Label("Maps", systemImage: "map") }.tag(Destination.maps)
-        directory.tabItem { Label("Journals", systemImage: "books.vertical") }.tag(
-          Destination.directory)
-      #endif
-      if !favorite.isEmpty
-        && (favoriteGroup != nil || ["Matrix", "Focus", "Pinned", "Favorites"].contains(favorite))
-      {
-        extraTab.tabItem { Label(extraLabel, systemImage: "star") }.tag(Destination.shortcut)
-      }
+        }
+      })
+      pages.append(.init(.directory, String(localized: "Journals"), "books.vertical") { directory })
+    #endif
+    if !favorite.isEmpty && (favoriteGroup != nil || ["Matrix", "Focus", "Pinned", "Favorites"].contains(favorite)) {
+      pages.append(.init(.shortcut, extraLabel, "star") { extraTab })
     }
-    .onChange(of: path) { if !path.isEmpty { tab = activeList } }
+    return pages
+  }
+
+  private var compactDetail: Bool {
+    guard sizeClass != .regular else { return false }
+    #if TASKS
+      if w.selectedHabitID != nil && [.collection, .upcoming, .calendar].contains(tab) { return true }
+    #endif
+    switch tab {
+    case .collection, .upcoming: return !path.isEmpty
+    #if JOURNAL
+      case .calendar: return !calendarPath.isEmpty
+      case .media: return !mediaPath.isEmpty
+      case .maps: return !mapsPath.isEmpty
+    #endif
+    default: return false
+    }
+  }
+
+  var body: some View {
+    PhoneTabs(selection: navigation, tabs: tabPages, hideBar: compactDetail)
+    .onChange(of: path) {
+      if !path.isEmpty { tab = activeList }
+      w.selected = path.last
+      w.showingDetail = !path.isEmpty
+      #if JOURNAL
+        if path.isEmpty && !w.history && w.scope == .all {
+          w.history = true
+          w.focusBody = nil
+        }
+      #endif
+    }
     .paletteHost(
       mode: $w.paletteMode,
       commandProvider: {

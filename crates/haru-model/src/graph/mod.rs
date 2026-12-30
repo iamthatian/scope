@@ -213,7 +213,7 @@ pub fn snapshot(
             } else {
                 NodeState::Ready
             };
-            if let Some(minutes) = row["duration"].as_u64().filter(|m| *m > 0) {
+            if let Some(minutes) = crate::task_date::estimate(row).filter(|m| *m > 0) {
                 durations.insert(k.clone(), minutes);
             }
             if mode != Projection::Backlinks {

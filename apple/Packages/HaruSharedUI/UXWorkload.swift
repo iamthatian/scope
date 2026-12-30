@@ -78,6 +78,7 @@
       measure("Edit + durable save", 1000 / 60) { _ in
         var row = w.item(id)!
         row.body += "가"
+        if let runs = row.richRuns { row.setSemanticRuns(runs) }
         w.save(row)
         precondition(!w.hasDrafts && w.error == nil)
       }

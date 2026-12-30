@@ -64,6 +64,24 @@ enum TaskCrumb: Identifiable {
     }
   }
 
+  func preview(in w: TaskList) -> HaruTooltipContent {
+    switch self {
+    case .list(let list):
+      var preview = w.listPreview(list)
+      preview.preferredPlacement = .bottom
+      return preview
+    case .task(let task):
+      let stage = w.stage(task)
+      var facts = [HaruTooltipDetail(label: String(localized: "Status"), value: stage.name, systemImage: stage.symbol)]
+      if let list = w.propertyRecord(task.collectionID) {
+        facts.append(.init(label: String(localized: "List"), value: list.name, systemImage: list.listIconName))
+      }
+      return .init(title: task.name, details: facts, preferredPlacement: .bottom)
+    default:
+      return .init(title: String(localized: "Return to \(title)"), preferredPlacement: .bottom)
+    }
+  }
+
   func open(in w: TaskList) {
     let owner = w.sourceLibrary as? TaskList ?? w
     if owner.secondPane != nil { owner.secondaryActive = owner !== w }
@@ -156,7 +174,7 @@ struct TaskBreadcrumb<Current: View>: View {
         separator
       }
       ForEach(ancestors.suffix(count)) { crumb in
-        BreadcrumbCrumbButton(title: crumb.title) { crumb.open(in: w) }
+        BreadcrumbCrumbButton(title: crumb.title, preview: crumb.preview(in: w)) { crumb.open(in: w) }
         separator
       }
     }
@@ -173,6 +191,7 @@ struct TaskBreadcrumb<Current: View>: View {
 
 private struct BreadcrumbCrumbButton: View {
   let title: String
+  let preview: HaruTooltipContent
   let action: () -> Void
   @SwiftUI.State private var hovering = false
 
@@ -189,26 +208,39 @@ private struct BreadcrumbCrumbButton: View {
         .contentShape(RoundedRectangle(cornerRadius: 6))
     }
     .buttonStyle(.plain)
-    .haruTooltip("Open \(title)")
+    .haruTooltip(preview)
     .onHover { hovering = $0 }
   }
 }
 
 struct TaskBreadcrumbTitleButton: View {
   let title: String
+  var identifier: String? = nil
   let action: () -> Void
   @SwiftUI.State private var hovering = false
 
   var body: some View {
     Button(action: action) {
-      Text(verbatim: title)
-        .font(.system(size: 13, weight: .medium))
-        .foregroundStyle(.primary)
-        .lineLimit(1)
-        .padding(.horizontal, 6)
-        .frame(height: 26)
-        .background(HaruColors.primaryTone(opacity: hovering ? 0.06 : 0), in: .rect(cornerRadius: 6))
-        .contentShape(RoundedRectangle(cornerRadius: 6))
+      HStack(alignment: .firstTextBaseline, spacing: 7) {
+        if let identifier, !identifier.isEmpty {
+          Text(verbatim: identifier)
+            .font(.system(size: 12, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .layoutPriority(1)
+        }
+        Text(verbatim: title)
+          .font(.system(size: 13, weight: .medium))
+          .foregroundStyle(.primary)
+          .lineLimit(1)
+          .truncationMode(.tail)
+      }
+      .padding(.horizontal, 6)
+      .frame(height: 26)
+      .background(HaruColors.primaryTone(opacity: hovering ? 0.06 : 0), in: .rect(cornerRadius: 6))
+      .contentShape(RoundedRectangle(cornerRadius: 6))
     }
     .buttonStyle(.plain)
     .onHover { hovering = $0 }

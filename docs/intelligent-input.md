@@ -14,8 +14,8 @@ The remaining lines stay in the task body.
 | `!2`, `!medium`, `!보통` | Medium |
 | `!3`, `!low`, `!낮음` | Low |
 | `!0`, `!none`, `!없음` | Clear priority |
-| `45분`, `45 min`, `45分`, `45分钟`, `45 minutos` | 45-minute duration |
-| `1시간30분`, `1h 30min`, `1時間30分` | 90-minute duration |
+| `45분`, `45 min`, `45分`, `45分钟`, `45 minutos` | 45-minute estimate |
+| `1시간30분`, `1h 30min`, `1時間30分` | 90-minute estimate |
 | `10분 전 알림`, `remind me 10 minutes before` | Reminder relative to a schedule or deadline |
 | `tomorrow at 3pm`, `내일 오후 3시` | Planned time |
 | `by Friday` | Deadline |
@@ -33,7 +33,7 @@ parser runs locally and allows mixed-language entries.
 
 ## Scheduling examples
 
-Combine the first two phrases in each row for a task planned for 15:30
+Combine the first two phrases in each row for a task due at 15:30
 tomorrow with an alert at 15:20. The last two columns show separate examples.
 
 | Language | Tomorrow at 15:30 | Alert 10 minutes before | Every Monday | Due Friday |
@@ -58,10 +58,10 @@ tomorrow with an alert at 15:20. The last two columns show separate examples.
 
 ### How Haru resolves dates
 
-- `45분` is a duration. `45분 후` schedules the task 45 minutes from now.
+- `45분` is an estimate. `45분 후` schedules the task 45 minutes from now.
   `45분 후 알림` sets a reminder. An offset such as `10분 전 알림` needs a
-  planned time or deadline. The planned time takes precedence.
-- A date alone uses local midnight. A time alone uses its next occurrence.
+  task date. The offset is relative to the resolved start.
+- A date alone is all-day. An explicit midnight is timed. A time alone uses its next occurrence.
   Weeks start on Monday. A bare weekday includes today. Next week starts
   on the following Monday. A month and day with no year use the next
   matching Gregorian date, including leap days.
@@ -75,15 +75,19 @@ tomorrow with an alert at 15:20. The last two columns show separate examples.
   `every month on the 15th`, or `every weekday at 9am for 5 times`.
   An end date such as `until January 15 2027` includes that day.
   Multiple selected weekdays use a one-week interval.
-- Recognition uses a finite vocabulary and grammar. Use one schedule,
-  deadline, reminder and recurrence per task. Check the preview for
+- Recognition uses a finite vocabulary and grammar. Use one date or range,
+  reminder and recurrence per task. Check the preview for
   ambiguous words, unsupported expressions or overlapping instructions.
 
 ### Conversational capture
 
 | Phrase | Result |
 | --- | --- |
-| `Remind me to call Dad tomorrow at half past three pm` | Call Dad, planned and alerted at 15:30 tomorrow |
+| `Remind me to call Dad tomorrow at half past three pm` | Call Dad, due and alerted at 15:30 tomorrow |
+| `Review code for 45m` | Estimate of 45 minutes, no date |
+| `Review code tomorrow 9-10am` | Timed range from 09:00 to 10:00 |
+| `Canvas migration Jan 4-8 for 6h` | January 4 through 8 inclusive, six-hour estimate |
+| `Review code tomorrow at 9am for 45m` | Timed range from 09:00 to 09:45 |
 | `내일 점심 먹고` | Tomorrow at 13:00 |
 | `dans une demi-heure` | 30 minutes from now |
 | `by end of day` | Deadline at 17:00, using the next occurrence for a bare clock |

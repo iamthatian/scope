@@ -45,7 +45,10 @@ impl Document {
         Ok(Self(doc))
     }
     pub fn is_rich(&self) -> bool {
-        self.0.get_map("fields").get_deep_value().to_json_value()["v:richVersion"] == "1"
+        matches!(
+            self.0.get_map("fields").get_deep_value().to_json_value()["v:richVersion"].as_str(),
+            Some("2")
+        )
     }
     pub fn frontier_is_empty(&self) -> bool {
         self.0.oplog_frontiers().is_empty()
@@ -83,16 +86,17 @@ impl Document {
             return Err("Loro identity mismatch".into());
         }
         let text = self.0.get_text("body");
-        let rich = map["v:richVersion"] == "1";
+        if map.get("v:richVersion").is_some_and(|v| v != "2") {
+            return Err("Unsupported document version".into());
+        }
+        let rich = map["v:richVersion"] == "2";
         let (body, embeds) = if rich {
             body::rich_project(&text)
         } else {
             body::project(&text)?
         };
         let mut row = json!({"id":id,"revision":revision,"body":body});
-        if rich {
-            row["richRuns"] = json!(inline::Runs::rich(&text));
-        }
+
         if !embeds.is_empty() {
             row["embeds"] = json!(embeds);
         }
@@ -160,6 +164,16 @@ impl Document {
             dependencies.sort_unstable();
             row["dependencies"] = json!(dependencies);
         }
+        if rich {
+            haru_model::rich::set_runs(&mut row, inline::Runs::rich(&text));
+            if let Some(tail) = row["richBlocks"].as_array_mut().and_then(|b| b.last_mut()) {
+                if tail["text"] == "" && map["tail"].is_string() {
+                    tail["id"] = map["tail"].clone();
+                }
+            }
+        } else if row.get("richVersion").is_some() {
+            return Err("Unsupported document version".into());
+        }
         Ok(row)
     }
     pub fn edit(&self, domain: Domain, row: &Value, peer: u64) -> Result<Change> {
@@ -169,6 +183,11 @@ impl Document {
         let before = self.0.oplog_vv();
         let fields = self.0.get_map("fields");
         let old = fields.get_deep_value().to_json_value();
+        if old.get("v:richVersion").is_some_and(|v| v != "2")
+            || row.get("richVersion").is_some_and(|v| v != 2)
+        {
+            return Err("Unsupported document version".into());
+        }
         let id = field(row, "id")?;
         if old.get("id").is_none() {
             fields
@@ -281,7 +300,7 @@ impl Document {
                 k.as_str(),
                 "attachments"
                     | "embeds"
-                    | "richRuns"
+                    | "richBlocks"
                     | "board"
                     | "tagIDs"
                     | "dependencies"
@@ -329,6 +348,19 @@ impl Document {
         }
         let embeds = haru_model::attachments::embeds(row);
         if row.get("richVersion").is_some() {
+            if let Some(tail) = row["richBlocks"]
+                .as_array()
+                .and_then(|b| b.last())
+                .filter(|b| b["text"] == "")
+            {
+                if old["tail"] != tail["id"] {
+                    fields
+                        .insert("tail", field(tail, "id")?)
+                        .map_err(haru_model::Error::replica)?;
+                }
+            } else if old.get("tail").is_some() {
+                fields.delete("tail").map_err(haru_model::Error::replica)?;
+            }
             inline::Runs::rich_edit(&self.0.get_text("body"), row)?;
         } else {
             body::edit(&self.0.get_text("body"), field(row, "body")?, &embeds)?;
@@ -339,7 +371,7 @@ impl Document {
             .export(ExportMode::updates(&before))
             .map_err(haru_model::Error::replica)?;
         let payload = serde_json::to_vec(
-            &json!({"format":if row["richVersion"] == 1 || old["v:richVersion"] == "1" {10} else {7},"domain":domain.name(),"id":id,"delta":encode(&delta)}),
+            &json!({"format":if row["richVersion"] == 2 || matches!(old["v:richVersion"].as_str(), Some("2")) {11} else {7},"domain":domain.name(),"id":id,"delta":encode(&delta)}),
         )?;
         Ok(Change {
             snapshot: self.snapshot()?,
@@ -362,7 +394,7 @@ pub fn unpack(domain: Domain, record: &str, bytes: &[u8]) -> Result<(String, Vec
         && packet["format"] != 7
         && packet["format"] != 8
         && packet["format"] != 9
-        && packet["format"] != 10)
+        && packet["format"] != 11)
         || packet["domain"] != domain.name()
     {
         return Err("Unexpected update format or domain".into());
@@ -386,17 +418,72 @@ mod tests {
         assert!(a.import(&delta).unwrap());
     }
     #[test]
-    fn rich_migration_merge() {
+    fn v1_packets_snapshots_and_history_are_rejected() {
+        let old = Document::restore(None).unwrap();
+        let fields = old.0.get_map("fields");
+        fields.insert("domain", "Notes").unwrap();
+        fields.insert("id", "abc").unwrap();
+        fields.insert("v:richVersion", "1").unwrap();
+        let text = old.0.get_text("body");
+        text.insert(0, "🌱\n**literal**").unwrap();
+        text.mark(0..4, "haru.bold", "1").unwrap();
+        let bytes = old.0.export(ExportMode::all_updates()).unwrap();
+        let payload = serde_json::to_vec(
+            &json!({"format":10,"domain":"Notes","id":"abc","delta":encode(&bytes)}),
+        )
+        .unwrap();
+        let domain = Domain::Notes;
+        assert!(unpack(domain, &key(&payload), &payload).is_err());
+        let doc = Document::restore(None).unwrap();
+        assert!(doc.import(&bytes).unwrap());
+        let frontier = doc.frontier();
+        assert!(doc.project(domain, "abc", 1).is_err());
+        assert!(doc.project_at(domain, "abc", 1, &frontier).is_err());
+        assert!(doc.edit(domain, &json!({"id":"abc","body":"new"}), 23).is_err());
+    }
+
+    #[test]
+    fn v2_object_ids_survive_replica_edits() {
+        let domain = Domain::Notes;
+        let doc = Document::restore(None).unwrap();
+        let mut row = json!({"body":"# Title\n$x$\n","id":"abc"});
+        haru_model::rich::Fragment::from_row(&row)
+            .unwrap()
+            .write(&mut row);
+        row["richBlocks"][0]["id"] = json!("heading");
+        row["richBlocks"][1]["objects"][0]["id"] = json!("formula");
+        row["richBlocks"][2]["id"] = json!("tail");
+        let saved = doc.edit(domain, &row, 1).unwrap();
+        let other = Document::restore(Some(&saved.snapshot)).unwrap();
+        let mut restored = other.project(domain, "abc", 1).unwrap();
+        assert_eq!(row["richBlocks"], restored["richBlocks"]);
+        restored["body"] = json!("Changed\n\u{fffc}\n");
+        restored["richBlocks"][0]["text"] = json!("Changed\n");
+        restored["richBlocks"][0]["marks"][0]["length"] = json!(7);
+        restored["richBlocks"][1]["objects"][0]["source"] = json!("y");
+        let change = other.edit(domain, &restored, 2).unwrap();
+        merge(&doc, &change, domain);
+        let merged = doc.project(domain, "abc", 2).unwrap();
+        assert_eq!(restored["richBlocks"], merged["richBlocks"]);
+        assert_eq!(
+            haru_model::rich::export(&merged)["body"],
+            "# Changed\n$y$\n"
+        );
+    }
+    #[test]
+    fn rich_markdown_merge() {
         for domain in [Domain::Tasks, Domain::Notes, Domain::Journal] {
             let a = Document::restore(None).unwrap();
             let old = save(&a, domain, "**Hello** 🌱", 1);
-            let mut row = json!({"body":"Hello 🌱","id":"abc","richVersion":1,
+            let mut row = json!({"body":"Hello 🌱","id":"abc",
                 "richRuns":[{"kind":"bold","start":0,"length":5,"value":"1"}]});
+            let marks = row.as_object_mut().unwrap().remove("richRuns").unwrap();
+            haru_model::rich::set_runs(&mut row, serde_json::from_value(marks).unwrap());
             let change = a.edit(domain, &row, 1).unwrap();
             let b = Document::restore(Some(&change.snapshot)).unwrap();
             assert_eq!(
-                b.project(domain, "abc", 2).unwrap()["richRuns"],
-                row["richRuns"]
+                b.project(domain, "abc", 2).unwrap()["richBlocks"][0]["marks"],
+                row["richBlocks"][0]["marks"]
             );
             assert_eq!(
                 Document::restore(Some(&old.snapshot))
@@ -405,20 +492,24 @@ mod tests {
                     .unwrap()["body"],
                 "**Hello** 🌱"
             );
-            row["richRuns"]
+            row["richBlocks"][0]["marks"]
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"kind":"highlight","start":6,"length":2,"value":"green"}));
             let mark = a.edit(domain, &row, 1).unwrap();
-            row["richRuns"].as_array_mut().unwrap().pop();
+            row["richBlocks"][0]["marks"].as_array_mut().unwrap().pop();
             row["body"] = json!("Hello 🌱!");
+            row["richBlocks"][0]["text"] = row["body"].clone();
             let text = b.edit(domain, &row, 2).unwrap();
             merge(&a, &text, domain);
             merge(&b, &mark, domain);
             let merged = a.project(domain, "abc", 4).unwrap();
             assert_eq!(merged, b.project(domain, "abc", 4).unwrap());
             assert_eq!(merged["body"], "Hello 🌱!");
-            assert_eq!(merged["richRuns"].as_array().unwrap().len(), 2);
+            assert_eq!(
+                merged["richBlocks"][0]["marks"].as_array().unwrap().len(),
+                2
+            );
         }
     }
     proptest::proptest! {
@@ -438,6 +529,31 @@ mod tests {
             };
             assert_eq!(project(&a, &b), project(&b, &a));
         }
+    }
+
+    #[test]
+    fn concurrent_task_intervals_are_atomic_and_estimates_independent() {
+        let domain = Domain::Tasks;
+        let mut row = json!({"id":"task","body":"","title":"Write","trashed":false});
+        let base = Document::restore(None)
+            .unwrap()
+            .edit(domain, &row, 1)
+            .unwrap();
+        let a = Document::restore(Some(&base.snapshot)).unwrap();
+        let b = Document::restore(Some(&base.snapshot)).unwrap();
+        let left = json!({"kind":"day","start":0.0,"zone":"UTC"});
+        let right = json!({"kind":"timeRange","start":100.0,"end":3700.0,"zone":"UTC"});
+        row["taskDate"] = left.clone();
+        let ca = a.edit(domain, &row, 2).unwrap();
+        row["taskDate"] = right.clone();
+        row["estimate"] = json!(120);
+        let cb = b.edit(domain, &row, 3).unwrap();
+        merge(&a, &cb, domain);
+        merge(&b, &ca, domain);
+        let result = a.project(domain, "task", 3).unwrap();
+        assert_eq!(result, b.project(domain, "task", 3).unwrap());
+        assert!(result["taskDate"] == left || result["taskDate"] == right);
+        assert_eq!(result["estimate"], 120);
     }
 
     #[test]

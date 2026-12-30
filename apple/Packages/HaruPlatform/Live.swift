@@ -304,6 +304,7 @@
           row = updated
         }
         row.body += "\nFrom B"
+        if let runs = row.richRuns { row.setSemanticRuns(runs) }
         library.save(row)
         try check(try library.error == nil && !bridge.pending().isEmpty, "B write failed")
         await engine.syncNow()

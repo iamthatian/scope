@@ -3,6 +3,16 @@ import Foundation
 enum Storage {
   static let autoCompleteParentKey = "HaruAutoCompleteParent"
 
+  // Select the restored copy once per process. Switching a running window
+  // could otherwise send an outstanding save to the wrong library.
+  static func restoredKey(_ kind: Kind) -> String { "HaruRestoredCopy." + kind.rawValue }
+  static let restoredCopies: [Kind: UUID] = Dictionary(uniqueKeysWithValues:
+    Kind.allCases.compactMap { kind -> (Kind, UUID)? in
+      guard let value = UserDefaults.standard.string(forKey: restoredKey(kind)),
+        let id = UUID(uuidString: value) else { return nil }
+      return (kind, id)
+    })
+
   struct Request {
     let domain: String
     let path: String
@@ -23,7 +33,7 @@ enum Storage {
       captureInbox = false
     }
     #endif
-    init(_ domain: Kind, _ operation: HaruOperation, now: Date? = nil, captureInbox: Bool = false) throws {
+    init(_ domain: Kind, _ operation: HaruOperation, now: Date? = nil, captureInbox: Bool = false, restoring: UUID? = nil) throws {
       self.domain = domain.rawValue
       self.operation = operation
       self.now = now
@@ -32,6 +42,17 @@ enum Storage {
         guard case .captureDraft = operation, domain == .tasks else { throw CocoaError(.fileWriteNoPermission) }
         path = try directory("Integration").appending(path: "capture.sqlite").path
         return
+      }
+      if let id = restoring ?? Storage.restoredCopies[domain] {
+        path = try directory(domain.rawValue).appending(path: "Recovered-" + id.uuidString + ".sqlite").path
+        if restoring == nil && !FileManager.default.fileExists(atPath: path) {
+          throw CocoaError(.fileNoSuchFile)
+        }
+        switch operation {
+        case .syncBind, .syncPending, .syncImport, .syncAck, .syncState:
+          throw NSError(domain: "Haru", code: 1, userInfo: [NSLocalizedDescriptionKey: "Restored copies stay on this device."])
+        default: return
+        }
       }
       path = try directory(domain.rawValue).appending(path: domain.rawValue.lowercased() + ".sqlite").path
       #if os(macOS) && HARU_APP_GROUPS && !HARU_LIVE_TEST
@@ -63,6 +84,8 @@ enum Storage {
     var hasMore: Bool?
     var names: [String]?
     var dataStatus: String?
+    var recoveryIDs: [String]?
+    var recoveryOnly: Bool?
     var media: [String: Data]?
     var name: String?
     var payload: Data?
@@ -175,9 +198,7 @@ extension Storage {
   }
   fileprivate struct Timing: Encodable {
     let id: UUID
-    let planned: Date?
-    let start: Date?
-    let date: Date?
+    let taskDate: TaskDate?
     let completed: Date?
     let pinned, trashed: Bool
     let collectionID, parentID: String?
@@ -190,7 +211,7 @@ extension Storage {
     let todayRank, listRank, position: Int?
     let status, milestoneID: String?
     let tagIDs: [String]?
-    let priority, duration, effort: Int?
+    let priority, estimate, effort: Int?
     let recurrence: RepeatRule?
     let modified: Date
   }
@@ -228,18 +249,18 @@ extension Storage {
       }
       let rows = tasks.map {
           Timing(
-            id: $0.id, planned: $0.planned, start: $0.start, date: $0.date,
+            id: $0.id, taskDate: $0.taskDate,
             completed: $0.completed, pinned: $0.pinned, trashed: $0.trashed,
             collectionID: $0.collectionID, parentID: $0.parentID, reminder: $0.reminder,
             canceled: $0.canceled, deletedAt: $0.deletedAt, alertMinutes: $0.alertMinutes, snoozedUntil: $0.snoozedUntil, placeAlert:$0.placeAlert, dependencies: $0.dependencies, waiting: $0.waiting,
-            someday: $0.someday, subscribed: $0.subscribed, todayRank: $0.todayRank, listRank: $0.listRank, position: $0.position,status:$0.status,milestoneID:$0.milestoneID,tagIDs:$0.tagIDs,priority:$0.priority,duration:$0.duration,effort:$0.effort,recurrence:$0.recurrence,modified:$0.modified)
+            someday: $0.someday, subscribed: $0.subscribed, todayRank: $0.todayRank, listRank: $0.listRank, position: $0.position,status:$0.status,milestoneID:$0.milestoneID,tagIDs:$0.tagIDs,priority:$0.priority,estimate:$0.estimate,effort:$0.effort,recurrence:$0.recurrence,modified:$0.modified)
         }
       let encoder = JSONEncoder()
       return try JSONDecoder().decode(TaskPlan.self, from: haruExecute(operation: .schedule(
         rows: encoder.encode(rows), scope: scope, dayEnd: dayEnd.timeIntervalSinceReferenceDate,
         sequential: sequential, rule: rule.map { try encoder.encode($0) }, dates: encoder.encode(dates),
         workflows: encoder.encode(workflows), deadlineEnds: encoder.encode(deadlineEnds),
-        sort: sort, includeClosed: includeClosed), context: nil, key: nil))
+        sort: sort, includeClosed: includeClosed, availability: nil), context: nil, key: nil))
     }
   }
 
@@ -304,7 +325,10 @@ extension Storage {
       }
       rule.children?.forEach(boundaries)
     }
-    if let rule = filter.rule { boundaries(rule) }
+    if let rule = filter.rule {
+      boundaries(rule)
+      dates["now"] = Calendar.current.dateInterval(of: .minute, for: .now)?.start
+    }
     return ScheduleQuery(
       dayEnd: end, scope: scope, sequential: sequential, includeClosed:includeClosed,rule:filter.rule,dates:dates,workflows:workflows,deadlineEnds:deadlineEnds,sort:filter.sort,
       collectionIDs: collectionIDs, archivedCollections: archivedCollections,
@@ -372,6 +396,8 @@ enum TaskValue: Encodable {
   case github(url: String, state: String)
   case block(TaskAccess.CalendarFields)
   case number(Int), stage(Stage)
+  case taskDate(TaskDate)
+  case taskDates([String: TaskDate])
   case date(Date)
   case rule(RepeatRule)
   case project(String)
@@ -385,7 +411,9 @@ enum TaskValue: Encodable {
     case .block(let event): try box.encode(event)
     case .stage(let s): try box.encode(s)
     case .number(let n): try box.encode(n)
-    case .date(let d): try box.encode(d)
+    case .taskDate(let d): try box.encode(d)
+    case .taskDates(let dates): try box.encode(["byID": dates])
+    case .date(let d): try box.encode(TaskDate(d))
     case .rule(let rule): try box.encode(rule)
     case .dependencies(let ids): try box.encode(ids)
     case .project(let id): try box.encode(id)
@@ -462,7 +490,7 @@ struct TaskMoveSpec: Encodable {
     switch schedule {
     case .unchanged: break
     case .clear: try c.encodeNil(forKey: .schedule)
-    case .set(let v): try c.encode(v, forKey: .schedule)
+    case .set(let v): try c.encode(TaskDate(v), forKey: .schedule)
     }
     switch milestone {
     case .unchanged: break
@@ -560,6 +588,8 @@ struct ProjectInsights:Decodable{
   let statusTime:[String:Double]
 }
 struct TaskReport: Decodable {
+  var reserved: Double?
+  var estimates, ongoing: Int?
   var sessionCount = 0
   var longest = 0.0
   var skips = 0

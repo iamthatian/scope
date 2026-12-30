@@ -2,6 +2,9 @@ import AppKit
 import SwiftUI
 
 // swiftc apple/Packages/HaruUI/Sidebar{Cell,Outline}.swift tests/ux/SidebarOutlineTests.swift -o /tmp/sidebar-tests
+// The standalone outline does not mount the app tooltip coordinator.
+struct HaruTooltipContent { let title: String }
+
 @main @MainActor struct SidebarOutlineTests {
   static func main() {
     NSApplication.shared.setActivationPolicy(.accessory)
@@ -30,6 +33,8 @@ import SwiftUI
     }
     let host = NSHostingView(rootView: sidebar(expanded: false))
     window.contentView = host
+    window.alphaValue = 0
+    window.orderFront(nil)
     func settle() {
       for _ in 0..<4 {
         host.layoutSubtreeIfNeeded()
@@ -74,6 +79,13 @@ import SwiftUI
     precondition(cells < 50)
     table.scrollRowToVisible(0)
     settle()
+    host.rootView = sidebar(expanded: true, count: 3)
+    settle()
+    precondition(table.numberOfRows == 5)
+    precondition(table.item(atRow: 0) as AnyObject === parent)
+    host.rootView = sidebar(expanded: false, count: 3)
+    settle()
+    precondition(table.numberOfRows == 2)
     host.rootView = sidebar(expanded: true, count: 3)
     settle()
     precondition(table.numberOfRows == 5)

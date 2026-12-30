@@ -1,0 +1,276 @@
+import Foundation
+
+enum SemanticVersion: Int, Codable { case v2 = 2 }
+
+extension Entity {
+  var richRuns: [RichRun]? {
+    get { richBlocks?.runs }
+    set {
+      if let newValue { setSemanticRuns(newValue) }
+      else { richBlocks = nil; richVersion = nil }
+    }
+  }
+
+  mutating func setSemanticRuns(_ runs: [RichRun], edit: EditorPositionMap? = nil) {
+    richBlocks = SemanticBlocks(body: body, runs: runs, embeds: embeds ?? [], previous: richBlocks, edit: edit)
+    richVersion = .v2
+  }
+}
+
+/// The flat run array and UTF-16 index are derived native caches, never encoded.
+struct SemanticBlocks: Codable, Equatable, Sendable {
+  enum Kind: String, Codable, Sendable {
+    case paragraph, heading, quote, list, code, divider, table, equation, diagram, media, image
+  }
+
+  struct Object: Codable, Equatable, Sendable {
+    var id: String
+    var offset: Int
+    var kind: Kind
+    var source: String?
+    var table: HaruTableBlock?
+    var attachment: String?
+  }
+
+  struct Block: Codable, Equatable, Sendable {
+    var id: String
+    var kind: Kind = .paragraph
+    var text: String
+    var marks: [RichRun] = []
+    var objects: [Object] = []
+
+    func classify() -> Kind {
+      if let object = objects.first, object.offset == 0, text == "\u{fffc}" || text == "\u{fffc}\n" {
+        return object.kind == .image ? .media : object.kind
+      }
+      for (name, kind) in SemanticBlocks.structural where marks.contains(where: { $0.start == 0 && $0.kind == name }) {
+        return kind
+      }
+      let s = text.utf8.drop(while: { $0 == 32 || $0 == 9 })
+      guard let first = s.first else { return .paragraph }
+      if first == 0xe2 || first == 45 || first == 42, SemanticBlocks.bullets.contains(where: { s.starts(with: $0.utf8) }) { return .list }
+      guard (48...57).contains(first) else { return .paragraph }
+      let digits = s.prefix { (48...57).contains($0) }
+      if !digits.isEmpty, s.dropFirst(digits.count).starts(with: [46, 32]) { return .list }
+      return .paragraph
+    }
+  }
+
+  private static let bullets = ["• ", "☐ ", "☑ ", "- ", "* "]
+  private static let structural: [(String, Kind)] = [
+    ("heading", .heading), ("quote", .quote), ("fence", .code), ("rule", .divider),
+    ("tableHeader", .table), ("tableRow", .table)
+  ]
+  private(set) var blocks: [Block]
+  private var starts: [Int]
+  let runs: [RichRun]
+  let length: Int
+
+  func encode(to encoder: Encoder) throws {
+    var container = encoder.singleValueContainer()
+    try container.encode(blocks)
+  }
+
+  init(from decoder: Decoder) throws {
+    blocks = try decoder.singleValueContainer().decode([Block].self)
+    guard !blocks.isEmpty else { throw CocoaError(.coderReadCorrupt) }
+    starts = []
+    var position = 0
+    var byKind: [String: [RichRun]] = [:]
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .sortedKeys
+    for block in blocks {
+      starts.append(position)
+      let count = block.text.utf16.count
+      for var mark in block.marks {
+        guard mark.start >= 0, mark.length > 0, mark.start <= count - mark.length else {
+          throw CocoaError(.coderReadCorrupt)
+        }
+        mark.start += position
+        if let last = byKind[mark.kind]?.last, NSMaxRange(last.range) == mark.start, last.value == mark.value {
+          let index = byKind[mark.kind]!.count - 1
+          byKind[mark.kind]![index].length += mark.length
+        } else { byKind[mark.kind, default: []].append(mark) }
+      }
+      for object in block.objects {
+        guard object.offset >= 0, object.offset < count else { throw CocoaError(.coderReadCorrupt) }
+        if object.attachment != nil { continue }
+        let data: Data
+        if let table = object.table { data = try encoder.encode(table) }
+        else if let source = object.source { data = try encoder.encode(source) }
+        else { throw CocoaError(.coderReadCorrupt) }
+        byKind["payload", default: []].append(RichRun(kind: "payload", start: position + object.offset,
+          length: 1, value: String(decoding: data, as: UTF8.self)))
+      }
+      position += count
+    }
+    length = position
+    runs = byKind.keys.sorted().flatMap { byKind[$0]! }
+  }
+
+  private static func index(at offset: Int, in starts: [Int]) -> Int {
+    var lo = 0, hi = starts.count
+    while lo + 1 < hi {
+      let mid = (lo + hi) / 2
+      if starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    return lo
+  }
+
+  init(body: String, runs: [RichRun], embeds: [DocumentEmbed], previous: Self?, edit: EditorPositionMap?, clipboard: Bool = false) {
+    self.runs = runs
+    let ns = body as NSString
+    length = ns.length
+    let old = previous?.blocks ?? []
+    var mappedEdit: EditorPositionMap?
+    var replaced = old.indices
+    var lower = 0, upper = ns.length
+    if let previous, let edit, edit.removed.location >= 0, NSMaxRange(edit.removed) <= previous.length,
+      previous.length - edit.removed.length + edit.insertedLength == ns.length {
+      mappedEdit = edit
+      let first = Self.index(at: edit.removed.location, in: previous.starts)
+      let end = Self.index(at: NSMaxRange(edit.removed), in: previous.starts) + 1
+      replaced = first..<end
+      lower = previous.starts[first]
+      if end < old.count { upper = previous.starts[end] + ns.length - previous.length }
+    }
+    var local: [Block] = []
+    var offsets: [Int] = []
+    var cursor = lower
+    while cursor < upper {
+      let newline = ns.range(of: "\n", options: .literal, range: NSRange(location: cursor, length: upper - cursor))
+      let stop = newline.location == NSNotFound ? upper : NSMaxRange(newline)
+      offsets.append(cursor)
+      local.append(Block(id: "", text: ns.substring(with: NSRange(location: cursor, length: stop - cursor))))
+      cursor = stop
+    }
+    if replaced.upperBound == old.count && (upper == 0 || ns.character(at: upper - 1) == 10) {
+      offsets.append(upper)
+      local.append(Block(id: "", text: ""))
+    }
+
+    // Match unchanged edges first, then keep the leading identity on a split/join.
+    var left = 0, right = local.count, oldRight = replaced.upperBound
+    while left < right, replaced.lowerBound + left < oldRight, local[left].text == old[replaced.lowerBound + left].text {
+      local[left].id = old[replaced.lowerBound + left].id
+      left += 1
+    }
+    while left < right, replaced.lowerBound + left < oldRight, local[right-1].text == old[oldRight-1].text {
+      right -= 1
+      oldRight -= 1
+      local[right].id = old[oldRight].id
+    }
+    for i in left..<right {
+      // Fragment block identities are scoped to this payload. The receiving
+      // document assigns persistent identities when applying the edit.
+      if clipboard { local[i].id = "b\(i)"; continue }
+      local[i].id = replaced.lowerBound + i < oldRight ? old[replaced.lowerBound + i].id : UUID().uuidString
+    }
+    var payloads: [(Int, Int, String)] = []
+    for run in runs where run.start < upper && NSMaxRange(run.range) > lower {
+      var at = max(lower, run.start)
+      // A preceding mark may span past this start, even for sorted runs.
+      // Locate each range independently, then walk only the blocks it covers.
+      var i = Self.index(at: at, in: offsets)
+      let end = min(upper, NSMaxRange(run.range))
+      while at < end {
+        let stop = i+1 < offsets.count ? min(end, offsets[i+1]) : end
+        if run.kind == "payload" {
+          for p in at..<stop where ns.character(at: p) == 0xfffc { payloads.append((i, p - offsets[i], run.value)) }
+        } else {
+          local[i].marks.append(RichRun(kind: run.kind, start: at - offsets[i], length: stop - at, value: run.value))
+        }
+        at = stop
+        i += 1
+      }
+    }
+    for (i, offset, payload) in payloads {
+      let marks = local[i].marks.filter { NSLocationInRange(offset, $0.range) }
+      if let table = HaruTableBlock.fromPayload(payload) {
+        local[i].objects.append(Object(id: "", offset: offset, kind: .table, table: table))
+      } else if let source = try? JSONDecoder().decode(String.self, from: Data(payload.utf8)) {
+        let image = marks.contains { $0.kind == "image" }
+        let math = marks.contains { $0.kind == "math" || ($0.kind == "fence" && ["math", "mathjax", "tex", "latex"].contains($0.value.lowercased())) }
+        local[i].objects.append(Object(id: "", offset: offset, kind: image ? .image : math ? .equation : .diagram, source: source))
+      }
+    }
+    for embed in embeds where embed.offset >= lower && embed.offset < upper {
+      let i = Self.index(at: embed.offset, in: offsets)
+      local[i].objects.append(Object(id: "", offset: embed.offset - offsets[i], kind: .media, attachment: embed.id))
+    }
+
+    // Reserve unaffected occurrences before matching replacements. Inserting a
+    // copy immediately before its original must not steal the original ID.
+    var anchored: [Int: Object] = [:]
+    var displaced: [Object] = []
+    if let previous {
+      for index in replaced {
+        for object in old[index].objects {
+          let at = previous.starts[index] + object.offset
+          if let edit = mappedEdit, !NSLocationInRange(at, edit.removed) {
+            let mapped = at < edit.removed.location ? at : at + edit.insertedLength - edit.removed.length
+            anchored[mapped] = object
+          } else { displaced.append(object) }
+        }
+      }
+    }
+    for i in local.indices {
+      local[i].objects.sort { $0.offset < $1.offset }
+      for j in local[i].objects.indices {
+        let obj = local[i].objects[j]
+        if let existing = anchored[offsets[i] + obj.offset], existing.kind == obj.kind,
+          existing.attachment == obj.attachment {
+          local[i].objects[j].id = existing.id
+        } else {
+          let match = displaced.firstIndex { $0.kind == obj.kind && $0.source == obj.source && $0.table == obj.table && $0.attachment == obj.attachment }
+            ?? displaced.firstIndex { $0.kind == obj.kind && $0.attachment == obj.attachment }
+          local[i].objects[j].id = match.map { displaced.remove(at: $0).id } ?? UUID().uuidString
+        }
+      }
+      local[i].kind = local[i].classify()
+    }
+    blocks = old
+    blocks.replaceSubrange(replaced, with: local)
+    starts = previous?.starts ?? []
+    starts.replaceSubrange(replaced, with: offsets)
+    let delta = ns.length - (previous?.length ?? 0)
+    if delta != 0 {
+      for i in (replaced.lowerBound + local.count)..<starts.count { starts[i] += delta }
+    }
+  }
+}
+
+struct HaruClipboardEmbed: Codable, Equatable, Sendable {
+  let offset: Int
+  let embedID: String
+  let mediaKey: String
+  let title: String
+  let kindRaw: String
+  let displayFraction: Double
+  let data: Data?
+}
+
+struct HaruRichClipboardFragment: Codable, Equatable, Sendable {
+  let richBlocks: SemanticBlocks
+  let embeds: [HaruClipboardEmbed]
+  var text: String { richBlocks.blocks.map(\.text).joined() }
+  var runs: [RichRun] { richBlocks.runs }
+
+  init(text: String, runs: [RichRun], embeds: [HaruClipboardEmbed]) {
+    self.embeds = embeds
+    richBlocks = SemanticBlocks(body: text, runs: runs,
+      embeds: embeds.map { DocumentEmbed(offset: $0.offset, id: $0.embedID) }, previous: nil, edit: nil, clipboard: true)
+  }
+}
+
+struct FragmentRepresentations: Decodable, Sendable {
+  let markdown: String
+  let plain: String
+  let html: String
+  let tsv: String?
+
+  static func export(_ data: Data) -> Self? {
+    guard let json = haruExportFragment(fragmentJson: String(decoding: data, as: UTF8.self)) else { return nil }
+    return try? JSONDecoder().decode(Self.self, from: Data(json.utf8))
+  }
+}

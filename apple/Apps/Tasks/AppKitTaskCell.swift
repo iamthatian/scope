@@ -2,6 +2,30 @@ import AppKit
 import Combine
 import SwiftUI
 
+enum TaskRowMode: Equatable, Sendable {
+  case active
+  case completed
+  case canceled
+  case trashed
+}
+
+struct TaskRowLayoutPart: Equatable {
+  let kind: String
+  let frame: CGRect
+  let enabled: Bool
+}
+
+struct TaskRowLayoutSnapshot: Equatable {
+  let mode: TaskRowMode
+  let isHistory: Bool
+  let width: CGFloat
+  let titleFrame: CGRect?
+  let trailingMinX: CGFloat
+  let parts: [TaskRowLayoutPart]
+  let overflowPropertyIDs: [TaskLinePriority]
+  let titleHasStrikethrough: Bool
+}
+
 @MainActor struct SubtreeDragBundle {
   let preview: NSImage
   let contentRect: CGRect
@@ -48,11 +72,56 @@ import SwiftUI
   private let tipID = UUID()
   private var parts = [Part]()
   private var overflowProperties = [BoardChip]()
+  private var lastTrailingMinX: CGFloat = 0
+  private var lastTitleHasStrikethrough = false
   private var access: [CellAction]?
+
+  private var rowMode: TaskRowMode {
+    guard let row = slot else { return .active }
+    if row.trashed { return .trashed }
+    if row.completed != nil { return .completed }
+    if row.canceled != nil { return .canceled }
+    return .active
+  }
+
+  func layoutSnapshot() -> TaskRowLayoutSnapshot {
+    let mapped = parts.map { part in
+      TaskRowLayoutPart(kind: part.target.layoutKind, frame: part.frame, enabled: part.enabled)
+    }
+    return TaskRowLayoutSnapshot(
+      mode: rowMode,
+      isHistory: model?.isHistory ?? false,
+      width: width,
+      titleFrame: frame(for: .title),
+      trailingMinX: lastTrailingMinX,
+      parts: mapped,
+      overflowPropertyIDs: overflowProperties.map(\.id),
+      titleHasStrikethrough: lastTitleHasStrikethrough
+    )
+  }
 
   private enum Target: Hashable {
     case select, complete, title, subtaskDisclosure, parentContext, restore, background, reference, time, focus, reminder, recurrence, more
     case property(TaskLinePriority)
+
+    var layoutKind: String {
+      switch self {
+      case .select: "select"
+      case .complete: "complete"
+      case .title: "title"
+      case .subtaskDisclosure: "subtaskDisclosure"
+      case .parentContext: "parentContext"
+      case .restore: "restore"
+      case .background: "background"
+      case .reference: "reference"
+      case .time: "time"
+      case .focus: "focus"
+      case .reminder: "reminder"
+      case .recurrence: "recurrence"
+      case .more: "more"
+      case .property(let p): "property.\(p.rawValue)"
+      }
+    }
   }
 
   private enum PartAppearance {
@@ -181,10 +250,27 @@ import SwiftUI
 
   private func ceilPixel(_ x: CGFloat) -> CGFloat { ceil(x * style.scale) / style.scale }
 
+  private func measuredWidth(
+    icon: NSImage?,
+    label: NSAttributedString?,
+    iconGap: CGFloat,
+    horizontalPadding: CGFloat = 0,
+    maxWidth: CGFloat? = nil
+  ) -> CGFloat {
+    let iconWidth = icon?.alignmentRect.width ?? 0
+    let labelWidth = ceilPixel(label?.size().width ?? 0)
+    let gap: CGFloat = (icon != nil && label != nil) ? iconGap : 0
+    let raw = ceilPixel(iconWidth + gap + labelWidth + horizontalPadding * 2)
+    if let maxWidth { return min(maxWidth, raw) }
+    return raw
+  }
+
   func configure(_ w: TaskList, row: Todo, section: TaskSection, properties: Set<TaskPropertyKey>,
     compactSubtasks: Bool = false, flatView: Bool = false,
     width: CGFloat, artwork: Artwork, style: TaskCellStyle) {
-    if task != row.id || model !== w {
+    let sameTask = task == row.id && model === w
+    let previousClosed = closed
+    if !sameTask {
       resetInteraction()
     }
     if slot == nil {
@@ -210,6 +296,14 @@ import SwiftUI
     if selecting { dismissPanel(); finishEditing(commit: true) }
     if w.editingRowID != row.id { finishEditing(commit: false) }
     rebuild()
+    if sameTask && previousClosed != closed && !w.isHistory
+      && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let layer {
+      let fade = CATransition()
+      fade.type = .fade
+      fade.duration = 0.16
+      fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      layer.add(fade, forKey: "title-completion-fade")
+    }
     if w.editingRowID == row.id { startField(row) }
     timer?.invalidate()
     timer = nil
@@ -243,13 +337,13 @@ import SwiftUI
 
   private func updateLeading(redraw: Bool = true) {
     guard let row = slot else { return }
-    let show = selecting || selected || hovered || state?.highlighted == true || focus != nil
+    let show = selected || hovered || state?.highlighted == true || focus != nil
     if let i = parts.firstIndex(where: { $0.target == .select }) {
       let title = selected ? String(localized: "Deselect") : String(localized: "Select")
       parts[i].name = title + " " + row.name
       parts[i].detail = selected ? String(localized: "Selected") : String(localized: "Not selected")
       parts[i].hint = title
-      parts[i].enabled = show
+      parts[i].enabled = show || selecting
       parts[i].icon = show ? icon(selected ? "checkmark.square.fill" : "square", TaskRowMetrics.selectionGlyph,
         selected ? boardColor(Kind.tasks.tint) : .secondaryLabelColor) : nil
       parts[i].alpha = selected ? 1 : NSColor.secondaryLabelColor.alphaComponent
@@ -260,27 +354,21 @@ import SwiftUI
     if let i = parts.firstIndex(where: { $0.target == .complete }), let w = model {
       let presentation = w.statePresentation(for: row)
       let isHot = hot == .complete
-      let symbol: String
+      let symbol: String = presentation.symbol
       let tint: NSColor
-      if isHot && presentation.showsCompletionPreviewOnHover {
-        symbol = "checkmark.circle"
-        tint = boardColor(HaruColors.statusDone).withAlphaComponent(0.78)
-      } else if presentation.isCompleted {
-        symbol = presentation.symbol
+      if presentation.isCompleted {
         tint = boardColor(HaruColors.statusDone)
       } else if presentation.isCanceled {
-        symbol = presentation.symbol
         tint = boardColor(HaruColors.secondaryTone(opacity: 0.7))
       } else if presentation.isWorkflow {
-        symbol = presentation.symbol
         let base = presentation.tint == .secondary
-          ? boardColor(HaruColors.secondaryTone(opacity: isHot ? 0.82 : 0.56))
+          ? boardColor(isHot ? Kind.tasks.tint : HaruColors.secondaryTone(opacity: 0.56))
           : boardColor(presentation.tint)
         tint = base
       } else {
-        symbol = presentation.symbol
-        tint = hovered
-          ? boardColor(HaruColors.primaryTone(opacity: 0.6))
+        // Animate/tint only when the pointer is over the control itself, never row hover.
+        tint = isHot
+          ? boardColor(Kind.tasks.tint)
           : boardColor(HaruColors.secondaryTone(opacity: 0.48))
       }
       parts[i].icon = icon(symbol, TaskRowMetrics.completionGlyph, tint)
@@ -341,19 +429,44 @@ import SwiftUI
     var x = row.trashed
       ? (TaskRowMetrics.rowLeading + TaskRowMetrics.selectionLane + CGFloat(depth) * TaskRowMetrics.indentation)
       : leading.contentX(depth: depth)
-    if let identifier {
-      let label = text(identifier, 10, digits: true)
-      let size = ceilPixel(label.size().width)
-      parts.append(Part(target: .reference, frame: rect(x, size), name: identifier, label: label))
-      x += size + 8
+
+    let right = max(0, width - 24)
+    let moreReserve: CGFloat = !row.trashed && !editing && !properties.isEmpty ? 22 : 0
+    var trailingRight = right - moreReserve
+
+    // 2. Protected right-aligned History timestamp lane.
+    if !row.trashed && w.isHistory, let date = row.completed ?? row.canceled {
+      let value = date.formatted(date: .omitted, time: .shortened)
+      let label = text(value, 10.5, color: .tertiaryLabelColor, digits: true)
+      let measured = measuredWidth(icon: nil, label: label, iconGap: 0)
+      let laneWidth = max(54, measured)
+      if trailingRight - laneWidth - 8 >= x + 56 {
+        let timeX = trailingRight - measured
+        parts.append(Part(target: .time, frame: rect(timeX, measured), name: value,
+          label: label, appearance: .annotation, interaction: .informational,
+          hint: date.formatted(date: .abbreviated, time: .shortened)))
+        trailingRight -= laneWidth + 8
+      }
     }
 
-    // 2. Critical trailing information: timer, history and recurrence.
+    // Compact identifier policy: omit identifier on deeply nested or narrow rows
+    // so the task title retains readable width.
+    if let identifier {
+      let label = text(identifier, 10, digits: true)
+      let size = measuredWidth(icon: nil, label: label, iconGap: 0)
+      let contentSpace = trailingRight - x
+      let showIdentifier = (contentSpace - (size + 8) >= 120) && !(depth >= 3 && contentSpace < 210)
+      if showIdentifier {
+        parts.append(Part(target: .reference, frame: rect(x, size), name: identifier, label: label))
+        x += size + 8
+      }
+    }
+
+    // 3. Critical trailing information: restore, active focus timer, reminder, recurrence.
     var suffix = [Part]()
     func suffixPart(_ target: Target, _ title: String, _ symbol: NSImage?, _ label: NSAttributedString?,
       iconGap: CGFloat = 3, hint: String? = nil) {
-      let gap = symbol != nil && label != nil ? iconGap : 0
-      let length = (symbol?.alignmentRect.width ?? 0) + ceilPixel(label?.size().width ?? 0) + gap
+      let length = measuredWidth(icon: symbol, label: label, iconGap: iconGap)
       suffix.append(Part(target: target, frame: rect(0, length), name: title, icon: symbol,
         iconGap: iconGap, label: label, appearance: .annotation, interaction: .command, hint: hint))
     }
@@ -363,14 +476,6 @@ import SwiftUI
       suffix[suffix.count - 1].interaction = .command
       suffix[suffix.count - 1].hint = String(localized: "Restore")
     } else {
-      if row.recurrence != nil {
-        suffixPart(.recurrence, String(localized: "Repeating"), icon("repeat", 10.5, .tertiaryLabelColor), nil,
-          hint: String(localized: "Repeating"))
-      }
-      if row.reminder != nil {
-        suffixPart(.reminder, String(localized: "Reminder"), icon("bell", 10.5, .tertiaryLabelColor), nil,
-          hint: String(localized: "Reminder set"))
-      }
       if let start = row.focusStart {
         let seconds = Int(abs(start.timeIntervalSinceNow))
         let value = seconds >= 3600 ? String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
@@ -378,13 +483,17 @@ import SwiftUI
         suffixPart(.focus, value, icon("timer", 10, boardColor(Kind.tasks.tint)),
           text(value, 11.5, color: boardColor(Kind.tasks.tint), digits: true))
       }
-      if w.isHistory, let date = row.completed ?? row.canceled {
-        let value = date.formatted(date: .omitted, time: .shortened)
-        suffixPart(.time, value, nil, text(value, 10, color: .tertiaryLabelColor, digits: true))
+      if row.reminder != nil {
+        suffixPart(.reminder, String(localized: "Reminder"), icon("bell", 10.5, .tertiaryLabelColor), nil,
+          hint: String(localized: "Reminder set"))
+      }
+      if row.recurrence != nil {
+        suffixPart(.recurrence, String(localized: "Repeating"), icon("repeat", 10.5, .tertiaryLabelColor), nil,
+          hint: String(localized: "Repeating"))
       }
     }
 
-    // 3. Combined subtask count / disclosure control after the title.
+    // 4. Combined subtask count / disclosure control after the title.
     var disclosure: Part?
     var disclosureReserve: CGFloat = 0
     if !row.trashed, !editing, let counts = children, counts.count == 2 {
@@ -414,8 +523,8 @@ import SwiftUI
       }
     }
 
-    // 4. Local annotations: tags, blocked state, and flat parent context.
-    var annotations = [Part]()
+    // 5. Local annotations (blocked, status, tags, parent context) and trailing properties.
+    var annotations = [(BoardChip?, Part)]()
     var parentPart: Part?
     let fields = BoardFields(w: w, row: row, properties: properties, columnStage: nil,
       section: section, leadingControls: true)
@@ -427,8 +536,7 @@ import SwiftUI
         let textColor = hasColor ? chip.tint : NSColor.secondaryLabelColor
         let value = chip.value ?? (chip.iconOnlyWhenEmpty ? nil : chip.title)
         let label = value.map { text($0, 11, color: textColor) }
-        let labelWidth = ceilPixel(label?.size().width ?? 0)
-        let width = min(160, ceilPixel(labelWidth + 12))
+        let width = measuredWidth(icon: nil, label: label, iconGap: 0, horizontalPadding: 6, maxWidth: 160)
         return Part(target: .property(chip.id), frame: rect(0, width, 18), name: chip.title,
           detail: chip.value, icon: nil, iconGap: 0, label: label,
           tagTint: hasColor ? chip.tint : nil,
@@ -440,10 +548,8 @@ import SwiftUI
       let label = value.map {
         text($0, 11, color: chip.tint == .secondaryLabelColor ? .secondaryLabelColor : chip.tint)
       }
-      let iconWidth = image?.alignmentRect.width ?? 0
-      let labelWidth = ceilPixel(label?.size().width ?? 0)
       let gap: CGFloat = image != nil && label != nil ? 4 : 0
-      let width = min(180, ceilPixel(iconWidth + gap + labelWidth))
+      let width = measuredWidth(icon: image, label: label, iconGap: gap, maxWidth: 180)
       return Part(target: .property(chip.id), frame: rect(0, width, 20), name: chip.title,
         detail: chip.value, icon: image, iconGap: gap, label: label,
         appearance: annotation ? .annotation : .plainText,
@@ -455,6 +561,7 @@ import SwiftUI
       : nil
     let chips = fields.chips(showEmpty: false)
     let populated = Set(chips.map(\.id))
+    var tagAnnotations = [(BoardChip?, Part)]()
     for chip in chips {
       if compactSubtasks && depth > 0, chip.id == .project, let parentTask,
         row.collectionID == parentTask.collectionID {
@@ -462,37 +569,42 @@ import SwiftUI
       }
       let part = chipPart(chip, annotation: chip.id == .labels)
       if chip.id == .labels {
-        annotations.append(part)
+        tagAnnotations.append((chip, part))
       } else {
         trailing.append((chip.id, chip, part))
       }
     }
-    let statePresentation = w.statePresentation(for: row)
-    if !row.trashed, let statusText = statePresentation.statusLabel(mode: w.statusLabelMode),
-      let stage = statePresentation.stage {
-      // Lifecycle circle carries workflow color; optional status text stays neutral secondary.
-      let label = text(statusText, 11, color: .secondaryLabelColor)
-      let width = min(140, ceilPixel(label.size().width))
-      annotations.append(Part(target: .property(.status), frame: rect(0, width, 20),
-        name: TaskPropertyKey.status.title, detail: stage.name, label: label,
-        appearance: .annotation, interaction: .propertyEditor, hint: String(localized: "Change status: \(stage.name)")))
-    }
+    // Critical annotation first: Blocked
     if properties.contains(.blocked), !closed, w.plan.blocked.contains(row.id) {
       let blockedTint = boardColor(HaruColors.statusBlocked)
       let label = text(String(localized: "Blocked"), 11, color: blockedTint)
       let image = TaskGlyphImages.blocked(size: 11.5, tint: blockedTint, dark: style.scheme)
       let gap: CGFloat = 4
-      let width = min(140, ceilPixel(image.alignmentRect.width + gap + ceilPixel(label.size().width)))
+      let width = measuredWidth(icon: image, label: label, iconGap: gap, maxWidth: 140)
       let detail = w.blockedTooltipDetail(for: row)
-      annotations.append(Part(target: .property(.blocked), frame: rect(0, width, 20),
+      let chip = BoardChip(id: .blocked, title: String(localized: "Blocked"), icon: "hand.raised", value: detail)
+      annotations.append((chip, Part(target: .property(.blocked), frame: rect(0, width, 20),
         name: String(localized: "Blocked"), detail: detail, icon: image, iconGap: gap, label: label,
         appearance: .annotation, interaction: .command,
-        hint: detail ?? String(localized: "Blocked")))
+        hint: detail ?? String(localized: "Blocked"))))
     }
+    // Workflow status label annotation
+    let statePresentation = w.statePresentation(for: row)
+    if !row.trashed, let statusText = statePresentation.statusLabel(mode: w.statusLabelMode),
+      let stage = statePresentation.stage {
+      let label = text(statusText, 11, color: .secondaryLabelColor)
+      let width = measuredWidth(icon: nil, label: label, iconGap: 0, maxWidth: 140)
+      let chip = BoardChip(id: .status, title: TaskPropertyKey.status.title, icon: stage.symbol, value: stage.name)
+      annotations.append((chip, Part(target: .property(.status), frame: rect(0, width, 20),
+        name: TaskPropertyKey.status.title, detail: stage.name, label: label,
+        appearance: .annotation, interaction: .propertyEditor, hint: String(localized: "Change status: \(stage.name)"))))
+    }
+    // Secondary inline annotations: labels/tags
+    annotations.append(contentsOf: tagAnnotations)
     if flatView && !editing && !row.trashed,
       let pid = row.parentID, let parent = w.item(UUID(uuidString: pid)) {
       let label = text("↳ " + parent.name, 11.5, color: .tertiaryLabelColor)
-      let length = min(140, ceilPixel(label.size().width))
+      let length = measuredWidth(icon: nil, label: label, iconGap: 0, maxWidth: 140)
       parentPart = Part(target: .parentContext, frame: rect(0, length, 18),
         name: String(localized: "Subtask of \(parent.name)"), detail: parent.name,
         label: label, appearance: .annotation, interaction: .informational,
@@ -503,21 +615,32 @@ import SwiftUI
       let day = short ? date.formatted(.dateTime.month().day()) : date.formatted(date: .abbreviated, time: .omitted)
       let title = String(localized: "Created \(day)")
       let label = text(title, 10, color: .secondaryLabelColor)
-      let width = min(140, ceilPixel(label.size().width))
+      let width = measuredWidth(icon: nil, label: label, iconGap: 0, maxWidth: 140)
       trailing.append((.created, BoardChip(id: .created, title: title, icon: "", value: title), Part(
         target: .property(.created), frame: rect(0, width, 20), name: title, detail: title,
         label: label, appearance: .plainText, interaction: .propertyEditor,
         hint: date.formatted(date: .long, time: .shortened))))
     }
-    let afterTitleWidth = disclosureReserve
-      + annotations.reduce(0) { $0 + min($1.frame.width, 140) + 6 }
-      + (parentPart.map { $0.frame.width + 8 } ?? 0)
-    let suffixWidth = suffix.reduce(0) { $0 + $1.frame.width + 8 }
-    let right = width - 24
-    let moreReserve: CGFloat = !row.trashed && !editing && !properties.isEmpty ? 22 : 0
-    let propertyRight = right - moreReserve
-    let readableTitle = min(180, max(84, (width - x) * 0.38))
-    let propertyLimit = max(0, propertyRight - x - suffixWidth - afterTitleWidth - readableTitle - 12)
+
+    // 6. Place critical suffix items from trailingRight moving left.
+    var propertyRight = trailingRight
+    for var part in suffix {
+      let minTitleSpace: CGFloat = (part.target == .focus || part.target == .restore) ? 48 : 84
+      let candidateX = propertyRight - part.frame.width
+      if candidateX >= x + minTitleSpace {
+        part.frame.origin.x = candidateX
+        parts.append(part)
+        propertyRight = candidateX - 8
+      }
+    }
+
+    // 7. Allocate trailing properties by descending priority while protecting
+    // a readable title and subtask disclosure.
+    let availableSpan = max(0, propertyRight - x)
+    let readableTitle = editing ? max(120, availableSpan * 0.55) : min(180, max(84, availableSpan * 0.38))
+    let protectedDisclosure = (disclosure != nil && availableSpan - readableTitle >= disclosureReserve)
+      ? disclosureReserve : 0
+    let propertyLimit = max(0, propertyRight - x - readableTitle - protectedDisclosure - 12)
     let spacing = TaskRowMetrics.propertySpacing
     var remaining = propertyLimit
     var keep = Set<TaskLinePriority>()
@@ -529,63 +652,72 @@ import SwiftUI
       }
     }
     let used = propertyLimit - remaining
-    var propertyX = propertyRight - used
+    let propertyStart = propertyRight - used
+    var propertyCursor = propertyStart
     if used > 0 {
       for (rank, _, part) in trailing where keep.contains(rank) {
         var placed = part
-        placed.frame.origin.x = propertyX
+        placed.frame.origin.x = propertyCursor
         parts.append(placed)
-        propertyX += part.frame.width + spacing
+        propertyCursor += part.frame.width + spacing
       }
-      propertyX -= spacing
-    } else {
-      propertyX = propertyRight
     }
-    var trailingLeft = propertyX - (used > 0 ? 8 : 0)
-    for var part in suffix {
-      trailingLeft -= part.frame.width
-      part.frame.origin.x = trailingLeft
-      parts.append(part)
-      trailingLeft -= 8
-    }
-    // 5. Title and identifier protect readable content before optional metadata.
-    let titleBudget = max(0, trailingLeft - x - 12 - afterTitleWidth)
-    let title = text(row.name, 14, color: closed || row.title.isEmpty ? .secondaryLabelColor : .labelColor, strike: closed)
+    let trailingLeft = max(x, propertyStart - (used > 0 ? 8 : 0))
+    lastTrailingMinX = trailingLeft
+
+    // 8. Title, disclosure, inline annotations, and parent context stay strictly
+    // inside [x, trailingLeft]. Annotations participate in overflow instead of
+    // starving the title.
+    let useCompletedTitleStyle = closed && !w.isHistory
+    lastTitleHasStrikethrough = useCompletedTitleStyle
+    let titleColor: NSColor = (useCompletedTitleStyle || row.title.isEmpty) ? .secondaryLabelColor : .labelColor
+    let title = text(row.name, 14, color: titleColor, strike: useCompletedTitleStyle)
+    let titleAvailable = max(0, trailingLeft - x)
+    let canShowDisclosure = disclosure != nil && (titleAvailable - disclosureReserve >= 48)
+    let titleBudget = max(0, titleAvailable - (canShowDisclosure ? disclosureReserve : 0))
     let length = editing ? titleBudget : min(titleBudget, ceilPixel(title.size().width))
     parts.append(Part(target: .title, frame: rect(x, length, editing ? 17 : 18), name: row.name,
       label: title, interaction: .propertyEditor))
     var cursorX = x + length
-    if var disclosure {
-      disclosure.frame.origin.x = min(cursorX + 6, max(cursorX, trailingLeft - disclosure.frame.width))
-      if disclosure.frame.maxX <= trailingLeft + 1 {
+    if canShowDisclosure, var disclosure {
+      disclosure.frame.origin.x = cursorX + 6
+      if disclosure.frame.maxX <= trailingLeft {
         parts.append(disclosure)
         cursorX = disclosure.frame.maxX
       }
     }
-    for var annotation in annotations {
-      annotation.frame.origin.x = cursorX + 6
-      let available = trailingLeft - annotation.frame.origin.x
-      guard available >= 20 else { continue }
+    var omittedAnnotations = [(TaskLinePriority, BoardChip)]()
+    for (chip, var annotation) in annotations {
+      let originX = cursorX + 6
+      let available = trailingLeft - originX
+      let minRequired = min(annotation.frame.width, 36)
+      guard available >= minRequired else {
+        if let chip { omittedAnnotations.append((chip.id, chip)) }
+        continue
+      }
+      annotation.frame.origin.x = originX
       annotation.frame.size.width = min(annotation.frame.width, available)
       cursorX = annotation.frame.maxX
       parts.append(annotation)
     }
     if var parentPart {
-      parentPart.frame.origin.x = cursorX + 8
-      let available = trailingLeft - parentPart.frame.origin.x
-      if available >= 24 {
+      let originX = cursorX + 8
+      let available = trailingLeft - originX
+      if available >= 36 {
+        parentPart.frame.origin.x = originX
         parentPart.frame.size.width = min(parentPart.frame.width, available)
         cursorX = parentPart.frame.maxX
         parts.append(parentPart)
       }
     }
-    // Overflow includes both populated properties omitted by width and
-    // unassigned properties that remain directly editable.
+    // Overflow includes populated properties omitted by width (both trailing and
+    // inline annotations) plus unassigned properties that remain directly editable.
     let empty = fields.chips(showEmpty: true).filter { !populated.contains($0.id) }
     let omitted = trailing.filter { !keep.contains($0.0) }
     var overflow = [BoardChip]()
     var seen = Set<TaskLinePriority>()
     for (rank, chip, _) in omitted where seen.insert(rank).inserted { overflow.append(chip) }
+    for (rank, chip) in omittedAnnotations where seen.insert(rank).inserted { overflow.append(chip) }
     for chip in empty where seen.insert(chip.id).inserted { overflow.append(chip) }
     overflowProperties = overflow
     if !overflow.isEmpty && moreReserve > 0 {
@@ -643,9 +775,25 @@ import SwiftUI
   private var disclosureCountLayer: CALayer?
   private var disclosureChevronLayer: CALayer?
   private var disclosureVisual: DisclosureVisual?
+  private var completionLayer: CALayer?
+  private var completionFillLayer: CAShapeLayer?
+  private var completionRingLayer: CAShapeLayer?
+  private var completionCheckLayer: CAShapeLayer?
+  private var completionSymbolLayer: CALayer?
+  private var completionVisual: CompletionVisual?
   private var canSeparateControls: Bool {
     !closed && focus == nil && pressed == nil &&
       panelTarget == nil && field == nil
+  }
+
+  private struct CompletionVisual: Equatable {
+    let taskID: UUID
+    let isCompleted: Bool
+    let isCanceled: Bool
+    let isWorkflow: Bool
+    let isHot: Bool
+    let isPressed: Bool
+    let symbol: String
   }
 
   private struct DisclosureVisual: Equatable {
@@ -795,6 +943,238 @@ import SwiftUI
     disclosureVisual = nil
   }
 
+  private func ensureCompletionLayers(on host: CALayer) -> (CALayer, CAShapeLayer, CAShapeLayer, CAShapeLayer, CALayer) {
+    let base: CALayer
+    if let completionLayer {
+      base = completionLayer
+    } else {
+      base = CALayer()
+      base.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+      base.masksToBounds = false
+      completionLayer = base
+    }
+    if base.superlayer !== host { host.addSublayer(base) }
+    let fill: CAShapeLayer
+    if let completionFillLayer {
+      fill = completionFillLayer
+    } else {
+      fill = CAShapeLayer()
+      fill.strokeColor = nil
+      base.addSublayer(fill)
+      completionFillLayer = fill
+    }
+    let ring: CAShapeLayer
+    if let completionRingLayer {
+      ring = completionRingLayer
+    } else {
+      ring = CAShapeLayer()
+      ring.fillColor = nil
+      ring.lineWidth = 1.45
+      base.addSublayer(ring)
+      completionRingLayer = ring
+    }
+    let check: CAShapeLayer
+    if let completionCheckLayer {
+      check = completionCheckLayer
+    } else {
+      check = CAShapeLayer()
+      check.fillColor = nil
+      check.lineWidth = 1.7
+      check.lineCap = .round
+      check.lineJoin = .round
+      base.addSublayer(check)
+      completionCheckLayer = check
+    }
+    let symbol: CALayer
+    if let completionSymbolLayer {
+      symbol = completionSymbolLayer
+    } else {
+      symbol = CALayer()
+      symbol.contentsGravity = .center
+      base.addSublayer(symbol)
+      completionSymbolLayer = symbol
+    }
+    return (base, fill, ring, check, symbol)
+  }
+
+  private func hideCompletionLayer() {
+    completionLayer?.removeAllAnimations()
+    completionFillLayer?.removeAllAnimations()
+    completionRingLayer?.removeAllAnimations()
+    completionCheckLayer?.removeAllAnimations()
+    completionSymbolLayer?.removeAllAnimations()
+    completionLayer?.isHidden = true
+    completionVisual = nil
+  }
+
+  private func animateCompletion(_ targetLayer: CALayer, keyPath: String, from: Any, to: Any, duration: CFTimeInterval) {
+    let animation = CABasicAnimation(keyPath: keyPath)
+    animation.fromValue = from
+    animation.toValue = to
+    animation.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : duration
+    animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    targetLayer.add(animation, forKey: "completion-\(keyPath)")
+  }
+
+  private func updateCompletionControl(on host: CALayer) {
+    guard let part = parts.first(where: { $0.target == .complete }),
+      let w = model, let row = slot, let style else {
+      hideCompletionLayer()
+      return
+    }
+    let presentation = w.statePresentation(for: row)
+    let isHot = hot == .complete && style.interactive && !selecting
+    let isPressed = pressed == .complete && style.interactive && !selecting
+    let isRegularCircular = !presentation.isWorkflow && !presentation.isCanceled
+
+    let (base, fillLayer, ringLayer, checkLayer, symbolLayer) = ensureCompletionLayers(on: host)
+    base.isHidden = false
+    let r = frame(part)
+    base.bounds = CGRect(origin: .zero, size: r.size)
+    base.position = CGPoint(x: r.midX, y: r.midY)
+
+    let diameter: CGFloat = 15
+    let circleRect = CGRect(
+      x: (r.width - diameter) / 2,
+      y: (r.height - diameter) / 2,
+      width: diameter,
+      height: diameter
+    )
+    let circlePath = CGPath(ellipseIn: circleRect, transform: nil)
+    fillLayer.frame = base.bounds
+    fillLayer.path = circlePath
+    ringLayer.frame = base.bounds
+    ringLayer.path = circlePath
+    checkLayer.frame = base.bounds
+    let checkPath = CGMutablePath()
+    let cx = circleRect.minX
+    let cy = circleRect.minY
+    checkPath.move(to: CGPoint(x: cx + diameter * 0.28, y: cy + diameter * 0.52))
+    checkPath.addLine(to: CGPoint(x: cx + diameter * 0.44, y: cy + diameter * 0.68))
+    checkPath.addLine(to: CGPoint(x: cx + diameter * 0.74, y: cy + diameter * 0.34))
+    checkLayer.path = checkPath
+    symbolLayer.frame = base.bounds
+    symbolLayer.contentsScale = style.scale
+
+    let accentColor = boardColor(Kind.tasks.tint)
+    let doneColor = boardColor(HaruColors.statusDone)
+    let neutralRingColor = boardColor(HaruColors.secondaryTone(opacity: 0.48))
+    let hoverFillColor = accentColor.withAlphaComponent(0.14)
+
+    let targetRingColor: CGColor
+    let targetFillColor: CGColor
+    if isRegularCircular {
+      if presentation.isCompleted {
+        targetRingColor = doneColor.cgColor
+        targetFillColor = doneColor.cgColor
+      } else if isHot {
+        targetRingColor = accentColor.cgColor
+        targetFillColor = hoverFillColor.cgColor
+      } else {
+        targetRingColor = neutralRingColor.cgColor
+        targetFillColor = NSColor.clear.cgColor
+      }
+      ringLayer.isHidden = false
+      fillLayer.isHidden = false
+      checkLayer.isHidden = false
+      symbolLayer.isHidden = true
+      symbolLayer.contents = nil
+    } else {
+      ringLayer.isHidden = true
+      checkLayer.isHidden = true
+      symbolLayer.isHidden = false
+      let wfHoverFill: CGColor
+      if isHot && !presentation.isCompleted && !presentation.isCanceled {
+        let tint = presentation.tint == .secondary ? accentColor : boardColor(presentation.tint)
+        wfHoverFill = tint.withAlphaComponent(0.14).cgColor
+      } else {
+        wfHoverFill = NSColor.clear.cgColor
+      }
+      fillLayer.isHidden = false
+      targetFillColor = wfHoverFill
+      targetRingColor = NSColor.clear.cgColor
+      symbolLayer.contents = chipImage(part)
+    }
+
+    let previous = completionVisual
+    let visual = CompletionVisual(
+      taskID: row.id,
+      isCompleted: presentation.isCompleted,
+      isCanceled: presentation.isCanceled,
+      isWorkflow: presentation.isWorkflow,
+      isHot: isHot,
+      isPressed: isPressed,
+      symbol: presentation.symbol
+    )
+    completionVisual = visual
+    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    let sameTask = previous?.taskID == visual.taskID
+
+    let oldFill = fillLayer.fillColor ?? NSColor.clear.cgColor
+    let oldRing = ringLayer.strokeColor ?? neutralRingColor.cgColor
+    let oldCheckOpacity = checkLayer.opacity
+
+    fillLayer.fillColor = targetFillColor
+    ringLayer.strokeColor = targetRingColor
+    checkLayer.strokeColor = NSColor.white.cgColor
+    checkLayer.opacity = (isRegularCircular && presentation.isCompleted) ? 1 : 0
+    fillLayer.transform = CATransform3DIdentity
+    base.transform = (!reduceMotion && isPressed)
+      ? CATransform3DMakeScale(0.88, 0.88, 1)
+      : CATransform3DIdentity
+
+    guard sameTask, let previous else {
+      base.removeAllAnimations()
+      fillLayer.removeAllAnimations()
+      ringLayer.removeAllAnimations()
+      checkLayer.removeAllAnimations()
+      return
+    }
+
+    // 1. Completion / Reopen transition
+    if previous.isCompleted != visual.isCompleted {
+      if visual.isCompleted {
+        if !reduceMotion {
+          let settle = CAKeyframeAnimation(keyPath: "transform.scale")
+          settle.values = [previous.isPressed ? 0.88 : 0.96, 1.06, 1.0]
+          settle.keyTimes = [0, 0.55, 1]
+          settle.duration = 0.18
+          settle.timingFunction = CAMediaTimingFunction(name: .easeOut)
+          base.add(settle, forKey: "completion-settle")
+          animateCompletion(fillLayer, keyPath: "transform.scale", from: 0.55, to: 1.0, duration: 0.18)
+        }
+        animateCompletion(fillLayer, keyPath: "fillColor", from: oldFill, to: targetFillColor, duration: 0.18)
+        animateCompletion(ringLayer, keyPath: "strokeColor", from: oldRing, to: targetRingColor, duration: 0.18)
+        animateCompletion(checkLayer, keyPath: "opacity", from: oldCheckOpacity, to: Float(1), duration: 0.18)
+      } else {
+        if !reduceMotion {
+          animateCompletion(fillLayer, keyPath: "transform.scale", from: 1.0, to: 0.6, duration: 0.14)
+        }
+        animateCompletion(fillLayer, keyPath: "fillColor", from: oldFill, to: targetFillColor, duration: 0.14)
+        animateCompletion(ringLayer, keyPath: "strokeColor", from: oldRing, to: targetRingColor, duration: 0.14)
+        animateCompletion(checkLayer, keyPath: "opacity", from: oldCheckOpacity, to: Float(0), duration: 0.14)
+      }
+      return
+    }
+
+    // 2. Press down / release
+    if previous.isPressed != visual.isPressed && !reduceMotion {
+      let fromScale: CGFloat = previous.isPressed ? 0.88 : 1.0
+      let toScale: CGFloat = visual.isPressed ? 0.88 : 1.0
+      let duration: CFTimeInterval = visual.isPressed ? 0.07 : 0.10
+      animateCompletion(base, keyPath: "transform.scale", from: fromScale, to: toScale, duration: duration)
+    }
+
+    // 3. Control hover enter / exit (100 ms enter, 120 ms exit)
+    if previous.isHot != visual.isHot {
+      let duration: CFTimeInterval = visual.isHot ? 0.10 : 0.12
+      animateCompletion(fillLayer, keyPath: "fillColor", from: oldFill, to: targetFillColor, duration: duration)
+      if isRegularCircular {
+        animateCompletion(ringLayer, keyPath: "strokeColor", from: oldRing, to: targetRingColor, duration: duration)
+      }
+    }
+  }
+
   private func updateControls() {
     guard let layer else { return }
     CATransaction.begin()
@@ -821,7 +1201,7 @@ import SwiftUI
     var used = 0
     if controlsSeparated {
       for part in parts where part.usesControlLayer {
-        if part.target == .subtaskDisclosure { continue }
+        if part.target == .subtaskDisclosure || part.target == .complete { continue }
         // Reserve the same layer index for the checkbox in both modes.
         // Revealing it must not shift every property to another layer.
         if used == controlLayers.count {
@@ -850,6 +1230,7 @@ import SwiftUI
       }
     }
     while controlLayers.count > used { controlLayers.removeLast().removeFromSuperlayer() }
+    updateCompletionControl(on: layer)
     if let disclosure {
       if controlsSeparated {
         updateDisclosure(disclosure, on: layer)
@@ -868,23 +1249,27 @@ import SwiftUI
     var paintedWidth: CGFloat?
     if controlsSeparated, !selected, state?.highlighted != true, excerpt == nil,
       !style.rtl, bounds.minX == 0 {
-      // Parts are in reading order. Include symbol overhang and any trailing
-      // reminder, timer or disclosure. The control layers keep full hit areas.
-      if let last = parts.last(where: { !$0.usesControlLayer && $0.target != .select }) {
+      // Compute maximum maxX across all non-control parts rather than relying on
+      // array order, so trailing metadata and annotations are never clipped.
+      if let maxPartX = parts.lazy
+        .filter({ !$0.usesControlLayer && $0.target != .select })
+        .map(\.frame.maxX)
+        .max() {
         let depth = flatView ? 0 : TaskRowMetrics.clampedDepth(state?.depth ?? 0)
-        paintedWidth = max(ceil(last.frame.maxX + 12),
+        paintedWidth = max(ceil(maxPartX + 12),
           ceil(TaskRowMetrics.titleX(depth: depth, showsPriority: properties.contains(.priority))))
       }
     }
+    let hasCompletionLayer = layer != nil && parts.contains(where: { $0.target == .complete })
     if !updateTaskBacking(scale: style.scale, paintedWidth: paintedWidth, paint: {
-      render(bounds, excludingControls: controlsSeparated)
+      render(bounds, excludingControls: controlsSeparated, excludingCompletion: hasCompletionLayer)
     }) { controlsSeparated = false }
     updateControls()
   }
 
   override func draw(_ dirtyRect: NSRect) { render(dirtyRect) }
 
-  private func render(_ dirtyRect: NSRect, excludingControls: Bool = false) {
+  private func render(_ dirtyRect: NSRect, excludingControls: Bool = false, excludingCompletion: Bool = false) {
     guard style != nil, let context = NSGraphicsContext.current?.cgContext else { return }
     let depth = flatView ? 0 : TaskRowMetrics.clampedDepth(state?.depth ?? 0)
     let selectionRect = CGRect(x: TaskRowMetrics.rowHighlightInset, y: 0,
@@ -904,6 +1289,7 @@ import SwiftUI
     // stacking a global alpha wash that makes the whole row look disabled.
     let opacity: CGFloat = 1
     for part in parts where dirtyRect.intersects(frame(part)) {
+      if excludingCompletion && part.target == .complete { continue }
       if excludingControls && part.usesControlLayer { continue }
       if part.target == .title && field != nil { continue }
       let r = frame(part)
@@ -1087,9 +1473,13 @@ import SwiftUI
   }
 
   func movePointer(to point: CGPoint) {
-    if !hovered { hovered = true; updateLeading(redraw: false) }
+    let entered = !hovered
+    if entered { hovered = true; updateLeading(redraw: false) }
     let next = target(at: convert(point, from: nil))
-    guard next != hot else { return }
+    if next == hot {
+      if entered { refreshHover() }
+      return
+    }
     let previous = hot
     clearTip()
     hot = next
@@ -1099,7 +1489,49 @@ import SwiftUI
     refreshHover()
     guard let part = parts.first(where: { $0.target == next }), let hint = part.hint,
       !(selecting && next == .title), window != nil else { return }
-    let tip = HaruTooltipContent(title: hint, description: part.detail)
+    var tip = HaruTooltipContent(title: hint)
+    if let w = model, let row = slot {
+      switch part.target {
+      case .property(let key):
+        if let preview = w.propertyPreview(key, for: row) {
+          tip = preview
+        } else if key == .priority {
+          tip.title = String(localized: "Change priority: \(part.detail ?? hint)")
+        } else if key != .blocked && key != .status && key != .created {
+          tip.description = part.detail
+        }
+      case .complete:
+        if w.statePresentation(for: row).isWorkflow { tip.shortcut = .init("S") }
+      case .subtaskDisclosure:
+        tip.description = part.detail
+        let parentID = row.id.uuidString
+        let children = w.items.lazy.filter { $0.parentID == parentID && !$0.trashed }
+        tip.details = children.prefix(3).map { child in
+          let stage = w.stage(child)
+          return .init(label: stage.name, value: child.name, systemImage: stage.symbol)
+        }
+      case .parentContext:
+        if let id = row.parentID, let parent = w.item(UUID(uuidString: id)) {
+          tip.description = [w.stage(parent).name, w.propertyRecord(parent.collectionID)?.name]
+            .compactMap { $0 }.joined(separator: " · ")
+        }
+      case .reminder:
+        tip.title = String(localized: "Reminder")
+        tip.description = row.reminder?.formatted(date: .complete, time: .shortened)
+      case .more:
+        tip.description = overflowProperties.map(\.title).joined(separator: ", ")
+      default: break
+      }
+    }
+    switch part.target {
+    case .property(.priority): tip.shortcut = .init("P")
+    case .property(.labels): tip.shortcut = .init("L")
+    case .property(.status): tip.shortcut = .init("S")
+    case .property(.date): tip.shortcut = .init("D")
+    case .reminder: tip.shortcut = .init("H", modifiers: ["⇧"])
+    default: break
+    }
+    tip.preferredPlacement = .top
     _ = haruRequestTooltip(id: tipID, content: tip, in: frame(part))
   }
 
@@ -1118,21 +1550,51 @@ import SwiftUI
     focus = nil
     let point = convert(event.locationInWindow, from: nil)
     pressed = target(at: point)
-    needsDisplay = true
-  }
-
-  override func mouseDragged(with event: NSEvent) {
-    if target(at: convert(event.locationInWindow, from: nil)) != pressed { pressed = nil; needsDisplay = true }
-  }
-
-  override func mouseUp(with event: NSEvent) {
-    defer { pressed = nil; needsDisplay = true }
-    if let pressed, target(at: convert(event.locationInWindow, from: nil)) == pressed {
-      activate(pressed, modifiers: event.modifierFlags)
+    if pressed == .complete, let layer {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      updateCompletionControl(on: layer)
+      CATransaction.commit()
+    } else {
+      needsDisplay = true
     }
   }
 
-  private func activate(_ target: Target, modifiers: NSEvent.ModifierFlags = []) {
+  override func mouseDragged(with event: NSEvent) {
+    let next = target(at: convert(event.locationInWindow, from: nil))
+    if next != pressed {
+      let wasComplete = pressed == .complete
+      pressed = nil
+      if wasComplete, let layer {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        updateCompletionControl(on: layer)
+        CATransaction.commit()
+      } else {
+        needsDisplay = true
+      }
+    }
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    let previousPressed = pressed
+    let point = convert(event.locationInWindow, from: nil)
+    let matched = previousPressed != nil && target(at: point) == previousPressed
+    pressed = nil
+    if matched, let target = previousPressed {
+      activate(target, modifiers: event.modifierFlags, at: point)
+    }
+    if previousPressed == .complete, let layer {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      updateCompletionControl(on: layer)
+      CATransaction.commit()
+    } else {
+      needsDisplay = true
+    }
+  }
+
+  private func activate(_ target: Target, modifiers: NSEvent.ModifierFlags = [], at point: CGPoint? = nil) {
     haruDismissTooltips(reason: .activated)
     guard let w = model, let row = slot, style.interactive else { return }
     switch target {
@@ -1160,7 +1622,7 @@ import SwiftUI
     case .title:
       if !modifiers.intersection([.shift, .command]).isEmpty { w.choose(row.id, in: w.visible) }
       else if w.selecting { w.toggleSelection(row.id, in: w.visible) }
-      else { rename() }
+      else { rename(at: point) }
     case .more:
       guard !w.selecting, !Privacy.shared.locked, let rect = frame(for: .more) else { return }
       let commands = BoardCommands(w: w, row: row)
@@ -1243,17 +1705,17 @@ import SwiftUI
 
   // MARK: Inline rename
 
-  private func rename() {
+  private func rename(at clickPoint: CGPoint? = nil) {
     guard let w = model, let row = slot, !row.trashed, !w.selecting else { return }
     window?.makeFirstResponder(nil)
     w.beginCellRename(row.id)
     state = TaskCellState(w, row)
     renameStarted?(row.id)
     rebuild()
-    startField(row)
+    startField(row, at: clickPoint)
   }
 
-  private func startField(_ row: Todo) {
+  private func startField(_ row: Todo, at clickPoint: CGPoint? = nil) {
     guard field == nil, let rect = frame(for: .title) else { return }
     let editor = NSTextField(string: row.title)
     editor.isBordered = false
@@ -1277,7 +1739,17 @@ import SwiftUI
       // NSTextField uses the window's shared field editor. Keep that editor
       // transparent too, so the row's own background remains visible while
       // the title is being renamed.
-      editor.currentEditor()?.drawsBackground = false
+      if let textView = editor.currentEditor() as? NSTextView {
+        textView.drawsBackground = false
+        if let clickPoint {
+          if let container = textView.textContainer {
+            textView.layoutManager?.ensureLayout(for: container)
+          }
+          let pointInEditor = textView.convert(clickPoint, from: self)
+          let index = textView.characterIndexForInsertion(at: pointInEditor)
+          textView.setSelectedRange(NSRange(location: index, length: 0))
+        }
+      }
     }
   }
 
@@ -1461,6 +1933,10 @@ import SwiftUI
     return taskVisualRect(depth: depth, y: 0, height: contentHeight)
   }
 
+  #if HARU_BENCH
+  func benchmarkPreview() -> NSImage? { slot.map(listPreviewImage) }
+  #endif
+
   private func listPreviewImage(_ row: Todo) -> NSImage {
     // Snapshot the task's visual bounds (and any contiguous expanded children
     // in outline view) so pickup, placeholder and settlement share one geometry.
@@ -1528,6 +2004,7 @@ import SwiftUI
     disclosureChevronLayer?.removeAllAnimations()
     disclosureLayer?.isHidden = true
     disclosureVisual = nil
+    hideCompletionLayer()
     timer?.invalidate()
     timer = nil
     pressed = nil
@@ -1553,6 +2030,13 @@ import SwiftUI
       disclosureCountLayer = nil
       disclosureChevronLayer = nil
       disclosureVisual = nil
+      completionLayer?.removeFromSuperlayer()
+      completionLayer = nil
+      completionFillLayer = nil
+      completionRingLayer = nil
+      completionCheckLayer = nil
+      completionSymbolLayer = nil
+      completionVisual = nil
       needsDisplay = true
       MacDragController.shared.unregister(for: self)
       resetInteraction()

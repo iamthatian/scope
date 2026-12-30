@@ -852,7 +852,27 @@ struct SearchContinuation<Record: Entity>: View {
     return snapshotGeneration
   }
 
-  @Published private var storedItems = [Record]() {
+  // TextKit already displays each local edit. Keep synchronous reads and
+  // ordered persistence current, but let the surrounding task UI refresh
+  // once after a burst instead of laying out every inspector on each key.
+  private var pendingBodyRefresh: Task<Void, Never>?
+  private var deferNextRowNotification = false
+  private var storedItems = [Record]() {
+    willSet {
+      pendingBodyRefresh?.cancel()
+      pendingBodyRefresh = nil
+      if deferNextRowNotification {
+        deferNextRowNotification = false
+        pendingBodyRefresh = Task { @MainActor [weak self] in
+          try? await Task.sleep(for: .milliseconds(180))
+          guard !Task.isCancelled, let self else { return }
+          self.pendingBodyRefresh = nil
+          self.objectWillChange.send()
+        }
+      } else {
+        objectWillChange.send()
+      }
+    }
     didSet {
       contentRevision = UUID()
       cachedTrash = nil
@@ -1131,8 +1151,8 @@ struct SearchContinuation<Record: Entity>: View {
     undoActions.append(Action(id: id, token: token, label: action, affectedIDs: affectedIDs))
     if undoActions.count > 100 { undoActions.removeFirst() }
     redoActions.removeAll()
-    actionName = action
-    redoName = nil
+    if actionName != action { actionName = action }
+    if redoName != nil { redoName = nil }
     feedback.invalidateUndo(unlessTopOperationID: id)
     return UndoReceipt(operationID: id, affectedIDs: affectedIDs, action: action)
   }
@@ -1343,6 +1363,25 @@ struct SearchContinuation<Record: Entity>: View {
       }
     }
   }
+  @Published private var recoveryIDs = Set<String>()
+  var recoveryCount: Int { recoveryIDs.count }
+  private func canWrite(_ id: UUID) -> Bool {
+    if recoveryOnly || recoveryIDs.contains(id.uuidString) {
+      error = "This document is read-only. Open Library Recovery to review it."
+      return false
+    }
+    return true
+  }
+  @Published var recoveryOnly = false
+  var restoredCopy: Bool { Storage.restoredCopies[kind] != nil }
+  var needsRecovery: Bool { recoveryOnly || recoveryCount > 0 || restoredCopy }
+
+  func refreshRecovery() {
+    version = nil
+    reload()
+    notify_post(kind.scheme + ".changed")
+  }
+
   @Published var ready = false
   @Published var searchRequest = 0
   /// Ephemeral Find-in-View state (⌘F). Completely independent from `filter` / saved views.
@@ -1475,7 +1514,10 @@ struct SearchContinuation<Record: Entity>: View {
     }
     var width: Int?
     var height: Int?
-    if kind == .image, let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+    if ext == "svg", let size = ImageTransform.svgSize(bytes) {
+      width = Int(min(1_000_000, max(1, size.width.rounded())))
+      height = Int(min(1_000_000, max(1, size.height.rounded())))
+    } else if kind == .image, let source = CGImageSourceCreateWithData(bytes as CFData, nil),
       let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
     {
       width = props[kCGImagePropertyPixelWidth] as? Int
@@ -1503,7 +1545,7 @@ struct SearchContinuation<Record: Entity>: View {
     map[record.id] = record
     current.attachments = map
     if let caret {
-      current.importLegacyBody()
+      current.initializeRichBody()
       let ns = current.body as NSString
       let pos = max(0, min(caret, ns.length))
       let prefix = pos > 0 && ns.character(at: pos - 1) != 10 ? "\n" : ""
@@ -1511,13 +1553,13 @@ struct SearchContinuation<Record: Entity>: View {
       let insertion = prefix + "\u{fffc}" + suffix
       let delta = insertion.utf16.count
       let embedPos = pos + prefix.utf16.count
-      current.insertMediaText(insertion, at: pos)
       var embeds = (current.embeds ?? []).map {
         DocumentEmbed(offset: $0.offset >= pos ? $0.offset + delta : $0.offset, id: $0.id)
       }
       embeds.append(DocumentEmbed(offset: embedPos, id: record.id))
       embeds.sort { $0.offset < $1.offset }
       current.embeds = embeds
+      current.insertMediaText(insertion, at: pos)
     }
     save(current)
     return record
@@ -1526,7 +1568,7 @@ struct SearchContinuation<Record: Entity>: View {
     guard var current = item(id), !current.trashed,
       current.attachments?[attachmentID] != nil
     else { return }
-    current.importLegacyBody()
+    current.initializeRichBody()
     let ns = current.body as NSString
     let pos = max(0, min(caret ?? ns.length, ns.length))
     let prefix = pos > 0 && ns.character(at: pos - 1) != 10 ? "\n" : ""
@@ -1534,28 +1576,28 @@ struct SearchContinuation<Record: Entity>: View {
     let insertion = prefix + "\u{fffc}" + suffix
     let delta = insertion.utf16.count
     let embedPos = pos + prefix.utf16.count
-    current.insertMediaText(insertion, at: pos)
     var embeds = (current.embeds ?? []).map {
       DocumentEmbed(offset: $0.offset >= pos ? $0.offset + delta : $0.offset, id: $0.id)
     }
     embeds.append(DocumentEmbed(offset: embedPos, id: attachmentID))
     embeds.sort { $0.offset < $1.offset }
     current.embeds = embeds
+    current.insertMediaText(insertion, at: pos)
     save(current)
   }
   func removeEmbeds(for attachmentID: String, in id: UUID) {
     guard var current = item(id), !current.trashed,
       let existing = current.embeds, existing.contains(where: { $0.id == attachmentID })
     else { return }
-    current.importLegacyBody()
+    current.initializeRichBody()
     let part = RichDocument(body: current.body, runs: current.richRuns, embeds: []).attributed()
     for embed in (current.embeds ?? []).reversed() where embed.id == attachmentID {
       part.deleteCharacters(in: NSRange(location: embed.offset, length: 1))
     }
-    current.richRuns = RichDocument.runs(in: part)
     var placements = current.embeds
     removePlacements(attachmentID, body: &current.body, embeds: &placements)
     current.embeds = placements
+    current.richRuns = RichDocument.runs(in: part)
     save(current)
   }
   private func removePlacements(_ attachmentID: String, body: inout String, embeds: inout [DocumentEmbed]?) {
@@ -1631,12 +1673,12 @@ struct SearchContinuation<Record: Entity>: View {
     current.attachments = map
     save(current)
   }
-  func updateBodyAndEmbeds(_ body: String, embeds: [DocumentEmbed], for id: UUID, runs: [RichRun]? = nil) {
+  func updateBodyAndEmbeds(_ body: String, embeds: [DocumentEmbed], for id: UUID, runs: [RichRun]? = nil, edit: EditorPositionMap? = nil) {
     if let sourceLibrary {
-      sourceLibrary.updateBodyAndEmbeds(body, embeds: embeds, for: id, runs: runs)
+      sourceLibrary.updateBodyAndEmbeds(body, embeds: embeds, for: id, runs: runs, edit: edit)
       return
     }
-    guard var current = item(id), !current.trashed else { return }
+    guard canWrite(id), var current = item(id), !current.trashed else { return }
     let fallback = current
     let normalized = embeds.isEmpty ? nil : embeds
     let oldEmbedIDs = Set((current.embeds ?? []).map(\.id))
@@ -1668,13 +1710,11 @@ struct SearchContinuation<Record: Entity>: View {
         }
       }
     }
-    guard current.body != body || current.embeds != normalized || attachmentsChanged || runs != current.richRuns else { return }
-    if let runs {
-      current.richVersion = 1
-      current.richRuns = runs
-    }
+    // Canonically equivalent strings can differ in UTF-16 length and shift later edits.
+    guard !Writing.sameText(current.body, body) || current.embeds != normalized || attachmentsChanged || runs != current.richRuns else { return }
     current.body = body
     current.embeds = normalized
+    current.setSemanticRuns(runs ?? [], edit: edit)
     if attachmentsChanged {
       current.attachments = map.isEmpty ? nil : map
     }
@@ -1741,6 +1781,11 @@ struct SearchContinuation<Record: Entity>: View {
   }
 
   func applyReload(_ result: Storage.Reply<Record>, prepared: IndexedRows? = nil) {
+    if let ids = result.recoveryIDs {
+      let blocked = Set(ids.map { $0.uppercased() })
+      if blocked != recoveryIDs { recoveryIDs = blocked }
+    }
+    if let readOnly = result.recoveryOnly, readOnly != recoveryOnly { recoveryOnly = readOnly }
     if var rows = result.rows {
       // Keep the original recurring tasks for full backups, outside task projections.
       if kind == .tasks {
@@ -1782,7 +1827,7 @@ struct SearchContinuation<Record: Entity>: View {
     }
     // An unchanged refresh on appearance must not invalidate every observer.
     if !ready { ready = true }
-    enforceTrashRetentionPolicy()
+    if !needsRecovery { enforceTrashRetentionPolicy() }
   }
   @Published var blankPage: Record?
   func item(_ id: UUID?) -> Record? {
@@ -1795,7 +1840,7 @@ struct SearchContinuation<Record: Entity>: View {
   }
   func save(_ row: Record) {
     if let sourceLibrary { return sourceLibrary.save(row) }
-    guard ready else { return }
+    guard ready, canWrite(row.id) else { return }
     flushDocumentWrites()
     // A date, folder or favorite on an unwritten page belongs to the draft.
     if blankPage?.id == row.id, row.revision == 0, row.body.isEmpty,
@@ -1855,6 +1900,15 @@ struct SearchContinuation<Record: Entity>: View {
   }
 
   @Published private(set) var lastWriteFailure: DocumentWriteFailure?
+
+  func durableRevision(for id: UUID) -> Int {
+    if let sourceLibrary { return sourceLibrary.durableRevision(for: id) }
+    if let base = documentWriteBases[id] { return base.revision }
+    if let failure = lastWriteFailure, failure.recordID == id {
+      return failure.durableRevision
+    }
+    return item(id)?.revision ?? 0
+  }
   #if HARU_BENCH
     var injectNextDocumentWriteFailure: String?
   #endif
@@ -1871,7 +1925,7 @@ struct SearchContinuation<Record: Entity>: View {
     _ row: Record, at index: Int?
   ) -> (next: Record, media: [String: Data]?, properties: Bool, updateLinks: Bool) {
     var next = row
-    if next.revision == 0 { next.importLegacyBody() }
+    if next.revision == 0 { next.initializeRichBody() }
     next.modified = Date()
     next.revision += 1
     let boardAssets = Set((next as? Note)?.board?.values.compactMap(\.image) ?? [])
@@ -1884,7 +1938,7 @@ struct SearchContinuation<Record: Entity>: View {
     let properties =
       row.revision > 0
       && index.map {
-        items[$0].body == next.body && items[$0].embeds == next.embeds
+        Writing.sameText(items[$0].body, next.body) && items[$0].embeds == next.embeds
           && items[$0].richRuns == next.richRuns
       } == true
     // A pasted or removed deep link also changes the shared identity index.
@@ -1909,11 +1963,11 @@ struct SearchContinuation<Record: Entity>: View {
       (row as? Note)?.title.isEmpty != false {
       return false
     }
-    guard let index = items.firstIndex(where: { $0.id == row.id }),
+    guard let index = itemOffsets?[row.id] ?? items.firstIndex(where: { $0.id == row.id }),
       items[index].revision == row.revision
     else { return false }
     var next = row
-    if next.revision == 0 { next.importLegacyBody() }
+    if next.revision == 0 { next.initializeRichBody() }
     next.modified = Date()
     // Storage requires consecutive revisions. Coalesced edits all share the
     // next durable revision after the in-flight write instead of skipping
@@ -1948,7 +2002,18 @@ struct SearchContinuation<Record: Entity>: View {
       hasDraft: drafts[row.id] != nil,
       recordsActivity: row.revision == 0 && !next.trashed && kind != .tasks)
     if documentWriteBases[row.id] == nil { documentWriteBases[row.id] = fallback }
+    // A same-ID in-place document edit preserves every row position.
+    incomingOffsets = itemOffsets
     replacement = (uiPrior, next)
+    #if os(macOS)
+    // Typing above media shifts every following UTF-16 offset. Persist those
+    // positions and style-only edits on the normal write queue. Only the
+    // surrounding UI refresh waits until the burst ends.
+    deferNextRowNotification = kind == .tasks && selected == row.id && secondaryLibrary == nil
+      && query.isEmpty && !filter.advanced && uiPrior.revision > 0
+      && (uiPrior.embeds ?? []).elementsEqual(next.embeds ?? [], by: { $0.id == $1.id })
+      && uiPrior.attachments == next.attachments
+    #endif
     items[index] = next
     HaruEditorTrace.count("library.documentWrites.scheduled")
     if activeDocumentJobs[row.id] != nil || pendingDocumentJobs[row.id] != nil {
@@ -1992,7 +2057,7 @@ struct SearchContinuation<Record: Entity>: View {
       let properties =
         job.revision > 1
         && job.prior.map {
-          $0.body == next.body && $0.embeds == next.embeds && $0.richRuns == next.richRuns
+          Writing.sameText($0.body, next.body) && $0.embeds == next.embeds && $0.richRuns == next.richRuns
         } == true
       let updateLinks = job.hasDraft || job.prior.map { prior in
         return prior.links != next.links || prior.trashed != next.trashed
@@ -2051,7 +2116,7 @@ struct SearchContinuation<Record: Entity>: View {
             }
             drafts[job.id] = nil
             if lastWriteFailure?.recordID == job.id { lastWriteFailure = nil }
-            if drafts.isEmpty { error = nil }
+            if drafts.isEmpty && error != nil { error = nil }
             if blankPage?.id == job.id { blankPage = nil }
             if let prior = job.row as? Todo, let row = updated as? Todo,
               prior.completed == nil, row.completed != nil
@@ -2176,7 +2241,7 @@ struct SearchContinuation<Record: Entity>: View {
     return try encoder.encode(
       LibraryArchive(domain: kind, format: 1, groups: groups, items: items, media: media))
   }
-  func importArchive(_ data: Data) throws {
+  func importArchive(_ data: Data, asRecoveryCopy: Bool = false) throws {
     guard !hasDrafts else { throw CocoaError(.fileWriteUnknown) }
     let decoder = JSONDecoder()
     decoder.dateDecodingStrategy = .secondsSince1970
@@ -2188,8 +2253,18 @@ struct SearchContinuation<Record: Entity>: View {
       archive = LibraryArchive(
         domain: kind, format: 1, groups: [], items: try decoder.decode([Record].self, from: data))
     }
-    let request = try Storage.Request(kind, .importArchive(data: String(decoding: JSONEncoder().encode(archive), as: UTF8.self)))
+    let copyID = asRecoveryCopy ? UUID() : nil
+    let request = try Storage.Request(kind, .importArchive(data: String(decoding: JSONEncoder().encode(archive), as: UTF8.self)), restoring: copyID)
     _ = try Storage.perform(request, as: Record.self)
+    if let copyID {
+      let check = try Storage.Request(kind, .load(version: nil), restoring: copyID)
+      let result = try Storage.perform(check, as: Record.self)
+      guard result.rows?.count == archive.items.count, result.recoveryOnly != true else {
+        throw CocoaError(.fileReadCorruptFile)
+      }
+      UserDefaults.standard.set(copyID.uuidString, forKey: Storage.restoredKey(kind))
+      return
+    }
     notify_post(kind.scheme + ".changed")
     reload()
   }
@@ -2247,7 +2322,7 @@ extension Library where Record: Written {
     if previewSource != row.ref {
       previewSource = row.ref
       previewVersion = nil
-      previews = []
+      if !previews.isEmpty { previews = [] }
     }
     guard
       installed
@@ -2258,7 +2333,7 @@ extension Library where Record: Written {
         for: row.ref, day: dailyContext ? (row as? Entry)?.date : nil,
         version: force ? nil : previewVersion)
       if let rows = result.rows {
-        previews = rows
+        if previews != rows { previews = rows }
         previewVersion = result.version
       }
     } catch { if force { self.error = error.localizedDescription } }

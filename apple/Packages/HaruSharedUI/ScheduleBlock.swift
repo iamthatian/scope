@@ -19,7 +19,7 @@ struct ScheduleBlock: View, Equatable {
   let selected: Bool
   let select: () -> Void
   let open: () -> Void
-  let drag: (ScheduleEdit.Edge, DragGesture.Value, Bool) -> Void
+  let drag: (ScheduleEdit.Edge, SchedulePointer, Bool) -> Void
   @SwiftUI.State private var hovered = false
   #if os(iOS)
   @SwiftUI.State private var properties = false
@@ -36,51 +36,49 @@ struct ScheduleBlock: View, Equatable {
   }
 
   var body: some View {
-    let shape = RoundedRectangle(cornerRadius: 6)
     let tooltip = mark.tooltip
     let fill = selected ? Kind.tasks.tint : mark.tint
     let compact = block.width > block.span && Calendar.current.isDate(mark.start, inSameDayAs: mark.last)
     let barWidth = compact ? min(28, block.span - 2) : block.span - clipped - 2
-    HStack(spacing: 5) {
-      if clipped > 0 { Image(systemName: "chevron.left").font(.caption2) }
-      if mark.kind == .deadline {
-        Image(systemName: "flag.fill").foregroundStyle(HaruColors.statusWaiting)
-      } else if mark.kind == .milestone {
-        Image(systemName: "diamond.fill").foregroundStyle(HaruColors.statusWaiting)
-      }
-      if mark.habitID != nil { Image(systemName: "repeat.circle") }
-      if let task { TaskCompletionButton(w: w, row: task) }
-      Text(mark.title).font(.system(size: 13, weight: .medium))
-        .lineLimit(1).strikethrough(closed).frame(maxWidth: .infinity, alignment: .leading)
-      #if os(iOS)
-      if selected && task != nil {
-        HaruButton("Properties", systemImage: "info.circle") { properties = true }
-          .labelStyle(.iconOnly).buttonStyle(.plain)
-      }
-      #endif
-      if mark.warning {
-        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(HaruColors.statusWaiting)
-      }
-      if !showsEnd && block.span > 80 {
-        Image(systemName: "chevron.right").font(.caption2)
-      }
-    }
-    .padding(.horizontal, 8)
+    let leading = (clipped > 0 ? ["chevron.left"] : [])
+      + (mark.kind == .deadline ? ["flag.fill"] : mark.kind == .milestone ? ["diamond.fill"] : [])
+      + (mark.habitID == nil ? [] : ["repeat.circle"])
+    let trailing = (mark.warning ? ["exclamationmark.triangle.fill"] : [])
+      + (!showsEnd && block.span > 80 ? ["chevron.right"] : [])
+    #if os(iOS)
+    let statusWidth: CGFloat = task == nil ? 0 : 37
+    let infoWidth: CGFloat = selected && task != nil ? 29 : 0
+    #else
+    let statusWidth: CGFloat = task == nil ? 0 : 25
+    let infoWidth: CGFloat = 0
+    #endif
+    NativeMark(title: mark.title, tint: fill, selected: selected, hovered: hovered, closed: closed,
+      barWidth: mark.kind == .deadline || mark.kind == .milestone ? nil : barWidth,
+      leading: leading, trailing: trailing, statusWidth: statusWidth, infoWidth: infoWidth)
+    .allowsHitTesting(false)
     .frame(width: width, height: 28)
-    .background(alignment: .leading) {
-      if mark.kind != .deadline && mark.kind != .milestone {
-        shape.fill(fill.opacity(barWidth < 10 ? 0.55 : hovered || selected ? 0.23 : 0.14))
-          .frame(width: min(width, max(4, barWidth)))
+    .frame(height: pitch)
+    .background {
+      ScheduleTracking(enabled: editable || (mark.kind == .deadline && task != nil),
+        tap: { _ in select() }, open: open) { drag(.move, $0, $1) }
+    }
+    .overlay(alignment: .leading) {
+      if let task {
+        ScheduleStatus(w: w, task: task)
+          .padding(.leading, 8 + CGFloat(leading.count) * 18)
       }
     }
-    .background(shape.fill(fill.opacity(hovered || selected ? 0.08 : 0)))
-    .overlay(shape.strokeBorder(Kind.tasks.tint.opacity(selected ? 0.7 : 0), lineWidth: 1))
+    #if os(iOS)
+    .overlay(alignment: .trailing) {
+      if infoWidth > 0 {
+        TaskRowSymbol(name: "info.circle", label: String(localized: "Properties"), size: 16,
+          tint: Kind.tasks.tint, minimum: CGSize(width: 24, height: 32)) { properties = true }
+          .padding(.trailing, 8 + CGFloat(trailing.count) * 18)
+          .haruTooltip(String(localized: "Show task properties"))
+      }
+    }
+    #endif
     .opacity(closed ? 0.54 : 1)
-    .frame(height: pitch)
-    .contentShape(Rectangle())
-    .onTapGesture(count: 2, perform: open)
-    .onTapGesture(perform: select)
-    .modifier(ScheduleGesture(enabled: editable, action: { drag(.move, $0, $1) }))
     .overlay(alignment: .leading) {
       if editable && (hovered || selected) && block.span >= 34 {
         if clipped == 0 { handle(.leading) }
@@ -100,13 +98,13 @@ struct ScheduleBlock: View, Equatable {
     .accessibilityElement(children: .combine)
     .accessibilityLabel(tooltip.nativeHelp)
     .accessibilityValue(closed ? "Completed" : "Open")
+    .accessibilityAction(.default, select)
     .accessibilityAction(named: "Open details", open)
     .accessibilityActions {
       if let task {
         Button(closed ? "Reopen" : "Complete") { w.toggle(task) }
         Button("Change schedule") { w.present(.schedule, [task]) }
-        Button("Change deadline") { w.present(.deadline, [task]) }
-        if task.planned != nil {
+        if task.scheduledStart != nil {
           Button("Move one day earlier") { w.editSchedule([task], edge: .move, days: -1) }
           Button("Move one day later") { w.editSchedule([task], edge: .move, days: 1) }
           Button("Remove schedule") { w.change([task], "schedule") }
@@ -118,7 +116,7 @@ struct ScheduleBlock: View, Equatable {
         TaskContextMenu(w: w, row: task,
           targets: w.selection.contains(task.id) ? w.visible.filter { w.selection.contains($0.id) } : [task],
           isSelected: selected, onOpen: open, onToggleSelection: { w.toggleSelection(task.id) })
-        if task.planned != nil {
+        if task.taskDate?.end != nil {
           HaruButton("Extend by one day", systemImage: "arrow.right.to.line") {
             w.editSchedule([task], edge: .trailing, days: 1)
           }
@@ -130,30 +128,9 @@ struct ScheduleBlock: View, Equatable {
   private func handle(_ edge: ScheduleEdit.Edge) -> some View {
     Capsule().fill(.secondary).frame(width: 2, height: 13)
       .frame(width: 8, height: 28).contentShape(Rectangle())
-      #if os(macOS)
-      .onHover { inside in
-        if inside { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
+      .overlay {
+        ScheduleTracking(mode: .horizontal) { drag(edge, $0, $1) }
       }
-      #endif
-      .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .named("scheduleViewport"))
-        .onChanged { drag(edge, $0, false) }.onEnded { drag(edge, $0, true) })
-  }
-}
-
-struct ScheduleGesture: ViewModifier {
-  var enabled = true
-  let action: (DragGesture.Value, Bool) -> Void
-  func body(content: Content) -> some View {
-    #if os(macOS)
-    content.gesture(DragGesture(minimumDistance: ScheduleDrag.threshold, coordinateSpace: .named("scheduleViewport"))
-      .onChanged { action($0, false) }.onEnded { action($0, true) }, including: enabled ? .all : .subviews)
-    #else
-    content.simultaneousGesture(LongPressGesture(minimumDuration: 0.32)
-      .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("scheduleViewport")))
-      .onChanged { if case .second(true, let value?) = $0 { action(value, false) } }
-      .onEnded { if case .second(true, let value?) = $0 { action(value, true) } },
-      including: enabled ? .all : .subviews)
-    #endif
   }
 }
 #endif

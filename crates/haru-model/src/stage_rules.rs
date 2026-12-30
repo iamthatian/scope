@@ -62,7 +62,7 @@ pub fn apply(plan: &Value, before: &Value, row: &mut Value, now: f64) -> Result<
         let arg = &rule["amount"];
         match field(rule, "action")? {
             "priority" => row["priority"] = if arg == 0 { Value::Null } else { arg.clone() },
-            "duration" => row["duration"] = arg.clone(),
+            "duration" => row["estimate"] = arg.clone(),
             "waiting" => row["waiting"] = json!(arg == 1),
             "focus" if arg == 1 && row["focusStart"].is_null() => row["focusStart"] = json!(now),
             "focus" if arg == 0 && row["focusStart"].is_number() => {
@@ -82,11 +82,11 @@ fn rules_are_bounded_and_only_run_on_entry() {
     let before = json!({"revision":1,"status":"ready","trashed":false});
     let mut after = json!({"revision":2,"status":"proof","trashed":false});
     apply(&plan, &before, &mut after, 50.).unwrap();
-    assert_eq!(after["duration"], 25);
+    assert_eq!(after["estimate"], 25);
     assert_eq!(after["focusStart"], 50.);
-    after["duration"] = json!(10);
+    after["estimate"] = json!(10);
     apply(&plan, &after.clone(), &mut after, 60.).unwrap();
-    assert_eq!(after["duration"], 10);
+    assert_eq!(after["estimate"], 10);
     assert_eq!(after["revision"], 2);
     plan["rules"][1]["action"] = json!("duration");
     assert!(validate(&plan).is_err());

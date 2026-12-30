@@ -133,10 +133,10 @@ pub fn apply(
             "entered" => event.is_none() && current != previous,
             "completed" => proposed["completed"].is_number() && before["completed"].is_null(),
             "priority" => before["priority"] != proposed["priority"],
-            "planned" => {
-                before["planned"] != proposed["planned"] && proposed["planned"].is_number()
+            "planned" | "deadline" => {
+                crate::task_date::get(before) != crate::task_date::get(&proposed)
+                    && crate::task_date::get(&proposed).is_some()
             }
-            "deadline" => before["date"] != proposed["date"] && proposed["date"].is_number(),
             trigger => Some(trigger) == event,
         };
         if !fires {
@@ -157,11 +157,10 @@ pub fn apply(
                     row["reminder"] =
                         json!(now + action["minutes"].as_f64().ok_or("Invalid minutes")? * 60.)
                 }
-                "duration" => row["duration"] = action["minutes"].clone(),
+                "duration" => row["estimate"] = action["minutes"].clone(),
                 "wait" if !terminal => row["waiting"] = json!(true),
                 "resume" => row["waiting"] = json!(false),
-                "clearPlan" => row["planned"] = Value::Null,
-                "clearDeadline" => row["date"] = Value::Null,
+                "clearPlan" | "clearDeadline" => crate::task_date::set(row, None)?,
                 "focus" if !terminal && row["focusStart"].is_null() => {
                     row["focusStart"] = json!(now)
                 }
@@ -218,7 +217,7 @@ mod tests {
         let before = json!({"revision":1,"priority":1});
         let mut row = json!({"revision":2,"priority":3});
         apply(&p, &before, &mut row, 123., None).unwrap();
-        assert_eq!(row["duration"], 40);
+        assert_eq!(row["estimate"], 40);
         assert_eq!(row["reminder"], 423.);
         assert_eq!(row["waiting"], true);
         let effects = &mut p["planning"]["automations"][0]["actions"];

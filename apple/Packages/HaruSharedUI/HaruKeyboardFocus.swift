@@ -55,7 +55,11 @@
           event.modifierFlags.intersection([.command, .control, .option]).isEmpty
         {
           // Read the destination after AppKit has processed Tab or Shift-Tab.
-          DispatchQueue.main.async { [weak self] in self?.showDestination() }
+          let origin = event.window?.firstResponder
+          DispatchQueue.main.async { [weak self, weak origin] in
+            guard self?.window?.firstResponder !== origin else { self?.clear(); return }
+            self?.showDestination()
+          }
         }
         return event
       }

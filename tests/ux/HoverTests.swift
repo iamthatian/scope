@@ -3,7 +3,7 @@ import SwiftUI
 
 // swiftc -O apple/Packages/HaruSharedUI/HaruHover.swift tests/ux/HoverTests.swift -o build/HoverTests
 @main @MainActor struct HoverTests {
-  final class Window: NSWindow {
+  final class Window: HaruPointerWindow {
     override var isKeyWindow: Bool { true }
   }
 
@@ -56,10 +56,10 @@ import SwiftUI
     window.isReleasedWhenClosed = false
     let host = window.contentView!
     window.orderBack(nil)
-    func move(_ x: CGFloat, _ y: CGFloat, type: NSEvent.EventType = .mouseMoved) {
+    func move(_ x: CGFloat, _ y: CGFloat, type: NSEvent.EventType = .mouseMoved, direct: Bool = false) {
       let event = NSEvent.mouseEvent(with: type, location: .init(x: x, y: y), modifierFlags: [],
         timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 0, pressure: 0)!
-      NSApp.sendEvent(event)
+      if direct { window.sendEvent(event) } else { NSApp.sendEvent(event) }
     }
 
     let scroll = NSScrollView(frame: host.bounds)
@@ -90,6 +90,21 @@ import SwiftUI
         }
         move(42, 400)
         precondition(table.mutations == 2 && table.state.hoveredID != retained)
+        // Bypass the NSApp monitor, then repeat through normal dispatch.
+        let directRow = table.row(at: table.convert(CGPoint(x: 42, y: 300), from: nil))
+        move(42, 300, direct: true)
+        precondition(table.state.hoveredID == directRow && directRow != physical)
+        move(42, 300)
+        precondition(table.calls == 4)
+        // Entry can change hover independently of the last monitored move.
+        let router = host.trackingAreas.compactMap { $0.owner as? WindowPointerRouter }.first!
+        let entry = NSEvent.enterExitEvent(with: .mouseEntered, location: CGPoint(x: 42, y: 400),
+          modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+          eventNumber: 2, trackingNumber: 0, userData: nil)!
+        router.mouseEntered(with: entry)
+        precondition(table.state.hoveredID == physical)
+        move(42, 300)
+        precondition(table.state.hoveredID == directRow)
         var samples: [Double] = []
         for i in 0..<1500 {
           let start = CACurrentMediaTime()

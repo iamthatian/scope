@@ -57,12 +57,15 @@ pub(crate) fn local(
     id: &str,
     value: &Value,
 ) -> Result<()> {
+    if crate::reconciliation::paused(tx, id)? {
+        return Err("Review this document in Library Recovery before editing it.".into());
+    }
     let doc = restore(tx, id)?;
     if value.get("kind").is_none()
         && value["revision"].as_i64().unwrap_or(1) > 1
         && !doc.frontier_is_empty()
     {
-        if value["richVersion"] == 1 && !doc.is_rich() {
+        if value["richVersion"] == 2 && !doc.is_rich() {
             tx.execute(
                 "INSERT OR IGNORE INTO rich_original VALUES(?,?)",
                 params![id, value["revision"].as_i64().unwrap() - 1],
@@ -88,7 +91,7 @@ pub(crate) fn local(
 
 // Deltas whose predecessors haven't arrived stay in the durable inbox. Only
 // checkpoint a fully integrated history, so restarting cannot lose dependencies.
-fn apply(tx: &Transaction, domain: Domain, table: &str, id: &str) -> Result<bool> {
+pub(crate) fn apply(tx: &Transaction, domain: Domain, table: &str, id: &str) -> Result<bool> {
     let doc = restore(tx, id)?;
     let was_rich = doc.is_rich();
     let previous = doc.frontier();
@@ -141,7 +144,7 @@ fn apply(tx: &Transaction, domain: Domain, table: &str, id: &str) -> Result<bool
         let row = doc.project(domain, id, rev + 1)?;
         validate(domain, &row)?;
         if row.get("kind").is_none() {
-            if rev > 0 && !was_rich && row["richVersion"] == 1 {
+            if rev > 0 && !was_rich && row["richVersion"] == 2 {
                 tx.execute(
                     "INSERT OR IGNORE INTO rich_original VALUES(?,?)",
                     params![id, rev],
@@ -182,7 +185,7 @@ fn reconcile_rollup(tx: &Transaction, start: &str) -> Result<()> {
         };
         let current: Value = serde_json::from_str(&data)?;
         cursor = current["parentID"].as_str().map(str::to_owned);
-        if !current["rollupAt"].is_number() {
+        if !current["rollupAt"].is_number() || crate::reconciliation::paused(tx, &id)? {
             continue;
         }
         let revision = current["revision"].as_i64().ok_or("Missing revision")?;
@@ -218,6 +221,9 @@ fn reconcile_rollup(tx: &Transaction, start: &str) -> Result<()> {
 
 impl Store {
     pub fn sync(&mut self, v: &Value) -> Result<Value> {
+        if self.recovery_only {
+            return Err("Sync paused during library recovery.".into());
+        }
         let action = field(v, "action")?;
         let account = field(v, "account")?;
         if account.is_empty() {
@@ -242,7 +248,7 @@ impl Store {
             }
             "syncPending" => {
                 let mut stmt =
-                    tx.prepare("SELECT record,payload FROM outbound ORDER BY rowid LIMIT 100")?;
+                    tx.prepare("SELECT record,payload FROM outbound o WHERE NOT EXISTS (SELECT 1 FROM document_recovery r WHERE r.entity=o.entity AND r.resolved<>1) ORDER BY rowid LIMIT 100")?;
                 let mut records = vec![];
                 let mut size = 0;
                 for result in stmt.query_map([], |r| {
@@ -266,6 +272,9 @@ impl Store {
                         })
                         .optional()?;
                     if let Some(id) = entity {
+                        if crate::reconciliation::paused(&tx, &id)? {
+                            continue;
+                        }
                         tx.execute("DELETE FROM outbound WHERE record=?", [name])?;
                         tx.execute("DELETE FROM pending WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM outbound WHERE entity=?1)",[id])?;
                     }
@@ -301,7 +310,9 @@ impl Store {
                             "UPDATE inbox SET entity=? WHERE record=?",
                             params![id, name],
                         )?;
-                        if apply(&tx, self.domain, self.table, &id)? {
+                        if !crate::reconciliation::paused(&tx, &id)?
+                            && apply(&tx, self.domain, self.table, &id)?
+                        {
                             changed = Some(id)
                         }
                         Ok(())

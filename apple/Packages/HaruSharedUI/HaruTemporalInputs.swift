@@ -679,7 +679,7 @@ struct HaruDatePicker: View {
   }
 
   var body: some View {
-    Button {
+    PropertyTrigger {
       isPresented.toggle()
     } label: {
       HaruSelectionTrigger(
@@ -775,7 +775,7 @@ struct HaruDateRangePicker: View {
   }
 
   var body: some View {
-    Button {
+    PropertyTrigger {
       state = CalendarSelectionState(
         visibleMonth: range?.lowerBound ?? Date(),
         selectedRange: range,
@@ -891,7 +891,7 @@ struct HaruDurationField: View {
   @Environment(\.haruAccent) private var accent
 
   var body: some View {
-    Button {
+    PropertyTrigger {
       draft = minutes.map { HaruDurationParser.format(minutes: $0) } ?? ""
       error = nil
       isPresented.toggle()
@@ -914,26 +914,19 @@ struct HaruDurationField: View {
       isPresented: $isPresented
     ) {
       VStack(alignment: .leading, spacing: 10) {
-        HaruTextField(
-          title: label,
-          text: $draft,
-          placeholder: "e.g. 45m, 1h 30m, 2h",
-          variant: .subtle,
-          scale: .compact,
-          leadingIcon: "clock",
-          showClearButton: true,
-          validation: error.map { .error($0) } ?? .valid,
-          onSubmit: { commitDraft() }
-        )
+        PopoverField(text: $draft, placeholder: "e.g. 45m, 1h 30m, 2h", label: label) { commitDraft() }
+        if let error { HaruFieldMessage(validation: .error(error)) }
 
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 56), spacing: 6)], spacing: 6) {
           ForEach(presets, id: \.self) { preset in
             let selected = minutes == preset
-            HaruButton(verbatim: HaruDurationParser.format(minutes: preset)) {
+            let title = HaruDurationParser.format(minutes: preset)
+            NativeChoice(label: title, title: title, expand: true, action: {
               onCommit(preset)
               isPresented = false
-            }
-            .buttonStyle(.haru(.toggle(isOn: selected), scale: .compact, expand: true))
+            })
+            .background(selected ? accent.opacity(0.14) : HaruColors.surfaceInput, in: RoundedRectangle(cornerRadius: 6))
+            .accessibilityAddTraits(selected ? .isSelected : [])
           }
         }
 

@@ -229,9 +229,6 @@
       // Shift + letter shortcuts
       if modifiers == .shift {
         switch lower {
-        case "d":
-          present(.deadline, targets)
-          return true
         case "p":
           present(.move, targets)
           return true

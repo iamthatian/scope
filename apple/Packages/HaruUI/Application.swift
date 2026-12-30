@@ -107,15 +107,34 @@ import SwiftUI
   // SwiftUI and the editor both present NSPopovers. Keep AppKit's placement,
   // focus and dismissal, clipping only the chrome outside the content area.
   @objc private func stylePopover(_ notification: Notification) {
-    guard let popover = notification.object as? NSPopover,
-      let window = popover.contentViewController?.view.window,
+    guard let popover = notification.object as? NSPopover else { return }
+    popover.animates = false
+    guard let window = popover.contentViewController?.view.window,
       let content = window.contentView, let frame = content.superview
     else { return }
+
+    // Animate the composited surface once, without moving its hit targets
+    // or delaying first responder changes and keyboard navigation.
+    frame.wantsLayer = true
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let layer = frame.layer {
+      let fade = CABasicAnimation(keyPath: "opacity")
+      fade.fromValue = 0
+      fade.toValue = 1
+      fade.duration = 0.10
+      let scale = CABasicAnimation(keyPath: "transform.scale")
+      scale.fromValue = 0.982
+      scale.toValue = 1
+      scale.duration = 0.15
+      let reveal = CAAnimationGroup()
+      reveal.animations = [fade, scale]
+      reveal.duration = scale.duration
+      reveal.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+      layer.add(reveal, forKey: "haru.menu.open")
+    }
 
     // SwiftUI extends into the arrow region. Plain AppKit content is already inset.
     let rect = content.convert(content.safeAreaRect, to: frame)
     guard !rect.isEmpty, rect != frame.bounds else { return }
-    frame.wantsLayer = true
     guard let layer = frame.layer, layer.mask == nil else { return }
     let mask = CALayer()
     mask.frame = rect
@@ -124,13 +143,18 @@ import SwiftUI
     layer.mask = mask
     // The system shadow follows the original arrow even after clipping.
     window.hasShadow = false
+    let radius: CGFloat = if #available(macOS 26.0, *) { 20 } else { 12 }
     let outline = CALayer()
     outline.frame = rect
     outline.autoresizingMask = mask.autoresizingMask
-    outline.cornerRadius = 20
+    outline.cornerRadius = radius
+    mask.cornerRadius = radius
+    mask.cornerCurve = .continuous
     outline.cornerCurve = .continuous
     outline.borderWidth = 1 / window.backingScaleFactor
-    outline.borderColor = NSColor.labelColor.withAlphaComponent(0.18).cgColor
+    window.effectiveAppearance.performAsCurrentDrawingAppearance {
+      outline.borderColor = NSColor.labelColor.withAlphaComponent(0.18).cgColor
+    }
     outline.zPosition = 1
     layer.addSublayer(outline)
   }
@@ -159,6 +183,7 @@ import SwiftUI
   #endif
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    applyHaruAppearance(UserDefaults.standard.string(forKey: "HaruAppearance") ?? "system")
     #if TASKS
       showTasks()
     #endif
@@ -506,7 +531,13 @@ struct Root: View {
       }
       .onOpenURL { url in if url.host == "capture", url.scheme == w.kind.scheme { w.exchanging = true } else { w.receive(url) } }
       .onAppear { w.refresh() }
-      .onChange(of: w.selected) { w.refresh() }
+      .onChange(of: w.selected) {
+        #if TASKS
+          w.refreshAfterSelection()
+        #else
+          w.refresh()
+        #endif
+      }
       .onReceive(
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
       ) { _ in w.refresh() }

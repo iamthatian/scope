@@ -11,7 +11,7 @@ enum DragDropTuning {
   static let displacementSpring: Animation = .spring(response: 0.18, dampingFraction: 0.92)
   static let insertionHysteresis: CGFloat = 5
   static let settlementSpring: Animation = .spring(response: 0.20, dampingFraction: 0.90)
-  static let previewOpacity: Double = 0.95
+  static let settlementDuration = 0.20
   static let previewCornerRadius: CGFloat = 7
   static let indentStep: CGFloat = 20
   /// Deliberate horizontal travel from the original grab point before a task nests.
@@ -217,6 +217,8 @@ final class DragSessionCoordinator: ObservableObject {
   private(set) var sourceScope: DropPresentationID?
   private(set) var sourceIdentity: DragSourceIdentity?
   @Published private(set) var phase: DragPhase = .idle
+  /// Whether the most recently ended drag was committed (true) or cancelled/failed (false).
+  private(set) var lastDragCommitted: Bool = false
   /// Monotonic drag-session token. Delayed native/storage callbacks carry the
   /// token they started with and may not clear a newer session's state.
   private(set) var session: UInt64 = 0
@@ -299,6 +301,7 @@ final class DragSessionCoordinator: ObservableObject {
     dragSourceSize = nil
     previewGeometry = nil
     phase = .lifting
+    lastDragCommitted = false
     stateRevision &+= 1
   }
 
@@ -414,6 +417,7 @@ final class DragSessionCoordinator: ObservableObject {
     self.sourceScope = sourceScope
     sourceIdentity = nil
     phase = .lifting
+    lastDragCommitted = false
     stateRevision &+= 1
   }
 
@@ -433,6 +437,7 @@ final class DragSessionCoordinator: ObservableObject {
     self.sourceScope = sourceScope
     sourceIdentity = nil
     phase = .lifting
+    lastDragCommitted = false
     stateRevision &+= 1
   }
 
@@ -452,6 +457,7 @@ final class DragSessionCoordinator: ObservableObject {
     self.sourceScope = sourceScope
     sourceIdentity = nil
     phase = .lifting
+    lastDragCommitted = false
     stateRevision &+= 1
   }
 
@@ -471,6 +477,7 @@ final class DragSessionCoordinator: ObservableObject {
     self.sourceScope = sourceScope
     sourceIdentity = nil
     phase = .lifting
+    lastDragCommitted = false
     stateRevision &+= 1
   }
 
@@ -511,6 +518,7 @@ final class DragSessionCoordinator: ObservableObject {
 
   func endDrag(committed: Bool, session expected: UInt64? = nil) {
     if let expected, expected != session { return }
+    lastDragCommitted = committed
     session &+= 1
     localPayload = nil
     #if TASKS
@@ -543,6 +551,9 @@ final class DragSessionCoordinator: ObservableObject {
     dragSourceSize = nil
     previewGeometry = nil
     stateRevision &+= 1
+    #if os(macOS)
+      WindowPointerRouter.dragEnded()
+    #endif
   }
 
   func cancelDrag() {
@@ -626,38 +637,42 @@ struct SpatialStringDropDelegate: DropDelegate {
     let providers = info.itemProviders(for: [.plainText, .utf8PlainText, .text, .url])
     guard !providers.isEmpty else { return false }
     let location = info.location
+    Self.load(providers) { strings in _ = onPerform(strings, location) }
+    return true
+  }
+
+  static func load(_ providers: [NSItemProvider], preferURLs: Bool = false,
+    completion: @escaping ([String]) -> Void) {
+    // Hours assigns consecutive slots in source order. Provider latency must
+    // never decide which task lands first.
     let group = DispatchGroup()
     let lock = NSLock()
-    var strings: [String] = []
-
-    for provider in providers {
-      if provider.canLoadObject(ofClass: NSString.self) {
-        group.enter()
-        _ = provider.loadObject(ofClass: NSString.self) { obj, _ in
-          if let s = obj as? String, !s.isEmpty {
-            lock.lock()
-            strings.append(s)
-            lock.unlock()
-          }
-          group.leave()
-        }
-      } else if provider.canLoadObject(ofClass: NSURL.self) {
-        group.enter()
+    var strings = Array<String?>(repeating: nil, count: providers.count)
+    for (index, provider) in providers.enumerated() {
+      let text = provider.canLoadObject(ofClass: NSString.self)
+      let url = provider.canLoadObject(ofClass: NSURL.self)
+      guard text || url else { continue }
+      group.enter()
+      func finish(_ value: String?) {
+        lock.lock()
+        strings[index] = value
+        lock.unlock()
+        group.leave()
+      }
+      if url && (preferURLs || !text) {
         _ = provider.loadObject(ofClass: NSURL.self) { obj, _ in
-          if let url = obj as? URL {
-            lock.lock()
-            strings.append(url.absoluteString)
-            lock.unlock()
-          }
-          group.leave()
+          if let url = obj as? URL { finish(url.absoluteString) }
+          else if text {
+            _ = provider.loadObject(ofClass: NSString.self) { obj, _ in finish(obj as? String) }
+          } else { finish(nil) }
         }
+      } else {
+        _ = provider.loadObject(ofClass: NSString.self) { obj, _ in finish(obj as? String) }
       }
     }
-
     group.notify(queue: .main) {
-      _ = onPerform(strings, location)
+      completion(strings.compactMap { $0 }.filter { !$0.isEmpty })
     }
-    return true
   }
 }
 
@@ -1002,6 +1017,14 @@ struct SpatialStringDropDelegate: DropDelegate {
       let coordinator = DragSessionCoordinator.shared
       let sessionToken = coordinator.session
       coordinator.applyPreviewGeometry(geometry)
+      #if TASKS
+      let card = DragCard.shared
+      if card.isLifting {
+        card.capture(contentRectInHost, in: hostView, at: downPointInHost)
+        let pixel = NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }
+        draggingItem.setDraggingFrame(CGRect(origin: downPointInHost, size: pixel.size), contents: pixel)
+      }
+      #endif
       coordinator.localPayload = text
       coordinator.beginDragging()
 
@@ -1016,6 +1039,12 @@ struct SpatialStringDropDelegate: DropDelegate {
         onEnd: onEnd
       )
       session.animatesToStartingPositionsOnCancelOrFail = true
+      #if TASKS
+      if card.isLifting {
+        session.animatesToStartingPositionsOnCancelOrFail = false
+        card.move(windowPoint: currentEvent.locationInWindow)
+      }
+      #endif
 
       if diagnosticsEnabled {
         session.enumerateDraggingItems(
@@ -1062,18 +1091,31 @@ struct SpatialStringDropDelegate: DropDelegate {
       }
     }
 
-    /// Exposed for regression testing of token-safe session cleanup.
     func registerActiveSessionForTesting(key: ObjectIdentifier, token: UInt64, onEnd: @escaping (Bool) -> Void) {
       sessionActive = true
       activeSessions[key] = ActiveNativeSession(token: token, onEnd: onEnd)
     }
 
+    #if TASKS
+    nonisolated func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
+      let key = ObjectIdentifier(session)
+      Task { @MainActor in
+        guard self.activeSessions[key] != nil else { return }
+        DragCard.shared.move(screen: screenPoint)
+      }
+    }
+    #endif
+
+    /// Exposed for regression testing of token-safe session cleanup.
     func completeSession(key: ObjectIdentifier, committed: Bool) {
       guard let finished = activeSessions.removeValue(forKey: key) else { return }
       sessionActive = !activeSessions.isEmpty
       let coordinator = DragSessionCoordinator.shared
       // A newer drag may have begun while AppKit was finishing this one.
       // Never consume or clear another session's state.
+      #if TASKS
+      if !sessionActive { DragCard.shared.endSession(finished.token, committed: committed) }
+      #endif
       guard coordinator.session == finished.token else { return }
       coordinator.localPayload = nil
       finished.onEnd(committed)
@@ -1111,6 +1153,14 @@ struct SpatialStringDropDelegate: DropDelegate {
     toScreen rect: NSRect,
     padding: CGFloat? = nil
   ) {
+    #if TASKS
+    // A calendar lift owns the visible card. Wait for AppKit's result before
+    // flying to the frozen slot, since the destination may reject the write.
+    if DragCard.shared.prepareLanding(screen: rect) {
+      sender.animatesToDestination = false
+      return
+    }
+    #endif
     let pad = padding ?? DragSessionCoordinator.shared.previewGeometry?.imagePadding ?? 0
     let target = pad > 0 ? rect.insetBy(dx: -pad, dy: -pad) : rect
     sender.animatesToDestination = true
@@ -1225,12 +1275,25 @@ struct SpatialStringDropDelegate: DropDelegate {
         self.onEnd = onEnd
       }
 
+      #if TASKS
+      func dragInteraction(_ interaction: UIDragInteraction, sessionDidMove session: UIDragSession) {
+        if let window = interaction.view?.window {
+          DragCard.shared.move(windowPoint: session.location(in: window))
+        }
+      }
+      #endif
+
       func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
         guard enabled else { return [] }
         let text = payload()
         guard !text.isEmpty else { return [] }
         let coordinator = DragSessionCoordinator.shared
         onBegin()
+        #if TASKS
+        if let view = interaction.view {
+          DragCard.shared.capture(view.bounds, in: view, at: session.location(in: view))
+        }
+        #endif
         let token = coordinator.session
         activeTokens[ObjectIdentifier(session)] = token
         coordinator.localPayload = text
@@ -1244,6 +1307,16 @@ struct SpatialStringDropDelegate: DropDelegate {
         previewForLifting item: UIDragItem, session: UIDragSession) -> UITargetedDragPreview? {
         guard let view = interaction.view, view.window != nil,
           view.bounds.width > 1, view.bounds.height > 1 else { return nil }
+        #if TASKS
+        if DragCard.shared.isLifting {
+          let proxy = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+          let config = UIDragPreviewParameters()
+          config.backgroundColor = .clear
+          config.shadowPath = UIBezierPath()
+          return UITargetedDragPreview(view: proxy, parameters: config,
+            target: UIDragPreviewTarget(container: view, center: session.location(in: view)))
+        }
+        #endif
         let parameters = UIDragPreviewParameters()
         parameters.backgroundColor = .clear
         parameters.visiblePath = UIBezierPath(
@@ -1258,12 +1331,27 @@ struct SpatialStringDropDelegate: DropDelegate {
         true
       }
 
+      #if TASKS
+      func dragInteraction(_ interaction: UIDragInteraction,
+        session: UIDragSession, willEndWith operation: UIDropOperation) {
+        if DragCard.shared.isLifting && (operation == .cancel || operation == .forbidden) {
+          endSession(session, committed: false)
+        }
+      }
+      #endif
+
       func dragInteraction(_ interaction: UIDragInteraction,
         session: UIDragSession, didEndWith operation: UIDropOperation) {
+        endSession(session, committed: operation != .cancel)
+      }
+
+      private func endSession(_ session: UIDragSession, committed: Bool) {
         let key = ObjectIdentifier(session)
         guard let token = activeTokens.removeValue(forKey: key) else { return }
-        let committed = operation != .cancel
         let coordinator = DragSessionCoordinator.shared
+        #if TASKS
+        DragCard.shared.endSession(token, committed: committed)
+        #endif
         guard coordinator.session == token else { return }
         coordinator.localPayload = nil
         onEnd(committed)

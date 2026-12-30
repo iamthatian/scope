@@ -6,73 +6,37 @@
 
   struct NoteViewMenu: View {
     @ObservedObject var w: Notebook
-    var body: some View {
-      HaruActionPopover {
-        if w.scope != .trash {
-          HaruSelect(label: "Layout", selection: w.gallery, options: [
-            HaruSelectionOption(id: false, title: "List", systemImage: "list.bullet"),
-            HaruSelectionOption(id: true, title: "Gallery", systemImage: "square.grid.2x2"),
-          ], expand: true, allowNesting: true) { w.gallery = $0 }
-        }
-        HaruSelect(label: "Sort notes", selection: w.sort, options: [
-          HaruSelectionOption(id: "recent", title: "Recently edited", systemImage: "clock"),
-          HaruSelectionOption(id: "oldest", title: "Oldest first", systemImage: "clock.arrow.circlepath"),
-          HaruSelectionOption(id: "title", title: "Title", systemImage: "textformat.abc"),
-          HaruSelectionOption(id: "manual", title: "Manual", systemImage: "line.3.horizontal"),
-        ], expand: true, allowNesting: true) { w.sort = $0 }
-        Divider()
-        if w.scope != .trash {
-          HaruButton("Use as Default for Notes") { w.useViewAsDefault() }
-        }
-        HaruButton("Reset View to Default") { w.resetView() }
-      } label: {
-        Label("Display options", systemImage: w.gallery ? "square.grid.2x2" : "list.bullet")
-          .labelStyle(.iconOnly)
+    private var options: [NativeChoice.Item] {
+      var choices = [NativeChoice.Item]()
+      if w.scope != .trash {
+        let layout = String(localized: "Layout")
+        choices.append(.init(title: String(localized: "List"), symbol: "list.bullet",
+          checked: !w.gallery, group: layout) { w.gallery = false })
+        choices.append(.init(title: String(localized: "Gallery"), symbol: "square.grid.2x2",
+          checked: w.gallery, group: layout) { w.gallery = true })
       }
-      .fixedSize()
-      .haruTooltip("Display options")
+      let sorts = [
+        ("recent", String(localized: "Recently edited"), "clock"),
+        ("oldest", String(localized: "Oldest first"), "clock.arrow.circlepath"),
+        ("title", String(localized: "Title"), "textformat.abc"),
+        ("manual", String(localized: "Manual"), "line.3.horizontal")
+      ]
+      for (id, title, symbol) in sorts {
+        choices.append(.init(title: title, symbol: symbol, checked: w.sort == id,
+          group: String(localized: "Sort notes")) { w.sort = id })
+      }
+      if w.scope != .trash {
+        choices.append(.init(title: String(localized: "Use as Default for Notes")) { w.useViewAsDefault() })
+      }
+      choices.append(.init(title: String(localized: "Reset View to Default")) { w.resetView() })
+      return choices
     }
-  }
 
-  struct NoteGallery: View {
-    @ObservedObject var w: Notebook
-    let rows: [Note]
-    let open: (UUID) -> Void
     var body: some View {
-      LazyVGrid(columns: [GridItem(.adaptive(minimum: 138), spacing: 10)], spacing: 10) {
-        ForEach(rows) { row in
-          NoteGalleryCard(w: w, row: row, open: open)
-        }
-      }
-    }
-  }
-
-  struct NoteGalleryCard: View {
-    let w: Notebook
-    let row: Note
-    let open: (UUID) -> Void
-    var body: some View {
-      Button {
-        open(row.id)
-      } label: {
-        VStack(alignment: .leading, spacing: 6) {
-          HStack {
-            if row.pinned { Image(systemName: "pin.fill") }
-            Text(row.name).font(.headline).lineLimit(2)
-          }
-          Text(row.listPreview(matching: w.query) ?? "").font(.callout)
-            .foregroundStyle(.secondary).lineLimit(4)
-          Spacer(minLength: 4)
-          Text(row.modified, style: .date).font(.caption).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
-        .padding(10)
-        .background(w.selected == row.id ? Kind.notes.tint.opacity(0.16) : HaruColors.secondaryTone(opacity: 0.08),
-                    in: RoundedRectangle(cornerRadius: 10))
-        .multilineTextAlignment(.leading)
-      }
-      .buttonStyle(.plain).haruRowHighlight(id: row.id).id(row.id)
-      .haruTooltip(row.name)
+      NativeChoice(label: String(localized: "Display options"), title: "",
+        symbol: w.gallery ? "square.grid.2x2" : "list.bullet", items: options)
+        .fixedSize()
+        .haruTooltip("Display options")
     }
   }
 
@@ -359,10 +323,9 @@
         // Canvas mode tabs
         HaruSegmentedTabs(
           items: BoardMode.allCases.map {
-            .init($0, title: $0.rawValue.capitalized, icon: $0.icon)
+            .init($0, title: $0.rawValue.capitalized)
           },
-          selection: $mode,
-          tint: Kind.notes.tint
+          selection: $mode
         )
         .onChange(of: mode) {
           connecting = nil

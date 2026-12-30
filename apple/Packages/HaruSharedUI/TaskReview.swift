@@ -415,7 +415,6 @@
     @ViewBuilder func row(_ id: UUID) -> some View {
       if let task = w.item(id) {
         RecordAction(title: task.name) { open(task) }
-          .haruTooltip(task.name)
       }
     }
     var week: some View {
@@ -433,6 +432,11 @@
           "\(state.result.count) completions · "
             + Duration.seconds(state.result.focus).formatted(.time(pattern: .hourMinuteSecond))
             + " focused")
+        LabeledContent("Estimated work", value: formatTaskDuration(state.result.estimates ?? 0))
+        LabeledContent("Time reserved", value: formatTaskDuration(Int((state.result.reserved ?? 0) / 60)))
+        if let ongoing = state.result.ongoing, ongoing > 0 {
+          LabeledContent("Ongoing estimates", value: formatTaskDuration(ongoing))
+        }
         LabeledContent("Focus sessions", value: String(state.result.sessionCount))
         LabeledContent(
           "Longest focus interval",
@@ -441,7 +445,7 @@
         LabeledContent("Skipped occurrences", value: String(state.result.skips))
         if let info = state.result.insights?[""] { TaskInsights(info: info) }
         Section("Completed") { ForEach(state.result.done, id: \.self) { row($0) } }
-        Section("Planned or due") { ForEach(state.result.planned, id: \.self) { row($0) } }
+        Section("Scheduled tasks") { ForEach(state.result.planned, id: \.self) { row($0) } }
       }
     }
   }

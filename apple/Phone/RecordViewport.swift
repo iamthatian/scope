@@ -1,8 +1,5 @@
 import SwiftUI
 import UIKit
-#if JOURNAL
-  import ImageIO
-#endif
 
 /// A reused cell retains its labels and controls. Menus and property editors
 /// are created on demand, outside the scroll and sizing paths.
@@ -87,6 +84,16 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
       subtasks.addTarget(self, action: #selector(toggleSubtasks), for: .touchUpInside)
       subtasks.tintColor = .secondaryLabel
     #endif
+    #if NOTES
+      NotificationCenter.default.addObserver(self, selector: #selector(discardOffscreenText),
+        name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+    #endif
+    registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitLegibilityWeight.self,
+                             UITraitDisplayScale.self, UITraitLayoutDirection.self]) {
+      (cell: PhoneRecordCell, _: UITraitCollection) in
+      cell.fittedLabels.removeAll(keepingCapacity: true)
+      cell.setNeedsLayout()
+    }
     let drag = UIDragInteraction(delegate: self)
     drag.isEnabled = true
     detail.addInteraction(drag)
@@ -104,11 +111,29 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
 
   required init?(coder: NSCoder) { nil }
 
+  #if NOTES
+    private var needsText = false
+
+    @objc private func discardOffscreenText() {
+      guard window == nil, !needsText else { return }
+      fittedLabels.removeAll()
+      needsText = true
+      for label in [title, preview, metadata, folder] {
+        label.attributedText = nil
+        label.text = nil
+      }
+      detail.accessibilityLabel = nil
+      detail.accessibilityCustomActions = nil
+    }
+  #endif
+
   override func prepareForReuse() {
     super.prepareForReuse()
+    fittedLabels.removeAll(keepingCapacity: true)
     presenter.dismiss()
     clearHover()
     rowID = nil
+    dragArea = .zero
     open = nil
     menu = nil
     #if TASKS
@@ -125,6 +150,12 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
   override func didMoveToWindow() {
     super.didMoveToWindow()
     if window == nil { presenter.dismiss(); clearHover() }
+    #if NOTES
+      // A prefetched cell may return without prepareForReuse or another bind.
+      if window != nil, needsText, let library, let row = library.item(rowID) {
+        bind(library, row: row, card: card, environment: environment, open: open, menu: menu)
+      }
+    #endif
   }
 
   @objc private func activate() {
@@ -138,7 +169,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
   }
 
   private func presentActions() -> Bool {
-    guard !card, let row = library?.item(rowID), !row.trashed || selecting, let menu else { return false }
+    guard let row = library?.item(rowID), !row.trashed || selecting, let menu else { return false }
     presenter.show(from: contentView, rect: contentView.bounds, environment: environment, allowNesting: true) {
       menu(row, $0)
     }
@@ -175,7 +206,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
   }
 
   func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
-    guard !card, dragArea.contains(session.location(in: detail)), let current = library?.item(rowID) else { return [] }
+    guard dragArea.contains(session.location(in: detail)), let current = library?.item(rowID) else { return [] }
     let ref = current.referenceText
     let scope = DropPresentationID(surface: "record-viewport")
     DragSessionCoordinator.shared.beginReferenceDrag(payload: ref, sourceScope: scope)
@@ -187,9 +218,14 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
 
   func dragInteraction(_ interaction: UIDragInteraction, previewForLifting item: UIDragItem,
     session: UIDragSession) -> UITargetedDragPreview? {
-    guard detail.window != nil, detail.bounds.width > 1, detail.bounds.height > 1 else { return nil }
+    guard let payload = item.localObject as? String, payload == library?.item(rowID)?.referenceText,
+      detail.window != nil, detail.bounds.width > 1, detail.bounds.height > 1 else { return nil }
     let parameters = UIDragPreviewParameters()
-    parameters.backgroundColor = .clear
+    #if NOTES
+      parameters.backgroundColor = .systemBackground
+    #else
+      parameters.backgroundColor = .clear
+    #endif
     parameters.visiblePath = UIBezierPath(roundedRect: detail.bounds,
       cornerRadius: DragDropTuning.previewCornerRadius)
     return UITargetedDragPreview(view: detail, parameters: parameters)
@@ -197,28 +233,33 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
 
   func dragInteraction(_ interaction: UIDragInteraction, session: UIDragSession,
     didEndWith operation: UIDropOperation) {
-    DragSessionCoordinator.shared.endDrag(committed: operation != .cancel)
+    DragSessionCoordinator.shared.endDrag(committed: operation == .copy || operation == .move)
   }
 
   func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
-    guard !card, let row = library?.item(rowID), !row.trashed, row.revision > 0 else { return false }
+    guard let row = library?.item(rowID), !row.trashed, row.revision > 0 else { return false }
+    if let local = session.items.first?.localObject as? String,
+       local.caseInsensitiveCompare(row.referenceText) == .orderedSame { return false }
     return session.items.count == 1 && session.canLoadObjects(ofClass: NSString.self)
   }
 
   func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
-    UIDropProposal(operation: .copy)
+    UIDropProposal(operation: dropInteraction(interaction, canHandle: session) ? .copy : .cancel)
   }
 
   func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
-    guard let library, let rowID else { return }
+    guard dropInteraction(interaction, canHandle: session), let library, let rowID else { return }
     session.loadObjects(ofClass: NSString.self) { [weak library] values in
       guard let library, let row = library.item(rowID) else { return }
-      _ = library.linkDropped(values.compactMap { $0 as? String }, to: row)
+      guard let text = values.first as? String,
+        text.caseInsensitiveCompare(row.referenceText) != .orderedSame else { return }
+      _ = library.linkDropped([text], to: row)
     }
   }
 
   func bind(_ library: AppModel, row: Row, card: Bool, environment: EnvironmentValues,
             open: ((UUID) -> Void)?, menu: ((Row, Binding<Bool>) -> AnyView)?) {
+    fittedLabels.removeAll(keepingCapacity: true)
     if rowID != row.id || selecting != library.selecting || self.card != card {
       presenter.dismiss()
       clearHover()
@@ -227,6 +268,9 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
         active = nil
       #endif
     }
+    #if NOTES
+      needsText = false
+    #endif
     self.library = library
     self.open = open
     self.menu = menu
@@ -243,21 +287,22 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
       inset = 10 * CGFloat(min(accessible ? 1 : 3, library.plan.depth[row.id.uuidString] ?? 0))
       if library.highlighted == row.id { color = accent.withAlphaComponent(0.12) }
     #endif
-    if selected { color = accent.withAlphaComponent(0.14) }
+    if selected && !card { color = accent.withAlphaComponent(0.14) }
     backgroundConfiguration?.backgroundColor = color
     detail.layer.cornerRadius = card ? 10 : 0
+    let cardSelected = card && (selecting ? selected : library.selected == row.id)
     detail.backgroundColor = card
-      ? (library.selected == row.id ? accent.withAlphaComponent(0.16) : UIColor(HaruColors.secondaryTone(opacity: 0.08)))
+      ? (cardSelected ? accent.withAlphaComponent(0.16) : UIColor(HaruColors.secondaryTone(opacity: 0.08)))
       : .clear
     detail.isEnabled = environment.isEnabled
     detail.accessibilityIdentifier = "haru.row.\(row.id)"
-    detail.accessibilityTraits = selected ? [.button, .selected] : .button
-    detail.accessibilityCustomActions = card || (row.trashed && !selecting) ? [] : [
+    detail.accessibilityTraits = selected || cardSelected ? [.button, .selected] : .button
+    detail.accessibilityCustomActions = (row.trashed && !selecting) ? [] : [
       UIAccessibilityCustomAction(name: String(localized: "Show actions")) { [weak self] _ in
         self?.presentActions() ?? false
       }
     ]
-    accessory.isHidden = card
+    accessory.isHidden = card && !selecting
     accessory.tintColor = selecting ? (selected ? accent : .secondaryLabel) : .tertiaryLabel
     let image = selecting ? (selected ? "checkmark.square.fill" : "square") : "chevron.forward"
     #if TASKS
@@ -270,7 +315,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
     preview.text = nil
     title.attributedText = nil
     title.text = row.name
-    let match = card ? nil : library.searchPassage(row.id)
+    let match = library.searchPassage(row.id)
     #if JOURNAL
       configureJournal(library, row, match: match)
     #else
@@ -400,7 +445,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
           attributes: [.strikethroughStyle: NSUnderlineStyle.single.rawValue])
       }
       duration.font = font(.caption1, mono: true)
-      duration.text = row.trashed ? row.duration.map { "\($0) min" } : nil
+      duration.text = row.trashed ? row.estimate.map { "\($0) min" } : nil
       if row.trashed {
         if let id = row.collectionID { folder.attributedText = labeled("folder", w.catalog.label(id), font: folder.font) }
         let summary = TaskDates(row: row, scope: w.scope, sectionDate: w.headingDay(for: row))
@@ -500,19 +545,10 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
       thumbnail.image = nil
       guard let key else { return }
       let id = row.id
-      let pixels = Int(ceil(44 * max(traitCollection.displayScale, 1)))
+      let scale = traitCollection.displayScale
       load = Task { [weak self, weak w] in
-        await Task.yield()
-        guard !Task.isCancelled, let data = try? w?.file(key, for: id) else { return }
-        let image = await Task.detached(priority: .utility) {
-          guard let input = CGImageSourceCreateWithData(data as CFData, nil) else { return nil as CGImage? }
-          return CGImageSourceCreateThumbnailAtIndex(input, 0, [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: pixels,
-          ] as CFDictionary)
-        }.value
+        guard let w else { return }
+        let image = await EntryThumbnail.load(key, id: id, from: w, scale: scale)
         guard !Task.isCancelled, self?.rowID == id, self?.imageKey == key, let image else { return }
         self?.thumbnail.image = UIImage(cgImage: image)
       }
@@ -531,14 +567,21 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
     _ = measure(width: contentView.bounds.width, place: true)
   }
 
+  // Fitting and placement share one measurement per label for the current binding.
+  private var fittedLabels: [ObjectIdentifier: (limit: CGFloat, size: CGSize)] = [:]
+
   private func measure(width: CGFloat, place: Bool) -> CGFloat {
     guard width > 0 else { return 1 }
     let scale = max(traitCollection.displayScale, 1)
     func pixel(_ n: CGFloat) -> CGFloat { (n * scale).rounded() / scale }
     func size(_ label: UILabel, _ limit: CGFloat = 10000) -> CGSize {
       guard label.text?.isEmpty == false, limit > 0 else { return .zero }
+      let key = ObjectIdentifier(label)
+      if let hit = fittedLabels[key], hit.limit == limit { return hit.size }
       let fitted = label.sizeThatFits(CGSize(width: limit, height: .greatestFiniteMagnitude))
-      return CGSize(width: min(limit, fitted.width), height: fitted.height)
+      let result = CGSize(width: min(limit, fitted.width), height: fitted.height)
+      fittedLabels[key] = (limit, result)
+      return result
     }
     let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
     var inside = width
@@ -622,7 +665,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
       var tx = start
       let pinSize = pin.image?.size ?? .zero
       if !pin.isHidden { tx += pinSize.width + 8 }
-      var right = end
+      var right = card && selecting ? end - arrow.width - 6 : end
       #if TASKS
         let code = size(identifier, max(0, (end - tx) * 0.5))
         if code.width > 0 { tx += code.width + 8 }
@@ -678,7 +721,9 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
     #endif
     let linkH = max(y, selecting ? 44 : 0)
     put(detail, left, margin, inside, linkH)
-    if !card {
+    if card && selecting {
+      put(accessory, max(0, inside - 10 - arrow.width), 10, arrow.width, arrow.height)
+    } else if !card {
       put(accessory, inside - trailing - (arrowWidth + arrow.width)/2,
         (linkH - arrow.height)/2, arrow.width, arrow.height)
     }

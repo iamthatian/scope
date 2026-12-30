@@ -53,7 +53,7 @@ for product in "${products[@]}"; do
   if [[ "${HARU_LIBRARY_CHECKS:-0}" == 1 && "$product" != Tasks ]]; then
     flags+=(-D HARU_LIBRARY_CHECKS)
   fi
-  if [[ "$compare_rows" == 1 ]]; then flags+=(-gline-tables-only); fi
+  if [[ "$compare_rows" == 1 || "${HARU_AUDIT:-0}" == 1 ]]; then flags+=(-gline-tables-only); fi
   sources=("$work"/bindings/haru_ffi.swift
     "$work"/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift
     "$work"/Apps/$product/*.swift)
@@ -285,6 +285,8 @@ for product in "${products[@]}"; do
   if [[ "${HARU_TRACE:-0}" == 1 ]]; then
     xcrun xctrace record --template "${HARU_TRACE_TEMPLATE:-Animation Hitches}" --time-limit 90s \
       --env HARU_TEST_DIR="$HARU_TEST_DIR" --env HARU_CYCLES=1 \
+      --env HARU_AUDIT="${HARU_AUDIT:-0}" --env HARU_AUDIT_COMPONENTS="${HARU_AUDIT_COMPONENTS:-0}" \
+      --env HARU_OPEN_ONLY="${HARU_OPEN_ONLY:-0}" \
       --env HARU_SCROLL_ONLY="${HARU_SCROLL_ONLY:-0}" --env HARU_BENCH_COUNT="${HARU_BENCH_COUNT:-250}" \
       --output "$PWD/build/views-$product-$(date +%s).trace" --launch -- "$runner" run
   fi

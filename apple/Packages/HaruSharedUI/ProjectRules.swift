@@ -6,7 +6,7 @@ import SwiftUI
     @ProjectOverviewState private var expanded: String?
     private let triggers = [
       ("entered", "Stage changes"), ("priority", "Priority changes"),
-      ("planned", "Planned date is set"), ("deadline", "Deadline is set"),
+      ("deadline", "Due date is set"),
       ("unblocked", "Last blocker clears"), ("completed", "Task is completed"),
       ("githubMerged", "Pull request merges"), ("githubCompleted", "Issue is completed"),
       ("githubReopened", "GitHub item reopens"),
@@ -15,7 +15,7 @@ import SwiftUI
       ("move", "Move to stage"), ("priority", "Set priority"), ("complete", "Complete task"),
       ("pin", "Pin"), ("unpin", "Unpin"), ("focus", "Start focus"), ("stop", "Stop focus"),
       ("remindAfter", "Remind after"), ("duration", "Set estimate"), ("wait", "Mark waiting"), ("resume", "Clear waiting"),
-      ("clearPlan", "Clear planned date"), ("clearDeadline", "Clear deadline"),
+      ("clearDeadline", "Clear due date"),
     ]
     private var rules: Binding<[ProjectRule]> {
       Binding(get: { plan.automations ?? [] }, set: { plan.automations = $0.isEmpty ? nil : $0 })

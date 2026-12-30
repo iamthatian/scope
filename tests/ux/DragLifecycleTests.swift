@@ -173,7 +173,7 @@ private func testPreviewPipelineAcrossSurfaces() {
 
   // 2. Real AppKitTaskCell preview (List surface)
   let w = TaskList()
-  let task = Todo(title: "Haru Tasks — Consolidated planning", date: Date(), revision: 1)
+  let task = Todo(title: "Haru Tasks — Consolidated planning", taskDate: TaskDate(.now), revision: 1)
   let section = TaskSection(day: nil, label: "Today", stage: nil, listID: nil, rows: [task], habits: [])
   let style = TaskCellStyle(BoardStyle(displayScale: 2, dark: false, rtl: false))
   let cell = AppKitTaskCell(frame: NSRect(x: 0, y: 200, width: 640, height: 34))
@@ -237,7 +237,7 @@ private func testProductionListPresentationAndStress() {
   // exercise the full production model.
   var seeded: [Todo] = []
   for i in 0..<23 {
-    seeded.append(Todo(title: "Task Row \(i) — Verify Title & Metadata", date: Date(), revision: 1))
+    seeded.append(Todo(title: "Task Row \(i) — Verify Title & Metadata", taskDate: TaskDate(.now), revision: 1))
   }
   let parentTask = seeded[4]
   let childA = Todo(title: "Nested Child A", parentID: parentTask.id.uuidString, revision: 1)
@@ -375,6 +375,35 @@ private func testProductionListPresentationAndStress() {
   precondition(drag.phase == .idle && !coordinator.items.contains(.insertionSlot),
     "concludeDragOperation must end drag and clear insertion slot")
 
+  // Test leaving the list entirely, re-entering, leaving again, and cancelling:
+  // the list must collapse cleanly on exit, re-open on re-entry, and restore
+  // cleanly with `lastDragCommitted == false` on cancel.
+  let exitPick = tasks[1]
+  drag.beginTaskDrag(ids: [exitPick.id], itemHeight: 34, itemWidth: 600, sourceKind: .listRow, sourceScope: scope)
+  drag.localPayload = exitPick.referenceText
+  drag.beginDragging()
+  if let r = coordinator.items.firstIndex(of: .task(0, tasks[5].id)) {
+    let l = coordinator.projectedLayout()
+    info.mockLocation = table.convert(NSPoint(x: 120, y: l.starts[r] + l.heights[r] * 0.25), to: nil)
+    precondition(coordinator.draggingUpdated(info) == .move)
+    precondition(coordinator.items.contains(.insertionSlot))
+  }
+  coordinator.draggingExited()
+  precondition(!coordinator.items.contains(.insertionSlot), "Leaving list must collapse insertion slot")
+  if let r = coordinator.items.firstIndex(of: .task(0, tasks[8].id)) {
+    let l = coordinator.projectedLayout()
+    info.mockLocation = table.convert(NSPoint(x: 120, y: l.starts[r] + l.heights[r] * 0.75), to: nil)
+    precondition(coordinator.draggingEntered(info) == .move)
+    precondition(coordinator.items.contains(.insertionSlot), "Re-entering list must re-open insertion slot")
+  }
+  coordinator.draggingExited()
+  precondition(!coordinator.items.contains(.insertionSlot))
+  drag.cancelDrag()
+  precondition(!drag.lastDragCommitted, "Cancelled out-of-list drag must record lastDragCommitted == false")
+  precondition(coordinator.items.count == initialCount && coordinator.items.contains(.task(0, exitPick.id)),
+    "Cancelled out-of-list drag must restore row cleanly in place")
+  verifyMountedCells(context: "after-exit-reenter-cancel")
+
   // Repeat drag and cancellation 50 times without residual gaps or height drift.
   for cycle in 0..<50 {
     let pick = tasks[cycle % 20]
@@ -490,15 +519,15 @@ private func testSubtreeDragCarryAndEdgeCases() {
   // - rootA (with childA1, childA2, and grandchildA1a -> 3 descendants, maxRelativeDepth = 2)
   // - bigParent (with 7 children -> triggers "+4 more subtasks" overflow cap)
   // - sibling (normal top-level task)
-  let rootA = Todo(title: "Parent A", date: Date(), revision: 1)
+  let rootA = Todo(title: "Parent A", taskDate: TaskDate(.now), revision: 1)
   let childA1 = Todo(title: "Child A1", parentID: rootA.id.uuidString, revision: 1)
   let grandchildA1a = Todo(title: "Grandchild A1a", parentID: childA1.id.uuidString, revision: 1)
   let childA2 = Todo(title: "Child A2", parentID: rootA.id.uuidString, revision: 1)
-  let bigParent = Todo(title: "Big Parent", date: Date(), revision: 1)
+  let bigParent = Todo(title: "Big Parent", taskDate: TaskDate(.now), revision: 1)
   let bigChildren = (0..<7).map { i in
     Todo(title: "Big Child \(i)", parentID: bigParent.id.uuidString, revision: 1)
   }
-  let sibling = Todo(title: "Standalone Sibling", date: Date(), revision: 1)
+  let sibling = Todo(title: "Standalone Sibling", taskDate: TaskDate(.now), revision: 1)
 
   _ = try! TaskAccess.create([rootA, childA1, grandchildA1a, childA2, bigParent, sibling] + bigChildren)
   w.reload()
@@ -743,8 +772,8 @@ private func testMatrixPresentationReconciliationAndAnimations() {
   let w = TaskList()
   w.browse(.all)
   w.setGrouping(nil)
-  let t1 = Todo(title: "Urgent Important Task", date: Date(), priority: 2, pinned: true, revision: 1)
-  let t2 = Todo(title: "Later Low Task", date: nil, priority: 1, pinned: false, revision: 1)
+  let t1 = Todo(title: "Urgent Important Task", taskDate: TaskDate(.now), priority: 2, pinned: true, revision: 1)
+  let t2 = Todo(title: "Later Low Task", priority: 1, pinned: false, revision: 1)
   _ = try! TaskAccess.create([t1, t2])
   w.reload()
 
@@ -819,6 +848,47 @@ private func testSuiteWideDragLifecycleAndReferenceCopy() {
   precondition(!drag.isDragging && drag.activeListID == nil && drag.phase == .idle)
 }
 
+@MainActor
+private func testHoverSelectionCheckboxAndDragExclusion() {
+  let w = TaskList()
+  let openTask = Todo(title: "Hoverable Open Task", taskDate: TaskDate(.now), revision: 1)
+  var doneTask = Todo(title: "Hoverable Completed Task", taskDate: TaskDate(.now), revision: 1)
+  doneTask.completed = Date()
+  let section = TaskSection(day: nil, label: "All", stage: nil, listID: nil, rows: [openTask, doneTask], habits: [])
+  let style = TaskCellStyle(BoardStyle(displayScale: 2, dark: false, rtl: false))
+
+  let window = NSWindow(
+    contentRect: NSRect(x: 100, y: 100, width: 700, height: 300),
+    styleMask: [.titled, .closable],
+    backing: .buffered,
+    defer: false
+  )
+  let root = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 300))
+  window.contentView = root
+
+  for (idx, row) in [openTask, doneTask].enumerated() {
+    let cell = AppKitTaskCell(frame: NSRect(x: 0, y: CGFloat(idx * 40), width: 640, height: 34))
+    root.addSubview(cell)
+    cell.configure(w, row: row, section: section, properties: Set(TaskPropertyKey.allCases),
+      compactSubtasks: false, flatView: false, width: 640, artwork: AppKitTaskCell.Artwork(), style: style)
+    cell.layoutSubtreeIfNeeded()
+    cell.updateLayer()
+    cell.needsDisplay = false
+
+    // Entering even on the right edge (where target(at:) == nil == hot) must
+    // still trigger a hover refresh and enable the selection checkbox.
+    let rightEdgeInWindow = cell.convert(NSPoint(x: 640, y: 17), to: nil)
+    cell.movePointer(to: rightEdgeInWindow)
+    let selectAX = (cell.accessibilityChildren() as? [NSAccessibilityElement])?
+      .first(where: { $0.accessibilityRole() == .checkBox })
+    precondition(selectAX != nil, "Hovered row must expose selection checkbox")
+    if row.completed != nil {
+      precondition(cell.needsDisplay, "Completed row must invalidate display when hovered")
+    }
+    cell.clearHover()
+  }
+}
+
 @main
 struct DragLifecycleTests {
   @MainActor
@@ -829,6 +899,7 @@ struct DragLifecycleTests {
     testPreviewPipelineAcrossSurfaces()
     testProductionListPresentationAndStress()
     testSubtreeDragCarryAndEdgeCases()
+    testHoverSelectionCheckboxAndDragExclusion()
     testTaskLeadingVisualGeometry()
     testTokenSafeSessionCleanup()
     testPresentationScopedSourceVisibility()

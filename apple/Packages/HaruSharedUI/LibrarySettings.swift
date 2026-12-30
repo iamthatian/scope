@@ -104,7 +104,7 @@ struct LibrarySettings<Record: Entity, Sync: View>: View {
   }
 
   @ViewBuilder private var generalSections: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: HaruMetrics.Settings.rowSpacing) {
       SettingsRow(title: "Theme") {
         HaruSegmentedControl(
           segments: [
@@ -127,7 +127,7 @@ struct LibrarySettings<Record: Entity, Sync: View>: View {
       }
       if library.kind == .tasks {
         HaruDivider()
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: HaruMetrics.Settings.sectionContentSpacing) {
           HaruSwitch(title: "Auto-complete parent", isOn: $autoCompleteParent)
           Text("Complete the parent task when you finish its last subtask.")
             .font(HaruTypography.supporting)
@@ -135,7 +135,7 @@ struct LibrarySettings<Record: Entity, Sync: View>: View {
         }
       }
       HaruDivider()
-      VStack(alignment: .leading, spacing: 0) {
+      VStack(alignment: .leading, spacing: HaruMetrics.Settings.sectionContentSpacing) {
         SettingsRow(title: "Automatically empty Trash") {
           HaruSelect(
             label: "Automatically empty Trash",
@@ -146,8 +146,8 @@ struct LibrarySettings<Record: Entity, Sync: View>: View {
               HaruSelectionOption(id: 60, title: "After 60 days"),
               HaruSelectionOption(id: 90, title: "After 90 days"),
             ],
-            variant: .subtle,
-            scale: .compact,
+            variant: .form,
+            scale: .regular,
             popoverID: "settings-trash-retention"
           ) { trashRetentionDays = $0 }
         }
@@ -160,10 +160,11 @@ struct LibrarySettings<Record: Entity, Sync: View>: View {
         .foregroundStyle(HaruColors.textSecondary)
       }
     }
-    .padding(16)
-    .background(HaruColors.surfaceInput, in: RoundedRectangle(cornerRadius: 10))
-    .overlay {
-      RoundedRectangle(cornerRadius: 10).strokeBorder(HaruColors.borderSubtle, lineWidth: 0.5)
+    .padding(.vertical, HaruMetrics.Settings.cardPadding)
+    .background {
+      RoundedRectangle(cornerRadius: HaruMetrics.popoverCornerRadius)
+        .fill(HaruColors.surfaceInput)
+        .padding(.horizontal, -HaruMetrics.Settings.cardPadding)
     }
     #if JOURNAL
       SettingsSection(title: "Maps") {
@@ -175,8 +176,8 @@ struct LibrarySettings<Record: Entity, Sync: View>: View {
               HaruSelectionOption(
                 id: provider.rawValue, title: provider.displayName, systemImage: "map")
             },
-            variant: .subtle,
-            scale: .compact,
+            variant: .form,
+            scale: .regular,
             popoverID: "settings-maps-app"
           ) { preferredMapProvider = $0 }
         }
@@ -218,11 +219,27 @@ struct LibraryActions<Record: Entity>: View {
   }
 }
 
+#if os(macOS)
+  @MainActor func applyHaruAppearance(_ value: String) {
+    let next: NSAppearance? = switch value {
+    case "dark": NSAppearance(named: .darkAqua)
+    case "light": NSAppearance(named: .aqua)
+    default: nil
+    }
+    if NSApp.appearance?.name != next?.name {
+      NSApp.appearance = next
+    }
+  }
+#endif
+
 extension View {
   func haruTheme(_ appearance: String) -> some View {
-    preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
-      #if os(macOS)
+    #if os(macOS)
+      onAppear { applyHaruAppearance(appearance) }
+        .onChange(of: appearance) { _, next in applyHaruAppearance(next) }
         .haruKeyboardFocus()
-      #endif
+    #else
+      preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
+    #endif
   }
 }

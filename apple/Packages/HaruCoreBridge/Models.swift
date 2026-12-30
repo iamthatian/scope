@@ -159,8 +159,8 @@ protocol Entity: Codable, Identifiable, Equatable where ID == UUID {
   static var domain: Kind { get }
   var name: String { get }
   var body: String { get set }
-  var richVersion: Int? { get set }
-  var richRuns: [RichRun]? { get set }
+  var richVersion: SemanticVersion? { get set }
+  var richBlocks: SemanticBlocks? { get set }
   var attachments: [String: AttachmentRecord]? { get set }
   var embeds: [DocumentEmbed]? { get set }
   var revision: Int { get set }
@@ -208,16 +208,15 @@ struct Todo: Pinnable {
   var id = UUID()
   var title: String
   var body = ""
-  var richVersion: Int?
-  var richRuns: [RichRun]?
+  var richVersion: SemanticVersion?
+  var richBlocks: SemanticBlocks?
   var attachments: [String: AttachmentRecord]?
   var embeds: [DocumentEmbed]?
   mutating func clearLegacyGroup() { project = "" }
   var project = ""
-  var date: Date?  // Existing on-disk key for deadline
-  var planned: Date?
-  var start: Date?
-  var duration: Int?
+  var taskDate: TaskDate?
+  var estimate: Int?
+  var legacySchedule: LegacySchedule?
   var priority: Int?
   var parentID: String?
   var recurrence: RepeatRule?
@@ -276,8 +275,8 @@ struct Note: Pinnable, Written {
   var id = UUID()
   var title = ""
   var body = ""
-  var richVersion: Int?
-  var richRuns: [RichRun]?
+  var richVersion: SemanticVersion?
+  var richBlocks: SemanticBlocks?
   var attachments: [String: AttachmentRecord]?
   var embeds: [DocumentEmbed]?
   mutating func clearLegacyGroup() { folder = "" }
@@ -360,8 +359,8 @@ struct Entry: Written {
   var activities: [String]?
   var tracking: String?
   var body = ""
-  var richVersion: Int?
-  var richRuns: [RichRun]?
+  var richVersion: SemanticVersion?
+  var richBlocks: SemanticBlocks?
   var attachments: [String: AttachmentRecord]?
   var embeds: [DocumentEmbed]?
   var trashed = false
@@ -690,7 +689,6 @@ struct TaskViewPresentation: Codable, Equatable {
   var boardHidden: Bool?
   var hiddenBoardColumns: [String: Set<String>]?
   var timelineGroup: String?
-  var timelineDeadlines: Bool?
   var timelineColors: Bool?
   var timelineWeekends: Bool?
   var timelineCompleted: Bool?
@@ -1109,6 +1107,7 @@ struct RepeatRule: Codable, Equatable {
   var until: Date?
 }
 struct Occurrence: Codable, Equatable {
+  var taskDate: TaskDate?
   let scheduled, at: Date
   let skipped: Bool
 }
@@ -1135,6 +1134,18 @@ struct RichRun: Codable, Equatable, Hashable, Sendable {
   var value: String
   var range: NSRange { NSRange(location: start, length: length) }
   var key: NSAttributedString.Key { Self.key(kind) }
+
+  func apply(to text: NSMutableAttributedString, in span: NSRange) {
+    if kind == "payload", value.first == "{", let table = HaruTableBlock.fromPayload(value) {
+      // Separate instances keep adjacent equal tables independently editable.
+      for offset in span.location..<NSMaxRange(span) {
+        text.addAttribute(key, value: HaruTablePayload(table: table, encoded: value),
+          range: NSRange(location: offset, length: 1))
+      }
+    } else {
+      text.addAttribute(key, value: value, range: span)
+    }
+  }
   static func key(_ kind: String) -> NSAttributedString.Key { .init("HaruRich." + kind) }
 }
 
@@ -1268,7 +1279,9 @@ struct RichDocument: Equatable {
     let line = ns.lineRange(for: NSRange(location: paragraphStart, length: 0))
     let contentEnd = line.length > 0 && ns.character(at: NSMaxRange(line) - 1) == 10
       ? NSMaxRange(line) - 1 : NSMaxRange(line)
-    guard line.location < contentEnd else { return .body }
+    if line.location >= contentEnd {
+      return attrs[RichRun.key("quote")] == nil ? .body : .quote
+    }
     if let level = (attrs[RichRun.key("heading")] as? String).flatMap(Int.init) {
       return .heading(level: level)
     }
@@ -1363,56 +1376,38 @@ struct RichDocument: Equatable {
   // semantic run so clipboard, undo, sync and export never depend on pixels.
   private mutating func collapseObjects() {
     // 1. Collapse contiguous tableHeader + tableRow lines into a single \u{fffc} table object
-    // carrying `tableHeader` (alignment code) + `payload` (JSON-encoded GFM Markdown).
+    // carrying `tableHeader` (alignment code) + `payload` (typed table).
     let headerRuns = runs.filter { $0.kind == "tableHeader" }.sorted { $0.start > $1.start }
-    if !headerRuns.isEmpty {
+    if !headerRuns.isEmpty && runs.contains(where: { $0.kind == "tableRow" }) {
+      // Descending replacements leave all earlier UTF-16 positions intact.
+      // Bridge the original text once, including for every cell in a table.
+      let ns = body as NSString
       let part = attributed()
       let payloadKey = RichRun.key("payload")
-      let headerKey = RichRun.key("tableHeader")
       let rowKey = RichRun.key("tableRow")
 
-      func inlineMarkdown(in range: NSRange) -> String {
-        guard range.length > 0 else { return "" }
-        let ns = part.string as NSString
-        var out = ""
-        part.enumerateAttributes(in: range) { attrs, span, _ in
-          var s = ns.substring(with: span)
-          if attrs[RichRun.key("code")] != nil { s = "`\(s)`" }
-          if attrs[RichRun.key("bold")] != nil { s = "**\(s)**" }
-          if attrs[RichRun.key("italic")] != nil { s = "*\(s)*" }
-          if attrs[RichRun.key("strike")] != nil { s = "~~\(s)~~" }
-          if let url = attrs[RichRun.key("url")] as? String { s = "[\(s)](\(url))" }
-          out += s
-        }
-        return out
-      }
-
-      func rowToGFM(_ lineRange: NSRange, colCount: Int) -> String {
-        let ns = part.string as NSString
+      func tableRow(_ lineRange: NSRange) -> HaruTableRow {
         let contentLen = lineRange.length > 0 && ns.character(at: NSMaxRange(lineRange) - 1) == 10
           ? lineRange.length - 1 : lineRange.length
         let rowStr = ns.substring(with: NSRange(location: lineRange.location, length: contentLen)) as NSString
-        var cells: [String] = []
+        var cells: [HaruTableCell] = []
         var cellStart = 0
         while cellStart <= rowStr.length {
           let tab = rowStr.range(of: "\t", range: NSRange(location: cellStart, length: rowStr.length - cellStart))
           let cellEnd = tab.location == NSNotFound ? rowStr.length : tab.location
-          let cellMD = inlineMarkdown(in: NSRange(location: lineRange.location + cellStart, length: cellEnd - cellStart))
-            .replacingOccurrences(of: "|", with: "\\|")
-          cells.append(cellMD)
+          let cell = part.attributedSubstring(from: NSRange(location: lineRange.location + cellStart, length: cellEnd - cellStart))
+          let marks = Self.runs(in: cell).filter { $0.kind != "tableHeader" && $0.kind != "tableRow" }
+          cells.append(HaruTableCell(text: cell.string, runs: marks))
           if tab.location == NSNotFound { break }
           cellStart = NSMaxRange(tab)
         }
-        while cells.count < colCount { cells.append("") }
-        if cells.count > colCount { cells = Array(cells.prefix(colCount)) }
-        return "| " + cells.joined(separator: " | ") + " |"
+        return HaruTableRow(cells)
       }
 
       for headerRun in headerRuns {
         guard headerRun.start >= 0, headerRun.start < part.length,
           part.attribute(payloadKey, at: headerRun.start, effectiveRange: nil) == nil
         else { continue }
-        let ns = part.string as NSString
         let firstLine = ns.lineRange(for: NSRange(location: headerRun.start, length: 0))
         var tableLines = [firstLine]
         var cursor = NSMaxRange(firstLine)
@@ -1433,27 +1428,11 @@ struct RichDocument: Equatable {
         let replaceLen = NSMaxRange(lastLine) - fullStart - (hasTrailingNewline ? 1 : 0)
         guard replaceLen > 0, fullStart + replaceLen <= part.length else { continue }
         let alignment = headerRun.value.isEmpty ? "nn" : headerRun.value
-        let colCount = max(1, alignment.count)
-        let delim = "| " + alignment.map { ch -> String in
-          switch ch {
-          case "l": return ":---"
-          case "c": return ":---:"
-          case "r": return "---:"
-          default: return "---"
-          }
-        }.joined(separator: " | ") + " |"
-        var mdLines = [rowToGFM(firstLine, colCount: colCount), delim]
-        for bodyLine in tableLines.dropFirst() {
-          mdLines.append(rowToGFM(bodyLine, colCount: colCount))
-        }
-        let gfm = mdLines.joined(separator: "\n")
-        guard let encoded = try? JSONEncoder().encode(gfm) else { continue }
+        let table = HaruTableBlock(alignments: alignment.map { HaruTableAlignment(rawValue: $0) ?? .none },
+          header: tableRow(firstLine),
+          rows: tableLines.dropFirst().map { tableRow($0) })
         let replaceRange = NSRange(location: fullStart, length: replaceLen)
-        let attrs: [NSAttributedString.Key: Any] = [
-          headerKey: alignment,
-          payloadKey: String(decoding: encoded, as: UTF8.self),
-        ]
-        part.replaceCharacters(in: replaceRange, with: NSAttributedString(string: "\u{fffc}", attributes: attrs))
+        part.replaceCharacters(in: replaceRange, with: table.attributedPayload())
         for i in embeds.indices where embeds[i].offset >= NSMaxRange(replaceRange) {
           embeds[i].offset -= replaceLen - 1
         }
@@ -1468,11 +1447,12 @@ struct RichDocument: Equatable {
     }
       .sorted { $0.start > $1.start }
     guard !objects.isEmpty else { return }
+    let ns = body as NSString
     let part = attributed()
     var limit = part.length
     for run in objects {
       guard run.start >= 0, run.length > 0, run.length <= limit, run.start <= limit - run.length else { continue }
-      let source = (part.string as NSString).substring(with: run.range)
+      let source = ns.substring(with: run.range)
       guard !source.contains("\u{fffc}"), let encoded = try? JSONEncoder().encode(source) else { continue }
       var attrs = part.attributes(at: run.start, effectiveRange: nil)
       attrs[RichRun.key("payload")] = String(decoding: encoded, as: UTF8.self)
@@ -1523,7 +1503,16 @@ struct RichDocument: Equatable {
     var buckets = [[RichRun]](repeating: [], count: runKinds.count)
     storage.enumerateAttributes(in: range, options: []) { attrs, span, _ in
       for (key, value) in attrs {
-        guard let index = runKindByAttribute[key.rawValue], let value = value as? String else {
+        guard let index = runKindByAttribute[key.rawValue],
+          let value = (value as? String) ?? (value as? HaruTablePayload)?.encoded else {
+          continue
+        }
+        // TextKit may coalesce identical attributes across adjacent glyphs.
+        // Each object owns exactly one payload, as in the v2 storage format.
+        if runKinds[index] == "payload" {
+          for offset in span.location..<NSMaxRange(span) {
+            buckets[index].append(RichRun(kind: "payload", start: offset, length: 1, value: value))
+          }
           continue
         }
         let end = NSMaxRange(span)
@@ -1572,7 +1561,7 @@ struct RichDocument: Equatable {
     }
     func appendMerged(_ run: RichRun, to bucket: inout [RichRun]) {
       guard run.length > 0 else { return }
-      if var last = bucket.last, last.start + last.length == run.start, last.value == run.value {
+      if run.kind != "payload", var last = bucket.last, last.start + last.length == run.start, last.value == run.value {
         last.length += run.length
         bucket[bucket.count - 1] = last
       } else {
@@ -1616,20 +1605,19 @@ struct RichDocument: Equatable {
   func attributed() -> NSMutableAttributedString {
     let result = NSMutableAttributedString(string: body)
     for run in runs where run.start >= 0 && run.length > 0 && run.start <= result.length - run.length {
-      result.addAttribute(run.key, value: run.value, range: run.range)
+      run.apply(to: result, in: run.range)
     }
     return result
   }
 }
 
 extension Entity {
-  mutating func importLegacyBody() {
+  mutating func initializeRichBody() {
     guard richVersion == nil, richRuns == nil else { return }
     let document = RichDocument(body: body, runs: nil, embeds: embeds ?? [])
     body = document.body
     embeds = document.embeds.isEmpty ? nil : document.embeds
     richRuns = document.runs
-    richVersion = 1
   }
 
   mutating func insertMediaText(_ text: String, at position: Int) {
@@ -1637,5 +1625,80 @@ extension Entity {
     part.insert(NSAttributedString(string: text), at: position)
     body = part.string
     richRuns = RichDocument.runs(in: part)
+  }
+}
+
+// Keep the decoder beside Todo so it can use the synthesized private CodingKeys.
+extension Todo {
+  init(from decoder: Decoder) throws {
+    let box = try decoder.container(keyedBy: CodingKeys.self)
+    self.init(title: try box.decode(String.self, forKey: .title))
+    habitOwner = try box.decodeIfPresent(String.self, forKey: .habitOwner)
+    taskReference = try box.decodeIfPresent(TaskReference.self, forKey: .taskReference)
+    id = try box.decode(type(of: id), forKey: .id)
+    body = try box.decode(type(of: body), forKey: .body)
+    richVersion = try box.decodeIfPresent(SemanticVersion.self, forKey: .richVersion)
+    richBlocks = try box.decodeIfPresent(SemanticBlocks.self, forKey: .richBlocks)
+    attachments = try box.decodeIfPresent([String: AttachmentRecord].self, forKey: .attachments)
+    embeds = try box.decodeIfPresent([DocumentEmbed].self, forKey: .embeds)
+    project = try box.decode(type(of: project), forKey: .project)
+    taskDate = try box.decodeIfPresent(TaskDate.self, forKey: .taskDate)
+    estimate = try box.decodeIfPresent(Int.self, forKey: .estimate)
+    legacySchedule = try box.decodeIfPresent(LegacySchedule.self, forKey: .legacySchedule)
+    priority = try box.decodeIfPresent(Int.self, forKey: .priority)
+    parentID = try box.decodeIfPresent(String.self, forKey: .parentID)
+    recurrence = try box.decodeIfPresent(RepeatRule.self, forKey: .recurrence)
+    history = try box.decodeIfPresent([Occurrence].self, forKey: .history)
+    focusStart = try box.decodeIfPresent(Date.self, forKey: .focusStart)
+    focusPausedAt = try box.decodeIfPresent(Date.self, forKey: .focusPausedAt)
+    countdownMinutes = try box.decodeIfPresent(Int.self, forKey: .countdownMinutes)
+    pomodoro = try box.decodeIfPresent(Int.self, forKey: .pomodoro)
+    sessions = try box.decodeIfPresent([WorkSession].self, forKey: .sessions)
+    reminder = try box.decodeIfPresent(Date.self, forKey: .reminder)
+    canceled = try box.decodeIfPresent(Date.self, forKey: .canceled)
+    alertMinutes = try box.decodeIfPresent([Int].self, forKey: .alertMinutes)
+    snoozedUntil = try box.decodeIfPresent(Date.self, forKey: .snoozedUntil)
+    placeAlert = try box.decodeIfPresent(PlaceAlert.self, forKey: .placeAlert)
+    dependencies = try box.decodeIfPresent([String].self, forKey: .dependencies)
+    waiting = try box.decodeIfPresent(Bool.self, forKey: .waiting)
+    someday = try box.decodeIfPresent(Bool.self, forKey: .someday)
+    todayRank = try box.decodeIfPresent(Int.self, forKey: .todayRank)
+    listRank = try box.decodeIfPresent(Int.self, forKey: .listRank)
+    section = try box.decodeIfPresent(String.self, forKey: .section)
+    status = try box.decodeIfPresent(String.self, forKey: .status)
+    previousActiveStatus = try box.decodeIfPresent(String.self, forKey: .previousActiveStatus)
+    effort = try box.decodeIfPresent(Int.self, forKey: .effort)
+    position = try box.decodeIfPresent(Int.self, forKey: .position)
+    boardRank = try box.decodeIfPresent(Int.self, forKey: .boardRank)
+    milestone = try box.decodeIfPresent(Bool.self, forKey: .milestone)
+    milestoneID = try box.decodeIfPresent(String.self, forKey: .milestoneID)
+    duplicateOf = try box.decodeIfPresent(String.self, forKey: .duplicateOf)
+    githubURL = try box.decodeIfPresent(String.self, forKey: .githubURL)
+    githubWatch = try box.decodeIfPresent(Bool.self, forKey: .githubWatch)
+    githubState = try box.decodeIfPresent(String.self, forKey: .githubState)
+    activity = try box.decodeIfPresent([TaskEvent].self, forKey: .activity)
+    comments = try box.decodeIfPresent([TaskComment].self, forKey: .comments)
+    subscribed = try box.decodeIfPresent(Bool.self, forKey: .subscribed)
+    created = try box.decodeIfPresent(Date.self, forKey: .created)
+    autoFinish = try box.decodeIfPresent(Bool.self, forKey: .autoFinish)
+    rollupAt = try box.decodeIfPresent(Date.self, forKey: .rollupAt)
+    completed = try box.decodeIfPresent(Date.self, forKey: .completed)
+    pinned = try box.decode(type(of: pinned), forKey: .pinned)
+    trashed = try box.decode(type(of: trashed), forKey: .trashed)
+    deletedAt = try box.decodeIfPresent(Date.self, forKey: .deletedAt)
+    trashedWith = try box.decodeIfPresent(String.self, forKey: .trashedWith)
+    modified = try box.decode(type(of: modified), forKey: .modified)
+    revision = try box.decode(type(of: revision), forKey: .revision)
+    collectionID = try box.decodeIfPresent(String.self, forKey: .collectionID)
+    tagIDs = try box.decodeIfPresent([String].self, forKey: .tagIDs)
+    links = try box.decode(type(of: links), forKey: .links)
+    if taskDate == nil && legacySchedule == nil {
+      let legacy = try LegacySchedule(from: decoder)
+      if legacy.date != nil || legacy.planned != nil || legacy.start != nil || legacy.duration != nil {
+        legacySchedule = legacy
+        taskDate = legacy.resolved
+        estimate = estimate ?? legacy.duration
+      }
+    }
   }
 }

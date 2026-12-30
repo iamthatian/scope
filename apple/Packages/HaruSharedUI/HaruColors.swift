@@ -81,17 +81,62 @@ enum HaruColors {
   // MARK: - Text
 
   /// Entered values and primary content.
-  static var textPrimary: Color { Color.primary }
+  static var textPrimary: Color {
+    #if os(macOS)
+      dynamic(
+        light: NSColor(srgbRed: 0x16 / 255.0, green: 0x17 / 255.0, blue: 0x19 / 255.0, alpha: 1),
+        dark: .labelColor
+      )
+    #else
+      dynamic(
+        light: UIColor(red: 0x16 / 255.0, green: 0x17 / 255.0, blue: 0x19 / 255.0, alpha: 1),
+        dark: .label
+      )
+    #endif
+  }
 
   /// Labels and supporting information.
-  static var textSecondary: Color { Color.secondary }
+  static var textSecondary: Color {
+    #if os(macOS)
+      dynamic(
+        light: NSColor(srgbRed: 0x65 / 255.0, green: 0x6A / 255.0, blue: 0x71 / 255.0, alpha: 1),
+        dark: .secondaryLabelColor
+      )
+    #else
+      dynamic(
+        light: UIColor(red: 0x65 / 255.0, green: 0x6A / 255.0, blue: 0x71 / 255.0, alpha: 1),
+        dark: .secondaryLabel
+      )
+    #endif
+  }
 
   /// Placeholders and inactive metadata.
   static var textTertiary: Color {
     #if os(macOS)
-      Color(nsColor: .tertiaryLabelColor)
+      dynamic(
+        light: NSColor(srgbRed: 0x73 / 255.0, green: 0x77 / 255.0, blue: 0x7D / 255.0, alpha: 1),
+        dark: .tertiaryLabelColor
+      )
     #else
-      Color(uiColor: .tertiaryLabel)
+      dynamic(
+        light: UIColor(red: 0x73 / 255.0, green: 0x77 / 255.0, blue: 0x7D / 255.0, alpha: 1),
+        dark: .tertiaryLabel
+      )
+    #endif
+  }
+
+  /// Low-weight decorative controls (disclosure chevrons, subtle chrome glyphs, resting handles).
+  static var decorativeControl: Color {
+    #if os(macOS)
+      dynamic(
+        light: NSColor(srgbRed: 0xB9 / 255.0, green: 0xBE / 255.0, blue: 0xC4 / 255.0, alpha: 1),
+        dark: .quaternaryLabelColor
+      )
+    #else
+      dynamic(
+        light: UIColor(red: 0xB9 / 255.0, green: 0xBE / 255.0, blue: 0xC4 / 255.0, alpha: 1),
+        dark: .quaternaryLabel
+      )
     #endif
   }
 
@@ -101,7 +146,7 @@ enum HaruColors {
   static var surfaceBase: Color {
     #if os(macOS)
       dynamic(
-        light: NSColor(srgbRed: 0.988, green: 0.988, blue: 0.980, alpha: 1),
+        light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1),
         dark: NSColor(srgbRed: 0x1E / 255.0, green: 0x1F / 255.0, blue: 0x22 / 255.0, alpha: 1)
       )
     #else
@@ -113,7 +158,19 @@ enum HaruColors {
   static var surfaceSidebar: Color {
     #if os(macOS)
       dynamic(
-        light: NSColor(srgbRed: 0.945, green: 0.949, blue: 0.933, alpha: 1),
+        light: NSColor(srgbRed: 0xF9 / 255.0, green: 0xF9 / 255.0, blue: 0xF9 / 255.0, alpha: 1),
+        dark: NSColor(srgbRed: 0x25 / 255.0, green: 0x26 / 255.0, blue: 0x29 / 255.0, alpha: 1)
+      )
+    #else
+      Color(uiColor: .secondarySystemBackground)
+    #endif
+  }
+
+  /// Gentle secondary surface (calendar strips, recessed panels, tinted sections).
+  static var surfaceSecondary: Color {
+    #if os(macOS)
+      dynamic(
+        light: NSColor(srgbRed: 0xF5 / 255.0, green: 0xF7 / 255.0, blue: 0xF9 / 255.0, alpha: 1),
         dark: NSColor(srgbRed: 0x25 / 255.0, green: 0x26 / 255.0, blue: 0x29 / 255.0, alpha: 1)
       )
     #else
@@ -125,7 +182,7 @@ enum HaruColors {
   static var surfaceCard: Color {
     #if os(macOS)
       dynamic(
-        light: NSColor(srgbRed: 1.0, green: 1.0, blue: 0.996, alpha: 1),
+        light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1),
         dark: NSColor(srgbRed: 0x2A / 255.0, green: 0x2C / 255.0, blue: 0x30 / 255.0, alpha: 1)
       )
     #else
@@ -136,7 +193,7 @@ enum HaruColors {
   /// Subtle filled input background (search, quick capture, popovers, compact editors).
   static var surfaceInput: Color {
     dynamic(
-      light: (0.12, 0.12, 0.12, 0.048),
+      light: (0xF5 / 255.0, 0xF7 / 255.0, 0xF9 / 255.0, 1.0),
       dark: (1.0, 1.0, 1.0, 0.068)
     )
   }
@@ -144,7 +201,7 @@ enum HaruColors {
   /// Pointer hover highlight on inline controls, triggers, and option rows.
   static var surfaceHover: Color {
     dynamic(
-      light: (0.12, 0.12, 0.12, 0.065),
+      light: (0xF1 / 255.0, 0xF2 / 255.0, 0xF4 / 255.0, 1.0),
       dark: (0x30 / 255.0, 0x32 / 255.0, 0x37 / 255.0, 0.85)
     )
   }
@@ -152,7 +209,7 @@ enum HaruColors {
   /// Active press surface.
   static var surfacePressed: Color {
     dynamic(
-      light: (0.12, 0.12, 0.12, 0.11),
+      light: (0xE7 / 255.0, 0xE9 / 255.0, 0xED / 255.0, 1.0),
       dark: (1.0, 1.0, 1.0, 0.13)
     )
   }
@@ -160,7 +217,7 @@ enum HaruColors {
   /// Neutral selected option, segment, or highlighted row surface.
   static var surfaceSelected: Color {
     dynamic(
-      light: (0.12, 0.12, 0.12, 0.095),
+      light: (0xE1 / 255.0, 0xE3 / 255.0, 0xE7 / 255.0, 1.0),
       dark: (1.0, 1.0, 1.0, 0.12)
     )
   }
@@ -169,8 +226,8 @@ enum HaruColors {
   static var surfacePopover: Color {
     #if os(macOS)
       dynamic(
-        light: NSColor(red: 0.996, green: 0.996, blue: 0.992, alpha: 0.985),
-        dark: NSColor(red: 0.155, green: 0.158, blue: 0.165, alpha: 0.985)
+        light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.99),
+        dark: NSColor(srgbRed: 0.155, green: 0.158, blue: 0.165, alpha: 0.985)
       )
     #else
       Color(uiColor: .secondarySystemBackground)
@@ -183,7 +240,7 @@ enum HaruColors {
   static var borderSubtle: Color {
     #if os(macOS)
       dynamic(
-        light: NSColor(white: 0.86, alpha: 1),
+        light: NSColor(srgbRed: 0xF0 / 255.0, green: 0xF0 / 255.0, blue: 0xF2 / 255.0, alpha: 1),
         dark: NSColor(white: 1.0, alpha: 0.12)
       )
     #else
@@ -194,7 +251,7 @@ enum HaruColors {
   /// Higher-contrast border for hovered form fields and Increased Contrast mode.
   static var borderStrong: Color {
     dynamic(
-      light: (0.15, 0.15, 0.15, 0.24),
+      light: (0xD8 / 255.0, 0xDB / 255.0, 0xE0 / 255.0, 1.0),
       dark: (1.0, 1.0, 1.0, 0.26)
     )
   }
@@ -212,13 +269,11 @@ enum HaruColors {
   // MARK: - Accent & Semantic Status
 
   /// Shared interactive accent for selection, controls, and navigation.
-  static var accent: Color {
-    dynamic(light: (0.25, 0.26, 0.25, 1), dark: (0.72, 0.73, 0.72, 1))
-  }
+  static let accent = dynamicHex(light: 0x5193ED, dark: 0xB8BAB8)
 
-  /// Neutral fill for primary actions with white labels.
+  /// Ink-safe fill for primary actions with white labels (stronger contrast variant of accent in light mode).
   static var primaryAction: Color {
-    dynamic(light: (0.25, 0.26, 0.25, 1), dark: (0.40, 0.41, 0.40, 1))
+    dynamicHex(light: 0x306EC4, dark: 0x666966)
   }
 
   /// Domain accents and stamp fills remain defined here so each app shares the same palette source.
@@ -304,7 +359,7 @@ enum HaruColors {
   static var tooltipSurface: Color {
     #if os(macOS)
       dynamic(
-        light: NSColor(srgbRed: 0.996, green: 0.996, blue: 0.992, alpha: 0.985),
+        light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.99),
         dark: NSColor(srgbRed: 0.195, green: 0.200, blue: 0.212, alpha: 0.985)
       )
     #else
@@ -420,15 +475,15 @@ enum HaruColors {
   // MARK: - Navigation Destination Palette
 
   /// Dedicated adaptive colors for built-in sidebar destinations (separate from semantic and user palettes).
-  static var navInbox: Color { dynamicHex(light: 0x3278B8, dark: 0x91C4EF) }
-  static var navToday: Color { dynamicHex(light: 0xB88A1A, dark: 0xEACB73) }
-  static var navUpcoming: Color { dynamicHex(light: 0x2E8780, dark: 0x86C9C4) }
-  static var navCalendar: Color { dynamicHex(light: 0xC93D40, dark: 0xED7779) }
-  static var navAllTasks: Color { dynamicHex(light: 0x6B6E78, dark: 0xA4A6AE) }
-  static var navProjects: Color { dynamicHex(light: 0x6E5EB8, dark: 0xBAAFE7) }
-  static var navHabits: Color { dynamicHex(light: 0x388955, dark: 0x7CC695) }
-  static var navHistory: Color { dynamicHex(light: 0x7D6048, dark: 0xB59A82) }
-  static var navTrash: Color { dynamicHex(light: 0x6B6E78, dark: 0xA4A6AE) }
+  static var navInbox: Color { dynamicHex(light: 0x28A3DB, dark: 0x75BDF0) }
+  static var navToday: Color { dynamicHex(light: 0xF2C200, dark: 0xF2CF5E) }
+  static var navUpcoming: Color { dynamicHex(light: 0x3BA89A, dark: 0x7BCAC2) }
+  static var navCalendar: Color { dynamicHex(light: 0xE85B63, dark: 0xEF7D82) }
+  static var navAllTasks: Color { dynamicHex(light: 0x8C939E, dark: 0x9EA3AD) }
+  static var navProjects: Color { dynamicHex(light: 0x9C84E6, dark: 0xB6A6EA) }
+  static var navHabits: Color { dynamicHex(light: 0x49B66D, dark: 0x7AC994) }
+  static var navHistory: Color { dynamicHex(light: 0xA98A6E, dark: 0xB99E85) }
+  static var navTrash: Color { dynamicHex(light: 0x8C939E, dark: 0x9EA3AD) }
 
   /// Named data colors for labels, lists, stages, and note ink.
   static func namedColor(_ name: String) -> Color? {
@@ -439,7 +494,7 @@ enum HaruColors {
   static var divider: Color {
     #if os(macOS)
       dynamic(
-        light: NSColor(white: 0.86, alpha: 1),
+        light: NSColor(srgbRed: 0xF0 / 255.0, green: 0xF0 / 255.0, blue: 0xF2 / 255.0, alpha: 1),
         dark: .separatorColor
       )
     #else
@@ -450,7 +505,7 @@ enum HaruColors {
   static var surfaceKeycap: Color {
     #if os(macOS)
       dynamic(
-        light: (0.11, 0.11, 0.11, 0.06),
+        light: (0xF1 / 255.0, 0xF2 / 255.0, 0xF4 / 255.0, 1.0),
         dark: (1, 1, 1, 0.085)
       )
     #else
@@ -460,21 +515,21 @@ enum HaruColors {
 
   static var toastCard: Color {
     dynamic(
-      light: (0.996, 0.996, 0.992, 0.985),
+      light: (1.0, 1.0, 1.0, 0.99),
       dark: (0.155, 0.158, 0.165, 0.985)
     )
   }
 
   static var toastNotice: Color {
     dynamic(
-      light: (0.965, 0.968, 0.958, 1),
+      light: (0xF5 / 255.0, 0xF7 / 255.0, 0xF9 / 255.0, 1.0),
       dark: (0.145, 0.148, 0.155, 1)
     )
   }
 
   static var toastPill: Color {
     dynamic(
-      light: (0.965, 0.968, 0.958, 0.96),
+      light: (0xF5 / 255.0, 0xF7 / 255.0, 0xF9 / 255.0, 0.96),
       dark: (0.175, 0.178, 0.188, 0.96)
     )
   }
@@ -528,30 +583,30 @@ enum HaruPaletteColor: String, CaseIterable, Identifiable {
   /// Adaptive solid color calibrated for both light and dark Scope surfaces.
   var color: Color {
     switch self {
-    case .red: HaruColors.dynamicHex(light: 0xC93D40, dark: 0xED7779)
-    case .coral: HaruColors.dynamicHex(light: 0xD4554B, dark: 0xF18F87)
-    case .terracotta: HaruColors.dynamicHex(light: 0xA8583B, dark: 0xCC8B72)
-    case .orange: HaruColors.dynamicHex(light: 0xC76D22, dark: 0xEDA66C)
-    case .peach: HaruColors.dynamicHex(light: 0xC47B52, dark: 0xF0BD9E)
-    case .gold: HaruColors.dynamicHex(light: 0xA8791F, dark: 0xD8AA58)
-    case .yellow: HaruColors.dynamicHex(light: 0xB88A1A, dark: 0xEACB73)
-    case .olive: HaruColors.dynamicHex(light: 0x787E35, dark: 0xB6BC78)
-    case .lime: HaruColors.dynamicHex(light: 0x6D8F36, dark: 0xB3CF83)
-    case .sage: HaruColors.dynamicHex(light: 0x557D4E, dark: 0xA2BD9B)
-    case .green: HaruColors.dynamicHex(light: 0x388955, dark: 0x7CC695)
-    case .forest: HaruColors.dynamicHex(light: 0x2E6E50, dark: 0x629D80)
-    case .mint: HaruColors.dynamicHex(light: 0x338B6D, dark: 0x9DDCC3)
-    case .teal: HaruColors.dynamicHex(light: 0x2A877F, dark: 0x75C7BF)
-    case .cyan: HaruColors.dynamicHex(light: 0x287E9C, dark: 0x80C7DE)
-    case .sky: HaruColors.dynamicHex(light: 0x3278B8, dark: 0x91C4EF)
-    case .blue: HaruColors.dynamicHex(light: 0x3B6EC7, dark: 0x83A9E9)
-    case .indigo: HaruColors.dynamicHex(light: 0x4E56B8, dark: 0x9296DF)
-    case .lavender: HaruColors.dynamicHex(light: 0x6E5EB8, dark: 0xBAAFE7)
-    case .purple: HaruColors.dynamicHex(light: 0x7F4FA6, dark: 0xBC93DA)
-    case .mauve: HaruColors.dynamicHex(light: 0x8B5A82, dark: 0xC49EBC)
-    case .pink: HaruColors.dynamicHex(light: 0xB55283, dark: 0xE6A4C5)
-    case .brown: HaruColors.dynamicHex(light: 0x7D6048, dark: 0xB59A82)
-    case .gray: HaruColors.dynamicHex(light: 0x6B6E78, dark: 0xA4A6AE)
+    case .red: HaruColors.dynamicHex(light: 0xEF5760, dark: 0xED7779)
+    case .coral: HaruColors.dynamicHex(light: 0xF47D70, dark: 0xF18F87)
+    case .terracotta: HaruColors.dynamicHex(light: 0xD88560, dark: 0xCC8B72)
+    case .orange: HaruColors.dynamicHex(light: 0xFFAA48, dark: 0xEDA66C)
+    case .peach: HaruColors.dynamicHex(light: 0xFFB594, dark: 0xF0BD9E)
+    case .gold: HaruColors.dynamicHex(light: 0xEAB84A, dark: 0xD8AA58)
+    case .yellow: HaruColors.dynamicHex(light: 0xF6D426, dark: 0xEACB73)
+    case .olive: HaruColors.dynamicHex(light: 0xB6BB68, dark: 0xB6BC78)
+    case .lime: HaruColors.dynamicHex(light: 0xA4CA50, dark: 0xB3CF83)
+    case .sage: HaruColors.dynamicHex(light: 0x91B99A, dark: 0xA2BD9B)
+    case .green: HaruColors.dynamicHex(light: 0x55BF79, dark: 0x7CC695)
+    case .forest: HaruColors.dynamicHex(light: 0x459B74, dark: 0x629D80)
+    case .mint: HaruColors.dynamicHex(light: 0x66CDB0, dark: 0x9DDCC3)
+    case .teal: HaruColors.dynamicHex(light: 0x42B7A9, dark: 0x75C7BF)
+    case .cyan: HaruColors.dynamicHex(light: 0x42B9D9, dark: 0x80C7DE)
+    case .sky: HaruColors.dynamicHex(light: 0x62B8F2, dark: 0x91C4EF)
+    case .blue: HaruColors.dynamicHex(light: 0x5193ED, dark: 0x83A9E9)
+    case .indigo: HaruColors.dynamicHex(light: 0x7779D9, dark: 0x9296DF)
+    case .lavender: HaruColors.dynamicHex(light: 0xAF9BE9, dark: 0xBAAFE7)
+    case .purple: HaruColors.dynamicHex(light: 0xA87BD9, dark: 0xBC93DA)
+    case .mauve: HaruColors.dynamicHex(light: 0xC58FB8, dark: 0xC49EBC)
+    case .pink: HaruColors.dynamicHex(light: 0xEF8BB4, dark: 0xE6A4C5)
+    case .brown: HaruColors.dynamicHex(light: 0xB8997D, dark: 0xB59A82)
+    case .gray: HaruColors.dynamicHex(light: 0xA0A5AF, dark: 0xA4A6AE)
     }
   }
 

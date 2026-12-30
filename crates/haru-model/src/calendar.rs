@@ -22,7 +22,8 @@ pub fn block(row: &Value, request: &Value) -> Result<Value> {
         .ok_or("Choose a start time")?;
     let minutes = request["minutes"]
         .as_u64()
-        .or_else(|| row["duration"].as_u64())
+        .or_else(|| crate::task_date::get(row)?.minutes())
+        .or_else(|| crate::task_date::estimate(row))
         .unwrap_or(30);
     if !(1..=1440).contains(&minutes) {
         return Err("Choose between 1 and 1440 minutes".into());
@@ -71,13 +72,23 @@ pub fn apply(row: &mut Value, event: &Value) -> Result<()> {
     }
     let fields = event_fields(event)?;
     row["title"] = fields["title"].clone();
-    row["planned"] = fields["start"].clone();
-    row["duration"] = fields["minutes"].clone();
+    let start = fields["start"].as_f64().unwrap();
+    let end = start + fields["minutes"].as_f64().unwrap() * 60.;
+    crate::task_date::set(
+        row,
+        Some(crate::task_date::TaskDate::new(
+            start,
+            Some(end),
+            true,
+            chrono_tz::UTC,
+        )?),
+    )?;
     row["someday"] = json!(false);
     Ok(())
 }
 pub fn task_fields(task: &Value) -> Value {
-    json!({"title":task["title"],"start":task["planned"].as_f64(),"minutes":task["duration"],
+    let date = crate::task_date::get(task);
+    json!({"title":task["title"],"start":date.map(|d|d.start),"minutes":date.and_then(|d|d.minutes()),
         "closed": task["trashed"]==true || !task["completed"].is_null() || !task["canceled"].is_null(),
         "occurrence":task["recurrence"]["index"]})
 }
@@ -128,8 +139,8 @@ fn linked_block_preserves_deadlines_and_detects_concurrent_changes() {
     assert_eq!(status(&task, &event), "event");
     assert_eq!(status(&task, &Value::Null), "missing");
     apply(&mut task, &event).unwrap();
-    assert_eq!(task["date"], 1234.0);
-    assert_eq!(task["planned"], 100.0);
+    assert_eq!(task["legacySchedule"]["date"], 1234.0);
+    assert_eq!(task["taskDate"]["start"], 100.0);
     assert_eq!(task["body"], "private");
     task["completed"] = json!(99);
     assert_eq!(status(&task, &event), "inactive");

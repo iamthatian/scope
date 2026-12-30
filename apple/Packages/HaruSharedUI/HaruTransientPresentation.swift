@@ -55,6 +55,7 @@ struct HaruPresentationScope: ViewModifier {
 /// adapts to sheets on compact iOS widths, dismisses when the anchor disappears,
 /// and invokes an optional focus-restoration callback on dismissal.
 struct HaruAnchoredPopoverModifier<PopoverContent: View>: ViewModifier {
+  var native = false
   let id: String
   @Binding var isPresented: Bool
   var edge: Edge = .bottom
@@ -67,25 +68,35 @@ struct HaruAnchoredPopoverModifier<PopoverContent: View>: ViewModifier {
   @Environment(\.haruTooltipCoordinator) private var tooltipCoordinator
 
   func body(content: Content) -> some View {
-    content
-      .popover(
-        isPresented: $isPresented,
-        attachmentAnchor: anchor,
-        arrowEdge: edge
-      ) {
-        popoverContent()
-          .background(HaruColors.surfacePopover)
-          #if !os(macOS)
-            .presentationCompactAdaptation(.sheet)
-          #endif
-          .haruTooltipHost()
-      }
-      #if os(macOS) && TASKS
-        // Skip the system reveal for transient menus without affecting sheet or content updates.
-        .transaction(value: isPresented) { transaction in
-          transaction.disablesAnimations = true
+    Group {
+      if native {
+        content.background {
+          NativePopoverAnchor(shown: $isPresented) {
+            AnyView(popoverContent().background(HaruColors.surfacePopover).haruTooltipHost())
+          }
         }
-      #endif
+      } else {
+        content
+          .popover(
+            isPresented: $isPresented,
+            attachmentAnchor: anchor,
+            arrowEdge: edge
+          ) {
+            popoverContent()
+              .background(HaruColors.surfacePopover)
+              #if !os(macOS)
+                .presentationCompactAdaptation(.sheet)
+              #endif
+              .haruTooltipHost()
+          }
+          #if os(macOS) && TASKS
+            // Skip the system reveal for transient menus without affecting sheet or content updates.
+            .transaction(value: isPresented) { transaction in
+              transaction.disablesAnimations = true
+            }
+          #endif
+      }
+    }
       .onChange(of: isPresented) { wasPresented, nowPresented in
         if nowPresented {
           tooltipCoordinator?.dismiss(reason: .competingPresentation)
@@ -119,6 +130,7 @@ extension View {
   /// Presents an anchored transient popover with peer coordination, compact iOS adaptation,
   /// anchor-removal dismissal, and optional focus restoration.
   func haruAnchoredPopover<Content: View>(
+    native: Bool = false,
     id: String,
     isPresented: Binding<Bool>,
     edge: Edge = .bottom,
@@ -129,6 +141,7 @@ extension View {
   ) -> some View {
     modifier(
       HaruAnchoredPopoverModifier(
+        native: native,
         id: id,
         isPresented: isPresented,
         edge: edge,

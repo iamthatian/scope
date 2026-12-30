@@ -327,7 +327,6 @@
         HaruSegmentedTabs(
           items: CalendarInsightState.Period.allCases.map { .init($0, title: $0.rawValue) },
           selection: $state.period,
-          tint: Kind.journal.tint,
           expand: true
         )
       }

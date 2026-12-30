@@ -63,7 +63,7 @@ import AppKit
   private func tags() -> [BoardAction] {
     w.catalog.groups(.tag).map { tag in
       let applied = rows.allSatisfy { w.item($0.id)?.tagIDs?.contains(tag.id) == true }
-      return Action(w.catalog.label(tag.id), applied ? "checkmark" : "tag") {
+      return Action(w.catalog.label(tag.id), "tag", symbolTint: TagColor.resolved(tag.color).map(boardColor), selected: applied) {
         w.organize(rows.compactMap { w.item($0.id) }, applied ? "untag" : "tag", name: tag.id)
       }
     }
@@ -74,33 +74,27 @@ import AppKit
     case .status:
       return BoardPanel(
         actions: stages(),
-        width: 224,
+        width: HaruMetrics.Menu.width,
         header: String(localized: "Change status…"),
         showKeyboardHints: true
       )
-    case .priority: return BoardPanel(actions: priorities(), width: 180)
+    case .priority: return BoardPanel(actions: priorities(), width: HaruMetrics.Menu.compactWidth)
     case .date:
-      let presentation = w.taskDatePresentation(for: row)
-      let field = presentation?.field ?? .planned
-      return BoardPanel(date: presentation?.date) { date in
-        w.change(rows, field == .planned ? "schedule" : "deadline", date.map(TaskValue.date))
-      }
-    case .planned, .due:
-      let planned = key == .planned
-      return BoardPanel(date: planned ? row.planned : row.date) { date in
-        w.change(rows, planned ? "schedule" : "deadline", date.map(TaskValue.date))
+      return BoardPanel(date: rows.count == 1 ? row.taskDate : nil) { date in
+        w.change(rows, "schedule", date.map(TaskValue.taskDate))
       }
     case .project:
       let items = w.destinationOptions().map { option in
         let id = option.id
-        return Action(option.title, id == (row.collectionID ?? "__inbox__") ? "checkmark" : option.systemImage,
+        return Action(option.title, option.systemImage, symbolTint: option.color.map(boardColor),
+          selected: id == (row.collectionID ?? "__inbox__"),
           enabled: option.isEnabled) {
             if id != (row.collectionID ?? "__inbox__") { w.assign(row, to: id == "__inbox__" ? nil : id) }
           }
       }
-      return BoardPanel(actions: items, width: 260, search: "Search projects…")
+      return BoardPanel(actions: items, width: HaruMetrics.Menu.width, search: "Search projects…")
     case .labels:
-      let picker = BoardPanel(actions: tags(), width: 260, search: "Search labels…")
+      let picker = BoardPanel(actions: tags(), width: HaruMetrics.Menu.width, search: "Search labels…")
       picker.reload = { tags() }
       picker.create = { name in
         if let tag = w.createTag(named: name), let current = w.item(row.id) {
@@ -115,26 +109,26 @@ import AppKit
           w.change(rows, "milestone", .project(option.id))
         }
       }
-      return BoardPanel(actions: [first] + choices, width: 240)
+      return BoardPanel(actions: [first] + choices, width: HaruMetrics.Menu.width)
     case .estimate:
       var choices = [10, 15, 25, 30, 45, 60, 90, 120].map { (n: Int) -> Action in
-        Action(n == 90 ? "1h 30m" : n >= 60 ? "\(n / 60)h" : "\(n) min", n == row.duration ? "checkmark" : nil) {
-          if var current = w.item(row.id) { current.duration = n; w.save(current) }
+        Action(n == 90 ? "1h 30m" : n >= 60 ? "\(n / 60)h" : "\(n) min", n == row.estimate ? "checkmark" : nil) {
+          if var current = w.item(row.id) { current.estimate = n; w.save(current) }
         }
       }
-      if row.duration != nil {
+      if row.estimate != nil {
         choices.append(Action("Clear estimate") {
-          if var current = w.item(row.id) { current.duration = nil; w.save(current) }
+          if var current = w.item(row.id) { current.estimate = nil; w.save(current) }
         })
       }
-      return BoardPanel(actions: choices, width: 160)
+      return BoardPanel(actions: choices, width: HaruMetrics.Menu.compactWidth)
     case .effort:
       let scale = w.effectiveScale(for: row) == "Fibonacci" ? [0, 1, 2, 3, 5, 8, 13] : [0, 1, 2, 3, 4, 5]
       return BoardPanel(actions: scale.map { points in
         Action(points == 0 ? "Clear effort" : "\(points) pt", points == (row.effort ?? 0) ? "checkmark" : nil) {
           if var current = w.item(row.id) { current.effort = points == 0 ? nil : points; w.save(current) }
         }
-      }, width: 180)
+      }, width: HaruMetrics.Menu.compactWidth)
     default: preconditionFailure("A read-only Board property cannot open an editor")
     }
   }
@@ -155,7 +149,7 @@ import AppKit
       if let next = calendar.date(byAdding: .day, value: 7, to: .now) {
         choices.append(Action("Next week", "calendar") { w.change(rows, command, .date(next)) })
       }
-      choices.append(tool("Choose date…", command == "schedule" ? .schedule : .deadline))
+      choices.append(tool("Choose date…", .schedule))
       choices.append(Action(command == "schedule" ? "Clear date" : "Clear due date") { w.change(rows, command) })
       return choices
     }
@@ -173,8 +167,7 @@ import AppKit
       })
     }
     commands.append(Action("Priority", "flag", children: priorities()))
-    commands.append(Action("Schedule", "calendar", children: dates("schedule")))
-    commands.append(Action("Due date", "calendar.badge.exclamationmark", children: dates("deadline")))
+    commands.append(Action("Due date", "calendar", children: dates("schedule")))
     commands.append(Action("Labels", "tag", children: tags() + [tool("Choose labels…", .tag)]))
     let projects = [Action("Inbox") { w.change(rows, "project") }] + w.catalog.groups(.project).map { group in
       Action(group.name) { w.change(rows, "project", .project(group.id)) }

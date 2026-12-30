@@ -33,7 +33,8 @@ fn main() {
             let name = field
                 .replace("IDs", "_ids")
                 .replace("ID", "_id")
-                .replace("parseZone", "parse_zone");
+                .replace("parseZone", "parse_zone")
+                .replace("taskDate", "task_date");
             let key = camel(field);
             let native = match inner {
                 "String" | "u8" | "u32" | "f64" | "bool" | "i64" | "Vec<String>" | "Vec<f64>"

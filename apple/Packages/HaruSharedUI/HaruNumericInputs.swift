@@ -82,7 +82,7 @@ struct HaruNumberField: View {
   @SwiftUI.State private var draft: String
   @SwiftUI.State private var validation: HaruFieldValidation = .valid
   @SwiftUI.State private var isHovered = false
-  @FocusState private var isFocused: Bool
+  @SwiftUI.State private var isFocused = false
   @Environment(\.locale) private var locale
 
   init(
@@ -115,23 +115,10 @@ struct HaruNumberField: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
       HStack(spacing: 4) {
-        TextField(title, text: $draft)
-          .textFieldStyle(.plain)
-          .font(scale.font.monospacedDigit())
-          .foregroundStyle(HaruColors.textPrimary)
-          .focused($isFocused)
-          #if !os(macOS)
-            .keyboardType(allowsDecimals ? .decimalPad : .numberPad)
-          #endif
-          .onSubmit {
-            guard !HaruIMEState.hasMarkedText else { return }
-            commitDraft(endEditing: true)
-          }
-          .onKeyPress(.escape) {
-            guard !HaruIMEState.hasMarkedText else { return .ignored }
-            revertDraft()
-            return .handled
-          }
+        PopoverField(text: $draft, placeholder: title, autoFocus: false, inline: true,
+          numeric: true, endOnSubmit: true, focusChanged: { isFocused = $0 },
+          escape: revertDraft, submit: {})
+          .frame(minWidth: 36)
 
         if let unit {
           Text(unit)
@@ -141,12 +128,8 @@ struct HaruNumberField: View {
 
         if showSteppers {
           HStack(spacing: 2) {
-            HaruIconButton(systemImage: "minus", label: "Decrease \(title)", scale: .compact) {
-              stepValue(by: -step)
-            }
-            HaruIconButton(systemImage: "plus", label: "Increase \(title)", scale: .compact) {
-              stepValue(by: step)
-            }
+            NativeChoice(label: "Decrease \(title)", title: "", symbol: "minus", action: { stepValue(by: -step) })
+            NativeChoice(label: "Increase \(title)", title: "", symbol: "plus", action: { stepValue(by: step) })
           }
         }
       }
@@ -159,7 +142,7 @@ struct HaruNumberField: View {
       )
       .onChange(of: isFocused) { _, focused in
         if !focused {
-          commitDraft(endEditing: false)
+          commitDraft()
         }
       }
       .onChange(of: value) { _, newValue in
@@ -178,7 +161,7 @@ struct HaruNumberField: View {
     }
   }
 
-  private func commitDraft(endEditing: Bool) {
+  private func commitDraft() {
     let result = HaruNumericParser.parse(
       draft,
       locale: locale,
@@ -195,7 +178,6 @@ struct HaruNumberField: View {
       if normalized != value {
         onCommit(normalized)
       }
-      if endEditing { isFocused = false }
     case .empty:
       validation = .error("Enter a value.")
     case .invalid(let reason):

@@ -16,6 +16,23 @@
 
   private final class BodyTextView: UITextView {
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+      if markedTextRange == nil, isEditable, presses.count == 1, let key = presses.first?.key,
+        let session = delegate as? WritingSession, !session.source {
+        let mods = key.modifierFlags.intersection([.command, .control, .shift, .alternate])
+        if key.keyCode == .keyboardReturnOrEnter, mods == .command,
+          EditorKeyboard.exitCode(in: textStorage, at: selectedRange.location,
+            replace: { session.applyReplacement(self, $0) }) {
+          typingAttributes = HaruDocumentTypography.defaultTypingAttributes(base: writingFont ?? .preferredFont(forTextStyle: .body))
+          return
+        }
+        if key.keyCode == .keyboardTab, mods.isEmpty || mods == .shift {
+          if let patch = EditorKeyboard.tab(in: textStorage, selection: selectedRange, backwards: mods == .shift,
+            acceptSuggestion: { session.suggestions.handle(.accept) }) {
+            session.applyReplacement(self, patch)
+          }
+          return
+        }
+      }
       if markedTextRange == nil, presses.count == 1, let key = presses.first?.key,
         key.modifierFlags.intersection([.command, .control, .shift, .alternate]).isEmpty,
         let session = delegate as? WritingSession {
@@ -38,70 +55,25 @@
     var attachImage: ((Data) -> Void)?
     var inlineFile: ((String) -> Data?)?
     var makeAttachment: ((String) -> HaruEmbedAttachment?)?
+    var importEmbed: ((HaruClipboardEmbed) -> HaruEmbedAttachment?)?
 
-    func currentEmbeds() -> [DocumentEmbed] {
-      var result: [DocumentEmbed] = []
-      textStorage.enumerateAttribute(
-        .attachment, in: NSRange(location: 0, length: textStorage.length)
-      ) { value, range, _ in
-        if let embed = value as? HaruEmbedAttachment {
-          result.append(DocumentEmbed(offset: range.location, id: embed.embedID))
-        }
-      }
-      return result
-    }
+    let projection = EditorProjection()
 
+    func currentEmbeds() -> [DocumentEmbed] { projection.embeds(in: textStorage) }
+
+    var describeAttachment: ((String) -> HaruEmbedDescriptor?)?
     func syncEmbeds(_ embeds: [DocumentEmbed]) {
       guard markedTextRange == nil else { return }
-      let desired = Dictionary(uniqueKeysWithValues: embeds.map { ($0.offset, $0.id) })
-      let text = textStorage.string as NSString
-      textStorage.beginEditing()
-      textStorage.enumerateAttribute(
-        .attachment, in: NSRange(location: 0, length: textStorage.length)
-      ) { value, range, _ in
-        if let existing = value as? HaruEmbedAttachment, desired[range.location] != existing.embedID
-        {
-          textStorage.removeAttribute(.attachment, range: range)
-        }
-      }
-      for embed in embeds {
-        guard embed.offset >= 0, embed.offset < text.length,
-          text.character(at: embed.offset) == 0xFFFC
-        else { continue }
-        let range = NSRange(location: embed.offset, length: 1)
-        if let attachment = makeAttachment?(embed.id) {
-          if let existing = textStorage.attribute(.attachment, at: embed.offset, effectiveRange: nil)
-            as? HaruEmbedAttachment, existing.embedID == embed.id,
-            existing.mediaKey == attachment.mediaKey, existing.title == attachment.title,
-            existing.transcript == attachment.transcript,
-            existing.resizing || existing.displayFraction == attachment.displayFraction { continue }
-          textStorage.addAttribute(.attachment, value: attachment, range: range)
-        }
-      }
-      textStorage.endEditing()
+      _ = projection.syncAttachments(embeds.map { ($0.offset, $0.id) }, in: textStorage,
+        describe: describeAttachment, make: makeAttachment)
     }
 
     func insertEmbed(_ attachment: HaruEmbedAttachment) {
-      guard isEditable, markedTextRange == nil else { return }
-      let selection = selectedRange
-      let ns = (text ?? "") as NSString
-      let pos = max(0, min(selection.location, ns.length))
-      let inline = attachment.kindRaw == "entity"
-      let prefix = !inline && pos > 0 && ns.character(at: pos - 1) != 10 ? "\n" : ""
-      let suffix =
-        !inline && NSMaxRange(selection) < ns.length && ns.character(at: NSMaxRange(selection)) != 10
-        ? "\n" : ""
-      let base = font ?? .preferredFont(forTextStyle: .body)
-      let attrs: [NSAttributedString.Key: Any] = [.font: base, .foregroundColor: UIColor.label]
-      let built = NSMutableAttributedString()
-      if !prefix.isEmpty { built.append(NSAttributedString(string: prefix, attributes: attrs)) }
-      let embedAttr = NSMutableAttributedString(attachment: attachment)
-      embedAttr.addAttributes(attrs, range: NSRange(location: 0, length: embedAttr.length))
-      built.append(embedAttr)
-      if !suffix.isEmpty { built.append(NSAttributedString(string: suffix, attributes: attrs)) }
-      textStorage.replaceCharacters(in: selection, with: built)
-      selectedRange = NSRange(location: min(selection.location + built.length, textStorage.length), length: 0)
-      delegate?.textViewDidChange?(self)
+      guard isEditable, markedTextRange == nil, let session = delegate as? WritingSession,
+        let patch = EditorReplacement.embed(attachment, in: textStorage, selection: selectedRange,
+          attributes: [.font: font ?? .preferredFont(forTextStyle: .body), .foregroundColor: UIColor.label])
+      else { return }
+      session.applyReplacement(self, patch)
     }
     lazy var tools = WritingAccessory(
       perform: { [weak self] in (self?.delegate as? WritingSession)?.perform($0) },
@@ -112,11 +84,17 @@
         let action = WritingAction.all.first(where: { $0.id == name }) else { return }
       (delegate as? WritingSession)?.perform(action)
     }
+    @objc private func showWritingFindAndReplace() {
+      findInteraction?.presentFindNavigator(showingReplace: true)
+    }
     override var keyCommands: [UIKeyCommand]? {
       guard markedTextRange == nil else { return super.keyCommands }
       let back = UIKeyCommand(input: "\t", modifierFlags: .shift, action: #selector(outdent))
       back.discoverabilityTitle = "Outdent"
-      guard let session = delegate as? WritingSession, !session.source else { return super.keyCommands }
+      let find = UIKeyCommand(input: "f", modifierFlags: [.command, .alternate], action: #selector(showWritingFindAndReplace))
+      find.discoverabilityTitle = "Find and replace"
+      let standard = [find] + (super.keyCommands ?? [])
+      guard let session = delegate as? WritingSession, !session.source else { return standard }
       let commands = WritingAction.all.filter { !$0.key.isEmpty }.map { action in
         var flags: UIKeyModifierFlags = action.shifted ? [.command, .shift] : .command
         #if TASKS
@@ -127,7 +105,7 @@
         key.wantsPriorityOverSystemBehavior = true
         return key
       }
-      return commands + [back] + (super.keyCommands ?? [])
+      return commands + [back] + standard
     }
     @objc private func outdent() {
       guard let session = delegate as? WritingSession, !session.source, markedTextRange == nil
@@ -147,14 +125,15 @@
       }
     }
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-      if action == #selector(paste(_:)), isEditable, UIPasteboard.general.hasImages { return true }
+      if action == #selector(paste(_:)), isEditable,
+        UIPasteboard.general.hasImages || UIPasteboard.general.types.contains(UTType.svg.identifier) { return true }
       return super.canPerformAction(action, withSender: sender)
     }
     var caretMarkers: Formatting.CaretMarkers?
-    private var writingFont: UIFont?
+    fileprivate var writingFont: UIFont?
     func updateMarkers(focused: Bool, force: Bool = false) {
-      guard let writingFont, markedTextRange == nil else { return }
-      caretMarkers?.update(
+      guard let writingFont, let caretMarkers, markedTextRange == nil else { return }
+      caretMarkers.update(
         textStorage, base: writingFont, caret: focused ? selectedRange.location : nil, force: force)
       setNeedsDisplay()
     }
@@ -165,22 +144,32 @@
       else { return }
       let config = UIImage.SymbolConfiguration(pointSize: base.pointSize * 0.75, weight: .medium)
       let inset = textContainerInset
-      textStorage.enumerateAttribute(
-        Formatting.linkIcon, in: NSRange(location: 0, length: textStorage.length)
-      ) { value, range, _ in
+      var visible = NSRange(location: 0, length: textStorage.length)
+      if let viewport = layout.textViewportLayoutController.viewportRange {
+        let start = manager.offset(from: manager.documentRange.location, to: viewport.location)
+        let length = manager.offset(from: viewport.location, to: viewport.endLocation)
+        if start >= 0, length > 0, start <= textStorage.length - length {
+          visible = NSRange(location: start, length: length)
+        }
+      }
+      Formatting.dividerRects(in: textStorage, visible: visible, layout: layout,
+        origin: CGPoint(x: inset.left, y: inset.top), width: bounds.width - inset.left - inset.right) { rect, _ in
+        UIColor.separator.setFill()
+        UIRectFill(rect)
+      }
+      textStorage.enumerateAttribute(Formatting.linkIcon, in: visible) { value, range, _ in
         guard let symbol = value as? String,
           let kern = textStorage.attribute(.kern, at: range.location, effectiveRange: nil) as? CGFloat,
           kern > 0,
-          range.location + 1 < textStorage.length,
           let start = manager.location(manager.documentRange.location, offsetBy: range.location),
           let end = manager.location(start, offsetBy: 1),
           let textRange = NSTextRange(location: start, end: end)
         else { return }
         layout.enumerateTextSegments(in: textRange, type: .standard, options: .rangeNotRequired) {
-          _, frame, _, _ in
+          _, frame, baseline, _ in
           let side = ceil(base.pointSize)
           let x = inset.left + frame.minX
-          let y = inset.top + frame.midY - side / 2
+          let y = inset.top + frame.minY + baseline - (base.capHeight + side) / 2
           let iconRect = CGRect(x: x, y: y, width: side, height: side)
           if iconRect.intersects(rect),
             let img = UIImage(systemName: symbol, withConfiguration: config)
@@ -229,6 +218,37 @@
       return result
     }
 
+    func writingObject(_ gesture: UIGestureRecognizer) -> (WritingObject, NSRange)? {
+      let point = gesture.location(in: self)
+      guard isEditable, markedTextRange == nil, let position = closestPosition(to: point) else { return nil }
+      let i = offset(from: beginningOfDocument, to: position)
+      for index in [i, i - 1] {
+        guard let result = WritingObject.read(textStorage, at: index),
+          let start = self.position(from: beginningOfDocument, offset: result.1.location),
+          let end = self.position(from: start, offset: result.1.length),
+          let range = textRange(from: start, to: end), firstRect(for: range).contains(point) else { continue }
+        return result
+      }
+      return nil
+    }
+
+    func editWritingObject(_ object: WritingObject, replacing range: NSRange) {
+      guard var presenter = window?.rootViewController else { return }
+      while let presented = presenter.presentedViewController { presenter = presented }
+      let original = text ?? ""
+      let previous = WritingObject.read(textStorage, at: range.location)?.0
+      let editor = WritingObjectEditor(object, expand: { [weak presenter] vector in
+        if let sheet = presenter?.presentedViewController { DiagramViewer.open(vector, from: sheet) }
+      }) { [weak self, weak presenter] part in
+        presenter?.dismiss(animated: true)
+        guard let self, let part, self.isEditable, self.markedTextRange == nil,
+          self.text.utf8.elementsEqual(original.utf8),
+          WritingObject.read(self.textStorage, at: range.location)?.0 == previous else { return }
+        (self.delegate as? WritingSession)?.replaceRich(self, range, part)
+      }
+      presenter.present(UIHostingController(rootView: editor), animated: true)
+    }
+
     func diagram(_ gesture: UIGestureRecognizer) -> String? {
       let point = gesture.location(in: self)
       guard let location = closestPosition(to: point) else { return nil }
@@ -243,6 +263,10 @@
     }
 
     @objc func tapCheck(_ gesture: UITapGestureRecognizer) {
+      if let (object, range) = writingObject(gesture) {
+        editWritingObject(object, replacing: range)
+        return
+      }
       if let vector = diagram(gesture), var presenter = window?.rootViewController {
         while let presented = presenter.presentedViewController { presenter = presented }
         DiagramViewer.open(vector, from:presenter)
@@ -278,24 +302,19 @@
     private func writeSelectionToPasteboard() -> Bool {
       guard markedTextRange == nil, selectedRange.length > 0 else { return false }
       let source = textStorage.attributedSubstring(from: selectedRange)
-      let rich = NSMutableAttributedString(attributedString: source)
-      let all = NSRange(location: 0, length: source.length)
-      source.enumerateAttribute(Formatting.syntax, in: all, options: .reverse) { value, range, _ in
-        if value != nil { rich.deleteCharacters(in: range) }
-      }
+      let transfer = EditorTransfer(source)
+      let rich = transfer.visible
       var item: [String: Any] = [
-        HaruClipboardTypes.markdownID: Data(source.string.utf8),
-        HaruClipboardTypes.standardMarkdownID: Data(source.string.utf8),
-        UTType.utf8PlainText.identifier: source.string,
+        HaruClipboardTypes.markdownID: Data(transfer.markdown.utf8),
+        HaruClipboardTypes.standardMarkdownID: Data(transfer.markdown.utf8),
+        UTType.utf8PlainText.identifier: transfer.plain,
+        UTType.html.identifier: Data(transfer.html.utf8),
       ]
-      item["dev.ianpark.haru.rich-runs.v1"] = try? JSONEncoder().encode(RichDocument.runs(in: source))
-      if let tsv = HaruClipboardPlanner.tableToTSV(source.string) {
-        item[HaruClipboardTypes.tsvID] = Data(tsv.utf8)
-      }
+      item[HaruClipboardTypes.nativeFragmentID] = transfer.native
+      if let tsv = transfer.tsv { item[HaruClipboardTypes.tsvID] = Data(tsv.utf8) }
       item[UTType.rtf.identifier] = try? rich.data(
         from: NSRange(location: 0, length: rich.length),
         documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
-      item[UTType.html.identifier] = Formatting.html(rich)
       UIPasteboard.general.items = [item]
       return true
     }
@@ -312,94 +331,50 @@
         insertText("")
       }
     }
-    private func isInsideFencedCodeBlock(at utf16Offset: Int) -> Bool {
-      let ns = (text ?? "") as NSString
-      let prefix = ns.substring(to: min(utf16Offset, ns.length))
-      var fenced = false
-      for line in prefix.components(separatedBy: "\n") {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-          fenced.toggle()
-        }
-      }
-      return fenced
-    }
     override func paste(_ sender: Any?) {
-      let board = UIPasteboard.general
       guard isEditable, markedTextRange == nil else { return }
+      let board = UIPasteboard.general
       let range = selectedRange
-      let selected = range.length > 0 ? ((text ?? "") as NSString).substring(with: range) : nil
-
-      if RichDocument.isCode(textStorage, at: range.location), let plain = board.string {
-        insertText(plain)
-        return
+      let session = delegate as? WritingSession
+      let plain = board.string
+      let uri = board.url?.absoluteString
+      func string(_ type: String) -> String? {
+        board.data(forPasteboardType: type).flatMap { String(data: $0, encoding: .utf8) }
       }
-      if let data = board.data(forPasteboardType: "dev.ianpark.haru.rich-runs.v1"),
-        let runs = try? JSONDecoder().decode([RichRun].self, from: data),
-        let plain = board.string, let session = delegate as? WritingSession {
-        session.replaceRich(self, range, RichDocument(body: plain, runs: runs, embeds: []).attributed())
-        return
+      func markdown() -> String? {
+        string(HaruClipboardTypes.markdownID) ?? string(HaruClipboardTypes.standardMarkdownID)
       }
-      if let plain = board.string, RichDocument.prefersRendererSource(plain), let session = delegate as? WritingSession, !session.source {
-        session.replaceRich(self, range, RichDocument.pasted(plain).attributed())
-        return
-      }
-      if let selected, !selected.isEmpty {
-        let candidate = board.url?.absoluteString ?? board.string
-        if let candidate, let linked = HaruClipboardPlanner.smartLink(url: candidate, selected: selected) {
-          insertText(linked)
-          return
-        }
-      }
-      if let fragData = board.data(forPasteboardType: HaruClipboardTypes.fragmentID),
-        let fragJSON = String(data: fragData, encoding: .utf8),
-        let plan = HaruClipboardPlanner.plan(
-          HaruPastePlanRequest(destination: .richText, haruFragment: fragJSON)),
-        let value = plan.text, !value.isEmpty
-      {
-        insertText(value)
-        return
-      }
-      if let data = board.data(forPasteboardType: HaruClipboardTypes.markdownID)
-        ?? board.data(forPasteboardType: HaruClipboardTypes.standardMarkdownID),
-        let value = String(data: data, encoding: .utf8)
-      {
-        insertText(value)
-      } else if let data = board.data(forPasteboardType: UTType.html.identifier),
-        let html = String(data: data, encoding: .utf8), html.localizedCaseInsensitiveContains("<img") {
-        insertText(html)
-      } else if let data = board.data(forPasteboardType: UTType.rtf.identifier),
-        let rich = try? NSAttributedString(
-          data: data, options: [.documentType: NSAttributedString.DocumentType.rtf],
-          documentAttributes: nil), rich.length > 0, !rich.string.contains("\u{fffc}")
-      {
-        insertText(Formatting.markdown(rich))
-      } else if let data = board.data(forPasteboardType: UTType.html.identifier),
-        let value = Formatting.markdown(html: data), !value.isEmpty
-      {
-        insertText(value)
-      } else if let tsvData = board.data(forPasteboardType: HaruClipboardTypes.tsvID),
-        let tsv = String(data: tsvData, encoding: .utf8),
-        let plan = HaruClipboardPlanner.plan(
-          HaruPastePlanRequest(destination: .richText, tabularText: tsv)),
-        let value = plan.text, !value.isEmpty
-      {
-        insertText(value)
-      } else if board.hasImages, let attachImage,
-        let type = board.types.first(where: { UTType($0)?.conforms(to: .image) == true }),
-        let data = board.data(forPasteboardType: type),
-        data.count <= HaruClipboardTypes.maxAttachmentBytes
-      {
-        attachImage(data)
-      } else if let plain = board.string, plain.contains("\t"),
-        let plan = HaruClipboardPlanner.plan(
-          HaruPastePlanRequest(destination: .richText, plainText: plain)),
-        plan.sourceFormat == "tabular-tsv",
-        let value = plan.text, !value.isEmpty
-      {
-        insertText(value)
-      } else {
-        super.paste(sender)
+      let result = EditorPaste.route(
+        storage: textStorage, selection: range, rich: session?.source == false,
+        plain: plain, uri: uri, markdown: markdown(),
+        native: board.data(forPasteboardType: HaruClipboardTypes.nativeFragmentID),
+        resolve: { EditorPaste.resolve($0, local: makeAttachment, importEmbed: importEmbed) },
+        attachments: {
+          guard attachImage != nil else { return [] }
+          let types = board.types
+          let preferred = types.contains(UTType.svg.identifier) ? UTType.svg.identifier
+            : types.first { UTType($0)?.conforms(to: .image) == true }
+          guard let type = preferred, let data = board.data(forPasteboardType: type),
+            data.count <= HaruClipboardTypes.maxAttachmentBytes else { return [] }
+          return [(data, "Image")]
+        },
+        readText: { selected in
+          EditorTransfer.read(plain: plain, uri: uri, selected: selected,
+            fragment: board.data(forPasteboardType: HaruClipboardTypes.fragmentID),
+            markdown: markdown(), html: board.data(forPasteboardType: UTType.html.identifier),
+            tsv: string(HaruClipboardTypes.tsvID)) {
+              guard let data = board.data(forPasteboardType: UTType.rtf.identifier) else { return nil }
+              return try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf],
+                documentAttributes: nil)
+            }
+        })
+      switch result {
+      case .rich(let part): session?.replaceRich(self, range, part)
+      case .text(let value): insertText(value)
+      case .attachments(let files):
+        for (bytes, _) in files { attachImage?(bytes) }
+      case .handled: break
+      case .fallback: super.paste(sender)
       }
     }
   }
@@ -407,7 +382,7 @@
   @MainActor private final class WritingSession: NSObject, ObservableObject, UITextViewDelegate, UIGestureRecognizerDelegate {
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
       guard let view = gestureRecognizer.view as? BodyTextView else { return false }
-      return view.diagram(gestureRecognizer) != nil || view.checkIndex(gestureRecognizer) != nil
+      return view.writingObject(gestureRecognizer) != nil || view.diagram(gestureRecognizer) != nil || view.checkIndex(gestureRecognizer) != nil
     }
     weak var view: UITextView?
     @Published var source = false {
@@ -425,7 +400,11 @@
     var linkBody: String?
     func perform(_ action: WritingAction) {
       guard let view, view.markedTextRange == nil, view.isEditable, !source else { return }
-      if action.command == "link" {
+      if action.command == "insert" {
+        if view.selectedRange.length == 0 { view.insertText("/") }
+      } else if action.command == "createTask" {
+        suggestions.createTask()
+      } else if action.command == "link" {
         linkSelection = view.selectedRange
         linkBody = view.text
         insertingLink = true
@@ -443,14 +422,54 @@
       return true
     }
     fileprivate func replaceRich(_ view: UITextView, _ range: NSRange, _ part: NSAttributedString, select: Bool = false) {
-      let prior = view.textStorage.attributedSubstring(from: range)
-      let inserted = NSRange(location: range.location, length: part.length)
-      view.undoManager?.registerUndo(withTarget: self) { [weak view] session in
-        if let view { session.replaceRich(view, inserted, prior, select: true) }
+      applyReplacement(view, EditorReplacement(range, part, select: select))
+    }
+
+    private var transactions = EditorTransactions()
+    private var replay: EditorTransactions.Replay? { transactions.replay }
+
+    override init() {
+      super.init()
+      let center = NotificationCenter.default
+      for name in [Notification.Name.NSUndoManagerWillUndoChange, Notification.Name.NSUndoManagerWillRedoChange] {
+        center.addObserver(self, selector: #selector(willReplay(_:)), name: name, object: nil)
       }
+      for name in [Notification.Name.NSUndoManagerDidUndoChange, Notification.Name.NSUndoManagerDidRedoChange] {
+        center.addObserver(self, selector: #selector(didReplay(_:)), name: name, object: nil)
+      }
+    }
+
+    @objc private func willReplay(_ note: Notification) {
+      guard let view else { return }
+      transactions.startReplay(note, history: view.undoManager, selection: view.selectedRange)
+    }
+
+    @objc private func didReplay(_ note: Notification) {
+      guard let view, transactions.finishReplay(note, history: view.undoManager) != nil else { return }
+      changed = nil
+      textViewDidChange(view)
+    }
+
+    fileprivate func replayChanged() { transactions.replayChanged() }
+
+    fileprivate func resetHistory(_ view: UITextView) {
+      view.undoManager?.removeAllActions(withTarget: self)
+      view.undoManager?.removeAllActions(withTarget: view)
+      transactions.reset()
+      changed = nil
+    }
+
+    fileprivate func applyReplacement(_ view: UITextView, _ patch: EditorReplacement) {
+      guard self.view === view, view.isEditable, !applying, view.markedTextRange == nil,
+        patch.valid(in: view.textStorage) else { return }
+      if replay == nil { transactions.begin(view.selectedRange, owner: .command) }
       applying = true
-      view.textStorage.replaceCharacters(in: range, with: part)
-      view.selectedRange = select ? inserted : NSRange(location: NSMaxRange(inserted), length: 0)
+      patch.apply(to: view.textStorage, before: view.selectedRange, history: view.undoManager,
+        target: self) { [weak view] session, inverse in
+          if let view { session.applyReplacement(view, inverse) }
+        }
+      view.selectedRange = patch.selection
+      changed = patch.inserted
       applying = false
       textViewDidChange(view)
     }
@@ -464,30 +483,40 @@
     }
     var applying = false
     var binding: Binding<String>?
-    var onSave: ((String, [DocumentEmbed], [RichRun]) -> Void)?
+    var onSave: ((EditorProjection.Publication) -> Void)?
     private var legacy: (String, [DocumentEmbed], RichDocument)?
     func document(_ body: String, runs: [RichRun]?, embeds: [DocumentEmbed]) -> RichDocument {
       if let runs { return RichDocument(body: body, runs: runs, embeds: embeds) }
-      if let legacy, legacy.0 == body, legacy.1 == embeds { return legacy.2 }
+      if let legacy, Writing.sameText(legacy.0, body), legacy.1 == embeds { return legacy.2 }
       let doc = RichDocument(body: body, runs: nil, embeds: embeds)
       legacy = (body, embeds, doc)
       return doc
     }
     func textViewDidChange(_ textView: UITextView) {
       guard !applying else { return }
+      if replay != nil {
+        transactions.replayChanged()
+        return
+      }
       guard textView.markedTextRange == nil else { suggestions.dismiss(); return }
-      let embeds = (textView as? BodyTextView)?.currentEmbeds() ?? []
+      let transaction = transactions.commit(
+        selection: textView.selectedRange, changed: changed, history: textView.undoManager)
+      changed = nil
       if let onSave {
-        onSave(textView.text, embeds, RichDocument.runs(in: textView.textStorage))
-        restyle(changed)
-        changed = nil
-        suggestions.changed()
+        guard let body = textView as? BodyTextView else { return }
+        let snapshot = body.projection.publication(in: textView.textStorage)
+        onSave(snapshot)
       } else if binding?.wrappedValue != textView.text {
         binding?.wrappedValue = textView.text
-        restyle(changed)
-        changed = nil
-        suggestions.changed()
       }
+      if !source, transaction.owner == .native, let span = transaction.changed,
+        Formatting.isOrdinaryBodyProseEdit(span, in: textView.textStorage)
+      {
+        if editing { (textView as? BodyTextView)?.tools.update(textView) }
+      } else {
+        restyle(transaction.changed)
+      }
+      suggestions.changed()
     }
     let suggestions = EditorSuggestions()
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -522,21 +551,51 @@
     func textView(
       _ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String
     ) -> Bool {
-      changed = nil
-      guard !applying, !source, view.markedTextRange == nil else {
+      guard !applying, replay == nil else { return true }
+      changed = NSRange(location: range.location, length: text.utf16.count)
+      guard !source, view.markedTextRange == nil,
+        view.undoManager?.isUndoing != true, view.undoManager?.isRedoing != true else {
+        transactions.begin(view.selectedRange, owner: .native)
         return true
       }
-      changed = NSRange(location: range.location, length: text.utf16.count)
+      if text.isEmpty, range.length > 0,
+        range == view.selectedRange || (view.selectedRange.length == 0 && range.length == 1 &&
+          (NSMaxRange(range) == view.selectedRange.location || range.location == view.selectedRange.location)),
+        let action = EditorKeyboard.deleteBlock(in: view.textStorage, selection: view.selectedRange,
+          backwards: NSMaxRange(range) == view.selectedRange.location) {
+        changed = nil
+        switch action {
+        case .select(let block): view.selectedRange = block
+        case .remove(let patch): applyReplacement(view, patch)
+        }
+        return false
+      }
+      if text == "\n" && range == view.selectedRange && suggestions.handle(.accept) { return false }
+      if (text == "\n" && range == view.selectedRange) ||
+        (text.isEmpty && range.length == 1 && NSMaxRange(range) == view.selectedRange.location),
+        let patch = EditorKeyboard.unwrapQuote(in: view.textStorage, selection: view.selectedRange, onReturn: !text.isEmpty) {
+        applyReplacement(view, patch)
+        view.typingAttributes.removeValue(forKey: RichRun.key("quote"))
+        return false
+      }
+      if text == "\n", let patch = EditorKeyboard.codeReturn(in: view.textStorage, selection: range, attributes: {
+        HaruDocumentTypography.codeTypingAttributes(language: $0,
+          base: (view as? BodyTextView)?.writingFont ?? .preferredFont(forTextStyle: .body), lineCount: 3)
+      }) {
+        applyReplacement(view, patch)
+        return false
+      }
       if Formatting.input(text, in: view.textStorage, target: range,
         replaceRich: { self.replaceRich(view, $0, $1) }, setMark: { view.typingAttributes[$0] = $1 }) { return false }
-      if text == "\n" && range == view.selectedRange {
-        if suggestions.handle(.accept) { return false }
-        return true
+      if text == "\t" {
+        if let patch = EditorKeyboard.tab(in: view.textStorage, selection: range, backwards: false,
+          acceptSuggestion: { range == view.selectedRange && suggestions.handle(.accept) }) {
+          applyReplacement(view, patch)
+        }
+        return false
       }
-      if text == "\t" { return !(edit("next") || edit("indent")) }
-      if text.isEmpty && range.length == 1 && NSMaxRange(range) == view.selectedRange.location {
-        return true
-      }
+      suggestions.willEdit(range, replacement: text)
+      transactions.begin(view.selectedRange, owner: .native)
       return true
     }
     @discardableResult func edit(_ command: String, target: String? = nil, label: String? = nil, copied: ((String) -> Void)? = nil)
@@ -563,32 +622,26 @@
       return applyEdit(result, copied: copied)
     }
     @discardableResult func applyEdit(_ result: Writing.Edit, copied: ((String) -> Void)? = nil) -> Bool {
-      guard let view else { return false }
+      guard let view, view.isEditable, view.markedTextRange == nil, !applying else { return false }
       suggestions.dismiss()
-      applying = true
-      defer { applying = false }
-      var affected: NSRange?
-      if view.text != result.body {
-        // Keep undo and input autocorrection local to the actual edit.
-        let old = view.text ?? ""
-        let prefix = old.commonPrefix(with: result.body, options: .literal)
-        let oldTail = old.dropFirst(prefix.count)
-        let newTail = result.body.dropFirst(prefix.count)
-        let suffix = zip(oldTail.reversed(), newTail.reversed()).prefix(while: {
-          $0.0.utf8.elementsEqual($0.1.utf8)
-        }).count
-        view.selectedRange = NSRange(
-          location: prefix.utf16.count, length: oldTail.dropLast(suffix).utf16.count)
-        let replacement = String(newTail.dropLast(suffix))
-        affected = NSRange(location: prefix.utf16.count, length: replacement.utf16.count)
+      let old = view.text ?? ""
+      if let change = Writing.commandChange(from: old, to: result.body) {
+        transactions.begin(view.selectedRange, owner: .native)
+        applying = true
+        view.selectedRange = change.range
+        let replacement = change.replacement
         if replacement.isEmpty { view.deleteBackward() } else { view.insertText(replacement) }
-        onSave?(view.text, (view as? BodyTextView)?.currentEmbeds() ?? [], RichDocument.runs(in: view.textStorage))
+        let matched = Writing.sameText((view.text ?? ""), result.body)
+        if matched { view.selectedRange = result.selection }
+        applying = false
+        changed = matched ? NSRange(location: change.range.location, length: replacement.utf16.count) : nil
+        if !Writing.sameText((view.text ?? ""), old) { textViewDidChange(view) }
+        else { transactions.reset() }
+        guard matched else { return false }
+      } else {
+        view.selectedRange = result.selection
       }
-      guard view.text == result.body else { return false }
       if let anchor = result.anchor { copied?(anchor) }
-      view.selectedRange = result.selection
-      if let affected { (view as? BodyTextView)?.style(source: source, changed: affected) }
-      (view as? BodyTextView)?.tools.update(view)
       view.scrollRangeToVisible(result.selection)
       return true
     }
@@ -627,10 +680,26 @@
       view.caretMarkers = nil
       view.backgroundColor = .clear
       view.attachImage = attachImage
+      view.describeAttachment = { [weak library, record] id in
+        guard let library else { return nil }
+        return AttachmentFactory.descriptor(id: id, library: library, rowID: record)
+      }
       view.makeAttachment = { [weak library, weak presenter] id in
         guard let library, let presenter else { return nil }
         return AttachmentFactory.makeEmbed(
           id: id, library: library, rowID: record, presenter: presenter)
+      }
+      view.importEmbed = { [weak library, weak presenter] embed in
+        guard let library, let presenter, let data = embed.data, embed.kindRaw != "entity" else { return nil }
+        do {
+          let name = HaruClipboardPlanner.sanitizeFilename(embed.title)
+          let imported = try library.addAttachment(data, named: name, to: record, embedAt: nil)
+          return AttachmentFactory.makeEmbed(id: imported.id, library: library, rowID: record,
+            presenter: presenter, supplied: imported)
+        } catch {
+          library.error = error.localizedDescription
+          return nil
+        }
       }
       view.isFindInteractionEnabled = true
       view.font = .preferredFont(forTextStyle: .body)
@@ -638,14 +707,20 @@
       view.accessibilityLabel = "Body"
       let doc = session.document(text, runs: library.item(record)?.richRuns, embeds: embeds)
       view.attributedText = doc.attributed()
+      view.projection.onCharacters = { [weak session] _, _ in session?.replayChanged() }
+      view.projection.observe(view.textStorage)
       view.syncEmbeds(doc.embeds)
       view.style(source: session.source)
       view.delegate = session
       view.inputAccessoryView = session.source ? nil : view.tools
       view.restoreOnce = restore
       session.view = view
-      session.onSave = { [weak library] body, embeds, runs in
-        library?.updateBodyAndEmbeds(body, embeds: embeds, for: record, runs: runs)
+      session.onSave = { [weak library, record] in $0.save(to: library, record: record) }
+      session.suggestions.storage = view.textStorage
+      session.suggestions.textAtCaret = { [weak view, weak session] in
+        guard let view, view.isFirstResponder, view.isEditable, view.markedTextRange == nil,
+          session?.source == false else { return nil }
+        return (view.textStorage.mutableString, view.selectedRange)
       }
       session.suggestions.selection = { [weak view, weak session] in
         guard let view, view.isFirstResponder, view.isEditable, view.markedTextRange == nil,
@@ -659,17 +734,32 @@
       session.suggestions.insertRich = { [weak view, weak session] range, style, insert in
         guard let view, let session else { return }
         if let style {
-          session.replaceRich(view, range, NSAttributedString(string: ""))
-          session.perform(style)
+          guard let (patch, attributes) = Formatting.slashStyle(style, in: view.textStorage,
+            trigger: range, base: view.font ?? .preferredFont(forTextStyle: .body)) else { return }
+          session.applyReplacement(view, patch)
+          if let attributes { view.typingAttributes = attributes }
         } else {
           session.replaceRich(view, range, RichDocument(body: insert, runs: nil, embeds: []).attributed())
         }
       }
       session.suggestions.insertCommand = { [weak view, weak session] command, range in
         guard let view, let session else { return }
-        session.replaceRich(view, range, NSAttributedString(string: ""))
-        _ = session.edit(command)
+        if let object = WritingObject.new(command) {
+          view.editWritingObject(object, replacing: range)
+          return
+        }
+        guard let patch = Formatting.slashInsertion(command, in: view.textStorage, trigger: range)
+        else { return }
+        session.applyReplacement(view, patch)
       }
+      session.suggestions.removeRange = { [weak view, weak session] range in
+        if let view { session?.replaceRich(view, range, NSAttributedString(string: "")) }
+      }
+      session.suggestions.attachFileRequest = { [weak session] range in
+        session?.suggestions.removeRange?(range)
+        session?.inserting = true
+      }
+      session.suggestions.recordAudioRequest = session.suggestions.attachFileRequest
       session.suggestions.embedRequest = { [weak session] kind, range in
         session?.embedRange = range
         session?.embedInitialQuery = ""
@@ -679,17 +769,20 @@
     }
     static func dismantleUIView(_ view: UITextView, coordinator: ()) {
       (view.delegate as? WritingSession)?.suggestions.dismiss()
+      (view.delegate as? WritingSession)?.resetHistory(view)
       (view as? BodyTextView)?.attachImage = nil
     }
     func updateUIView(_ view: UITextView, context: Context) {
       session.suggestions.configure(library, id: record)
       session.binding = $text
-      session.onSave = { [weak library] body, embeds, runs in
-        library?.updateBodyAndEmbeds(body, embeds: embeds, for: record, runs: runs)
-      }
+      session.onSave = { [weak library, record] in $0.save(to: library, record: record) }
       (view as? BodyTextView)?.inlineFile = { [weak library, record] target in
         guard let library else { return nil }
         return InlineObjects.file(target, library: library, record: record)
+      }
+      (view as? BodyTextView)?.describeAttachment = { [weak library, record] id in
+        guard let library else { return nil }
+        return AttachmentFactory.descriptor(id: id, library: library, rowID: record)
       }
       (view as? BodyTextView)?.makeAttachment = { [weak library, weak presenter] id in
         guard let library, let presenter else { return nil }
@@ -698,27 +791,39 @@
       }
       guard !session.applying, view.markedTextRange == nil else { return }
       let doc = session.document(text, runs: library.item(record)?.richRuns, embeds: embeds)
-      let text = doc.body
       let embeds = doc.embeds
-      let textChanged = view.text != text || RichDocument.runs(in: view.textStorage) != doc.runs
-      let currentEmbeds = (view as? BodyTextView)?.currentEmbeds() ?? []
-      let embedsChanged = currentEmbeds != embeds
-      guard textChanged || embedsChanged else { return }
-      if textChanged {
+      guard let bodyView = view as? BodyTextView else { return }
+      let offset = view.contentOffset
+      let installed = bodyView.projection.install(doc, in: view.textStorage, selection: view.selectedRange, prepare: {
         session.suggestions.dismiss()
-        let range = Writing.project(view.selectedRange, from: view.text, to: text)
-        let offset = view.contentOffset
         session.applying = true
-        defer { session.applying = false }
-        view.undoManager?.removeAllActions(withTarget: view)
-        view.attributedText = doc.attributed()
-        (view as? BodyTextView)?.syncEmbeds(embeds)
-        (view as? BodyTextView)?.style(source: session.source)
+        session.resetHistory(view)
+      }, restore: { range in
+        bodyView.syncEmbeds(embeds)
+        bodyView.style(source: session.source)
         view.selectedRange = range
         view.setContentOffset(offset, animated: false)
-      } else {
-        (view as? BodyTextView)?.syncEmbeds(embeds)
+        session.applying = false
+      })
+      if !installed && (bodyView.currentEmbeds() != embeds || bodyView.projection.needsAttachmentRefresh(
+        embeds.map { ($0.offset, $0.id) }, in: view.textStorage, describe: bodyView.describeAttachment)) {
+        bodyView.syncEmbeds(embeds)
       }
+    }
+  }
+
+  /// Resolve the outline and templates only when the menu opens.
+  private struct WritingToolsButton: UIViewRepresentable {
+    let actions: () -> [UIMenuElement]
+    func makeUIView(context: Context) -> UIButton {
+      let button = UIButton(type: .system)
+      button.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
+      button.accessibilityLabel = String(localized: "Writing tools")
+      return button
+    }
+    func updateUIView(_ button: UIButton, context: Context) {
+      button.isEnabled = context.environment.isEnabled
+      button.setPrimaryChoices([UIDeferredMenuElement.uncached { complete in complete(actions()) }])
     }
   }
 
@@ -731,6 +836,10 @@
     @StateObject private var picker = PhotoChoice()
     @StateObject private var presenter = AttachmentPresenter<Record>()
     private func attachImage(_ data: Data) {
+      if ImageTransform.isSVG(data), ImageTransform.svgSize(data) != nil {
+        attach(data, "Image.svg")
+        return
+      }
       guard let source = CGImageSourceCreateWithData(data as CFData, nil),
         let type = CGImageSourceGetType(source),
         let ext = UTType(type as String)?.preferredFilenameExtension
@@ -757,63 +866,56 @@
       view.scrollRangeToVisible(range)
     }
     private var tools: some View {
-      HaruActionPopover {
-        HaruActionGroup("Text styles", systemImage: "textformat") {
-          ForEach(WritingAction.inline) { action in
-            HaruButton(verbatim: action.title, systemImage: action.symbol) { session.perform(action) }
-          }
-        }
-        .disabled(session.source)
-        HaruActionGroup("Highlight color", systemImage: "highlighter") {
-          ForEach(WritingAction.colors) { action in
-            HaruButton(verbatim: action.title, systemImage: action.symbol) { session.perform(action) }
-          }
-        }.disabled(session.source)
-        HaruActionGroup("Paragraph", systemImage: "paragraph") {
-          ForEach(WritingAction.paragraphs + WritingAction.lists) { action in
-            HaruButton(verbatim: action.title, systemImage: action.symbol) { session.perform(action) }
-          }
-          HaruButton("Indent", systemImage: "increase.indent") { session.edit("indent") }
-          HaruButton("Outdent", systemImage: "decrease.indent") { session.edit("outdent") }
-        }
-        .disabled(session.source)
-        HaruActionGroup("Insert", systemImage: "plus") {
-          HaruButton("Copy paragraph link", systemImage: "link") {
-            guard row.revision > 0, !row.trashed,
-              session.edit("linkBlock", label: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
-                copied: { UIPasteboard.general.string = row.referenceText + "#" + $0 }) else {
-              library.error = "Place the caret in one saved text paragraph and finish composing."
-              return
-            }
-          }
-          ForEach(WritingAction.blocks) { action in
-            HaruButton(verbatim: action.title, systemImage: action.symbol) { session.perform(action) }
-          }
-          ForEach(["row", "column", "footnote", "formula"], id: \.self)
-          { command in
-            HaruButton(verbatim: command.capitalized) { session.edit(command) }
-          }
-          HaruActionGroup("Templates") {
-            ForEach(library.catalog.groups(.template)) { t in
-              HaruButton(verbatim: t.name) { session.edit("template", label: t.body) }
-            }
-            HaruButton("Manage templates") { library.managing = .template }
-          }
-        }
-        if row.body.contains("#") {
-          HaruActionGroup("Outline") {
-            ForEach(Storage.outline(row.body), id: \.offset) { h in
-              HaruButton(verbatim: h.title) { session.jump(h.offset) }
-            }
-          }
-        }
-        HaruButton("Find and replace") {
-          session.view?.findInteraction?.presentFindNavigator(showingReplace: true)
-        }.keyboardShortcut("f", modifiers: [.command, .option])
-      } label: {
-        Label("Writing tools", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+      WritingToolsButton(actions: writingActions)
+        .frame(width: 44, height: 44).haruTooltip(String(localized: "Writing tools"))
+    }
+
+    private func writingActions() -> [UIMenuElement] {
+      func command(_ title: String, _ symbol: String?, _ perform: @escaping () -> Void) -> UIAction {
+        UIAction(title: title, image: symbol.flatMap { UIImage(systemName: $0) }) { _ in perform() }
       }
-      .haruTooltip(String(localized: "Writing tools"))
+      func action(_ item: WritingAction) -> UIAction {
+        command(item.title, item.symbol) { session.perform(item) }
+      }
+      var groups = [UIMenuElement]()
+      if !session.source {
+        groups.append(NativeChoice.submenu("Text styles", symbol: "textformat",
+          children: WritingAction.inline.map(action)))
+        groups.append(NativeChoice.submenu("Highlight color", symbol: "highlighter",
+          children: WritingAction.colors.map(action)))
+        var paragraphs = (WritingAction.paragraphs + WritingAction.lists).map(action)
+        paragraphs.append(command("Indent", "increase.indent") { session.edit("indent") })
+        paragraphs.append(command("Outdent", "decrease.indent") { session.edit("outdent") })
+        groups.append(NativeChoice.submenu("Paragraph", symbol: "paragraph", children: paragraphs))
+      }
+      var insert: [UIMenuElement] = [command("Copy paragraph link", "link") {
+        guard row.revision > 0, !row.trashed,
+          session.edit("linkBlock", label: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+            copied: { UIPasteboard.general.string = row.referenceText + "#" + $0 }) else {
+          library.error = "Place the caret in one saved text paragraph and finish composing."
+          return
+        }
+      }]
+      insert += WritingAction.blocks.map(action)
+      for name in ["row", "column", "footnote", "formula"] {
+        insert.append(command(name.capitalized, nil) { session.edit(name) })
+      }
+      var templates = library.catalog.groups(.template).map { item in
+        command(item.name, nil) { session.edit("template", label: item.body) }
+      }
+      templates.append(command("Manage templates", nil) { library.managing = .template })
+      insert.append(NativeChoice.submenu("Templates", children: templates))
+      groups.append(NativeChoice.submenu("Insert", symbol: "plus", children: insert))
+      if row.body.contains("#") {
+        let outline = Storage.outline(row.body).map { heading in
+          command(heading.title, nil) { session.jump(heading.offset) }
+        }
+        if !outline.isEmpty { groups.append(NativeChoice.submenu("Outline", children: outline)) }
+      }
+      groups.append(command("Find and replace", "magnifyingglass") {
+        session.view?.findInteraction?.presentFindNavigator(showingReplace: true)
+      })
+      return groups
     }
     private var insertion: some View {
       NavigationStack {
@@ -925,10 +1027,10 @@
       }
       HStack(spacing: 20) {
         tools.frame(minWidth: 44, minHeight: 44)
-        HaruButton("Attachments and history", systemImage: "paperclip") { session.inserting = true }
-          .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+        NativeChoice(label: "Attachments and history", title: "", symbol: "paperclip",
+          action: { session.inserting = true }).frame(width: 44, height: 44)
           .sheet(isPresented: $session.inserting) { insertion.haruTooltipHost() }
-        HaruButton("Embed item", systemImage: "plus.square.on.square") {
+        NativeChoice(label: "Embed item", title: "", symbol: "plus.square.on.square", action: {
           let view = session.view
           let selected = view.flatMap { v -> String? in
             let ns = (v.text ?? "") as NSString
@@ -939,8 +1041,7 @@
           session.embedRange = view?.selectedRange
           session.embedInitialQuery = String(selected.prefix(180))
           session.embeddingKind = .tasks
-        }
-        .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+        }).frame(width: 44, height: 44)
         Spacer()
       }.foregroundStyle(.secondary)
       .sheet(
@@ -1013,5 +1114,39 @@
       }
       .attachmentPresenter(presenter, library: library, rowID: row.id)
     }
+  }
+#endif
+
+#if os(iOS) && HARU_EDITOR_PROBE
+  @MainActor func verifyEditorProbe() -> Bool {
+    let (view, owner) = makeEditorProbe("---\n한글")
+    guard let session = owner as? WritingSession else { return false }
+    var snapshots = [EditorProjection.Publication]()
+    session.onSave = { snapshots.append($0) }
+    view.textStorage.addAttribute(RichRun.key("rule"), value: "1", range: NSRange(location: 0, length: 3))
+    view.selectedRange = NSRange(location: 4, length: 0)
+    guard !session.textView(view, shouldChangeTextIn: NSRange(location: 3, length: 1), replacementText: ""),
+      view.selectedRange == NSRange(location: 0, length: 3), snapshots.isEmpty,
+      !session.textView(view, shouldChangeTextIn: view.selectedRange, replacementText: ""),
+      view.text == "한글", snapshots.count == 1, snapshots.last?.body == "한글" else { return false }
+    let source = NSAttributedString(string: "graph TD", attributes: [RichRun.key("fence"): "mermaid-source"])
+    session.replaceRich(view, NSRange(location: 0, length: view.textStorage.length), source)
+    guard !session.textView(view, shouldChangeTextIn: view.selectedRange, replacementText: "\t"),
+      view.text == "graph TD\t", snapshots.count == 3 else { return false }
+    return snapshots.last?.runs.first?.length == view.textStorage.length
+  }
+
+  @MainActor func makeEditorProbe(_ text: String) -> (UITextView, AnyObject) {
+    let session = WritingSession()
+    let view = BodyTextView()
+    view.font = .preferredFont(forTextStyle: .body)
+    view.text = text
+    view.projection.onCharacters = { [weak session] _, _ in session?.replayChanged() }
+    view.projection.observe(view.textStorage)
+    view.style(source: false)
+    view.delegate = session
+    session.view = view
+    session.suggestions.storage = view.textStorage
+    return (view, session)
   }
 #endif

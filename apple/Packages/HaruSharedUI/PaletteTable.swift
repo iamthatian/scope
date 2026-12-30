@@ -9,6 +9,7 @@ struct PaletteTable: NSViewRepresentable {
   let sections: [PaletteSection]
   let revision: Int
   let selection: PaletteSelectionState
+  var compact = false
   let activate: (PaletteItem) -> Void
   let hover: (String) -> Void
 
@@ -47,12 +48,12 @@ struct PaletteTable: NSViewRepresentable {
 
   func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
     // SwiftUI may ask for the ideal size before the first update.
-    var height: CGFloat = 14
+    var height: CGFloat = compact ? 0 : 14
     for (i, section) in sections.enumerated() {
       if section.id == PaletteMerger.showAllSectionID && sections.count > 1 { height += 11 }
       if !section.title.isEmpty { height += i == 0 ? 23 : 29 }
       for item in section.items {
-        height += item.subtitle?.isEmpty == false ? 50 : 38
+        height += compact ? HaruMetrics.Menu.rowHeight : (item.subtitle?.isEmpty == false ? 50 : 38)
         if height >= 388 { break }
       }
       if height >= 388 { break }
@@ -76,10 +77,10 @@ struct PaletteTable: NSViewRepresentable {
       let old = model
       model = next
       environment = env
-      let changed = old?.revision != next.revision
+      let changed = old?.revision != next.revision || old?.compact != next.compact
       if changed {
         indices.removeAll(keepingCapacity: true)
-        rows = [Row(height: 8)]
+        rows = next.compact ? [] : [Row(height: 8)]
         for (i, section) in next.sections.enumerated() {
           if section.id == PaletteMerger.showAllSectionID && next.sections.count > 1 {
             rows.append(Row(height: 11))
@@ -89,10 +90,10 @@ struct PaletteTable: NSViewRepresentable {
           }
           for item in section.items {
             indices[item.id] = rows.count
-            rows.append(Row(item: item, height: item.subtitle?.isEmpty == false ? 50 : 38))
+            rows.append(Row(item: item, height: next.compact ? HaruMetrics.Menu.rowHeight : (item.subtitle?.isEmpty == false ? 50 : 38)))
           }
         }
-        rows.append(Row(height: 6))
+        if !next.compact { rows.append(Row(height: 6)) }
         height = rows.reduce(0) { $0 + $1.height }
         table.reloadData()
         table.enclosingScrollView?.invalidateIntrinsicContentSize()
@@ -120,12 +121,12 @@ struct PaletteTable: NSViewRepresentable {
       guard let model else { return }
       let row = rows[index]
       cell.configure(item: row.item, heading: row.title,
-        highlighted: row.item?.id == model.selection.selectedID,
+        highlighted: row.item?.id == model.selection.selectedID, compact: model.compact,
         environment: environment, hover: model.hover, activate: model.activate)
     }
 
     func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
-      if row == 0 || row == rows.count - 1 { return nil }
+      if model?.compact != true && (row == 0 || row == rows.count - 1) { return nil }
       let id = NSUserInterfaceItemIdentifier("palette-result")
       let host = tableView.makeView(withIdentifier: id, owner: self) as? PaletteResultCell
         ?? PaletteResultCell(frame: .zero)
@@ -144,6 +145,7 @@ struct PaletteTable: UIViewRepresentable {
   let revision: Int
   let activate: (PaletteItem) -> Void
 
+  var highlighted: String? = nil
   func makeCoordinator() -> Coordinator { Coordinator(self) }
   func makeUIView(context: Context) -> UITableView {
     let table = UITableView(frame: .zero, style: .plain)
@@ -159,10 +161,20 @@ struct PaletteTable: UIViewRepresentable {
   func updateUIView(_ table: UITableView, context: Context) {
     let source = context.coordinator
     let refresh = source.model.revision != revision || source.typeSize != context.environment.dynamicTypeSize
+    let reveal = source.model.highlighted != highlighted
     source.model = self
     source.tips = context.environment.haruTooltipCoordinator
     source.typeSize = context.environment.dynamicTypeSize
     if refresh { table.reloadData() }
+    if refresh || reveal, let highlighted {
+      for (section, group) in sections.enumerated() {
+        if let row = group.items.firstIndex(where: { $0.id == highlighted }) {
+          table.selectRow(at: IndexPath(row: row, section: section), animated: false, scrollPosition: .none)
+          table.scrollToRow(at: IndexPath(row: row, section: section), at: .none, animated: false)
+          break
+        }
+      }
+    }
   }
 
   @MainActor final class Coordinator: NSObject, UITableViewDataSource, UITableViewDelegate {
@@ -191,3 +203,60 @@ struct PaletteTable: UIViewRepresentable {
   }
 }
 #endif
+
+/// Task references and graph navigation use the same reusable result cells
+/// as the palette. Activation resolves the current ID, never a row index.
+struct PickerResults: View {
+  struct Result: Hashable, Identifiable {
+    let id: String
+    let title: String
+    let detail: String?
+    var icon: String? = nil
+  }
+  let results: [Result]
+  let placeholder: String
+  let empty: String
+  @Binding var query: String
+  var escape: (() -> Void)? = nil
+  var compact = false
+  var listHeight: CGFloat? = nil
+  let choose: (String) -> Void
+  @SwiftUI.State private var selection = PaletteSelectionState()
+
+  var body: some View {
+    let items = results.map { row in
+      PaletteItem(id: row.id, title: row.title, subtitle: compact ? nil : row.detail, detail: compact ? row.detail : nil, icon: row.icon, action: .execute { choose(row.id) })
+    }
+    let sections = [PaletteSection(id: "matches", title: "", items: items)]
+    var current: PaletteSelectionState {
+      var value = selection
+      if !results.contains(where: { $0.id == value.selectedID }) { value.reset(for: items) }
+      return value
+    }
+    return VStack(spacing: compact ? HaruMetrics.Menu.searchGap : HaruMetrics.iconTextSpacing) {
+      PopoverField(text: $query, placeholder: placeholder, search: true, inline: compact, move: { delta in
+        var next = current
+        next.move(by: delta, in: items)
+        selection = next
+      }, escape: escape) {
+        if let id = current.selectedID { choose(id) }
+      }
+      .padding(.horizontal, compact ? HaruMetrics.Menu.rowInset : 0)
+      .frame(height: compact ? HaruMetrics.Menu.searchHeight : nil)
+      if items.isEmpty {
+        Text(empty).font(.callout).foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity).padding(.vertical, 16)
+      } else {
+        #if os(macOS)
+        PaletteTable(sections: sections, revision: results.hashValue, selection: current, compact: compact,
+          activate: { choose($0.id) }, hover: { selection.hover($0) })
+          .frame(height: listHeight ?? (compact ? min(HaruMetrics.Menu.listHeight, CGFloat(items.count) * HaruMetrics.Menu.rowHeight) : nil))
+        #else
+        PaletteTable(sections: sections, revision: results.hashValue, activate: { choose($0.id) },
+          highlighted: current.selectedID)
+          .frame(height: listHeight ?? (compact ? min(280, CGFloat(items.count) * HaruMetrics.Menu.rowHeight) : nil))
+        #endif
+      }
+    }
+  }
+}

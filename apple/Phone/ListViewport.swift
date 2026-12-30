@@ -7,6 +7,9 @@ struct PhoneListViewport: UIViewRepresentable {
   enum ID: Hashable {
     case heading, filters, titleEditor, controls, empty, continuation
     case record(String, UUID)
+    #if JOURNAL
+      case month(Date, String)
+    #endif
     #if TASKS
       case header(String), habit(String?, String), remainder
     #endif
@@ -48,6 +51,9 @@ struct PhoneListViewport: UIViewRepresentable {
     collection.keyboardDismissMode = .interactive
     collection.allowsSelection = false
     collection.register(UICollectionViewListCell.self, forCellWithReuseIdentifier: "row")
+    #if JOURNAL
+    collection.register(UICollectionViewListCell.self, forCellWithReuseIdentifier: "month")
+    #endif
     collection.register(PhoneRecordCell.self, forCellWithReuseIdentifier: "record")
     collection.register(PhoneSupplementCell.self, forCellWithReuseIdentifier: "supplement")
     let control = UIRefreshControl()
@@ -60,6 +66,9 @@ struct PhoneListViewport: UIViewRepresentable {
       let reuse: String
       switch id {
       case .record: reuse = "record"
+      #if JOURNAL
+      case .month: reuse = "month"
+      #endif
       case .continuation: reuse = "supplement"
       #if TASKS
         case .header, .habit, .remainder: reuse = "supplement"
@@ -152,6 +161,20 @@ struct PhoneListViewport: UIViewRepresentable {
 
     func configure(_ cell: UICollectionViewCell, id: ID, card: Bool) {
       guard let library else { return }
+      #if JOURNAL
+      if case .month(_, let title) = id {
+        var header = UIListContentConfiguration.groupedHeader()
+        header.text = title
+        header.textProperties.font = .preferredFont(forTextStyle: .headline)
+        header.textProperties.transform = .none
+        cell.backgroundConfiguration = .clear()
+        cell.contentConfiguration = header
+        cell.isAccessibilityElement = true
+        cell.accessibilityTraits = .header
+        cell.accessibilityLabel = title
+        return
+      }
+      #endif
       if let cell = cell as? PhoneRecordCell, case .record(_, let uuid) = id,
         let row = library.item(uuid) {
         cell.bind(library, row: row, card: card, environment: environment, open: open, menu: menu)

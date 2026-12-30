@@ -28,7 +28,7 @@ final class AttachmentPresenter<Record: Entity>: ObservableObject {
   }
 
   func presentPreview(
-    key: String, name: String, library: Library<Record>, rowID: UUID, recordID: String? = nil, supplied: Data? = nil
+    key: String, name: String, library: Library<Record>, rowID: UUID, recordID: String? = nil, supplied: Data? = nil, origin: CGRect? = nil
   ) {
     #if JOURNAL
       if name.hasSuffix(".harusealed") {
@@ -42,8 +42,16 @@ final class AttachmentPresenter<Record: Entity>: ObservableObject {
       let data = try supplied ?? library.file(key, for: rowID)
       let ext = (name as NSString).pathExtension.lowercased()
       if UTType(filenameExtension: ext)?.conforms(to: .image) == true {
+        #if TASKS && os(macOS)
+        if recordID != nil, name.hasSuffix(".haru.png"), let board = SketchBoard.read(data) {
+          var request = ImageViewerRequest(recordID: recordID, rowID: rowID, key: key, name: name, data: data)
+          request.board = board
+          cropping = request
+          return
+        }
+        #endif
         lightbox = ImageViewerRequest(
-          recordID: recordID, rowID: rowID, key: key, name: name, data: data)
+          recordID: recordID, rowID: rowID, key: key, name: name, data: data, origin: origin)
         return
       }
       let folder = try MediaStaging.make()
@@ -67,18 +75,22 @@ final class AttachmentPresenter<Record: Entity>: ObservableObject {
     } catch { library.error = error.localizedDescription }
   }
 
-  func copyImage(data: Data) {
+  func copyImage(data: Data, library: Library<Record>) {
+    guard let image = ImageTransform.fullImage(data) else {
+      library.error = "This image could not be read."
+      return
+    }
     #if os(macOS)
-      if let img = NSImage(data: data) {
-        let board = NSPasteboard.general
-        board.clearContents()
-        board.writeObjects([img])
+      let board = NSPasteboard.general
+      board.clearContents()
+      guard board.writeObjects([NSImage(cgImage: image, size: .zero)]) else {
+        library.error = "This image could not be copied."
+        return
       }
     #else
-      if let img = UIImage(data: data) {
-        UIPasteboard.general.image = img
-      }
+      UIPasteboard.general.image = UIImage(cgImage: image)
     #endif
+    library.feedback.success("Image copied")
   }
 
   func saveCopy(key: String, name: String, library: Library<Record>, rowID: UUID, supplied: Data? = nil) {
@@ -110,6 +122,54 @@ enum AttachmentFactory {
   static func byteSubtitle(_ bytes: Int?) -> String {
     guard let bytes, bytes > 0 else { return "" }
     return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+  }
+
+  @MainActor
+  static func descriptor<Record: Entity>(
+    id: String,
+    library: Library<Record>,
+    rowID: UUID
+  ) -> HaruEmbedDescriptor {
+    if let ref = EntityRef.fromEmbedID(id) {
+      return HaruEmbedDescriptor(
+        embedID: id,
+        mediaKey: id,
+        title: ref.domain.singular.capitalized,
+        subtitle: "",
+        transcript: nil,
+        displayFraction: 1,
+        aspectRatio: nil,
+        isUnavailable: false
+      )
+    }
+    guard let item = library.item(rowID)?.attachments?[id]
+      ?? library.stagedAttachment(id, for: rowID)
+    else {
+      return HaruEmbedDescriptor(
+        embedID: id,
+        mediaKey: id,
+        title: "Attachment",
+        subtitle: "Unavailable",
+        transcript: nil,
+        displayFraction: 1,
+        aspectRatio: nil,
+        isUnavailable: true
+      )
+    }
+    let ratio: CGFloat? = {
+      guard let w = item.width, let h = item.height, h > 0 else { return nil }
+      return CGFloat(w) / CGFloat(h)
+    }()
+    return HaruEmbedDescriptor(
+      embedID: item.id,
+      mediaKey: item.key,
+      title: item.name,
+      subtitle: byteSubtitle(item.bytes),
+      transcript: item.transcript,
+      displayFraction: min(1, max(0.1, item.displayFraction ?? 1)),
+      aspectRatio: ratio,
+      isUnavailable: false
+    )
   }
 
   @MainActor
@@ -157,7 +217,7 @@ enum AttachmentFactory {
       mediaKey: record.key,
       title: record.name,
       subtitle: byteSubtitle(record.bytes),
-      kindRaw: record.kind.rawValue,
+      kindRaw: record.kind == .file && record.name.lowercased().hasSuffix(".webloc") ? "bookmark" : record.kind.rawValue,
       aspectRatio: ratio,
       transcript: record.transcript)
     embed.cacheScope = rowID.uuidString
@@ -177,10 +237,14 @@ enum AttachmentFactory {
     embed.loadDataAsync = { [weak library] in
       try? await library?.previewBytes(record.key, for: rowID)
     }
-    embed.onPreview = { [weak library, weak presenter] in
+    embed.onPreview = { [weak library, weak presenter, weak embed] in
       guard let library, let presenter else { return }
       presenter.presentPreview(
-        key: record.key, name: record.name, library: library, rowID: rowID, recordID: record.id)
+        key: record.key, name: record.name, library: library, rowID: rowID, recordID: record.id, origin: embed?.previewOrigin?())
+    }
+    embed.onCopy = { [weak embed, weak presenter, weak library] in
+      guard let presenter, let library, let bytes = embed?.loadData?() else { return }
+      presenter.copyImage(data: bytes, library: library)
     }
     embed.onCrop = { [weak library, weak presenter] in
       guard let library, let presenter else { return }
@@ -201,6 +265,67 @@ enum AttachmentFactory {
   }
 }
 
+private struct AttachmentGallery<Record: Entity>: View {
+  let presenter: AttachmentPresenter<Record>
+  let library: Library<Record>
+  @State var request: ImageViewerRequest
+
+  private var images: [AttachmentRecord] {
+    guard let row = library.item(request.rowID), let files = row.attachments else { return [] }
+    var seen = Set<String>()
+    let embedded = (row.embeds ?? []).sorted { $0.offset < $1.offset }.compactMap { files[$0.id] }
+    let all = files.values.sorted { ($0.created ?? .distantPast, $0.id) < ($1.created ?? .distantPast, $1.id) }
+    return (embedded + all).filter { $0.kind == .image && seen.insert($0.id).inserted }
+  }
+
+  private func navigate(_ file: AttachmentRecord) {
+    do {
+      let bytes = try library.file(file.key, for: request.rowID)
+      request = ImageViewerRequest(recordID: file.id, rowID: request.rowID,
+        key: file.key, name: file.name, data: bytes)
+    } catch { library.error = error.localizedDescription }
+  }
+
+  private func copyLink() {
+    let link = "haru-file:" + request.key
+    #if os(macOS)
+      let board = NSPasteboard.general
+      board.clearContents()
+      guard board.setString(link, forType: .string) else { return }
+    #else
+      UIPasteboard.general.string = link
+    #endif
+    library.feedback.post(.linkCopied())
+  }
+
+  var body: some View {
+    let files = images
+    let index = files.firstIndex { $0.id == request.recordID } ?? files.firstIndex { $0.key == request.key }
+    let previous = index.flatMap { $0 > 0 ? files[$0 - 1] : nil }
+    let next = index.flatMap { $0 + 1 < files.count ? files[$0 + 1] : nil }
+    ImageLightboxView(
+      request: request,
+      onCopy: { presenter.copyImage(data: request.data, library: library) },
+      onCrop: request.recordID.map { _ in
+        {
+          presenter.lightbox = nil
+          presenter.cropping = request
+        }
+      },
+      onLink: copyLink,
+      onDownload: {
+        presenter.saveCopy(key: request.key, name: request.name, library: library,
+          rowID: request.rowID, supplied: request.data)
+      },
+      onPrevious: previous.map { file in { navigate(file) } },
+      onNext: next.map { file in { navigate(file) } },
+      onClose: { presenter.lightbox = nil },
+      panelID: presenter.lightbox?.id
+    )
+    .id(request.id)
+  }
+}
+
 private struct AttachmentPresenterModifier<Record: Entity>: ViewModifier {
   @ObservedObject var presenter: AttachmentPresenter<Record>
   let library: Library<Record>
@@ -208,22 +333,10 @@ private struct AttachmentPresenterModifier<Record: Entity>: ViewModifier {
 
   func body(content: Content) -> some View {
     content
-      .imagePresentation($presenter.lightbox) { request in
-        ImageLightboxView(
-          request: request,
-          onCopy: { presenter.copyImage(data: request.data) },
-          onCrop: request.recordID.map { recordID in
-            {
-              presenter.lightbox = nil
-              presenter.cropping = request
-            }
-          },
-          onDownload: {
-            presenter.saveCopy(
-              key: request.key, name: request.name, library: library, rowID: request.rowID, supplied: request.data)
-          },
-          onClose: { presenter.lightbox = nil }
-        ).haruTooltipHost()
+      .imagePresentation($presenter.lightbox, fullWindow: true) { request in
+        AttachmentGallery(presenter: presenter, library: library, request: request)
+          .haruFeedbackHost(library.feedback)
+          .haruTooltipHost()
       }
       .imagePresentation($presenter.cropping) { request in
         ImageCropSheet(
@@ -237,7 +350,7 @@ private struct AttachmentPresenterModifier<Record: Entity>: ViewModifier {
                   try library.replaceAttachment(
                     recordID, bytes: data, width: width, height: height, in: request.rowID)
                 } else { throw CocoaError(.fileWriteFileExists) }
-              } catch { library.error = error.localizedDescription }
+              } catch { library.error = error.localizedDescription; return }
             }
             presenter.cropping = nil
           },
@@ -294,92 +407,60 @@ struct AttachmentTools<Record: Entity>: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       if single == nil && singleRecord == nil {
-        Button("Version history", systemImage: "clock.arrow.circlepath") { state.history = row }
+        NativeChoice(label: "Version history", title: "Version history", symbol: "clock.arrow.circlepath", action: { state.history = row })
           .haruTooltip(String(localized: "Version history"))
           .sheet(item: $state.history) { snapshot in
             VersionHistory(library: library, row: snapshot).haruTooltipHost()
           }
         #if JOURNAL
-          Button("Add private text", systemImage: "lock") { presenter.secret = PrivateDraft() }
+          NativeChoice(label: "Add private text", title: "Add private text", symbol: "lock", action: { presenter.secret = PrivateDraft() })
             .haruTooltip(String(localized: "Add encrypted text"))
         #endif
         VoiceAttachment { data, text in
           try library.appendRecording(data, to: row.id, transcript: text)
         }
-        Button {
-          state.picking = true
-        } label: {
-          Label("Attach file", systemImage: "paperclip")
-        }
+        NativeChoice(label: "Attach file", title: "Attach file", symbol: "paperclip", action: { state.picking = true })
         .accessibilityLabel("Attach file").haruTooltip(String(localized: "Attach file"))
         .fileImporter(isPresented: $state.picking, allowedContentTypes: [.item]) { result in
           do { try attach(result.get()) } catch { library.error = error.localizedDescription }
         }
       }
-      if let record = singleRecord {
-        HaruActionPopover {
-          attachmentMenuItems(key: record.key, name: record.name)
-        } label: {
-          Image(systemName: "eye")
-        }
-        .accessibilityLabel("Preview attachment").haruTooltip(String(localized: "Preview attachment"))
-        .fixedSize()
-      } else if single != nil || row.hasAnyAttachments {
-        HaruActionPopover {
-          if let span = single, let key = span.fileKey {
-            let name = span.fileName(in: row.body) ?? "Attachment"
-            attachmentMenuItems(key: key, name: name)
-          } else {
-            ForEach(row.orderedAttachments) { att in
-              HaruActionGroup(att.name) {
-                attachmentMenuItems(key: att.key, name: att.name)
-              }
-            }
-            ForEach(
-              Writing.spans(row.body).filter { $0.target?.hasPrefix("haru-file:") == true },
-              id: \.start
-            ) { span in
-              let key = span.fileKey ?? ""
-              let name = span.fileName(in: row.body) ?? "Attachment"
-              HaruActionGroup(name) {
-                attachmentMenuItems(key: key, name: name)
-              }
-            }
-          }
-        } label: {
-          if single == nil {
-            Label("Preview attachments", systemImage: "eye")
-          } else {
-            Image(systemName: "eye")
-          }
-        }
-        .accessibilityLabel("Preview attachments").haruTooltip(String(localized: "Preview attachments"))
-        .fixedSize()
+      if singleRecord != nil || single != nil || row.hasAnyAttachments {
+        let compact = singleRecord != nil || single != nil
+        let label = compact ? "Preview attachment" : "Preview attachments"
+        let items = previewItems
+        NativeChoice(label: label, title: compact ? "" : label, symbol: "eye", items: items)
+          .disabled(items.isEmpty)
+          .haruTooltip(label)
       }
     }
     .attachmentPresenter(presenter, library: library, rowID: row.id)
   }
 
-  @ViewBuilder
-  private func attachmentMenuItems(key: String, name: String) -> some View {
-    #if JOURNAL
-      if name.hasSuffix(".harusealed") {
-        HaruButton("Unlock private text…") {
-          presenter.presentPreview(key: key, name: name, library: library, rowID: row.id)
-        }
-      } else {
-        HaruButton("Preview") {
-          presenter.presentPreview(key: key, name: name, library: library, rowID: row.id)
-        }
-      }
-    #else
-      HaruButton("Preview") {
-        presenter.presentPreview(key: key, name: name, library: library, rowID: row.id)
-      }
-    #endif
-    HaruButton("Save a copy…") {
-      presenter.saveCopy(key: key, name: name, library: library, rowID: row.id)
+  private var previewItems: [NativeChoice.Item] {
+    if let record = singleRecord { return actions(record.key, record.name) }
+    if let span = single, let key = span.fileKey {
+      return actions(key, span.fileName(in: row.body) ?? "Attachment")
     }
+    var result = row.orderedAttachments.flatMap { actions($0.key, $0.name, group: $0.name) }
+    for span in Writing.spans(row.body) where span.target?.hasPrefix("haru-file:") == true {
+      guard let key = span.fileKey else { continue }
+      let name = span.fileName(in: row.body) ?? "Attachment"
+      result += actions(key, name, group: name)
+    }
+    return result
+  }
+
+  private func actions(_ key: String, _ name: String, group: String? = nil) -> [NativeChoice.Item] {
+    let sealed = library.kind == .journal && name.hasSuffix(".harusealed")
+    return [
+      .init(title: sealed ? "Unlock private text…" : "Preview", symbol: sealed ? "lock.open" : "eye", group: group) {
+        presenter.presentPreview(key: key, name: name, library: library, rowID: row.id)
+      },
+      .init(title: "Save a copy…", symbol: "square.and.arrow.down", group: group) {
+        presenter.saveCopy(key: key, name: name, library: library, rowID: row.id)
+      }
+    ]
   }
 
   func attach(_ url: URL) throws {
@@ -413,27 +494,9 @@ struct AttachmentShelf<Record: Entity>: View {
   var body: some View {
     if !unembedded.isEmpty {
       VStack(alignment: .leading, spacing: 8) {
-        Button {
-          withAnimation(.easeInOut(duration: 0.16)) {
-            expanded = !isExpanded
-          }
-        } label: {
-          HStack(spacing: 6) {
-            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-              .font(.caption2.weight(.semibold))
-            Image(systemName: "paperclip")
-              .font(.caption)
-            Text(
-              unembedded.count == 1
-                ? "1 attachment" : "\(unembedded.count) attachments"
-            )
-            .font(.caption.weight(.medium))
-          }
-          .foregroundStyle(.secondary)
-          .padding(.horizontal, 8).padding(.vertical, 4)
-          .background(.quaternary.opacity(0.6), in: Capsule())
-        }
-        .buttonStyle(.plain)
+        let summary = unembedded.count == 1 ? "1 attachment" : "\(unembedded.count) attachments"
+        NativeChoice(label: summary, title: summary, symbol: isExpanded ? "chevron.down" : "chevron.right",
+          placeholder: true, action: { withAnimation(.easeInOut(duration: 0.16)) { expanded = !isExpanded } })
         .haruTooltip(isExpanded ? "Collapse attachments" : "Expand attachments")
 
         if isExpanded {
@@ -460,7 +523,16 @@ struct AttachmentShelf<Record: Entity>: View {
   }
 
   private func shelfRow(_ att: AttachmentRecord) -> some View {
-    HStack(spacing: 10) {
+    let insert = {
+      if let onEmbed { onEmbed(att) }
+      else { library.embedAttachment(att.id, in: row.id) }
+    }
+    let preview = {
+      presenter.presentPreview(key: att.key, name: att.name, library: library, rowID: row.id)
+    }
+    let label = att.kind == .sealed ? "Unlock private text…" : "Preview"
+    let symbol = att.kind == .sealed ? "lock.open" : "eye"
+    return HStack(spacing: 6) {
       Image(systemName: icon(for: att.kind))
         .foregroundStyle(att.kind == .sealed ? HaruColors.statusWaiting : Color.secondary)
         .frame(width: 20)
@@ -472,44 +544,19 @@ struct AttachmentShelf<Record: Entity>: View {
         }
       }
       Spacer(minLength: 0)
-      Button {
-        if let onEmbed {
-          onEmbed(att)
-        } else {
-          library.embedAttachment(att.id, in: row.id)
-        }
-      } label: {
-        Image(systemName: "text.insert")
-      }
-      .haruTooltip(String(localized: "Insert inline in document"))
-      .accessibilityLabel("Insert inline")
-      Button {
-        presenter.presentPreview(key: att.key, name: att.name, library: library, rowID: row.id)
-      } label: {
-        Image(systemName: att.kind == .sealed ? "lock.open" : "eye")
-      }
-      .haruTooltip(att.kind == .sealed ? "Unlock private text" : "Preview")
-      HaruActionPopover {
-        HaruButton(att.kind == .sealed ? "Unlock private text…" : "Preview") {
-          presenter.presentPreview(key: att.key, name: att.name, library: library, rowID: row.id)
-        }
-        HaruButton("Save a copy…") {
+      NativeChoice(label: "Insert inline", title: "", symbol: "text.insert", action: insert)
+        .haruTooltip(String(localized: "Insert inline in document"))
+      NativeChoice(label: label, title: "", symbol: symbol, action: preview).haruTooltip(label)
+      NativeChoice(label: "Attachment actions", title: "", symbol: "ellipsis", items: [
+        .init(title: label, symbol: symbol, perform: preview),
+        .init(title: "Save a copy…", symbol: "square.and.arrow.down") {
           presenter.saveCopy(key: att.key, name: att.name, library: library, rowID: row.id)
-        }
-        HaruButton("Insert inline") {
-          if let onEmbed {
-            onEmbed(att)
-          } else {
-            library.embedAttachment(att.id, in: row.id)
-          }
-        }
-        Divider()
-        HaruButton("Delete attachment", role: .destructive) {
+        },
+        .init(title: "Insert inline", symbol: "text.insert", perform: insert),
+        .init(title: "Delete attachment", symbol: "trash", destructive: true) {
           library.deleteAttachment(att.id, from: row.id)
         }
-      } label: {
-        Label("Attachment actions", systemImage: "ellipsis").labelStyle(.iconOnly)
-      }
+      ])
       .haruTooltip(String(localized: "Attachment actions"))
       #if os(macOS)
         .fixedSize()
@@ -550,6 +597,7 @@ final class ImagePreview: ObservableObject {
     return date + (offset.map { " " + $0 } ?? "")
   }
   static func thumbnail(_ data: Data) -> CGImage? {
+    if ImageTransform.isSVG(data) { return ImageTransform.svg(data, pixels: 960) }
     guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
     let options: [CFString: Any] = [
       kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -571,24 +619,16 @@ private struct FileImage<Record: Entity>: View {
   var body: some View {
     Group {
       if let image = preview.image {
-        Button {
-          preview.width = preview.width == 100 ? 300 : 100
-        } label: {
-          Image(decorative: image, scale: 1).resizable().scaledToFit()
-            .frame(maxWidth: preview.width, maxHeight: preview.width * 0.7)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-        }.buttonStyle(.plain).accessibilityLabel(title)
+        PreviewSizeButton(image: image, title: title, captured: preview.captured, width: $preview.width)
+          .accessibilityElement(children: .ignore)
+          .accessibilityLabel(title)
+          .accessibilityAddTraits(.isButton)
           .accessibilityValue("\(Int(preview.width)) points")
+          .accessibilityAction { preview.width = PreviewSizeButton.toggled(preview.width) }
           .accessibilityAdjustableAction { direction in
-            preview.width = min(600, max(80, preview.width + (direction == .increment ? 40 : -40)))
+            preview.width = PreviewSizeButton.adjusted(preview.width, increment: direction == .increment)
           }
           .haruTooltip(preview.captured ?? "Resize preview")
-          .haruContextMenu {
-            if let date = preview.captured { Text("Captured " + date) }
-            ForEach([100, 200, 300, 450, 600], id: \.self) { width in
-              HaruButton("Preview at \(width) pt") { preview.width = CGFloat(width) }
-            }
-          }
       } else {
         Color.clear.frame(width: 1, height: 1)
       }

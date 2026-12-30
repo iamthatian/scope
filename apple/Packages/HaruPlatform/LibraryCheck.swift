@@ -31,6 +31,19 @@
         let request = try Storage.Request(kind, .libraryStatus)
         let result = try Storage.perform(request, as: String.self)
         guard let stats = result.dataStatus else { throw CocoaError(.fileReadCorruptFile) }
+        #if TASKS
+          // Verify the launch decoder without rebuilding the shared link index.
+          var load = try Storage.Request(kind, .load(version: nil))
+          load.index = nil
+          do {
+            let library = try Storage.perform(load, as: Todo.self)
+            guard let rows = library.rows else { throw CocoaError(.fileReadCorruptFile) }
+            print("Decoded tasks", rows.count)
+          } catch DecodingError.dataCorrupted(let context) {
+            print("Invalid format at", context.codingPath.map(\.stringValue))
+            throw CocoaError(.fileReadCorruptFile)
+          }
+        #endif
         print(
           kind.rawValue, stats, "syncEnabled", UserDefaults.standard.bool(forKey: "HaruCloudSync"))
       } catch {

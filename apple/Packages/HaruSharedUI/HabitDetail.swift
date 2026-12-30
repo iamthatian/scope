@@ -103,6 +103,8 @@ struct HabitDetail: View {
   @ObservedObject var w: TaskList
   let record: CollectionRecord
   @SwiftUI.State private var title = ""
+  @SwiftUI.State private var editingTitle = false
+  @SwiftUI.State private var editingDetails = false
   @SwiftUI.State private var details = ""
   @SwiftUI.State private var runs: [RichRun]?
   @SwiftUI.State private var baseline: CollectionRecord?
@@ -112,17 +114,16 @@ struct HabitDetail: View {
   #endif
 
   var body: some View {
-    let index = HabitIndex(w.catalog)
-    ScrollView {
+    let index = HabitIndex(w.catalog, activityFor: record.id)
+    TaskViewport {
       HStack(alignment: .top, spacing: 12) {
         if let today = index.progress(record, on: .now) {
           HabitCell(w: w, progress: today, size: 22)
         }
         VStack(alignment: .leading, spacing: HaruMetrics.sectionGap) {
-          TextField("Habit name", text: $title, axis: .vertical)
-            .font(.system(size: HaruMetrics.documentTitle, weight: .semibold))
-            .textFieldStyle(.plain).onSubmit { save() }
           #if os(macOS)
+            TaskTitleField(text: $title, editing: $editingTitle, size: HaruMetrics.documentTitle, completed: false,
+              placeholder: "Habit name", accessibilityTitle: "Habit name", submit: { save() })
             WritingView(view: editor.view, bodyText: $details, focus: false, fitsContent: true,
               placeholder: "Add details…",
               documentChanged: { text, _ in
@@ -130,13 +131,15 @@ struct HabitDetail: View {
                 runs = editor.view.textStorage.map(RichDocument.runs)
               }, draftRuns: runs, library: w, record: nil, presenter: editor.presenter)
           #else
-            TextField("Add details…", text: $details, axis: .vertical).textFieldStyle(.plain)
+            TaskTitleField(text: $title, editing: $editingTitle, placeholder: "Habit name", accessibilityTitle: "Habit name")
+            TaskTitleField(text: $details, editing: $editingDetails, placeholder: "Add details…",
+              accessibilityTitle: "Add details…", style: .body, bold: false)
           #endif
           if w.addingHabitStep == record.id || record.habit?.steps?.isEmpty == false {
             HabitRoutine(w: w, record: record, index: index)
           }
           HabitHistoryGrid(w: w, record: record, index: index, anchor: $anchor)
-          HabitActivity(w: w, record: record, index: index)
+          HabitActivity(w: w, record: record, logs: index.activity).id(record.id)
         }
       }
       .frame(maxWidth: HaruMetrics.documentWidth, alignment: .leading)
@@ -188,6 +191,29 @@ private struct HabitHistoryGrid: View {
   let index: HabitIndex
   @Binding var anchor: Date
 
+  @SwiftUI.State private var editing: Date?
+  @Environment(\.layoutDirection) private var direction
+
+  private func dayItem(_ date: Date) -> CalendarButtons.Item {
+    let progress = index.progress(record, on: date)
+    let future = Calendar.current.compare(date, to: .now, toGranularity: .day) == .orderedDescending
+    let mark: CalendarButtons.HistoryMark
+    if let progress {
+      if progress.amount > 0 {
+        mark = progress.binary ? .checked : .amount(progress.amount.formatted())
+      } else { mark = future ? .future : .open }
+    } else { mark = .missing }
+    return .init(title: date.formatted(.dateTime.day()),
+      label: record.name + ", " + date.formatted(date: .complete, time: .omitted),
+      value: progress.map { "\($0.amount), \($0.summary)" } ?? "–",
+      selected: (progress?.amount ?? 0) > 0, current: Calendar.current.isDateInToday(date),
+      disabled: progress == nil || future || record.habit?.paused == true, history: mark) {
+        guard let progress else { return }
+        if progress.binary { w.checkIn(progress, amount: progress.amount == 0 ? 1 : 0) }
+        else { editing = date }
+      }
+  }
+
   var body: some View {
     let controls = HabitWeekControls(anchor: $anchor, weeks: 4)
     let dates = controls.dates
@@ -199,28 +225,24 @@ private struct HabitHistoryGrid: View {
       if let current = index.progress(record, on: anchor), current.goal.schedule == .weekly {
         Text(current.summary).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
       }
-      Grid(horizontalSpacing: 2, verticalSpacing: 2) {
-        GridRow {
-          ForEach(dates, id: \.self) { day in
-            Text(day, format: .dateTime.weekday(.abbreviated)).font(.caption).foregroundStyle(.secondary)
-              .frame(maxWidth: .infinity)
-          }
-        }
-        ForEach(-3...0, id: \.self) { week in
-          GridRow {
-            ForEach(dates, id: \.self) { base in
-              let day = Calendar.current.date(byAdding: .weekOfYear, value: week, to: base) ?? base
-              VStack(spacing: 0) {
-                Text(day, format: .dateTime.day()).font(.caption.monospacedDigit())
-                  .foregroundStyle(Calendar.current.isDateInToday(day) ? Kind.tasks.tint : .secondary)
-                if let progress = index.progress(record, on: day) {
-                  HabitCell(w: w, progress: progress, grid: true)
-                } else { Text("–").foregroundStyle(.tertiary).frame(height: 30) }
-              }
-            }
-          }
-        }
+      let days = (-3...0).flatMap { week in
+        dates.map { Calendar.current.date(byAdding: .weekOfYear, value: week, to: $0) ?? $0 }
       }
+      let grid = CalendarButtons(columns: 7, height: 46, gap: 2,
+        weekdays: dates.map { $0.formatted(.dateTime.weekday(.abbreviated)) },
+        names: dates.map { $0.formatted(.dateTime.weekday(.wide)) }, items: days.map(dayItem))
+      let position = editing.flatMap { days.firstIndex(of: $0) } ?? 0
+      let column = direction == .rightToLeft ? 6 - position % 7 : position % 7
+      let point = UnitPoint(x: (CGFloat(column) + 0.5) / 7,
+        y: (24 + CGFloat(position / 7) * (grid.height + grid.gap) + grid.height / 2) / grid.total)
+      let shown = Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })
+      grid.frame(height: grid.total)
+        .haruAnchoredPopover(id: "habit-history-" + record.id, isPresented: shown, anchor: .point(point)) {
+          if let editing, let progress = index.progress(record, on: editing) {
+            HabitAmountEditor(w: w, progress: progress, editing: shown).id(progress.id)
+          }
+        }
+        .onChange(of: anchor) { editing = nil }
     }
   }
 }
@@ -228,27 +250,17 @@ private struct HabitHistoryGrid: View {
 private struct HabitActivity: View {
   @ObservedObject var w: TaskList
   let record: CollectionRecord
-  let index: HabitIndex
+  let logs: [HabitCheckIn]
   @SwiftUI.State private var limit = 12
   var body: some View {
-    let logs = index.entries.values.compactMap(\.checkIn)
-      .filter { $0.habitID == record.id && $0.amount > 0 }.sorted { $0.day > $1.day }
     VStack(alignment: .leading, spacing: 10) {
       Text("Activity").font(.headline)
-      ForEach(logs.prefix(limit), id: \.day) { entry in
-        if let day = HabitGoal.localDate(entry.day) {
-          HStack {
-            Text(day, style: .date)
-            Spacer()
-            if record.habit?.goal(on: entry.day)?.unit == .minutes {
-              Text("\(entry.amount) min")
-            } else if entry.amount == 1 { Text("Checked in") } else { Text("\(entry.amount) check-ins") }
-          }.font(.callout).foregroundStyle(.secondary)
-        }
+      if !logs.isEmpty {
+        HabitActivityRows(entries: logs.prefix(limit), habit: record.habit)
       }
-      if logs.count > limit { Button("Show more") { limit += 12 }.buttonStyle(.plain) }
+      if logs.count > limit { NativePanel("Show more") { limit += 12 } }
       if let task = record.habit?.sourceTask.flatMap({ w.item($0) }) {
-        Button(task.name) { w.jump(task) }.buttonStyle(.plain)
+        NativePanel(task.name) { w.jump(task) }
       }
       TaskCreatedDate(date: record.created)
     }

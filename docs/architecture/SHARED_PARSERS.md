@@ -2,11 +2,13 @@
 
 ## Rich documents
 
-Tasks, Notes and Journal share a versioned text model. A version 1 record stores visible text in `body`, semantic ranges in `richRuns` and inline object identities in `embeds`. Ranges use UTF-16 offsets in visible text. Two marks of different kinds may overlap. A range that splits a surrogate pair, extends past the body or overlaps another run of its own kind is invalid.
+Tasks, Notes and Journal share semantic document v2. A record has `richVersion: 2` and a nonempty `richBlocks` array. Each block has a stable ID, kind, text, local marks and ordered objects. Each line owns its terminating LF. An empty document and a trailing newline both end in an empty paragraph. Concatenating block text gives the exact `body` used for search. The `embeds` index must agree with the attachment references at object positions.
 
-An absent `richVersion` identifies legacy content. The Apple editors project it in memory on load. Opening a document leaves storage untouched. The first rich save records the original Loro frontier in local version history and exempts it from normal pruning. Restoring that version restores the legacy body and its object placements. Permanent removal deletes the bookmark. Keep a separate archive before deployment since local history depends on the database and cannot recover deleted media.
+Marks and object positions use UTF-16 offsets within their block. Different mark kinds may overlap. Ranges cannot split surrogate pairs, overlap their own kind, or extend beyond the block. Each embedded object has a distinct occurrence ID. Media objects reference attachments, equations and diagrams retain source, and tables contain aligned rows of cells with local text and marks and optional column widths.
 
-`haru_model::rich::input` handles Markdown input, including paste and completed typing shortcuts. The native editors use attributed text for editing, selection, formatting and undo. A stored empty run array means plain text, even if it resembles Markdown. Markdown export uses `rich::export` before attachment expansion. Export normalizes delimiters and resolves reference links to inline destinations. The original source is available through history for migrated items.
+Apple clients use one contiguous TextKit projection and a block start index. A single edit replaces only the affected blocks. Compound edits rebuild the projection. Native clipboard fragments use v2 blocks. The Markdown parser returns temporary `richRuns` for interchange. Storage and replication reject v1 documents, including history and format 10 packets. Semantic edits persist v2 anchors in Loro and emit format 11. Unversioned plain input remains available for Markdown import.
+
+Loro format 11 uses nonexpanding identity and style spans on the shared text. An empty final paragraph has no character to anchor to, so its ID lives in the replica fields. The replica reconstructs the block array after merging. Markdown export projects local marks and serializes typed tables at the boundary.
 
 Run `cargo test -p haru-storage --test rich_documents` for encrypted reopen, rollback and recovery. With `HARU_EDITOR_FIXTURES` pointing to the directory containing CommonMark’s 652-example `spec.json`, append `-- --include-ignored` to check range validity and replica persistence across the corpus.
 

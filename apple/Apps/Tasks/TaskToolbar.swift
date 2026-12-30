@@ -5,7 +5,25 @@ enum ProjectRequest {
   static let notification = Notification.Name("HaruTasksProjectRequest")
 }
 
-final class TaskToolbar: NSView, NSPopoverDelegate {
+// LeadingGroup has two 28-point buttons and an optional 56-point history group.
+// Choose once from the window width so the controls stay put throughout a toggle.
+struct TaskHeaderLayout {
+  let compact: Bool
+
+  init(windowWidth: CGFloat, split: Bool) {
+    compact = (split ? windowWidth / 2 : windowWidth) < 650
+  }
+
+  var controlsEnd: CGFloat {
+    WindowChrome.trafficLightClearance + (compact ? 58 : 116)
+  }
+
+  func padding(at paneOrigin: CGFloat) -> CGFloat {
+    max(0, controlsEnd + 8 - paneOrigin - 16)
+  }
+}
+
+final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
   private let w: TaskList
   private let owner: TaskList
   private var buttons = [String: BoardButton]()
@@ -17,7 +35,16 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
   private var viewSearchField: HaruAppKitCollectionSearchField?
   private var lastViewSearchFocusNonce = -1
   override var isFlipped: Bool { true }
-  override var mouseDownCanMoveWindow: Bool { true }
+  private var header: TaskHeaderLayout {
+    TaskHeaderLayout(windowWidth: superview?.bounds.width ?? bounds.width, split: owner.secondPane != nil)
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    // TaskWindowContent checks the native toolbar before its SwiftUI overlay.
+    if owner === w && point.x < header.controlsEnd { return nil }
+    guard let hit = super.hitTest(point) else { return nil }
+    return separators.contains(where: { $0 === hit }) ? self : hit
+  }
 
   init(w: TaskList, owner: TaskList) {
     self.w = w
@@ -112,9 +139,14 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
     if b.isHidden { b.isHidden = false }
     let area = CGRect(x: x, y: pill ? 10 : 9, width: max(1, width), height: pill ? 24 : 26)
     if b.frame != area { b.frame = area }
-    if b.haruTip != HaruTooltipContent(title: label) {
-      b.haruTip = HaruTooltipContent(title: label)
+    let tip: HaruTooltipContent? = switch id {
+    case "details": .command(.toggleInspector, titleOverride: label)
+    case "filter": .init(title: String(localized: "Filter tasks"), shortcut: .init("F"), commandID: .filter)
+    case "display": .command(.display, titleOverride: String(localized: "Choose grouping and visible properties"))
+    case "focus": .init(title: owner.hasActiveFocus ? "Manage focus session" : "Start a focus session")
+    default: title == label ? nil : .init(title: label)
     }
+    if b.haruTip != tip { b.haruTip = tip }
     if b.accessibilityLabel() != label { b.setAccessibilityLabel(label) }
     if b.title != title { b.title = title }
     if b.identifier?.rawValue != (image ?? "") {
@@ -245,31 +277,13 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
         textColor: .secondaryLabelColor,
         iconColor: .secondaryLabelColor,
         chevronColor: .secondaryLabelColor,
-        toolTip: "Layout"
+        toolTip: "Change task layout"
       ) { bar, b in bar.layouts(b) }
       if w.attentionDrilldown != nil {
         button("clear", "Clear filter", "xmark.circle", "", take(32), 32) { bar, _ in bar.w.attentionDrilldown = nil }
       }
     }
-    var x: CGFloat = 16
-    if frame.minX < 1 && owner === w {
-      x = 76
-      button("sidebar", "Show sidebar", "sidebar.left", "", x, 26) { _, _ in
-        UserDefaults.standard.set(true, forKey: "TaskSidebarVisible")
-      }
-      x += 28
-      if bounds.width >= 650 {
-        for back in [true, false] {
-          let title = back ? "Back" : "Forward"
-          button(title, title, back ? "chevron.left" : "chevron.right", "", x, 26) { bar, _ in
-            bar.w.travel(back: back, in: bar.w.visible)
-          }.isEnabled = back ? w.canGoBack : w.canGoForward
-          x += 28
-        }
-      }
-      button("search", "Search tasks", "magnifyingglass", "", x, 26) { bar, _ in bar.w.openPalette(.search) }
-      x += 32
-    }
+    var x: CGFloat = 16 + (owner === w ? header.padding(at: frame.minX) : 0)
     let project = (w.isHistory || w.attentionDrilldown != nil) ? nil : w.currentProject
     let title = w.attentionDrilldown?.rawValue ?? (w.isHistory ? "History"
       : (w.namedView == "calendar" && w.paneLayout == .calendar) ? "Calendar"
@@ -366,13 +380,23 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
       interactive: hasProjectMenu,
       textColor: .labelColor,
       chevronColor: .secondaryLabelColor,
-      toolTip: hasProjectMenu ? title : nil
+      toolTip: hasProjectMenu ? "List actions" : nil
     ) { bar, b in bar.projectMenu(b) }
     x += titleWidth + 6
     if w.scope == .today && w.group.isEmpty && w.attentionDrilldown == nil && !w.isHistory && w.layout != .calendar {
       let p = w.todayProgress
       if p.total > 0 && right - x > 32 {
-        let progressText = "\(p.completed)/\(p.total)"
+        let workload = TaskWorkload(w.matchingRows + w.todayCompletedTasks.filter { $0.completed != nil }, day: .now)
+        let count = "\(p.completed)/\(p.total)"
+        let progressText = right - x > 140 && workload.estimated > 0
+          ? count + " · " + formatTaskDuration(workload.estimated) : count
+        let summary = [
+          "Estimated work " + formatTaskDuration(workload.estimated),
+          "Ongoing estimates " + formatTaskDuration(workload.ongoing),
+          "Time reserved " + formatTaskDuration(workload.reserved),
+          "Tracked " + formatTaskDuration(workload.tracked),
+          "Without estimates \(workload.unestimated)"
+        ].joined(separator: "\n")
         let progressFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         let progressWidth = min(right - x, HeaderPillButton.measureWidth(title: progressText, font: progressFont))
         headerButton(
@@ -384,7 +408,7 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
           font: progressFont,
           interactive: false,
           textColor: .secondaryLabelColor,
-          toolTip: "\(p.completed) of \(p.total) tasks completed today"
+          toolTip: summary
         ) { _, _ in }
         x += progressWidth + 6
       }
@@ -403,7 +427,7 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
         showsChevron: true,
         textColor: .secondaryLabelColor,
         chevronColor: .secondaryLabelColor,
-        toolTip: "Views"
+        toolTip: "Switch or save a view"
       ) { bar, b in bar.views(b) }
     }
     for (id, b) in buttons where !used.contains(id) { b.isHidden = true }
@@ -425,7 +449,7 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
 
   private func menu(_ actions: [BoardAction], _ b: NSView, search: String? = nil) {
     panel?.close()
-    panel = BoardPanel(actions: actions, width: search == nil ? 230 : 310, search: search)
+    panel = BoardPanel(actions: actions, width: HaruMetrics.Menu.width, search: search)
     panel?.show(from: b, rect: b.bounds)
   }
   private func show(_ view: NSView, from b: NSView) {
@@ -451,7 +475,7 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
     var options: [TaskLayout] = [.list, .board, .calendar, .timeline, .matrix, .graph]
     if !w.supportsTimeline { options.removeAll { $0 == .timeline } }
     if w.currentProject != nil { options.append(.overview) }
-    menu(options.map { layout in BoardAction(layout.rawValue, w.layout == layout ? "checkmark" : layout.icon) { [weak w] in
+    menu(options.map { layout in BoardAction(layout.rawValue, layout.icon, selected: w.layout == layout) { [weak w] in
       w?.layout = layout
     } }, b)
   }
@@ -481,6 +505,7 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
     let prompt = NSAlert()
     prompt.messageText = title
     let field = NSTextField(string: value)
+    field.focusRingType = .none
     field.frame.size = CGSize(width: 240, height: 24)
     prompt.accessoryView = field
     prompt.addButton(withTitle: "Save")
@@ -497,7 +522,7 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
     }
     let records = w.savedViews
     for (i, record) in records.enumerated() {
-      actions.append(BoardAction(record.name, w.selectedViewID == record.id ? "checkmark" : nil) { w.selectView(record) })
+      actions.append(BoardAction(record.name, selected: w.selectedViewID == record.id) { w.selectView(record) })
       var edit = [BoardAction("Rename") { [weak self] in self?.name("Rename", record.name) { w.renameView(record, to: $0) } },
         BoardAction("Duplicate") { w.duplicateView(record) }, BoardAction("Delete") { _ = w.deleteView(record) }]
       for j in [i - 1, i + 1] where records.indices.contains(j) {
@@ -523,7 +548,7 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
       [
         Option(id: "status", title: "Status"), Option(id: "priority", title: "Priority"),
         Option(id: "tag", title: "Label"), Option(id: "collectionID", title: "List"),
-        Option(id: "planned", title: "Planned date"), Option(id: "date", title: "Due date"),
+        Option(id: "date", title: "Due date"),
         Option(id: "recurring", title: "Recurrence"), Option(id: "dependencies", title: "Dependencies"),
         Option(id: "starred", title: "Pinned"), Option(id: "filesOnly", title: "With attachments")
       ]
@@ -541,11 +566,8 @@ final class TaskToolbar: NSView, NSPopoverDelegate {
           .filter { seen.insert($0.id).inserted }.map { choice($0.name, $0.id) }
       case "priority":
         return [choice("High", "3"), choice("Medium", "2"), choice("Low", "1"), choice("None", op: "empty")]
-      case "planned":
-        return [choice("Today", "0"), choice("Tomorrow", "1"), choice("This week", "6", op: "through"),
-                choice("Unscheduled", op: "empty")]
       case "date":
-        return [choice("Overdue", "0", op: "before"), choice("Today", "0"),
+        return [choice("Overdue", "0", op: "before"), choice("Today", "0"), choice("Tomorrow", "1"),
                 choice("This week", "6", op: "through"), choice("No due date", op: "empty")]
       case "recurring":
         return [choice("Recurring"), choice("Non-recurring", exclude: true)]
@@ -785,7 +807,7 @@ private final class HeaderPillButton: NSButton {
 
 final class ListSettings: NSView {
   private let w: TaskList
-  private let sorts = ["", "priority", "date", "planned", "effort", "duration", "modified"]
+  private let sorts = ["", "priority", "date", "effort", "duration", "modified"]
   private let groups = ["", "Tag", "Status", "Priority", "Project", "Section", "Milestone"]
   override var isFlipped: Bool { true }
   init(_ w: TaskList) {
@@ -811,7 +833,7 @@ final class ListSettings: NSView {
     }
     if w.currentListHasChildren { choice(0, "Scope", ["Include sublists", "This list only"], w.includeSublists ? 0 : 1) }
     if w.scope == .all && w.group.isEmpty { choice(3, "Subtasks", ["Nested", "Flat"], w.nestSubtasksInList ? 0 : 1) }
-    choice(1, "Sort by", ["Default", "Priority", "Deadline", "Planned", "Effort", "Duration", "Modified"],
+    choice(1, "Sort by", ["Default", "Priority", "Due date", "Effort", "Estimate", "Modified"],
       sorts.firstIndex(of: w.filter.sort ?? "") ?? 0)
     choice(2, "Group by", ["Default"] + groups.dropFirst().map { Kind.tasks.groupingDisplayName($0) },
       groups.firstIndex(of: w.filter.grouping ?? "") ?? 0)
@@ -889,6 +911,7 @@ private final class FocusPanel: NSView {
     mode.tip = "Timer mode"
     mode.onChange = { [weak self] _ in self?.modeChanged() }
     minutes.integerValue = max(1, defaults.object(forKey: "taskFocusLength") as? Int ?? 25)
+    suggestCountdown()
     minutes.frame = CGRect(x: 130, y: 170, width: 60, height: 25)
     minutes.setAccessibilityLabel("Minutes")
     minutes.target = self
@@ -963,7 +986,13 @@ private final class FocusPanel: NSView {
       }
     }
   }
+  private func suggestCountdown() {
+    if selected == .countdown, let id = w.prospectiveFocusTarget, let suggestion = w.item(id)?.suggestedCountdown {
+      minutes.integerValue = suggestion
+    }
+  }
   @objc private func modeChanged() {
+    suggestCountdown()
     UserDefaults.standard.set(selected.rawValue, forKey: "taskFocusMode")
     rebuild()
   }

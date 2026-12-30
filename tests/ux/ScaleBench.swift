@@ -52,8 +52,8 @@ import SwiftUI
       #if TASKS
         var row = Todo(title: "Task \(i)", body: body)
         switch i % 13 {
-        case 1: row.planned = now
-        case 2: row.date = now.addingTimeInterval(86400 * 3)
+        case 1: row.taskDate = TaskDate(now)
+        case 2: row.taskDate = TaskDate(now.addingTimeInterval(86400 * 3))
         case 3: row.completed = now
         case 4: row.canceled = now
         default: break
@@ -68,7 +68,7 @@ import SwiftUI
         row.modified = now.addingTimeInterval(-Double(i) * 3600)
         #if TASKS
         row.priority = i % 4
-        row.duration = 15 * (1 + i % 8)
+        row.estimate = 15 * (1 + i % 8)
         row.section = "Milestone \(i % 5)"
         #endif
       }

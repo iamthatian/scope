@@ -63,8 +63,7 @@ impl Store {
             }
             for k in [
                 "priority",
-                "planned",
-                "date",
+                "taskDate",
                 "completed",
                 "reminder",
                 "recurrence",

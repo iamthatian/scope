@@ -18,13 +18,28 @@ Database version 4 adds a per-domain FTS5 trigram index built from existing titl
 
 Projects, areas, folders, journals, templates, saved searches and tags have independent Loro documents in their owning app. The load command separates those documents from user content. A reference to a missing collection can resolve when later updates arrive. Old folder and project strings map to stable virtual identities prefixed with `legacy:`. Renaming an old collection creates its document without rewriting child records. Newly created collections use `group:` and a UUID. Local parent changes reject cycles. When concurrent moves create cycles, the displayed hierarchy ignores the parent of the smallest ID in each cycle.
 
-The legacy task field `date` is the deadline. `planned`, `start`, `duration` (minutes) and `priority` are independent. The platform supplies the next local midnight. Rust computes scope membership, order, subtask depth and project completion counts. A deadline can bring a deferred task into Today.
+Each task stores one optional `taskDate` object as a single replicated value. Its `kind` is `day`, `instant`, `dayRange` or `timeRange`. The bridge encodes `start` and optional `end` as Foundation reference seconds with an IANA `zone`. Day endpoints are local day boundaries and include the final day. Timed intervals exclude the final instant. An explicit midnight instant retains its precision. The effective deadline is the last endpoint. `estimate` holds expected minutes independently of reserved time.
+
+Older rows resolve on read. A compatible Start and Due pair forms a range. Otherwise Due takes precedence over Planned, followed by Start. A timed Planned value with a positive duration and no Due becomes a timed range. Ambiguous midnight values resolve as days. Duration also supplies the original estimate. The first schedule rewrite preserves the original values in `legacySchedule`. The inspector flags conflicting values for review. Clearing a migrated date keeps its backup without reactivating it.
 
 ## Text representation and upgrades
 
-Update all three apps on every replica together. The Rust reader accepts update envelopes 1 through 7. This build emits version 7. Back up each library before upgrading. Old builds cannot open the upgraded database or interpret these updates. Existing plain-text snapshots remain readable and convert on the next save.
+Update all three apps on every replica together. Unversioned text uses packet format 7. The reader accepts envelopes 1 through 9 for earlier non-v2 protocols. Rich documents require v2. Readers reject format 10 packets and v1 snapshots. Opening an older database containing v1 documents fails without rewriting those documents.
 
-Rich documents now use sync packet format 10. Readers still accept formats 8 and 9. Update all clients before editing shared libraries. A client that only accepts formats 1–9 will reject new rich updates. The version flag lives in the fields map. LoroText holds visible characters and independent marks for bold, italic, strike, code, URL, highlight color, underline, heading, quote, fence, table rows, definition lists, footnotes, math, links, images and other extension metadata. The payload mark stores the original content of native image and equation objects. Projection reads those marks directly into UTF-16 ranges. Inline objects retain their separate identity marks.
+Semantic document v2 uses packet format 11. LoroText holds the visible text and independent non-expanding style, block ID, object ID, attachment and payload marks. A separate field stores the identity of an empty final paragraph. After merges, the replica derives typed blocks and block-local UTF-16 ranges. Typed table cells travel together in one payload. Concurrent edits to the same table resolve at the object level.
+
+### Reconciliation and recovery
+
+Schema 14 checks existing schema 13 databases before publishing the new version. A direct upgrade from older pre-production formats retains the original schema 13 conversion. Keep future document converters inside the immediate upgrade transaction, before `finish_upgrade`. A normal reopen skips reconciliation. A load encountering malformed JSON or unsupported document data retries once after reconciliation.
+
+The check compares each local row against the committed Loro head. It verifies identity, revision, title, body, canonical formatting, block and object identities, embeds, attachment metadata and boards. Local task rollups can differ. Both search indexes are rebuilt in the same transaction. A change to visible documents advances the generation and forces a full catalog refresh.
+
+* When the snapshot is valid, Haru stores the original row and snapshot in `document_recovery` and displays the history projection. Library Recovery lets the user compare both versions, export the original JSON, accept history or save validated original content as a new revision.
+* An unreadable or missing snapshot isolates that document. The original bytes, pending revision and sync packets remain in the database. Retry rechecks the history. A user can save valid content under a new identity without inheriting the damaged history. Orphan snapshots remain isolated.
+* Pending review blocks writes to the affected identity, withholds uploads and acknowledgements, and stages incoming changes in the inbox. Accepting a version replays waiting changes transactionally. Copying out leaves the old identity isolated. Normal edits and sync continue for other documents. Automatic backup rotation pauses during review.
+* If the upgrade transaction itself fails on a recognized schema 13 or newer library, Haru rolls it back and uses SQLite query-only mode. Library Recovery offers retry and readable JSON export. Restoring a daily or encrypted backup creates and verifies a separate local database for the next launch. The original stays in place. The restored copy does not sync or populate the shared link index. Users can switch back on the next launch.
+
+Foreign databases, unsupported newer schemas, missing keys and unreadable SQLite files still fail closed. Recovery copies and reviewed originals remain local. Exported JSON is unencrypted.
 
 ### Legacy documents
 

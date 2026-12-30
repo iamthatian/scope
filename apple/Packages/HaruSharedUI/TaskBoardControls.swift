@@ -54,12 +54,8 @@ func boardPath(_ rect: CGRect, _ radius: CGFloat) -> CGPath {
     let lineHeight = ceil(font.ascender - font.descender)
     titleHeight = min(measured, lineHeight * 3)
     var parts = [String]()
-    if let minutes = task.duration { parts.append("\(minutes)m") }
-    if let planned = task.planned {
-      parts.append(planned.formatted(date: .abbreviated, time: .omitted))
-    } else if let deadline = task.date {
-      parts.append(deadline.formatted(date: .abbreviated, time: .omitted))
-    }
+    if let minutes = task.estimate { parts.append("\(minutes)m") }
+    if let date = task.taskDate { parts.append(date.label) }
     if let created = task.created {
       parts.append(String(localized: "Created") + " " + created.formatted(date: .abbreviated, time: .omitted))
     }
@@ -199,11 +195,11 @@ final class BoardComposer: NSView, NSTextFieldDelegate {
   private let more = BoardButton("", symbol: "chevron.down") {}
   private var panel: BoardPanel?
   private var monitor: Any?
-  private var planned: Date? {
+  private var selectedDate: TaskDate? {
     didSet {
-      calendar.image = NSImage(systemSymbolName: planned == nil ? "calendar" : "calendar.badge.checkmark",
-        accessibilityDescription: "Planned date")
-      calendar.contentTintColor = planned == nil ? .secondaryLabelColor : boardColor(Kind.tasks.tint)
+      calendar.image = NSImage(systemSymbolName: selectedDate == nil ? "calendar" : "calendar.badge.checkmark",
+        accessibilityDescription: "Due date")
+      calendar.contentTintColor = selectedDate == nil ? .secondaryLabelColor : boardColor(Kind.tasks.tint)
     }
   }
   private var today: Date? { w.scope == .today && w.group.isEmpty ? Calendar.current.startOfDay(for: .now) : nil }
@@ -230,8 +226,8 @@ final class BoardComposer: NSView, NSTextFieldDelegate {
     field.target = self
     field.action = #selector(submit)
     addSubview(field)
-    planned = today
-    calendar.setAccessibilityLabel("Planned date")
+    selectedDate = today.map { TaskDate($0) }
+    calendar.setAccessibilityLabel("Due date")
     calendar.click = { [weak self] in self?.chooseDate() }
     more.setAccessibilityLabel("New task")
     more.click = { [weak self] in self?.expand() }
@@ -269,21 +265,21 @@ final class BoardComposer: NSView, NSTextFieldDelegate {
     return false
   }
   @objc private func submit() {
-    destination.planned = planned?.timeIntervalSinceReferenceDate
+    destination.taskDate = selectedDate
     if w.createInlineTask(field.stringValue, context: destination) {
       field.stringValue = ""
-      planned = today
+      selectedDate = today.map { TaskDate($0) }
       focus()
     }
   }
   private func chooseDate() {
-    let host = BoardPanel(date: planned) { [weak self] in self?.planned = $0 }
+    let host = BoardPanel(date: selectedDate) { [weak self] in self?.selectedDate = $0 }
     host.closed = { [weak self] in self?.panel = nil; self?.focus() }
     panel = host
     host.show(from: calendar, rect: calendar.bounds)
   }
   private func expand() {
-    destination.planned = planned?.timeIntervalSinceReferenceDate
+    destination.taskDate = selectedDate
     destination.initialTitle = field.stringValue
     dismiss()
     w.openComposer(destination)

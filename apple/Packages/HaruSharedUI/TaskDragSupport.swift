@@ -329,7 +329,7 @@
           .strikethrough(isCompleted || isCanceled, color: .secondary)
           .lineLimit(1)
 
-        if let duration = row.duration {
+        if let duration = row.estimate {
           Text("\(duration)m")
             .font(.system(size: 11, weight: .medium).monospacedDigit())
             .foregroundStyle(.secondary)
@@ -366,7 +366,6 @@
         }
       }
       .shadow(color: HaruColors.blackOverlay(opacity: 0.22), radius: 8, y: 3)
-      .opacity(DragDropTuning.previewOpacity)
       .padding(10)
     }
   }
@@ -418,7 +417,6 @@
           .stroke(tint.opacity(0.4), lineWidth: 0.9)
       )
       .shadow(color: HaruColors.blackOverlay(opacity: 0.16), radius: 8, y: 3)
-      .opacity(DragDropTuning.previewOpacity)
     }
   }
 
@@ -562,7 +560,7 @@
           }
         } else if let day = section.day {
           if tasks.contains(where: { row in
-            guard let planned = row.planned else { return true }
+            guard let planned = row.scheduledStart else { return true }
             return !Calendar.current.isDate(planned, inSameDayAs: day)
           }) {
             spec.schedule = .set(day)
@@ -617,7 +615,7 @@
         } else if scope == .today, section.label == "Today" {
           let today = Date()
           if tasks.contains(where: { row in
-            guard let planned = row.planned else { return true }
+            guard let planned = row.scheduledStart else { return true }
             return !Calendar.current.isDateInToday(planned)
           }) {
             spec.schedule = .set(today)

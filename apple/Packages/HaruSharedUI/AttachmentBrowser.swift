@@ -394,9 +394,8 @@ struct GalleryThumbnail<Record: Entity>: View {
       ZStack(alignment: .bottomLeading) {
         Group {
           if let thumb {
-            Image(decorative: thumb, scale: 1)
-              .resizable()
-              .scaledToFill()
+            MediaPreviewImage(image: thumb, fill: true)
+              .allowsHitTesting(false)
           } else {
             Rectangle().fill(.quaternary.opacity(0.5))
           }
@@ -426,6 +425,7 @@ struct GalleryThumbnail<Record: Entity>: View {
     .haruTooltip(String(localized: "Preview attachment"))
     .haruHover { hovering = $0 }
     .task(id: key) {
+      thumb = nil
       let cg = await cache.thumbnail(key, row: rowID, library: library)
       if !Task.isCancelled { thumb = cg }
     }

@@ -11,10 +11,9 @@
       var seen = Set<String>()
       func append(_ project: CollectionRecord, section: String?) {
         guard seen.insert(project.id).inserted else { return }
-        let path = project.parentID.map { catalog.label($0) }
-        result.append(HaruSelectionOption(id: project.id, title: project.name, subtitle: path,
+        result.append(HaruSelectionOption(id: project.id, title: project.name,
           systemImage: project.listIconName, color: project.listTintColor, section: section,
-          keywords: [catalog.label(project.id)]))
+          parentID: project.parentID, keywords: [catalog.label(project.id)]))
       }
       for project in recent.compactMap({ byID[$0] }) { append(project, section: "Recent projects") }
       var visited = Set<String>()
@@ -34,6 +33,8 @@
     let rows: [Todo]
     let tool: TaskTool
     let close: () -> Void
+
+    @SwiftUI.State private var query = ""
 
     private var options: [HaruSelectionOption<UUID>] {
       let sources = Set(rows.map(\.id))
@@ -76,11 +77,14 @@
     }
 
     var body: some View {
-      HaruSelectionList(
-        options: options, selectedIDs: [], searchable: true, searchPlaceholder: searchPlaceholder,
-        emptyMessage: "No available tasks", noResultsMessage: "No matching tasks",
-        onSelect: connect, onDismiss: close
-      )
+      let candidates = options
+      let matches = HaruSelectionState<UUID>(query: query).filteredOptions(from: candidates)
+      PickerResults(results: matches.map { .init(id: $0.id.uuidString, title: $0.title, detail: $0.subtitle) },
+        placeholder: searchPlaceholder, empty: candidates.isEmpty ? "No available tasks" : "No matching tasks",
+        query: $query, escape: close, compact: true) { key in
+          if let id = UUID(uuidString: key) { connect(id) }
+        }
+      .padding(HaruMetrics.popoverPadding)
       #if os(macOS)
       .frame(width: 320)
       #endif

@@ -6,6 +6,7 @@
   /// typography, properties and point dimensions instead of shrinking to a
   /// generic title pill.
   struct SourceSizedDragSource<Content: View, Preview: View>: View {
+    @Environment(\.calendarDragCanvas) private var canvas
     @SwiftUI.State private var size = CGSize.zero
     let payload: () -> String
     let onBegin: (CGSize) -> Void
@@ -42,7 +43,13 @@
         }
         .haruDraggable(
           payload: payload,
-          onBegin: { onBegin(size) },
+          onBegin: {
+            if let canvas, let view = canvas.view {
+              DragCard.shared.canvas = view
+              DragCard.shared.begin(size, content: AnyView(content()))
+            }
+            onBegin(size)
+          },
           onEnd: onEnd
         ) {
           preview(size)
@@ -193,33 +200,9 @@
 
     var body: some View {
       let size = dragPreviewSize(measured, fallback: CGSize(width: 180, height: 30))
-      HStack(alignment: .top, spacing: 6) {
-        RoundedRectangle(cornerRadius: 1.5)
-          .fill(accent)
-          .frame(width: 3)
-        VStack(alignment: .leading, spacing: 1) {
-          Text(title)
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-          if size.height >= 34 {
-            Text(timeMinutes)
-              .font(.system(size: 10).monospacedDigit())
-              .foregroundStyle(.secondary)
-              .lineLimit(1)
-          }
-        }
-        Spacer(minLength: 2)
-      }
-      .padding(.horizontal, 6)
-      .padding(.vertical, 4)
-      .frame(width: size.width, height: size.height, alignment: .topLeading)
-      .background(accent.opacity(0.14), in: .rect(cornerRadius: 6))
-      .overlay(
-        RoundedRectangle(cornerRadius: 6)
-          .stroke(accent.opacity(0.4), lineWidth: 0.8)
-      )
-      .clipped()
+      ScheduleDrawing.event(title, detail: timeMinutes, tint: accent)
+        .frame(width: size.width, height: size.height)
+        .clipped()
     }
   }
 

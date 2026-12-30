@@ -129,16 +129,6 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
 
   /// Predicts the final sorted insertion slot inside an automatically ordered
   /// destination quadrant so the placeholder matches the post-commit position.
-  private func predictedInsertionIndex(for movingIDs: [UUID], into targetTasks: [Todo]) -> Int {
-    guard let firstID = movingIDs.first else { return targetTasks.count }
-    let visibleOrder = Dictionary(uniqueKeysWithValues: w.visible.enumerated().map { ($1.id, $0) })
-    if let firstRank = visibleOrder[firstID],
-      let idx = targetTasks.firstIndex(where: { (visibleOrder[$0.id] ?? Int.max) > firstRank }) {
-      return idx
-    }
-    return targetTasks.count
-  }
-
   /// Reconciles all four quadrants by stable task identity without tearing down
   /// headers, subviews, or measured row heights. Source space closes smoothly
   /// during drag while the destination opens a dedicated `BoardGap` placeholder
@@ -146,7 +136,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
   private func reconcileQuadrants(animate: Bool) {
     guard style != nil, bounds.width > 0 else { return }
     let base = w.matrixRows()
-    let rows = pendingMatrix.map { projected(base, target: $0.target, ids: $0.ids, committed: true) } ?? base
+    let rows = pendingMatrix.map { w.projectedMatrix(base, target: $0.target, ids: $0.ids) } ?? base
     let suppressed = pendingMatrix == nil ? drag.suppressedSourceTaskIDs(in: dragScope) : []
     let activeIDs = pendingMatrix == nil ? drag.activeTaskIDs : []
     let activeHover = pendingMatrix == nil ? hover : nil
@@ -163,7 +153,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
         : rawTasks.filter { !suppressed.contains($0.id) }
       let insertionIndex: Int?
       if activeHover == i, !activeIDs.isEmpty {
-        insertionIndex = predictedInsertionIndex(for: activeIDs, into: nextTasks)
+        insertionIndex = w.matrixInsertionIndex(for: activeIDs, into: nextTasks)
       } else {
         insertionIndex = nil
       }
@@ -246,7 +236,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     columns = width < 310 ? 1 : 2
     compact = columns == 2 && width < 520
     let base = w.matrixRows()
-    let rows = pendingMatrix.map { projected(base, target: $0.target, ids: $0.ids, committed: true) } ?? base
+    let rows = pendingMatrix.map { w.projectedMatrix(base, target: $0.target, ids: $0.ids) } ?? base
     let suppressed = pendingMatrix == nil ? drag.suppressedSourceTaskIDs(in: dragScope) : []
     let activeIDs = pendingMatrix == nil ? drag.activeTaskIDs : []
     let activeHover = pendingMatrix == nil ? hover : nil
@@ -262,7 +252,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
       let rawTasks = rows.indices.contains(i) ? rows[i] : []
       group.tasks = suppressed.isEmpty ? rawTasks : rawTasks.filter { !suppressed.contains($0.id) }
       group.insertionIndex = (activeHover == i && !activeIDs.isEmpty)
-        ? predictedInsertionIndex(for: activeIDs, into: group.tasks) : nil
+        ? w.matrixInsertionIndex(for: activeIDs, into: group.tasks) : nil
       let slotCount = group.tasks.count + (group.insertionIndex == nil ? 0 : 1)
       group.heights = RowHeights(slotCount, estimate: compact ? 44 : 75)
       group.frame.size.width = cellWidth
@@ -273,7 +263,9 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
         let dot = NSView(frame: CGRect(x: x, y: pad + (w.canCapture ? 11.5 : 3), width: 9, height: 9))
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 4.5
-        dot.layer?.backgroundColor = tint.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+          dot.layer?.backgroundColor = tint.cgColor
+        }
         group.addSubview(dot)
         x += 17
       }
@@ -295,7 +287,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
           guard let w else { return }
           w.openComposer(TaskCreationContext(origin: .listGroup, projectId: w.group.isEmpty ? nil : w.group,
             priority: i < 2 ? 2 : 1))
-          if i.isMultiple(of: 2) { w.composer.setDeadline(.now) }
+          if i.isMultiple(of: 2) { w.composer.setTaskDate(TaskDate(.now)) }
         }
         create.frame = CGRect(x: cellWidth - pad - 32, y: pad, width: 32, height: 32)
         create.haruTip = HaruTooltipContent(title: "Add to " + headings[i])
@@ -582,49 +574,12 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     ], width: 230)
     panel?.show(from: label, rect: label.bounds)
   }
-  /// Matches the Rust matrix transaction (`crates/haru-storage/src/transaction.rs`):
-  /// crossing the vertical axis updates `date`, crossing the horizontal axis
-  /// updates `priority` and clears `pinned` when moving to lower priority.
-  private func projected(_ base: [[Todo]], target: Int, ids: [UUID], committed: Bool) -> [[Todo]] {
-    var rows = base
-    guard rows.indices.contains(target) else { return rows }
-    let moving = Set(ids)
-    var additions = [UUID: Todo]()
-    for source in rows.indices where source != target {
-      for var row in rows[source] where moving.contains(row.id) {
-        if source % 2 != target % 2 {
-          row.date = target.isMultiple(of: 2) ? .now : nil
-        }
-        if (source < 2) != (target < 2) {
-          row.priority = target < 2 ? 2 : 1
-          if target >= 2 { row.pinned = false }
-        }
-        additions[row.id] = row
-      }
-      if committed { rows[source].removeAll { moving.contains($0.id) } }
-    }
-    let orderedAdditions = ids.compactMap { additions[$0] }
-    let insertAt = predictedInsertionIndex(for: ids, into: rows[target])
-    rows[target].insert(contentsOf: orderedAdditions, at: min(insertAt, rows[target].count))
-    return rows
-  }
   private func dragRows(_ task: Todo) -> [Todo] {
     guard w.selecting, w.selection.contains(task.id) else { return [task] }
     return normalizeTaskSelection(w.visible.filter { w.selection.contains($0.id) }, all: w.tasksByID)
   }
-  /// Destination eligibility: every dragged task must currently live in a
-  /// different visible quadrant. A multiselection is accepted or rejected as
-  /// a unit; incompatible members are never silently filtered out.
   func canMove(_ ids: [UUID], to i: Int) -> Bool {
-    guard !ids.isEmpty, headings.indices.contains(i), w.plan.matrix.indices.contains(i) else {
-      return false
-    }
-    let visible = Set(w.visible.map(\.id))
-    var eligible = Set<UUID>()
-    for (index, bucket) in w.plan.matrix.enumerated() where index != i {
-      for id in bucket where visible.contains(id) { eligible.insert(id) }
-    }
-    return ids.allSatisfy { eligible.contains($0) }
+    headings.indices.contains(i) && w.canMoveToMatrix(ids, to: i)
   }
 
   @discardableResult
@@ -686,9 +641,6 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
       } else if let actionButton, actionButton.frame.contains(local) {
         rect = actionButton.frame
         title = "Move or edit " + taskTitle
-      } else if let label, label.frame.contains(local) {
-        rect = label.frame
-        title = taskTitle
       }
       guard !title.isEmpty else {
         haruExitTooltip(id: tipID)
@@ -826,11 +778,17 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     // A quadrant can span hundreds of thousands of points. A filled
     // layer carries only geometry, never a document-sized bitmap.
     override var wantsUpdateLayer: Bool { true }
+    override func viewDidChangeEffectiveAppearance() {
+      super.viewDidChangeEffectiveAppearance()
+      needsDisplay = true
+    }
     override func updateLayer() {
       let active = owner?.hover == index && owner?.drag.activeTaskIDs.isEmpty == true
       layer?.cornerRadius = 12
-      layer?.backgroundColor = boardColor(HaruColors.surfaceSidebar).cgColor
-      layer?.borderColor = (active ? NSColor.controlAccentColor : NSColor.labelColor.withAlphaComponent(0.07)).cgColor
+      effectiveAppearance.performAsCurrentDrawingAppearance {
+        layer?.backgroundColor = boardColor(HaruColors.surfaceSidebar).cgColor
+        layer?.borderColor = (active ? NSColor.controlAccentColor : NSColor.labelColor.withAlphaComponent(0.07)).cgColor
+      }
       layer?.borderWidth = active ? 2 : 0.75
     }
     private var target: DropProposal { .containerHighlight(targetID: "matrix-\(index)") }

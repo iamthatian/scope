@@ -216,7 +216,33 @@ fn edit(store: &mut Store, g: &Grant, v: &Value, now: f64) -> Result<Value> {
 
     let group = row.get("kind").is_some();
     if let Some(fields) = v["fields"].as_object() {
+        let task = d == Domain::Tasks && !group;
+        let legacy_date = task
+            && !fields.contains_key("taskDate")
+            && ["date", "planned", "start"]
+                .iter()
+                .any(|key| fields.contains_key(*key));
+        if legacy_date {
+            haru_model::task_date::set(&mut row, None)?;
+        }
+        if task && fields.contains_key("taskDate") {
+            haru_model::task_date::set(
+                &mut row,
+                serde_json::from_value(v["fields"]["taskDate"].clone())?,
+            )?;
+        }
         for (k, x) in fields {
+            if task
+                && fields.contains_key("taskDate")
+                && matches!(k.as_str(), "taskDate" | "planned" | "date" | "start")
+            {
+                continue;
+            }
+            if task && matches!(k.as_str(), "duration" | "estimate") {
+                row["estimate"] = x.clone();
+                row.as_object_mut().unwrap().remove("duration");
+                continue;
+            }
             let key = k.as_str();
             if !haru_api::Fields::accepts(d, row["kind"].as_str(), key) {
                 return Err(format!("Unsupported field {k}").into());
@@ -231,6 +257,10 @@ fn edit(store: &mut Store, g: &Grant, v: &Value, now: f64) -> Result<Value> {
             if key == "collectionID" && d != Domain::Journal {
                 row[organization::primary(d)] = json!("")
             }
+        }
+        if legacy_date {
+            let date = haru_model::task_date::read(&row)?;
+            haru_model::task_date::set(&mut row, date)?;
         }
     }
     if !group {

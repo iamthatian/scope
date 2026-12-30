@@ -73,7 +73,7 @@ fn batch_replays_and_metadata_survives() {
     let single = json!({"action":"quickAdd","requestID":SECOND,"title":"buy","body":"","priority":3,"planned":123.0,"now":71.0});
     let row = &run(&mut db, &single).unwrap()["rows"][0];
     assert_eq!(row["priority"], 3);
-    assert_eq!(row["planned"], 123.0);
+    assert_eq!(row["taskDate"]["start"], 123.0);
 }
 
 #[test]
@@ -111,17 +111,22 @@ fn intelligent_capture_replays_without_recomputing_relative_dates() {
     let row = &first["rows"][0];
     assert_eq!(row["title"], "Review");
     assert_eq!(row["body"], "Body #literal");
-    assert_eq!(row["duration"], 30);
+    assert_eq!(row["taskDate"]["kind"], "timeRange");
+    assert_eq!(
+        row["taskDate"]["end"].as_i64().unwrap() - row["taskDate"]["start"].as_i64().unwrap(),
+        1800
+    );
+    assert!(row["estimate"].is_null());
     assert_eq!(row["priority"], 3);
     assert_eq!(row["recurrence"]["unit"], "week");
     assert_eq!(
-        row["planned"].as_f64().unwrap() - row["reminder"].as_f64().unwrap(),
+        row["taskDate"]["start"].as_f64().unwrap() - row["reminder"].as_f64().unwrap(),
         600.
     );
     command["now"] = json!(830000000.0);
     let second = run(&mut store, &command).unwrap();
     assert_eq!(second["changed"], false);
-    assert_eq!(second["rows"][0]["planned"], row["planned"]);
+    assert_eq!(second["rows"][0]["taskDate"], row["taskDate"]);
     for domain in [Domain::Notes, Domain::Journal] {
         assert!(run(&mut Store::open(":memory:", domain).unwrap(), &command).is_err());
     }
@@ -139,10 +144,10 @@ fn localized_recurrence_advances_in_the_existing_task_engine() {
             "now":820026000.0,"body":format!("Review {} 15:30 {}",cols[3],cols[2])});
         let mut task = run(&mut store, &request).unwrap()["rows"][0].clone();
         assert_eq!(task["title"], "Review", "{request} {task}");
-        let first = task["planned"].as_f64().unwrap();
+        let first = task["taskDate"]["start"].as_f64().unwrap();
         assert_eq!(first - task["reminder"].as_f64().unwrap(), 600.);
         haru_model::recurrence::toggle(&mut task, first, false).unwrap();
-        let next = task["planned"].as_f64().unwrap();
+        let next = task["taskDate"]["start"].as_f64().unwrap();
         assert_eq!(next - first, 7. * 86400., "{request}");
         assert_eq!(next - task["reminder"].as_f64().unwrap(), 600.);
     }
@@ -160,10 +165,13 @@ fn lunar_anniversary_stays_on_lunar_new_year() {
         let mut task = run(&mut store, &request).unwrap()["rows"][0].clone();
         assert_eq!(task["title"], "Review", "{task}");
         assert_eq!(task["recurrence"]["calendar"], "dangi", "{task}");
-        let first = task["planned"].as_f64().unwrap();
+        let first = task["taskDate"]["start"].as_f64().unwrap();
         assert_eq!(first, 823651200. + 23400.);
         haru_model::recurrence::toggle(&mut task, first, false).unwrap();
-        assert_eq!(task["planned"].as_f64(), Some(854236800. + 23400.));
+        assert_eq!(
+            task["taskDate"]["start"].as_f64(),
+            Some(854236800. + 23400.)
+        );
         assert_eq!(task["reminder"].as_f64(), Some(854236800. + 22800.));
     }
 }

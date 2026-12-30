@@ -32,39 +32,29 @@ struct GraphNavigator: View {
     NavigationStack {
       VStack {
         if !graph.order.isEmpty {
-          HaruSegmentedControl(
-            segments: Scope.allCases.filter { $0 != .critical || !graph.criticalPath.isEmpty }.map { .init($0, title: $0.rawValue) },
-            selection: $scope,
-            expand: true
-          )
-          .accessibilityElement(children: .contain)
-          .accessibilityLabel("Task sequence").padding(.horizontal)
+          let scopes = Scope.allCases.filter { $0 != .critical || !graph.criticalPath.isEmpty }
+          NativePanel([.segments("Task sequence", scopes.map(\.rawValue), scopes.firstIndex(of: scope) ?? 0) {
+            scope = scopes[$0]
+          }]).padding(.horizontal)
         }
         if scope == .order {
           Text("Prerequisites appear before the tasks they block.").font(.caption)
         }
         let nodes = matches
-        List(nodes, id: \.key) { node in
-          Button {
+        let order = Dictionary(graph.order.enumerated().map { ($0.element, $0.offset + 1) }, uniquingKeysWith: min)
+        let results = nodes.map { node in
+          let prefix = scope == .order ? order[node.key].map { "\($0)  " } ?? "" : ""
+          let status = node.state == "inProgress" ? "In progress" : node.state.capitalized
+          return PickerResults.Result(id: node.key, title: prefix + node.title, detail: status)
+        }
+        PickerResults(results: results, placeholder: "Title, status or ID", empty: "No matches",
+          query: $query, escape: { dismiss() }) { key in
+            guard let node = nodes.first(where: { $0.key == key }) else { return }
             select(node)
             dismiss()
-          } label: {
-            HStack {
-              if scope == .order, let i = graph.order.firstIndex(of: node.key) {
-                Text("\(i+1)").monospacedDigit().foregroundStyle(.secondary)
-              }
-              Text(node.title).lineLimit(2)
-              Spacer()
-              Text(node.state == "inProgress" ? "In progress" : node.state.capitalized)
-                .font(.caption).foregroundStyle(.secondary)
-            }.contentShape(Rectangle())
-          }.buttonStyle(.plain)
-          .haruTooltip(node.title)
-        }
-        .overlay { if nodes.isEmpty { ContentUnavailableView("No matches", systemImage: "magnifyingglass") } }
+          }.padding(.horizontal, 12)
       }
       .navigationTitle(title)
-      .searchable(text: $query, prompt: "Title, status or ID")
       .toolbar { HaruButton("Close") { dismiss() } }
     }
     #if os(macOS)
@@ -83,25 +73,28 @@ struct GraphMinimap: View {
     let scale = min(146 / max(1,graph.width), 96 / max(1,graph.height))
     let width = graph.width * scale, height = graph.height * scale
     let inset = CGPoint(x: (148-width)/2, y: (98-height)/2)
-    Canvas { ctx, _ in
-      ctx.translateBy(x: inset.x, y: inset.y)
+    NativeDrawing { context, _, _ in
+      let ctx = GraphPaint(context: context)
+      context.translateBy(x: inset.x, y: inset.y)
       for node in graph.nodes {
         let box = graph.box(node)
         let rect = CGRect(x: box.minX*scale, y: box.minY*scale,
                           width: max(1,box.width*scale), height: max(1,box.height*scale))
-        ctx.fill(Path(rect), with: .color(node.key == selection ? .accentColor : .secondary))
+        ctx.fill(Path(rect), node.key == selection ? .accentColor : .secondary)
       }
       let visible = viewport.intersection(CGRect(x:0,y:0,width:graph.width,height:graph.height))
       if !visible.isNull {
         ctx.stroke(Path(CGRect(x:visible.minX*scale,y:visible.minY*scale,
                                width:max(2,visible.width*scale),height:max(2,visible.height*scale))),
-                   with: .color(.accentColor), lineWidth: 2)
+                   .accentColor, width: 2)
       }
     }
     .frame(width:148,height:98).contentShape(Rectangle())
-    .gesture(DragGesture(minimumDistance:0).onChanged {
-      scroll(CGPoint(x: ($0.location.x-inset.x)/scale, y: ($0.location.y-inset.y)/scale))
-    })
+    .overlay {
+      GraphMapInput { point in
+        scroll(CGPoint(x: (point.x - inset.x) / scale, y: (point.y - inset.y) / scale))
+      }
+    }
     .padding(6).background(.regularMaterial, in: .rect(cornerRadius: 10))
     .accessibilityLabel("Graph overview")
   }

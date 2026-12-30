@@ -1,13 +1,6 @@
 #if TASKS && os(iOS)
   import SwiftUI
 
-  // A lazy stack can query each element twice, once for structure and once
-  // for layout. Keep that probe independent of the full card builder.
-  private struct BoardItem<Content: View>: View {
-    @ViewBuilder let content: () -> Content
-    var body: some View { content() }
-  }
-
   // The last child is the scroll viewport. The horizontal stack supplies
   // both dimensions, so scrolling content never determines column size.
   private struct BoardColumnLayout: Layout {
@@ -239,6 +232,20 @@
         default: return ""
         }
       }
+      var items = [PhoneBoardRows.Item]()
+      var positions = [UUID: (String, Int)]()
+      let groupedCards = lane == "None" ? ["": list] : groups
+      for key in groupedCards.keys.sorted() {
+        if !key.isEmpty { items.append(.lane(key)) }
+        for (index, slot) in (groupedCards[key] ?? []).enumerated() {
+          positions[slot.id] = (key, index)
+          if destination?.beforeID == slot.id { items.append(.gap) }
+          items.append(.task(slot.id))
+          if destination?.beforeID == nil && destination?.afterID == slot.id { items.append(.gap) }
+        }
+      }
+      if let destination, destination.anchorID == nil { items.append(.gap) }
+      if items.isEmpty && targetedColumnID == c.id { items.append(.empty) }
       return BoardColumnLayout {
         HStack {
           if let s = c.stage { Image(systemName: s.symbol).foregroundStyle(s.tint) }
@@ -280,49 +287,22 @@
         if list.isEmpty && targetedColumnID != c.id {
           Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-          ScrollView {
-            LazyVStack(alignment: .leading, spacing: 9) {
-              if lane == "None" {
-                ForEach(list) { r in
-                  if let destination, destination.beforeID == r.id {
-                    BoardItem { boardPlaceholder() }
-                  }
-                  BoardItem {
-                    card(r.task, within: list, column: c, properties: properties,
-                      isSource: active.contains(r.id))
-                  }
-                  if let destination, destination.beforeID == nil, destination.afterID == r.id {
-                    BoardItem { boardPlaceholder() }
-                  }
-                }
-              } else {
-                ForEach(groups.keys.sorted(), id: \.self) { group in
-                  if !group.isEmpty { Text(group).font(.caption.bold()).foregroundStyle(.secondary) }
-                  let cards = groups[group] ?? []
-                  ForEach(cards) { r in
-                    if let destination, destination.beforeID == r.id {
-                      BoardItem { boardPlaceholder() }
-                    }
-                    BoardItem {
-                      card(r.task, within: cards, column: c, properties: properties,
-                        isSource: active.contains(r.id))
-                    }
-                    if let destination, destination.beforeID == nil, destination.afterID == r.id {
-                      BoardItem { boardPlaceholder() }
-                    }
-                  }
-                }
-              }
-              if let destination, destination.beforeID == nil, destination.afterID == nil {
-                BoardItem { boardPlaceholder() }
-              } else if list.isEmpty && targetedColumnID == c.id {
-                RoundedRectangle(cornerRadius: 10).strokeBorder(
-                  HaruColors.secondaryTone(opacity: 0.2), style: StrokeStyle(lineWidth: 1, dash: [4, 4])
-                ).frame(height: 56).accessibilityLabel("Empty column")
-              }
+          PhoneBoardRows(items: items) { item in
+            switch item {
+            case .task(let id):
+              guard let (lane, index) = positions[id], let cards = groupedCards[lane] else { return AnyView(EmptyView()) }
+              return AnyView(card(cards[index].task, within: cards, column: c,
+                properties: properties, isSource: active.contains(id)))
+            case .lane(let name):
+              return AnyView(Text(name).font(.caption.bold()).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading))
+            case .gap: return AnyView(boardPlaceholder())
+            case .empty:
+              return AnyView(RoundedRectangle(cornerRadius: 10).strokeBorder(
+                HaruColors.secondaryTone(opacity: 0.2), style: StrokeStyle(lineWidth: 1, dash: [4, 4])
+              ).frame(height: 56).accessibilityLabel("Empty column"))
             }
-            .animation(reduceMotion ? nil : DragDropTuning.displacementSpring, value: dropDestination)
-          }.scrollIndicators(.hidden)
+          }
         }
       }
         .clipped()

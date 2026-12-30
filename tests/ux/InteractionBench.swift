@@ -32,10 +32,10 @@ import SwiftUI
         for i in offset..<min(offset + 2000, UXWorkload.count) {
           var row = Todo(title: "Task \(i) · Review the next release with the design team",
                          body: String(repeating: "하루 👩🏽‍💻 café مرحبا world\n", count: 16))
-          row.date = today.addingTimeInterval(i % 2 == 0 ? -3600 : 172800)
-          row.planned = row.date?.addingTimeInterval(-86400)
+          let due = today.addingTimeInterval(i % 2 == 0 ? -3600 : 172800)
+          row.taskDate = TaskDate(due.addingTimeInterval(-86400), end: due, timed: true)
           row.priority = i % 4
-          row.duration = 15 * (1 + i % 8)
+          row.estimate = 15 * (1 + i % 8)
           row.effort = 1 + i % 3
           row.section = "Section \(i % 8)"
           row.collectionID = project.id
@@ -165,8 +165,8 @@ import SwiftUI
       let days = (0..<31).map { calendar.date(byAdding: .day, value: $0, to: first)! }
       var tasks = rows
       for i in tasks.indices {
-        tasks[i].planned = days[i % days.count]
-        tasks[i].date = days[(i * 2) % days.count].addingTimeInterval(3600)
+        let a = days[i % days.count], b = days[(i * 2) % days.count]
+        tasks[i].taskDate = TaskDate(min(a,b), end: max(a,b), calendar: calendar)
         if i % 7 == 0 { tasks[i].completed = first }
         if i % 11 == 0 { tasks[i].trashed = true }
         if i % 13 == 0 { tasks[i].canceled = first }
@@ -181,9 +181,7 @@ import SwiftUI
         days.map { day in
           tasks.filter { task in
             guard !task.trashed, task.completed == nil, task.canceled == nil else { return false }
-            return [task.planned, task.date].compactMap { $0 }.contains {
-              calendar.isDate($0, inSameDayAs: day)
-            }
+            return task.taskDate?.intersects(calendar.dateInterval(of: .day, for: day)!) == true
           }.map(\.id)
         }
       }
@@ -254,14 +252,46 @@ import SwiftUI
       }
       let memory = footprint(), start = clock(), g = gpu()
       var peak = memory
+      let stages = ScaleBench.env["HARU_AUDIT"] == "1" && ["open", "selection", "resize"].contains(name)
+      let inspectEditor = name == "open" && ScaleBench.env["HARU_EDITOR_OPEN"] == "1"
+      var actionTimes = [Double](), layoutTimes = [Double](), displayTimes = [Double]()
       let times = (0..<n).map { i in
         autoreleasepool {
+          if inspectEditor { HaruEditorStats.shared.reset() }
           let t = CACurrentMediaTime()
           action(i)
+          let mutated = stages ? CACurrentMediaTime() : t
           window.contentView?.layoutSubtreeIfNeeded()
+          let laidOut = stages ? CACurrentMediaTime() : t
           window.displayIfNeeded()
           CATransaction.flush()
-          let ms = (CACurrentMediaTime() - t) * 1000
+          let flushed = CACurrentMediaTime()
+          let ms = (flushed - t) * 1000
+          if inspectEditor {
+            // Read existing geometry after the clock stops. Asking TextKit for
+            // fragments here could force layout that the first frame skipped.
+            let stats = HaruEditorStats.shared.snapshot()
+            @MainActor func inspect(_ view: NSView) {
+              if let editor = view as? ListTextView, !editor.visibleRect.isEmpty {
+                let width = editor.textContainer?.size.width ?? 0
+                let fit = Double(stats.durationsNanoseconds["WritingView.sizeThatFits"] ?? 0) / 1e6
+                let draw = Double(stats.durationsNanoseconds["draw"] ?? 0) / 1e6
+                print(String(format: "editorOpen index=%d width=%.2f visibleHeight=%.2f fitMs=%.3f drawMs=%.3f",
+                  i, width, editor.visibleRect.height, fit, draw),
+                  "misses", stats.counters["sizeThatFits.cacheMisses"] ?? 0,
+                  "hits", stats.counters["sizeThatFits.cacheHits"] ?? 0,
+                  "viewportMeasurements", stats.counters["viewport.measurements"] ?? 0)
+                return
+              }
+              for child in view.subviews { inspect(child) }
+            }
+            if let root = window.contentView { inspect(root) }
+          }
+          if stages {
+            actionTimes.append((mutated - t) * 1000)
+            layoutTimes.append((laidOut - mutated) * 1000)
+            displayTimes.append((flushed - laidOut) * 1000)
+          }
           #if TASKS
             // Check before yielding to the run loop so deferred mounting
             // cannot make the first Board look artificially fast.
@@ -290,6 +320,15 @@ import SwiftUI
         TaskEvents.memory(name)
       #endif
       let end = gpu()
+      if ScaleBench.env["HARU_AUDIT"] == "1" {
+        print("budget", name, n, times.filter { $0 > 5 }.count, times.filter { $0 > 1000.0 / 120 }.count, times.filter { $0 > 1000.0 / 60 }.count)
+      }
+      if stages {
+        // Independent percentiles, including synchronous work triggered by each call.
+        func tail(_ samples: [Double]) -> Double { samples.sorted()[Int(ceil(0.95 * Double(n))) - 1] }
+        print(String(format: "stages %@ p95 ms action=%.2f layout=%.2f displayFlush=%.2f",
+                     name, tail(actionTimes), tail(layoutTimes), tail(displayTimes)))
+      }
       let median = (times[(n - 1) / 2] + times[n / 2]) / 2
       let p95 = times[Int(ceil(0.95 * Double(n))) - 1]
       print(String(format: "%@ n=%d ms median=%.2f p95=%.2f max=%.2f cpu/op=%.2f MiB peak=%.1f delta=%+.1f gpu=%@",
@@ -322,7 +361,7 @@ import SwiftUI
       if dense > 0 {
         let completed = completedEvery > 0 ? (UXWorkload.count - 1) / completedEvery + 1 : 0
         precondition(w.items.filter { $0.completed != nil }.count == completed)
-        precondition(w.visible.count == UXWorkload.count - completed && w.items.allSatisfy { $0.duration != nil && $0.date != nil })
+        precondition(w.visible.count == UXWorkload.count - completed && w.items.allSatisfy { $0.estimate != nil && $0.date != nil })
         let sequence: [TaskLayout] = [.board, .matrix, .list, .matrix, .board, .list]
         func verifySurface(_ layout: TaskLayout) {
           let desktop = window.contentView as! TaskWindowContent
@@ -731,6 +770,125 @@ import SwiftUI
         return
       }
     #endif
+    #if !HARU_EVENT_MODULE
+    if ScaleBench.env["HARU_AUDIT_COMPONENTS"] == "1" {
+      #if TASKS
+      typealias Face = AppKitTaskCell
+      #else
+      typealias Face = LibraryCell
+      #endif
+      func visibleFace(_ view: NSView) -> Face? {
+        if let face = view as? Face, !face.visibleRect.isEmpty {
+          #if TASKS
+          return face
+          #else
+          // Month separators share the Journal cell class but do not own records.
+          if let child = face.accessibilityChildren()?.last as? NSAccessibilityElement,
+            child.accessibilityRole() == .button { return face }
+          #endif
+        }
+        for child in view.subviews {
+          if let face = visibleFace(child) { return face }
+        }
+        return nil
+      }
+      guard let face = visibleFace(window.contentView!) else { fatalError("Missing list cell") }
+      measure("pickup", 40) { _ in
+        #if TASKS
+        precondition(face.benchmarkPreview() != nil)
+        #else
+        precondition(face.makeReferenceItem() != nil)
+        #endif
+      }
+      if let scroll = face.enclosingScrollView {
+        for rate: Float in [60,120] { ListDisplayAudit().run(scroll, window, hz: rate) }
+      }
+      let editor = ListTextView(usingTextLayoutManager: true)
+      editor.frame = NSRect(x: 0, y: 0, width: 620, height: 500)
+      editor.baseFont = NSFont.systemFont(ofSize: 16)
+      editor.isRichText = true
+      editor.loadRich(w.visible[0].body, runs: [], embeds: [])
+      let original = editor.string.utf16.count
+      measure("insert", 40) { i in
+        editor.insertText("가", replacementRange: NSRange(location: original + i, length: 0))
+        if let layout = editor.textLayoutManager { layout.ensureLayout(for: layout.documentRange) }
+      }
+      precondition(editor.string.utf16.count == original + 40)
+      let pixels = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2048, pixelsHigh: 1536,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+      NSGraphicsContext.saveGraphicsState()
+      NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: pixels)
+      NSColor.blue.setFill()
+      NSRect(origin: .zero, size: pixels.size).fill()
+      NSGraphicsContext.restoreGraphicsState()
+      let jpeg = pixels.representation(using: .jpeg, properties: [.compressionFactor: 0.9])!
+      measure("thumbnail", 40) { _ in precondition(ImagePreview.thumbnail(jpeg) != nil) }
+      window.orderOut(nil)
+      window.contentView = nil
+      window.close()
+      return
+    }
+    #endif
+    if ScaleBench.env["HARU_EDITOR_RESIZE"] == "1" {
+      guard let record = w.visible.first else { preconditionFailure("Missing resize fixture") }
+      #if JOURNAL
+        w.selectEntry(record)
+      #else
+        w.selected = record.id
+      #endif
+      window.contentView?.layoutSubtreeIfNeeded()
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+      @MainActor func visibleEditor(_ view: NSView) -> ListTextView? {
+        if let editor = view as? ListTextView, !editor.visibleRect.isEmpty { return editor }
+        for child in view.subviews {
+          if let editor = visibleEditor(child) { return editor }
+        }
+        return nil
+      }
+      guard let editor = visibleEditor(window.contentView!) else { preconditionFailure("No visible editor") }
+      let size = window.contentLayoutRect.size
+      let original = editor.string
+      precondition(!original.isEmpty)
+      editor.setSelectedRange((original as NSString).rangeOfComposedCharacterSequence(at: original.utf16.count / 2))
+      let selection = editor.selectedRange()
+      let width = editor.bounds.width
+      let origin = editor.visibleRect.minY
+      var peakShift: CGFloat = 0
+      var widthDelta: CGFloat = 0
+      measure("resize", 24) { i in
+        peakShift = max(peakShift, abs(editor.visibleRect.minY - origin))
+        widthDelta = max(widthDelta, abs(editor.bounds.width - width))
+        // Shrink through the reading column cap so Journal also reflows.
+        window.setContentSize(CGSize(width: size.width - CGFloat(min(i + 1, 23 - i)) * 20, height: size.height))
+      }
+      precondition(w.selected == record.id && editor === visibleEditor(window.contentView!))
+      precondition(editor.string.utf16.elementsEqual(original.utf16) && editor.selectedRange() == selection)
+      let drift = abs(editor.visibleRect.minY - origin)
+      print("editorResize width", width, "widthDelta", widthDelta, "peakShift", max(peakShift, drift),
+        "finalShift", drift, "length", original.utf16.count)
+      precondition(widthDelta > 0 && abs(editor.bounds.width - width) < 1 && drift <= 1)
+      window.orderOut(nil)
+      window.contentView = nil
+      window.close()
+      return
+    }
+    if ScaleBench.env["HARU_OPEN_ONLY"] == "1" {
+      let records = w.visible
+      precondition(records.count >= 60)
+      measure("open", 60) { i in
+        #if JOURNAL
+          w.selectEntry(records[i])
+        #else
+          w.selected = records[i].id
+        #endif
+        precondition(w.selected == records[i].id)
+      }
+      window.orderOut(nil)
+      window.contentView = nil
+      window.close()
+      return
+    }
     if ScaleBench.env["HARU_SCROLL_ONLY"] == "1" {
       // Cold traversal followed by the same path with previously visited rows.
       scroll(128)
@@ -740,7 +898,13 @@ import SwiftUI
       window.close()
       return
     }
-    scroll()
+    if ScaleBench.env["HARU_AUDIT"] == "1" {
+      let size = window.contentLayoutRect.size
+      scroll(100)
+      measure("resize", 24) { i in
+        window.setContentSize(CGSize(width: size.width + CGFloat(min(i + 1, 23 - i)) * 10, height: size.height))
+      }
+    } else { scroll() }
     measure("visible x10", 5) { _ in
       for _ in 0..<10 { precondition(w.visible.count == UXWorkload.count) }
     }
@@ -817,3 +981,41 @@ import SwiftUI
     window.close()
   }
 }
+
+#if !HARU_EVENT_MODULE
+@MainActor private final class ListDisplayAudit: NSObject {
+  var scroll: NSScrollView!
+  var previous: Double?
+  var gaps = [Double]()
+  var costs = [Double]()
+  var late = 0
+  @objc func tick(_ link: CADisplayLink) {
+    if let previous { gaps.append(1000 * (link.timestamp - previous)) }
+    previous = link.timestamp
+    let step = costs.count % 100
+    let start = CACurrentMediaTime()
+    scroll.contentView.scroll(to: CGPoint(x: 0, y: CGFloat(min(step+1,99-step))*48))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    scroll.window?.contentView?.layoutSubtreeIfNeeded()
+    scroll.window?.displayIfNeeded()
+    CATransaction.flush()
+    let end = CACurrentMediaTime()
+    costs.append(1000*(end-start))
+    if end > link.targetTimestamp { late += 1 }
+    if costs.count == 300 { link.invalidate() }
+  }
+  func run(_ view: NSScrollView, _ window: NSWindow, hz: Float) {
+    guard Float(window.screen?.maximumFramesPerSecond ?? 60) >= hz else { return }
+    scroll = view
+    let link = window.displayLink(target: self, selector: #selector(tick))
+    link.preferredFrameRateRange = CAFrameRateRange(minimum: hz, maximum: hz, preferred: hz)
+    link.add(to: .main, forMode: .common)
+    let deadline = Date(timeIntervalSinceNow: 12)
+    while costs.count < 300 && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+    link.invalidate()
+    guard costs.count == 300 else { print("incomplete display", hz, costs.count); return }
+    let median = gaps.sorted()[149]
+    print("display", hz, "observed", 1000/median, "late", late, "gaps", gaps.filter { $0 > median*1.5 }.count, "p95", costs.sorted()[284])
+  }
+}
+#endif

@@ -203,7 +203,7 @@ private struct TagEditor<Record: Entity>: View {
     return SettingsRow(title: LocalizedStringKey(label)) {
       HaruSelect(
         label: label, selection: merge ? draft.mergedInto : draft.parentID,
-        options: options, variant: .subtle, scale: .compact, searchable: options.count > 6,
+        options: options, variant: .form, scale: .regular, searchable: options.count > 6,
         popoverID: "tag-destination-\(draft.id)"
       ) { id in
         if merge { draft.mergedInto = id } else { draft.parentID = id }

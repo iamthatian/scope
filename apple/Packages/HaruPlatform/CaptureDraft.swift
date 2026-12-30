@@ -44,7 +44,7 @@ struct CaptureDraft: Codable, Equatable, Identifiable {
       parseZone: analyze ? TimeZone.current.identifier : nil, batch: batch, prepend: prepend,
       title: title, url: url, id: append?.uuidString, revision: revision.map(Int64.init),
       media: files.isEmpty ? nil : files.mapValues { $0.base64EncodedString() },
-      priority: nil, planned: nil, tagIds: nil, collectionId: nil), now: Date())
+      priority: nil, planned: nil, taskDate: nil, estimate: nil, tagIds: nil, collectionId: nil), now: Date())
     guard let row = try Storage.perform(request, as: T.self).rows?.first else {
       throw CocoaError(.fileWriteUnknown)
     }

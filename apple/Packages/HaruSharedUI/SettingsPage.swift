@@ -6,7 +6,7 @@ struct SettingsPage<Content: View>: View {
 
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 26) {
+      VStack(alignment: .leading, spacing: HaruMetrics.Settings.pageSectionSpacing) {
         #if os(macOS)
           Text(title)
             .font(.system(size: 23, weight: .semibold))
@@ -36,7 +36,7 @@ struct SettingsSection<Content: View>: View {
   @ViewBuilder var content: () -> Content
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
+    VStack(alignment: .leading, spacing: HaruMetrics.Settings.sectionContentSpacing) {
       Text(title).font(HaruTypography.controlMedium.weight(.semibold)).accessibilityAddTraits(
         .isHeader)
       HaruDivider()
@@ -51,7 +51,7 @@ struct SettingsRow<Control: View>: View {
 
   var body: some View {
     ViewThatFits(in: .horizontal) {
-      HStack(spacing: 12) {
+      HStack(spacing: HaruMetrics.Settings.controlGap) {
         Text(title).fixedSize()
         Spacer(minLength: 0)
         control().fixedSize()
@@ -61,7 +61,7 @@ struct SettingsRow<Control: View>: View {
         control()
       }.padding(.vertical, 6)
     }
-    .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+    .frame(maxWidth: .infinity, minHeight: HaruMetrics.Settings.rowHeight, alignment: .leading)
   }
 }
 

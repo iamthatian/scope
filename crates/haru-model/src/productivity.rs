@@ -46,7 +46,9 @@ pub fn record(row: &mut Value, start: f64, now: f64) -> Result<()> {
     Ok(())
 }
 pub fn quadrant(row: &Value, end: f64) -> usize {
-    let urgent = row["date"].as_f64().is_some_and(|d| d < end);
+    let urgent = crate::task_date::get(row)
+        .map(|d| d.due())
+        .is_some_and(|d| d < end);
     let important = row["priority"].as_i64().unwrap_or(0) >= 2 || row["pinned"] == true;
     match (important, urgent) {
         (true, true) => 0,

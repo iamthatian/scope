@@ -12,17 +12,25 @@ struct HabitWeekControls: View {
   }
 
   var body: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 10) { rangeLabel.fixedSize(); arrows }
+      VStack(alignment: .leading, spacing: 4) { rangeLabel.fixedSize(horizontal: false, vertical: true); arrows }
+    }.font(.callout)
+  }
+
+  @ViewBuilder private var rangeLabel: some View {
+    if let first = dates.first, let last = dates.last {
+      let start = Calendar.current.date(byAdding: .weekOfYear, value: 1 - weeks, to: first) ?? first
+      Text((start..<last).formatted(.interval.month(.abbreviated).day()))
+    }
+  }
+
+  private var arrows: some View {
     HStack(spacing: 10) {
-      if let first = dates.first, let last = dates.last {
-        let start = Calendar.current.date(byAdding: .weekOfYear, value: 1 - weeks, to: first) ?? first
-        Text((start..<last).formatted(.interval.month(.abbreviated).day())).lineLimit(1)
-      }
-      Button { move(-count * weeks) } label: { Image(systemName: "chevron.left") }
-        .accessibilityLabel("Previous dates")
-      Button("Today") { anchor = Date() }
-      Button { move(count * weeks) } label: { Image(systemName: "chevron.right") }
-        .accessibilityLabel("Next dates")
-    }.font(.callout).buttonStyle(.plain).labelStyle(.titleOnly)
+      NativeChoice(label: "Previous dates", title: "", symbol: "chevron.left", action: { move(-count * weeks) })
+      NativeChoice(label: "Today", title: "Today", action: { anchor = Date() })
+      NativeChoice(label: "Next dates", title: "", symbol: "chevron.right", action: { move(count * weeks) })
+    }.fixedSize()
   }
 
   private func move(_ n: Int) {
@@ -71,36 +79,56 @@ struct HabitCell: View {
   }
 }
 
+struct HabitTargetField: View {
+  @Binding var value: Int
+  @SwiftUI.State private var draft: String?
+
+  var body: some View {
+    let text = Binding<String>(get: { draft ?? value.formatted(.number.grouping(.never)) }, set: { input in
+      draft = input
+      if let number = try? Int(input, format: .number.grouping(.never), lenient: false) {
+        value = min(99999, max(1, number))
+      }
+    })
+    PopoverField(text: text, placeholder: "Target", autoFocus: false, numeric: true, endOnSubmit: true,
+      focusChanged: { if !$0 { draft = nil } }, submit: {})
+  }
+}
+
 struct HabitAmountEditor: View {
   @ObservedObject var w: TaskList
   let progress: HabitProgress
   @Binding var editing: Bool
-  @SwiftUI.State private var amount: Int
+  @SwiftUI.State private var draft: String
+  private var amount: Int? {
+    guard let value = try? Int(draft, format: .number.grouping(.never), lenient: false),
+      (0...99999).contains(value) else { return nil }
+    return value
+  }
 
   init(w: TaskList, progress: HabitProgress, editing: Binding<Bool>) {
     self.w = w
     self.progress = progress
     _editing = editing
-    _amount = SwiftUI.State(initialValue: progress.amount)
+    _draft = SwiftUI.State(initialValue: progress.amount.formatted(.number.grouping(.never)))
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       Text(progress.record.name).font(.headline)
       Text(progress.date, format: .dateTime.weekday().month().day())
-      TextField("Amount", value: $amount, format: .number.grouping(.never))
-        .textFieldStyle(.roundedBorder).onSubmit { save() }
+      PopoverField(text: $draft, placeholder: "Amount", autoFocus: false, numeric: true, submit: save)
       Text(progress.goal.label).foregroundStyle(.secondary)
       HStack {
-        Button("Clear") { amount = 0; save() }
+        NativeChoice(label: "Clear", title: "Clear", action: { draft = 0.formatted(.number.grouping(.never)); save() })
         Spacer()
-        Button("Save") { save() }.disabled(!(0...99999).contains(amount))
+        NativeChoice(label: "Save", title: "Save", action: save).disabled(amount == nil)
       }
     }.padding().frame(width: 230).presentationCompactAdaptation(.popover)
   }
 
   private func save() {
-    if w.checkIn(progress, amount: amount) { editing = false }
+    if let amount, w.checkIn(progress, amount: amount) { editing = false }
   }
 }
 

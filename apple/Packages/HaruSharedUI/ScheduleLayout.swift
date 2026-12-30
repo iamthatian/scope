@@ -50,7 +50,6 @@ struct ScheduleAxis: Equatable {
 }
 
 struct ScheduleDrag {
-  static let threshold: CGFloat = 4
   let source: ScheduleLayout.Block?
   let edge: ScheduleEdit.Edge
   let rows: [Todo]
@@ -88,19 +87,11 @@ struct ScheduleMark: Identifiable, Equatable {
   var tint: Color = .secondary
 
   var warning: Bool {
-    guard let due = task?.date, task?.completed == nil else { return false }
-    return Calendar.current.compare(last, to: due, toGranularity: .day) == .orderedDescending
+    task?.completed == nil && task?.taskDate?.overdue() == true
   }
   var tooltip: HaruTooltipContent {
     var details: [HaruTooltipDetail] = []
-    if let planned = task?.planned {
-      let schedule: String
-      if let minutes = task?.duration, minutes > 0 {
-        let end = planned.addingTimeInterval(Double(minutes) * 60)
-        schedule = (planned..<end).formatted(.interval.year().month().day().hour().minute())
-      } else {
-        schedule = planned.formatted(date: .abbreviated, time: .shortened)
-      }
+    if let schedule = task?.taskDate?.label {
       details.append(
         HaruTooltipDetail(label: String(localized: "Scheduled"), value: schedule, systemImage: "calendar")
       )
@@ -113,20 +104,11 @@ struct ScheduleMark: Identifiable, Equatable {
         )
       )
     }
-    if let due = task?.date {
-      details.append(
-        HaruTooltipDetail(
-          label: String(localized: "Deadline"),
-          value: due.formatted(date: .abbreviated, time: .omitted),
-          systemImage: "flag"
-        )
-      )
-    }
     if warning {
       details.append(
         HaruTooltipDetail(
           label: String(localized: "Warning"),
-          value: String(localized: "Scheduled after deadline"),
+          value: String(localized: "Overdue"),
           systemImage: "exclamationmark.triangle.fill",
           isWarning: true
         )

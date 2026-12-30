@@ -29,8 +29,7 @@
     case parentOf = "Parent of"
     case priority = "Priority"
     case status = "Status"
-    case schedule = "Plan for"
-    case deadline = "Due date"
+    case schedule = "Due date"
     case reminder = "Remind me"
     case move = "Move to project"
     case tag = "Labels"
@@ -50,7 +49,6 @@
       case .commands: "⌘ K"
       case .priority: "P"
       case .schedule: "D"
-      case .deadline: "⇧ D"
       case .reminder: "⇧ H"
       case .move: "⇧ P"
       case .status: "S"
@@ -228,7 +226,7 @@
         ? [.shortcuts]
         : rows.count > 1
           ? [
-            .priority, .status, .schedule, .deadline, .reminder, .move, .tag, .parent, .require,
+            .priority, .status, .schedule, .reminder, .move, .tag, .parent, .require,
             .release, .shortcuts,
           ]
           : TaskTool.allCases.filter { $0 != .commands }
@@ -253,10 +251,7 @@
       tool = next
       typing = search
       date =
-        (next == .deadline
-          ? one?.date
-          : next == .reminder ? (one?.reminder ?? Date().addingTimeInterval(3600)) : one?.planned)
-        ?? Date()
+        (one?.reminder ?? Date().addingTimeInterval(3600))
     }
     var listCount: Int {
       switch tool {
@@ -394,11 +389,7 @@
             typing = search
             if tool == .rename { query = one?.title ?? "" }
             date =
-              (tool == .deadline
-                ? one?.date
-                : tool == .reminder
-                  ? (one?.reminder ?? Date().addingTimeInterval(3600)) : one?.planned)
-              ?? Date()
+              (one?.reminder ?? Date().addingTimeInterval(3600))
           }
           .confirmationDialog(
             "Merge into \(original?.name ?? "original")?",
@@ -417,7 +408,7 @@
       #if os(macOS)
         .frame(
           width: 450,
-          height: (tool.isCreationPrompt || tool == .rename) ? 150 : 400)
+          height: (tool.isCreationPrompt || tool == .rename) ? 150 : (tool == .schedule ? 650 : 400))
       #else
         .presentationDetents(
           (tool.isCreationPrompt || tool == .rename) ? [.height(180)] : [.medium, .large])
@@ -436,7 +427,7 @@
               Text(item.hint).foregroundStyle(.secondary)
             }.contentShape(Rectangle())
           }
-          .haruTooltip(item.name).id(i).listRowBackground(mark(cursor == i))
+          .id(i).listRowBackground(mark(cursor == i))
         }
       case .shortcuts:
         LabeledContent("Move / extend selection", value: "↑ ↓  /  ⇧ ↑ ↓")
@@ -447,23 +438,10 @@
         ForEach(TaskTool.allCases.filter { !$0.key.isEmpty }, id: \.self) { option in
           LabeledContent(option.rawValue, value: option.key)
         }
-      case .schedule, .deadline:
-        HaruDatePickerContent(
-          selectedDate: date,
-          configuration: HaruDatePickerConfiguration(
-            allowsClearing: true,
-            allowsTime: false,
-            allowsNaturalLanguage: true,
-            presets: HaruDatePreset.standardTaskPresets,
-            dismissOnSelect: true
-          ),
-          onClear: { change(tool == .deadline ? "deadline" : "schedule") },
-          onDismiss: { dismiss() },
-          onSelect: { picked in
-            date = picked
-            change(tool == .deadline ? "deadline" : "schedule", .date(picked))
-          }
-        )
+      case .schedule:
+        TaskDateEditor(rows.count == 1 ? one?.taskDate : nil) { date in
+          change("schedule", date.map(TaskValue.taskDate))
+        }
       case .reminder:
         HaruDatePickerContent(
           selectedDate: date,
@@ -491,7 +469,7 @@
           } label: {
             Label(s.name, systemImage: s.symbol).foregroundStyle(s.tint)
           }
-          .haruTooltip(s.name).id(i).listRowBackground(mark(cursor == i))
+          .id(i).listRowBackground(mark(cursor == i))
         }
       case .preview:
         if let one {
@@ -540,7 +518,7 @@
               }
             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
           }
-          .haruTooltip(task.name).id(i).listRowBackground(mark(cursor == i))
+          .id(i).listRowBackground(mark(cursor == i))
         }
       }
     }
@@ -549,7 +527,7 @@
   extension TaskList {
     func activityFieldLabel(_ key: String) -> String {
       switch key {
-      case "date": return "Due date"
+      case "date", "taskDate": return "Due date"
       case "planned": return "Planned"
       case "collectionID": return "Project"
       case "tagIDs": return "Labels"
@@ -579,6 +557,9 @@
         case "3": return "High"
         default: return raw
         }
+      }
+      if key == "taskDate", let date = try? JSONDecoder().decode(TaskDate.self, from: Data(raw.utf8)) {
+        return date.label
       }
       if ["date", "planned", "completed", "canceled"].contains(key), let n = Double(raw) {
         return Date(timeIntervalSinceReferenceDate: n).formatted(date: .abbreviated, time: .omitted)
@@ -640,7 +621,7 @@
     #endif
     @StateObject private var presenter = AttachmentPresenter<Todo>()
     @PlanningState private var expandedGroups = Set<String>()
-    @FocusState private var composerFocused: Bool
+    @PlanningState private var composerFocused = false
 
     private enum RawEntry {
       case created(Date)
@@ -794,17 +775,10 @@
             .foregroundStyle(.secondary)
           Spacer()
           if !row.trashed && (row.reminder != nil || row.placeAlert != nil || row.snoozedUntil != nil || !row.isSubscribed) {
-            Button {
-              w.toggleSubscribed([row])
-            } label: {
-              Label(
-                row.isSubscribed ? "Subscribed" : "Subscribe",
-                systemImage: row.isSubscribed ? "bell.fill" : "bell.slash"
-              )
-              .font(.caption.weight(.medium))
-              .foregroundStyle(row.isSubscribed ? Kind.tasks.tint : .secondary)
-            }
-            .buttonStyle(.plain)
+            NativeChoice(label: row.isSubscribed ? "Unsubscribe from task reminders" : "Subscribe to task reminders",
+              title: row.isSubscribed ? "Subscribed" : "Subscribe",
+              symbol: row.isSubscribed ? "bell.fill" : "bell.slash",
+              tint: row.isSubscribed ? Kind.tasks.tint : .secondary, action: { w.toggleSubscribed([row]) })
             .haruTooltip(
               row.isSubscribed ? String(localized: "Unsubscribe from task reminders") : String(localized: "Subscribe to task reminders"),
               shortcut: .init(parsing: "⇧S")
@@ -834,38 +808,19 @@
                 let isExpanded = expandedGroups.contains(groupID)
                 let latest = changes.last?.at ?? Date()
                 VStack(alignment: .leading, spacing: 6) {
-                  Button {
-                    withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) {
-                      if isExpanded {
-                        expandedGroups.remove(groupID)
-                      } else {
-                        expandedGroups.insert(groupID)
-                      }
-                    }
-                  } label: {
-                    HStack(spacing: 6) {
-                      Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 10)
-                      Text(
-                        changes.count == 1
-                          ? (changes[0].summary)
-                          : "\(changes.count) changes"
-                      )
-                      .font(.caption)
-                      .foregroundStyle(.secondary)
-                      Text("·")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                      Text(latest, format: .relative(presentation: .named))
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .haruTooltip(latest.formatted(date: .abbreviated, time: .shortened))
-                    }
-                    .contentShape(Rectangle())
+                  let summary = changes.count == 1 ? changes[0].summary : "\(changes.count) changes"
+                  HStack(spacing: 6) {
+                    NativeChoice(label: summary, title: summary,
+                      symbol: isExpanded ? "chevron.down" : "chevron.right", expand: true, wraps: true, action: {
+                        withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) {
+                          if isExpanded { expandedGroups.remove(groupID) }
+                          else { expandedGroups.insert(groupID) }
+                        }
+                      })
+                    Text(latest, format: .relative(presentation: .named))
+                      .font(.caption).foregroundStyle(.tertiary)
+                      .haruTooltip(latest.formatted(date: .abbreviated, time: .shortened))
                   }
-                  .buttonStyle(.plain)
                   .haruTooltip(isExpanded ? "Collapse changes" : "Expand changes")
 
                   if isExpanded && changes.count > 1 {
@@ -897,14 +852,8 @@
                       .haruTooltip(comment.at.formatted(date: .abbreviated, time: .shortened))
                     Spacer()
                     if !row.trashed {
-                      Button {
-                        w.deleteComment(comment.id, from: row)
-                      } label: {
-                        Image(systemName: "trash")
-                          .font(.caption)
-                          .foregroundStyle(.tertiary)
-                      }
-                      .buttonStyle(.plain)
+                      NativeChoice(label: "Delete comment", title: "", symbol: "trash",
+                        action: { w.deleteComment(comment.id, from: row) })
                       .haruTooltip(String(localized: "Delete comment"))
                       .accessibilityLabel("Delete comment")
                     }
@@ -945,15 +894,9 @@
               .onDisappear { commentEditor.owner.view.submitDraft = nil }
             #else
             DraftFileButton(files: $files)
-            TextField("Write a comment…", text: $draft, axis: .vertical)
-              .textFieldStyle(.plain)
-              .focusEffectDisabled(true)
-              .lineLimit(1...6)
-              .focused($composerFocused)
+            TaskTitleField(text: $draft, editing: $composerFocused, placeholder: "Write a comment…",
+              accessibilityTitle: "Write a comment…", style: .body, bold: false, maxLines: 6)
               .modifier(DraftFileInput(files: $files))
-              .onSubmit {
-                submitComment()
-              }
             #endif
             Button(action: submitComment) {
               Image(systemName: "arrow.up.circle.fill")

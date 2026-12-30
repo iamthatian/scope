@@ -61,6 +61,9 @@ import SwiftUI
   private var value: Content?
   private var style: Style!
   private var width: CGFloat = 0
+  #if NOTES
+    private var layoutDiscarded = false
+  #endif
   private var labels = [Label]()
   private var symbols = [Symbol]()
   private var pills = [CGRect]()
@@ -97,8 +100,8 @@ import SwiftUI
     environment = env
     self.open = open
     self.actions = actions
-    let selection = w.selecting && !content.gallery
-    let match = content.gallery ? nil : id.flatMap { w.searchPassage($0) }
+    let selection = w.selecting
+    let match = id.flatMap { w.searchPassage($0) }
     #if NOTES
       let group = w.group
     #else
@@ -123,6 +126,9 @@ import SwiftUI
 
   private func arrange(_ width: CGFloat) {
     guard width > 0, let value, let library else { return }
+    #if NOTES
+      layoutDiscarded = false
+    #endif
     self.width = width
     labels.removeAll(keepingCapacity: true)
     symbols.removeAll(keepingCapacity: true)
@@ -318,11 +324,12 @@ import SwiftUI
     private func loadThumbnail() {
       guard window != nil, load == nil, thumbnail == nil,
         let key = thumbnailKey, let id = value?.row?.id else { return }
+      let scale = window?.backingScaleFactor ?? 2
       load = Task { [weak self] in
-        guard !Task.isCancelled, let data = try? self?.library?.file(key, for: id) else { return }
-        let decoded = await Task.detached(priority: .utility) { ImagePreview.thumbnail(data) }.value
-        guard !Task.isCancelled, let self, self.value?.row?.id == id, self.thumbnailKey == key else { return }
-        self.thumbnail = decoded.map { NSImage(cgImage: $0, size: .zero) } ?? NSImage(data: data)
+        guard let library = self?.library,
+          let image = await EntryThumbnail.load(key, id: id, from: library, scale: scale),
+          !Task.isCancelled, let self, self.value?.row?.id == id, self.thumbnailKey == key else { return }
+        self.thumbnail = NSImage(cgImage: image, size: .zero)
         self.needsDisplay = true
       }
     }
@@ -434,6 +441,15 @@ import SwiftUI
       panel?.close()
       press = nil
       layer?.contents = nil
+      #if NOTES
+        // Both reuse pools can keep detached views alive. Drop the rendered
+        // text immediately, even if the cell is never dequeued again.
+        labels.removeAll()
+        symbols.removeAll()
+        accessibilityItems = nil
+        accessibilityText = ""
+        layoutDiscarded = true
+      #endif
       #if JOURNAL
         load?.cancel()
         load = nil
@@ -446,6 +462,9 @@ import SwiftUI
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     if let window {
+      #if NOTES
+        if layoutDiscarded { arrange(bounds.width) }
+      #endif
       WindowPointerRouter.attach(self, to: window)
       needsDisplay = true
       #if JOURNAL
@@ -597,7 +616,9 @@ import SwiftUI
       if actions != nil {
         element.menu = { [weak self] in
           guard let self, self.value?.row?.id == id else { return }
-          self.showMenu(at: CGPoint(x: self.bodyRect.midX, y: self.bodyRect.midY))
+          let visible = self.visibleRect.intersection(self.bodyRect)
+          guard !visible.isEmpty else { return }
+          self.showMenu(at: CGPoint(x: visible.midX, y: visible.midY))
         }
       }
       result.append(element)
@@ -611,39 +632,51 @@ import SwiftUI
     let point = convert(event.locationInWindow, from: nil)
     guard hypot(point.x - press.x, point.y - press.y) >= DragDropTuning.activationDistance else { return }
     self.press = nil
-    guard case .record(let row) = value, handle.contains(press) else { return }
+    guard let row = value?.row, handle.contains(press) else { return }
+    guard let item = makeReferenceItem() else { return }
+    let scope = window.map { DropPresentationID(windowID: $0.windowNumber, surface: "library") }
+    DragSessionCoordinator.shared.beginReferenceDrag(payload: row.referenceText, sourceScope: scope)
+    DragSessionCoordinator.shared.beginDragging()
+    let session = beginDraggingSession(with: [item], event: event, source: self)
+    session.draggingFormation = .none
+  }
+
+  func makeReferenceItem() -> NSDraggingItem? {
+    guard let row = value?.row, window != nil, environment.isEnabled else { return nil }
+    #if NOTES
+      let source = bodyRect.intersection(bounds)
+    #else
+      let source = handle
+    #endif
+    guard !source.isEmpty else { return nil }
     let padding: CGFloat = 6
     let image: NSImage
     let draggingRect: NSRect
     if let snap = NativeDragPreview.snapshot(
       of: self,
-      rect: handle,
+      rect: source,
       padding: padding,
       cornerRadius: DragDropTuning.previewCornerRadius,
-      surface: NSColor.windowBackgroundColor.withAlphaComponent(0.95),
+      surface: NSColor.windowBackgroundColor,
       outline: NSColor.labelColor.withAlphaComponent(0.08),
       shadow: true,
       scale: window?.backingScaleFactor,
       appearance: effectiveAppearance
     ) {
       image = snap
-      draggingRect = handle.insetBy(dx: -padding, dy: -padding)
-    } else if let bitmap = bitmapImageRepForCachingDisplay(in: handle) {
-      cacheDisplay(in: handle, to: bitmap)
-      let fallback = NSImage(size: handle.size)
+      draggingRect = source.insetBy(dx: -padding, dy: -padding)
+    } else if let bitmap = bitmapImageRepForCachingDisplay(in: source) {
+      cacheDisplay(in: source, to: bitmap)
+      let fallback = NSImage(size: source.size)
       fallback.addRepresentation(bitmap)
       image = fallback
-      draggingRect = handle
+      draggingRect = source
     } else {
-      return
+      return nil
     }
-    let scope = window.map { DropPresentationID(windowID: $0.windowNumber, surface: "library") }
-    DragSessionCoordinator.shared.beginReferenceDrag(payload: row.referenceText, sourceScope: scope)
-    DragSessionCoordinator.shared.beginDragging()
     let item = NSDraggingItem(pasteboardWriter: row.referenceText as NSString)
     item.setDraggingFrame(draggingRect, contents: image)
-    let session = beginDraggingSession(with: [item], event: event, source: self)
-    session.draggingFormation = .none
+    return item
   }
 
   func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
@@ -655,10 +688,11 @@ import SwiftUI
   }
 
   private func reference(_ sender: NSDraggingInfo) -> String? {
-    guard case .record(let row) = value, !row.trashed, row.revision > 0,
+    guard let row = value?.row, !row.trashed, row.revision > 0,
       let items = sender.draggingPasteboard.pasteboardItems, items.count == 1, let item = items.first,
       let type = item.availableType(from: [.string, .URL, .init("public.text"), .init("public.plain-text")]),
-      let text = item.string(forType: type), EntityRef.parse(text) != nil else { return nil }
+      let text = item.string(forType: type), let ref = EntityRef.parse(text),
+      ref != EntityRef(domain: Row.domain, id: row.id) else { return nil }
     return text
   }
 

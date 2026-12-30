@@ -29,11 +29,22 @@ struct HabitIndex {
   let definitions: [CollectionRecord]
   let entries: [String: CollectionRecord]
 
-  init(_ catalog: Catalog) {
+  // Only the open inspector needs history. Gather it during the existing
+  // catalog pass so paging does not rescan unrelated habits.
+  let activity: [HabitCheckIn]
+
+  init(_ catalog: Catalog, activityFor habitID: String? = nil) {
     definitions = catalog.groups(.habit).filter { $0.habit?.stopped != true }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    entries = Dictionary(uniqueKeysWithValues: catalog.records.compactMap {
-      $0.kind == .habitDay ? ($0.id, $0) : nil
-    })
+    var days = [String: CollectionRecord]()
+    var logs = [HabitCheckIn]()
+    for record in catalog.records where record.kind == .habitDay {
+      days[record.id] = record
+      if let habitID, let entry = record.checkIn, entry.habitID == habitID, entry.amount > 0 {
+        logs.append(entry)
+      }
+    }
+    entries = days
+    activity = logs.sorted { $0.day > $1.day }
   }
 
   func progress(_ record: CollectionRecord, on date: Date, scheduledOnly: Bool = false) -> HabitProgress? {
@@ -229,15 +240,7 @@ struct HabitGoalControl: View {
   @SwiftUI.State private var popoverID = UUID().uuidString
 
   var body: some View {
-    Button {
-      open.toggle()
-    } label: {
-      HStack(spacing: 4) {
-        if creating { Image(systemName: "repeat") }
-        Text(goal.label)
-      }.font(.callout).lineLimit(1)
-    }
-    .buttonStyle(.plain)
+    NativeChoice(label: "Schedule", title: goal.label, symbol: creating ? "repeat" : nil, action: { open.toggle() })
     .onChange(of: open) { if !open { onCommit?() } }
     .haruAnchoredPopover(id: "habit-goal-\(popoverID)", isPresented: $open) {
       VStack(alignment: .leading, spacing: 14) {
@@ -274,16 +277,14 @@ struct HabitGoalControl: View {
         }
         HStack {
           Text("Target")
-          TextField("Target", value: $goal.target, format: .number.grouping(.never))
-            .textFieldStyle(.roundedBorder).frame(width: 72)
-            .onChange(of: goal.target) { goal.target = min(99999, max(1, goal.target)) }
+          HabitTargetField(value: $goal.target).frame(width: 72)
           HaruSelect(label: "Unit", selection: goal.unit, options: [
             HaruSelectionOption(id: .count, title: String(localized: "Check-ins")),
             HaruSelectionOption(id: .minutes, title: String(localized: "Minutes")),
           ], allowNesting: true) { goal.unit = $0 }
         }
-        Button("Done") { open = false }.frame(maxWidth: .infinity, alignment: .trailing)
-      }.padding().frame(width: 280)
+        NativeChoice(label: "Done", title: "Done", action: { open = false }).frame(maxWidth: .infinity, alignment: .trailing)
+      }.environment(\.nativeInspectorControls, true).padding().frame(width: 280)
     }
   }
 }

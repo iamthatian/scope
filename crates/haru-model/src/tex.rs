@@ -404,7 +404,7 @@ fn diagram_roundtrip() {
         crate::rich::Fragment::from_row(&row)
             .unwrap()
             .write(&mut row);
-        assert_eq!(row["richRuns"][0]["value"], "tex");
+        assert_eq!(row["richBlocks"][0]["marks"][0]["value"], "tex");
         assert_eq!(crate::rich::export(&row)["body"], s);
     }
 }

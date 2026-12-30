@@ -9,23 +9,23 @@ struct HabitTimeControl: View {
   @SwiftUI.State private var popoverID = UUID().uuidString
 
   var body: some View {
-    Button {
-      let value = minute ?? 540
-      draft = DateComponents(hour: value / 60, minute: value % 60)
-      open = true
-    } label: {
-      if let minute, let time = Calendar.current.date(bySettingHour: minute / 60, minute: minute % 60, second: 0, of: .now) {
-        Text(time, style: .time)
-      } else { Text("None").foregroundStyle(.secondary) }
-    }
-    .buttonStyle(.plain).accessibilityLabel(title)
+    let time = minute.flatMap { Calendar.current.date(bySettingHour: $0 / 60, minute: $0 % 60, second: 0, of: .now) }
+    NativeChoice(label: title, title: time?.formatted(date: .omitted, time: .shortened) ?? String(localized: "None"),
+      placeholder: time == nil, action: {
+        let value = minute ?? 540
+        draft = DateComponents(hour: value / 60, minute: value % 60)
+        open = true
+      })
     .haruAnchoredPopover(id: "habit-time-\(popoverID)", isPresented: $open) {
       VStack(spacing: 12) {
         HaruClockSelectors(draftTime: $draft)
         HStack {
-          Button("Clear") { minute = nil; open = false }
+          NativeChoice(label: "Clear", title: "Clear", action: { minute = nil; open = false })
           Spacer()
-          Button("Done") { minute = (draft.hour ?? 0) * 60 + (draft.minute ?? 0); open = false }
+          NativeChoice(label: "Done", title: "Done", action: {
+            minute = (draft.hour ?? 0) * 60 + (draft.minute ?? 0)
+            open = false
+          })
         }
       }.padding().fixedSize()
     }
@@ -46,7 +46,7 @@ struct HabitInspector: View {
   }
 
   var body: some View {
-    ScrollView {
+    TaskViewport {
       if let habit = record.habit {
         VStack(alignment: .leading, spacing: 2) {
           propertyRow("Schedule", icon: "repeat") {
@@ -88,10 +88,8 @@ struct HabitInspector: View {
             let tags = w.catalog.groups(.tag)
             let selected = Set(habit.labels ?? [])
             let names = tags.filter { selected.contains($0.id) }.map(\.name)
-            Button { labels.toggle() } label: {
-              Label(names.isEmpty ? String(localized: "Add label") : names.joined(separator: ", "), systemImage: "tag")
-                .lineLimit(1).foregroundStyle(.secondary)
-            }.buttonStyle(.plain)
+            NativeChoice(label: "Labels", title: names.isEmpty ? String(localized: "Add label") : names.joined(separator: ", "),
+              symbol: "tag", placeholder: names.isEmpty, action: { labels.toggle() })
               .haruAnchoredPopover(id: "habit-labels-" + record.id, isPresented: $labels) {
                 HaruSelectionList(options: tags.map { HaruSelectionOption(id: $0.id, title: $0.name, systemImage: "tag") },
                   selectedIDs: selected, multiSelect: true, searchable: true, onSelect: { id in
@@ -109,7 +107,7 @@ struct HabitInspector: View {
             HabitWidgetPreference(w: w, id: record.id).id(record.id)
           }
           propertyRow("Related", icon: "link") {
-            Button("Connect task") { connections.toggle() }.buttonStyle(.plain)
+            NativeChoice(label: "Connect task", title: "Connect task", action: { connections.toggle() })
               .haruAnchoredPopover(id: "habit-tasks-" + record.id, isPresented: $connections) {
                 HaruSelectionList(options: w.items.filter { !$0.trashed }.map {
                   HaruSelectionOption(id: $0.id, title: $0.name, systemImage: "circle")
@@ -119,14 +117,15 @@ struct HabitInspector: View {
               }
           }
           ForEach((habit.connections ?? []).compactMap { w.item($0) }) { task in
-            Button { w.jump(task) } label: { Label(task.name, systemImage: "circle").lineLimit(1) }
-              .buttonStyle(.plain).padding(.leading, 20).padding(.vertical, 4)
+            NativeChoice(label: task.name, title: task.name, symbol: "circle", action: { w.jump(task) })
+              .padding(.leading, 20).padding(.vertical, 4)
           }
 
         }.disabled(habit.stopped == true).padding(.horizontal, 14).padding(.vertical, 12)
           .onChange(of: habit.goals, initial: true) { goal = habit.goals.last ?? HabitGoal() }
       }
     }
+    .environment(\.nativeInspectorControls, true)
   }
 }
 #endif

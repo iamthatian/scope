@@ -21,7 +21,7 @@
       project = false
       repeating = task.recurrence != nil
       apply = { rule in w.change([task], "repeat", rule.map(TaskValue.rule)) }
-      _draft = StateObject(wrappedValue: RuleDraft(task.recurrence, task.planned ?? task.date))
+      _draft = StateObject(wrappedValue: RuleDraft(task.recurrence, task.scheduledStart ?? task.date))
     }
     init(w: TaskList, group: CollectionRecord) {
       self.w = w
@@ -262,23 +262,14 @@
         Button {
           showSchedulePicker.toggle()
         } label: {
-          FloatingActionButtonLabel(title: "Schedule", systemImage: "calendar")
+          FloatingActionButtonLabel(title: "Due date", systemImage: "calendar")
         }
         .fixedSize()
         .haruTooltip(String(localized: "Schedule selected tasks"))
         .haruAnchoredPopover(id: "batch-schedule", isPresented: $showSchedulePicker, edge: .top) {
-          HaruDatePickerContent(
-            selectedDate: rows.count == 1 ? rows[0].planned : nil,
-            onClear: {
-              _ = w.change(rows, "schedule")
-              showSchedulePicker = false
-            },
-            onDismiss: { showSchedulePicker = false },
-            onSelect: { date in
-              _ = w.change(rows, "schedule", .date(date))
-              showSchedulePicker = false
-            }
-          )
+          TaskDateEditor(rows.count == 1 ? rows[0].taskDate : nil) { date in
+            if w.change(rows, "schedule", date.map(TaskValue.taskDate)) { showSchedulePicker = false }
+          }
         }
         HaruActionPopover {
           HaruButton("Inbox", systemImage: "tray") { w.change(rows, "project") }
@@ -336,9 +327,6 @@
           HaruButton(verbatim: stage.name, systemImage: stage.symbol) {
             w.change(rows, "stage", .stage(stage))
           }
-        }
-        HaruButton("Deadline…", systemImage: "calendar.badge.exclamationmark") {
-          w.present(.deadline, rows)
         }
         HaruButton("Add dependency…", systemImage: "arrow.triangle.branch") {
           w.present(.require, rows)
@@ -635,7 +623,7 @@
           Divider()
           HaruButton("None") { w.change(targets, "priority") }
         }
-        HaruActionGroup("Schedule", systemImage: "calendar") {
+        HaruActionGroup("Due date", systemImage: "calendar") {
           HaruButton("Today", systemImage: "sun.max") { w.change(targets, "schedule", .date(Date())) }
           if let tomorrow {
             HaruButton("Tomorrow", systemImage: "sunrise") {
@@ -650,22 +638,6 @@
           HaruButton("Choose date…") { w.present(.schedule, targets) }
           Divider()
           HaruButton("Clear date") { w.change(targets, "schedule") }
-        }
-        HaruActionGroup("Due date", systemImage: "calendar.badge.exclamationmark") {
-          HaruButton("Today", systemImage: "sun.max") { w.change(targets, "deadline", .date(Date())) }
-          if let tomorrow {
-            HaruButton("Tomorrow", systemImage: "sunrise") {
-              w.change(targets, "deadline", .date(tomorrow))
-            }
-          }
-          if let nextWeek {
-            HaruButton("Next week", systemImage: "calendar") {
-              w.change(targets, "deadline", .date(nextWeek))
-            }
-          }
-          HaruButton("Choose date…") { w.present(.deadline, targets) }
-          Divider()
-          HaruButton("Clear due date") { w.change(targets, "deadline") }
         }
         HaruActionGroup("Labels", systemImage: "tag") {
           let tags = w.catalog.groups(.tag)

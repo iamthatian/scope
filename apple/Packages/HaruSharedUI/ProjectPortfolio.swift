@@ -1,6 +1,25 @@
 #if TASKS
 import SwiftUI
 
+extension TaskList {
+  func listPreview(_ list: CollectionRecord) -> HaruTooltipContent {
+    let summary = listSummary(for: list.id)
+    let plan = list.planning
+    var facts = [HaruTooltipDetail(
+      label: String(localized: "Progress including sublists"),
+      value: String(localized: "\(summary.completedCount) of \(summary.totalCount) tasks complete"),
+      systemImage: "checklist")]
+    if let status = plan?.status, !status.isEmpty {
+      facts.append(.init(label: String(localized: "Status"), value: status, systemImage: "circle.dotted"))
+    }
+    if let target = plan?.target {
+      facts.append(.init(label: String(localized: "Target"), value: target.formatted(date: .long, time: .omitted),
+        systemImage: "calendar"))
+    }
+    return .init(title: list.name, description: plan?.summary, details: facts)
+  }
+}
+
 struct ProjectPortfolio: View {
   @Environment(\.taskInspectorInset) private var inspectorInset
   @ObservedObject var w: TaskList
@@ -24,9 +43,9 @@ struct ProjectPortfolio: View {
     VStack(spacing: 10) {
       HStack {
         HaruSegmentedTabs(items: [
-          .init(false, title: "Overview", icon: "list.bullet"),
-          .init(true, title: "Roadmap", icon: "calendar.day.timeline.left")
-        ], selection: $roadmap, tint: Kind.tasks.tint)
+          .init(false, title: "Overview"),
+          .init(true, title: "Roadmap")
+        ], selection: $roadmap)
         Spacer()
         Toggle("Active only", isOn: $activeOnly).toggleStyle(.button).controlSize(.small)
         if !candidates.isEmpty {
@@ -108,7 +127,7 @@ struct ProjectPortfolio: View {
         Spacer()
         Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
       }.contentShape(Rectangle())
-    }.buttonStyle(.plain).haruTooltip(project.name)
+    }.buttonStyle(.plain).haruTooltip(w.listPreview(project))
   }
 
   private func controls(_ project: CollectionRecord) -> some View {

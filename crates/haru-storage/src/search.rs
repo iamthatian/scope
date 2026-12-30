@@ -57,7 +57,7 @@ pub(crate) fn update(tx: &Transaction, row: &Value) -> Result<()> {
     }
     Ok(())
 }
-fn update_exact(tx: &Transaction, row: &Value) -> Result<Option<(i64, String, String)>> {
+pub(crate) fn update_exact(tx: &Transaction, row: &Value) -> Result<Option<(i64, String, String)>> {
     if row.get("kind").is_some() {
         return Ok(None);
     }
@@ -596,7 +596,7 @@ mod tests {
                 store
                     .db
                     .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-                11
+                crate::database::SCHEMA_VERSION
             );
             let reopened = Store::from_connection(store.db, domain)?;
             assert_eq!(reopened.search("ㅅㅇㄷ")?, ["v10"]);

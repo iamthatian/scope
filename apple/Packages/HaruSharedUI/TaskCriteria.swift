@@ -4,7 +4,9 @@
     @Binding var criteria: SearchFilter
     let catalog: Catalog
     var body: some View {
-      Section("Conditions") {
+      VStack(alignment: .leading, spacing: 10) {
+        Divider()
+        Text("Conditions").font(.headline)
         if criteria.rule != nil {
           RuleGroup(
             rule: Binding(
@@ -12,7 +14,7 @@
             catalog: catalog, depth: 0)
           HaruButton("Clear all conditions", role: .destructive) { criteria.rule = nil }
         } else {
-          HaruButton("Add custom condition", systemImage: "plus") {
+          NativePanel("Add custom condition") {
             criteria.rule = TaskRule(op: "all", children: [TaskRule()])
           }
         }
@@ -23,6 +25,15 @@
     @Binding var rule: TaskRule
     let catalog: Catalog
     let depth: Int
+    private var addItems: [NativeChoice.Item] {
+      var items = [NativeChoice.Item(title: "Condition", symbol: "plus") { rule.children?.append(TaskRule()) }]
+      if depth < 3 {
+        items.append(.init(title: "Group", symbol: "rectangle.stack.badge.plus") {
+          rule.children?.append(TaskRule(op: "any", children: [TaskRule()]))
+        })
+      }
+      return items
+    }
     var members: Binding<[TaskRule]> {
       Binding(get: { rule.children ?? [] }, set: { rule.children = $0 })
     }
@@ -32,26 +43,12 @@
           Text("Match")
             .font(HaruTypography.propertyLabel)
             .foregroundStyle(HaruColors.textSecondary)
-          HaruSegmentedControl(
-            segments: [
-              .init("all", title: "All"),
-              .init("any", title: "Any"),
-            ],
-            selection: $rule.op,
-            scale: .compact
-          )
-          Spacer()
-          HaruActionPopover {
-            HaruButton("Condition", systemImage: "plus") { rule.children?.append(TaskRule()) }
-            if depth < 3 {
-              HaruButton("Group", systemImage: "rectangle.stack.badge.plus") {
-                rule.children?.append(TaskRule(op: "any", children: [TaskRule()]))
-              }
-            }
-          } label: {
-            Label("Add", systemImage: "plus")
-          }
-          .haruTooltip(String(localized: "Add")).frame(width: 83)
+          NativePanel([.segments("Match", ["All", "Any"], rule.op == "any" ? 1 : 0) {
+            rule.op = $0 == 0 ? "all" : "any"
+          }]).frame(maxWidth: 128)
+          Spacer(minLength: 0)
+          NativeChoice(label: "Add", title: "", symbol: "plus", items: addItems)
+            .haruTooltip(String(localized: "Add")).frame(width: 32)
         }
         ForEach(members) { $child in
           HStack(alignment: .top, spacing: 6) {
@@ -67,15 +64,13 @@
               RuleField(rule: $child, catalog: catalog)
             }
             Spacer(minLength: 0)
-            HaruActionPopover {
-              Toggle("Exclude", isOn: $child.exclude)
-              HaruButton("Remove", role: .destructive) {
-                let id = child.id
-                rule.children?.removeAll { $0.id == id }
-              }
-            } label: {
-              Image(systemName: "ellipsis.circle")
-            }
+            NativeChoice(label: "Condition options", title: "", symbol: "ellipsis.circle", items: [
+              .init(title: "Exclude", checked: child.exclude) { [id = child.id] in
+                guard let index = rule.children?.firstIndex(where: { $0.id == id }) else { return }
+                rule.children?[index].exclude.toggle()
+              },
+              .init(title: "Remove") { [id = child.id] in rule.children?.removeAll { $0.id == id } }
+            ])
             .haruTooltip(String(localized: "Condition options")).accessibilityLabel("Condition options").frame(width: 24)
           }
         }
@@ -87,13 +82,12 @@
     let catalog: Catalog
     let fields = [
       "available", "blocked", "blocking", "waiting", "recurring", "parent", "subtask", "tag", "status",
-      "collectionID", "milestoneID", "priority", "effort", "duration", "planned", "date", "start",
+      "collectionID", "milestoneID", "priority", "effort", "duration", "reserved", "date",
       "modified",
     ]
     let names = [
       "Available", "Blocked", "Blocking others", "Waiting", "Recurring", "Has subtasks", "Is a subtask", "Label",
-      "Status", "List", "Milestone", "Priority", "Effort", "Minutes", "Planned", "Deadline",
-      "Start", "Last modified",
+      "Status", "List", "Milestone", "Priority", "Effort", "Estimate", "Reserved minutes", "Due date", "Last modified",
     ]
     var stages: [Stage] {
       var seen = Set<String>()
@@ -122,14 +116,14 @@
         rule.op = "is"
         switch nextField {
         case "priority", "effort": rule.value = "3"
-        case "duration": rule.value = "15"
+        case "duration", "reserved": rule.value = "15"
         case "status": rule.value = "ready"
         case "planned", "date", "start", "modified": rule.value = "0"
         default: rule.value = ""
         }
       }
       switch rule.field {
-      case "priority", "duration", "effort":
+      case "priority", "duration", "reserved", "effort":
         let compareOptions: [HaruSelectionOption<String>] = [
           .init(id: "is", title: "Is"),
           .init(id: "min", title: "At least"),
@@ -163,10 +157,10 @@
             ) { rule.value = $0 }
           } else {
             HaruNumberField(
-              title: rule.field == "duration" ? "Minutes" : "Points",
+              title: ["duration", "reserved"].contains(rule.field) ? "Minutes" : "Points",
               value: Double(Int(rule.value) ?? 0),
               range: 0...9999,
-              unit: rule.field == "duration" ? "m" : "pt",
+              unit: ["duration", "reserved"].contains(rule.field) ? "m" : "pt",
               variant: .subtle,
               scale: .compact
             ) { rule.value = String(Int($0)) }
@@ -201,7 +195,7 @@
             variant: .subtle,
             scale: .compact
           ) { rule.value = String(Int($0)) }
-            .frame(width: 140)
+            .frame(width: 170)
         }
       case "tag", "collectionID":
         let refOptions = catalog.groups(rule.field == "tag" ? .tag : .project).map { p in

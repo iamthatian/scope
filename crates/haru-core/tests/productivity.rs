@@ -98,8 +98,8 @@ fn import_is_atomic_and_replay_safe() {
     assert_eq!(child["tagIDs"].as_array().unwrap().len(), 2);
     assert_eq!(parent["recurrence"]["limit"], 5);
     assert_eq!(
-        parent["planned"].as_i64().unwrap() - parent["reminder"].as_i64().unwrap(),
-        600
+        parent["taskDate"]["start"].as_f64().unwrap() - parent["reminder"].as_f64().unwrap(),
+        600.0
     );
 }
 

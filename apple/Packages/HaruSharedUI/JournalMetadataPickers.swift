@@ -13,87 +13,47 @@
   struct EntryMetadataBar: View {
     @ObservedObject var w: Diary
     let row: Entry
-    @SwiftUI.State private var showingMood = false
-    @SwiftUI.State private var showingActivities = false
-    @SwiftUI.State private var showingPlace = false
+    private enum Field: Int { case mood, activities, place }
+    @SwiftUI.State private var field: Field?
+    @SwiftUI.State private var anchor = CGRect.zero
 
     private var moods: [MoodObservation] { row.resolvedMoods }
     private var activities: [String] { row.activities ?? [] }
     private var places: [PlaceEntry] { row.resolvedPlaces }
 
     var body: some View {
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 8) {
-          // Mood dropdown
-          Button {
-            showingMood.toggle()
-          } label: {
-            HaruSelectionTrigger(
-              accessibilityTitle: "Mood",
-              valueTitle: moodSummary,
-              isPlaceholder: moods.isEmpty,
-              systemImage: "face.smiling",
-              iconColor: moods.isEmpty ? HaruColors.textSecondary : Kind.journal.tint,
-              variant: .subtle,
-              scale: .compact,
-              isActive: showingMood
-            )
-          }
-          .buttonStyle(.plain)
-          .disabled(row.trashed)
-          .haruTooltip(String(localized: "Record moods for this entry"))
-          .haruAnchoredPopover(id: "journal-mood-\(row.id)", isPresented: $showingMood, edge: .bottom) {
-            MoodPicker(w: w, row: row)
-          }
-
-          // Activities dropdown
-          Button {
-            showingActivities.toggle()
-          } label: {
-            HaruSelectionTrigger(
-              accessibilityTitle: "Activities",
-              valueTitle: activitySummary,
-              isPlaceholder: activities.isEmpty,
-              systemImage: "figure.walk",
-              iconColor: activities.isEmpty ? HaruColors.textSecondary : Kind.journal.tint,
-              variant: .subtle,
-              scale: .compact,
-              isActive: showingActivities
-            )
-          }
-          .buttonStyle(.plain)
-          .disabled(row.trashed)
-          .haruTooltip(String(localized: "Select activities for this entry"))
-          .haruAnchoredPopover(id: "journal-activities-\(row.id)", isPresented: $showingActivities, edge: .bottom) {
-            ActivityPicker(w: w, row: row)
-          }
-
-          // Location dropdown
-          Button {
-            showingPlace.toggle()
-          } label: {
-            HaruSelectionTrigger(
-              accessibilityTitle: "Location",
-              valueTitle: placeSummary,
-              isPlaceholder: places.isEmpty,
-              systemImage: "mappin.and.ellipse",
-              iconColor: places.isEmpty ? HaruColors.textSecondary : Kind.journal.tint,
-              variant: .subtle,
-              scale: .compact,
-              isActive: showingPlace
-            )
-          }
-          .buttonStyle(.plain)
-          .disabled(row.trashed)
-          .haruTooltip(String(localized: "Select or search a location"))
-          .haruAnchoredPopover(id: "journal-place-\(row.id)", isPresented: $showingPlace, edge: .bottom) {
-            PlacePicker(w: w, row: row)
+      let rows = [
+        trigger(String(localized: "Mood"), moodSummary, moods.isEmpty, "face.smiling",
+          String(localized: "Record moods for this entry")),
+        trigger(String(localized: "Activities"), activitySummary, activities.isEmpty, "figure.walk",
+          String(localized: "Select activities for this entry")),
+        trigger(String(localized: "Location"), placeSummary, places.isEmpty, "mappin.and.ellipse",
+          String(localized: "Select or search a location"))
+      ]
+      JournalControls(groups: [.init(rows: rows)]) { index, rect in
+        anchor = rect
+        field = Field(rawValue: index)
+      }
+      .disabled(row.trashed || Privacy.shared.locked)
+      .haruAnchoredPopover(id: "journal-metadata-\(row.id)",
+        isPresented: Binding(get: { field != nil }, set: { if !$0 { field = nil } }),
+        anchor: .rect(.rect(anchor))) {
+          switch field {
+          case .mood: MoodPicker(w: w, row: row)
+          case .activities: ActivityPicker(w: w, row: row)
+          case .place: PlacePicker(w: w, row: row)
+          case nil: EmptyView()
           }
         }
-      }
-      .frame(minHeight: HaruMetrics.controlHeight)
+      .environment(\.nativeInspectorControls, true)
       .haruDomainTheme(.journal)
       .haruPresentationScope()
+    }
+
+    private func trigger(_ label: String, _ value: String, _ empty: Bool, _ symbol: String,
+                         _ help: String) -> JournalControls.Row {
+      .init(choice: NativeChoice(label: label, title: empty ? label : value, symbol: symbol,
+        tint: empty ? HaruColors.textSecondary : Kind.journal.tint, placeholder: empty), help: help)
     }
 
     private var moodSummary: String {
@@ -121,7 +81,6 @@
     @ObservedObject var w: Diary
     let row: Entry
     @SwiftUI.State private var search = ""
-    @FocusState private var searchFocused: Bool
 
     static let presets = [
       "Calm", "Happy", "Grateful", "Excited",
@@ -159,13 +118,8 @@
           }
         }
 
-        HaruSearchField(
-          text: $search,
-          placeholder: "Search or add feeling…",
-          variant: .subtle,
-          scale: .compact,
-          autoFocus: true,
-          onSubmit: {
+        PopoverField(text: $search, placeholder: "Search or add feeling…", search: true,
+          submit: {
             let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             addObservation(trimmed)
@@ -177,29 +131,10 @@
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 6)], spacing: 6) {
           ForEach(candidates, id: \.self) { feeling in
             let selected = current.contains { $0.mood.caseInsensitiveCompare(feeling) == .orderedSame }
-            Button {
-              toggle(feeling)
-            } label: {
-              HStack(spacing: 4) {
-                Text(feeling)
-                  .font(.callout)
-                  .lineLimit(1)
-                if selected {
-                  Image(systemName: "checkmark")
-                    .font(.caption2.weight(.bold))
-                }
-              }
-              .frame(maxWidth: .infinity)
-              .padding(.horizontal, 8)
-              .padding(.vertical, 6)
-              .foregroundStyle(selected ? HaruColors.onPrimaryAction : Color.primary)
-              .background(
-                selected ? Kind.journal.stamp : HaruColors.primaryTone(opacity: 0.06),
-                in: .rect(cornerRadius: 8)
-              )
-            }
-            .buttonStyle(.plain)
-            .haruTooltip(feeling)
+            PopoverOption(title: feeling, selected: selected, accent: Kind.journal.tint) { toggle(feeling) }
+              .background(selected ? Kind.journal.tint.opacity(0.16) : HaruColors.primaryTone(opacity: 0.06),
+                in: .rect(cornerRadius: 8))
+              .haruTooltip(feeling)
           }
         }
 
@@ -253,7 +188,6 @@
       }
       .padding(14)
       .frame(width: 300)
-      .onAppear { searchFocused = true }
     }
 
     private func toggle(_ feeling: String) {
@@ -284,7 +218,6 @@
     @ObservedObject var w: Diary
     let row: Entry
     @SwiftUI.State private var search = ""
-    @FocusState private var searchFocused: Bool
 
     static let presets = [
       "Walking", "Reading", "Coffee", "Cooking",
@@ -320,13 +253,8 @@
           }
         }
 
-        HaruSearchField(
-          text: $search,
-          placeholder: "Search or add activity…",
-          variant: .subtle,
-          scale: .compact,
-          autoFocus: true,
-          onSubmit: {
+        PopoverField(text: $search, placeholder: "Search or add activity…", search: true,
+          submit: {
             let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             add(trimmed)
@@ -338,29 +266,10 @@
           LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 6)], spacing: 6) {
             ForEach(suggestions, id: \.self) { activity in
               let selected = current.contains { $0.caseInsensitiveCompare(activity) == .orderedSame }
-              Button {
-                toggle(activity)
-              } label: {
-                HStack(spacing: 4) {
-                  Text(activity)
-                    .font(.callout)
-                    .lineLimit(1)
-                  if selected {
-                    Image(systemName: "checkmark")
-                      .font(.caption2.weight(.bold))
-                  }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .foregroundStyle(selected ? HaruColors.onPrimaryAction : Color.primary)
-                .background(
-                  selected ? Kind.journal.stamp : HaruColors.primaryTone(opacity: 0.06),
-                  in: .rect(cornerRadius: 8)
-                )
-              }
-              .buttonStyle(.plain)
-              .haruTooltip(activity)
+              PopoverOption(title: activity, selected: selected, accent: Kind.journal.tint) { toggle(activity) }
+                .background(selected ? Kind.journal.tint.opacity(0.16) : HaruColors.primaryTone(opacity: 0.06),
+                  in: .rect(cornerRadius: 8))
+                .haruTooltip(activity)
             }
           }
         }
@@ -385,7 +294,6 @@
       }
       .padding(14)
       .frame(width: 300)
-      .onAppear { searchFocused = true }
     }
 
     private func toggle(_ activity: String) {
@@ -414,8 +322,9 @@
     @Published var query = "" {
       didSet {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        completions = []
         if trimmed.isEmpty {
-          completions = []
+          completer.cancel()
         } else {
           completer.queryFragment = trimmed
         }
@@ -432,14 +341,18 @@
     }
 
     nonisolated func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
+      let fragment = completer.queryFragment
       let results = Array(completer.results.prefix(6))
       Task { @MainActor in
+        guard !fragment.isEmpty, self.query.trimmingCharacters(in: .whitespacesAndNewlines) == fragment else { return }
         self.completions = results
       }
     }
 
     nonisolated func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: Error) {
+      let fragment = completer.queryFragment
       Task { @MainActor in
+        guard self.query.trimmingCharacters(in: .whitespacesAndNewlines) == fragment else { return }
         self.completions = []
       }
     }
@@ -478,6 +391,22 @@
 
   // MARK: - Current Location Resolver (One-Shot CoreLocation + Reverse Geocoding)
 
+  enum JournalLocationAccess {
+    case ask, locate, settings, unavailable
+
+    init(_ status: CLAuthorizationStatus) {
+      switch status {
+      case .notDetermined: self = .ask
+      case .restricted, .denied: self = .settings
+      case .authorizedAlways: self = .locate
+      #if !os(macOS)
+      case .authorizedWhenInUse: self = .locate
+      #endif
+      default: self = .unavailable
+      }
+    }
+  }
+
   @MainActor
   private final class CurrentLocationModel: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var locating = false
@@ -487,55 +416,55 @@
 
     private let manager = CLLocationManager()
     private var pendingRequest = false
+    private var requestID = UUID()
     private var onResolved: ((PlaceEntry) -> Void)?
 
     override init() {
       super.init()
       manager.delegate = self
       manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
-      isAuthorized = Self.authorized(manager.authorizationStatus)
+      isAuthorized = JournalLocationAccess(manager.authorizationStatus) == .locate
     }
 
-    private static func authorized(_ status: CLAuthorizationStatus) -> Bool {
-      #if os(macOS)
-        return status == .authorizedAlways
-      #else
-        return status == .authorizedWhenInUse || status == .authorizedAlways
-      #endif
+    func cancel() {
+      requestID = UUID()
+      pendingRequest = false
+      onResolved = nil
+      locating = false
+      manager.stopUpdatingLocation()
     }
 
     func requestCurrentLocation(onResolved: @escaping (PlaceEntry) -> Void) {
+      requestID = UUID()
       self.onResolved = onResolved
       errorMessage = nil
       needsSettings = false
 
-      let status = manager.authorizationStatus
-      isAuthorized = Self.authorized(status)
+      locating = true
+      applyAccess(JournalLocationAccess(manager.authorizationStatus), userInitiated: true)
+    }
 
-      switch status {
-      case .notDetermined:
-        locating = true
+    private func applyAccess(_ access: JournalLocationAccess, userInitiated: Bool) {
+      isAuthorized = access == .locate
+      guard locating else { return }
+      switch access {
+      case .ask:
+        guard userInitiated else { return }
         pendingRequest = true
         manager.requestWhenInUseAuthorization()
-      case .denied, .restricted:
-        locating = false
+      case .locate:
+        guard userInitiated || pendingRequest else { return }
         pendingRequest = false
+        manager.requestLocation()
+      case .settings, .unavailable:
+        cancel()
         needsSettings = true
         #if os(macOS)
-          errorMessage = "Location access is off. Allow it in System Settings to use your current location."
+          let denied = "Location access is off. Allow it in System Settings to use your current location."
         #else
-          errorMessage = "Location access is off. Allow it in Settings to use your current location."
+          let denied = "Location access is off. Allow it in Settings to use your current location."
         #endif
-      default:
-        if Self.authorized(status) {
-          locating = true
-          pendingRequest = false
-          manager.requestLocation()
-        } else {
-          locating = false
-          needsSettings = true
-          errorMessage = "Location access is unavailable."
-        }
+        errorMessage = access == .settings ? denied : "Location access is unavailable."
       }
     }
 
@@ -554,40 +483,18 @@
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-      let status = manager.authorizationStatus
       Task { @MainActor in
-        self.isAuthorized = Self.authorized(status)
-        guard self.pendingRequest else { return }
-        switch status {
-        case .notDetermined:
-          break
-        case .denied, .restricted:
-          self.pendingRequest = false
-          self.locating = false
-          self.needsSettings = true
-          #if os(macOS)
-            self.errorMessage = "Location access was denied. Enable it in System Settings."
-          #else
-            self.errorMessage = "Location access was denied. Enable it in Settings."
-          #endif
-        default:
-          self.pendingRequest = false
-          if Self.authorized(status) {
-            self.manager.requestLocation()
-          } else {
-            self.locating = false
-            self.needsSettings = true
-            self.errorMessage = "Location access is unavailable."
-          }
-        }
+        self.applyAccess(JournalLocationAccess(self.manager.authorizationStatus), userInitiated: false)
       }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
       guard let location = locations.last else { return }
       Task { @MainActor in
-        guard self.locating else { return }
+        guard self.locating, self.isAuthorized else { return }
+        let request = self.requestID
         let place = await Self.reverseGeocode(location)
+        guard self.locating, self.requestID == request, self.isAuthorized else { return }
         self.locating = false
         self.errorMessage = nil
         self.needsSettings = false
@@ -600,8 +507,7 @@
       let clCode = (error as? CLError)?.code
       Task { @MainActor in
         guard self.locating || self.pendingRequest else { return }
-        self.locating = false
-        self.pendingRequest = false
+        self.cancel()
         if clCode == .denied {
           self.needsSettings = true
           #if os(macOS)
@@ -686,326 +592,90 @@
     @SwiftUI.State private var linkText = ""
     @SwiftUI.State private var showingLinkInput = false
     @SwiftUI.State private var linkError: String?
-    @FocusState private var searchFocused: Bool
+    @SwiftUI.State private var resolution: Task<Void, Never>?
 
-    private var current: [PlaceEntry] {
-      w.item(row.id)?.resolvedPlaces ?? row.resolvedPlaces
+    private var current: [PlaceEntry] { w.item(row.id)?.resolvedPlaces ?? [] }
+    private var query: String { searcher.query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func submitQuery() {
+      guard !query.isEmpty else { return }
+      addPlace(MapProviderAdapter.parseSharedLink(query) ?? PlaceEntry(name: query, recordedAt: Date()))
+      searcher.query = ""
+    }
+
+    private func submitLink() {
+      guard let place = MapProviderAdapter.parseSharedLink(linkText) else {
+        linkError = "Paste a valid Naver Map, KakaoMap, Google Maps, or Apple Maps link."
+        return
+      }
+      addPlace(place)
+      linkText = ""
+      linkError = nil
+      showingLinkInput = false
     }
 
     var body: some View {
       VStack(alignment: .leading, spacing: 10) {
         HStack {
-          Text("Location")
-            .font(.subheadline.weight(.semibold))
+          Text("Location").font(.subheadline.weight(.semibold))
           Spacer()
           if !current.isEmpty {
-            HaruButton("Clear") { w.setPlaces([], for: row) }
-              .buttonStyle(.borderless)
-              .font(.caption)
-              .foregroundStyle(.secondary)
+            let clear = String(localized: "Clear")
+            NativeChoice(label: clear, title: clear, action: {
+              customPin = nil
+              w.setPlaces([], for: row)
+            })
           }
         }
-
-        // Search input
-        HStack(spacing: 6) {
-          Image(systemName: "magnifyingglass")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-          TextField("Search place or address…", text: $searcher.query)
-            .textFieldStyle(.plain)
-            .focused($searchFocused)
-            .onSubmit {
-              let trimmed = searcher.query.trimmingCharacters(in: .whitespacesAndNewlines)
-              guard !trimmed.isEmpty else { return }
-              if let parsed = MapProviderAdapter.parseSharedLink(trimmed) {
-                addPlace(parsed)
-              } else {
-                addPlace(PlaceEntry(name: trimmed, recordedAt: Date()))
+        HStack {
+          PopoverField(text: $searcher.query, placeholder: String(localized: "Search place or address…"),
+            search: true, submit: submitQuery)
+          if searcher.resolving { ProgressView().controlSize(.mini) }
+        }
+        let locate = locator.locating ? String(localized: "Getting current location…") : String(localized: "Use Current Location")
+        NativeChoice(label: locate, title: locate, symbol: "location.fill", tint: Kind.journal.tint,
+          expand: true, action: {
+            locator.requestCurrentLocation { place in
+              if let lat = place.latitude, let lon = place.longitude, place.hasCoordinate {
+                customPin = CLLocationCoordinate2D(latitude: lat, longitude: lon)
               }
-              searcher.query = ""
+              addPlace(place)
             }
-          if searcher.resolving {
-            ProgressView().controlSize(.mini)
-          } else if !searcher.query.isEmpty {
-            Button {
-              searcher.query = ""
-            } label: {
-              Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-            }.buttonStyle(.plain)
-            .haruTooltip(String(localized: "Clear search"))
-          }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(.quaternary.opacity(0.45), in: .rect(cornerRadius: 8))
-
-        // One-tap current location action
-        Button {
-          locator.requestCurrentLocation { place in
-            if let lat = place.latitude, let lon = place.longitude, place.hasCoordinate {
-              customPin = CLLocationCoordinate2D(latitude: lat, longitude: lon)
-            }
-            addPlace(place)
-          }
-        } label: {
-          HStack(spacing: 6) {
-            if locator.locating {
-              ProgressView().controlSize(.mini)
-            } else {
-              Image(systemName: "location.fill")
-                .font(.caption)
-            }
-            Text(locator.locating ? "Getting current location…" : "Use Current Location")
-              .font(.callout.weight(.medium))
-            Spacer()
-          }
-          .foregroundStyle(Kind.journal.tint)
-          .padding(.horizontal, 10)
-          .padding(.vertical, 7)
+          })
           .background(Kind.journal.tint.opacity(0.1), in: .rect(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
-        .haruTooltip(String(localized: "Use current location"))
-        .disabled(locator.locating)
-
-        if let errorMessage = locator.errorMessage {
-          VStack(alignment: .leading, spacing: 6) {
-            Text(errorMessage)
-              .font(.caption2)
-              .foregroundStyle(.secondary)
-            if locator.needsSettings {
-              HaruButton("Open Settings") {
-                locator.openLocationSettings()
-              }
-              .buttonStyle(.bordered)
-              .controlSize(.mini)
-            }
-          }
-          .padding(8)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .background(HaruColors.primaryTone(opacity: 0.045), in: .rect(cornerRadius: 8))
-        }
-
-        ScrollView {
-          VStack(alignment: .leading, spacing: 8) {
-            // Selected places on this entry
-            if !current.isEmpty {
-              VStack(alignment: .leading, spacing: 6) {
-                Text("Attached places")
-                  .font(.caption.weight(.semibold))
-                  .foregroundStyle(.secondary)
-                ForEach(current) { place in
-                  HStack(spacing: 8) {
-                    Image(systemName: "mappin.circle.fill")
-                      .foregroundStyle(Kind.journal.tint)
-                    VStack(alignment: .leading, spacing: 1) {
-                      Text(place.name).font(.callout.weight(.medium)).lineLimit(1)
-                      if let address = place.address, !address.isEmpty {
-                        Text(address).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                      }
-                    }
-                    Spacer()
-                    HStack(spacing: 4) {
-                      Button {
-                        MapProviderAdapter.open(place)
-                      } label: {
-                        Image(systemName: "arrow.up.right.square")
-                          .font(.caption)
-                          .foregroundStyle(.secondary)
-                      }
-                      .haruTooltip(String(localized: "Open in \(MapProviderAdapter.preferredProvider.displayName)"))
-                      .accessibilityLabel("Open in \(MapProviderAdapter.preferredProvider.displayName)")
-                      HaruActionPopover {
-                        ForEach(ExternalMapProvider.allCases) { provider in
-                          HaruButton("Open in \(provider.displayName)", systemImage: provider.systemImage) {
-                            MapProviderAdapter.open(place, provider: provider)
-                          }
-                        }
-                      } label: {
-                        Image(systemName: "chevron.down").font(.caption)
-                      }
-                      .haruTooltip(String(localized: "Choose map app"))
-                      .accessibilityLabel("Choose map app")
-                    }
-                    .fixedSize()
-                    .haruTooltip(String(localized: "Open in \(MapProviderAdapter.preferredProvider.displayName)"))
-
-                    Button {
-                      removePlace(place)
-                    } label: {
-                      Image(systemName: "xmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .haruTooltip(String(localized: "Remove location"))
-                  }
-                  .padding(.horizontal, 8)
-                  .padding(.vertical, 6)
-                  .background(HaruColors.primaryTone(opacity: 0.045), in: .rect(cornerRadius: 8))
-                }
-              }
-            }
-
-            // Autocomplete results
-            if !searcher.completions.isEmpty {
-              VStack(alignment: .leading, spacing: 4) {
-                Text("Suggestions")
-                  .font(.caption.weight(.semibold))
-                  .foregroundStyle(.secondary)
-                ForEach(searcher.completions, id: \.self) { completion in
-                  Button {
-                    Task {
-                      let resolved = await searcher.resolve(completion)
-                      addPlace(resolved)
-                      searcher.query = ""
-                    }
-                  } label: {
-                    VStack(alignment: .leading, spacing: 1) {
-                      Text(completion.title).font(.callout).foregroundStyle(.primary).lineLimit(1)
-                      if !completion.subtitle.isEmpty {
-                        Text(completion.subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                      }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .contentShape(Rectangle())
-                  }
-                  .buttonStyle(.plain)
-                  .haruTooltip(completion.title)
-                }
-              }
-            } else if !searcher.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-              let trimmed = searcher.query.trimmingCharacters(in: .whitespacesAndNewlines)
-              Button {
-                if let parsed = MapProviderAdapter.parseSharedLink(trimmed) {
-                  addPlace(parsed)
-                } else {
-                  addPlace(PlaceEntry(name: trimmed, recordedAt: Date()))
-                }
-                searcher.query = ""
-              } label: {
-                Label("Use \"\(trimmed)\"", systemImage: "plus.circle.fill")
-                  .font(.callout.weight(.medium))
-                  .foregroundStyle(Kind.journal.tint)
-              }
-              .buttonStyle(.plain)
-              .haruTooltip("Use \"\(trimmed)\"")
-            }
-
-            // Recent / saved places
-            if searcher.query.isEmpty && !w.savedPlaces.isEmpty {
-              VStack(alignment: .leading, spacing: 4) {
-                Text("Recent places")
-                  .font(.caption.weight(.semibold))
-                  .foregroundStyle(.secondary)
-                ForEach(w.savedPlaces.prefix(6)) { saved in
-                  Button {
-                    var copy = saved
-                    copy.id = UUID().uuidString
-                    copy.recordedAt = Date()
-                    addPlace(copy)
-                  } label: {
-                    HStack(spacing: 6) {
-                      Image(systemName: "clock.arrow.circlepath")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                      Text(saved.name).font(.callout).foregroundStyle(.primary).lineLimit(1)
-                      Spacer()
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .contentShape(Rectangle())
-                  }
-                  .buttonStyle(.plain)
-                  .haruTooltip(saved.name)
-                }
-              }
-            }
+          .disabled(locator.locating)
+        if let message = locator.errorMessage {
+          Text(message).font(.caption2).foregroundStyle(.secondary)
+          if locator.needsSettings {
+            let title = String(localized: "Open Settings")
+            NativeChoice(label: title, title: title, action: locator.openLocationSettings)
           }
         }
-        .frame(maxHeight: 220)
-        .fixedSize(horizontal: false, vertical: true)
-
+        let groups = placeGroups
+        if !groups.isEmpty { JournalControls(groups: groups) }
         Divider()
-
-        // Secondary actions: Pick on map / Paste Naver, Kakao, Google or Apple Maps link
-        HStack(spacing: 10) {
-          Button {
-            withAnimation(.snappy(duration: 0.2)) { showingMap.toggle() }
-          } label: {
-            Label(showingMap ? "Hide map" : "Pick on map", systemImage: "map")
-              .font(.caption.weight(.medium))
-          }
-          .buttonStyle(.bordered)
-          .haruTooltip(showingMap ? "Hide map" : "Pick on map")
-          .controlSize(.small)
-
-          Button {
-            withAnimation(.snappy(duration: 0.2)) { showingLinkInput.toggle() }
-          } label: {
-            Label("Paste map link", systemImage: "link")
-              .font(.caption.weight(.medium))
-          }
-          .buttonStyle(.bordered)
-          .haruTooltip(String(localized: "Paste map link"))
-          .controlSize(.small)
+        HStack {
+          let mapTitle = showingMap ? String(localized: "Hide map") : String(localized: "Pick on map")
+          NativeChoice(label: mapTitle, title: mapTitle, symbol: "map", action: { showingMap.toggle() })
+          let paste = String(localized: "Paste map link")
+          NativeChoice(label: paste, title: paste, symbol: "link", action: { showingLinkInput.toggle() })
         }
-
         if showingLinkInput {
-          VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 6) {
-              HaruTextField(
-                title: "Map URL",
-                text: $linkText,
-                placeholder: "Naver, Kakao, Google, or Apple Maps URL…",
-                variant: .subtle,
-                scale: .compact,
-                showClearButton: true,
-                validation: linkError.map { .error($0) } ?? .valid
-              )
-              HaruButton("Add") {
-                if let parsed = MapProviderAdapter.parseSharedLink(linkText) {
-                  addPlace(parsed)
-                  linkText = ""
-                  linkError = nil
-                  showingLinkInput = false
-                } else {
-                  linkError = "Paste a valid Naver Map, KakaoMap, Google Maps, or Apple Maps link."
-                }
-              }
-              .buttonStyle(.haru(.primary, scale: .compact))
+          HStack {
+            PopoverField(text: $linkText, placeholder: "Naver, Kakao, Google, or Apple Maps URL…",
+              label: String(localized: "Map URL"), submit: submitLink)
+              .onChange(of: linkText) { linkError = nil }
+            let add = String(localized: "Add")
+            NativeChoice(label: add, title: add, action: submitLink)
               .disabled(linkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
           }
+          if let linkError { HaruFieldMessage(validation: .error(linkError)) }
         }
-
         if showingMap {
-          MapReader { reader in
-            Map {
-              if locator.isAuthorized {
-                UserAnnotation()
-              }
-              if let point = customPin {
-                Marker("Selected", coordinate: point)
-              }
-            }
-            .onTapGesture { location in
-              guard let point = reader.convert(location, from: .local) else { return }
-              customPin = point
-              let label =
-                searcher.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "Pinned Location"
-                : searcher.query.trimmingCharacters(in: .whitespacesAndNewlines)
-              addPlace(
-                PlaceEntry(
-                  name: label,
-                  latitude: point.latitude,
-                  longitude: point.longitude,
-                  recordedAt: Date()
-                ))
-            }
+          JournalPinMap(pin: customPin, authorized: locator.isAuthorized) { point in
+            customPin = point
+            addPlace(PlaceEntry(name: query.isEmpty ? "Pinned Location" : query,
+              latitude: point.latitude, longitude: point.longitude, recordedAt: Date()))
           }
           .frame(height: 170)
           .clipShape(.rect(cornerRadius: 8))
@@ -1013,10 +683,71 @@
       }
       .padding(14)
       .frame(width: 330)
-      .onAppear { searchFocused = true }
+      .disabled(w.item(row.id)?.trashed != false || Privacy.shared.locked)
+      .onChange(of: searcher.query) { resolution?.cancel() }
+      .onDisappear {
+        resolution?.cancel()
+        locator.cancel()
+      }
+    }
+
+    private var placeGroups: [JournalControls.Group] {
+      var groups = [JournalControls.Group]()
+      if !current.isEmpty {
+        groups.append(.init(heading: String(localized: "Attached places"), rows: current.map(attached)))
+      }
+      if !searcher.completions.isEmpty {
+        let rows = searcher.completions.map { completion in
+          JournalControls.Row(choice: NativeChoice(label: completion.title, title: completion.title,
+            subtitle: completion.subtitle.isEmpty ? nil : completion.subtitle, action: {
+              let submitted = query
+              resolution?.cancel()
+              resolution = Task {
+                let place = await searcher.resolve(completion)
+                guard !Task.isCancelled, submitted == query else { return }
+                addPlace(place)
+                searcher.query = ""
+              }
+            }), available: !searcher.resolving)
+        }
+        groups.append(.init(heading: String(localized: "Suggestions"), rows: rows))
+      } else if !query.isEmpty {
+        let title = String(localized: "Use \"\(query)\"")
+        groups.append(.init(rows: [.init(choice: NativeChoice(label: title, title: title,
+          symbol: "plus.circle.fill", tint: Kind.journal.tint, action: submitQuery))]))
+      } else {
+        let rows = w.savedPlaces.prefix(6).map { place in
+          JournalControls.Row(choice: NativeChoice(label: place.name, title: place.name,
+            symbol: "clock.arrow.circlepath", action: {
+              var copy = place
+              copy.id = UUID().uuidString
+              copy.recordedAt = Date()
+              addPlace(copy)
+            }))
+        }
+        if !rows.isEmpty { groups.append(.init(heading: String(localized: "Recent places"), rows: rows)) }
+      }
+      return groups
+    }
+
+    private func attached(_ place: PlaceEntry) -> JournalControls.Row {
+      let open = String(localized: "Open in \(MapProviderAdapter.preferredProvider.displayName)")
+      let menus = ExternalMapProvider.allCases.map { provider in
+        NativeChoice.Item(title: String(localized: "Open in \(provider.displayName)"), symbol: provider.systemImage) {
+          MapProviderAdapter.open(place, provider: provider)
+        }
+      }
+      return .init(choice: NativeChoice(label: "\(place.name), \(open)", title: place.name, subtitle: place.address,
+        symbol: "mappin.circle.fill", tint: Kind.journal.tint, action: { MapProviderAdapter.open(place) }),
+        help: open, accessories: [
+          NativeChoice(label: String(localized: "Choose map app"), title: "", symbol: "chevron.down", items: menus),
+          NativeChoice(label: String(localized: "Remove location"), title: "", symbol: "xmark.circle.fill",
+            action: { removePlace(place) })
+        ])
     }
 
     private func addPlace(_ place: PlaceEntry) {
+      guard w.item(row.id)?.trashed == false, !Privacy.shared.locked else { return }
       var list = current
       if let idx = list.firstIndex(where: { $0.name.caseInsensitiveCompare(place.name) == .orderedSame }) {
         list[idx] = place
@@ -1027,6 +758,7 @@
     }
 
     private func removePlace(_ place: PlaceEntry) {
+      if place.latitude == customPin?.latitude && place.longitude == customPin?.longitude { customPin = nil }
       let list = current.filter { $0.id != place.id }
       w.setPlaces(list, for: row)
     }

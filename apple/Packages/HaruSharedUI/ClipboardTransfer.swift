@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 // MARK: - Centralized Clipboard & Transfer Identifiers
 
 enum HaruClipboardTypes {
+  static let nativeFragmentID = "dev.ianpark.haru.native-fragment.v2"
   static let fragmentID = "dev.ianpark.haru.clipboard-fragment"
   static let markdownID = "dev.ianpark.haru.markdown"
   static let standardMarkdownID = "net.daringfireball.markdown"
@@ -26,6 +27,7 @@ enum HaruClipboardTypes {
     static let embeds = NSPasteboard.PasteboardType(embedsID)
     static let tsv = NSPasteboard.PasteboardType(tsvID)
     static let concealed = NSPasteboard.PasteboardType(concealedID)
+    static let svg = NSPasteboard.PasteboardType(UTType.svg.identifier)
     static let jpeg = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
     static let heic = NSPasteboard.PasteboardType(UTType.heic.identifier)
     static let webp = NSPasteboard.PasteboardType(UTType.webP.identifier)
@@ -68,6 +70,7 @@ struct HaruTransferTask: Codable, Equatable, Sendable {
   var description: String?
   var priority: Int64?
   var labels: [String] = []
+  var taskDate: TaskDate?
   var dueDate: Double?
   var scheduledDate: Double?
   var estimate: Int64?
@@ -142,6 +145,7 @@ struct HaruPlannedTask: Codable, Equatable, Sendable {
   let description: String?
   let priority: Int64?
   let labels: [String]?
+  let taskDate: TaskDate?
   let dueDate: Double?
   let scheduledDate: Double?
   let estimate: Int64?
@@ -366,7 +370,7 @@ enum HaruClipboard {
       if !fileURLs.isEmpty {
         req.attachmentCount = fileURLs.count
       } else if board.availableType(from: [
-        .png, .tiff, .pdf, HaruClipboardTypes.jpeg, HaruClipboardTypes.heic, HaruClipboardTypes.webp,
+        HaruClipboardTypes.svg, .png, .tiff, .pdf, HaruClipboardTypes.jpeg, HaruClipboardTypes.heic, HaruClipboardTypes.webp,
       ]) != nil {
         req.attachmentCount = 1
       }
@@ -431,6 +435,7 @@ enum HaruClipboard {
       }
 
       let typedMedia: [(NSPasteboard.PasteboardType, String)] = [
+        (HaruClipboardTypes.svg, "Image.svg"),
         (.png, "Image.png"),
         (HaruClipboardTypes.jpeg, "Image.jpg"),
         (HaruClipboardTypes.heic, "Image.heic"),
@@ -496,5 +501,214 @@ enum HaruClipboard {
       }
     }
     return results
+  }
+}
+
+// Capture the selected UTF-16 span once. Only explicit transfer operations load media.
+// The semantic representation can be prepared without touching a native
+// view. Both synchronous and promised transfers validate through Rust.
+struct EditorFragmentExport: Sendable {
+  let fragment: HaruRichClipboardFragment
+  let data: Data?
+  let output: FragmentRepresentations?
+
+  init(text: String, runs: [RichRun], placements: [HaruClipboardEmbed]) {
+    fragment = HaruRichClipboardFragment(text: text, runs: runs, embeds: placements)
+    data = try? JSONEncoder().encode(fragment)
+    output = data.flatMap(FragmentRepresentations.export)
+  }
+}
+
+@MainActor struct EditorTransfer {
+  // A successful v2 export already validated these exact bytes. Keep only
+  // one bounded, media-free entry for an immediate internal cut and paste.
+  fileprivate static var lastExport: (data: Data, fragment: HaruRichClipboardFragment)?
+  let fragment: HaruRichClipboardFragment
+  let native: Data?
+  let markdown: String
+  let plain: String
+  let html: String
+  let tsv: String?
+  let visible: NSAttributedString
+
+  init(_ selection: NSAttributedString, prepared: EditorFragmentExport? = nil) {
+    let all = NSRange(location: 0, length: selection.length)
+    let runs = prepared?.fragment.runs ?? RichDocument.runs(in: selection)
+    var placements: [HaruClipboardEmbed] = []
+    var remaining = 32 * 1024 * 1024
+    if prepared == nil {
+      selection.enumerateAttribute(.attachment, in: all) { value, range, _ in
+        guard let embed = value as? HaruEmbedAttachment else { return }
+        var bytes: Data?
+        if remaining > 0, embed.kindRaw != "entity", let data = embed.loadData?(),
+          data.count <= min(16 * 1024 * 1024, remaining)
+        {
+          bytes = data
+          remaining -= data.count
+        }
+        placements.append(HaruClipboardEmbed(offset: range.location, embedID: embed.embedID,
+          mediaKey: embed.mediaKey, title: embed.title, kindRaw: embed.kindRaw,
+          displayFraction: embed.displayFraction, data: bytes))
+      }
+    }
+    let export = prepared ?? EditorFragmentExport(text: selection.string, runs: runs, placements: placements)
+    fragment = export.fragment
+    let data = export.data
+    let output = export.output
+    let rich: NSAttributedString
+    if prepared != nil {
+      // The snapshot provider already excluded hidden syntax and attachments.
+      rich = selection
+    } else {
+      let stripped = NSMutableAttributedString(attributedString: selection)
+      selection.enumerateAttribute(Formatting.syntax, in: all, options: .reverse) { value, range, _ in
+        if value != nil { stripped.deleteCharacters(in: range) }
+      }
+      rich = stripped
+    }
+    // Source selections with hidden delimiters must re-enter through Markdown.
+    native = output != nil && (rich.length == selection.length || !placements.isEmpty) ? data : nil
+    Self.lastExport = nil
+    if let native, selection.length >= 32_768, native.count <= 4 * 1024 * 1024, placements.isEmpty {
+      Self.lastExport = (native, fragment)
+    }
+    visible = rich
+    if let output, !runs.isEmpty || !placements.isEmpty || fragment.richBlocks.blocks.contains(where: { $0.kind == .list }) {
+      markdown = output.markdown
+      plain = output.plain
+      html = output.html
+      tsv = output.tsv
+    } else {
+      // Source mode retains literal Markdown and uses TextKit's visible styling.
+      markdown = selection.string.replacingOccurrences(of: "\u{fffc}", with: "")
+      plain = rich.string.replacingOccurrences(of: "\u{fffc}", with: "")
+      html = Formatting.visualHTML(rich).replacingOccurrences(of: "\u{fffc}", with: "")
+      tsv = markdown.contains("|") ? haruTableToTsv(markdown: markdown) : nil
+    }
+  }
+
+  static func read(plain: String?, uri: String?, selected: String?, fragment: Data?,
+    markdown: String?, html: Data?, tsv: String?, rtf: () -> NSAttributedString?) -> String?
+  {
+    if fragment == nil, markdown == nil, let plain, RichDocument.prefersRendererSource(plain) {
+      return plain
+    }
+    let request = HaruPastePlanRequest(destination: .richText,
+      haruFragment: fragment.flatMap { String(data: $0, encoding: .utf8) },
+      html: html.flatMap { $0.count <= 2 * 1024 * 1024 ? String(data: $0, encoding: .utf8) : nil },
+      markdown: markdown, plainText: plain, tabularText: tsv, uri: uri, selectedText: selected)
+    let plan = HaruClipboardPlanner.plan(request)
+    if let text = plan?.text, plan?.sourceFormat != "plain-text", !text.isEmpty { return text }
+    if let rich = rtf(), rich.length > 0 { return Formatting.markdown(rich) }
+    return plan?.text ?? plain
+  }
+}
+
+extension HaruRichClipboardFragment {
+  @MainActor static func decode(_ data: Data?) -> Self? {
+    if let data, let cached = EditorTransfer.lastExport, data == cached.data {
+      EditorTransfer.lastExport = nil
+      return cached.fragment
+    }
+    guard let data, data.count <= HaruClipboardTypes.maxBatchAttachmentBytes,
+      let json = String(data: data, encoding: .utf8), haruValidateRichFragment(fragmentJson: json)
+    else { return nil }
+    return try? JSONDecoder().decode(Self.self, from: data)
+  }
+
+  @MainActor func attributed(resolve: (HaruClipboardEmbed) -> HaruEmbedAttachment?) -> NSMutableAttributedString {
+    let part = RichDocument(body: text, runs: runs, embeds: [], renderObjects: false).attributed()
+    for embed in embeds.reversed() {
+      let span = NSRange(location: embed.offset, length: 1)
+      if let attachment = resolve(embed), !attachment.isUnavailable {
+        part.addAttribute(.attachment, value: attachment, range: span)
+      } else {
+        part.replaceCharacters(in: span, with: NSAttributedString(string: embed.title))
+      }
+    }
+    return part
+  }
+}
+
+// Keep board-specific decoding lazy. A paste in code never imports a file or
+// evaluates a rich fragment, and a selected label wins over a copied URL's styling.
+@MainActor enum EditorPaste {
+  case rich(NSAttributedString)
+  case text(String)
+  case attachments([(Data, String)])
+  case handled
+  case fallback
+
+  static func insideFence(_ text: String, at offset: Int) -> Bool {
+    let ns = text as NSString
+    let prefix = ns.substring(to: min(offset, ns.length))
+    var fence: (Character, Int)?
+    for line in prefix.components(separatedBy: "\n") {
+      let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard let mark = trimmed.first, mark == "`" || mark == "~" else { continue }
+      let count = trimmed.prefix { $0 == mark }.count
+      guard count >= 3 else { continue }
+      if let (open, length) = fence {
+        if open == mark, count >= length, count == trimmed.count { fence = nil }
+      } else {
+        fence = (mark, count)
+      }
+    }
+    return fence != nil
+  }
+
+  static func resolve(_ embed: HaruClipboardEmbed,
+    local: ((String) -> HaruEmbedAttachment?)?,
+    importEmbed: ((HaruClipboardEmbed) -> HaruEmbedAttachment?)?
+  ) -> HaruEmbedAttachment? {
+    if let existing = local?(embed.embedID), !existing.isUnavailable { return existing }
+    return importEmbed?(embed)
+  }
+
+  static func richText(_ value: String, embeds: [DocumentEmbed],
+    local: ((String) -> HaruEmbedAttachment?)?, configure: (HaruEmbedAttachment) -> Void
+  ) -> NSAttributedString {
+    let document = RichDocument.pasted(value, embeds: embeds)
+    let part = document.attributed()
+    for embed in document.embeds where embed.offset >= 0 && embed.offset < part.length {
+      guard part.mutableString.character(at: embed.offset) == 0xfffc,
+        let attachment = local?(embed.id) else { continue }
+      configure(attachment)
+      part.addAttribute(.attachment, value: attachment, range: NSRange(location: embed.offset, length: 1))
+    }
+    return part
+  }
+
+  static func route(
+    storage: NSAttributedString, selection: NSRange, rich: Bool,
+    plain: String?, uri: String?, markdown: @autoclosure () -> String?,
+    native: @autoclosure () -> Data?,
+    resolve: (HaruClipboardEmbed) -> HaruEmbedAttachment?,
+    copiedEmbeds: @autoclosure () -> [DocumentEmbed] = [],
+    local: ((String) -> HaruEmbedAttachment?)? = nil,
+    configure: (HaruEmbedAttachment) -> Void = { _ in },
+    attachments: () -> [(Data, String)],
+    readText: (String?) -> String?
+  ) -> EditorPaste {
+    if rich, case .code(let language) = RichDocument.insertionContext(in: storage, at: selection.location) {
+      guard let raw = plain ?? markdown() else { return .handled }
+      return .rich(NSAttributedString(string: raw, attributes: [RichRun.key("fence"): language]))
+    }
+    if !rich, insideFence(storage.string, at: selection.location) {
+      guard let raw = plain ?? markdown() else { return .handled }
+      return .text(raw)
+    }
+    let selected = selection.length > 0 ? (storage.string as NSString).substring(with: selection) : nil
+    if let selected, let url = uri ?? plain,
+      let link = HaruClipboardPlanner.smartLink(url: url, selected: selected) {
+      return rich ? .rich(RichDocument.pasted(link).attributed()) : .text(link)
+    }
+    if rich, let fragment = HaruRichClipboardFragment.decode(native()) {
+      return .rich(fragment.attributed(resolve: resolve))
+    }
+    let files = attachments()
+    if !files.isEmpty { return .attachments(files) }
+    guard let value = readText(selected) else { return .fallback }
+    return rich ? .rich(richText(value, embeds: copiedEmbeds(), local: local, configure: configure)) : .text(value)
   }
 }

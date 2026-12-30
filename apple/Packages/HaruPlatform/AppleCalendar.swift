@@ -140,14 +140,15 @@
         }
         let morning = Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: day) ?? day
         let now = Date()
-        let start =
+        let fallback =
           Calendar.current.isDateInToday(day) && morning < now
           ? Date(
             timeIntervalSinceReferenceDate: (now.timeIntervalSinceReferenceDate / 900).rounded(.up)
               * 900) : morning
+        let start = task.taskDate?.kind == .timeRange ? task.scheduledStart ?? fallback : fallback
         do {
           let proposed = try TaskAccess.calendarBlock(
-            task, start: start, minutes: task.duration.map { min($0, 1440) })
+            task, start: start, minutes: (task.taskDate?.reservedMinutes ?? task.estimate).map { min($0, 1440) })
           error = nil
           draft = Draft(
             task: task, start: start, minutes: Int(proposed.end.timeIntervalSince(start) / 60),
@@ -286,7 +287,7 @@
         error = "Connect a writable Apple Calendar to create time blocks."
         return false
       }
-      let duration = max(5, min(1440, minutes ?? task.duration ?? 30))
+      let duration = max(5, min(1440, minutes ?? task.taskDate?.reservedMinutes ?? task.estimate ?? 30))
       let calendarID = calendar.calendarIdentifier
       let id = UUID().uuidString
       let preview = Appointment(id: id, title: task.title, calendar: calendar.title, identifier: id,

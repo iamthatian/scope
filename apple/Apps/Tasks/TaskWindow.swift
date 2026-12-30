@@ -94,9 +94,19 @@ final class TaskWindowContent: NSView {
       pane.projection = w.dropProjection.objectWillChange.sink { [weak self] _ in self?.needsLayout = true }
       panes[key] = pane
     }
+    let previous = pane.rect
+    let surface = pane.current
     pane.owner = owner
     pane.rect = rect
     refresh(w)
+    // The native task surface lives underneath the SwiftUI split view.
+    // Match its slide without rerunning list layout for intermediate widths.
+    if w === workspace, let surface, surface === pane.current,
+      abs(previous.minX - rect.minX) > 1, !inLiveResize,
+      NSApp.currentEvent?.type != .leftMouseDragged,
+      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      surface.layer?.slideFromPreviousOrigin(previous.minX - rect.minX)
+    }
   }
 
   func remove(_ w: TaskList, owner: UUID) {
@@ -111,6 +121,7 @@ final class TaskWindowContent: NSView {
 
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
     needsLayout = true
   }
   override func viewDidChangeBackingProperties() {
@@ -118,7 +129,11 @@ final class TaskWindowContent: NSView {
     needsLayout = true
   }
   override var wantsUpdateLayer: Bool { true }
-  override func updateLayer() { layer?.backgroundColor = paper.cgColor }
+  override func updateLayer() {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      layer?.backgroundColor = paper.cgColor
+    }
+  }
 
   override func layout() {
     super.layout()
@@ -273,8 +288,12 @@ final class TaskWindowContent: NSView {
   }
 }
 
-private final class TaskWindow: NSWindow {
+private final class TaskWindow: HaruPointerWindow {
   override func sendEvent(_ event: NSEvent) {
+    if contentView?.subviews.last is ViewerHost {
+      super.sendEvent(event)
+      return
+    }
     if event.type == .leftMouseDown || event.type == .rightMouseDown {
       (contentView as? TaskWindowContent)?.activatePane(at: event.locationInWindow)
     }

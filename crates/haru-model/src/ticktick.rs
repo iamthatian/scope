@@ -143,10 +143,18 @@ pub fn parse(input: &str, zone: &str) -> Result<Value> {
         let planned = date(row.start_date, tz)?;
         let due = date(row.due_date, tz)?;
         let base = planned.or(due);
+        let mut task_date = None;
+        if let Some(at) = base {
+            let end = due.filter(|b| *b > at).map(|b| b as f64);
+            let timed = crate::recurrence::local(at as f64, tz)?.time() != chrono::NaiveTime::MIN
+                || crate::recurrence::local(end.unwrap_or(at as f64), tz)?.time()
+                    != chrono::NaiveTime::MIN;
+            task_date = Some(crate::task_date::TaskDate::new(at as f64, end, timed, tz)?);
+        }
         let repeat = base.and_then(|t| repeat(row.repeat, t, tz));
         let reminder = base.and_then(|t| alert(row.reminder, t));
         let section = (!row.column_name.is_empty()).then_some(row.column_name);
-        rows.push(json!({"folder":row.folder_name,"list":row.list_name,"tags":row.tags,"section":section,"created":date(row.created_time,tz)?,"recurrence":repeat,"reminder":reminder,"title":row.title,"body":body.trim(),"priority":priority,"planned":planned,"date":due,"completed":date(row.completed_time,tz)?,"closed":completed,"parent":row.parent_id}));
+        rows.push(json!({"folder":row.folder_name,"list":row.list_name,"tags":row.tags,"section":section,"created":date(row.created_time,tz)?,"recurrence":repeat,"reminder":reminder,"title":row.title,"body":body.trim(),"priority":priority,"taskDate":task_date,"completed":date(row.completed_time,tz)?,"closed":completed,"parent":row.parent_id}));
     }
     for row in &mut rows {
         row["parent"] = json!(row["parent"]
@@ -164,7 +172,7 @@ fn backup() {
     let s="Version:7\nTitle,List Name,Status,Content,taskId,parentId,Due Date,Priority\n하루,Home,0,\"one, two\nthree\",a,,2001-01-01,5\nChild,Home,1,,b,a,,0";
     let r = parse(s, "Asia/Seoul").unwrap();
     assert_eq!(r["rows"][1]["parent"], 0);
-    assert_eq!(r["rows"][0]["date"], -32400);
+    assert_eq!(r["rows"][0]["taskDate"]["start"], -32400.0);
     assert_eq!(r["rows"][0]["priority"], 3);
     assert!(parse("Title\nx", "UTC").is_err());
 }

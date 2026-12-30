@@ -1,5 +1,6 @@
 //! Calendar recurrence uses Foundation's 2001 epoch only at the JSON boundary.
 //! Keep a nominal cursor independent of the editable planned date.
+use crate::task_date::{self, TaskDate};
 use crate::{field, Result};
 use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
@@ -70,6 +71,23 @@ pub fn check(row: &Value) -> Result<()> {
     }
     Ok(())
 }
+fn advance(row: &mut Value, date: Option<TaskDate>, old: f64, at: f64, tz: Tz) -> Result<()> {
+    let next = match date {
+        Some(d) => d.moved(at)?,
+        None => TaskDate::new(at, None, true, tz)?,
+    };
+    if let Some(reminder) = row["reminder"].as_f64() {
+        let offset = local(reminder, tz)? - local(old, tz)?;
+        row["reminder"] = json!(resolve(
+            tz,
+            local(next.start, tz)?
+                .checked_add_signed(offset)
+                .ok_or("Reminder overflow")?
+        )?);
+    }
+    task_date::set(row, Some(next))
+}
+
 fn next(rule: &Value, now: f64, skip: bool) -> Result<Option<f64>> {
     let index = rule["index"].as_u64().ok_or("Missing index")? + 1;
     if rule["limit"].as_u64().is_some_and(|n| index >= n) {
@@ -177,8 +195,9 @@ pub fn toggle(row: &mut Value, now: f64, skip: bool) -> Result<()> {
     }
     let rule = row["recurrence"].clone();
     let nominal = rule["cursor"].as_f64().ok_or("Missing date")?;
-    let scheduled = row["planned"].as_f64().unwrap_or(nominal);
-    let event = json!({"scheduled":scheduled,"at":now,"skipped":skip});
+    let date = task_date::read(row)?;
+    let scheduled = date.map_or(nominal, |d| d.start);
+    let event = json!({"taskDate":date,"scheduled":scheduled,"at":now,"skipped":skip});
     if row["history"].is_null() {
         row["history"] = json!([])
     }
@@ -188,18 +207,7 @@ pub fn toggle(row: &mut Value, now: f64, skip: bool) -> Result<()> {
         .push(event);
     if let Some(at) = next(&rule, now, skip)? {
         let tz = zone(&rule)?;
-        let delta = local(at, tz)?.date() - local(nominal, tz)?.date();
-        for key in ["date", "start", "reminder"] {
-            if let Some(old) = row[key].as_f64() {
-                row[key] = json!(resolve(
-                    tz,
-                    local(old, tz)?
-                        .checked_add_signed(delta)
-                        .ok_or("Date overflow")?
-                )?);
-            }
-        }
-        row["planned"] = json!(at);
+        advance(row, date, scheduled, at, tz)?;
         row["recurrence"]["cursor"] = json!(at);
         row["recurrence"]["index"] = json!(rule["index"].as_u64().unwrap() + 1);
         if rule["reset"] == true {
@@ -251,10 +259,10 @@ mod tests {
         t["recurrence"]["limit"] = json!(3);
         t["planned"] = json!(5000);
         toggle(&mut t, 12., false).unwrap();
-        assert_eq!(t["planned"], 172800.);
+        assert_eq!(t["taskDate"]["start"], 172800.);
         assert_eq!(t["body"], "- [ ] A\n~~~\n- [x] B\n~~~");
         toggle(&mut t, 13., true).unwrap();
-        assert_eq!(t["planned"], 345600.);
+        assert_eq!(t["taskDate"]["start"], 345600.);
         toggle(&mut t, 14., false).unwrap();
         assert_eq!(t["completed"], 14.);
         assert_eq!(t["history"][1]["skipped"], true);
@@ -318,7 +326,7 @@ fn yearly_leap_day_recovers_and_last_skip_cancels() {
     for _ in 0..4 {
         toggle(&mut task, 10., false).unwrap();
     }
-    assert_eq!(task["planned"], instant(2028));
+    assert_eq!(task["taskDate"]["start"], instant(2028));
     toggle(&mut task, 12., true).unwrap();
     assert_eq!(task["canceled"], 12.);
     assert!(task["completed"].is_null());
@@ -344,7 +352,10 @@ pub fn advance_project(project: &mut Value, members: &mut [Value], now: f64) -> 
         let tz = zone(rule)?;
         let delta = local(at, tz)?.date() - local(cursor, tz)?.date();
         for task in members {
-            let event = json!({"at":task["completed"],"skipped":false,"scheduled":task["planned"].as_f64().unwrap_or(cursor)});
+            let date = task_date::read(task)?;
+            let old = date.map_or(cursor, |d| d.start);
+            let event =
+                json!({"at":task["completed"],"skipped":false,"scheduled":old,"taskDate":date});
             if task["history"].is_null() {
                 task["history"] = json!([])
             }
@@ -356,19 +367,13 @@ pub fn advance_project(project: &mut Value, members: &mut [Value], now: f64) -> 
                 .ok_or("Invalid task")?
                 .remove("snoozedUntil");
             task["completed"] = Value::Null;
-            if task["planned"].is_null() {
-                task["planned"] = json!(cursor)
-            }
-            for key in ["planned", "start", "date", "reminder"] {
-                if let Some(old) = task[key].as_f64() {
-                    task[key] = json!(resolve(
-                        tz,
-                        local(old, tz)?
-                            .checked_add_signed(delta)
-                            .ok_or("Calendar overflow")?
-                    )?);
-                }
-            }
+            let target = resolve(
+                tz,
+                local(old, tz)?
+                    .checked_add_signed(delta)
+                    .ok_or("Calendar overflow")?,
+            )?;
+            advance(task, date, old, target, tz)?;
             if rule["reset"] == true {
                 task["body"] = json!(reset(field(task, "body")?));
             }

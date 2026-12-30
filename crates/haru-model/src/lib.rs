@@ -27,6 +27,7 @@ pub mod projects;
 pub mod recurrence;
 pub mod review;
 pub mod tasks;
+pub mod task_date;
 pub mod productivity;
 pub mod ticktick;
 pub mod writing;

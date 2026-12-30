@@ -36,8 +36,11 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
     if action.starts_with("sync") {
         return store.sync(v);
     }
+    if let Command::DocumentRecovery(q) = command {
+        return store.recovery(&q.command, q.ticket);
+    }
     let version = store.version()?;
-    let index = v["index"].as_str();
+    let index = v["index"].as_str().filter(|_| !store.recovery_only());
     let refresh = |store: &Store| {
         if let Some(path) = index {
             let _ = store.index(path, None);
@@ -69,6 +72,9 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
         ),
         Command::File(_) => Ok(json!({"payload":store.file(field(v,"name")?)?})),
         Command::Backup(_) => {
+            if store.recovery_only() || store.recovery_count()? > 0 {
+                return Err("Automatic backup paused during document recovery.".into());
+            }
             let (items, groups) = haru_model::organization::catalog(store.domain(), store.rows()?);
             let bodies = items.iter().chain(&groups)
                 .flat_map(haru_storage::media::row_references)
@@ -110,16 +116,27 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
         Command::Filter(_) => Ok(json!({"rows":store.filtered(&v["filter"])?})),
         Command::Search(_) => Ok(json!({"rows":store.search(field(v,"data")?)?})),
         Command::Load(_) | Command::LoadChanges(_) | Command::Previews(_) => {
-            if v["version"].as_i64() == Some(version) {
+            if v["version"].as_i64() == Some(version) && !store.recovery_only() {
                 return Ok(json!({}));
             }
-            if let Command::LoadChanges(q)=command {
-                if let Some(rows)=store.changed_items(q.version,version)? {
-                    return Ok(json!({"rows":rows,"version":version,"changed":true}));
+            if !store.recovery_only() {
+                if let Command::LoadChanges(q) = command {
+                    if let Ok(Some(rows)) = store.changed_items(q.version,version) {
+                        return Ok(json!({"rows":rows,"version":version,"changed":true}));
+                    }
                 }
             }
-            let (mut rows, groups) =
-                haru_model::organization::catalog(store.domain(), store.rows()?);
+            // A document can also become unreadable after a successful upgrade.
+            // Retry the full load once after preserving the affected records.
+            let (catalog, version) = match store.rows() {
+                Ok(rows) => (rows, version),
+                Err(haru_model::Error::Json(_) | haru_model::Error::Invalid(_)) if !store.recovery_only() => {
+                    store.reconcile_documents()?;
+                    (store.rows()?, store.version()?)
+                }
+                Err(error) => return Err(error),
+            };
+            let (mut rows, groups) = haru_model::organization::catalog(store.domain(), catalog);
             if action == "previews" {
                 if store.domain() != Domain::Tasks {
                     return Err("Task previews only".into());
@@ -149,11 +166,12 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
                 return Ok(json!({"rows":rows,"version":version}));
             }
             let paths = haru_model::organization::paths(&groups);
+            let mut reply = json!({"rows":rows,"groups":groups,"paths":paths,"version":version,
+                "recoveryIDs":store.recovery_ids()?,"recoveryOnly":store.recovery_only()});
             if store.domain() == Domain::Tasks {
-                let list_tree = haru_model::hierarchy::ListTree::from_rows(&groups).to_json();
-                return Ok(json!({"rows":rows,"groups":groups,"paths":paths,"listTree":list_tree,"version":version}));
+                reply["listTree"] = haru_model::hierarchy::ListTree::from_rows(&groups).to_json();
             }
-            Ok(json!({"rows":rows,"groups":groups,"paths":paths,"version":version}))
+            Ok(reply)
         }
         Command::JournalReview(_) if store.domain() == Domain::Journal => {
             let edges = v["boundaries"].as_array().ok_or("Missing date range")?;

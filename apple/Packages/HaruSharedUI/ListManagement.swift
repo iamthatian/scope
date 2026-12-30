@@ -28,6 +28,7 @@
       HStack(spacing: 2) {
         TextField("List name", text: $draft)
           .textFieldStyle(.plain)
+          .focusEffectDisabled()
           .lineLimit(1)
           .focused($focused)
           .task { focused = true }
@@ -123,7 +124,7 @@
     ]
 
     static let colors: [(id: String, name: String, color: Color)] =
-      [("default", String(localized: "Default"), .secondary)]
+      [("default", String(localized: "Default"), HaruColors.navAllTasks)]
       + HaruPaletteColor.allCases.map { ($0.rawValue, $0.localizedName, $0.color) }
 
     static func resolvedSymbol(for stored: String?) -> String {
@@ -132,8 +133,8 @@
     }
 
     static func color(for key: String?) -> Color {
-      guard let key, !key.isEmpty, key != "default" else { return .secondary }
-      return HaruPaletteColor(rawValue: key.lowercased())?.color ?? .secondary
+      guard let key, !key.isEmpty, key != "default" else { return HaruColors.navAllTasks }
+      return HaruPaletteColor(rawValue: key.lowercased())?.color ?? HaruColors.navAllTasks
     }
 
     static func colorName(for key: String?) -> String {
@@ -332,6 +333,8 @@
             placeholder: "List name",
             variant: .form,
             scale: .regular,
+            leadingIcon: ListAppearancePalette.resolvedSymbol(for: icon),
+            leadingIconColor: ListAppearancePalette.color(for: color),
             onSubmit: { submit() }
           )
         }
@@ -368,24 +371,6 @@
         ListColorPickerGrid(selectedColor: $color)
 
         ListIconPickerGrid(selectedIcon: $icon, selectedColor: color)
-
-        HStack(spacing: 8) {
-          Image(systemName: ListAppearancePalette.resolvedSymbol(for: icon))
-            .font(.system(size: 13.5))
-            .foregroundStyle(ListAppearancePalette.color(for: color))
-            .frame(width: 18)
-          Text(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "New list") : name)
-            .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .secondary : .primary)
-            .lineLimit(1)
-          Spacer()
-          Text("Preview")
-            .font(.caption2)
-            .foregroundStyle(.tertiary)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(HaruColors.primaryTone(opacity: 0.04), in: RoundedRectangle(cornerRadius: 8))
 
         HStack {
           Spacer()

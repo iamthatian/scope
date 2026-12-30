@@ -10,7 +10,7 @@ enum TooltipStyle {
   static let borderWidth: CGFloat = 1
   static let maxWidth: CGFloat = 280
   static let estimatedHeight: CGFloat = 32
-  static let shadowRadius: CGFloat = 8
+  static let shadowRadius: CGFloat = 4
 
   static var titleFont: Font {
     #if os(macOS)
@@ -93,13 +93,7 @@ struct TooltipBubble: View {
           }
         }
 
-        if !item.details.isEmpty {
-          VStack(alignment: .leading, spacing: 6) {
-            ForEach(item.details) { detail in
-              detailRow(detail)
-            }
-          }
-        } else if let description = trimmedDescription, !description.isEmpty {
+        if let description = trimmedDescription, !description.isEmpty {
           Text(description)
             .font(TooltipStyle.descriptionFont)
             .foregroundStyle(HaruColors.textSecondary)
@@ -107,6 +101,14 @@ struct TooltipBubble: View {
             .lineSpacing(1.5)
             .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
+        }
+        if !item.details.isEmpty {
+          Divider()
+          VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(item.details.enumerated()), id: \.offset) { _, detail in
+              detailRow(detail)
+            }
+          }
         }
       }
       .padding(.horizontal, isRich ? TooltipStyle.richHorizontalPadding : TooltipStyle.horizontalPadding)

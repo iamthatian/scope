@@ -2,6 +2,42 @@ import SwiftUI
 
 /// Platform-appropriate sizing, spacing, and corner-radius tokens for Haru controls.
 enum HaruMetrics {
+  /// Shared geometry for transient selection menus and dropdowns.
+  /// Keep picker implementations on these tokens so menu density stays coherent.
+  enum Menu {
+    static let width: CGFloat = 276
+    static var rowHeight: CGFloat {
+      #if os(macOS)
+        28
+      #else
+        44
+      #endif
+    }
+    static let iconSize: CGFloat = 16
+    static let textSize: CGFloat = 13
+    static let iconTextSpacing: CGFloat = 7
+    static let hierarchyIndent: CGFloat = 18
+    static let padding: CGFloat = 6
+    static let cornerRadius: CGFloat = 10
+    static let maxHeight: CGFloat = 360
+    static let rowSpacing: CGFloat = 0
+    static let rowInset = HaruMetrics.inputHorizontalPadding
+    static let rowRadius = cornerRadius - 4
+    static let accessorySize: CGFloat = 12
+    static let searchGap: CGFloat = 4
+    static let compactWidth: CGFloat = 196
+    static var searchHeight: CGFloat { max(32, rowHeight) }
+    static var listHeight: CGFloat { maxHeight - 2 * padding - searchHeight - searchGap }
+    static var iconColumn: CGFloat { iconSize + iconTextSpacing }
+  }
+  enum Settings {
+    static let pageSectionSpacing: CGFloat = 26
+    static let sectionContentSpacing: CGFloat = 8
+    static let rowSpacing: CGFloat = 10
+    static let cardPadding: CGFloat = 16
+    static let rowHeight: CGFloat = 38
+    static let controlGap: CGFloat = 12
+  }
   static let windowHeader: CGFloat = 44
   static let navigationWidth = 224.0
   static let inspectorWidth = 256.0
@@ -142,6 +178,10 @@ enum HaruMetrics {
 
 /// Shared motion curves that respect Reduce Motion.
 enum HaruMotion {
+  static func sidebar(reduceMotion: Bool) -> Animation? {
+    reduceMotion ? nil : .easeInOut(duration: 0.2)
+  }
+
   static func taskFeedback(reduceMotion: Bool) -> Animation? {
     reduceMotion ? nil : .easeOut(duration: 0.09)
   }

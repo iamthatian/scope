@@ -50,7 +50,7 @@
 
   extension TaskList {
     func headingDay(for row: Todo) -> Date? {
-      if scope == .today, filter.grouping == nil, filter.sort == nil, let date = row.planned,
+      if scope == .today, filter.grouping == nil, filter.sort == nil, let date = row.scheduledStart,
         date < Calendar.current.startOfDay(for: .now)
       {
         return date
@@ -234,15 +234,15 @@
           ? rows.filter { $0.completed == nil && !completedIDs.contains($0.id) }
           : rows
         let groups = Dictionary(grouping: activeRows) { row -> Int in
-          if let due = row.date, due < start { return 0 }
-          if let plan = row.planned, plan < start { return 1 }
-          return 2
+          if row.taskDate?.overdue() == true { return 0 }
+          if let date = row.taskDate, date.end != nil, date.start < start { return 2 }
+          return 1
         }
         var result = [TaskSection]()
-        if groups[0] != nil || groups[1] != nil {
+        if groups[0] != nil || groups[2] != nil {
           result = groups.keys.sorted().map {
             TaskSection(
-              day: nil, label: ["Overdue", "Carried over", "Today"][$0], rows: groups[$0] ?? [])
+              day: nil, label: ["Overdue", "Today", "Ongoing"][$0], rows: groups[$0] ?? [])
           }
         } else if !activeRows.isEmpty {
           result = [TaskSection(day: nil, rows: activeRows)]
@@ -287,20 +287,20 @@
 
     func creationContext(for section: TaskSection) -> TaskCreationContext {
       let projectID = group.isEmpty ? nil : group
-      let todayPlanned: Double? = scope == .today ? Date().timeIntervalSinceReferenceDate : nil
+      let todayDate: TaskDate? = scope == .today ? TaskDate(.now) : nil
 
       if let day = section.day {
         return TaskCreationContext(
           origin: .upcoming,
           projectId: projectID,
-          planned: day.timeIntervalSinceReferenceDate
+          taskDate: TaskDate(day)
         )
       }
       if let listID = section.listID {
         return TaskCreationContext(
           origin: .project,
           projectId: listID,
-          planned: todayPlanned
+          taskDate: todayDate
         )
       }
       if let stage = section.stage {
@@ -309,7 +309,7 @@
           origin: .listGroup,
           projectId: projectID,
           statusId: openStatus,
-          planned: todayPlanned
+          taskDate: todayDate
         )
       }
       if let mode = filter.grouping, mode != "None", let label = section.label {
@@ -319,7 +319,7 @@
           return TaskCreationContext(
             origin: .listGroup,
             projectId: projectID,
-            planned: todayPlanned,
+            taskDate: todayDate,
             priority: p > 0 ? p : nil
           )
         case "Tag":
@@ -327,36 +327,36 @@
             return TaskCreationContext(
               origin: .listGroup,
               projectId: projectID,
-              planned: todayPlanned,
+              taskDate: todayDate,
               labelIds: [tag.id]
             )
           }
           return TaskCreationContext(
             origin: .listGroup,
             projectId: projectID,
-            planned: todayPlanned
+            taskDate: todayDate
           )
         case "Project":
           if label == "Inbox" {
-            return TaskCreationContext(origin: .inbox, planned: todayPlanned)
+            return TaskCreationContext(origin: .inbox, taskDate: todayDate)
           }
           if let proj = catalog.groups(.project).first(where: { catalog.label($0.id) == label }) {
             return TaskCreationContext(
               origin: .project,
               projectId: proj.id,
-              planned: todayPlanned
+              taskDate: todayDate
             )
           }
           return TaskCreationContext(
             origin: .listGroup,
             projectId: projectID,
-            planned: todayPlanned
+            taskDate: todayDate
           )
         case "Section":
           return TaskCreationContext(
             origin: .listGroup,
             projectId: projectID,
-            planned: todayPlanned,
+            taskDate: todayDate,
             section: label == "No section" ? nil : label
           )
         case "Milestone":
@@ -364,14 +364,14 @@
           return TaskCreationContext(
             origin: .listGroup,
             projectId: projectID,
-            planned: todayPlanned,
+            taskDate: todayDate,
             milestoneId: milestoneID
           )
         default:
           return TaskCreationContext(
             origin: .listGroup,
             projectId: projectID,
-            planned: todayPlanned
+            taskDate: todayDate
           )
         }
       }
@@ -379,7 +379,7 @@
         return TaskCreationContext(
           origin: .today,
           projectId: projectID,
-          planned: Date().timeIntervalSinceReferenceDate
+          taskDate: TaskDate(.now)
         )
       }
       return currentCreationContext()
@@ -390,29 +390,10 @@
     let row: Todo
     let scope: Scope
     var sectionDate: Date? = nil
-    private func day(_ date: Date) -> String {
-      let calendar = Calendar.current
-      if calendar.isDateInToday(date) { return "today" }
-      if calendar.isDateInTomorrow(date) { return "tomorrow" }
-      if calendar.isDate(date, equalTo: Date(), toGranularity: .year) {
-        return date.formatted(.dateTime.month().day())
-      }
-      return date.formatted(date: .abbreviated, time: .omitted)
-    }
     var overdue: Bool {
-        row.date.map { $0 < Calendar.current.startOfDay(for: Date()) } == true
-        && row.completed == nil && row.canceled == nil
+      row.taskDate?.overdue() == true && row.completed == nil && row.canceled == nil
     }
-    var summary: String {
-      let planned = row.planned.flatMap {
-        date -> String? in
-        if scope == .today && Calendar.current.isDateInToday(date) { return nil }
-        if let sectionDate, Calendar.current.isDate(date, inSameDayAs: sectionDate) { return nil }
-        return "Planned " + day(date)
-      }
-      let deadline = row.date.map { (overdue ? "Overdue " : "Due ") + day($0) }
-      return [planned, deadline].compactMap { $0 }.joined(separator: " · ")
-    }
+    var summary: String { row.taskDate?.label ?? "" }
   }
 
   struct TaskSummary: View {
@@ -505,7 +486,7 @@
   }
 
   extension TaskList {
-    func droppedTasks(from values: [String], includeTrashed: Bool = false) -> [Todo] {
+    func droppedTasks(from values: [String], includeTrashed: Bool = false, expandSelection: Bool = true) -> [Todo] {
       let drag = DragSessionCoordinator.shared
       if values.count == 1, values.first == drag.localPayload, !drag.activeTaskIDs.isEmpty {
         let rows = orderedItems(drag.activeTaskIDs).filter { includeTrashed || !$0.trashed }
@@ -519,7 +500,7 @@
         guard let id = EntityRef.taskID(trimmed), let row = item(id),
           includeTrashed || !row.trashed
         else { continue }
-        if !row.trashed && selecting && selection.contains(row.id) {
+        if expandSelection && !row.trashed && selecting && selection.contains(row.id) {
           for selectedRow in visible where selection.contains(selectedRow.id) && !selectedRow.trashed {
             if seen.insert(selectedRow.id).inserted { result.append(selectedRow) }
           }
@@ -553,7 +534,7 @@
       }
       if let day = section.day {
         let needingChange = tasks.filter { row in
-          guard let planned = row.planned else { return true }
+          guard let planned = row.scheduledStart else { return true }
           return !Calendar.current.isDate(planned, inSameDayAs: day)
         }
         guard !needingChange.isEmpty else { return false }
@@ -624,7 +605,7 @@
       if scope == .today, section.label == "Today" {
         let today = Date()
         let needingChange = tasks.filter { row in
-          guard let planned = row.planned else { return true }
+          guard let planned = row.scheduledStart else { return true }
           return !Calendar.current.isDateInToday(planned)
         }
         guard !needingChange.isEmpty else { return false }
@@ -665,8 +646,9 @@
       for event in events {
         var task = Todo(
           title: event.title,
-          planned: plannedOverride ?? section?.day ?? event.start,
-          duration: event.duration,
+          taskDate: (plannedOverride ?? section?.day).map { TaskDate($0) } ?? event.start.map { start in
+            TaskDate(start, end: event.duration.map { start.addingTimeInterval(Double($0) * 60) }, timed: true)
+          },
           revision: 1,
           collectionID: projectID ?? section?.listID ?? (group.isEmpty ? nil : group)
         )
@@ -691,8 +673,8 @@
           default:
             break
           }
-        } else if scope == .today && task.planned == nil {
-          task.planned = Date()
+        } else if scope == .today && task.scheduledStart == nil {
+          task.taskDate = TaskDate(.now)
         } else if scope == .inbox {
           task.collectionID = nil
         }

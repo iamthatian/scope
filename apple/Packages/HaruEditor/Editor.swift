@@ -24,6 +24,7 @@ struct WritingView: NSViewRepresentable {
   var onTextDidChange: ((String, UInt64) -> Void)?
   var onAttachFile: (() -> Void)? = nil
   var onRecordAudio: (() -> Void)? = nil
+  var onDraw: (() -> Void)? = nil
   @AppStorage("HaruEditorScale") private var scale = 1.0
   var draftRuns: [RichRun]?
   private var writingFont: NSFont {
@@ -58,13 +59,20 @@ struct WritingView: NSViewRepresentable {
       view?.presentContextActions(at: point, commands: commands)
     }
     let suggestions = context.coordinator.suggestions
+    suggestions.storage = view.textStorage
+    suggestions.textAtCaret = { [weak view] in
+      guard let view, view.window?.firstResponder === view, !view.hasMarkedText(),
+        view.isEditable, !view.sourceMode, view.selectedRanges.count == 1, let storage = view.textStorage
+      else { return nil }
+      return (storage.mutableString, view.selectedRange())
+    }
     suggestions.selection = { [weak view] in
       guard let view, view.window?.firstResponder === view, !view.hasMarkedText(),
         view.isEditable, !view.sourceMode, view.selectedRanges.count == 1 else { return nil }
       return (view.string, view.selectedRange())
     }
     suggestions.position = { [weak suggestions, weak view] in
-      if let view { suggestions?.present(view) }
+      if let view { suggestions?.present(view, caretRect: view.caretSelectionRect(for: view.selectedRange())) }
     }
     suggestions.apply = { [weak view] result in _ = view?.applyEdit(result) }
     suggestions.removeRange = { [weak view] range in
@@ -87,7 +95,11 @@ struct WritingView: NSViewRepresentable {
     }
     suggestions.insertCommand = { [weak view] command, range in
       guard let view else { return }
-      view.executeSlashCommand(command, replacing: range)
+      if let object = WritingObject.new(command) {
+        view.editWritingObject(object, replacing: range)
+      } else {
+        view.executeSlashCommand(command, replacing: range)
+      }
     }
     suggestions.attachFileRequest = { [weak view] range in
       guard let view else { return }
@@ -101,13 +113,19 @@ struct WritingView: NSViewRepresentable {
       view.insertText("", replacementRange: range)
       onRecordAudio?()
     }
+    if onAttachFile == nil { suggestions.attachFileRequest = nil }
+    if onRecordAudio == nil { suggestions.recordAudioRequest = nil }
+    view.suggestionEdit = { [weak suggestions] in suggestions?.willEdit($0, replacement: $1) }
     view.suggestionKey = { [weak suggestions] in suggestions?.handle($0) ?? false }
+    scroll.suggestions = suggestions
     scroll.reposition = suggestions.position
     view.selectionChanged = { [weak scroll, weak suggestions] in
       suggestions?.validate()
       scroll?.refreshSelection()
     }
-    context.coordinator.documentChanged = documentChanged
+    context.coordinator.documentChanged = documentChanged.map { callback in
+      { snapshot in callback(snapshot.body, snapshot.embeds) }
+    }
     context.coordinator.onTextDidChange = onTextDidChange
     view.placeholder = placeholder.isEmpty ? nil : placeholder
     view.inlineFile = { [weak library, record] target in
@@ -122,18 +140,7 @@ struct WritingView: NSViewRepresentable {
     }
     view.describeAttachment = makeEmbed != nil ? nil : { [weak library, record] id in
       guard let library, let record else { return nil }
-      if let ref = EntityRef.fromEmbedID(id) {
-        return HaruEmbedDescriptor(
-          embedID: id, mediaKey: id, title: ref.domain.singular.capitalized,
-          transcript: nil, displayFraction: 1)
-      }
-      guard let item = library.item(record)?.attachments?[id]
-        ?? library.stagedAttachment(id, for: record)
-      else { return nil }
-      return HaruEmbedDescriptor(
-        embedID: item.id, mediaKey: item.key, title: item.name,
-        transcript: item.transcript,
-        displayFraction: min(1, max(0.1, item.displayFraction ?? 1)))
+      return AttachmentFactory.descriptor(id: id, library: library, rowID: record)
     }
     view.linkTargets = { [weak library, record] in library?.linkTargets(excluding: record) ?? [] }
     view.linkPlaceholder = library.kind.linkPlaceholder
@@ -154,6 +161,7 @@ struct WritingView: NSViewRepresentable {
     view.font = writingFont
     view.defaultParagraphStyle = HaruDocumentTypography.defaultBodyStyle(base: writingFont)
     view.textColor = .labelColor
+    view.insertionPointColor = .textInsertionPointColor
     view.textContainer?.lineFragmentPadding = 0
     view.textContainer?.widthTracksTextView = true
     view.isVerticallyResizable = true
@@ -161,7 +169,12 @@ struct WritingView: NSViewRepresentable {
     view.maxSize = NSSize(
       width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
     let initialSnapshot = resolvedSnapshot
-    view.loadRich(initialSnapshot.body, runs: initialSnapshot.runs, embeds: initialSnapshot.embeds)
+    view.resetDocumentRevisionTracking()
+    context.coordinator.lastRecord = record
+    view.loadRich(
+      initialSnapshot.body, runs: initialSnapshot.runs, embeds: initialSnapshot.embeds,
+      revision: record == nil ? nil : initialSnapshot.revision,
+      durableRevision: record.map { library.durableRevision(for: $0) })
     view.baseFont = view.baseFont ?? view.font ?? HaruDocumentTypography.bodyFont()
     view.refreshFormatting()
     view.delegate = context.coordinator
@@ -200,6 +213,20 @@ struct WritingView: NSViewRepresentable {
       fontHalfPoints: Int((writingFont.pointSize * 2).rounded())
     )
     let coordinator = context.coordinator
+    let inset = view.textContainerInset
+    let lineWidth = max(1, width - 2 * inset.width)
+    // Cached measurements are keyed by width, but the shared TextContainer
+    // still has to follow the latest proposal when SwiftUI revisits an older
+    // cached width during a drag-resize.
+    let currentWidthMatches = container.size.width.isFinite
+      && abs(container.size.width - lineWidth) * backingScale < 0.5
+    if !currentWidthMatches {
+      container.size = CGSize(width: lineWidth, height: .greatestFiniteMagnitude)
+      HaruEditorTrace.count("sizeThatFits.containerWidthChanges")
+    }
+    if view.estimatesDocumentHeight {
+      return CGSize(width: width, height: view.viewportHeight(for: lineWidth))
+    }
     if let cached = coordinator.measuredHeights[key],
       cached.documentRevision == view.documentRevision,
       cached.layoutRevision == view.layoutRevision
@@ -209,11 +236,6 @@ struct WritingView: NSViewRepresentable {
       return CGSize(width: width, height: cached.measurement.height)
     }
     HaruEditorTrace.count("sizeThatFits.cacheMisses")
-    let inset = view.textContainerInset
-    let lineWidth = max(1, width - 2 * inset.width)
-    if abs(container.size.width - lineWidth) > 0.5 {
-      container.size = CGSize(width: lineWidth, height: .greatestFiniteMagnitude)
-    }
     let textLength = view.textStorage?.length ?? 0
     // One ordinary edit since the previous measurement at this width/font:
     // measure only fragments intersecting the touched lines and apply the
@@ -315,7 +337,9 @@ struct WritingView: NSViewRepresentable {
     var total: CGFloat = 0
     if let content = layout.textContentManager {
       let documentStart = content.documentRange.location
-      layout.enumerateTextLayoutFragments(from: nil, options: []) { fragment in
+      layout.enumerateTextLayoutFragments(
+        from: nil, options: [.ensuresExtraLineFragment]
+      ) { fragment in
         let start = content.offset(from: documentStart, to: fragment.rangeInElement.location)
         let end = content.offset(from: documentStart, to: fragment.rangeInElement.endLocation)
         let height = fragment.layoutFragmentFrame.height
@@ -325,10 +349,29 @@ struct WritingView: NSViewRepresentable {
       }
     }
     let boundsHeight = layout.usageBoundsForTextContainer.maxY
-    let raw = max(total, boundsHeight.isFinite ? boundsHeight : 0)
+    let caretBottom = finalCaretBottom(layout: layout, textLength: textLength) ?? 0
+    let raw = max(max(total, boundsHeight.isFinite ? boundsHeight : 0), caretBottom)
     return HeightMeasurement(
       height: max(28, ceil(raw + 2 * inset.height)), rawHeight: raw,
       fragments: fragments, textLength: textLength)
+  }
+
+  /// TextKit can report a document usage bound that ends at the last glyph
+  /// while the insertion caret after a terminal newline occupies an additional
+  /// line fragment. Include that actual fragment geometry in the fitted size.
+  static func finalCaretBottom(layout: NSTextLayoutManager, textLength: Int) -> CGFloat? {
+    guard let content = layout.textContentManager,
+      let location = content.location(content.documentRange.location, offsetBy: textLength),
+      let range = NSTextRange(location: location, end: location)
+    else { return nil }
+    layout.ensureLayout(for: range)
+    var bottom: CGFloat?
+    layout.enumerateTextSegments(in: range, type: .selection, options: .rangeNotRequired) {
+      _, segment, _, _ in
+      bottom = segment.maxY
+      return false
+    }
+    return bottom
   }
 
   /// Updates a cached full measurement using only fragments intersecting the
@@ -350,26 +393,35 @@ struct WritingView: NSViewRepresentable {
     guard cached.textLength + delta == textLength else { return nil }
     let localStart = max(0, min(localRange.location, textLength))
     let localEnd = max(localStart, min(NSMaxRange(localRange), textLength))
-    guard localEnd > localStart else { return nil }
-    func mapOld(_ position: Int) -> Int {
-      if position <= newEdit.location {
-        return min(max(0, position), cached.textLength)
+    guard localEnd > localStart, oldEdit.location == newEdit.location,
+      localStart <= newEdit.location, NSMaxRange(newEdit) <= localEnd
+    else { return nil }
+    // The refreshed region encloses the entire replacement. At a collapsed
+    // deletion its leading edge maps before the deleted text and its trailing
+    // edge maps after it, including when the new document ends at the caret.
+    let oldStart = localStart
+    let oldEnd = localEnd - delta
+    // Fragments are in document order. Locate the changed slice without
+    // filtering and sorting the entire document on every keystroke.
+    let previous = cached.fragments
+    var lower = 0
+    var upper = previous.count
+    while lower < upper {
+      let mid = lower + (upper - lower) / 2
+      let fragment = previous[mid]
+      if fragment.end < oldStart || (fragment.end == oldStart && fragment.start < oldStart) {
+        lower = mid + 1
+      } else {
+        upper = mid
       }
-      if position >= NSMaxRange(newEdit) {
-        return min(max(0, position - delta), cached.textLength)
-      }
-      return min(max(0, newEdit.location), cached.textLength)
     }
-    func overlaps(_ fragment: HeightFragment, start: Int, end: Int) -> Bool {
-      if fragment.start == fragment.end {
-        return fragment.start >= start && fragment.start <= end
-      }
-      return fragment.end > start && fragment.start < end
+    var removedHeight: CGFloat = 0
+    while upper < previous.count {
+      let fragment = previous[upper]
+      if fragment.start > oldEnd || (fragment.start == oldEnd && fragment.end > oldEnd) { break }
+      removedHeight += fragment.height
+      upper += 1
     }
-    let oldStart = mapOld(localStart)
-    let oldEnd = mapOld(localEnd)
-    let removed = cached.fragments.filter { overlaps($0, start: oldStart, end: oldEnd) }
-    let removedHeight = removed.reduce(0) { $0 + $1.height }
     guard let startLocation = content.location(
       content.documentRange.location, offsetBy: localStart)
     else { return nil }
@@ -377,7 +429,7 @@ struct WritingView: NSViewRepresentable {
     var newFragments: [HeightFragment] = []
     var newHeight: CGFloat = 0
     layout.enumerateTextLayoutFragments(
-      from: startLocation, options: [.ensuresLayout]
+      from: startLocation, options: [.ensuresLayout, .ensuresExtraLineFragment]
     ) { fragment in
       let start = content.offset(from: documentStart, to: fragment.rangeInElement.location)
       let end = content.offset(from: documentStart, to: fragment.rangeInElement.endLocation)
@@ -391,17 +443,18 @@ struct WritingView: NSViewRepresentable {
       return true
     }
     guard !newFragments.isEmpty else { return nil }
-    var fragments = cached.fragments.filter { !overlaps($0, start: oldStart, end: oldEnd) }
+    var fragments = previous
+    fragments.replaceSubrange(lower..<upper, with: newFragments)
     if delta != 0 {
-      for index in fragments.indices where fragments[index].start >= oldEnd {
-        fragments[index] = HeightFragment(
-          start: fragments[index].start + delta, end: fragments[index].end + delta,
-          height: fragments[index].height)
+      for index in (lower + newFragments.count)..<fragments.count {
+        let old = fragments[index]
+        fragments[index] = HeightFragment(start: old.start + delta, end: old.end + delta, height: old.height)
       }
     }
-    fragments.append(contentsOf: newFragments)
-    fragments.sort { $0.start == $1.start ? $0.end < $1.end : $0.start < $1.start }
-    let raw = max(0, cached.rawHeight - removedHeight + newHeight)
+    var raw = max(0, cached.rawHeight - removedHeight + newHeight)
+    if newEdit.location == textLength || NSMaxRange(newEdit) == textLength {
+      raw = max(raw, finalCaretBottom(layout: layout, textLength: textLength) ?? 0)
+    }
     return HeightMeasurement(
       height: max(28, ceil(raw + 2 * inset.height)), rawHeight: raw,
       fragments: fragments, textLength: textLength)
@@ -414,7 +467,22 @@ struct WritingView: NSViewRepresentable {
     context.coordinator.library = library
     context.coordinator.record = record
     context.coordinator.suggestions.configure(library, id: record)
-    context.coordinator.documentChanged = documentChanged
+    #if TASKS
+      let commands = context.coordinator.suggestions
+      commands.extraCommands = []
+      if let onDraw { commands.extraCommands.append(("draw", "Draw", onDraw)) }
+      if let record {
+        commands.extraCommands.append(("subtask", "Add subtask", { [weak library] in
+          if let row = library?.item(record) { library?.openInlineSubtaskComposer(for: row) }
+        }))
+        commands.extraCommands.append(("labels", "Choose labels…", { [weak library] in
+          if let row = library?.item(record) { library?.present(.tag, [row]) }
+        }))
+      }
+    #endif
+    context.coordinator.documentChanged = documentChanged.map { callback in
+      { snapshot in callback(snapshot.body, snapshot.embeds) }
+    }
     context.coordinator.onTextDidChange = onTextDidChange
     view.placeholder = placeholder.isEmpty ? nil : placeholder
     view.inlineFile = { [weak library, record] target in
@@ -429,34 +497,41 @@ struct WritingView: NSViewRepresentable {
     }
     view.describeAttachment = makeEmbed != nil ? nil : { [weak library, record] id in
       guard let library, let record else { return nil }
-      if let ref = EntityRef.fromEmbedID(id) {
-        return HaruEmbedDescriptor(
-          embedID: id, mediaKey: id, title: ref.domain.singular.capitalized,
-          transcript: nil, displayFraction: 1)
-      }
-      guard let item = library.item(record)?.attachments?[id]
-        ?? library.stagedAttachment(id, for: record)
-      else { return nil }
-      return HaruEmbedDescriptor(
-        embedID: item.id, mediaKey: item.key, title: item.name,
-        transcript: item.transcript,
-        displayFraction: min(1, max(0.1, item.displayFraction ?? 1)))
+      return AttachmentFactory.descriptor(id: id, library: library, rowID: record)
     }
     view.linkTargets = { [weak library, record] in library?.linkTargets(excluding: record) ?? [] }
     view.linkPlaceholder = library.kind.linkPlaceholder
     view.isEditable = context.environment.isEnabled
     let snap = resolvedSnapshot
-    if !view.isEditable || view.string != snap.body { context.coordinator.suggestions.dismiss() }
+    if context.coordinator.lastRecord != record {
+      context.coordinator.lastRecord = record
+      context.coordinator.lastHandledWriteFailure = nil
+      view.resetDocumentRevisionTracking()
+    }
+    if let record,
+      let failure = library.lastWriteFailure,
+      failure.recordID == record,
+      failure != context.coordinator.lastHandledWriteFailure,
+      snap.revision == failure.durableRevision
+    {
+      context.coordinator.lastHandledWriteFailure = failure
+      view.realignAfterWriteFailure(durableRevision: failure.durableRevision)
+    }
+    if !view.isEditable { context.coordinator.suggestions.dismiss() }
     if !view.hasMarkedText(),
       view.baseFont != writingFont
     {
       view.baseFont = writingFont
       view.refreshFormatting()
     }
-    if view.string != snap.body {
-      view.bumpDocumentRevision()
+    let previousRevision = view.documentRevision
+    let accepted = view.loadRich(
+      snap.body, runs: snap.runs, embeds: snap.embeds,
+      revision: record == nil ? nil : snap.revision,
+      durableRevision: record.map { library.durableRevision(for: $0) })
+    if accepted && view.documentRevision != previousRevision {
+      context.coordinator.suggestions.dismiss()
     }
-    view.loadRich(snap.body, runs: snap.runs, embeds: snap.embeds)
     if context.coordinator.lastQuery != query && !view.hasMarkedText() {
       context.coordinator.lastQuery = query
       view.navigate(query, first: true)
@@ -500,11 +575,13 @@ struct WritingView: NSViewRepresentable {
           measuredHeights.removeValue(forKey: victim)
         }
       }
-    var documentChanged: ((String, [DocumentEmbed]) -> Void)?
+    var documentChanged: ((EditorProjection.Publication) -> Void)?
     var onTextDidChange: ((String, UInt64) -> Void)?
     var text: Binding<String>
     weak var library: AppModel?
     var record: UUID?
+    var lastRecord: UUID?
+    var lastHandledWriteFailure: AppModel.DocumentWriteFailure?
     init(_ text: Binding<String>, library: AppModel? = nil, record: UUID? = nil) {
       self.text = text
       self.library = library
@@ -517,19 +594,26 @@ struct WritingView: NSViewRepresentable {
       view.updateMarkers(focused: true)
     }
     func textDidChange(_ notification: Notification) {
-      if let view = notification.object as? ListTextView, !view.hasMarkedText() {
-        view.bumpDocumentRevision()
-        let currentEmbeds = view.currentEmbeds().map { DocumentEmbed(offset: $0.0, id: $0.1) }
-        let publishedRuns = view.currentSemanticRuns()
-        view.notePublishedDocument(body: view.string, runs: publishedRuns, embeds: currentEmbeds)
+      if let view = notification.object as? ListTextView, !view.hasMarkedText(),
+        let transaction = view.takePublication()
+      {
+        guard let storage = view.textStorage else { return }
+        let snapshot = view.projection.publication(in: storage)
+        let publishedBody = snapshot.body, currentEmbeds = snapshot.embeds, publishedRuns = snapshot.runs
+        view.notePublishedDocument(
+          body: publishedBody, runs: publishedRuns, embeds: currentEmbeds,
+          generation: transaction.generation)
         if let documentChanged {
-          documentChanged(view.string, currentEmbeds)
+          documentChanged(snapshot)
         } else if let library, let record {
-          library.updateBodyAndEmbeds(view.string, embeds: currentEmbeds, for: record, runs: publishedRuns)
+          snapshot.save(to: library, record: record)
+          if let rev = library.item(record)?.revision {
+            view.notePublishedRevision(rev, durableRevision: library.durableRevision(for: record))
+          }
         } else {
-          text.wrappedValue = view.string
+          text.wrappedValue = publishedBody
         }
-        onTextDidChange?(view.string, view.documentRevision)
+        onTextDidChange?(publishedBody, transaction.generation)
       }
       suggestions.changed()
     }
@@ -540,7 +624,12 @@ struct WritingView: NSViewRepresentable {
   @Published var focused = false
   @Published var pickingFile = false
   @Published var recordingAudio = false
-  @Published var drawing = false
+  #if TASKS
+  func insertBoard() {
+    guard let bytes = SketchBoard().png() else { NSSound.beep(); return }
+    view.attach?(bytes, SketchBoard.filename)
+  }
+  #endif
   let view = ListTextView(usingTextLayoutManager: true)
   let presenter = AttachmentPresenter<Row>()
   let findSession: DocumentFindSession
@@ -581,14 +670,12 @@ struct WritingView: NSViewRepresentable {
     findSession.onReplaceCurrent = { [weak view, weak findSession] range, replacement in
       guard let view, let findSession else { return }
       if view.replaceSearchMatch(range, with: replacement) {
-        view.bumpDocumentRevision()
         findSession.refreshMatches(immediate: true, preserveIndex: true)
       }
     }
     findSession.onReplaceAll = { [weak view, weak findSession] matches, replacement, expectedRev in
       guard let view, let findSession else { return }
       if view.replaceAllSearchMatches(matches, with: replacement, expectedRevision: expectedRev) {
-        view.bumpDocumentRevision()
         findSession.refreshMatches(immediate: true, preserveIndex: false)
       }
     }
@@ -793,16 +880,15 @@ struct WritingView: NSViewRepresentable {
     }
   }
 }
-#if TASKS
-  private struct TaskLineCommands: ViewModifier {
-    let w: AppModel
-    let row: Row
+  private struct WritingLineCommands: ViewModifier {
     let owner: EditorOwner
     let text: String
-    @SwiftUI.State private var hoverY: CGFloat?
+    private final class Hover {
+      var y: CGFloat?
+      var pending: DispatchWorkItem?
+    }
+    @SwiftUI.State private var hover = Hover()
     @SwiftUI.State private var center: CGFloat?
-    @SwiftUI.State private var presented = false
-    @SwiftUI.State private var target = NSRange()
     private let gutter: CGFloat = 24
 
     func body(content: Content) -> some View {
@@ -812,8 +898,10 @@ struct WritingView: NSViewRepresentable {
           if let center {
             Button {
               guard let line = line(at: center) else { return }
-              target = line.range
-              presented = true
+              let view = owner.view
+              view.window?.makeFirstResponder(view)
+              view.setSelectedRange(line.range)
+              view.insertText("/", replacementRange: line.range)
             } label: {
               Image(systemName: "plus")
                 .font(.system(size: 12, weight: .medium))
@@ -823,44 +911,48 @@ struct WritingView: NSViewRepresentable {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Insert")
-            .haruAnchoredPopover(id: "task-line-\(row.id)", isPresented: $presented) {
-              HaruActionList(close: { presented = false }) {
-                ForEach(WritingAction.headings.prefix(3) + WritingAction.lists
-                  + [WritingAction.paragraphs[1], WritingAction.divider]) { action in
-                  HaruButton(verbatim: action.title, systemImage: action.symbol) {
-                    if selectLine() { owner.view.applyStyle(action) }
-                  }
-                }
-                Divider()
-                HaruButton("Draw", systemImage: "pencil.tip") { owner.drawing = true }
-                HaruButton("Attach file", systemImage: "paperclip") { owner.pickingFile = true }
-                HaruButton("Add subtask", systemImage: "list.bullet.indent") {
-                  w.openInlineSubtaskComposer(for: row)
-                }
-                HaruButton("Choose labels…", systemImage: "tag") { w.present(.tag, [row]) }
-                HaruButton("Link task or note", systemImage: "link") {
-                  if selectLine() {
-                    owner.view.presentEmbedPicker(kind: .tasks, source: row.ref)
-                  }
-                }
-              }
-            }
             .offset(y: max(0, center - 10))
           }
         }
         .onContinuousHover { phase in
-          guard !presented else { return }
           switch phase {
-          case .active(let point): hoverY = point.y
-          case .ended: hoverY = nil
+          case .active(let point): hover.y = point.y
+          case .ended: hover.y = nil
           }
-          center = hoverY.flatMap { line(at: $0)?.center }
+          updateHover()
         }
-        .onChange(of: text) {
-          if let hoverY, !presented { center = line(at: hoverY)?.center }
+        .onDisappear {
+          hover.y = nil
+          updateHover()
         }
-        .onChange(of: presented) { if !presented { hoverY = nil; center = nil } }
+        .onChange(of: text) { updateHover() }
         .padding(.leading, -gutter)
+    }
+
+    // A stationary pointer receives hover events as the document scrolls.
+    // AppKit insertion hit-testing forces another TextKit viewport layout.
+    // Keep just the latest position and resolve it once scrolling settles.
+    private func updateHover() {
+      guard let y = hover.y else {
+        hover.pending?.cancel()
+        hover.pending = nil
+        if center != nil { center = nil }
+        return
+      }
+      let delay = owner.view.scrollSettleDelay
+      if delay > 0 {
+        if center != nil { center = nil }
+        guard hover.pending == nil else { return }
+        let work = DispatchWorkItem {
+          hover.pending = nil
+          updateHover()
+        }
+        hover.pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        return
+      }
+      let next = line(at: y)?.center
+      if next != center { center = next }
     }
 
     // Hit-test in the scrolled document, including wrapped text and the final empty line.
@@ -879,15 +971,9 @@ struct WritingView: NSViewRepresentable {
       return (range, view.convert(rect, to: clip).midY - clip.bounds.minY)
     }
 
-    private func selectLine() -> Bool {
-      let view = owner.view
-      guard view.isEditable, !view.hasMarkedText(), view.isEmptyLine(at: target.location) else { return false }
-      view.window?.makeFirstResponder(view)
-      view.setSelectedRange(target)
-      return true
-    }
   }
 
+#if TASKS
   struct TaskDetails: View {
     @ObservedObject var w: AppModel
     let row: Row
@@ -929,10 +1015,11 @@ struct WritingView: NSViewRepresentable {
             },
             onAttachFile: { owner.pickingFile = true },
             onRecordAudio: { owner.recordingAudio = true },
+            onDraw: { owner.insertBoard() },
             library: w, record: row.id,
             presenter: owner.presenter)
             .focusedValue(\.writingEditor, owner.view)
-            .modifier(TaskLineCommands(w: w, row: row, owner: owner, text: text))
+            .modifier(WritingLineCommands(owner: owner, text: text))
           if !query.isEmpty && !w.filter.titleOnly {
             OccurrenceControls { owner.view.navigate(query, backward: $0) }
               .buttonStyle(.borderless)
@@ -962,7 +1049,6 @@ struct WritingView: NSViewRepresentable {
           for url in urls { owner.attachPickedFile(url, library: w, row: row) }
         }
       }
-      .sheet(isPresented: $owner.drawing) { PencilSheet { owner.view.attach?($0, "Sketch.png") }.haruTooltipHost() }
       .sheet(isPresented: $owner.recordingAudio) {
         VStack(alignment: .leading, spacing: 12) {
           VoiceAttachment { data, transcript in
@@ -985,7 +1071,7 @@ struct WritingView: NSViewRepresentable {
     @ObservedObject var w: AppModel
     let row: Row
     @StateObject private var owner = EditorOwner()
-    @FocusState private var titleFocused: Bool
+    @SwiftUI.State private var titleFocused = false
     var secondary = false
     var onFocus: (() -> Void)?
     var journal: Bool { w.kind == .journal }
@@ -1007,11 +1093,10 @@ struct WritingView: NSViewRepresentable {
       )
       VStack(alignment: .leading, spacing: 18) {
         #if NOTES
-          TextField("Add title", text: w.binding(row, \.title))
-            .textFieldStyle(.plain).font(
-              .system(.largeTitle, weight: .bold)
-            ).focused($titleFocused)
-            .onSubmit { owner.view.window?.makeFirstResponder(owner.view) }
+          TaskTitleField(text: w.binding(row, \.title), editing: $titleFocused,
+            size: NSFont.preferredFont(forTextStyle: .largeTitle).pointSize, completed: false,
+            placeholder: "Add title", accessibilityTitle: "Add title", bold: true,
+            submit: { owner.view.window?.makeFirstResponder(owner.view) })
         #endif
         WritingView(
           view: owner.view, bodyText: w.binding(row, \.body), embeds: snapshot.embeds,
@@ -1029,6 +1114,7 @@ struct WritingView: NSViewRepresentable {
         )
         .focusedValue(\.writingEditor, owner.view)
         .frame(maxHeight: .infinity)
+        .modifier(WritingLineCommands(owner: owner, text: row.body))
         .overlay(alignment: .topTrailing) {
           if owner.findSession.isPresented {
             HaruDocumentFindBar(session: owner.findSession, tint: w.kind.tint)

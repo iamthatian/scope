@@ -9,9 +9,9 @@ import UIKit
   private var token: UUID?
   var isPresented: Bool { controller != nil }
 
-  func show(from anchor: UIView, rect: CGRect, environment: EnvironmentValues,
+  func show<Panel: View>(from anchor: UIView, rect: CGRect, environment: EnvironmentValues,
             allowNesting: Bool = false, nativePopover: Bool = false, onDismiss: @escaping () -> Void = {},
-            content: @escaping (Binding<Bool>) -> AnyView) {
+            content: @escaping (Binding<Bool>) -> Panel) {
     guard anchor.window != nil else { return }
     dismiss()
     var next: UIResponder? = anchor
@@ -51,11 +51,11 @@ import UIKit
     callback?()
   }
 
-  private struct Anchor: View {
+  private struct Anchor<Panel: View>: View {
     let id: String
     let nesting: Bool
     let nativePopover: Bool
-    let panel: (Binding<Bool>) -> AnyView
+    let panel: (Binding<Bool>) -> Panel
     let done: () -> Void
     @SwiftUI.State private var shown = false
     var body: some View {

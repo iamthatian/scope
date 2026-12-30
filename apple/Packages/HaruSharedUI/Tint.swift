@@ -114,7 +114,7 @@ extension View {
       content
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-          selected ? HaruColors.surfaceSelected : HaruColors.primaryTone(opacity: hovering ? 0.06 : 0),
+          selected ? HaruColors.surfaceSelected : (hovering ? HaruColors.surfaceHover : .clear),
           in: .rect(cornerRadius: 8)
         )
         .contentShape(RoundedRectangle(cornerRadius: 8))

@@ -528,6 +528,19 @@ pub fn haru_entity_id(domain: String, target: String) -> Option<String> {
 }
 
 #[uniffi::export]
+pub fn haru_export_fragment(fragment_json: String) -> Option<String> {
+    let fragment = serde_json::from_str(&fragment_json).ok()?;
+    haru_model::rich::export_fragment(fragment)
+        .ok()
+        .map(|value| value.to_string())
+}
+
+#[uniffi::export]
+pub fn haru_validate_rich_fragment(fragment_json: String) -> bool {
+    serde_json::from_str(&fragment_json).is_ok_and(haru_model::rich::validate_fragment)
+}
+
+#[uniffi::export]
 pub fn haru_import_rich(body: String, offsets: Vec<u64>) -> String {
     haru_model::rich::input(&body, &offsets).to_string()
 }

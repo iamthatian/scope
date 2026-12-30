@@ -155,16 +155,6 @@
         }
       }
     },
-    "%lld × %lld px" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "%1$lld × %2$lld px"
-          }
-        }
-      }
-    },
     "%lld attachments" : {
 
     },
@@ -1002,6 +992,16 @@
         }
       }
     },
+    "%lld of %lld tasks complete" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld of %2$lld tasks complete"
+          }
+        }
+      }
+    },
     "%lld of seven days" : {
 
     },
@@ -1514,9 +1514,6 @@
     "↑ ↓ Navigate" : {
 
     },
-    "↑ ↓ Navigate · ↵ Insert · Esc Close" : {
-
-    },
     "↵ Apply" : {
 
     },
@@ -1833,9 +1830,6 @@
 
     },
     "Add text card" : {
-
-    },
-    "Add time" : {
 
     },
     "Add title" : {
@@ -2285,9 +2279,6 @@
     "Apply" : {
 
     },
-    "Apply Crop" : {
-
-    },
     "Apply details" : {
 
     },
@@ -2399,6 +2390,9 @@
     "Before" : {
 
     },
+    "Black" : {
+
+    },
     "Block time" : {
 
     },
@@ -2454,6 +2448,9 @@
     "Book" : {
 
     },
+    "Book %@" : {
+
+    },
     "Both changed. Choose which version to keep." : {
 
     },
@@ -2463,6 +2460,9 @@
     "Briefcase" : {
 
     },
+    "Bring to Front" : {
+
+    },
     "Brown" : {
 
     },
@@ -2470,6 +2470,9 @@
 
     },
     "Browse attachments…" : {
+
+    },
+    "Browse tasks across all lists and the inbox" : {
 
     },
     "Calendar" : {
@@ -2980,6 +2983,9 @@
         }
       }
     },
+    "Captured %@" : {
+
+    },
     "Card" : {
 
     },
@@ -2989,13 +2995,13 @@
     "Card properties" : {
 
     },
-    "Change deadline" : {
-
-    },
     "Change entry date and time" : {
 
     },
     "Change parent…" : {
+
+    },
+    "Change priority: %@" : {
 
     },
     "Change schedule" : {
@@ -3014,6 +3020,9 @@
 
     },
     "Check in %@" : {
+
+    },
+    "Check in and review habit streaks" : {
 
     },
     "Check in on habits you choose in Tasks." : {
@@ -3070,6 +3079,9 @@
     "Choose fixed days before switching to a recurring task." : {
 
     },
+    "Choose grouping and visible properties" : {
+
+    },
     "Choose Haru JSON…" : {
 
     },
@@ -3112,9 +3124,6 @@
     "Clear date" : {
 
     },
-    "Clear date input" : {
-
-    },
     "Clear dates" : {
 
     },
@@ -3139,9 +3148,6 @@
     "Clear parent task" : {
 
     },
-    "Clear planned date" : {
-
-    },
     "Clear priority" : {
 
     },
@@ -3164,6 +3170,9 @@
 
     },
     "Click a destination card to connect." : {
+
+    },
+    "Click to start drawing" : {
 
     },
     "Click to start recording (up to 30 min)" : {
@@ -3221,6 +3230,9 @@
 
     },
     "Compare" : {
+
+    },
+    "Compare project progress and target dates" : {
 
     },
     "Compare the fingerprint on the other device before granting access to history." : {
@@ -3614,6 +3626,12 @@
     "Coral" : {
 
     },
+    "Could not encode the drawing" : {
+
+    },
+    "Could not interpret date." : {
+
+    },
     "Could not save habit." : {
 
     },
@@ -3686,10 +3704,10 @@
     "Critical path · %lld min" : {
 
     },
-    "Crop Image" : {
+    "Crop image…" : {
 
     },
-    "Crop image…" : {
+    "Crop options" : {
 
     },
     "Current amount" : {
@@ -3725,16 +3743,7 @@
     "Days" : {
 
     },
-    "Deadline" : {
-
-    },
     "Deadline lead in Today" : {
-
-    },
-    "Deadline: %@" : {
-
-    },
-    "Deadline…" : {
 
     },
     "Decrypt" : {
@@ -3744,9 +3753,6 @@
 
     },
     "Default color" : {
-
-    },
-    "Defaults on this device" : {
 
     },
     "Delete" : {
@@ -3987,6 +3993,9 @@
     "Edit" : {
 
     },
+    "Edit dates" : {
+
+    },
     "Edit filters" : {
 
     },
@@ -4015,6 +4024,9 @@
 
     },
     "Edit section" : {
+
+    },
+    "Edit task title" : {
 
     },
     "Edit…" : {
@@ -4086,6 +4098,9 @@
     "Encrypted on this device" : {
 
     },
+    "End must follow start" : {
+
+    },
     "End selection" : {
 
     },
@@ -4131,6 +4146,9 @@
     "Estimated / focused" : {
 
     },
+    "Estimated work" : {
+
+    },
     "Estimates" : {
 
     },
@@ -4144,6 +4162,9 @@
 
     },
     "Execution order" : {
+
+    },
+    "Expand" : {
 
     },
     "Expand %@" : {
@@ -4245,7 +4266,7 @@
     "Filter" : {
 
     },
-    "Filter name" : {
+    "Filter tasks" : {
 
     },
     "Filters" : {
@@ -4263,6 +4284,9 @@
     "Find and Replace…" : {
 
     },
+    "Find in document…" : {
+
+    },
     "Find in graph" : {
 
     },
@@ -4270,6 +4294,9 @@
 
     },
     "Find on board" : {
+
+    },
+    "Find options" : {
 
     },
     "Find Previous" : {
@@ -4285,6 +4312,9 @@
 
     },
     "First occurrence" : {
+
+    },
+    "Fit drawing" : {
 
     },
     "Flag" : {
@@ -4581,6 +4611,9 @@
 
     },
     "Hide recovery key" : {
+
+    },
+    "Hide Replace" : {
 
     },
     "Hide Sidebar" : {
@@ -4932,6 +4965,9 @@
     "Include sublists" : {
 
     },
+    "Include time" : {
+
+    },
     "Includes linked files. Anyone with the exported folder can read them." : {
 
     },
@@ -4962,6 +4998,9 @@
     "Ink" : {
 
     },
+    "Ink and width" : {
+
+    },
     "Ink stroke" : {
 
     },
@@ -4975,9 +5014,6 @@
 
     },
     "Insert display equation" : {
-
-    },
-    "Insert drawing" : {
 
     },
     "Insert embed" : {
@@ -5119,6 +5155,9 @@
     "Latest scheduled" : {
 
     },
+    "LaTeX" : {
+
+    },
     "Lavender" : {
 
     },
@@ -5162,9 +5201,6 @@
 
     },
     "Link notes with [[ to see backlinks and references here." : {
-
-    },
-    "Link task or note" : {
 
     },
     "Linked note" : {
@@ -5263,6 +5299,9 @@
     "Match" : {
 
     },
+    "Match Case" : {
+
+    },
     "Matrix" : {
 
     },
@@ -5296,6 +5335,9 @@
     "Merge into…" : {
 
     },
+    "Mermaid" : {
+
+    },
     "Message" : {
 
     },
@@ -5309,9 +5351,6 @@
 
     },
     "min" : {
-
-    },
-    "Min" : {
 
     },
     "Minimap" : {
@@ -5470,9 +5509,6 @@
     "New note" : {
 
     },
-    "New reminder early alert" : {
-
-    },
     "New subtask…" : {
 
     },
@@ -5595,12 +5631,6 @@
         }
       }
     },
-    "New task estimate" : {
-
-    },
-    "New task priority" : {
-
-    },
     "New view…" : {
 
     },
@@ -5670,7 +5700,7 @@
     "No events" : {
 
     },
-    "No events or planned tasks" : {
+    "No events or scheduled tasks" : {
 
     },
     "No habit check-ins" : {
@@ -5930,6 +5960,9 @@
     "Off" : {
 
     },
+    "OK" : {
+
+    },
     "Oldest first" : {
 
     },
@@ -5943,6 +5976,9 @@
 
     },
     "One task per line" : {
+
+    },
+    "Ongoing estimates" : {
 
     },
     "Only show task blocks" : {
@@ -6428,6 +6464,12 @@
     "Outline" : {
 
     },
+    "Outside current month" : {
+
+    },
+    "Overdue" : {
+
+    },
     "Overview" : {
 
     },
@@ -6546,16 +6588,7 @@
     "Place reminder" : {
 
     },
-    "Plan %@" : {
-
-    },
-    "Planned %@" : {
-
-    },
-    "Planned date" : {
-
-    },
-    "Planned or due" : {
+    "Planned" : {
 
     },
     "Play" : {
@@ -6598,6 +6631,9 @@
 
     },
     "Preview only. Health and Photos data stay out of your entries and exports." : {
+
+    },
+    "Preview unavailable. Check the source or save it to edit later." : {
 
     },
     "Previous" : {
@@ -6646,6 +6682,9 @@
 
     },
     "Private text" : {
+
+    },
+    "Progress including sublists" : {
 
     },
     "Project" : {
@@ -6809,13 +6848,19 @@
     "Quick Look" : {
 
     },
-    "Quick plan" : {
-
-    },
     "Quick preview" : {
 
     },
     "Quick thought" : {
+
+    },
+    "Range" : {
+
+    },
+    "Range end" : {
+
+    },
+    "Range start" : {
 
     },
     "Re-encrypt and verify cloud history…" : {
@@ -7137,6 +7182,9 @@
     "Refreshes about every 15 minutes while Tasks is active. Set merge and issue actions in Project overview → Workflow." : {
 
     },
+    "Regular Expression" : {
+
+    },
     "Related habits" : {
 
     },
@@ -7227,9 +7275,6 @@
     "Remove template" : {
 
     },
-    "Remove time" : {
-
-    },
     "Remove verified legacy records…" : {
 
     },
@@ -7285,6 +7330,9 @@
 
     },
     "Replace today's count or minutes with a measured total. Zero clears today." : {
+
+    },
+    "Replace with…" : {
 
     },
     "Requesting microphone access…" : {
@@ -7365,6 +7413,9 @@
     "Retry image" : {
 
     },
+    "Return to %@" : {
+
+    },
     "Return to today" : {
 
     },
@@ -7378,6 +7429,9 @@
 
     },
     "Review changes" : {
+
+    },
+    "Review migrated dates" : {
 
     },
     "Review this encrypted draft in Quick Capture before adding it to your library." : {
@@ -7498,6 +7552,9 @@
           }
         }
       }
+    },
+    "Review today’s tasks and overdue work" : {
+
     },
     "Review…" : {
 
@@ -7720,9 +7777,6 @@
     "Schedule" : {
 
     },
-    "Schedule date" : {
-
-    },
     "Schedule existing tasks or choose a date to create one." : {
 
     },
@@ -7738,7 +7792,7 @@
     "Scheduled %@" : {
 
     },
-    "Scheduled after deadline" : {
+    "Scheduled tasks" : {
 
     },
     "Scope" : {
@@ -7899,10 +7953,16 @@
     "Searching…" : {
 
     },
+    "Section" : {
+
+    },
     "Section…" : {
 
     },
     "Security" : {
+
+    },
+    "See tasks alongside calendar events" : {
 
     },
     "Select" : {
@@ -7921,6 +7981,9 @@
 
     },
     "Select all" : {
+
+    },
+    "Select end date" : {
 
     },
     "Select entry" : {
@@ -7956,16 +8019,19 @@
     "Selected weekdays" : {
 
     },
+    "Selection" : {
+
+    },
     "Send comment" : {
+
+    },
+    "Send to Back" : {
 
     },
     "Separate items" : {
 
     },
     "Separate passphrase (12+ characters)" : {
-
-    },
-    "Separate planned & due dates" : {
 
     },
     "Sequential" : {
@@ -7983,6 +8049,9 @@
     "Set as parent" : {
 
     },
+    "Set date" : {
+
+    },
     "Set end date" : {
 
     },
@@ -7993,9 +8062,6 @@
 
     },
     "Set priority" : {
-
-    },
-    "Set reminder" : {
 
     },
     "Set Today's Habit Amount" : {
@@ -8394,9 +8460,6 @@
     "Show completed" : {
 
     },
-    "Show deadlines" : {
-
-    },
     "Show details" : {
 
     },
@@ -8464,6 +8527,9 @@
 
     },
     "Sort notes" : {
+
+    },
+    "Source" : {
 
     },
     "Source list" : {
@@ -8662,9 +8728,6 @@
 
     },
     "Stop repeating" : {
-
-    },
-    "Stroke width" : {
 
     },
     "Sub-issue of…" : {
@@ -8922,6 +8985,12 @@
     "Tasks completed over the last eight weeks" : {
 
     },
+    "Tasks scheduled after today" : {
+
+    },
+    "Tasks without a list" : {
+
+    },
     "Teal" : {
 
     },
@@ -8990,6 +9059,9 @@
 
     },
     "This habit changed on another device. Review your edits before leaving." : {
+
+    },
+    "This image could not be read." : {
 
     },
     "This journal and its %lld %@ will be moved to Trash." : {
@@ -9069,6 +9141,9 @@
 
     },
     "Time in stage" : {
+
+    },
+    "Time reserved" : {
 
     },
     "Timeline" : {
@@ -9200,6 +9275,9 @@
 
     },
     "Title, status or ID" : {
+
+    },
+    "To" : {
 
     },
     "Today" : {
@@ -9709,6 +9787,9 @@
     "Use \"%@\"" : {
 
     },
+    "Use %@" : {
+
+    },
     "Use a fine-grained token with read access to Issues or Pull requests for this repository. It stays in this device’s Keychain." : {
 
     },
@@ -9725,9 +9806,6 @@
 
     },
     "Use as Default for Task Views" : {
-
-    },
-    "Use current location" : {
 
     },
     "Use Current Location" : {
@@ -9830,6 +9908,9 @@
     "Whiteboard" : {
 
     },
+    "Whole Word" : {
+
+    },
     "Width" : {
 
     },
@@ -9873,6 +9954,9 @@
 
     },
     "Your library is encrypted on this device." : {
+
+    },
+    "Zoom" : {
 
     },
     "Zoom in" : {

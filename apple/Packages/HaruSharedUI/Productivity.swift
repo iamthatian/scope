@@ -53,92 +53,81 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
       DropPresentationID(paneID: ObjectIdentifier(w), surface: "matrix")
     }
     @Environment(\.dynamicTypeSize) private var typeSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    // Only the entered quadrant needs a new row. Keep the source mounted
-    // until the move is accepted, and ignore unrelated drag proposals.
-    private struct MatrixTarget<Content: View>: View {
-      let target: DropProposal
-      let scope: DropPresentationID
-      @ViewBuilder let content: ([UUID]?) -> Content
-      @ProductivityState private var hover: [UUID]?
-
-      var body: some View {
-        let drag = DragSessionCoordinator.shared
-        content(hover)
-          .onReceive(drag.$proposal.combineLatest(drag.$activeTaskIDs)) { _, ids in
-            let next = drag.proposal(for: scope) == target ? ids : nil
-            if hover != next { hover = next }
-          }
-      }
-    }
-
-    private func predictedInsertionIndex(for movingIDs: [UUID], into targetTasks: [Todo]) -> Int {
-      guard let firstID = movingIDs.first else { return targetTasks.count }
-      let visibleOrder = Dictionary(uniqueKeysWithValues: w.visible.enumerated().map { ($1.id, $0) })
-      if let firstRank = visibleOrder[firstID],
-        let idx = targetTasks.firstIndex(where: { (visibleOrder[$0.id] ?? Int.max) > firstRank }) {
-        return idx
-      }
-      return targetTasks.count
-    }
-
-    private func projected(_ base: [[Todo]], target: Int, ids: [UUID], committed: Bool) -> [[Todo]] {
-      var rows = base
-      guard rows.indices.contains(target) else { return rows }
-      let moving = Set(ids)
-      var additions = [UUID: Todo]()
-      for source in rows.indices where source != target {
-        for var row in rows[source] where moving.contains(row.id) {
-          if source % 2 != target % 2 { row.date = target.isMultiple(of: 2) ? .now : nil }
-          if (source < 2) != (target < 2) {
-            row.priority = target < 2 ? 2 : 1
-            if target >= 2 { row.pinned = false }
-          }
-          additions[row.id] = row
-        }
-        if committed { rows[source].removeAll { moving.contains($0.id) } }
-      }
-      let insertAt = predictedInsertionIndex(for: ids, into: rows[target])
-      rows[target].insert(contentsOf: ids.compactMap { additions[$0] }, at: min(insertAt, rows[target].count))
-      return rows
-    }
+    @ProductivityState private var hovered: Int?
+    @ProductivityState private var suppressed = Set<UUID>()
 
     var body: some View {
       let base = w.matrixRows()
-      let quadrants = pendingMatrix.map { projected(base, target: $0.target, ids: $0.ids, committed: true) } ?? base
+      let quadrants = pendingMatrix.map { w.projectedMatrix(base, target: $0.target, ids: $0.ids) } ?? base
       GeometryReader { size in
         let width = size.size.width - inspectorInset - margin * 2
         let count = width < 310 || typeSize.isAccessibilitySize ? 1 : 2
-        ScrollView {
-          LazyVGrid(
-            columns: Array(repeating: GridItem(.flexible(), alignment: .topLeading), count: count),
-            spacing: 12
-          ) {
-            ForEach(quadrants.indices, id: \.self) { index in
-              let target = DropProposal.containerHighlight(targetID: "matrix-\(index)")
-              MatrixTarget(target: target, scope: dragScope) { hover in
-                let tasks = quadrants[index]
-                let insertionIndex: Int? = (pendingMatrix == nil && hover?.isEmpty == false)
-                  ? predictedInsertionIndex(for: hover ?? [], into: tasks)
-                  : nil
-                quadrant(index, tasks: tasks, compact: count == 2 && width < 520,
-                  target: target, highlighted: hover?.isEmpty == true,
-                  insertionIndex: insertionIndex, incomingCount: hover?.count ?? 0)
-              }
-            }
-          }.padding(2)
-            .padding(.horizontal, margin)
-            .padding(.trailing, inspectorInset)
-        }
+        viewport(quadrants, columns: count, compact: count == 2 && width < 520)
+          .padding(2)
+          .padding(.horizontal, margin)
+          .padding(.trailing, inspectorInset)
+      }
+      .onReceive(drag.$stateRevision) { _ in
+        let next = drag.suppressedSourceTaskIDs(in: dragScope)
+        if suppressed != next { suppressed = next }
+        if !drag.isDragging { hovered = nil }
       }
     }
 
-    private func quadrant(_ i: Int, tasks: [Todo], compact: Bool,
-      target: DropProposal, highlighted: Bool, insertionIndex: Int?, incomingCount: Int) -> some View {
-      let suppressed = pendingMatrix == nil ? drag.suppressedSourceTaskIDs(in: dragScope) : []
-      let visibleCount = tasks.filter { !suppressed.contains($0.id) }.count + (insertionIndex == nil ? 0 : incomingCount)
-      return LazyVStack(alignment: .leading, spacing: 8) {
+    private func viewport(_ quadrants: [[Todo]], columns: Int, compact: Bool) -> some View {
+      typealias Item = PhoneMatrixViewport.Item
+      let hidden = pendingMatrix == nil ? suppressed : []
+      let incoming = pendingMatrix == nil ? drag.activeTaskIDs : []
+      var sections = [[Item]]()
+      var records = [UUID: (Int, Todo)]()
+      var counts = [Int]()
+      for (index, tasks) in quadrants.enumerated() {
+        var items = [Item.header(index)]
+        var count = 0
+        for task in tasks {
+          records[task.id] = (index, task)
+          items.append(.task(task.id))
+          if !hidden.contains(task.id) { count += 1 }
+        }
+        if hovered == index && !incoming.isEmpty {
+          let position = w.matrixInsertionIndex(for: incoming, into: tasks)
+          items.insert(.gap(index), at: position + 1)
+          count += incoming.count
+        }
+        sections.append(items)
+        counts.append(count)
+      }
+      return PhoneMatrixViewport(sections: sections, columns: columns, compact: compact,
+        highlighted: hovered, content: { item in
+          switch item {
+          case .header(let index):
+            return AnyView(header(index, visibleCount: counts[index], compact: compact))
+          case .task(let id):
+            guard let (index, task) = records[id] else { return AnyView(EmptyView()) }
+            return AnyView(matrixRow(task, in: index, compact: compact, isSuppressed: hidden.contains(id)))
+          case .gap:
+            return AnyView(DropInsertionGapView(indentLevel: 0, leadingBase: 0,
+              height: max(compact ? 28 : 40, drag.draggedItemHeight ?? (compact ? 36 : 52))))
+          }
+        }, hover: { index in
+          if let index, hovered == index { return true }
+          if let previous = hovered {
+            drag.clearProposalIfMatching(from: dragScope) { $0 == .containerHighlight(targetID: "matrix-\(previous)") }
+            hovered = nil
+          }
+          guard let index, !drag.isDragging || w.canMoveToMatrix(drag.activeTaskIDs, to: index) else { return false }
+          drag.updateProposal(.containerHighlight(targetID: "matrix-\(index)"), from: dragScope)
+          hovered = index
+          return true
+        }, drop: { index, values in
+          let committed = move(w.droppedTasks(from: values), to: index)
+          if drag.localPayload == nil { drag.endDrag(committed: committed) }
+          return committed
+        })
+    }
+
+    private func header(_ i: Int, visibleCount: Int, compact: Bool) -> some View {
+      VStack(alignment: .leading, spacing: 8) {
         HStack {
           if !compact { Circle().fill(colors[i]).frame(width: 9, height: 9) }
           Text(headings[i]).font(compact ? .subheadline.bold() : .headline).foregroundStyle(
@@ -154,7 +143,7 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
               )
               w.openComposer(ctx)
               if i.isMultiple(of: 2) {
-                w.composer.setDeadline(.now)
+                w.composer.setTaskDate(TaskDate(.now))
               }
             } label: {
               Image(systemName: "plus").frame(width: 32, height: 32)
@@ -170,127 +159,63 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
             : rules[i]
         )
         .font(.caption).foregroundStyle(.secondary)
-        ForEach(Array(tasks.enumerated()), id: \.element.id) { idx, task in
-          let isSuppressed = suppressed.contains(task.id)
-          if insertionIndex == idx {
-            DropInsertionGapView(
-              indentLevel: 0,
-              leadingBase: 0,
-              height: max(compact ? 28 : 40, drag.draggedItemHeight ?? (compact ? 36 : 52))
-            )
+        if visibleCount == 0 { Text("No tasks").foregroundStyle(.secondary).padding(.vertical) }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .buttonStyle(.plain)
+    }
+
+    private func matrixRow(_ task: Todo, in i: Int, compact: Bool, isSuppressed: Bool) -> some View {
+      let dates = TaskDates(row: task, scope: w.scope)
+      return HStack(alignment: .firstTextBaseline, spacing: compact ? 5 : 8) {
+        TaskStateControl(w: w, row: task, size: 16, hitTarget: 26)
+        PhoneMatrixRow(w: w, task: task, compact: compact, open: open)
+          .alignmentGuide(.firstTextBaseline) { dimensions in
+            min(dimensions.height, UIFont.preferredFont(forTextStyle: compact ? .subheadline : .body).ascender)
           }
-          let dates = TaskDates(row: task, scope: w.scope)
-          HStack(alignment: .firstTextBaseline, spacing: compact ? 5 : 8) {
-            TaskStateControl(w: w, row: task, size: 16, hitTarget: 26)
-            PhoneMatrixRow(w: w, task: task, compact: compact, open: open)
-              .alignmentGuide(.firstTextBaseline) { dimensions in
-                min(dimensions.height, UIFont.preferredFont(forTextStyle: compact ? .subheadline : .body).ascender)
-              }
-            .haruTooltip(task.name)
-            .haruContextMenu { taskActions(task, in: i) }
-            if !compact {
-              HaruActionPopover {
-                taskActions(task, in: i)
-              } label: {
-                Image(systemName: "ellipsis").frame(width: 28, height: 32)
-              }
-              .haruTooltip("Move or edit " + task.name).fixedSize()
-                .accessibilityLabel("Move or edit " + task.name)
-            }
+        .haruTooltip(task.name)
+        .haruContextMenu { taskActions(task, in: i) }
+        if !compact {
+          HaruActionPopover {
+            taskActions(task, in: i)
+          } label: {
+            Image(systemName: "ellipsis").frame(width: 28, height: 32)
           }
-          .padding(.vertical, 4)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .contentShape(Rectangle())
-          .sourceDragSource(
-            payload: { dragRows(task).map(\.referenceText).joined(separator: "\n") },
-            onBegin: { size in
-              let rows = dragRows(task)
-              drag.beginTaskDrag(ids: rows.map(\.id), itemHeight: size.height,
-                itemWidth: size.width, sourceKind: .other, sourceScope: dragScope)
-            },
-            onEnd: { drag.endDrag(committed: $0) },
-            preview: { size in
-              MatrixTaskRowPreview(
-                name: task.name,
-                summary: dates.summary,
-                summaryOverdue: dates.overdue,
-                project: task.collectionID.flatMap { w.group == $0 ? nil : w.catalog.label($0) },
-                compact: compact,
-                showsMenu: !compact,
-                measured: size)
-            }
-          )
-          .frame(height: isSuppressed ? 0 : nil)
-          .clipped()
-          .opacity(isSuppressed ? 0 : 1)
-        }
-        if let insertionIndex, insertionIndex >= tasks.count {
-          DropInsertionGapView(
-            indentLevel: 0,
-            leadingBase: 0,
-            height: max(compact ? 28 : 40, drag.draggedItemHeight ?? (compact ? 36 : 52))
-          )
-        }
-        if visibleCount == 0 && insertionIndex == nil {
-          Text("No tasks").foregroundStyle(.secondary).padding(.vertical)
+          .haruTooltip("Move or edit " + task.name).fixedSize()
+            .accessibilityLabel("Move or edit " + task.name)
         }
       }
-        .animation(reduceMotion ? nil : DragDropTuning.displacementSpring, value: insertionIndex)
-        .buttonStyle(.plain).padding(compact ? 10 : 14)
-        .frame(maxWidth: .infinity, minHeight: compact ? 130 : 156, alignment: .topLeading)
-        .background(Paper(sidebar: true), in: .rect(cornerRadius: 12))
-        .contentShape(Rectangle())
-        .overlay {
-          RoundedRectangle(cornerRadius: 12)
-            .strokeBorder(highlighted ? HaruColors.accent : HaruColors.primaryTone(opacity: 0.07),
-              lineWidth: highlighted ? 2 : 0.75)
-            .allowsHitTesting(false)
+      .padding(.vertical, 4)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
+      .sourceDragSource(
+        payload: { dragRows(task).map(\.referenceText).joined(separator: "\n") },
+        onBegin: { size in
+          let rows = dragRows(task)
+          drag.beginTaskDrag(ids: rows.map(\.id), itemHeight: size.height,
+            itemWidth: size.width, sourceKind: .other, sourceScope: dragScope)
+        },
+        onEnd: { drag.endDrag(committed: $0) },
+        preview: { size in
+          MatrixTaskRowPreview(
+            name: task.name,
+            summary: dates.summary,
+            summaryOverdue: dates.overdue,
+            project: task.collectionID.flatMap { w.group == $0 ? nil : w.catalog.label($0) },
+            compact: compact,
+            showsMenu: !compact,
+            measured: size)
         }
-        .animation(reduceMotion || !highlighted ? nil : DragDropTuning.displacementSpring, value: highlighted)
-        .onDrop(
-          of: [.plainText, .utf8PlainText, .text, .url],
-          delegate: SpatialStringDropDelegate(
-            onEntered: { _ in _ = updateTarget(target, quadrant: i) },
-            onUpdated: { _ in updateTarget(target, quadrant: i) },
-            onExited: { drag.clearProposalIfMatching(from: dragScope) { $0 == target } },
-            onPerform: { values, _ in
-              let committed = move(w.droppedTasks(from: values), to: i)
-              if drag.localPayload == nil {
-                drag.endDrag(committed: committed)
-              }
-              return committed
-            }
-          )
-        )
+      )
+      .frame(height: isSuppressed ? 1 : nil)
+      .clipped()
+      .opacity(isSuppressed ? 0 : 1)
+      .buttonStyle(.plain)
     }
 
     private func dragRows(_ task: Todo) -> [Todo] {
       guard w.selecting, w.selection.contains(task.id) else { return [task] }
       return normalizeTaskSelection(w.visible.filter { w.selection.contains($0.id) }, all: w.tasksByID)
-    }
-
-    /// Destination eligibility: every dragged task must currently live in a
-    /// different visible quadrant. A multiselection is accepted or rejected
-    /// as a unit, never filtered down to a compatible subset.
-    private func canMove(_ ids: [UUID], to i: Int) -> Bool {
-      guard !ids.isEmpty, w.plan.matrix.indices.contains(i) else { return false }
-      let visible = Set(w.visible.map(\.id))
-      var eligible = Set<UUID>()
-      for (index, bucket) in w.plan.matrix.enumerated() where index != i {
-        for id in bucket where visible.contains(id) { eligible.insert(id) }
-      }
-      return ids.allSatisfy { eligible.contains($0) }
-    }
-
-    private func updateTarget(_ target: DropProposal, quadrant: Int)
-      -> SpatialStringDropDelegate.DropProposalResult
-    {
-      if drag.isDragging && !canMove(drag.activeTaskIDs, to: quadrant) {
-        drag.clearProposalIfMatching(from: dragScope) { $0 == target }
-        return .forbidden
-      }
-      drag.updateProposal(target, from: dragScope)
-      return .move
     }
 
     @ViewBuilder private func taskActions(_ task: Todo, in i: Int) -> some View {
@@ -309,7 +234,7 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
     func move(_ tasks: [Todo], to i: Int) -> Bool {
       guard headings.indices.contains(i), w.plan.matrix.indices.contains(i) else { return false }
       let moving = tasks
-      guard canMove(moving.map(\.id), to: i),
+      guard w.canMoveToMatrix(moving.map(\.id), to: i),
         let end = Calendar.current.dateInterval(of: .day, for: .now)?.end
       else { return false }
       var spec = TaskMoveSpec()

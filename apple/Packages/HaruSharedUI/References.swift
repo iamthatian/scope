@@ -35,6 +35,7 @@ extension View {
 struct References<R: Entity>: View {
   @ObservedObject var library: Library<R>
   let row: R
+  @Environment(\.openURL) private var openURL
   @GraphState private var graph = false
   @GraphState private var board = false
   var body: some View {
@@ -62,16 +63,13 @@ struct References<R: Entity>: View {
       .haruTooltip(String(localized: "Copy link"))
       if row.links.isEmpty { Text("Drop an item here to link it") }
       ForEach(row.links) { link in
-        let target = link.target
-        let name = target.domain.singular.capitalized + " " + target.id.uuidString.prefix(8)
-        #if os(macOS)
-          HaruButton(verbatim: "Open " + name) { library.follow(target) }
-        #else
-          if let url = URL(string: target.address) { Link("Open " + name, destination: url) }
-        #endif
-        if link.relation == .related {
-          HaruButton(verbatim: "Unlink " + name) { library.organize([row], "unlink", name: link.id.uuidString) }
-        }
+        ReferenceSummary(link: link, open: {
+          #if os(macOS)
+          library.follow(link.target)
+          #else
+          if let url = URL(string: link.target.address) { openURL(url) }
+          #endif
+        }, unlink: { library.organize([row], "unlink", name: link.id.uuidString) })
       }
     } label: {
       Label(
@@ -100,5 +98,25 @@ struct References<R: Entity>: View {
     #endif
     .referenceTarget(library, row)
     .disabled(row.revision == 0 || row.trashed)
+  }
+}
+
+private struct ReferenceSummary: View {
+  @Environment(\.closeHaruActionList) private var close
+  let link: EntityLink
+  let open: () -> Void
+  let unlink: () -> Void
+
+  var body: some View {
+    let name = link.target.domain.singular.capitalized + " " + link.target.id.uuidString.prefix(8)
+    let destination = NativeChoice(label: "Open " + name, title: "Open " + name, action: {
+      close()
+      open()
+    })
+    let remove = NativeChoice(label: "Unlink " + name, title: "", symbol: "xmark", action: {
+      close()
+      unlink()
+    })
+    RelationshipRow(destination: destination, remove: link.relation == .related ? remove : nil)
   }
 }

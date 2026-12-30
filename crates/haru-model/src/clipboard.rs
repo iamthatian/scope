@@ -697,6 +697,8 @@ pub struct TransferTask {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_date: Option<crate::task_date::TaskDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_date: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_date: Option<f64>,
@@ -847,6 +849,7 @@ impl ClipboardFragment {
 }
 
 fn validate_task_tree(task: &TransferTask, depth: usize, count: &mut usize) -> Result<()> {
+    if let Some(date) = task.task_date { date.check()?; }
     if depth > MAX_NESTING_DEPTH {
         return Err("Clipboard task hierarchy too deeply nested".into());
     }
@@ -894,6 +897,8 @@ pub struct PlannedTask {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_date: Option<crate::task_date::TaskDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_date: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_date: Option<f64>,
@@ -916,6 +921,7 @@ impl From<&TransferTask> for PlannedTask {
             description: t.description.clone().filter(|s| !s.trim().is_empty()),
             priority: t.priority,
             labels: t.labels.clone(),
+            task_date: t.task_date,
             due_date: t.due_date,
             scheduled_date: t.scheduled_date,
             estimate: t.estimate,
@@ -955,6 +961,7 @@ pub fn parse_bulk_tasks(input: &str) -> Vec<PlannedTask> {
                 description: None,
                 priority: None,
                 labels: Vec::new(),
+                task_date: None,
                 due_date: None,
                 scheduled_date: None,
                 estimate: None,
@@ -1235,6 +1242,7 @@ fn plan_task_list_paste(
                     description: None,
                     priority: None,
                     labels: Vec::new(),
+                    task_date: None,
                     due_date: None,
                     scheduled_date: None,
                     estimate: None,
@@ -1256,6 +1264,7 @@ fn plan_task_list_paste(
                     description: Some(note.body.clone()).filter(|s| !s.trim().is_empty()),
                     priority: None,
                     labels: note.tags.clone(),
+                    task_date: None,
                     due_date: None,
                     scheduled_date: None,
                     estimate: None,
@@ -1277,6 +1286,7 @@ fn plan_task_list_paste(
                     description: Some(entry.body.clone()).filter(|s| !s.trim().is_empty()),
                     priority: None,
                     labels: Vec::new(),
+                    task_date: None,
                     due_date: None,
                     scheduled_date: None,
                     estimate: None,
@@ -1494,19 +1504,6 @@ fn plan_rich_text_paste(
         });
     }
 
-    // Spreadsheet TSV or HTML table
-    if let Some(tsv) = req.tabular_text.as_deref().or(req.plain_text.as_deref()) {
-        if req.html.is_none() {
-            if let Some(table) = tabular_to_markdown(tsv) {
-                return Ok(PastePlan::InsertText {
-                    text: table,
-                    source_format: "tabular-tsv".into(),
-                    alternatives: vec!["plain-text".into()],
-                });
-            }
-        }
-    }
-
     if let Some(md) = &req.markdown {
         if !md.is_empty() {
             return Ok(PastePlan::InsertText {
@@ -1526,6 +1523,17 @@ fn plan_rich_text_paste(
                     alternatives: vec!["plain-text".into()],
                 });
             }
+        }
+    }
+
+    // Fall back to a spreadsheet only after richer representations fail.
+    if let Some(tsv) = req.tabular_text.as_deref().or(req.plain_text.as_deref()) {
+        if let Some(table) = tabular_to_markdown(tsv) {
+            return Ok(PastePlan::InsertText {
+                text: table,
+                source_format: "tabular-tsv".into(),
+                alternatives: vec!["plain-text".into()],
+            });
         }
     }
 
@@ -1732,6 +1740,7 @@ let y = 2</code></pre><ul><li><input type="checkbox" checked>Ship</li><li><input
                 description: Some("macOS and iOS".into()),
                 priority: Some(1),
                 labels: vec!["release".into()],
+                task_date: None,
                 due_date: None,
                 scheduled_date: None,
                 estimate: Some(30),

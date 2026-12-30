@@ -10,16 +10,8 @@ struct HaruMonthYearPicker: View {
   let onReturnToCurrentMonth: () -> Void
 
   @SwiftUI.State private var displayedYear: Int
-  @SwiftUI.State private var hoveredMonth: Int? = nil
   @SwiftUI.State private var hoveredYearButton: String? = nil
   @Environment(\.haruAccent) private var accent
-  @Environment(\.haruPrimaryFill) private var primaryFill
-
-  private let columns = Array(
-    repeating: GridItem(.flexible(minimum: 0), spacing: 4),
-    count: 4
-  )
-
   init(
     calendar: Calendar,
     visibleMonth: Date,
@@ -72,60 +64,19 @@ struct HaruMonthYearPicker: View {
         }
       }
 
-      LazyVGrid(columns: columns, spacing: 4) {
-        ForEach(1...12, id: \.self) { monthIndex in
-          let label = monthSymbols.indices.contains(monthIndex - 1)
-            ? monthSymbols[monthIndex - 1]
-            : "\(monthIndex)"
-          let isSelectedMonth = displayedYear == visibleYear && monthIndex == visibleMonthIndex
-          let isCurrentMonth = displayedYear == currentYear && monthIndex == currentMonthIndex
-          let isHovered = hoveredMonth == monthIndex
-
-          Button {
-            if let target = CalendarMonth.month(year: displayedYear, month: monthIndex, calendar: calendar) {
+      let symbols = monthSymbols
+      let items = (1...12).map { index -> CalendarButtons.Item in
+        let label = symbols.indices.contains(index - 1) ? symbols[index - 1] : String(index)
+        return CalendarButtons.Item(title: label, label: label,
+          selected: displayedYear == visibleYear && index == visibleMonthIndex,
+          current: displayedYear == currentYear && index == currentMonthIndex) {
+            if let target = CalendarMonth.month(year: displayedYear, month: index, calendar: calendar) {
               onSelectMonth(target.date)
             }
-          } label: {
-            Text(label)
-              .font(
-                (isSelectedMonth || isCurrentMonth)
-                  ? HaruCalendarMetrics.dayFontMedium
-                  : HaruCalendarMetrics.dayFont
-              )
-              .foregroundStyle(
-                isSelectedMonth
-                  ? HaruColors.onPrimaryAction
-                  : (isCurrentMonth ? accent : HaruColors.textPrimary)
-              )
-              .frame(maxWidth: .infinity)
-              .frame(height: HaruCalendarMetrics.dayCellHeight + 2)
-              .background(
-                RoundedRectangle(cornerRadius: HaruCalendarMetrics.selectionRadius, style: .continuous)
-                  .fill(
-                    isSelectedMonth
-                      ? primaryFill
-                      : (isHovered
-                        ? HaruColors.surfaceHover
-                        : (isCurrentMonth ? accent.opacity(0.10) : Color.clear))
-                  )
-              )
-              .overlay {
-                if isCurrentMonth && !isSelectedMonth {
-                  RoundedRectangle(cornerRadius: HaruCalendarMetrics.selectionRadius, style: .continuous)
-                    .strokeBorder(accent.opacity(0.45), lineWidth: 1)
-                }
-              }
-              .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
-          .haruTooltip(label)
-          #if os(macOS)
-            .onHover { hovering in
-              hoveredMonth = hovering ? monthIndex : (hoveredMonth == monthIndex ? nil : hoveredMonth)
-            }
-          #endif
-        }
       }
+      let grid = CalendarButtons(columns: 4, height: HaruCalendarMetrics.dayCellHeight + 2, gap: 4, items: items)
+      grid.frame(maxWidth: .infinity).frame(height: grid.total)
 
       Button(action: onReturnToCurrentMonth) {
         Text("Back to current month")

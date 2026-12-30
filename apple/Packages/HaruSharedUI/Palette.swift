@@ -503,10 +503,6 @@ struct PaletteView: View {
   @SwiftUI.State private var selection = PaletteSelectionState()
   @SwiftUI.State private var focusNonce = 0
   @SwiftUI.State private var asyncSearchTask: Task<Void, Never>?
-  #if os(iOS)
-    @SwiftUI.State private var searchPresented = false
-  #endif
-
   @Environment(\.displayScale) private var displayScale
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -823,9 +819,8 @@ struct PaletteView: View {
           if let activeStep, case .prompt(let submitLabel, _, _) = activeStep.kind {
             Form {
               Section {
-                TextField(activeStep.placeholder, text: $query)
-                  .submitLabel(.done)
-                  .onSubmit { activateCurrent(inSplit: false) }
+                PopoverField(text: $query, placeholder: activeStep.placeholder,
+                  escape: handleEscape, submit: { activateCurrent(inSplit: false) }).id(focusNonce)
               }
               Section {
                 HaruButton(verbatim: submitLabel, action: { activateCurrent(inSplit: false) })
@@ -834,21 +829,17 @@ struct PaletteView: View {
             }
           } else {
             let sections = displayedSections
-            Group {
+            VStack(spacing: 6) {
+              PopoverField(text: $query, placeholder: currentPlaceholder, search: true,
+                move: moveSelection, escape: handleEscape, submit: { activateCurrent() })
+                .id(focusNonce)
+                .padding(.horizontal, 16)
               if sections.isEmpty {
                 ContentUnavailableView(emptyMessage, systemImage: leadingIconName)
               } else {
-                PaletteTable(sections: sections, revision: resultRevision, activate: activate)
+                PaletteTable(sections: sections, revision: resultRevision, activate: activate,
+                  highlighted: selection.selectedID)
               }
-            }
-            .searchable(
-              text: $query,
-              isPresented: $searchPresented,
-              placement: .navigationBarDrawer(displayMode: .always),
-              prompt: currentPlaceholder
-            )
-            .onSubmit(of: .search) {
-              activateCurrent()
             }
           }
         }
@@ -865,25 +856,9 @@ struct PaletteView: View {
           }
         }
       }
-      .onAppear {
-        reloadResults()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-          searchPresented = true
-        }
-      }
-      .onDisappear {
-        asyncSearchTask?.cancel()
-      }
-      .onChange(of: query) { _, _ in
-        reloadResults()
-      }
-      .onChange(of: focusNonce) { _, _ in
-        if !isPromptStep {
-          DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            searchPresented = true
-          }
-        }
-      }
+      .onAppear { reloadResults() }
+      .onDisappear { asyncSearchTask?.cancel() }
+      .onChange(of: query) { _, _ in reloadResults() }
     }
 
   #endif

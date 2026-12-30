@@ -38,10 +38,11 @@ struct DraftMedia: Codable, Equatable {
       presenter: owner.presenter, supplied: file, onSelect: { [weak view] in view?.selectEmbed(id: id) })
     if let bytes = data[id] {
       embed.loadData = { bytes }
-      embed.onPreview = { [weak self, weak w] in
+      embed.loadDataAsync = { bytes }
+      embed.onPreview = { [weak self, weak w, weak embed] in
         guard let self, let w else { return }
         owner.presenter.presentPreview(key: file.key, name: file.name, library: w,
-          rowID: stagingID, recordID: id, supplied: bytes)
+          rowID: stagingID, recordID: id, supplied: bytes, origin: embed?.previewOrigin?())
       }
       embed.onSaveCopy = { [weak self, weak w] in
         guard let self, let w else { return }
@@ -128,7 +129,7 @@ struct DraftWritingView: View {
           media = projected.0
           files = projected.1
         }, onAttachFile: { [weak owner] in owner?.pickingFile = true },
-        draftRuns: media?.runs, library: w, record: nil, presenter: owner.presenter)
+        onDraw: { owner.insertBoard() }, draftRuns: media?.runs, library: w, record: nil, presenter: owner.presenter)
         .focusedValue(\.writingEditor, owner.view)
     }
     .onAppear { [owner, editor, w] in
@@ -151,7 +152,6 @@ struct DraftWritingView: View {
         }
       } catch { w.error = error.localizedDescription }
     }
-    .sheet(isPresented: $owner.drawing) { PencilSheet { owner.view.attach?($0, "Sketch.png") }.haruTooltipHost() }
     .attachmentPresenter(owner.presenter, library: w, rowID: editor.stagingID)
   }
 }
@@ -159,7 +159,7 @@ struct DraftWritingView: View {
 struct DraftPaperclip: View {
   let editor: DraftEditor
   var body: some View {
-    Button { editor.owner.drawing = true } label: {
+    Button { editor.owner.insertBoard() } label: {
       Label("Draw", systemImage: "pencil.tip").labelStyle(.iconOnly)
         .frame(width: 24, height: 24).contentShape(Rectangle())
     }.buttonStyle(.plain).haruTooltip("Draw")

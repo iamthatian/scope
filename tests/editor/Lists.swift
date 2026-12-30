@@ -335,6 +335,14 @@ struct Lists {
       Formatting.read(urlItem, selectedText: "Apple Docs", insideCodeBlock: true)
         == "https://developer.apple.com/documentation")
 
+    // Invalid native data must fall through to the best external flavor.
+    let invalid = NSPasteboardItem()
+    invalid.setData(Data("[]".utf8), forType: Formatting.nativeFragmentType)
+    invalid.setString("**safe**", forType: Formatting.standardMarkdown)
+    invalid.setString("a\tb\nc\td", forType: Formatting.tsvType)
+    precondition(Formatting.readNativeFragment(invalid) == nil)
+    precondition(Formatting.read(invalid) == "**safe**")
+
     // Spreadsheet TSV paste converts to a Markdown table, and copying a table publishes TSV.
     let tsvItem = NSPasteboardItem()
     tsvItem.setString("Milestone\tStatus\nPrototype\tDone", forType: .string)
@@ -524,6 +532,17 @@ struct Lists {
       layoutEngine.compute(table: parsed3, availableWidth: 320, baseFont: HaruDocumentTypography.bodyFont())
       precondition(layoutEngine.totalHeight >= wideHeight, "Narrower width should wrap and expand row heights")
 
+      // Reusing line measurements must agree with freshly wrapped Korean
+      // and English cells at each width, including a reversal mid-drag.
+      for width in stride(from: 590, through: 280, by: -5).map({ CGFloat($0) }) + [330, 510, 400] {
+        let fresh = HaruTableLayout()
+        for engine in [fresh, layoutEngine] {
+          engine.compute(table: parsed3, availableWidth: width, baseFont: HaruDocumentTypography.bodyFont())
+        }
+        precondition(layoutEngine.rowHeights == fresh.rowHeights && layoutEngine.columnWidths == fresh.columnWidths,
+          "Cached table layout diverged at \(width)")
+      }
+
       // Structural operations: insert/delete/move row & column, align, rectangular TSV paste
       let mutated = parsed3
         .insertingRow(at: 4)
@@ -561,7 +580,8 @@ struct Lists {
       }
       precondition(tableLoc != NSNotFound)
       let tableClip = Formatting.clipboardItem(st.attributedSubstring(from: NSRange(location: tableLoc, length: 1)))
-      precondition(tableClip.string(forType: .string)?.contains("| Concept | Implementation |") == true)
+      precondition(tableClip.string(forType: Formatting.standardMarkdown)?.contains("| Concept | Implementation |") == true)
+      precondition(tableClip.string(forType: .string)?.contains("Concept\tImplementation") == true)
       precondition(tableClip.string(forType: Formatting.tsvType)?.contains("Anytime\tActive tasks") == true)
       precondition(String(data: tableClip.data(forType: .html) ?? Data(), encoding: .utf8)?.contains("<th>Concept</th>") == true)
 
@@ -610,13 +630,13 @@ struct Lists {
       // Code-block Tab / Return / Shift+Tab preserve and adjust indentation
       richView.setSelectedRange(NSRange(location: codeRange.location, length: 0))
       richView.doCommand(by: #selector(NSResponder.insertTab(_:)))
-      precondition(richView.string.contains("    let value = 42"), "Tab did not indent code block")
-      let indentedEnd = (richView.string as NSString).range(of: "    let value = 42")
+      precondition(richView.string.contains("\tlet value = 42"), "Tab did not indent code block")
+      let indentedEnd = (richView.string as NSString).range(of: "\tlet value = 42")
       richView.setSelectedRange(NSRange(location: NSMaxRange(indentedEnd), length: 0))
       richView.doCommand(by: #selector(NSResponder.insertNewline(_:)))
-      precondition(richView.string.contains("    let value = 42\n    "), "Return did not preserve code indentation")
+      precondition(richView.string.contains("\tlet value = 42\n\t"), "Return did not preserve code indentation")
       richView.doCommand(by: #selector(NSResponder.insertBacktab(_:)))
-      precondition(!richView.string.contains("    let value = 42\n    "), "Shift+Tab did not unindent code line")
+      precondition(!richView.string.contains("\tlet value = 42\n\t"), "Shift+Tab did not unindent code line")
 
       // VS Code clipboard metadata preserves language identifier
       let vsClip = NSPasteboardItem()
@@ -625,7 +645,7 @@ struct Lists {
       precondition(Formatting.read(vsClip) == "```rust\nfn demo() -> i32 { 1 }\n```")
 
       // Cmd+A inside a code block selects code block source first, then entire document
-      let updatedCodeRange = (richView.string as NSString).range(of: "    let value = 42")
+      let updatedCodeRange = (richView.string as NSString).range(of: "\tlet value = 42")
       richView.setSelectedRange(NSRange(location: updatedCodeRange.location + 4, length: 0))
       richView.selectAll(nil)
       precondition(richView.selectedRange().length < (richView.string as NSString).length, "First Cmd+A should select only the code block")
@@ -871,6 +891,19 @@ struct Lists {
       testBoard.releaseGlobally()
     }
 
+    do {
+      let text = String(repeating: "ㅎ and 🌱\n", count: 4_000)
+      let snapshot = NSAttributedString(string: text, attributes: [RichRun.key("bold"): "1"])
+      let board = NSPasteboard.withUniqueName()
+      defer { board.releaseGlobally() }
+      precondition(board.writeObjects([Formatting.clipboardItem(snapshot)]))
+      let item = board.pasteboardItems!.first!
+      let cached = Formatting.readNativeFragment(item)
+      let decoded = Formatting.readNativeFragment(item)
+      precondition(cached?.text == text && cached == decoded)
+      precondition(item.data(forType: .rtf)?.isEmpty == false)
+    }
+
     // Regression 5: Canonical clipboard fragment preserves embeds across documents & avoids offset corruption.
     do {
       // Minimal valid 1x1 PNG
@@ -884,11 +917,13 @@ struct Lists {
       ])
       let embed = HaruEmbedAttachment(
         embedID: "img-1", mediaKey: "key-1", title: "pixel.png", subtitle: "69 B", kindRaw: "image")
-      embed.loadData = { pngData }
+      var reads = 0
+      embed.loadData = { reads += 1; return pngData }
       let sourceAttr = NSMutableAttributedString(string: "Before\n")
       sourceAttr.append(NSAttributedString(attachment: embed))
       sourceAttr.append(NSAttributedString(string: "\nAfter"))
       let clip = Formatting.clipboardItem(sourceAttr)
+      precondition(reads == 1)
       guard let frag = Formatting.readNativeFragment(clip) else {
         preconditionFailure("Native clipboard fragment missing")
       }
@@ -920,6 +955,41 @@ struct Lists {
       precondition(importedCount == 1, "Expected cross-document embed import")
       let pastedEmbed = dest.textStorage?.attribute(.attachment, at: 7, effectiveRange: nil) as? HaruEmbedAttachment
       precondition(pastedEmbed?.embedID == "imported-1", "Imported embed not placed at exact offset")
+    }
+
+    do {
+      var table = HaruTableBlock.fromMarkdown("| A | B |\n| :--- | :--- |\n| 1 | 2 |")!
+      table.widths = [1: 174]
+      table.rows[0].cells[1] = HaruTableCell(text: "🌱", runs: [
+        RichRun(kind: "highlight", start: 0, length: 2, value: "green")
+      ])
+      table.rows[0].cells[0] = HaruTableCell("**One**")
+      let item = Formatting.clipboardItem(table.attributedPayload())
+      precondition(table.toHTML().contains("<strong>One</strong>"))
+      precondition(item.string(forType: .string) == "A\tB\nOne\t🌱")
+      precondition(item.string(forType: Formatting.standardMarkdown)?.contains("**One**") == true)
+      let fragment = Formatting.readNativeFragment(item)
+      precondition(fragment?.richBlocks.blocks.first?.objects.first?.table == table,
+        "Native clipboard lost table widths or local Unicode marks")
+      let slice = table.selected(HaruTableCellRange(anchor: .init(row: 1, col: 1), focus: .init(row: 1, col: 1)))!
+      precondition(slice.widths == [0: 174] && slice.toTSV() == "🌱")
+      let pasted = HaruTableBlock.empty().pastingCells([slice.header.cells], atRow: 2, col: 2)
+      precondition(pasted.cell(row: 2, col: 2) == table.rows[0].cells[1])
+      let mixed = NSMutableAttributedString(string: "🌱", attributes: [RichRun.key("bold"): "1"])
+      mixed.append(NSAttributedString(string: " \n"))
+      mixed.append(table.attributedPayload())
+      mixed.append(NSAttributedString(string: "\n"))
+      mixed.append(NSAttributedString(attachment: HaruEmbedAttachment(
+        embedID: "file-1", mediaKey: "key-1", title: "a.pdf", kindRaw: "file")))
+      let clip = Formatting.clipboardItem(mixed)
+      let native = Formatting.readNativeFragment(clip)!
+      precondition(native.embeds.first?.offset == 6)
+      precondition(native.attributed { _ in nil }.string == "🌱 \n\u{fffc}\na.pdf")
+      let md = clip.string(forType: Formatting.standardMarkdown)!
+      precondition(md.contains("**🌱**") && md.contains("[a.pdf](haru-file:key-1)"), md)
+      precondition(clip.string(forType: .string) == "🌱 \nA\tB\nOne\t🌱\na.pdf")
+      let payload = fragment?.runs.first { $0.kind == "payload" }?.value ?? ""
+      precondition(HaruTableBlock.fromPayload(payload) == table)
     }
 
     // Regression 6: Caret and attachment selection semantics — caret adjacent to embed must not auto-snap.
@@ -959,6 +1029,339 @@ struct Lists {
       undo.undo()
       precondition(editor.string == "/heading", "Single undo did not restore slash trigger: \(editor.string)")
       win.orderOut(nil)
+    }
+
+    do {
+      let editor = ListTextView(usingTextLayoutManager: true)
+      editor.baseFont = HaruDocumentTypography.bodyFont()
+      editor.isEditable = true
+      let win = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 500, height: 300),
+        styleMask: .borderless, backing: .buffered, defer: false)
+      win.contentView = editor
+      editor.isRichText = true
+      win.makeFirstResponder(editor)
+      let exitBlock = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+        timestamp: 0, windowNumber: win.windowNumber, context: nil, characters: "\r",
+        charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+      let trigger = NSRange(location: 0, length: 2)
+      for (command, source) in [("latex", #"\frac{1}{2}"#), ("mermaid", "flowchart LR\nA --> B")] {
+        editor.loadRich("/x\nFollowing", runs: [], embeds: [])
+        editor.editWritingObject(WritingObject.new(command)!, replacing: trigger)
+        precondition(editor.selectedRange().location == 0)
+        precondition(win.firstResponder === editor)
+        precondition(RichDocument.isCode(editor.textStorage!, at: 0), editor.textStorage!.description)
+        editor.insertText(source, replacementRange: NSRange(location: NSNotFound, length: 0))
+        precondition(RichDocument.isCode(editor.textStorage!, at: 0), editor.textStorage!.description)
+        let initialHeight = editor.blockBounds(for: NSRange(location: 0, length: source.utf16.count + 1))!.height
+        precondition(editor.performKeyEquivalent(with: exitBlock), "Exit failed for \(command)")
+        precondition(WritingObject.read(editor.textStorage!, at: 0)?.0.source == source, "Source lost for \(command)")
+        precondition(editor.string == "\u{fffc}\n\nFollowing")
+        precondition(editor.selectedRange() == NSRange(location: 2, length: 0))
+        precondition(!RichDocument.isCode(editor.textStorage!, at: editor.selectedRange().location))
+        let (preview, range) = WritingObject.read(editor.textStorage!, at: 0)!
+        let previewBox = editor.blockBounds(for: range)!
+        precondition(previewBox.height >= initialHeight - 1)
+        editor.updateCodeBlockHover(at: NSPoint(x: editor.bounds.midX, y: previewBox.midY))
+        func findAction(_ view: NSView) -> NSButton? {
+          if let button = view as? NSButton, button.title == (preview.diagram ? "Edit Mermaid" : "Edit LaTeX") { return button }
+          for child in view.subviews { if let result = findAction(child) { return result } }
+          return nil
+        }
+        guard let button = findAction(editor), !button.isHiddenOrHasHiddenAncestor else { fatalError("Missing preview overlay \(editor.bounds) \(editor.subviews) \(editor.characterIndexForInsertion(at: NSPoint(x: editor.bounds.midX, y: previewBox.midY)))") }
+        button.performClick(nil)
+        precondition(editor.blockBounds(for: NSRange(location: 0, length: source.utf16.count + 1))!.height >= previewBox.height - 1)
+        precondition(editor.string == source + "\n\nFollowing", editor.string)
+        precondition(editor.performKeyEquivalent(with: exitBlock))
+        let repeated = editor.blockBounds(for: range)!.height
+        precondition(abs(repeated - previewBox.height) < 1, "Preview drift \(previewBox.height) -> \(repeated)")
+        editor.editWritingObject(preview, replacing: range)
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        precondition(editor.emptyBlock("fence", at: 0) == nil)
+        precondition(editor.performKeyEquivalent(with: exitBlock))
+        precondition(WritingObject.read(editor.textStorage!, at: 0)?.0.source == "\n" + source)
+      }
+      for style in [WritingAction.callout, WritingAction.block(alias: "blockquote", insertion: "> ")!] {
+        editor.loadRich("/x\n/x", runs: [], embeds: [])
+        editor.executeSlashStyle(.table, replacing: trigger)
+        let table = editor.textStorage!.attribute(.attachment, at: 0, effectiveRange: nil) as? HaruTableAttachment
+        precondition(table?.table.columnCount == 3 && table?.table.totalRowCount == 3, editor.string)
+        precondition(editor.string == "\u{fffc}\n/x", editor.string)
+        for command in ["row", "column"] {
+          let (_, updated) = Formatting.insertion(command, label: nil, storage: editor.textStorage!, selection: NSRange(location: 0, length: 0))!
+          let grid = HaruTablePayload.table(in: updated.attribute(RichRun.key("payload"), at: 0, effectiveRange: nil))!
+          precondition(grid.columnCount == (command == "column" ? 4 : 3))
+          precondition(grid.totalRowCount == (command == "row" ? 4 : 3))
+        }
+        editor.executeSlashStyle(style, replacing: NSRange(location: 2, length: 2))
+        precondition(editor.emptyBlock("quote", at: 2) != nil)
+        editor.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+        precondition(editor.selectedRange().location == 2)
+        precondition(editor.emptyBlock("quote", at: 2) == nil)
+        precondition(editor.textStorage!.attribute(.attachment, at: 0, effectiveRange: nil) as? HaruTableAttachment === table)
+        editor.loadRich("/x", runs: [], embeds: [])
+        editor.executeSlashStyle(style, replacing: trigger)
+        editor.insertText("First", replacementRange: editor.selectedRange())
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        precondition(editor.emptyBlock("quote", at: 6) == nil)
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        precondition(editor.selectedRange().location == 6, editor.string.debugDescription)
+        precondition(editor.typingAttributes[RichRun.key("quote")] == nil)
+        editor.loadRich("/x", runs: [], embeds: [])
+        editor.executeSlashStyle(style, replacing: trigger)
+        editor.insertText("Quote", replacementRange: editor.selectedRange())
+        precondition(editor.performKeyEquivalent(with: exitBlock))
+        editor.insertText("Body", replacementRange: editor.selectedRange())
+        precondition(editor.string == "Quote\nBody", editor.string.debugDescription)
+        precondition(editor.textStorage!.attribute(RichRun.key("quote"), at: 6, effectiveRange: nil) == nil)
+      }
+      for (kind, value) in [("quote","1"), ("quote","NOTE"), ("fence","swift")] {
+        for length in [4, 5] {
+          editor.loadRich("Text\nFollowing", runs: [
+            RichRun(kind: kind, start: 0, length: length, value: value),
+            RichRun(kind: "heading", start: 5, length: 9, value: "2")
+          ], embeds: [])
+          editor.setSelectedRange(NSRange(location: 2, length: 0))
+          precondition(editor.performKeyEquivalent(with: exitBlock))
+          precondition(editor.string == "Text\n\nFollowing", editor.string)
+          precondition(editor.selectedRange().location == 5)
+          editor.insertText("Body", replacementRange: editor.selectedRange())
+          precondition(editor.string == "Text\nBody\nFollowing", editor.string)
+          precondition(editor.textStorage!.attribute(RichRun.key(kind), at: 5, effectiveRange: nil) == nil)
+          precondition(editor.textStorage!.attribute(RichRun.key("heading"), at: 10, effectiveRange: nil) != nil)
+        }
+      }
+      editor.loadRich("Before\n/xAfter", runs: [], embeds: [])
+      editor.executeSlashStyle(.divider, replacing: NSRange(location: 7, length: 2))
+      let withRule = editor.string
+      let following = (withRule as NSString).range(of: "After").location
+      editor.setSelectedRange(NSRange(location: following, length: 0))
+      editor.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+      precondition(editor.selectedRange() == NSRange(location: 7, length: following - 8))
+      precondition(editor.string == withRule)
+      editor.doCommand(by: #selector(NSResponder.moveRight(_:)))
+      precondition(editor.selectedRange().location == following)
+      editor.deleteBackward(nil)
+      editor.deleteBackward(nil)
+      precondition(editor.string == "Before\nAfter", editor.string)
+      editor.loadRich("/xAfter", runs: [], embeds: [])
+      editor.executeSlashStyle(.divider, replacing: trigger)
+      editor.setSelectedRange(NSRange(location: 0, length: 0))
+      editor.deleteForward(nil)
+      precondition(editor.selectedRange().length > 1)
+      editor.deleteForward(nil)
+      precondition(editor.string == "After")
+      editor.loadRich("/x", runs: [], embeds: [])
+      editor.executeSlashCommand("collapse", replacing: trigger)
+      editor.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+      precondition(editor.string.isEmpty)
+      win.orderOut(nil)
+    }
+
+    #if TASKS && HARU_BENCH
+    do {
+      let directory = FileManager.default.temporaryDirectory.appending(path: "haru-smoke.commands.\(UUID())")
+      setenv("HARU_TEST_DIR", directory.path, 1)
+      let library = TaskList()
+      let picker = EditorSuggestions()
+      picker.configure(library, id: UUID())
+      picker.selection = { ("#", NSRange(location: 1, length: 0)) }
+      picker.willEdit(NSRange(location: 0, length: 0), replacement: "#")
+      picker.changed()
+      precondition(picker.handle(.cancel), "Escape must cancel pending classification lookup")
+      picker.willEdit(NSRange(location: 1, length: 0), replacement: " ")
+      picker.changed()
+      picker.willEdit(NSRange(location: 1, length: 1), replacement: "")
+      picker.changed()
+      precondition(!picker.handle(.cancel), "Stale # restarted lookup")
+      var opened = ""
+      picker.embedRequest = { kind, range in
+        precondition(kind == .tasks && range.location == 0)
+        opened = "task"
+      }
+      picker.extraCommands = [("labels", "Choose labels…", { opened = "labels" })]
+      for (text, expected) in [("/task", "task"), ("/reference", "task"), ("/label", "labels")] {
+        opened = ""
+        picker.selection = { (text, NSRange(location: text.utf16.count, length: 0)) }
+        picker.willEdit(NSRange(location: 0, length: 0), replacement: "/")
+        picker.willEdit(NSRange(location: 1, length: 0), replacement: String(text.dropFirst()))
+        picker.changed()
+        precondition(picker.handle(.accept) && opened == expected, "Wrong command for \(text)")
+      }
+    }
+    #endif
+
+    do {
+      precondition(EditorSuggestions.classification(for: .tasks) == .labels)
+      precondition(EditorSuggestions.classification(for: .journal) == .tags)
+      precondition(EditorSuggestions.classification(for: .notes) == .tags)
+      let picker = EditorSuggestions()
+      var body = ""
+      var caret = 0
+      var shown = 0
+      picker.position = { shown += 1 }
+      picker.selection = { (body, NSRange(location: caret, length: 0)) }
+      func edit(_ value: String, deleting count: Int = 0) {
+        let range = NSRange(location: caret - count, length: count)
+        picker.willEdit(range, replacement: value)
+        body = (body as NSString).replacingCharacters(in: range, with: value)
+        caret = range.location + value.utf16.count
+        picker.validate()
+        picker.changed()
+      }
+      edit("/")
+      precondition(shown == 1)
+      edit(" ")
+      edit("", deleting: 1)
+      edit("h")
+      precondition(shown == 1 && !picker.handle(.accept))
+      edit("/", deleting: 2)
+      edit("h")
+      edit("", deleting: 1)
+      precondition(shown == 4 && picker.handle(.cancel))
+      edit("h")
+      precondition(!picker.handle(.accept))
+      edit("/")
+      caret -= 1
+      picker.validate()
+      caret += 1
+      edit("h")
+      precondition(!picker.handle(.accept))
+      edit(" https:")
+      edit("/")
+      edit("/")
+      precondition(!picker.handle(.accept))
+    }
+
+    // Drive the native delegate order, including selection notifications
+    // that AppKit may send between shouldChangeText and textDidChange.
+    do {
+      let view = ListTextView(usingTextLayoutManager: true)
+      let window = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 500, height: 300),
+        styleMask: .borderless, backing: .buffered, defer: false)
+      window.contentView = view
+      view.isEditable = true
+      view.isRichText = true
+      view.baseFont = HaruDocumentTypography.bodyFont()
+      view.loadRich("", runs: [], embeds: [])
+      let coordinator = WritingView.Coordinator(.constant(""))
+      let picker = coordinator.suggestions
+      view.delegate = coordinator
+      window.makeFirstResponder(view)
+      picker.storage = view.textStorage
+      picker.selection = { [weak view] in view.map { ($0.string, $0.selectedRange()) } }
+      view.selectionChanged = { picker.validate() }
+      view.suggestionEdit = { picker.willEdit($0, replacement: $1) }
+      var presentations = 0
+      picker.position = { presentations += 1 }
+      let insertion = NSRange(location: NSNotFound, length: 0)
+      view.insertText("/", replacementRange: insertion)
+      precondition(presentations == 1, "Native slash did not open")
+      view.insertText(" ", replacementRange: insertion)
+      view.deleteBackward(nil)
+      precondition(view.string == "/" && presentations == 1 && !picker.handle(.accept))
+      view.deleteBackward(nil)
+      view.insertText("/", replacementRange: insertion)
+      view.insertText("h", replacementRange: insertion)
+      view.deleteBackward(nil)
+      precondition(presentations == 4 && picker.handle(.cancel), "Live query lost during native edit")
+      view.suggestionKey = { picker.handle($0) }
+      picker.insertRich = { range, style, _ in view.executeSlashStyle(style!, replacing: range) }
+      view.deleteBackward(nil)
+      for ch in "hello /call" { view.insertText(String(ch), replacementRange: insertion) }
+      view.doCommand(by: #selector(NSResponder.insertTab(_:)))
+      precondition(view.string == "hello ", view.string)
+      precondition(view.textStorage?.attribute(RichRun.key("quote"), at: 0, effectiveRange: nil) as? String == "NOTE")
+      view.loadRich("hello ", runs: [], embeds: [])
+      view.setSelectedRange(NSRange(location: 6, length: 0))
+      for ch in "/call" { view.insertText(String(ch), replacementRange: insertion) }
+      precondition(picker.handle(.cancel))
+      view.doCommand(by: #selector(NSResponder.insertTab(_:)))
+      view.insertText("\t", replacementRange: insertion)
+      precondition(view.string == "hello /call" && view.selectedRange().location == 11)
+      view.suggestionKey = { _ in preconditionFailure("Source Tab reached external completions") }
+      for language in ["python", "mermaid-source", "latex-source"] {
+        view.loadRich("before\nA\nB\nafter", runs: [], embeds: [])
+        let source = NSRange(location: 7, length: 4)
+        let fence = RichRun.key("fence")
+        view.textStorage!.addAttribute(fence, value: language, range: source)
+        view.setSelectedRange(NSRange(location: 7, length: 0))
+        view.doCommand(by: #selector(NSResponder.insertTab(_:)))
+        precondition(window.firstResponder === view && view.string == "before\n\tA\nB\nafter")
+        precondition(view.textStorage!.attribute(fence, at: 7, effectiveRange: nil) as? String == language)
+        view.insertBacktab(nil)
+        precondition(view.string == "before\nA\nB\nafter")
+        view.setSelectedRange(NSRange(location: 7, length: 6))
+        view.insertTab(nil)
+        precondition(view.string == "before\nA\nB\nafter")
+        view.setSelectedRange(source)
+        view.insertTab(nil)
+        precondition(view.string == "before\n\tA\n\tB\nafter" && window.firstResponder === view)
+      }
+      window.orderOut(nil)
+    }
+
+    // Inline commands use UTF-16 trigger offsets and preserve text on both sides.
+    do {
+      let body = "🌱 Title/h2 suffix"
+      let trigger = (body as NSString).range(of: "/h2")
+      let picker = EditorSuggestions()
+      picker.selection = { (body, NSRange(location: NSMaxRange(trigger), length: 0)) }
+      var applied = false
+      picker.insertRich = { range, action, _ in
+        precondition(range == trigger && action?.marker == "## ")
+        let paragraph = NSAttributedString(string: body, attributes: [RichRun.key("heading"): "1"])
+        let (patch, _) = Formatting.slashStyle(action!, in: paragraph, trigger: range,
+          base: NSFont.systemFont(ofSize: 16))!
+        precondition(patch.content.string == "🌱 Title suffix")
+        precondition(patch.selection.location == trigger.location)
+        precondition(patch.content.attribute(RichRun.key("heading"), at: 0, effectiveRange: nil) as? String == "2")
+        applied = true
+      }
+      picker.willEdit(NSRange(location: trigger.location, length: 0), replacement: "/")
+      picker.willEdit(NSRange(location: trigger.location + 1, length: 0), replacement: "h2")
+      picker.changed()
+      precondition(picker.handle(.accept) && applied)
+      for command in ["latex", "mermaid", "date"] {
+        let object = WritingObject.new(command)!
+        let part = object.replacement(source: object.source, day: object.day)
+        let (restored, range) = WritingObject.read(part, at: 0)!
+        precondition(range.length == part.length && restored.source == object.source)
+        precondition(restored.kind == object.kind)
+      }
+      let callout = Formatting.styled(NSAttributedString(string: "Text"),
+        selection: NSRange(location: 0, length: 4), action: WritingAction.callout)!.1
+      precondition(callout.attribute(RichRun.key("quote"), at: 0, effectiveRange: nil) as? String == "NOTE")
+    }
+
+    do {
+      let editor = ListTextView(usingTextLayoutManager: true)
+      editor.baseFont = HaruDocumentTypography.bodyFont()
+      editor.isEditable = true
+      editor.loadRich("🌱", runs: [], embeds: [])
+      editor.setSelectedRange(NSRange(location: 2, length: 0))
+      editor.doCommand(by: NSSelectorFromString("insertTab:"))
+      precondition(editor.string == "🌱" && editor.selectedRange().location == 2)
+      editor.setSelectedRange(NSRange(location: 0, length: 2))
+      editor.insertTab(nil)
+      precondition(editor.string == "🌱" && editor.selectedRange().length == 2)
+      editor.loadRich("  9. item", runs: [], embeds: [])
+      editor.setSelectedRange(NSRange(location: 9, length: 0))
+      editor.doCommand(by: NSSelectorFromString("insertNewline:"))
+      precondition(editor.string == "  9. item\n  10. ")
+      editor.doCommand(by: NSSelectorFromString("insertNewline:"))
+      precondition(editor.string == "  9. item\n")
+      editor.doCommand(by: NSSelectorFromString("insertNewline:"))
+      let caret = editor.caretSelectionRect(for: editor.selectedRange())
+      precondition(editor.string.hasSuffix("\n\n") && (caret?.height ?? 0) > 0)
+      editor.loadRich("☐ item\n☑ item", runs: [], embeds: [])
+      editor.setSelectedRange(NSRange(location: 0, length: editor.textStorage!.length))
+      editor.applyStyle(WritingAction.inline[0])
+      for offset in [0, 7] {
+        let storage = editor.textStorage!
+        precondition(storage.attribute(Formatting.checkMarker, at: offset, effectiveRange: nil) != nil)
+        precondition(storage.attribute(Formatting.linkIcon, at: offset, effectiveRange: nil) != nil)
+      }
     }
 
     // Regression 8: In-place inline attribute mutation preserves selection and supports undo.
@@ -1071,8 +1474,46 @@ struct Lists {
         ? editor.textStorage?.attribute(.attachment, at: finalOffset, effectiveRange: nil) as? HaruEmbedAttachment
         : nil
       precondition(finalEmbed === originalEmbed, "Original HaruEmbedAttachment instance identity was not preserved")
+      let revision = editor.layoutRevision
+      originalEmbed.displayFraction = 0.5
+      originalEmbed.onReflow?()
+      precondition(editor.layoutRevision > revision, "Resizing moved media did not invalidate fitted height")
     }
 
-    print("PASS audit regressions (9/9): media stability, clipboard embeds, table boundaries, semantic cells, Cmd+V validation, caret semantics, atomic slash, standalone URLs, in-place formatting")
+    // A prepared selection becomes stale if visual attributes change without a character edit.
+    do {
+      let editor = ListTextView(usingTextLayoutManager: true)
+      editor.isEditable = true
+      editor.isRichText = true
+      editor.baseFont = HaruDocumentTypography.bodyFont()
+      let body = String(repeating: "한글 🌱 editor text\n", count: 2400)
+      editor.loadRich(body, runs: [], embeds: [])
+      editor.refreshFormatting()
+      editor.selectAll(nil)
+      RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+      editor.applyStyle(WritingAction.inline[0])
+      let styled = editor.currentSemanticRuns()
+      precondition(styled.contains { $0.kind == "bold" && $0.length == body.utf16.count })
+      #if HARU_BENCH
+      defer { editor.editorBoard.releaseGlobally() }
+      editor.cut(nil)
+      precondition(editor.string.isEmpty)
+      editor.paste(nil)
+      precondition(editor.string == body && editor.currentSemanticRuns() == styled)
+      let partial = NSRange(location: 3, length: body.utf16.count - 10)
+      let expected = (body as NSString).substring(with: partial)
+      editor.setSelectedRange(partial)
+      editor.copy(nil)
+      editor.setSelectedRange(NSRange(location: 0, length: 0))
+      guard let item = editor.editorBoard.pasteboardItems?.first,
+        let fragment = Formatting.readNativeFragment(item) else {
+        preconditionFailure("Large partial copy lost its native representation")
+      }
+      precondition(fragment.text == expected && fragment.runs.contains { $0.kind == "bold" })
+      precondition(item.data(forType: .html) != nil && item.string(forType: .string) != nil)
+      #endif
+    }
+
+    print("PASS audit regressions (10/10): prepared copy, media stability, clipboard embeds, table boundaries, semantic cells, Cmd+V validation, caret semantics, atomic slash, standalone URLs, in-place formatting")
   }
 }

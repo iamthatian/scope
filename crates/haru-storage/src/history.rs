@@ -71,7 +71,7 @@ impl Store {
         if current["trashed"] != false {
             return Err("Restore the item from Trash first".into());
         }
-        for key in ["body", "richVersion", "richRuns", "embeds"] {
+        for key in ["body", "richVersion", "richBlocks", "embeds"] {
             if let Some(value) = past.get(key) {
                 current[key] = value.clone();
             } else {
@@ -118,8 +118,10 @@ fn rich_original_survives_pruning() {
     let original = row["revision"].as_i64().unwrap();
     let input = haru_model::rich::input(old, &[]);
     row["body"] = input["body"].clone();
-    row["richVersion"] = json!(1);
-    row["richRuns"] = input["richRuns"].clone();
+    haru_model::rich::set_runs(
+        &mut row,
+        serde_json::from_value(input["richRuns"].clone()).unwrap(),
+    );
     for n in 1..=40 {
         row["revision"] = json!(original + n);
         row["modified"] = json!(n + 1);

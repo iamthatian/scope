@@ -16,13 +16,25 @@
       scroll.showsHorizontalScrollIndicator = false
       scroll.alwaysBounceHorizontal = true
       let stack = UIStackView()
-      for action in WritingAction.bar {
+      for action in [WritingAction.insert] + WritingAction.bar {
         var config = UIButton.Configuration.plain()
         config.image = UIImage(systemName: action.symbol)
         config.baseForegroundColor = .label
         config.cornerStyle = .medium
-        let button = UIButton(
-          configuration: config, primaryAction: UIAction { _ in perform(action) })
+        let button: UIButton
+        if let choices = action.choices {
+          if action.command == "textStyles" { config.image = nil; config.title = "Aa" }
+          button = UIButton(configuration: config)
+          button.setPrimaryChoices(choices.map { item in
+            var image = UIImage(systemName: item.symbol)
+            if let shade = HighlightShade(rawValue: item.marker) {
+              image = image?.withTintColor(shade.color, renderingMode: .alwaysOriginal)
+            }
+            return UIAction(title: item.title, image: image) { _ in perform(item) }
+          })
+        } else {
+          button = UIButton(configuration: config, primaryAction: UIAction { _ in perform(action) })
+        }
         button.accessibilityLabel = action.title
         button.widthAnchor.constraint(equalToConstant: 44).isActive = true
         stack.addArrangedSubview(button)
@@ -65,8 +77,10 @@
     required init?(coder: NSCoder) { nil }
 
     func update(_ view: UITextView) {
-      for (action, button) in zip(WritingAction.bar, buttons) {
+      for (action, button) in zip([WritingAction.insert] + WritingAction.bar, buttons) {
         button.isEnabled = view.markedTextRange == nil
+          && (action.command != "createTask" || view.selectedRange.length > 0)
+          && (action.command != "insert" || view.selectedRange.length == 0)
         guard button.isEnabled, action.command == "wrap" else { continue }
         let state = action.state(in: view.textStorage, selection: view.selectedRange)
         button.isSelected = state == .on

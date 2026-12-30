@@ -389,46 +389,6 @@ enum Scope: String, CaseIterable {
     guard let first = rows.first else { return Stage.standard }
     return effectiveWorkflowStages(for: first) ?? Stage.standard
   }
-  func taskDatePresentation(for row: Todo) -> TaskDatePresentation? {
-    let planned = row.planned
-    let due = row.date
-    guard planned != nil || due != nil else { return nil }
-    let calendar = Calendar.current
-    let field: TaskDateField
-    let primary: Date
-    var additional = false
-    switch (planned, due) {
-    case let (planned?, due?):
-      if calendar.isDate(planned, inSameDayAs: due) {
-        field = .planned
-        primary = planned
-      } else {
-        additional = true
-        switch filter.sort {
-        case "planned":
-          field = .planned
-          primary = planned
-        case "date":
-          field = .due
-          primary = due
-        default:
-          // Match the effective schedule used by Today/Upcoming and default ordering.
-          field = planned <= due ? .planned : .due
-          primary = field == .planned ? planned : due
-        }
-      }
-    case let (planned?, nil):
-      field = .planned
-      primary = planned
-    case let (nil, due?):
-      field = .due
-      primary = due
-    case (nil, nil):
-      return nil
-    }
-    return TaskDatePresentation(date: primary, field: field, hasAdditional: additional,
-      planned: planned, due: due)
-  }
   func stageColor(_ stage: Stage) -> Color {
     HaruColors.namedColor(stage.color) ?? Kind.tasks.tint
   }
@@ -748,12 +708,6 @@ enum Scope: String, CaseIterable {
       if rule.op == "is" && rule.value == "0" { return "\(prefix)Due: Today" }
       if rule.op == "through" && rule.value == "6" { return "\(prefix)Due: This week" }
       return "\(prefix)Due: \(rule.op) \(rule.value)d"
-    case "planned":
-      if rule.op == "empty" { return "\(prefix)Planned: Unscheduled" }
-      if rule.op == "is" && rule.value == "0" { return "\(prefix)Planned: Today" }
-      if rule.op == "is" && rule.value == "1" { return "\(prefix)Planned: Tomorrow" }
-      if rule.op == "through" && rule.value == "6" { return "\(prefix)Planned: This week" }
-      return "\(prefix)Planned: \(rule.op) \(rule.value)d"
     case "recurring":
       return rule.exclude ? "Non-recurring" : "Recurring"
     case "blocked":
@@ -772,10 +726,11 @@ enum Scope: String, CaseIterable {
       return "\(prefix)Label: \(catalog.label(rule.value))"
     case "collectionID":
       return "\(prefix)List: \(catalog.label(rule.value))"
-    case "duration":
-      if rule.op == "empty" { return "\(prefix)Duration: Unset" }
+    case "duration", "reserved":
+      let metric = rule.field == "reserved" ? "Reserved" : "Estimate"
+      if rule.op == "empty" { return "\(prefix)\(metric): Unset" }
       let opStr = rule.op == "min" ? "≥ " : rule.op == "max" ? "≤ " : ""
-      return "\(prefix)Duration: \(opStr)\(rule.value)m"
+      return "\(prefix)\(metric): \(opStr)\(rule.value)m"
     case "effort":
       if rule.op == "empty" { return "\(prefix)Effort: Unset" }
       let opStr = rule.op == "min" ? "≥ " : rule.op == "max" ? "≤ " : ""
@@ -1149,10 +1104,6 @@ enum Scope: String, CaseIterable {
     get { displayState.preferences.timelineColors ?? true }
     set { update(\.timelineColors, newValue) }
   }
-  var timelineDeadlines: Bool {
-    get { displayState.preferences.timelineDeadlines ?? true }
-    set { update(\.timelineDeadlines, newValue) }
-  }
   var timelineWeekends: Bool {
     get { displayState.preferences.timelineWeekends ?? true }
     set { update(\.timelineWeekends, newValue) }
@@ -1286,7 +1237,7 @@ enum Scope: String, CaseIterable {
         if let e = row.effort { completedEffort += e }
       } else {
         openCount += 1
-        if let d = row.duration {
+        if let d = row.estimate {
           openDuration += d
           estimatedOpen += 1
         } else {
@@ -1294,7 +1245,7 @@ enum Scope: String, CaseIterable {
         }
         if let e = row.effort { openEffort += e }
       }
-      for d in [row.start, row.planned].compactMap({ $0 }) {
+      for d in [row.scheduledStart].compactMap({ $0 }) {
         derivedStart = derivedStart.map { min($0, d) } ?? d
       }
       if let due = row.date {
@@ -1756,6 +1707,58 @@ enum Scope: String, CaseIterable {
     return (matchingRows, nil)
   }
 
+  func matrixInsertionIndex(for movingIDs: [UUID], into targetTasks: [Todo]) -> Int {
+    guard let firstID = movingIDs.first else { return targetTasks.count }
+    let visibleOrder = Dictionary(uniqueKeysWithValues: visible.enumerated().map { ($1.id, $0) })
+    if let firstRank = visibleOrder[firstID],
+      let idx = targetTasks.firstIndex(where: { (visibleOrder[$0.id] ?? Int.max) > firstRank }) {
+      return idx
+    }
+    return targetTasks.count
+  }
+
+  /// Matches the Rust matrix transaction (`crates/haru-storage/src/transaction.rs`):
+  /// crossing the vertical axis updates `date`, crossing the horizontal axis
+  /// updates `priority` and clears `pinned` when moving to lower priority.
+  func projectedMatrix(_ base: [[Todo]], target: Int, ids: [UUID]) -> [[Todo]] {
+    var rows = base
+    guard rows.indices.contains(target) else { return rows }
+    let moving = Set(ids)
+    var additions = [UUID: Todo]()
+    for source in rows.indices where source != target {
+      for var row in rows[source] where moving.contains(row.id) {
+        if source % 2 != target % 2 {
+          row.taskDate = target.isMultiple(of: 2) ? TaskDate(.now) : nil
+        }
+        if (source < 2) != (target < 2) {
+          row.priority = target < 2 ? 2 : 1
+          if target >= 2 { row.pinned = false }
+        }
+        additions[row.id] = row
+      }
+      rows[source].removeAll { moving.contains($0.id) }
+    }
+    let orderedAdditions = ids.compactMap { additions[$0] }
+    let insertAt = matrixInsertionIndex(for: ids, into: rows[target])
+    rows[target].insert(contentsOf: orderedAdditions, at: min(insertAt, rows[target].count))
+    return rows
+  }
+
+  /// Destination eligibility: every dragged task must currently live in a
+  /// different visible quadrant. A multiselection is accepted or rejected as
+  /// a unit; incompatible members are never silently filtered out.
+  func canMoveToMatrix(_ ids: [UUID], to i: Int) -> Bool {
+    guard !ids.isEmpty, plan.matrix.indices.contains(i) else {
+      return false
+    }
+    let visibleIDs = Set(visible.map(\.id))
+    var eligible = Set<UUID>()
+    for (index, bucket) in plan.matrix.enumerated() where index != i {
+      for id in bucket where visibleIDs.contains(id) { eligible.insert(id) }
+    }
+    return ids.allSatisfy { eligible.contains($0) }
+  }
+
   func matrixRows(pending: [[UUID]]? = nil) -> [[Todo]] {
     let day = Calendar.current.startOfDay(for: .now)
     let reusable = pending == nil && dropSections == nil && filter.grouping != "Status" && attentionDrilldown == nil
@@ -1785,17 +1788,27 @@ enum Scope: String, CaseIterable {
       lookup.id == row.id, lookup.targets == targets, lookup.body == row.body {
       return lookup.offsets.map { rows[$0] }
     }
-    // Constructing an entity URL crosses the Rust bridge. Plain text without
-    // a URL separator cannot contain a reference in either direction.
+    // Search the selected body once. A colon in ordinary text used to
+    // trigger a URL bridge call and a full body search per library row.
+    // Derive the prefix from the app URL so isolated schemes work too.
     let reference = row.referenceText
-    let outbound = row.body.contains(":")
     let key = row.id.uuidString
+    let prefix = String(reference.dropLast(key.count))
+    var outbound = Set<UUID>()
+    var rest = row.body[...]
+    while let match = rest.range(of: prefix, options: .literal) {
+      rest = rest[match.upperBound...]
+      let candidate = String(rest.prefix(key.count))
+      if let id = UUID(uuidString: candidate), candidate == id.uuidString {
+        outbound.insert(id)
+      }
+    }
     let offsets = rows.indices.filter { index in
       let other = rows[index]
       return !other.trashed && other.id != row.id &&
         (targets.contains(other.id) || other.duplicateOf == key ||
           other.links.contains { $0.target == row.ref } ||
-          other.body.contains(reference) || (outbound && row.body.contains(other.referenceText)))
+          outbound.contains(other.id) || other.body.range(of: reference, options: .literal) != nil)
     }
     connectionLookup = (libraryRevision, row.id, row.body, targets, offsets)
     return offsets.map { rows[$0] }
@@ -2128,6 +2141,12 @@ enum Scope: String, CaseIterable {
     var previous = old
     previous.revision = new.revision
     previous.body = new.body
+    previous.richVersion = new.richVersion
+    previous.richBlocks = new.richBlocks
+    // Moving existing media through a text edit cannot change the schedule.
+    if (previous.embeds ?? []).elementsEqual(new.embeds ?? [], by: { $0.id == $1.id }) {
+      previous.embeds = new.embeds
+    }
     previous.title = new.title
     if filter.sort != "modified" { previous.modified = new.modified }
     if previous != new || new.reminder != nil || new.snoozedUntil != nil || new.placeAlert != nil || endOfDay <= Date() {
@@ -2183,6 +2202,8 @@ enum Scope: String, CaseIterable {
       old.modified = row.modified
       old.title = row.title
       old.body = row.body
+      old.richVersion = row.richVersion
+      old.richBlocks = row.richBlocks
       return old == row
     }
   }
@@ -2670,8 +2691,7 @@ enum Scope: String, CaseIterable {
     guard !row.trashed, row.completed == nil, row.canceled == nil else { return false }
     switch drilldown {
     case .overdue:
-      let startOfToday = Calendar.current.startOfDay(for: Date())
-      return row.date.map { $0 < startOfToday } == true
+      return row.taskDate?.overdue() == true
     case .stalled:
       let cutoff = Calendar.current.date(byAdding: .day, value: -14, to: Date()) ?? Date()
       return row.modified < cutoff
@@ -2772,6 +2792,12 @@ enum Scope: String, CaseIterable {
     refreshDay()
   }
 
+  // Selection is local. Keep the write barrier and midnight rollover, but
+  // leave external changes to notifications, activation and the refresh timer.
+  func refreshAfterSelection() {
+    if hasPendingDocumentWrites || Date() >= endOfDay { refresh() }
+  }
+
   private func refreshDay() {
     refreshHabitWidget()
     if Date() >= endOfDay {
@@ -2801,8 +2827,8 @@ enum Scope: String, CaseIterable {
       context ?? currentCreationContext(), catalog: buildCatalogSnapshot(), now: Date())
     var task = Todo(
       title: trimmed,
-      planned: resolved.planned.map { Date(timeIntervalSinceReferenceDate: $0) },
-      duration: resolved.duration,
+      taskDate: resolved.taskDate,
+      estimate: resolved.estimate,
       priority: resolved.priority,
       parentID: resolved.parentId,
       section: resolved.section,
@@ -3057,9 +3083,8 @@ enum Scope: String, CaseIterable {
       description: row.body.isEmpty ? nil : row.body,
       priority: row.priority.map(Int64.init),
       labels: labelNames,
-      dueDate: row.date?.timeIntervalSinceReferenceDate,
-      scheduledDate: row.planned?.timeIntervalSinceReferenceDate,
-      estimate: row.duration.map(Int64.init),
+      taskDate: row.taskDate,
+      estimate: row.estimate.map(Int64.init),
       completed: row.completed != nil,
       recurrenceRule: nil,
       checklist: [],
@@ -3148,10 +3173,11 @@ enum Scope: String, CaseIterable {
       var task = Todo(
         title: trimmed,
         body: body,
-        date: node.dueDate.map { Date(timeIntervalSinceReferenceDate: $0) },
-        planned: node.scheduledDate.map { Date(timeIntervalSinceReferenceDate: $0) }
-          ?? resolved.planned.map { Date(timeIntervalSinceReferenceDate: $0) },
-        duration: node.estimate.map(Int.init) ?? resolved.duration,
+        taskDate: node.taskDate ?? (node.dueDate ?? node.scheduledDate).map {
+          let day = Date(timeIntervalSinceReferenceDate: $0)
+          return TaskDate(day, timed: Calendar.current.startOfDay(for: day) != day)
+        } ?? resolved.taskDate,
+        estimate: node.estimate.map(Int.init) ?? resolved.estimate,
         priority: node.priority.map(Int.init) ?? resolved.priority,
         parentID: parentID ?? resolved.parentId,
         section: parentID == nil ? resolved.section : nil,

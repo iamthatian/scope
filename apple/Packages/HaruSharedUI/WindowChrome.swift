@@ -183,6 +183,9 @@ enum WindowChrome {
       .padding(.leading, leadingCollapsed ? WindowChrome.trafficLightClearance : 16)
       .padding(.trailing, WindowChrome.edgePadding)
       .frame(height: WindowChrome.barHeight)
+      #if os(macOS)
+        .windowDragBackground()
+      #endif
     }
   }
 }
@@ -210,7 +213,6 @@ struct ContentHeader<Leading: View, Trailing: View>: View {
 struct ContextHeader<Tab: Hashable>: View {
   let items: [HaruSegmentedTabs<Tab>.Item]
   @Binding var selection: Tab
-  let tint: Color
   let onClose: () -> Void
 
   var body: some View {
@@ -218,9 +220,7 @@ struct ContextHeader<Tab: Hashable>: View {
       HStack(spacing: 8) {
         HaruSegmentedTabs(
           items: items,
-          selection: $selection,
-          tint: tint,
-          expand: false
+          selection: $selection
         )
         Spacer(minLength: 0)
         ChromeIconButton(

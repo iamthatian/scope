@@ -4,6 +4,7 @@ mod capture;
 mod cipher;
 mod database;
 mod projection;
+mod reconciliation;
 mod replication;
 mod transaction;
 mod ticktick;

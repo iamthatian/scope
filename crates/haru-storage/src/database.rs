@@ -2,9 +2,10 @@ use haru_model::{Domain, Result};
 use rusqlite::Connection;
 use serde_json::Value;
 
-pub(crate) const SCHEMA_VERSION: i64 = 12;
+pub(crate) const SCHEMA_VERSION: i64 = 14;
 
 pub struct Store {
+    pub(crate) recovery_only: bool,
     pub(crate) auto_complete_parent: Option<bool>,
     pub(crate) ranked: std::cell::RefCell<Option<crate::search::Ranking>>,
     pub(crate) task_cache: Option<crate::schedule::Cache>,
@@ -15,6 +16,35 @@ pub struct Store {
     pub(crate) table: &'static str,
     pub(crate) domain: Domain,
 }
+fn stored_row(data: &str) -> Result<Value> {
+    let row: Value = serde_json::from_str(data)?;
+    if row.get("richRuns").is_some() || row.get("richVersion").is_some_and(|v| v != 2) {
+        return Err("Unsupported document version".into());
+    }
+    Ok(row)
+}
+
+// Schema 13 is the last pre-production upgrade. Every subsequent upgrade
+// must pass reconciliation before an older writer is fenced out.
+fn finish_upgrade(
+    tx: &rusqlite::Transaction,
+    domain: Domain,
+    table: &str,
+    previous: i64,
+    target: i64,
+) -> Result<()> {
+    if previous >= target {
+        return Ok(());
+    }
+    if previous >= 13 || (target > 14 && previous > 0) {
+        crate::reconciliation::rebuild(tx, domain, table)?;
+    } else {
+        crate::search::migrate(tx)?;
+    }
+    tx.pragma_update(None, "user_version", target)?;
+    Ok(())
+}
+
 impl Store {
     pub fn set_auto_complete_parent(&mut self, enabled: Option<bool>) {
         self.auto_complete_parent = enabled;
@@ -60,7 +90,7 @@ impl Store {
             [id],
             |r| r.get(0),
         )?;
-        Ok(serde_json::from_str(&data)?)
+        stored_row(&data)
     }
     pub fn open(path: &str, domain: Domain) -> Result<Self> {
         Self::from_connection(Connection::open(path)?, domain)
@@ -74,16 +104,67 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_millis(800))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         let peer: i64 = db.query_row("SELECT abs(random())", [], |r| r.get(0))?;
+        let recovery_only = match Self::upgrade(&mut db, domain, table, tag, peer) {
+            Ok(()) => false,
+            Err(error) => {
+                // Never reinterpret a foreign, newer, unkeyed or empty file.
+                let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+                let owner: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
+                if owner != tag
+                    || !(13..=SCHEMA_VERSION).contains(&version)
+                    || !db.table_exists(None, table)?
+                    || !db.is_autocommit()
+                {
+                    return Err(error);
+                }
+                db.pragma_update(None, "query_only", true)?;
+                true
+            }
+        };
+        Ok(Self {
+            recovery_only,
+            auto_complete_parent: None,
+            ranked: Default::default(),
+            task_cache: None,
+            key_id: None,
+            automation: None,
+            db,
+            table,
+            domain,
+            peer: peer as u64,
+        })
+    }
+
+    fn upgrade(
+        db: &mut Connection,
+        domain: Domain,
+        table: &str,
+        tag: i64,
+        peer: i64,
+    ) -> Result<()> {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let owner: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         if version > SCHEMA_VERSION || (version != 0 && owner != tag) {
             return Err("Incompatible Haru database".into());
         }
+        crate::reconciliation::prepare(&tx)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS rich_original(entity TEXT PRIMARY KEY,rev INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS history(entity TEXT NOT NULL,rev INTEGER NOT NULL,at INTEGER NOT NULL,frontier BLOB NOT NULL,PRIMARY KEY(entity,rev)) WITHOUT ROWID")?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS recent_changes(generation INTEGER PRIMARY KEY, entity TEXT NOT NULL)")?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS capture_drafts(id TEXT PRIMARY KEY,queue TEXT NOT NULL,revision INTEGER NOT NULL,preview TEXT NOT NULL,data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS capture_receipts(id TEXT PRIMARY KEY,digest TEXT NOT NULL,entity TEXT NOT NULL) WITHOUT ROWID;")?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS recognized(file TEXT PRIMARY KEY, content TEXT NOT NULL)",
+        )?;
+        if version < 13 && tx.table_exists(None, table)? {
+            if tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE json_extract(data,'$.richVersion') IS NOT NULL AND json_extract(data,'$.richVersion') != 2)"),
+                [],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err("Unsupported document version".into());
+            }
+        }
         if version < 2 {
             tx.execute_batch(&format!("
         CREATE TABLE IF NOT EXISTS {table}(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
@@ -96,10 +177,6 @@ impl Store {
                 ON tasks(json_extract(data,'$.taskReference.namespace'), json_extract(data,'$.taskReference.number'))
                 WHERE json_extract(data,'$.taskReference.namespace') IS NOT NULL")?;
         }
-        // Older clients would drop collection references on the next text edit.
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS recognized(file TEXT PRIMARY KEY, content TEXT NOT NULL)",
-        )?;
         if version < 4 {
             crate::search::build(&tx, table)?;
         }
@@ -111,11 +188,7 @@ impl Store {
         if domain == Domain::Tasks && version >= 2 && version < 12 {
             crate::identifiers::migrate_sequential(&tx, peer as u64)?;
         }
-        // Publish the writer compatibility floor only after rebuilding all derived terms.
-        if version < SCHEMA_VERSION {
-            crate::search::migrate(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        }
+        finish_upgrade(&tx, domain, table, version, SCHEMA_VERSION)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS automation_log(
             seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL,
@@ -127,17 +200,31 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(Self {
-            auto_complete_parent: None,
-            ranked: Default::default(),
-            task_cache: None,
-            key_id: None,
-            automation: None,
-            db,
-            table,
-            domain,
-            peer: peer as u64,
-        })
+        Ok(())
+    }
+
+    pub fn recovery_only(&self) -> bool {
+        self.recovery_only
+    }
+
+    pub fn retry_upgrade(&mut self) -> Result<()> {
+        if !self.recovery_only {
+            return Ok(());
+        }
+        let tag = match self.domain {
+            Domain::Tasks => 101,
+            Domain::Notes => 102,
+            Domain::Journal => 103,
+        };
+        self.db.pragma_update(None, "query_only", false)?;
+        if let Err(error) =
+            Self::upgrade(&mut self.db, self.domain, self.table, tag, self.peer as i64)
+        {
+            self.db.pragma_update(None, "query_only", true)?;
+            return Err(error);
+        }
+        self.recovery_only = false;
+        Ok(())
     }
 
     /// Keep row order and let the model apply the exact local-day boundaries.
@@ -151,7 +238,7 @@ impl Store {
         )?;
         let mut entries = Vec::new();
         for data in query.query_map([start - 1.0, end + 1.0], |r| r.get::<_, String>(0))? {
-            entries.push(serde_json::from_str(&data?)?);
+            entries.push(stored_row(&data?)?);
         }
         Ok(entries)
     }
@@ -162,7 +249,16 @@ impl Store {
             .prepare(&format!("SELECT data FROM {} ORDER BY rowid", self.table))?;
         let mut rows = vec![];
         for s in q.query_map([], |r| r.get::<_, String>(0))? {
-            rows.push(serde_json::from_str(&s?)?);
+            let data = s?;
+            if self.recovery_only {
+                if let Ok(row) = stored_row(&data) {
+                    if haru_model::validate(self.domain, &row).is_ok() {
+                        rows.push(row);
+                    }
+                }
+            } else {
+                rows.push(stored_row(&data)?);
+            }
         }
         Ok(rows)
     }
@@ -187,7 +283,7 @@ impl Store {
         let mut q=tx.prepare(&format!("SELECT data FROM {} WHERE id IN (SELECT entity FROM recent_changes WHERE generation>?) ORDER BY rowid",self.table))?;
         let mut rows = vec![];
         for result in q.query_map([since], |r| r.get::<_, String>(0))? {
-            let row: Value = serde_json::from_str(&result?)?;
+            let row = stored_row(&result?)?;
             if row.get("kind").is_some()
                 || row["purged"] == true
                 || row["collectionID"]
@@ -228,15 +324,77 @@ mod journal_range_tests {
             .enumerate()
         {
             let entry = json!({"id":id.to_string(),"date":date,"trashed":false,"body":"test"});
-            store.db.execute(
-                "INSERT INTO entries VALUES(?,1,?)",
-                [id.to_string(), entry.to_string()],
-            ).unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO entries VALUES(?,1,?)",
+                    [id.to_string(), entry.to_string()],
+                )
+                .unwrap();
         }
         verify();
-        store.db.execute(
-            "UPDATE entries SET data=json_set(data,'$.date',1.0) WHERE id='5'", [],
-        ).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE entries SET data=json_set(data,'$.date',1.0) WHERE id='5'",
+                [],
+            )
+            .unwrap();
         verify();
+    }
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn future_upgrade_is_atomic_and_can_be_retried() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tasks.sqlite");
+        let mut store = Store::open(path.to_str().unwrap(), Domain::Tasks)?;
+        store.capture(&json!({"now":1,"data":json!([
+            {"id":"first","title":"First","body":"original"},
+            {"id":"second","title":"Second","body":"preserved"}
+        ]).to_string()}))?;
+        let next = SCHEMA_VERSION + 1;
+        {
+            let tx = store
+                .db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "UPDATE tasks SET data=json_set(data,'$.body','private draft') WHERE id='second'",
+            )?;
+            finish_upgrade(&tx, Domain::Tasks, "tasks", SCHEMA_VERSION, next)?;
+            assert!(tx
+                .query_row(
+                    "SELECT original FROM document_recovery WHERE entity='second'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?
+                .contains("private draft"));
+            // Simulate interruption after the version write but before commit.
+            assert_eq!(
+                tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+                next
+            );
+        }
+        drop(store);
+        let mut store = Store::open(path.to_str().unwrap(), Domain::Tasks)?;
+        assert_eq!(store.get("second")?["body"], "preserved");
+        assert_eq!(store.search("original")?, ["first"]);
+        let tx = store
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        finish_upgrade(&tx, Domain::Tasks, "tasks", SCHEMA_VERSION, next)?;
+        tx.commit()?;
+        assert_eq!(
+            store
+                .db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+            next
+        );
+        Ok(())
     }
 }

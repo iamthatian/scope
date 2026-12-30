@@ -1,6 +1,6 @@
 # Pointer-driven collection hover
 
-On macOS, HaruHover.swift routes local mouse movement by window. A repeated window point does no work. The router never consumes events. Scrolling and layout cannot acquire a row. A wheel event, click, or relevant clip change cancels the active tooltip. The next movement can arm it again. A menu, drag, window exit, or loss of key status clears ordinary hover. iOS keeps the platform hover path.
+On macOS, HaruHover.swift routes local mouse movement by window. The Tasks window also forwards moves dispatched directly to the window. Both paths compare against the last resolved point, including window entry and drag completion, so duplicate moves do no work. The router never consumes events. Scrolling and layout cannot acquire a row. A wheel event, click, or relevant clip change cancels the active tooltip. The next movement can arm it again. A menu, drag, window exit, or loss of key status clears ordinary hover. iOS keeps the platform hover path.
 
 Use `.haruHover` for a mounted region with local presentation state, or `HaruHoverRow` for a view-builder row. For virtualized collections, give each viewport a `HoverScope` in the environment, pass a stable occurrence ID and reconcile removal against the model. The scope keeps only the ID during recycling. The window registry holds weak references to mounted AppKit regions. Lookup is linear in mounted regions. Overlapping regions favor nested scroll views and then the smaller region. These regions never handle clicks.
 
@@ -21,7 +21,7 @@ build/HoverProfile
 build/HoverProfile --legacy
 ```
 
-The first harness uses local NSEvents, real NSTableView row geometry and a hosted lazy stack. It checks duplicate motion, retained identity over 400 clip offsets per case, left and right clicks after scrolling, drag clearing, targeted row callbacks, remount, focus loss, tooltip cancellation and keyboard handoff. It does not load a user's library.
+The first harness uses local NSEvents, real NSTableView row geometry and a hosted lazy stack. It checks direct window delivery, re-entry, duplicate motion, retained identity over 400 clip offsets per case, left and right clicks after scrolling, drag clearing, targeted row callbacks, remount, focus loss, tooltip cancellation and keyboard handoff. It does not load a user's library.
 
 | Logical rows | Fixed p95 dispatch (ms) | Variable p95 dispatch (ms) |
 | ---: | ---: | ---: |

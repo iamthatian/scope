@@ -217,7 +217,13 @@ def exercise(root, protocol, catalog, signed_specs=None):
             run("journalReview", name=key, boundaries=[0, 2000000000], mood="Good")
         else:
             assert run("list", view="today")["rows"][0]["id"] == item
-            run("schedule", scope="All", rows=[row], dayEnd=1, includeClosed=True)
+            plan = run("schedule", scope="All", rows=[row, {"id": "free", "estimate": 45}],
+                       dayEnd=7200, includeClosed=True,
+                       availability={"start": 0, "end": 7200, "zone": "UTC",
+                                     "busy": [{"start": 0, "end": 600}]})
+            assert plan["suggestedDates"] == {
+                "free": {"kind": "timeRange", "zone": "UTC", "start": 600, "end": 3300}
+            }, plan
             run("review", dayStart=0, dayEnd=2000000000)
             run("calendarBlock", **target(), dayStart=500, minutes=30)
             run("captureTitles", body="- one\n- two")
@@ -227,7 +233,7 @@ def exercise(root, protocol, catalog, signed_specs=None):
             created = run("captureTask", **capture)["row"]
             assert created["title"] == "Review" and created["collectionID"] == key
             assert created["tagIDs"] == [tag] and created["priority"] == 3
-            assert created["planned"] == preview["fields"]["planned"]
+            assert created["taskDate"] == preview["fields"]["taskDate"]
             spoken = run("spokenTasks", body="전화. Clean.")
             assert (spoken["result"] if client else spoken) == ["전화", "Clean"]
             phases = run("focusPhases", start=0, minutes=25)
@@ -241,10 +247,10 @@ def exercise(root, protocol, catalog, signed_specs=None):
             assert localized["title"] == "Review", localized
             fields = localized["fields"]
             assert fields["recurrence"]["unit"] == "week"
-            assert fields["planned"] - fields["reminder"] == 600
+            assert fields["taskDate"]["start"] - fields["reminder"] == 600
             us = run("input", body="Appointment 03/04/2027", surface="capture", locale="en-US")
             gb = run("input", body="Appointment 03/04/2027", surface="capture", locale="en-GB")
-            assert gb["fields"]["planned"] - us["fields"]["planned"] == 30 * 86400
+            assert gb["fields"]["taskDate"]["start"] - us["fields"]["taskDate"]["start"] == 30 * 86400
             run("taskChange", targets=[target()], command="priority", value=2)
             run("duplicate", **target())
             run("restructure", **target(), command="copyTree")

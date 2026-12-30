@@ -98,14 +98,14 @@ struct HaruGraphView: View {
   private var scope: String {
     base + "." + options.projection.rawValue + "." + (options.focus ?? "")
   }
-  private var matches: [String] {
-    guard !query.isEmpty else { return [] }
-    return scene.layout.keys.filter { key in
-      guard let n = scene.layout.nodes[key] else { return false }
-      return n.title.localizedStandardContains(query) || n.id.localizedStandardContains(query)
-        || n.state.localizedStandardContains(query)
-    }
+  private struct Search: Equatable {
+    let query: String
+    let layout: UUID
   }
+  @GraphState private var result: Search?
+  @GraphState private var found = [String]()
+  private var search: Search { Search(query: query, layout: scene.layout.identity) }
+  private var matches: [String] { result == search ? found : [] }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -126,14 +126,14 @@ struct HaruGraphView: View {
             } else if graph != nil {
               VStack(spacing: 10) {
                 Text("No visible connections").foregroundStyle(.secondary)
-                Button("Show unconnected") { options.isolated = true }.disabled(options.isolated)
+                NativePanel("Show unconnected") { options.isolated = true }.frame(width: 180).disabled(options.isolated)
               }
             } else if message == nil {
               ProgressView()
             }
             Color.clear.frame(width: 1, height: 1)
-              .haruAnchoredPopover(
-                id: "graph-menu-\(menu?.key ?? "")",
+              .haruAnchoredPopover(native: true,
+                id: "graph-menu",
                 isPresented: Binding(
                   get: { menu != nil },
                   set: { if !$0 { menu = nil } }
@@ -182,41 +182,42 @@ struct HaruGraphView: View {
       #if TASKS
         #if !os(macOS)
           if options.focus != nil {
-            Button {
-              w.returnToGraphTask()
-            } label: {
-              Label("Back to task", systemImage: "chevron.left")
-            }.haruTooltip("Back to task")
+            NativeChoice(label: "Back to task", title: "", symbol: "chevron.left",
+              action: { w.returnToGraphTask() }).haruTooltip("Back to task")
           }
         #endif
-        HaruSegmentedTabs(
-          items: [
-            .init(.dependencies, title: "Dependencies", icon: "arrow.triangle.branch"),
-            .init(.all, title: "Connections", icon: "point.3.connected.trianglepath.dotted"),
-          ], selection: $options.projection, tint: w.kind.tint)
+        let dependencies = options.projection == .dependencies
+        if sizeClass == .compact {
+          let name = dependencies ? "Dependencies" : "Connections"
+          NativeChoice(label: name, title: name, items: [
+            .init(title: "Dependencies", symbol: "arrow.triangle.branch", checked: dependencies) {
+              options.projection = .dependencies
+            },
+            .init(title: "Connections", symbol: "point.3.connected.trianglepath.dotted", checked: !dependencies) {
+              options.projection = .all
+            }
+          ])
+        } else {
+          NativePanel([.segments("Connections", ["Dependencies", "Connections"], dependencies ? 0 : 1) {
+            options.projection = $0 == 0 ? .dependencies : .all
+          }]).frame(maxWidth: 260)
+        }
       #else
         Text("Connections").font(.headline)
       #endif
       Spacer(minLength: 0)
       if sizeClass != .compact {
-        Button {
+        NativeChoice(label: "Zoom out", title: "", symbol: "minus", action: {
           scene.camera.zoom(scene.camera.scale / 1.25, at: scene.midpoint)
           scene.redraw()
-        } label: {
-          Image(systemName: "minus")
-        }.haruTooltip("Zoom out")
-        Button {
+        }).haruTooltip("Zoom out")
+        NativeChoice(label: "Zoom in", title: "", symbol: "plus", action: {
           scene.camera.zoom(scene.camera.scale * 1.25, at: scene.midpoint)
           scene.redraw()
-        } label: {
-          Image(systemName: "plus")
-        }.haruTooltip("Zoom in")
+        }).haruTooltip("Zoom in")
       }
-      Button {
-        scene.fit()
-      } label: {
-        Image(systemName: "arrow.up.left.and.arrow.down.right")
-      }
+      NativeChoice(label: "Fit graph", title: "", symbol: "arrow.up.left.and.arrow.down.right",
+        action: { scene.fit() })
       .haruTooltip("Fit graph")
       Button {
         searching = true
@@ -224,88 +225,92 @@ struct HaruGraphView: View {
         Image(systemName: "magnifyingglass")
       }
       .keyboardShortcut("f", modifiers: .command).haruTooltip(command: .find, title: String(localized: "Find in graph"))
-      Button {
-        settings.toggle()
-      } label: {
-        Image(systemName: "slider.horizontal.3")
-      }
+      NativeChoice(label: "Graph options", title: "", symbol: "slider.horizontal.3", action: { settings.toggle() })
       .haruTooltip("Graph options")
-      .haruAnchoredPopover(id: "graph-preferences", isPresented: $settings) { preferences }
+      .haruAnchoredPopover(native: true,id: "graph-preferences", isPresented: $settings) { preferences }
     }.buttonStyle(.plain)
   }
 
   private var preferences: some View {
+    var rows = [NativePanel.Row]()
+    if options.focus != nil {
+      rows.append(.segments("Depth", ["1 hop", "2 hops", "3 hops"], options.depth - 1) { options.depth = $0 + 1 })
+    }
+    rows.append(.flag("Completed tasks", $options.completed))
+    if !layered {
+      #if TASKS
+      rows.append(.flag("Dependencies", $options.dependencies))
+      rows.append(.flag("Task hierarchy", $options.hierarchy))
+      rows.append(.flag("References and related items", $options.references))
+      #endif
+      rows.append(.flag("Other Haru apps", $options.otherApps))
+    }
+    rows.append(.flag("Show unconnected", $options.isolated))
+    rows.append(.flag("Minimap", $minimap))
+    rows.append(.action("Arrange graph") {
+      arrange = true
+      options.generation += 1
+      settings = false
+    })
+    rows.append(.action("Reset layout") {
+      scene.pins = [:]
+      savePins()
+      arrange = true
+      options.generation += 1
+      settings = false
+    })
+    if let graph {
+      if let minutes = graph.criticalMinutes {
+        rows.append(.action("Critical path · \(minutes) min") {
+          scene.critical = scene.critical.isEmpty ? Set(graph.criticalPath) : []
+          scene.redraw()
+        })
+      }
+      #if TASKS
+      for edge in graph.conflicts {
+        let target = scene.layout.nodes[edge.target]?.title ?? edge.target
+        rows.append(.action("Remove ignored cycle · " + target) { remove(edge) })
+      }
+      #endif
+    }
+    return ViewThatFits(in: .vertical) {
+      preferenceContent(rows)
+      ScrollView { preferenceContent(rows) }.frame(maxHeight: 420)
+    }.frame(width: 258)
+  }
+
+  private func preferenceContent(_ rows: [NativePanel.Row]) -> some View {
     VStack(alignment: .leading, spacing: 10) {
-      if options.focus != nil {
-        HaruSegmentedControl(
-          segments: [1, 2, 3].map { .init($0, title: "\($0) hop" + ($0 == 1 ? "" : "s")) },
-          selection: $options.depth, expand: true)
-      }
-      Toggle("Completed tasks", isOn: $options.completed)
-      if !layered {
-        #if TASKS
-          Toggle("Dependencies", isOn: $options.dependencies)
-          Toggle("Task hierarchy", isOn: $options.hierarchy)
-          Toggle("References and related items", isOn: $options.references)
-        #endif
-        Toggle("Other Haru apps", isOn: $options.otherApps)
-      }
-      Toggle("Show unconnected", isOn: $options.isolated)
-      Toggle("Minimap", isOn: $minimap)
-      Divider()
-      Button("Arrange graph") {
-        arrange = true
-        options.generation += 1
-        settings = false
-      }
-      Button("Reset layout") {
-        scene.pins = [:]
-        savePins()
-        arrange = true
-        options.generation += 1
-        settings = false
-      }
-      if let graph {
-        if let minutes = graph.criticalMinutes {
-          Button("Critical path · \(minutes) min") {
-            scene.critical = scene.critical.isEmpty ? Set(graph.criticalPath) : []
-            scene.redraw()
-          }
-        }
-        #if TASKS
-          ForEach(graph.conflicts.indices, id: \.self) { i in
-            let edge = graph.conflicts[i]
-            Button(
-              "Remove ignored cycle · " + (scene.layout.nodes[edge.target]?.title ?? edge.target)
-            ) {
-              remove(edge)
-            }
-          }
-        #endif
+      NativePanel(rows)
+      if graph != nil {
         let tasks = scene.layout.nodes.values.filter { $0.domain == .tasks }.count
-        Text(
-          "\(tasks) tasks · \(scene.layout.keys.count-tasks) other items · \(scene.layout.edges.count) links"
-        )
-        .foregroundStyle(.secondary).font(.caption)
+        Text("\(tasks) tasks · \(scene.layout.keys.count-tasks) other items · \(scene.layout.edges.count) links")
+          .foregroundStyle(.secondary).font(.caption)
       }
-    }.toggleStyle(.switch).controlSize(.small).padding(14).frame(width: 258)
+    }.padding(14).fixedSize(horizontal: false, vertical: true)
   }
 
   private var find: some View {
     HStack {
-      HaruSearchField(
-        text: $query, placeholder: "Find in graph", autoFocus: true, onSubmit: next,
-        onEscape: closeFind)
+      PopoverField(text: $query, placeholder: String(localized: "Find in graph"), search: true,
+        escape: closeFind, submit: next)
       Text("\(matches.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
       HaruButton("Next match", systemImage: "chevron.down", action: next).labelStyle(.iconOnly).disabled(matches.isEmpty)
+        .haruTooltip(String(localized: "Next match"))
       Button("Close", systemImage: "xmark", action: closeFind).labelStyle(.iconOnly)
         .keyboardShortcut(.cancelAction).haruTooltip(String(localized: "Close"), shortcut: .escape)
     }.buttonStyle(.plain).padding(6).frame(width: 280).background(
       .regularMaterial, in: .rect(cornerRadius: 9)
     )
-    .onChange(of: query) {
+    .task(id: search) {
+      let request = search
+      let layout = scene.layout
+      guard let keys = try? await Self.graphResult({ layout.matchingKeys(request.query) }),
+        request == search, searching, !privacy.locked, !Task.isCancelled else { return }
       index = 0
-      scene.matches = Set(matches)
+      found = keys
+      result = request
+      scene.matches = Set(keys)
       scene.redraw()
     }
   }
@@ -318,6 +323,8 @@ struct HaruGraphView: View {
   private func closeFind() {
     searching = false
     query = ""
+    found = []
+    result = nil
     scene.matches = []
     scene.redraw()
   }
@@ -350,6 +357,8 @@ struct HaruGraphView: View {
       scene.scope = ""
       scene.geometry = GraphGeometry(GraphLayout())
       graph = nil
+      settings = false
+      closeFind()
       menu = nil
     }
   }
@@ -442,7 +451,7 @@ struct HaruGraphView: View {
         scene.critical = []
         if switching { scene.selection = memory?.selection ?? Set([focus].compactMap { $0 }) }
         scene.selection.formIntersection(geometry.layout.keys)
-        scene.matches = Set(matches)
+        scene.matches = []
         updateSelection(scene.selection)
         if switching, let camera = memory?.camera {
           scene.camera = camera
@@ -520,69 +529,72 @@ struct HaruGraphView: View {
     }
   }
 
-  @ViewBuilder private func actions(_ item: GraphMenu) -> some View {
+  private func actions(_ item: GraphMenu) -> some View {
     let key = item.key
-    VStack(alignment: .leading, spacing: 9) {
-      if !item.connecting, let node = scene.layout.nodes[key] {
-        Button("Open") {
+    var rows = [NativePanel.Row]()
+    func add(_ title: String, _ perform: @escaping () -> Void) {
+      rows.append(.action(title, perform))
+    }
+    if !item.connecting, let node = scene.layout.nodes[key] {
+      add("Open") {
+        menu = nil
+        open(key)
+      }
+      if node.domain == w.kind && node.revision != nil && key != focusKey {
+        add("Focus here") {
           menu = nil
-          open(key)
-        }
-        if node.domain == w.kind && node.revision != nil && key != focusKey {
-          Button("Focus here") {
-            menu = nil
-            #if TASKS
-              w.showGraph(UUID(uuidString: node.id))
-            #else
-              options.focus = node.id
-            #endif
-          }
-        }
-        if scene.pins[key] != nil {
-          Button("Unpin") {
-            menu = nil
-            scene.pins[key] = nil
-            savePins()
-          }
-        }
-        Button(scene.selection.count > 1 ? "Arrange selection" : "Reset position") {
-          menu = nil
-          resetKeys = scene.selection
-          for k in resetKeys { scene.pins[k] = nil }
-          savePins()
-          options.generation += 1
+          #if TASKS
+            w.showGraph(UUID(uuidString: node.id))
+          #else
+            options.focus = node.id
+          #endif
         }
       }
-      #if TASKS
-        if let row = task(key) {
-          if !item.connecting {
-            Button("Add connection…") {
-              menu = nil
-              w.present(layered ? .require : .related, [row])
-            }
-            Button(row.completed == nil ? "Complete" : "Reopen") {
-              menu = nil
-              w.toggle(row)
-            }
-          } else if let target = item.target {
-            Button("Blocks") { connect(key, target, .blocks) }
-            Button("Blocked by") { connect(key, target, .require) }
-            Button("Related to") { connect(key, target, .related) }
-            Button("Set as parent") { connect(key, target, .parent) }
-          } else {
-            Button("Connect to an existing task…") {
-              menu = nil
-              w.present(layered ? (item.input ? .require : .blocks) : .related, [row])
-            }
-            Button("Create a connected task…") {
-              menu = nil
-              w.present(
-                layered ? (item.input ? .createBlocking : .createBlocked) : .createRelated, [row])
-            }
+      if scene.pins[key] != nil {
+        add("Unpin") {
+          menu = nil
+          scene.pins[key] = nil
+          savePins()
+        }
+      }
+      add(scene.selection.count > 1 ? "Arrange selection" : "Reset position") {
+        menu = nil
+        resetKeys = scene.selection
+        for k in resetKeys { scene.pins[k] = nil }
+        savePins()
+        options.generation += 1
+      }
+    }
+    #if TASKS
+      if let row = task(key) {
+        if !item.connecting {
+          add("Add connection…") {
+            menu = nil
+            w.present(layered ? .require : .related, [row])
+          }
+          add(row.completed == nil ? "Complete" : "Reopen") {
+            menu = nil
+            w.toggle(row)
+          }
+        } else if let target = item.target {
+          add("Blocks") { connect(key, target, .blocks) }
+          add("Blocked by") { connect(key, target, .require) }
+          add("Related to") { connect(key, target, .related) }
+          add("Set as parent") { connect(key, target, .parent) }
+        } else {
+          add("Connect to an existing task…") {
+            menu = nil
+            w.present(layered ? (item.input ? .require : .blocks) : .related, [row])
+          }
+          add("Create a connected task…") {
+            menu = nil
+            w.present(
+              layered ? (item.input ? .createBlocking : .createBlocked) : .createRelated, [row])
           }
         }
-      #endif
-    }.buttonStyle(.plain).padding(14)
+      }
+    #endif
+    return NativePanel(rows).padding(14).frame(width: 258)
   }
 
   #if TASKS
