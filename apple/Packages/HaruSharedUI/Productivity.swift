@@ -73,6 +73,16 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
       }
     }
 
+    private func predictedInsertionIndex(for movingIDs: [UUID], into targetTasks: [Todo]) -> Int {
+      guard let firstID = movingIDs.first else { return targetTasks.count }
+      let visibleOrder = Dictionary(uniqueKeysWithValues: w.visible.enumerated().map { ($1.id, $0) })
+      if let firstRank = visibleOrder[firstID],
+        let idx = targetTasks.firstIndex(where: { (visibleOrder[$0.id] ?? Int.max) > firstRank }) {
+        return idx
+      }
+      return targetTasks.count
+    }
+
     private func projected(_ base: [[Todo]], target: Int, ids: [UUID], committed: Bool) -> [[Todo]] {
       var rows = base
       guard rows.indices.contains(target) else { return rows }
@@ -81,11 +91,16 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
       for source in rows.indices where source != target {
         for var row in rows[source] where moving.contains(row.id) {
           if source % 2 != target % 2 { row.date = target.isMultiple(of: 2) ? .now : nil }
+          if (source < 2) != (target < 2) {
+            row.priority = target < 2 ? 2 : 1
+            if target >= 2 { row.pinned = false }
+          }
           additions[row.id] = row
         }
         if committed { rows[source].removeAll { moving.contains($0.id) } }
       }
-      rows[target].append(contentsOf: ids.compactMap { additions[$0] })
+      let insertAt = predictedInsertionIndex(for: ids, into: rows[target])
+      rows[target].insert(contentsOf: ids.compactMap { additions[$0] }, at: min(insertAt, rows[target].count))
       return rows
     }
 
@@ -103,11 +118,13 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
             ForEach(quadrants.indices, id: \.self) { index in
               let target = DropProposal.containerHighlight(targetID: "matrix-\(index)")
               MatrixTarget(target: target, scope: dragScope) { hover in
-                let tasks = pendingMatrix == nil && hover?.isEmpty == false
-                  ? projected(base, target: index, ids: hover ?? [], committed: false)[index]
-                  : quadrants[index]
+                let tasks = quadrants[index]
+                let insertionIndex: Int? = (pendingMatrix == nil && hover?.isEmpty == false)
+                  ? predictedInsertionIndex(for: hover ?? [], into: tasks)
+                  : nil
                 quadrant(index, tasks: tasks, compact: count == 2 && width < 520,
-                  target: target, highlighted: hover?.isEmpty == true)
+                  target: target, highlighted: hover?.isEmpty == true,
+                  insertionIndex: insertionIndex, incomingCount: hover?.count ?? 0)
               }
             }
           }.padding(2)
@@ -118,13 +135,15 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
     }
 
     private func quadrant(_ i: Int, tasks: [Todo], compact: Bool,
-      target: DropProposal, highlighted: Bool) -> some View {
+      target: DropProposal, highlighted: Bool, insertionIndex: Int?, incomingCount: Int) -> some View {
+      let suppressed = pendingMatrix == nil ? drag.suppressedSourceTaskIDs(in: dragScope) : []
+      let visibleCount = tasks.filter { !suppressed.contains($0.id) }.count + (insertionIndex == nil ? 0 : incomingCount)
       return LazyVStack(alignment: .leading, spacing: 8) {
         HStack {
           if !compact { Circle().fill(colors[i]).frame(width: 9, height: 9) }
           Text(headings[i]).font(compact ? .subheadline.bold() : .headline).foregroundStyle(
             compact ? colors[i] : Color.primary)
-          Text(tasks.count, format: .number).foregroundStyle(.secondary)
+          Text(visibleCount, format: .number).foregroundStyle(.secondary)
           Spacer()
           if w.canCapture {
             Button {
@@ -151,12 +170,18 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
             : rules[i]
         )
         .font(.caption).foregroundStyle(.secondary)
-        ForEach(tasks) { task in
+        ForEach(Array(tasks.enumerated()), id: \.element.id) { idx, task in
+          let isSuppressed = suppressed.contains(task.id)
+          if insertionIndex == idx {
+            DropInsertionGapView(
+              indentLevel: 0,
+              leadingBase: 0,
+              height: max(compact ? 28 : 40, drag.draggedItemHeight ?? (compact ? 36 : 52))
+            )
+          }
           let dates = TaskDates(row: task, scope: w.scope)
           HStack(alignment: .firstTextBaseline, spacing: compact ? 5 : 8) {
-            TaskRowSymbol(name: "circle", label: "Complete " + task.name, size: 16,
-              tint: HaruColors.secondaryTone(opacity: 0.65)) { w.toggle(task) }
-              .haruTooltip("Complete " + task.name)
+            TaskStateControl(w: w, row: task, size: 16, hitTarget: 26)
             PhoneMatrixRow(w: w, task: task, compact: compact, open: open)
               .alignmentGuide(.firstTextBaseline) { dimensions in
                 min(dimensions.height, UIFont.preferredFont(forTextStyle: compact ? .subheadline : .body).ascender)
@@ -181,7 +206,7 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
             onBegin: { size in
               let rows = dragRows(task)
               drag.beginTaskDrag(ids: rows.map(\.id), itemHeight: size.height,
-                itemWidth: size.width, sourceKind: .other)
+                itemWidth: size.width, sourceKind: .other, sourceScope: dragScope)
             },
             onEnd: { drag.endDrag(committed: $0) },
             preview: { size in
@@ -195,11 +220,23 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
                 measured: size)
             }
           )
+          .frame(height: isSuppressed ? 0 : nil)
+          .clipped()
+          .opacity(isSuppressed ? 0 : 1)
         }
-        if tasks.isEmpty {
+        if let insertionIndex, insertionIndex >= tasks.count {
+          DropInsertionGapView(
+            indentLevel: 0,
+            leadingBase: 0,
+            height: max(compact ? 28 : 40, drag.draggedItemHeight ?? (compact ? 36 : 52))
+          )
+        }
+        if visibleCount == 0 && insertionIndex == nil {
           Text("No tasks").foregroundStyle(.secondary).padding(.vertical)
         }
-      }.buttonStyle(.plain).padding(compact ? 10 : 14)
+      }
+        .animation(reduceMotion ? nil : DragDropTuning.displacementSpring, value: insertionIndex)
+        .buttonStyle(.plain).padding(compact ? 10 : 14)
         .frame(maxWidth: .infinity, minHeight: compact ? 130 : 156, alignment: .topLeading)
         .background(Paper(sidebar: true), in: .rect(cornerRadius: 12))
         .contentShape(Rectangle())
@@ -218,7 +255,9 @@ private func compute<R: Decodable>(_ operation: HaruOperation) throws -> R {
             onExited: { drag.clearProposalIfMatching(from: dragScope) { $0 == target } },
             onPerform: { values, _ in
               let committed = move(w.droppedTasks(from: values), to: i)
-              drag.endDrag(committed: committed)
+              if drag.localPayload == nil {
+                drag.endDrag(committed: committed)
+              }
               return committed
             }
           )

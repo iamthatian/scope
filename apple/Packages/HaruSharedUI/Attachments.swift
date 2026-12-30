@@ -142,7 +142,7 @@ enum AttachmentFactory {
       }
       return embed
     }
-    guard let record = supplied ?? library.item(rowID)?.attachments?[id] else {
+    guard let record = supplied ?? library.item(rowID)?.attachments?[id] ?? library.stagedAttachment(id, for: rowID) else {
       let missing = HaruEmbedAttachment(
         embedID: id, title: "Attachment", subtitle: "Unavailable", kindRaw: "file")
       missing.isUnavailable = true

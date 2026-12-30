@@ -237,7 +237,9 @@
     }
 
     private var availableStages: [Stage] {
-      let all = activeProject.map { w.catalog.effectiveStages(for: $0.id) } ?? Stage.standard
+      guard let all = w.catalog.effectiveWorkflowStages(for: activeProject?.id) else {
+        return []
+      }
       return all.filter { $0.category != "done" && $0.category != "canceled" }
     }
 
@@ -792,14 +794,17 @@
         HaruButton("Reset to default") { coordinator.setStatus(nil, defaultStageID: defaultStageID) }
       }
       .haruAnchoredPopover(id: "composer-status", isPresented: $showStatusPopover, edge: .bottom) {
-        ComposerStatusPopover(
+        TaskStatusPickerPopover(
           stages: availableStages,
-          selectedID: coordinator.effectiveStatusID ?? defaultStageID,
-          defaultID: defaultStageID
-        ) { picked in
-          coordinator.setStatus(picked, defaultStageID: defaultStageID)
-          showStatusPopover = false
-        }
+          currentStageID: coordinator.effectiveStatusID ?? defaultStageID,
+          onSelect: { picked in
+            coordinator.setStatus(picked, defaultStageID: defaultStageID)
+            showStatusPopover = false
+          },
+          onDismiss: {
+            showStatusPopover = false
+          }
+        )
       }
     }
 

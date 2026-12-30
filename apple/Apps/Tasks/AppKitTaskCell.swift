@@ -2,11 +2,20 @@ import AppKit
 import Combine
 import SwiftUI
 
+@MainActor struct SubtreeDragBundle {
+  let preview: NSImage
+  let contentRect: CGRect
+  let carriedDescendantIDs: Set<UUID>
+  let maxRelativeDepth: Int
+}
+
 // The cell never swaps its view hierarchy on pointer entry. Each part has
 // one frame shared by drawing, mouse tracking, keyboard navigation and AX.
 @MainActor final class AppKitTaskCell: NSTableCellView, NSTextFieldDelegate, NSPopoverDelegate {
   override var isFlipped: Bool { true }
   var renameStarted: ((UUID) -> Void)?
+  var subtreeDragProvider: ((_ cell: AppKitTaskCell, _ roots: [Todo]) -> SubtreeDragBundle?)?
+  private var pendingSubtreeDrag: SubtreeDragBundle?
   private(set) var state: TaskCellState?
   private var compactSubtasks = false
   private var flatView = false
@@ -31,15 +40,11 @@ import SwiftUI
   private var panel: BoardPanel?
   private var panelTarget: Target?
   private var timer: Timer?
-  private var dragged = false
-  private var gap: (before: Bool, indent: Int, nested: Bool)?
-  private var gapExtent: CGFloat = 0
+  private var lastBackingSize: CGSize = .zero
   private var excerpt: NSAttributedString?
   private var excerptFrame = CGRect.zero
   private var contentHeight: CGFloat = 34
   var baseHeight: CGFloat { contentHeight }
-  var measuredHeight: CGFloat { contentHeight + (gap == nil ? 0 : gapExtent) }
-  private var top: CGFloat { gap?.before == true ? gapExtent : 0 }
   private let tipID = UUID()
   private var parts = [Part]()
   private var overflowProperties = [BoardChip]()
@@ -54,6 +59,7 @@ import SwiftUI
     case plainText
     case glyph
     case annotation
+    case tintedTag
     case capsule
   }
 
@@ -79,9 +85,11 @@ import SwiftUI
     var name: String
     var detail: String?
     var icon: NSImage?
+    var iconGap: CGFloat = 4
     var label: NSAttributedString?
     var priorityGlyph: TaskPriorityGlyph?
     var glyphTint: NSColor?
+    var tagTint: NSColor?
     var appearance: PartAppearance = .plainText
     var interaction: PartInteraction = .informational
     var cacheable = false
@@ -198,8 +206,7 @@ import SwiftUI
     state = TaskCellState(w, row)
     selecting = w.selecting
     selected = w.selection.contains(row.id)
-    dragged = DragSessionCoordinator.shared.isSourceSuppressed(row.id, in: dragScope)
-    alphaValue = dragged ? 0 : 1
+    if alphaValue != 1 { alphaValue = 1 }
     if selecting { dismissPanel(); finishEditing(commit: true) }
     if w.editingRowID != row.id { finishEditing(commit: false) }
     rebuild()
@@ -251,23 +258,44 @@ import SwiftUI
       parts[i].cacheable = true
     }
     if let i = parts.firstIndex(where: { $0.target == .complete }), let w = model {
-      let lifecycle = w.lifecycleGlyph(for: row)
-      let tint: NSColor = switch lifecycle {
-      case .completed: boardColor(Kind.tasks.tint).withAlphaComponent(0.85)
-      case .canceled: boardColor(HaruColors.secondaryTone(opacity: 0.7))
-      case .checkbox: hovered
-        ? boardColor(HaruColors.primaryTone(opacity: 0.6))
-        : boardColor(HaruColors.secondaryTone(opacity: 0.48))
-      case .workflow(let stage): boardColor(stage.tint)
+      let presentation = w.statePresentation(for: row)
+      let isHot = hot == .complete
+      let symbol: String
+      let tint: NSColor
+      if isHot && presentation.showsCompletionPreviewOnHover {
+        symbol = "checkmark.circle"
+        tint = boardColor(HaruColors.statusDone).withAlphaComponent(0.78)
+      } else if presentation.isCompleted {
+        symbol = presentation.symbol
+        tint = boardColor(HaruColors.statusDone)
+      } else if presentation.isCanceled {
+        symbol = presentation.symbol
+        tint = boardColor(HaruColors.secondaryTone(opacity: 0.7))
+      } else if presentation.isWorkflow {
+        symbol = presentation.symbol
+        let base = presentation.tint == .secondary
+          ? boardColor(HaruColors.secondaryTone(opacity: isHot ? 0.82 : 0.56))
+          : boardColor(presentation.tint)
+        tint = base
+      } else {
+        symbol = presentation.symbol
+        tint = hovered
+          ? boardColor(HaruColors.primaryTone(opacity: 0.6))
+          : boardColor(HaruColors.secondaryTone(opacity: 0.48))
       }
-      parts[i].icon = icon(lifecycle.symbol, TaskRowMetrics.completionGlyph, tint)
+      parts[i].icon = icon(symbol, TaskRowMetrics.completionGlyph, tint)
       parts[i].appearance = .glyph
       parts[i].interaction = .command
       parts[i].cacheable = true
       parts[i].enabled = true
-      parts[i].name = (closed ? String(localized: "Reopen ") : String(localized: "Complete ")) + row.name
-      parts[i].hint = closed ? String(localized: "Reopen") : String(localized: "Complete")
-      parts[i].detail = lifecycle.isWorkflow ? w.stage(row).name : nil
+      parts[i].name = presentation.accessibilityLabel
+      parts[i].hint = presentation.tooltip
+      parts[i].detail = nil
+    }
+    if let i = parts.firstIndex(where: { $0.target == .more }) {
+      let showMore = !selecting && (hovered || focus == .more || panelTarget == .more || hot == .more)
+      parts[i].enabled = showMore
+      parts[i].icon = showMore ? icon("ellipsis", 11, .secondaryLabelColor) : nil
     }
     access = nil
     if redraw { needsDisplay = true }
@@ -323,11 +351,11 @@ import SwiftUI
     // 2. Critical trailing information: timer, history and recurrence.
     var suffix = [Part]()
     func suffixPart(_ target: Target, _ title: String, _ symbol: NSImage?, _ label: NSAttributedString?,
-      hint: String? = nil) {
-      let length = (symbol?.alignmentRect.width ?? 0) + ceilPixel(label?.size().width ?? 0)
-        + (symbol != nil && label != nil ? 3 : 0)
+      iconGap: CGFloat = 3, hint: String? = nil) {
+      let gap = symbol != nil && label != nil ? iconGap : 0
+      let length = (symbol?.alignmentRect.width ?? 0) + ceilPixel(label?.size().width ?? 0) + gap
       suffix.append(Part(target: target, frame: rect(0, length), name: title, icon: symbol,
-        label: label, appearance: .annotation, interaction: .command, hint: hint))
+        iconGap: iconGap, label: label, appearance: .annotation, interaction: .command, hint: hint))
     }
     if row.trashed {
       suffixPart(.restore, String(localized: "Restore"), nil,
@@ -362,7 +390,7 @@ import SwiftUI
     if !row.trashed, !editing, let counts = children, counts.count == 2 {
       let showsCount = properties.contains(.subtasks)
       if !flatView || showsCount {
-        let label = text("\(counts[0])/\(counts[1])", 10.5, color: .tertiaryLabelColor, digits: true)
+        let label = text("\(counts[0])/\(counts[1])", 10.5, color: .secondaryLabelColor, digits: true)
         let countWidth = ceilPixel(label.size().width)
         let controlWidth = showsCount ? max(28, countWidth + 8) : 24
         let expanded = !isCollapsed
@@ -393,17 +421,31 @@ import SwiftUI
       section: section, leadingControls: true)
     var trailing = [(TaskLinePriority, BoardChip, Part)]()
     func chipPart(_ chip: BoardChip, annotation: Bool) -> Part {
-      let image = annotation ? icon(chip.icon, 11, chip.tint) : icon(chip.icon, 11, chip.tint)
+      let isTag = chip.id == .labels
+      if isTag {
+        let hasColor = chip.tint != .secondaryLabelColor
+        let textColor = hasColor ? chip.tint : NSColor.secondaryLabelColor
+        let value = chip.value ?? (chip.iconOnlyWhenEmpty ? nil : chip.title)
+        let label = value.map { text($0, 11, color: textColor) }
+        let labelWidth = ceilPixel(label?.size().width ?? 0)
+        let width = min(160, ceilPixel(labelWidth + 12))
+        return Part(target: .property(chip.id), frame: rect(0, width, 18), name: chip.title,
+          detail: chip.value, icon: nil, iconGap: 0, label: label,
+          tagTint: hasColor ? chip.tint : nil,
+          appearance: .tintedTag, interaction: .propertyEditor, alpha: 1,
+          hint: chip.title)
+      }
+      let image = icon(chip.icon, 11, chip.tint)
       let value = chip.value ?? (chip.iconOnlyWhenEmpty ? nil : chip.title)
       let label = value.map {
-        text($0, 11, color: chip.tint == .secondaryLabelColor || annotation ? .secondaryLabelColor : chip.tint)
+        text($0, 11, color: chip.tint == .secondaryLabelColor ? .secondaryLabelColor : chip.tint)
       }
       let iconWidth = image?.alignmentRect.width ?? 0
       let labelWidth = ceilPixel(label?.size().width ?? 0)
       let gap: CGFloat = image != nil && label != nil ? 4 : 0
       let width = min(180, ceilPixel(iconWidth + gap + labelWidth))
       return Part(target: .property(chip.id), frame: rect(0, width, 20), name: chip.title,
-        detail: chip.value, icon: image, label: label,
+        detail: chip.value, icon: image, iconGap: gap, label: label,
         appearance: annotation ? .annotation : .plainText,
         interaction: .propertyEditor, alpha: chip.tint == .secondaryLabelColor ? NSColor.secondaryLabelColor.alphaComponent : 1,
         hint: chip.title)
@@ -425,21 +467,27 @@ import SwiftUI
         trailing.append((chip.id, chip, part))
       }
     }
-    if properties.contains(.status), !row.trashed,
-      case .workflow(let stage) = w.lifecycleGlyph(for: row) {
-      let label = text(stage.name, 11, color: boardColor(stage.tint))
+    let statePresentation = w.statePresentation(for: row)
+    if !row.trashed, let statusText = statePresentation.statusLabel(mode: w.statusLabelMode),
+      let stage = statePresentation.stage {
+      // Lifecycle circle carries workflow color; optional status text stays neutral secondary.
+      let label = text(statusText, 11, color: .secondaryLabelColor)
       let width = min(140, ceilPixel(label.size().width))
       annotations.append(Part(target: .property(.status), frame: rect(0, width, 20),
         name: TaskPropertyKey.status.title, detail: stage.name, label: label,
-        appearance: .annotation, interaction: .propertyEditor, hint: stage.name))
+        appearance: .annotation, interaction: .propertyEditor, hint: String(localized: "Change status: \(stage.name)")))
     }
     if properties.contains(.blocked), !closed, w.plan.blocked.contains(row.id) {
-      let label = text(String(localized: "Blocked"), 11, color: boardColor(HaruColors.statusWaiting))
-      let image = icon("lock.fill", 11, boardColor(HaruColors.statusWaiting))
-      let width = min(140, ceilPixel((image?.alignmentRect.width ?? 0) + 4 + ceilPixel(label.size().width)))
+      let blockedTint = boardColor(HaruColors.statusBlocked)
+      let label = text(String(localized: "Blocked"), 11, color: blockedTint)
+      let image = TaskGlyphImages.blocked(size: 11.5, tint: blockedTint, dark: style.scheme)
+      let gap: CGFloat = 4
+      let width = min(140, ceilPixel(image.alignmentRect.width + gap + ceilPixel(label.size().width)))
+      let detail = w.blockedTooltipDetail(for: row)
       annotations.append(Part(target: .property(.blocked), frame: rect(0, width, 20),
-        name: String(localized: "Blocked"), icon: image, label: label,
-        appearance: .annotation, interaction: .informational, hint: String(localized: "Blocked")))
+        name: String(localized: "Blocked"), detail: detail, icon: image, iconGap: gap, label: label,
+        appearance: .annotation, interaction: .command,
+        hint: detail ?? String(localized: "Blocked")))
     }
     if flatView && !editing && !row.trashed,
       let pid = row.parentID, let parent = w.item(UUID(uuidString: pid)) {
@@ -543,8 +591,8 @@ import SwiftUI
     if !overflow.isEmpty && moreReserve > 0 {
       let more = Part(target: .more, frame: rect(right - 20, 20, 22),
         name: String(localized: "More properties"),
-        icon: icon("ellipsis", 11, .secondaryLabelColor),
-        appearance: .glyph, interaction: .command, cacheable: true,
+        icon: nil,
+        appearance: .glyph, interaction: .command, cacheable: true, enabled: false,
         hint: String(localized: "More properties"))
       parts.append(more)
     }
@@ -577,7 +625,7 @@ import SwiftUI
 
   // MARK: Drawing
 
-  private func frame(_ part: Part) -> CGRect { part.frame.offsetBy(dx: 0, dy: top) }
+  private func frame(_ part: Part) -> CGRect { part.frame }
   private func frame(for target: Target) -> CGRect? {
     parts.first(where: { $0.target == target }).map { frame($0) }
   }
@@ -596,8 +644,8 @@ import SwiftUI
   private var disclosureChevronLayer: CALayer?
   private var disclosureVisual: DisclosureVisual?
   private var canSeparateControls: Bool {
-    !closed && !dragged && focus == nil && pressed == nil &&
-      panelTarget == nil && gap == nil && field == nil
+    !closed && focus == nil && pressed == nil &&
+      panelTarget == nil && field == nil
   }
 
   private struct DisclosureVisual: Equatable {
@@ -626,7 +674,7 @@ import SwiftUI
     } else {
       visual.icon = nil
       visual.label = text("\(part.disclosure?.complete ?? 0)/\(part.disclosure?.total ?? 0)",
-        10.5, color: .tertiaryLabelColor, digits: true)
+        10.5, color: .secondaryLabelColor, digits: true)
       visual.appearance = .annotation
     }
     visual.centered = true
@@ -761,7 +809,7 @@ import SwiftUI
       // Begin the hover highlight at the task's visual bounds (immediately
       // before the first permanent control, excluding the selection gutter).
       let depth = flatView ? 0 : TaskRowMetrics.clampedDepth(state?.depth ?? 0)
-      let area = taskVisualRect(depth: depth, y: top, height: contentHeight)
+      let area = taskVisualRect(depth: depth, y: 0, height: contentHeight)
       fill.frame = layer.convert(area, to: parent)
       if fill.superlayer !== parent { parent.insertSublayer(fill, below: layer) }
       hoverFill = fill
@@ -783,7 +831,7 @@ import SwiftUI
         }
         let control = controlLayers[used]
         used += 1
-        if part.target == .select && part.icon == nil {
+        if (part.target == .select || part.target == .more) && part.icon == nil {
           control.backgroundColor = nil
           control.contents = nil
           continue
@@ -815,6 +863,7 @@ import SwiftUI
 
   override func updateLayer() {
     guard let style else { return }
+    lastBackingSize = bounds.size
     controlsSeparated = canSeparateControls && (!hovered || layer?.superlayer != nil)
     var paintedWidth: CGFloat?
     if controlsSeparated, !selected, state?.highlighted != true, excerpt == nil,
@@ -838,36 +887,22 @@ import SwiftUI
   private func render(_ dirtyRect: NSRect, excludingControls: Bool = false) {
     guard style != nil, let context = NSGraphicsContext.current?.cgContext else { return }
     let depth = flatView ? 0 : TaskRowMetrics.clampedDepth(state?.depth ?? 0)
-    let selectionRect = CGRect(x: TaskRowMetrics.rowHighlightInset, y: top,
+    let selectionRect = CGRect(x: TaskRowMetrics.rowHighlightInset, y: 0,
       width: max(0, width - TaskRowMetrics.rowHighlightInset * 2), height: contentHeight)
-    let visualRect = taskVisualRect(depth: depth, y: top, height: contentHeight)
+    let visualRect = taskVisualRect(depth: depth, y: 0, height: contentHeight)
     let rect = selected ? selectionRect : visualRect
     let path = selected ? selectionPath(rect) : CGPath(roundedRect: rect, cornerWidth: 7, cornerHeight: 7, transform: nil)
     let tint = boardColor(Kind.tasks.tint)
-    let nested = gap?.nested == true
-    if nested || selected || state?.highlighted == true || (hovered && !excludingControls) {
-      let fill = nested || selected ? tint.withAlphaComponent(nested ? 0.08 : 0.10)
+    if selected || state?.highlighted == true || (hovered && !excludingControls) {
+      let fill = selected ? tint.withAlphaComponent(0.10)
         : NSColor.labelColor.withAlphaComponent(state?.highlighted == true ? 0.045 : 0.03)
       fill.setFill()
       context.addPath(path)
       context.fillPath()
     }
-    if let gap {
-      let height = max(0, gapExtent)
-      let y: CGFloat = gap.before ? 0 : contentHeight
-      let inset: CGFloat = 2
-      let radius = DragDropTuning.previewCornerRadius
-      let gapRect = taskVisualRect(depth: gap.indent, y: y + inset, height: max(0, height - inset * 2))
-      let shape = NSBezierPath(roundedRect: gapRect, xRadius: radius, yRadius: radius)
-      tint.withAlphaComponent(nested ? 0.11 : 0.075).setFill()
-      shape.fill()
-      if nested {
-        tint.withAlphaComponent(0.35).setStroke()
-        shape.setLineDash([3, 2], count: 2, phase: 0)
-        shape.stroke()
-      }
-    }
-    let opacity: CGFloat = closed ? 0.56 : 1
+    // Completed titles already use secondary ink and strikethrough; avoid
+    // stacking a global alpha wash that makes the whole row look disabled.
+    let opacity: CGFloat = 1
     for part in parts where dirtyRect.intersects(frame(part)) {
       if excludingControls && part.usesControlLayer { continue }
       if part.target == .title && field != nil { continue }
@@ -909,7 +944,7 @@ import SwiftUI
     if let excerpt {
       context.saveGState()
       context.setAlpha(opacity)
-      excerpt.draw(with: excerptFrame.offsetBy(dx: 0, dy: top), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+      excerpt.draw(with: excerptFrame, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
       context.restoreGState()
     }
   }
@@ -962,6 +997,11 @@ import SwiftUI
       NSColor.labelColor.withAlphaComponent(0.12).setStroke()
       context.addPath(CGPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), cornerWidth: r.height / 2, cornerHeight: r.height / 2, transform: nil))
       context.strokePath()
+    } else if part.appearance == .tintedTag {
+      let base = part.tagTint ?? NSColor.secondaryLabelColor
+      base.withAlphaComponent(style.scheme ? 0.16 : 0.11).setFill()
+      context.addPath(CGPath(roundedRect: r, cornerWidth: 5, cornerHeight: 5, transform: nil))
+      context.fillPath()
     }
     if let glyph = part.priorityGlyph {
       let side = min(TaskRowMetrics.priorityGlyph, max(0, min(r.width, r.height)))
@@ -973,7 +1013,7 @@ import SwiftUI
       context.restoreGState()
       return
     }
-    var area = r
+    var area = part.appearance == .tintedTag ? r.insetBy(dx: 6, dy: 0) : r
     if let image = part.icon {
       let length = image.alignmentRect.width
       let pad: CGFloat = part.appearance == .capsule ? 6 : 0
@@ -982,13 +1022,7 @@ import SwiftUI
       let box = CGRect(x: x - image.alignmentRect.minX, y: r.midY - image.size.height / 2,
         width: image.size.width, height: image.size.height)
       image.draw(in: box, from: .zero, operation: .sourceOver, fraction: part.alpha, respectFlipped: true, hints: nil)
-      let gap: CGFloat
-      switch part.target {
-      case .focus: gap = 3
-      case .property(.blocked), .property(.parent): gap = 8
-      default: gap = 4
-      }
-      let extra = start + length + gap
+      let extra = start + length + part.iconGap
       area.origin.x += style.rtl ? pad : extra
       area.size.width = max(0, r.width - extra - pad)
     }
@@ -1026,7 +1060,7 @@ import SwiftUI
     guard style?.interactive == true, bounds.contains(point), point.x < width else { return nil }
     for part in parts where frame(part).contains(point) {
       let r = frame(part)
-      if part.target == .select && !part.enabled { continue }
+      if (part.target == .select || part.target == .more) && !part.enabled { continue }
       if part.appearance == .capsule
         && !NSBezierPath(roundedRect: r, xRadius: 12, yRadius: 12).contains(point) { continue }
       if part.target == .complete {
@@ -1056,8 +1090,12 @@ import SwiftUI
     if !hovered { hovered = true; updateLeading(redraw: false) }
     let next = target(at: convert(point, from: nil))
     guard next != hot else { return }
+    let previous = hot
     clearTip()
     hot = next
+    if previous == .complete || next == .complete || previous == .more || next == .more {
+      updateLeading(redraw: false)
+    }
     refreshHover()
     guard let part = parts.first(where: { $0.target == next }), let hint = part.hint,
       !(selecting && next == .title), window != nil else { return }
@@ -1102,7 +1140,14 @@ import SwiftUI
       if w.selecting || selected || hovered || w.highlighted == row.id || focus != nil {
         w.toggleSelection(row.id, in: w.visible)
       } else { open(modifiers) }
-    case .complete: w.toggle(row)
+    case .complete:
+      switch w.statePresentation(for: row).interaction {
+      case .toggleCompletion:
+        w.toggle(row)
+      case .selectWorkflowStatus:
+        guard !w.selecting, !Privacy.shared.locked, let rect = frame(for: .complete) else { return }
+        present(BoardCommands(w: w, row: row).editor(.status), .complete, rect)
+      }
     case .restore: w.trash(row)
     case .subtaskDisclosure:
       guard let part = parts.first(where: { $0.target == .subtaskDisclosure }),
@@ -1127,6 +1172,25 @@ import SwiftUI
       }
       guard !actions.isEmpty else { return }
       present(BoardPanel(actions: actions, width: 220), .more, rect)
+    case .property(.blocked):
+      guard let part = parts.first(where: { $0.target == target }) else { open(modifiers); return }
+      guard !w.selecting, !Privacy.shared.locked else { open(modifiers); return }
+      let blockers = (row.dependencies ?? []).compactMap { UUID(uuidString: $0) }.compactMap { w.item($0) }
+        .filter { $0.completed == nil && $0.canceled == nil && !$0.trashed }
+      if blockers.isEmpty {
+        open(modifiers)
+        return
+      }
+      var actions = blockers.map { blocker in
+        BoardAction(blocker.name, "arrow.right.circle") { [weak w] in
+          w?.jump(blocker)
+        }
+      }
+      actions.append(BoardAction(String(localized: "Manage dependencies…"), "hand.raised") { [weak w] in
+        guard let w else { return }
+        w.present(.require, [row])
+      })
+      present(BoardPanel(actions: actions, width: 240, header: String(localized: "Blocked by")), target, frame(part))
     case .property(let rank):
       guard let part = parts.first(where: { $0.target == target }) else { open(modifiers); return }
       guard part.enabled else { open(modifiers); return }
@@ -1220,6 +1284,11 @@ import SwiftUI
   override func layout() {
     super.layout()
     if let field, let rect = frame(for: .title)?.insetBy(dx: -2, dy: 0), field.frame != rect { field.frame = rect }
+    // `.onSetNeedsDisplay` does not invalidate `layer.contents` on bounds-size
+    // changes; force a redraw whenever our backing dimensions change.
+    if bounds.size != lastBackingSize {
+      needsDisplay = true
+    }
   }
 
   func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -1255,10 +1324,6 @@ import SwiftUI
   private func showMenu(at point: CGPoint) {
     guard let w = model, let row = slot else { return }
     let hit = target(at: point)
-    if hit == .complete, let rect = frame(for: .complete) {
-      present(BoardCommands(w: w, row: row).editor(.status), .complete, rect)
-      return
-    }
     if let hit, hit == .property(.priority), let rect = frame(for: .property(.priority)) {
       present(BoardCommands(w: w, row: row).editor(.priority), hit, rect)
       return
@@ -1360,7 +1425,7 @@ import SwiftUI
       element.menu = { [weak self, id = task] in
         if let self, self.task == id {
           let center = self.frame(part)
-          self.showMenu(at: CGPoint(x: center.midX, y: center.midY - self.top))
+          self.showMenu(at: CGPoint(x: center.midX, y: center.midY))
         }
       }
       elements.append(element)
@@ -1370,7 +1435,7 @@ import SwiftUI
       element.setAccessibilityParent(self)
       element.setAccessibilityRole(.staticText)
       element.setAccessibilityLabel(excerpt.string)
-      element.setAccessibilityFrameInParentSpace(excerptFrame.offsetBy(dx: 0, dy: top))
+      element.setAccessibilityFrameInParentSpace(excerptFrame)
       elements.append(element)
     }
     if let field { return (elements as [Any]) + [field] }
@@ -1393,12 +1458,17 @@ import SwiftUI
 
   private func snapshotContentRect() -> CGRect {
     let depth = flatView ? 0 : TaskRowMetrics.clampedDepth(state?.depth ?? 0)
-    return taskVisualRect(depth: depth, y: top, height: contentHeight)
+    return taskVisualRect(depth: depth, y: 0, height: contentHeight)
   }
 
   private func listPreviewImage(_ row: Todo) -> NSImage {
-    // Snapshot the task's visual bounds (excluding the selection gutter) so
-    // hover, drag preview, placeholder and settlement all share one geometry.
+    // Snapshot the task's visual bounds (and any contiguous expanded children
+    // in outline view) so pickup, placeholder and settlement share one geometry.
+    if let bundle = subtreeDragProvider?(self, dragRows) {
+      pendingSubtreeDrag = bundle
+      return bundle.preview
+    }
+    pendingSubtreeDrag = nil
     let rect = snapshotContentRect()
     if let image = NativeDragPreview.snapshot(of: self, rect: rect, padding: 10, cornerRadius: 7,
       surface: boardColor(HaruColors.surfaceBase),
@@ -1428,17 +1498,24 @@ import SwiftUI
         guard let self, let row = self.slot else { return NSImage() }
         return self.listPreviewImage(row)
       },
-      sourceContentRect: { [weak self] in self?.snapshotContentRect() },
+      sourceContentRect: { [weak self] in
+        guard let self else { return nil }
+        return self.pendingSubtreeDrag?.contentRect ?? self.snapshotContentRect()
+      },
       onBegin: { [weak self] in
         guard let self else { return }
         self.pressed = nil
-        let rect = self.snapshotContentRect()
+        let bundle = self.pendingSubtreeDrag
+        self.pendingSubtreeDrag = nil
+        let rect = bundle?.contentRect ?? self.snapshotContentRect()
         DragSessionCoordinator.shared.beginTaskDrag(
           ids: self.dragRows.map(\.id),
           itemHeight: rect.height,
           itemWidth: rect.width,
           sourceKind: .listRow,
-          sourceScope: self.dragScope
+          sourceScope: self.dragScope,
+          carriedDescendantIDs: bundle?.carriedDescendantIDs ?? [],
+          draggedSubtreeDepth: bundle?.maxRelativeDepth ?? 0
         )
       }, onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) }), for: self)
   }
@@ -1456,8 +1533,7 @@ import SwiftUI
     pressed = nil
     focus = nil
     hovered = false
-    gap = nil
-    gapExtent = 0
+    pendingSubtreeDrag = nil
     haruInvalidateTooltip(id: tipID)
     clearTip()
     access = nil
@@ -1468,6 +1544,7 @@ import SwiftUI
       hoverFill?.removeFromSuperlayer()
       hoverFill = nil
       layer?.contents = nil
+      lastBackingSize = .zero
       controlsSeparated = false
       for control in controlLayers { control.removeFromSuperlayer() }
       controlLayers.removeAll()
@@ -1481,30 +1558,6 @@ import SwiftUI
       resetInteraction()
     }
     super.viewWillMove(toWindow: next)
-  }
-
-  func setDragged(_ ids: Set<UUID>) {
-    let active = task.map(ids.contains) ?? false
-    guard dragged != active else { return }
-    dragged = active
-    alphaValue = active ? 0 : 1
-  }
-
-  /// Draw the measured placeholder on the visual row chosen by the table.
-  /// Commit destinations and visual gaps differ for a parent with descendants.
-  func showGap(targetID: UUID?, before: Bool, indent: Int, nested: Bool, placeholderHeight: CGFloat) {
-    var next: (before: Bool, indent: Int, nested: Bool)?
-    if let targetID, !dragged, targetID == task {
-      next = (before, indent, nested)
-    }
-    let extent = next == nil ? 0 : max(0, placeholderHeight)
-    let hadGap = gap != nil
-    if !hadGap && next == nil && gapExtent == 0 { return }
-    gap = next
-    gapExtent = extent
-    access = nil
-    needsDisplay = true
-    needsLayout = true
   }
 }
 

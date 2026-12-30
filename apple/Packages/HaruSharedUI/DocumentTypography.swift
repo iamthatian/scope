@@ -170,7 +170,7 @@
     case .rule:
       return (20 * s, 20 * s)
     case .empty:
-      return (0, 0)
+      return (0, 12 * s)
     }
   }
 
@@ -202,12 +202,7 @@
     } else {
       before = max(0, desired.before - previousAfter)
     }
-    let after: CGFloat
-    if nextIsEmpty {
-      after = 0
-    } else {
-      after = desired.after
-    }
+    let after = desired.after
 
     let key = StyleCacheKey(
       kind: kind,

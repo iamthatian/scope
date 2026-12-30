@@ -4,15 +4,20 @@ import AppKit
 @MainActor struct BoardAction {
   let title: String
   let symbol: String?
+  let symbolTint: NSColor?
+  let selected: Bool
   var enabled: Bool
   let children: [BoardAction]
   let glyph: TaskPriorityGlyph?
   let run: () -> Void
 
-  init(_ title: String, _ symbol: String? = nil, enabled: Bool = true, children: [BoardAction] = [],
+  init(_ title: String, _ symbol: String? = nil, symbolTint: NSColor? = nil,
+    selected: Bool = false, enabled: Bool = true, children: [BoardAction] = [],
     glyph: TaskPriorityGlyph? = nil, run: @escaping () -> Void = {}) {
     self.title = title
     self.symbol = symbol
+    self.symbolTint = symbolTint
+    self.selected = selected
     self.enabled = enabled
     self.children = children
     self.glyph = glyph
@@ -29,8 +34,18 @@ import AppKit
 
   private func stages() -> [BoardAction] {
     let current = rows.count == 1 ? w.stage(row).id : nil
+    let defaultOpenID = w.defaultActiveStage(for: row).id
     return w.availableStages(for: rows).map { stage in
-      Action(stage.name, current == stage.id ? "checkmark" : stage.symbol) {
+      let tint: NSColor = if stage.category == "done" {
+        boardColor(HaruColors.statusDone)
+      } else if stage.category == "canceled" {
+        boardColor(HaruColors.statusNeutral)
+      } else if stage.id == defaultOpenID && stage.category == "ready" {
+        .secondaryLabelColor
+      } else {
+        boardColor(stage.tint)
+      }
+      return Action(stage.name, stage.symbol, symbolTint: tint, selected: current == stage.id) {
         if current != stage.id { w.change(rows, "stage", .stage(stage)) }
       }
     }
@@ -56,7 +71,13 @@ import AppKit
 
   func editor(_ key: TaskLinePriority) -> BoardPanel {
     switch key {
-    case .status: return BoardPanel(actions: stages(), width: 220)
+    case .status:
+      return BoardPanel(
+        actions: stages(),
+        width: 224,
+        header: String(localized: "Change status…"),
+        showKeyboardHints: true
+      )
     case .priority: return BoardPanel(actions: priorities(), width: 180)
     case .date:
       let presentation = w.taskDatePresentation(for: row)
@@ -141,7 +162,16 @@ import AppKit
     var commands = [BoardAction]()
     if single && row.recurrence != nil && !closed { commands.append(Action("Track as habit", "repeat.circle") { w.trackHabit(row) }) }
     if single { commands.append(tool("Add connection…", .related, "link")) }
-    commands.append(Action("Status", "circle.dashed", children: stages()))
+    if rows.contains(where: { w.hasWorkflow(for: $0) }) {
+      commands.append(Action("Status", "circle.dashed", children: stages()))
+    } else {
+      commands.append(Action(
+        closed ? String(localized: "Reopen") : String(localized: "Complete"),
+        closed ? "arrow.uturn.backward.circle" : "checkmark.circle"
+      ) {
+        w.change(rows, closed ? "reopen" : "complete")
+      })
+    }
     commands.append(Action("Priority", "flag", children: priorities()))
     commands.append(Action("Schedule", "calendar", children: dates("schedule")))
     commands.append(Action("Due date", "calendar.badge.exclamationmark", children: dates("deadline")))

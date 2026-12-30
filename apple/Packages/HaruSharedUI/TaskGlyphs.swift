@@ -30,7 +30,7 @@
       switch self {
       case .high: HaruColors.priorityHigh
       case .medium: HaruColors.priorityMedium
-      case .low: .secondary
+      case .low: HaruColors.priorityLow
       case .none: .secondary
       }
     }
@@ -53,8 +53,8 @@
         switch self {
         case .high: NSColor(HaruColors.priorityHigh)
         case .medium: NSColor(HaruColors.priorityMedium)
-        case .low: .secondaryLabelColor
-        case .none: NSColor.secondaryLabelColor.withAlphaComponent(0.62)
+        case .low: NSColor(HaruColors.priorityLow)
+        case .none: NSColor.secondaryLabelColor.withAlphaComponent(0.55)
         }
       }
     #endif
@@ -147,6 +147,336 @@
     }
   }
 
+  /// Centralized interaction mode for the circular task state control.
+  /// Regular tasks toggle completion on click; workflow tasks ALWAYS open the
+  /// status picker and never complete merely because their circle was clicked.
+  enum TaskStateInteraction: Equatable, Sendable {
+    case toggleCompletion
+    case selectWorkflowStatus
+  }
+
+  /// Canonical presentation model for a task's circular state control.
+  /// Every surface (list, board, matrix, calendar, timeline, inspector, detail,
+  /// subtasks, search) consumes this single source of truth.
+  struct TaskStatePresentation: Equatable {
+    let glyph: TaskLifecycleGlyph
+    let stage: Stage?
+    let defaultOpenStageID: String?
+    let isWorkflow: Bool
+    let isCompleted: Bool
+    let isCanceled: Bool
+    let interaction: TaskStateInteraction
+    let symbol: String
+    let tint: Color
+    let accessibilityLabel: String
+    let accessibilityHint: String
+    let tooltip: String
+
+    /// Regular incomplete tasks show a subtle checkmark preview on hover.
+    /// Workflow tasks NEVER show a completion preview because clicking opens a menu.
+    var showsCompletionPreviewOnHover: Bool {
+      !isWorkflow && !isCompleted && !isCanceled
+    }
+
+    /// Returns the inline status text to display for a given view mode.
+    /// Regular tasks never display fake Todo or Done labels.
+    func statusLabel(mode: TaskStatusLabelMode) -> String? {
+      guard isWorkflow, let stage else { return nil }
+      switch mode {
+      case .iconOnly:
+        return nil
+      case .always:
+        return stage.name
+      case .automatic:
+        if !isCompleted && !isCanceled && stage.id == defaultOpenStageID {
+          return nil
+        }
+        return stage.name
+      }
+    }
+
+    static func resolve(
+      taskName: String,
+      completed: Bool,
+      canceled: Bool,
+      workflowStages: [Stage]?,
+      resolvedStage: Stage?
+    ) -> TaskStatePresentation {
+      if let workflowStages, !workflowStages.isEmpty, let stage = resolvedStage {
+        let defaultOpen = workflowStages.first { $0.category == "ready" }
+          ?? workflowStages.first { $0.category != "done" && $0.category != "canceled" }
+          ?? workflowStages.first
+        let glyph = TaskLifecycleGlyph.resolve(
+          completed: completed,
+          canceled: canceled,
+          stage: stage,
+          defaultActiveStage: defaultOpen ?? stage
+        )
+        let tint: Color
+        if completed {
+          tint = HaruColors.statusDone
+        } else if canceled {
+          tint = HaruColors.statusNeutral
+        } else if stage.id == defaultOpen?.id && stage.category == "ready" {
+          tint = .secondary
+        } else {
+          tint = stage.tint
+        }
+        let symbol = completed ? "checkmark.circle.fill" : (canceled ? "xmark.circle" : stage.symbol)
+        let statusName = stage.name
+        return TaskStatePresentation(
+          glyph: glyph,
+          stage: stage,
+          defaultOpenStageID: defaultOpen?.id,
+          isWorkflow: true,
+          isCompleted: completed,
+          isCanceled: canceled,
+          interaction: .selectWorkflowStatus,
+          symbol: symbol,
+          tint: tint,
+          accessibilityLabel: String(localized: "\(taskName), status \(statusName)"),
+          accessibilityHint: String(localized: "Change status"),
+          tooltip: String(localized: "Change status: \(statusName)")
+        )
+      }
+
+      let glyph: TaskLifecycleGlyph = completed ? .completed : (canceled ? .canceled : .checkbox)
+      let tint: Color = completed
+        ? HaruColors.statusDone
+        : (canceled ? HaruColors.statusNeutral : .secondary)
+      let actionLabel = completed || canceled
+        ? String(localized: "Reopen task")
+        : String(localized: "Complete task")
+      let a11yLabel = completed || canceled
+        ? String(localized: "Reopen \(taskName)")
+        : String(localized: "Complete \(taskName)")
+      return TaskStatePresentation(
+        glyph: glyph,
+        stage: nil,
+        defaultOpenStageID: nil,
+        isWorkflow: false,
+        isCompleted: completed,
+        isCanceled: canceled,
+        interaction: .toggleCompletion,
+        symbol: glyph.symbol,
+        tint: tint,
+        accessibilityLabel: a11yLabel,
+        accessibilityHint: actionLabel,
+        tooltip: actionLabel
+      )
+    }
+  }
+
+  /// Unified SwiftUI circular task state control.
+  /// - Regular tasks: left-click toggles completion; hover shows a subtle checkmark preview.
+  /// - Workflow tasks: left-click ALWAYS opens the workflow status picker in every state;
+  ///   hover emphasizes the current glyph without a completion checkmark preview.
+  struct TaskStateControl: View {
+    @ObservedObject var w: TaskList
+    let row: Todo
+    var size: CGFloat = 15
+    var hitTarget: CGFloat = 24
+    var interactive: Bool = true
+    var disabled: Bool = false
+
+    @SwiftUI.State private var hovered = false
+    @SwiftUI.State private var showingPicker = false
+
+    private var presentation: TaskStatePresentation {
+      w.statePresentation(for: row)
+    }
+
+    private var activeSymbol: String {
+      if hovered && presentation.showsCompletionPreviewOnHover {
+        return "checkmark.circle"
+      }
+      return presentation.symbol
+    }
+
+    private var activeTint: Color {
+      if hovered && presentation.showsCompletionPreviewOnHover {
+        return HaruColors.statusDone.opacity(0.75)
+      }
+      if hovered && presentation.isWorkflow {
+        return presentation.tint == .secondary ? .primary : presentation.tint
+      }
+      return presentation.tint
+    }
+
+    var body: some View {
+      let current = presentation
+      let button = Button {
+        guard interactive && !disabled && !row.trashed else { return }
+        switch current.interaction {
+        case .toggleCompletion:
+          w.toggle(row)
+        case .selectWorkflowStatus:
+          showingPicker = true
+        }
+      } label: {
+        Image(systemName: activeSymbol)
+          .font(.system(size: size, weight: current.isCompleted ? .semibold : .regular))
+          .foregroundStyle(activeTint)
+          .scaleEffect(hovered && interactive && !disabled ? 1.06 : 1.0)
+          .frame(width: hitTarget, height: hitTarget)
+          .contentShape(Rectangle())
+          .animation(.easeOut(duration: 0.1), value: hovered)
+          .animation(.easeOut(duration: 0.16), value: current.symbol)
+      }
+      .buttonStyle(.plain)
+      .disabled(!interactive || disabled || row.trashed)
+      .onHover { hovered = $0 }
+      .accessibilityLabel(current.accessibilityLabel)
+      .accessibilityHint(current.accessibilityHint)
+      .haruTooltip(interactive && !row.trashed ? current.tooltip : "")
+
+      button.haruAnchoredPopover(
+        id: "task-status-picker-\(row.id.uuidString)",
+        isPresented: $showingPicker,
+        edge: .bottom
+      ) {
+        TaskStatusPickerPopover(
+          stages: w.availableStages(for: row),
+          currentStageID: current.stage?.id,
+          onSelect: { stage in
+            showingPicker = false
+            if current.stage?.id != stage.id {
+              w.change([row], "stage", .stage(stage))
+            }
+          },
+          onDismiss: {
+            showingPicker = false
+          }
+        )
+      }
+    }
+  }
+
+  /// Keyboard-accessible workflow status picker popover using the canonical stage
+  /// glyph renderer, trailing checkmark on the current status, initial focus on
+  /// the current status, arrow navigation, type-to-select, and Escape dismissal.
+  struct TaskStatusPickerPopover: View {
+    let stages: [Stage]
+    let currentStageID: String?
+    let onSelect: (Stage) -> Void
+    let onDismiss: () -> Void
+
+    @SwiftUI.State private var highlightedIndex: Int = 0
+    @SwiftUI.State private var typeBuffer: String = ""
+    @SwiftUI.State private var lastTypeTime: Date = .distantPast
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+      VStack(alignment: .leading, spacing: 2) {
+        Text("Change status…")
+          .font(.caption.weight(.medium))
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 10)
+          .padding(.top, 6)
+          .padding(.bottom, 4)
+
+        ForEach(Array(stages.enumerated()), id: \.element.id) { index, stage in
+          let isCurrent = stage.id == currentStageID
+          let isHighlighted = index == highlightedIndex
+          Button {
+            onSelect(stage)
+          } label: {
+            HStack(spacing: 8) {
+              Image(systemName: stage.symbol)
+                .font(.system(size: 13, weight: stage.category == "done" ? .semibold : .regular))
+                .foregroundStyle(stage.category == "ready" && stage.id == "ready" ? Color.secondary : stage.tint)
+                .frame(width: 16, alignment: .center)
+              Text(stage.name)
+                .font(.system(size: 13))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+              Spacer(minLength: 12)
+              if isCurrent {
+                Image(systemName: "checkmark")
+                  .font(.system(size: 11, weight: .semibold))
+                  .foregroundStyle(Kind.tasks.tint)
+              }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+              RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isHighlighted ? HaruColors.surfaceHover : .clear)
+            )
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .onHover { inside in
+            if inside { highlightedIndex = index }
+          }
+          .accessibilityLabel(isCurrent ? String(localized: "\(stage.name), current status") : stage.name)
+        }
+
+        #if os(macOS)
+        Divider()
+          .padding(.vertical, 4)
+        HStack(spacing: 10) {
+          Text("↑ ↓ Navigate")
+          Text("↵ Apply")
+          Text("Esc Close")
+        }
+        .font(.system(size: 10.5))
+        .foregroundStyle(.tertiary)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+        #endif
+      }
+      .padding(6)
+      .frame(minWidth: 210)
+      .focusable()
+      .focused($isFocused)
+      .onAppear {
+        if let currentStageID, let idx = stages.firstIndex(where: { $0.id == currentStageID }) {
+          highlightedIndex = idx
+        } else {
+          highlightedIndex = 0
+        }
+        isFocused = true
+      }
+      #if os(macOS)
+      .onKeyPress(.upArrow) {
+        guard !stages.isEmpty else { return .ignored }
+        highlightedIndex = (highlightedIndex - 1 + stages.count) % stages.count
+        return .handled
+      }
+      .onKeyPress(.downArrow) {
+        guard !stages.isEmpty else { return .ignored }
+        highlightedIndex = (highlightedIndex + 1) % stages.count
+        return .handled
+      }
+      .onKeyPress(.return) {
+        guard stages.indices.contains(highlightedIndex) else { return .ignored }
+        onSelect(stages[highlightedIndex])
+        return .handled
+      }
+      .onKeyPress(.escape) {
+        onDismiss()
+        return .handled
+      }
+      .onKeyPress(characters: .alphanumerics) { press in
+        let now = Date()
+        if now.timeIntervalSince(lastTypeTime) > 0.7 {
+          typeBuffer = ""
+        }
+        lastTypeTime = now
+        typeBuffer += press.characters.lowercased()
+        if let idx = stages.firstIndex(where: { $0.name.lowercased().hasPrefix(typeBuffer) })
+          ?? stages.firstIndex(where: { $0.name.lowercased().contains(typeBuffer) })
+        {
+          highlightedIndex = idx
+          return .handled
+        }
+        return .ignored
+      }
+      #endif
+    }
+  }
+
   enum TaskDateField: Equatable {
     case planned
     case due
@@ -177,6 +507,114 @@
 
   #endif
 
+  /// Shared road-barrier glyph representing a blocked task dependency
+  /// (distinct from security/permission lock icons).
+  enum TaskBlockedGlyph {
+    static func draw(in rect: CGRect, context: CGContext, color: CGColor) {
+      let box: CGFloat = 14
+      let scale = min(rect.width, rect.height) / box
+      let dx = rect.minX + (rect.width - box * scale) / 2
+      let dy = rect.minY + (rect.height - box * scale) / 2
+      func r(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
+        CGRect(x: dx + x * scale, y: dy + y * scale, width: w * scale, height: h * scale)
+      }
+      context.saveGState()
+      context.setStrokeColor(color)
+      context.setFillColor(color)
+      context.setLineWidth(max(1, 1.3 * scale))
+      context.setLineCap(.round)
+      context.setLineJoin(.round)
+
+      // Horizontal barrier rail (outlined rounded rectangle)
+      let rail = CGPath(roundedRect: r(1.4, 3.0, 11.2, 4.4),
+        cornerWidth: 1.1 * scale, cornerHeight: 1.1 * scale, transform: nil)
+      context.addPath(rail)
+      context.strokePath()
+
+      // Diagonal hazard stripes inside the rail
+      context.saveGState()
+      context.addPath(rail)
+      context.clip()
+      context.setLineWidth(max(1, 1.45 * scale))
+      for offset: CGFloat in [3.2, 6.8, 10.4] {
+        context.move(to: CGPoint(x: dx + (offset - 1.2) * scale, y: dy + 7.6 * scale))
+        context.addLine(to: CGPoint(x: dx + (offset + 1.4) * scale, y: dy + 2.8 * scale))
+      }
+      context.strokePath()
+      context.restoreGState()
+
+      // Left and right support legs
+      context.setLineWidth(max(1, 1.35 * scale))
+      context.move(to: CGPoint(x: dx + 3.6 * scale, y: dy + 7.5 * scale))
+      context.addLine(to: CGPoint(x: dx + 3.6 * scale, y: dy + 11.6 * scale))
+      context.move(to: CGPoint(x: dx + 10.4 * scale, y: dy + 7.5 * scale))
+      context.addLine(to: CGPoint(x: dx + 10.4 * scale, y: dy + 11.6 * scale))
+      context.strokePath()
+
+      context.restoreGState()
+    }
+
+    #if os(iOS)
+      static func uiImage(size: CGFloat = 12, color: UIColor = UIColor(HaruColors.statusBlocked)) -> UIImage {
+        let format = UIGraphicsImageRendererFormat.default()
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: CGSize(width: size, height: size), format: format).image { ctx in
+          draw(in: CGRect(origin: .zero, size: CGSize(width: size, height: size)),
+               context: ctx.cgContext, color: color.cgColor)
+        }.withRenderingMode(.alwaysOriginal)
+      }
+    #endif
+  }
+
+  /// Human-readable compact duration formatter (e.g. 2880 -> "2d", 90 -> "1h 30m", 120 -> "2h", 30 -> "30m").
+  func formatTaskDuration(_ minutes: Int) -> String {
+    guard minutes > 0 else { return "0m" }
+    if minutes >= 1440 && minutes % 1440 == 0 {
+      return "\(minutes / 1440)d"
+    }
+    if minutes >= 60 {
+      let hours = minutes / 60
+      let remainder = minutes % 60
+      return remainder == 0 ? "\(hours)h" : "\(hours)h \(remainder)m"
+    }
+    return "\(minutes)m"
+  }
+
+  /// Human-readable compact task date formatter ("Today", "Tomorrow", "Yesterday", or "Jan 8").
+  func formatTaskShortDate(_ date: Date, calendar: Calendar = .current) -> String {
+    if calendar.isDateInToday(date) { return String(localized: "Today") }
+    if calendar.isDateInTomorrow(date) { return String(localized: "Tomorrow") }
+    if calendar.isDateInYesterday(date) { return String(localized: "Yesterday") }
+    return date.formatted(.dateTime.month().day())
+  }
+
+  #if TASKS
+  extension TaskList {
+    /// Returns the titles of incomplete tasks currently blocking `row`.
+    func blockingTaskNames(for row: Todo) -> [String] {
+      guard let deps = row.dependencies, !deps.isEmpty else { return [] }
+      return deps.compactMap { idString in
+        guard let uuid = UUID(uuidString: idString),
+              let task = item(uuid),
+              task.completed == nil, task.canceled == nil, !task.trashed
+        else { return nil }
+        return task.name
+      }
+    }
+
+    /// Tooltip description identifying the blocking tasks rather than merely saying "Blocked".
+    func blockedTooltipDetail(for row: Todo) -> String? {
+      let names = blockingTaskNames(for: row)
+      guard !names.isEmpty else { return nil }
+      if names.count <= 3 {
+        return String(localized: "Blocked by \(names.joined(separator: ", "))")
+      }
+      let head = names.prefix(2).joined(separator: ", ")
+      return String(localized: "Blocked by \(head) +\(names.count - 2) more")
+    }
+  }
+  #endif
+
   #if os(macOS)
     enum TaskGlyphImages {
       private static var cache = [String: NSImage]()
@@ -191,7 +629,20 @@
           context.fillPath()
           return true
         }
-        if cache.count >= 32 { cache.removeAll(keepingCapacity: true) }
+        if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = image
+        return image
+      }
+
+      static func blocked(size: CGFloat = 12, tint: NSColor = NSColor(HaruColors.statusBlocked), dark: Bool = false) -> NSImage {
+        let key = "blocked-\(Int(size * 10))-\(dark ? 1 : 0)-\(tint.hash)"
+        if let cached = cache[key] { return cached }
+        let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
+          guard let context = NSGraphicsContext.current?.cgContext else { return false }
+          TaskBlockedGlyph.draw(in: rect, context: context, color: tint.cgColor)
+          return true
+        }
+        if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
         cache[key] = image
         return image
       }

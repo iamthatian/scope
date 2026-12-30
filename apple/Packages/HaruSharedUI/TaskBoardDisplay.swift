@@ -44,16 +44,20 @@
   }
 
   extension Set where Element == TaskPropertyKey {
-    static var defaultBoard: Self { Set(TaskPropertyKey.displayKeys) }
+    /// Quiet, content-first defaults: keep actionable metadata visible and
+    /// hide administrative or secondary fields unless explicitly enabled.
+    static var defaultBoard: Self {
+      [.priority, .identifier, .labels, .date, .project, .subtasks, .blocked]
+    }
     static var defaultList: Self {
-      var keys = Self.defaultBoard
+      var keys: Self = [.priority, .identifier, .labels, .date, .project, .subtasks, .blocked]
       if UserDefaults.standard.object(forKey: "TaskShowTags") as? Bool == false {
         keys.remove(.labels)
       }
       return keys
     }
     static var compactBoard: Self {
-      [.identifier, .status, .priority, .project, .labels, .milestone, .blocked]
+      [.identifier, .priority, .project, .labels, .blocked]
     }
   }
 

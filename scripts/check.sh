@@ -17,6 +17,12 @@ swiftc -D HARU_BENCH -D TASKS -whole-module-optimization -num-threads 4 -parse-a
   build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
   apple/Apps/Tasks/*.swift tests/editor/Lists.swift target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore -lsqlite3 -o build/testLists
 build/testLists
+swiftc -D HARU_BENCH -D TASKS -whole-module-optimization -num-threads 4 -parse-as-library \
+  -module-cache-path build/modules -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
+  -I apple/Doodle -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
+  build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
+  apple/Apps/Tasks/*.swift tests/ux/DragLifecycleTests.swift target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore -lsqlite3 -o build/testDragLifecycle
+HARU_TEST_DIR=$(mktemp -d /tmp/haru-drag-tests.XXXXXX) build/testDragLifecycle
 HARU_TEST_DIR=$(mktemp -d /tmp/haru-smoke.XXXXXX)
 export HARU_TEST_DIR
 for product in Notes Tasks Journal; do

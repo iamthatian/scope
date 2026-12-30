@@ -112,12 +112,32 @@ enum TaskDragSourceKind: Equatable, Sendable {
   case other
 }
 
+enum DragPresentationKind: Equatable, Sendable {
+  case insertion
+  case containerTransfer
+  case temporalPlacement
+  case spatialPlacement
+  case referenceCopy
+  case externalImport
+}
+
 enum DropProposal: Equatable, Sendable {
   case none
   case taskDestination(TaskDropDestination)
   case containerHighlight(targetID: String)
   case timeBlockPreview(day: Date, start: Date, durationMinutes: Int, hasConflict: Bool)
+  case referenceCopy(targetID: String)
   case invalid
+
+  var presentationKind: DragPresentationKind {
+    switch self {
+    case .none, .invalid: return .externalImport
+    case .taskDestination: return .insertion
+    case .containerHighlight: return .containerTransfer
+    case .timeBlockPreview: return .temporalPlacement
+    case .referenceCopy: return .referenceCopy
+    }
+  }
 }
 
 // MARK: - Spring-Loaded Expansion Controller
@@ -177,8 +197,18 @@ final class DragSessionCoordinator: ObservableObject {
     didSet { activeTaskIDSet = Set(activeTaskIDs) }
   }
   private(set) var activeTaskIDSet: Set<UUID> = []
+  /// Contiguous visible descendants carried visually with dragged parent task(s)
+  /// in outline list view. Suppressed in the owning pane alongside `activeTaskIDSet`,
+  /// while `activeTaskIDSet` stays strictly the normalized root tasks.
+  private(set) var carriedDescendantIDs: Set<UUID> = []
+  /// Maximum relative depth below the dragged root(s) across all descendants
+  /// (including collapsed ones), used to prevent nesting past `maxVisualDepth`.
+  private(set) var draggedSubtreeDepth: Int = 0
   @Published private(set) var activeListID: String?
   @Published private(set) var activeEventPayload: String?
+  private(set) var activeEventDurationMinutes: Int?
+  @Published private(set) var activeHabitID: UUID?
+  @Published private(set) var activeReferencePayload: String?
   @Published private(set) var proposal: DropProposal = .none
   /// The presentation that owns `proposal`. Nil for unscoped legacy callers.
   private(set) var proposalScope: DropPresentationID?
@@ -213,15 +243,24 @@ final class DragSessionCoordinator: ObservableObject {
 
   var isDragging: Bool {
     !activeTaskIDs.isEmpty || activeListID != nil || activeEventPayload != nil
+      || activeHabitID != nil || activeReferencePayload != nil
+  }
+
+  /// Reference-copy drags (e.g. linking a Note or Journal record) keep their
+  /// source row intact and never suppress or collapse its layout space.
+  var suppressesSource: Bool {
+    activeReferencePayload == nil && isDragging
   }
 
   /// Returns the task IDs whose source representation should be suppressed in
   /// `scope`. When `sourceScope` is set, unrelated split panes keep rendering
   /// their mounted rows/cards normally.
   func suppressedSourceTaskIDs(in scope: DropPresentationID?) -> Set<UUID> {
-    guard !activeTaskIDSet.isEmpty else { return [] }
-    guard let sourceScope else { return activeTaskIDSet }
-    return scope == sourceScope ? activeTaskIDSet : []
+    guard suppressesSource, !activeTaskIDSet.isEmpty else { return [] }
+    let combined = carriedDescendantIDs.isEmpty
+      ? activeTaskIDSet : activeTaskIDSet.union(carriedDescendantIDs)
+    guard let sourceScope else { return combined }
+    return scope == sourceScope ? combined : []
   }
 
   func isSourceSuppressed(_ id: UUID, in scope: DropPresentationID?) -> Bool {
@@ -229,14 +268,20 @@ final class DragSessionCoordinator: ObservableObject {
   }
 
   func beginTaskDrag(ids: [UUID], itemHeight: CGFloat? = nil, itemWidth: CGFloat? = nil,
-    sourceKind: TaskDragSourceKind = .other, sourceScope: DropPresentationID? = nil) {
+    sourceKind: TaskDragSourceKind = .other, sourceScope: DropPresentationID? = nil,
+    carriedDescendantIDs: Set<UUID> = [], draggedSubtreeDepth: Int = 0) {
     #if os(macOS)
       WindowPointerRouter.dragBegan()
     #endif
     session &+= 1
     activeTaskIDs = ids
+    self.carriedDescendantIDs = carriedDescendantIDs.subtracting(activeTaskIDSet)
+    self.draggedSubtreeDepth = max(0, draggedSubtreeDepth)
     activeListID = nil
     activeEventPayload = nil
+    activeEventDurationMinutes = nil
+    activeHabitID = nil
+    activeReferencePayload = nil
     proposal = .none
     proposalScope = nil
     self.sourceScope = sourceScope
@@ -351,20 +396,28 @@ final class DragSessionCoordinator: ObservableObject {
     proposalScope == scope ? proposal : .none
   }
 
-  func beginListDrag(id: String) {
+  func beginListDrag(id: String, sourceScope: DropPresentationID? = nil) {
     #if os(macOS)
       WindowPointerRouter.dragBegan()
     #endif
     session &+= 1
     activeTaskIDs = []
+    carriedDescendantIDs = []
+    draggedSubtreeDepth = 0
     activeListID = id
     activeEventPayload = nil
+    activeEventDurationMinutes = nil
+    activeHabitID = nil
+    activeReferencePayload = nil
     proposal = .none
     proposalScope = nil
+    self.sourceScope = sourceScope
+    sourceIdentity = nil
+    phase = .lifting
     stateRevision &+= 1
   }
 
-  func beginEventDrag(payload: String) {
+  func beginEventDrag(payload: String, durationMinutes: Int? = nil, sourceScope: DropPresentationID? = nil) {
     #if os(macOS)
       WindowPointerRouter.dragBegan()
     #endif
@@ -372,8 +425,52 @@ final class DragSessionCoordinator: ObservableObject {
     activeTaskIDs = []
     activeListID = nil
     activeEventPayload = payload
+    activeEventDurationMinutes = durationMinutes
+    activeHabitID = nil
+    activeReferencePayload = nil
     proposal = .none
     proposalScope = nil
+    self.sourceScope = sourceScope
+    sourceIdentity = nil
+    phase = .lifting
+    stateRevision &+= 1
+  }
+
+  func beginHabitDrag(id: UUID, durationMinutes: Int? = nil, sourceScope: DropPresentationID? = nil) {
+    #if os(macOS)
+      WindowPointerRouter.dragBegan()
+    #endif
+    session &+= 1
+    activeTaskIDs = []
+    activeListID = nil
+    activeEventPayload = nil
+    activeEventDurationMinutes = durationMinutes
+    activeHabitID = id
+    activeReferencePayload = nil
+    proposal = .none
+    proposalScope = nil
+    self.sourceScope = sourceScope
+    sourceIdentity = nil
+    phase = .lifting
+    stateRevision &+= 1
+  }
+
+  func beginReferenceDrag(payload: String, sourceScope: DropPresentationID? = nil) {
+    #if os(macOS)
+      WindowPointerRouter.dragBegan()
+    #endif
+    session &+= 1
+    activeTaskIDs = []
+    activeListID = nil
+    activeEventPayload = nil
+    activeEventDurationMinutes = nil
+    activeHabitID = nil
+    activeReferencePayload = payload
+    proposal = .none
+    proposalScope = nil
+    self.sourceScope = sourceScope
+    sourceIdentity = nil
+    phase = .lifting
     stateRevision &+= 1
   }
 
@@ -423,8 +520,13 @@ final class DragSessionCoordinator: ObservableObject {
     guard isDragging || proposal != .none || proposalScope != nil || phase != .idle
       || draggedItemHeight != nil else { return }
     if !activeTaskIDs.isEmpty { activeTaskIDs = [] }
+    carriedDescendantIDs = []
+    draggedSubtreeDepth = 0
     if activeListID != nil { activeListID = nil }
     if activeEventPayload != nil { activeEventPayload = nil }
+    activeEventDurationMinutes = nil
+    if activeHabitID != nil { activeHabitID = nil }
+    if activeReferencePayload != nil { activeReferencePayload = nil }
     if proposal != .none { proposal = .none }
     proposalScope = nil
     sourceScope = nil
@@ -469,6 +571,9 @@ struct DropInsertionGapView: View {
         if isNestedChild {
           RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
             .stroke(tint.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+        } else {
+          RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
+            .stroke(tint.opacity(0.28), lineWidth: 0.75)
         }
       }
       .frame(height: height)
@@ -584,11 +689,13 @@ struct SpatialStringDropDelegate: DropDelegate {
 
       convenience init(view: NSView, direct: Bool = false, isEnabled: @escaping () -> Bool,
         payload: @escaping () -> String, preview: @escaping () -> AnyView,
+        nativePreview: (@MainActor () -> NSImage?)? = nil,
         sourceView: (() -> NSView?)? = nil,
         sourceContentRect: (() -> CGRect?)? = nil,
         onBegin: @escaping () -> Void, onEnd: @escaping (Bool) -> Void) {
         self.init(view: view, direct: direct, isEnabled: isEnabled, payload: payload,
           nativePreview: { [weak view] in
+            if let snapshot = nativePreview?() { return snapshot }
             let scale = view?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
             var image = NSImage(size: NSSize(width: 220, height: 36))
             let appearance = view?.effectiveAppearance ?? NSApp.effectiveAppearance
@@ -759,7 +866,41 @@ struct SpatialStringDropDelegate: DropDelegate {
       return best?.entry
     }
 
-    private func startDrag(
+    struct DragPipelineSnapshot: Sendable {
+      let stage: String
+      let sourceBounds: CGRect
+      let sourceContentRect: CGRect
+      let backingScale: CGFloat
+      let layerTransformIsIdentity: Bool
+      let imageSize: CGSize
+      let pixelSize: CGSize
+      let draggingFrame: CGRect
+      let componentFrames: [CGRect]
+      let componentImageSizes: [CGSize]
+    }
+
+    /// Optional hook for automated tests and live diagnostics to inspect
+    /// Stage 1–4 drag preview geometry without modifying production flow.
+    var diagnosticHandler: ((DragPipelineSnapshot) -> Void)?
+
+    private var diagnosticsEnabled: Bool {
+      diagnosticHandler != nil || ProcessInfo.processInfo.environment["HARU_DRAG_DIAG"] == "1"
+    }
+
+    private func emitDiagnostic(_ snapshot: DragPipelineSnapshot) {
+      diagnosticHandler?(snapshot)
+      if ProcessInfo.processInfo.environment["HARU_DRAG_DIAG"] == "1" {
+        print(
+          "[HaruDragDiag] stage=\(snapshot.stage) sourceBounds=\(snapshot.sourceBounds) "
+            + "contentRect=\(snapshot.sourceContentRect) scale=\(snapshot.backingScale) "
+            + "identityTransform=\(snapshot.layerTransformIsIdentity) imageSize=\(snapshot.imageSize) "
+            + "pixelSize=\(snapshot.pixelSize) draggingFrame=\(snapshot.draggingFrame) "
+            + "componentFrames=\(snapshot.componentFrames) componentImageSizes=\(snapshot.componentImageSizes)"
+        )
+      }
+    }
+
+    func startDrag(
       text: String,
       preview: NSImage,
       anchorView: NSView,
@@ -780,12 +921,81 @@ struct SpatialStringDropDelegate: DropDelegate {
         snapshotSize: imageSize,
         downEvent: downEvent
       )
+      // Always initiate native drags from a stable, non-recycled host view
+      // (`window.contentView`) rather than a virtualized or hidden task cell.
+      let hostView = sourceView.window?.contentView ?? anchorView.window?.contentView ?? anchorView
+      let sourceRect = sourceContentRect ?? sourceView.bounds
+      let contentRectInHost = hostView.convert(sourceRect, from: sourceView)
+      let downPointInHost = hostView.convert(downEvent.locationInWindow, from: nil)
+      let sourceBoundsSnapshot = sourceView.bounds
+      let layerIdentity = sourceView.layer.map { CATransform3DIsIdentity($0.transform) } ?? true
 
       let pasteboardItem = NSPasteboardItem()
       pasteboardItem.setString(text, forType: .string)
 
       let draggingItem = NSDraggingItem(pasteboardWriter: pasteboardItem)
-      let cursorInView = anchorView.convert(currentEvent.locationInWindow, from: nil)
+
+      // Compute the initial draggingFrame in `hostView` coordinates aligned
+      // with `downEvent` (which AppKit uses to compute the drag offset).
+      let sourceSize = geometry.sourceSize
+      let grab = geometry.pointerOffset
+      let horizontalPad = (imageSize.width - sourceSize.width) / 2
+      let verticalPad = (imageSize.height - sourceSize.height) / 2
+      let frame: NSRect
+      if sourceSize.width > 1, sourceSize.height > 1,
+        abs(horizontalPad - verticalPad) <= 0.75, horizontalPad >= 0, horizontalPad <= 40 {
+        // Snapshot previews are the real source plus a symmetric shadow gutter.
+        // Expanding the exact converted content rect places the preview 1:1
+        // over the source view regardless of flippedness.
+        frame = NSRect(
+          x: contentRectInHost.minX - horizontalPad,
+          y: contentRectInHost.minY - verticalPad,
+          width: imageSize.width,
+          height: imageSize.height
+        )
+      } else {
+        let anchorX: CGFloat
+        let anchorY: CGFloat
+        if sourceSize.width > 1, sourceSize.height > 1 {
+          anchorX = min(max(imageSize.width * (grab.x / sourceSize.width), 0), imageSize.width)
+          let normalizedY = grab.y / sourceSize.height
+          let hostY = hostView.isFlipped ? normalizedY : (1 - normalizedY)
+          anchorY = min(max(imageSize.height * hostY, 0), imageSize.height)
+        } else {
+          anchorX = min(34, imageSize.width * 0.35)
+          anchorY = imageSize.height * 0.5
+        }
+        frame = NSRect(
+          x: downPointInHost.x - anchorX,
+          y: downPointInHost.y - anchorY,
+          width: imageSize.width,
+          height: imageSize.height
+        )
+      }
+      draggingItem.setDraggingFrame(frame, contents: nsImage)
+
+      let pixelSize: CGSize
+      if let rep = nsImage.representations.first {
+        pixelSize = CGSize(width: rep.pixelsWide, height: rep.pixelsHigh)
+      } else {
+        pixelSize = .zero
+      }
+      if diagnosticsEnabled {
+        NativeDragPreview.writeDiagnosticPNG(nsImage, label: "stage2-preview")
+        let comps = draggingItem.imageComponents ?? []
+        emitDiagnostic(DragPipelineSnapshot(
+          stage: "stage3-item",
+          sourceBounds: sourceBoundsSnapshot,
+          sourceContentRect: sourceRect,
+          backingScale: geometry.backingScale,
+          layerTransformIsIdentity: layerIdentity,
+          imageSize: imageSize,
+          pixelSize: pixelSize,
+          draggingFrame: draggingItem.draggingFrame,
+          componentFrames: comps.map(\.frame),
+          componentImageSizes: comps.compactMap { ($0.contents as? NSImage)?.size }
+        ))
+      }
 
       sessionActive = true
       onBegin()
@@ -794,45 +1004,62 @@ struct SpatialStringDropDelegate: DropDelegate {
       coordinator.applyPreviewGeometry(geometry)
       coordinator.localPayload = text
       coordinator.beginDragging()
-      // Preserve the part of the object under the pointer instead of
-      // recentering it. This keeps the lift from reading as a new object.
-      let sourceSize = geometry.sourceSize
-      let grab = geometry.pointerOffset
-      let horizontalPad = (imageSize.width - sourceSize.width) / 2
-      let verticalPad = (imageSize.height - sourceSize.height) / 2
-      let anchorX: CGFloat
-      let anchorY: CGFloat
-      if sourceSize.width > 1, sourceSize.height > 1,
-        abs(horizontalPad - verticalPad) <= 0.75, horizontalPad >= 0, horizontalPad <= 40 {
-        // Snapshot previews are the real source plus a symmetric shadow
-        // gutter. Keep the grabbed point exactly under the pointer.
-        anchorX = min(max(grab.x + horizontalPad, 0), imageSize.width)
-        anchorY = min(max(grab.y + verticalPad, 0), imageSize.height)
-      } else if sourceSize.width > 1, sourceSize.height > 1 {
-        anchorX = min(max(imageSize.width * (grab.x / sourceSize.width), 0), imageSize.width)
-        anchorY = min(max(imageSize.height * (grab.y / sourceSize.height), 0), imageSize.height)
-      } else {
-        anchorX = min(34, imageSize.width * 0.35)
-        anchorY = imageSize.height * 0.5
-      }
-      let frame = NSRect(
-        x: cursorInView.x - anchorX,
-        y: cursorInView.y - anchorY,
-        width: imageSize.width,
-        height: imageSize.height
-      )
-      draggingItem.setDraggingFrame(frame, contents: nsImage)
 
-      let session = anchorView.beginDraggingSession(
+      let session = hostView.beginDraggingSession(
         with: [draggingItem],
         event: downEvent,
         source: self
       )
+      session.draggingFormation = .none
       activeSessions[ObjectIdentifier(session)] = ActiveNativeSession(
         token: sessionToken,
         onEnd: onEnd
       )
       session.animatesToStartingPositionsOnCancelOrFail = true
+
+      if diagnosticsEnabled {
+        session.enumerateDraggingItems(
+          options: [], for: nil, classes: [NSPasteboardItem.self], searchOptions: [:]
+        ) { item, _, _ in
+          let comps = item.imageComponents ?? []
+          self.emitDiagnostic(DragPipelineSnapshot(
+            stage: "stage4-session-begin",
+            sourceBounds: sourceBoundsSnapshot,
+            sourceContentRect: sourceRect,
+            backingScale: geometry.backingScale,
+            layerTransformIsIdentity: layerIdentity,
+            imageSize: imageSize,
+            pixelSize: pixelSize,
+            draggingFrame: item.draggingFrame,
+            componentFrames: comps.map(\.frame),
+            componentImageSizes: comps.compactMap { ($0.contents as? NSImage)?.size }
+          ))
+        }
+      }
+    }
+
+    nonisolated func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+      Task { @MainActor in
+        guard self.diagnosticsEnabled else { return }
+        session.enumerateDraggingItems(
+          options: [], for: nil, classes: [NSPasteboardItem.self], searchOptions: [:]
+        ) { item, _, _ in
+          let comps = item.imageComponents ?? []
+          let geom = DragSessionCoordinator.shared.previewGeometry
+          self.emitDiagnostic(DragPipelineSnapshot(
+            stage: "stage4-session-willBegin",
+            sourceBounds: geom?.sourceContentRect ?? .zero,
+            sourceContentRect: geom?.sourceContentRect ?? .zero,
+            backingScale: geom?.backingScale ?? 1,
+            layerTransformIsIdentity: true,
+            imageSize: geom?.snapshotSize ?? .zero,
+            pixelSize: .zero,
+            draggingFrame: item.draggingFrame,
+            componentFrames: comps.map(\.frame),
+            componentImageSizes: comps.compactMap { ($0.contents as? NSImage)?.size }
+          ))
+        }
+      }
     }
 
     /// Exposed for regression testing of token-safe session cleanup.
@@ -967,6 +1194,118 @@ struct SpatialStringDropDelegate: DropDelegate {
   }
 #endif
 
+#if os(iOS)
+  import UIKit
+
+  /// Native UIKit drag host for iOS and iPadOS. Uses `UIDragInteraction` so
+  /// `onBegin` and `onEnd(committed)` fire reliably for successful drops,
+  /// cancellations, drops outside Haru, and rejected destinations, while the
+  /// lifting preview renders the live source view at full size.
+  private struct IOSDragSourceHost<Content: View>: UIViewRepresentable {
+    let enabled: Bool
+    let payload: () -> String
+    let onBegin: () -> Void
+    let onEnd: (Bool) -> Void
+    let content: Content
+
+    final class Coordinator: NSObject, UIDragInteractionDelegate {
+      var enabled: Bool
+      var payload: () -> String
+      var onBegin: () -> Void
+      var onEnd: (Bool) -> Void
+      var hostingController: UIHostingController<Content>?
+      var dragInteraction: UIDragInteraction?
+      private var activeTokens: [ObjectIdentifier: UInt64] = [:]
+
+      init(enabled: Bool, payload: @escaping () -> String,
+        onBegin: @escaping () -> Void, onEnd: @escaping (Bool) -> Void) {
+        self.enabled = enabled
+        self.payload = payload
+        self.onBegin = onBegin
+        self.onEnd = onEnd
+      }
+
+      func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
+        guard enabled else { return [] }
+        let text = payload()
+        guard !text.isEmpty else { return [] }
+        let coordinator = DragSessionCoordinator.shared
+        onBegin()
+        let token = coordinator.session
+        activeTokens[ObjectIdentifier(session)] = token
+        coordinator.localPayload = text
+        coordinator.beginDragging()
+        let item = UIDragItem(itemProvider: NSItemProvider(object: text as NSString))
+        item.localObject = text
+        return [item]
+      }
+
+      func dragInteraction(_ interaction: UIDragInteraction,
+        previewForLifting item: UIDragItem, session: UIDragSession) -> UITargetedDragPreview? {
+        guard let view = interaction.view, view.window != nil,
+          view.bounds.width > 1, view.bounds.height > 1 else { return nil }
+        let parameters = UIDragPreviewParameters()
+        parameters.backgroundColor = .clear
+        parameters.visiblePath = UIBezierPath(
+          roundedRect: view.bounds,
+          cornerRadius: DragDropTuning.previewCornerRadius
+        )
+        return UITargetedDragPreview(view: view, parameters: parameters)
+      }
+
+      func dragInteraction(_ interaction: UIDragInteraction,
+        sessionAllowsMoveOperation session: UIDragSession) -> Bool {
+        true
+      }
+
+      func dragInteraction(_ interaction: UIDragInteraction,
+        session: UIDragSession, didEndWith operation: UIDropOperation) {
+        let key = ObjectIdentifier(session)
+        guard let token = activeTokens.removeValue(forKey: key) else { return }
+        let committed = operation != .cancel
+        let coordinator = DragSessionCoordinator.shared
+        guard coordinator.session == token else { return }
+        coordinator.localPayload = nil
+        onEnd(committed)
+      }
+    }
+
+    func makeCoordinator() -> Coordinator {
+      Coordinator(enabled: enabled, payload: payload, onBegin: onBegin, onEnd: onEnd)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+      let host = UIHostingController(rootView: content)
+      host.view.backgroundColor = .clear
+      host.sizingOptions = .intrinsicContentSize
+      context.coordinator.hostingController = host
+      let interaction = UIDragInteraction(delegate: context.coordinator)
+      interaction.isEnabled = enabled
+      host.view.addInteraction(interaction)
+      context.coordinator.dragInteraction = interaction
+      return host.view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+      context.coordinator.enabled = enabled
+      context.coordinator.payload = payload
+      context.coordinator.onBegin = onBegin
+      context.coordinator.onEnd = onEnd
+      context.coordinator.hostingController?.rootView = content
+      context.coordinator.dragInteraction?.isEnabled = enabled
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIView, context: Context) -> CGSize? {
+      guard let host = context.coordinator.hostingController else { return nil }
+      let target = CGSize(
+        width: proposal.width ?? UIView.layoutFittingExpandedSize.width,
+        height: proposal.height ?? UIView.layoutFittingExpandedSize.height
+      )
+      return host.sizeThatFits(in: target)
+    }
+  }
+#endif
+
 extension View {
   // Local AppKit drags already carry their string. External drops still
   // request their item providers synchronously inside performDrop.
@@ -1004,7 +1343,8 @@ extension View {
   /// Cross-platform drag source modifier:
   /// - On macOS, uses AppKit's `NSDraggingSession` so the floating preview anchors directly
   ///   to the cursor regardless of row width, with guaranteed begin/end lifecycle callbacks.
-  /// - On iOS, uses SwiftUI's native `.draggable`.
+  /// - On iOS, uses `UIDragInteraction` so `onBegin` and `onEnd` fire reliably on drop,
+  ///   cancel, or rejection with full-size touch-native lift previews.
   @ViewBuilder
   func haruDraggable<Preview: View>(
     enabled: Bool = true,
@@ -1025,9 +1365,13 @@ extension View {
       )
     #else
       if enabled {
-        self.draggable(payload()) {
-          preview().onAppear { onBegin() }
-        }
+        IOSDragSourceHost(
+          enabled: enabled,
+          payload: payload,
+          onBegin: onBegin,
+          onEnd: onEnd,
+          content: self
+        )
       } else {
         self
       }

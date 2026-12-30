@@ -45,22 +45,22 @@
 
     func propertyChips(showEmpty: Bool, properties: Set<TaskPropertyKey>) -> [PropertyControl] {
       var values: [PropertyControl] = []
-      if properties.contains(.status) {
-        let stage = displayedStage
-        values.append(PropertyControl(title: TaskPropertyKey.status.title, icon: stage.symbol, value: stage.name, tint: stage.tint) { shown in
+      let statePresentation = w.statePresentation(for: row)
+      if let statusText = statePresentation.statusLabel(mode: w.statusLabelMode),
+        let stage = statePresentation.stage {
+        values.append(PropertyControl(title: TaskPropertyKey.status.title, icon: stage.symbol, value: statusText, tint: stage.tint) { shown in
           let stages = w.availableStages(for: row)
-          HaruSelectionList(
-            options: stages.map {
-              HaruSelectionOption(id: $0.id, title: $0.name, systemImage: $0.symbol, color: $0.tint)
-            },
-            selectedIDs: [stage.id],
-            onSelect: { id in
+          TaskStatusPickerPopover(
+            stages: stages,
+            currentStageID: stage.id,
+            onSelect: { choice in
               shown.wrappedValue = false
-              if id != stage.id, let choice = stages.first(where: { $0.id == id }) {
+              if choice.id != stage.id {
                 w.change([row], "stage", .stage(choice))
               }
-            }, onDismiss: { shown.wrappedValue = false }
-          ).frame(width: 220)
+            },
+            onDismiss: { shown.wrappedValue = false }
+          )
         }
         .rank(.status))
       }
@@ -112,7 +112,7 @@
         .rank(.milestone))
       }
       if properties.contains(.estimate), showEmpty || row.duration != nil {
-        values.append(PropertyControl(title: TaskPropertyKey.estimate.title, icon: "clock", value: row.duration.map { "\($0)m" }) { shown in
+        values.append(PropertyControl(title: TaskPropertyKey.estimate.title, icon: "clock", value: row.duration.map { formatTaskDuration($0) }) { shown in
           ComposerDurationPopover(selected: row.duration) { minutes in
             shown.wrappedValue = false
             w.binding(row, \.duration).wrappedValue = minutes

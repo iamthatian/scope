@@ -29,11 +29,18 @@ struct BoardChip {
   }
 
   var lifecycleGlyph: TaskLifecycleGlyph {
-    TaskLifecycleGlyph.resolve(
+    w.lifecycleGlyph(for: row)
+  }
+
+  var statePresentation: TaskStatePresentation {
+    let stages = w.effectiveWorkflowStages(for: row)
+    return TaskStatePresentation.resolve(
+      taskName: row.name,
       completed: row.completed != nil,
       canceled: row.canceled != nil,
-      stage: stage,
-      defaultActiveStage: w.defaultActiveStage(for: row))
+      workflowStages: stages,
+      resolvedStage: stages != nil ? stage : nil
+    )
   }
 
   var showsPriority: Bool {
@@ -85,7 +92,16 @@ struct BoardChip {
     let children = properties.contains(.subtasks) ? w.plan.children?[row.id.uuidString] : nil
     guard blocked || children != nil else { return nil }
     let result = NSMutableAttributedString()
-    if blocked { result.append(line(String(localized: "Blocked"), "lock.fill", color: boardColor(HaruColors.statusWaiting))) }
+    if blocked {
+      let color = boardColor(HaruColors.statusBlocked)
+      let attachment = NSTextAttachment()
+      let barrier = TaskGlyphImages.blocked(size: 11, tint: color)
+      attachment.image = barrier
+      attachment.bounds = CGRect(x: 0, y: -1.5, width: barrier.size.width, height: barrier.size.height)
+      result.append(NSAttributedString(attachment: attachment))
+      result.append(NSAttributedString(string: " " + String(localized: "Blocked"),
+        attributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium), .foregroundColor: color]))
+    }
     if let n = children {
       if blocked { result.append(line("   ")) }
       result.append(line("\(n[0])/\(n[1])", "checklist"))
@@ -106,7 +122,7 @@ struct BoardChip {
       if let presentation = w.taskDatePresentation(for: row) {
         let overdue = presentation.field == .due && row.completed == nil && row.canceled == nil
           && presentation.date < Calendar.current.startOfDay(for: .now)
-        let label = presentation.date.formatted(.dateTime.month().day()) + (presentation.hasAdditional ? " +" : "")
+        let label = formatTaskShortDate(presentation.date) + (presentation.hasAdditional ? " +" : "")
         add(.date, .date, presentation.hasAdditional ? "calendar.badge.clock" : "calendar", label,
           overdue ? boardColor(HaruColors.statusOverdue) : .secondaryLabelColor)
       } else if showEmpty {
@@ -114,12 +130,12 @@ struct BoardChip {
       }
     } else {
       if properties.contains(.planned), showEmpty || row.planned != nil {
-        add(.planned, .planned, "calendar", row.planned?.formatted(.dateTime.month().day()))
+        add(.planned, .planned, "calendar", row.planned.map { formatTaskShortDate($0) })
       }
       if properties.contains(.due), showEmpty || row.date != nil {
         let overdue = row.completed == nil && row.canceled == nil
           && row.date.map { $0 < Calendar.current.startOfDay(for: .now) } == true
-        add(.due, .due, "flag.checkered", row.date?.formatted(.dateTime.month().day()),
+        add(.due, .due, "flag.checkered", row.date.map { formatTaskShortDate($0) },
           overdue ? boardColor(HaruColors.statusOverdue) : .secondaryLabelColor)
       }
     }
@@ -129,7 +145,7 @@ struct BoardChip {
       let list = w.propertyRecord(row.collectionID).flatMap {
         $0.trashed == true || $0.removed == true || $0.archived == true ? nil : $0
       }
-      add(.project, .project, list?.listIconName ?? "tray", row.collectionID.map { w.catalog.label($0) })
+      add(.project, .project, list?.listIconName ?? "tray", row.collectionID.map { w.catalog.shortLabel($0) })
     }
     if properties.contains(.labels), showEmpty || row.tagIDs?.isEmpty == false {
       let ids = row.tagIDs ?? []
@@ -146,10 +162,10 @@ struct BoardChip {
       add(.milestone, .milestone, "diamond", milestones.first { $0.id == row.milestoneID }?.name)
     }
     if properties.contains(.estimate), showEmpty || row.duration != nil {
-      add(.estimate, .estimate, "clock", row.duration.map { "\($0)m" })
+      add(.estimate, .estimate, "clock", row.duration.map { formatTaskDuration($0) })
     }
     if properties.contains(.effort), showEmpty || row.effort != nil {
-      add(.effort, .effort, "chart.bar", row.effort.map { "\($0)pt" })
+      add(.effort, .effort, "chart.bar", row.effort.map { "\($0) pt" })
     }
     return result
   }

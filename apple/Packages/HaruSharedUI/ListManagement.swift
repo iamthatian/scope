@@ -78,55 +78,188 @@
 
   enum ListAppearancePalette {
     static let defaultIcon = "list.bullet"
+
+    /// Explicit outline-to-filled symbol mapping for preserving legacy stored collection icon names.
+    private static let filledSymbolMap: [String: String] = [
+      "folder": "folder.fill",
+      "house": "house.fill",
+      "cart": "cart.fill",
+      "heart": "heart.fill",
+      "book.closed": "book.closed.fill",
+      "briefcase": "briefcase.fill",
+      "hammer": "hammer.fill",
+      "wrench.and.screwdriver": "wrench.and.screwdriver.fill",
+      "star": "star.fill",
+      "flag": "flag.fill",
+      "tray": "tray.fill",
+      "creditcard": "creditcard.fill",
+      "leaf": "leaf.fill",
+      "graduationcap": "graduationcap.fill",
+    ]
+
     static let icons: [(symbol: String, name: String)] = [
       ("list.bullet", String(localized: "List")),
       ("checklist", String(localized: "Checklist")),
-      ("folder", String(localized: "Folder")),
-      ("house", String(localized: "Home")),
-      ("cart", String(localized: "Shopping")),
-      ("heart", String(localized: "Heart")),
-      ("book.closed", String(localized: "Book")),
-      ("briefcase", String(localized: "Briefcase")),
-      ("hammer", String(localized: "Hammer")),
-      ("wrench.and.screwdriver", String(localized: "Tools")),
+      ("folder.fill", String(localized: "Folder")),
+      ("house.fill", String(localized: "Home")),
+      ("cart.fill", String(localized: "Shopping")),
+      ("heart.fill", String(localized: "Heart")),
+      ("book.closed.fill", String(localized: "Book")),
+      ("briefcase.fill", String(localized: "Briefcase")),
+      ("hammer.fill", String(localized: "Hammer")),
+      ("wrench.and.screwdriver.fill", String(localized: "Tools")),
       ("laptopcomputer", String(localized: "Laptop")),
       ("sparkles", String(localized: "Sparkles")),
-      ("star", String(localized: "Star")),
-      ("flag", String(localized: "Flag")),
+      ("star.fill", String(localized: "Star")),
+      ("flag.fill", String(localized: "Flag")),
       ("calendar", String(localized: "Calendar")),
-      ("tray", String(localized: "Inbox")),
-      ("creditcard", String(localized: "Credit card")),
-      ("leaf", String(localized: "Leaf")),
+      ("tray.fill", String(localized: "Inbox")),
+      ("creditcard.fill", String(localized: "Credit card")),
+      ("leaf.fill", String(localized: "Leaf")),
       ("figure.run", String(localized: "Running")),
       ("music.note", String(localized: "Music")),
       ("airplane", String(localized: "Travel")),
-      ("graduationcap", String(localized: "Education")),
-    ]
-    static let colors: [(id: String, name: String, color: Color)] = [
-      ("default", "Default", .secondary),
-      ("mint", "Mint", HaruColors.namedColor("mint") ?? HaruColors.statusNeutral),
-      ("blue", "Blue", HaruColors.namedColor("blue") ?? HaruColors.statusNeutral),
-      ("purple", "Purple", HaruColors.namedColor("purple") ?? HaruColors.statusNeutral),
-      ("orange", "Orange", HaruColors.namedColor("orange") ?? HaruColors.statusNeutral),
-      ("red", "Red", HaruColors.namedColor("red") ?? HaruColors.statusNeutral),
-      ("yellow", "Yellow", HaruColors.namedColor("yellow") ?? HaruColors.statusNeutral),
-      ("pink", "Pink", HaruColors.namedColor("pink") ?? HaruColors.statusNeutral),
-      ("gray", "Gray", .gray),
+      ("graduationcap.fill", String(localized: "Education")),
     ]
 
+    static let colors: [(id: String, name: String, color: Color)] =
+      [("default", String(localized: "Default"), .secondary)]
+      + HaruPaletteColor.allCases.map { ($0.rawValue, $0.localizedName, $0.color) }
+
+    static func resolvedSymbol(for stored: String?) -> String {
+      guard let stored, !stored.isEmpty else { return defaultIcon }
+      return filledSymbolMap[stored] ?? stored
+    }
+
     static func color(for key: String?) -> Color {
-      guard let key, !key.isEmpty else { return .secondary }
-      return colors.first(where: { $0.id == key })?.color ?? .secondary
+      guard let key, !key.isEmpty, key != "default" else { return .secondary }
+      return HaruPaletteColor(rawValue: key.lowercased())?.color ?? .secondary
+    }
+
+    static func colorName(for key: String?) -> String {
+      guard let key, !key.isEmpty, key != "default" else { return String(localized: "Default") }
+      return HaruPaletteColor(rawValue: key.lowercased())?.localizedName ?? String(localized: "Default")
     }
   }
 
   extension CollectionRecord {
     var listIconName: String {
-      if let icon, !icon.isEmpty { return icon }
-      return ListAppearancePalette.defaultIcon
+      ListAppearancePalette.resolvedSymbol(for: icon)
     }
     var listTintColor: Color {
       ListAppearancePalette.color(for: color)
+    }
+  }
+
+  /// Shared 3-row × 8-column color palette grid with Default reset, reused across New list and Edit appearance sheets.
+  struct ListColorPickerGrid: View {
+    @Binding var selectedColor: String?
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 8)
+
+    private var isDefault: Bool {
+      selectedColor == nil || selectedColor == "default"
+    }
+
+    var body: some View {
+      VStack(alignment: .leading, spacing: 8) {
+        HStack(spacing: 6) {
+          Text("Color")
+            .font(HaruTypography.sectionCaption)
+            .foregroundStyle(HaruColors.textSecondary)
+          Text(ListAppearancePalette.colorName(for: selectedColor))
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.primary)
+          Spacer()
+          Button {
+            selectedColor = nil
+          } label: {
+            HStack(spacing: 4) {
+              Circle()
+                .fill(Color.secondary)
+                .frame(width: 8, height: 8)
+              Text("Default color")
+                .font(.caption)
+            }
+            .foregroundStyle(isDefault ? .primary : .secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+              isDefault ? HaruColors.surfaceSelected : HaruColors.primaryTone(opacity: 0.04),
+              in: Capsule()
+            )
+          }
+          .buttonStyle(.plain)
+          .haruTooltip(String(localized: "Use default color"))
+          .accessibilityLabel(String(localized: "Default color"))
+          .accessibilityAddTraits(isDefault ? .isSelected : [])
+        }
+
+        LazyVGrid(columns: columns, spacing: 8) {
+          ForEach(HaruPaletteColor.allCases) { swatch in
+            let selected = selectedColor?.lowercased() == swatch.rawValue
+            Button {
+              selectedColor = swatch.rawValue
+            } label: {
+              ZStack {
+                Circle()
+                  .fill(swatch.color)
+                  .frame(width: 22, height: 22)
+                if selected {
+                  Circle()
+                    .strokeBorder(HaruColors.primaryTone(opacity: 0.85), lineWidth: 2)
+                    .frame(width: 28, height: 28)
+                }
+              }
+              .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .haruTooltip(swatch.localizedName)
+            .accessibilityLabel(swatch.localizedName)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+          }
+        }
+      }
+    }
+  }
+
+  /// Shared filled collection icon grid reused across New list and Edit appearance sheets.
+  struct ListIconPickerGrid: View {
+    @Binding var selectedIcon: String?
+    let selectedColor: String?
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 8)
+
+    var body: some View {
+      VStack(alignment: .leading, spacing: 8) {
+        Text("Icon")
+          .font(HaruTypography.sectionCaption)
+          .foregroundStyle(HaruColors.textSecondary)
+        LazyVGrid(columns: columns, spacing: 6) {
+          ForEach(ListAppearancePalette.icons, id: \.symbol) { iconOption in
+            let symbol = iconOption.symbol
+            let active = ListAppearancePalette.resolvedSymbol(for: selectedIcon) == symbol
+            Button {
+              selectedIcon = symbol == ListAppearancePalette.defaultIcon ? nil : symbol
+            } label: {
+              Image(systemName: symbol)
+                .font(.system(size: 13.5))
+                .foregroundStyle(
+                  active ? ListAppearancePalette.color(for: selectedColor) : .secondary
+                )
+                .frame(width: 30, height: 30)
+                .background(
+                  active ? HaruColors.surfaceSelected : HaruColors.primaryTone(opacity: 0.04),
+                  in: RoundedRectangle(cornerRadius: 6)
+                )
+            }
+            .buttonStyle(.plain)
+            .haruTooltip(iconOption.name)
+            .accessibilityLabel(iconOption.name)
+            .accessibilityAddTraits(active ? .isSelected : [])
+          }
+        }
+      }
     }
   }
 
@@ -232,54 +365,27 @@
           }
         }
 
-        VStack(alignment: .leading, spacing: 8) {
-          Text("Icon & color")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-          HStack(spacing: 8) {
-            ForEach(ListAppearancePalette.colors, id: \.id) { swatch in
-              let selected = (color ?? "default") == swatch.id
-              Button {
-                color = swatch.id == "default" ? nil : swatch.id
-              } label: {
-                Circle()
-                  .fill(swatch.color)
-                  .frame(width: 18, height: 18)
-                  .overlay(
-                    Circle()
-                      .strokeBorder(HaruColors.primaryTone(opacity: selected ? 0.85 : 0), lineWidth: 2)
-                      .padding(-3)
-                  )
-              }
-              .buttonStyle(.plain)
-              .haruTooltip(swatch.name)
-              .accessibilityLabel(swatch.name)
-            }
-          }
-          LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 8), spacing: 6) {
-            ForEach(ListAppearancePalette.icons, id: \.symbol) { iconOption in
-              let symbol = iconOption.symbol
-              let active = (icon ?? ListAppearancePalette.defaultIcon) == symbol
-              Button {
-                icon = symbol == ListAppearancePalette.defaultIcon ? nil : symbol
-              } label: {
-                Image(systemName: symbol)
-                  .font(.system(size: 13))
-                  .foregroundStyle(
-                    active ? ListAppearancePalette.color(for: color) : .secondary
-                  )
-                  .frame(width: 28, height: 28)
-                  .background(
-                    active ? Kind.tasks.tint.opacity(0.14) : HaruColors.primaryTone(opacity: 0.04),
-                    in: RoundedRectangle(cornerRadius: 6)
-                  )
-              }
-              .buttonStyle(.plain)
-              .haruTooltip(iconOption.name)
-              .accessibilityLabel(iconOption.name)
-            }
-          }
+        ListColorPickerGrid(selectedColor: $color)
+
+        ListIconPickerGrid(selectedIcon: $icon, selectedColor: color)
+
+        HStack(spacing: 8) {
+          Image(systemName: ListAppearancePalette.resolvedSymbol(for: icon))
+            .font(.system(size: 13.5))
+            .foregroundStyle(ListAppearancePalette.color(for: color))
+            .frame(width: 18)
+          Text(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "New list") : name)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .secondary : .primary)
+            .lineLimit(1)
+          Spacer()
+          Text("Preview")
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(HaruColors.primaryTone(opacity: 0.04), in: RoundedRectangle(cornerRadius: 8))
 
         HStack {
           Spacer()
@@ -429,7 +535,7 @@
     var body: some View {
       VStack(alignment: .leading, spacing: 16) {
         HStack(spacing: 10) {
-          Image(systemName: icon ?? ListAppearancePalette.defaultIcon)
+          Image(systemName: ListAppearancePalette.resolvedSymbol(for: icon))
             .font(.title3)
             .foregroundStyle(ListAppearancePalette.color(for: color))
           Text(list.name)
@@ -437,60 +543,9 @@
             .lineLimit(1)
         }
 
-        VStack(alignment: .leading, spacing: 8) {
-          Text("Color")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-          HStack(spacing: 10) {
-            ForEach(ListAppearancePalette.colors, id: \.id) { swatch in
-              let selected = (color ?? "default") == swatch.id
-              Button {
-                color = swatch.id == "default" ? nil : swatch.id
-              } label: {
-                Circle()
-                  .fill(swatch.color)
-                  .frame(width: 20, height: 20)
-                  .overlay(
-                    Circle()
-                      .strokeBorder(HaruColors.primaryTone(opacity: selected ? 0.85 : 0), lineWidth: 2)
-                      .padding(-3)
-                  )
-              }
-              .buttonStyle(.plain)
-              .haruTooltip(swatch.name)
-              .accessibilityLabel(swatch.name)
-            }
-          }
-        }
+        ListColorPickerGrid(selectedColor: $color)
 
-        VStack(alignment: .leading, spacing: 8) {
-          Text("Icon")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-          LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 8), spacing: 6) {
-            ForEach(ListAppearancePalette.icons, id: \.symbol) { iconOption in
-              let symbol = iconOption.symbol
-              let active = (icon ?? ListAppearancePalette.defaultIcon) == symbol
-              Button {
-                icon = symbol == ListAppearancePalette.defaultIcon ? nil : symbol
-              } label: {
-                Image(systemName: symbol)
-                  .font(.system(size: 14))
-                  .foregroundStyle(
-                    active ? ListAppearancePalette.color(for: color) : .secondary
-                  )
-                  .frame(width: 30, height: 30)
-                  .background(
-                    active ? Kind.tasks.tint.opacity(0.14) : HaruColors.primaryTone(opacity: 0.04),
-                    in: RoundedRectangle(cornerRadius: 6)
-                  )
-              }
-              .buttonStyle(.plain)
-              .haruTooltip(iconOption.name)
-              .accessibilityLabel(iconOption.name)
-            }
-          }
-        }
+        ListIconPickerGrid(selectedIcon: $icon, selectedColor: color)
 
         HStack {
           Spacer()
@@ -607,6 +662,7 @@
     @ListSheetState private var plan: ProjectPlan
     @ListSheetState private var sequential: Bool
     @ListSheetState private var showingWorkflowEditor = false
+    @ListSheetState private var pendingWorkflowToggle: Bool?
     @ListSheetState private var identifiersEnabled: Bool
     @ListSheetState private var prefix: String
     @ListSheetState private var showIdentifiers: Bool
@@ -619,7 +675,12 @@
     init(w: TaskList, list: CollectionRecord) {
       self.w = w
       self.list = list
-      _plan = SwiftUI.State(initialValue: list.planning ?? ProjectPlan())
+      var initialPlan = list.planning ?? ProjectPlan()
+      if list.planning == nil {
+        initialPlan.workflowEnabled = false
+        initialPlan.workflowScheme = nil
+      }
+      _plan = SwiftUI.State(initialValue: initialPlan)
       _sequential = SwiftUI.State(initialValue: list.sequential == true)
       let words = list.name.uppercased().split { !$0.isASCII || !$0.isLetter }
       let suggestion = words.count > 1 ? String(words.compactMap(\.first).prefix(5))
@@ -751,8 +812,8 @@
               }
               .font(.callout)
             }
-            // Workflow
-            settingsSection("Workflow", subtitle: "Manage task statuses and stages for this list.") {
+            // Workflow scheme
+            settingsSection("Workflow scheme", subtitle: "Controls the lifecycle of tasks in this list.") {
               VStack(alignment: .leading, spacing: 8) {
                 if let parent = parentList {
                   Toggle("Inherit from \(parent.name)", isOn: $inheritWorkflow)
@@ -761,20 +822,52 @@
                 }
                 if let parent = parentList, inheritWorkflow {
                   let source = inheritedSource(for: .workflow) ?? parent
-                  let stages = source.planning?.stages ?? Stage.standard
-                  Text("\(stages.filter { !$0.hidden }.count) visible stages from \(source.name)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                } else {
-                  HStack {
-                    Text("\(plan.stages.filter { !$0.hidden }.count) visible stages")
-                      .font(.callout)
+                  if let stages = w.catalog.effectiveWorkflowStages(for: source.id) {
+                    Text("\(stages.filter { !$0.hidden }.count) visible stages from \(source.name)")
+                      .font(.caption)
                       .foregroundStyle(.secondary)
-                    Spacer()
-                    HaruButton("Configure workflow…") {
-                      showingWorkflowEditor = true
+                  } else {
+                    Text("None (from \(source.name)) — Clicking a task circle toggles completion.")
+                      .font(.caption)
+                      .foregroundStyle(.secondary)
+                  }
+                } else {
+                  HaruSegmentedControl(
+                    segments: [
+                      .init(false, title: String(localized: "None")),
+                      .init(true, title: String(localized: "Workflow")),
+                    ],
+                    selection: Binding(
+                      get: { plan.hasWorkflow },
+                      set: { next in
+                        guard next != plan.hasWorkflow else { return }
+                        let affected = affectedTasksForWorkflowChange()
+                        if affected.total > 0 {
+                          pendingWorkflowToggle = next
+                        } else {
+                          applyWorkflowToggle(enabled: next)
+                        }
+                      }
+                    ),
+                    expand: true
+                  )
+                  .accessibilityElement(children: .contain)
+                  .accessibilityLabel("Workflow scheme")
+                  if plan.hasWorkflow {
+                    HStack {
+                      Text("\(plan.stages.filter { !$0.hidden }.count) visible stages — Clicking a task circle opens the status picker.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                      Spacer()
+                      HaruButton("Configure stages…") {
+                        showingWorkflowEditor = true
+                      }
+                      .controlSize(.small)
                     }
-                    .controlSize(.small)
+                  } else {
+                    Text("Incomplete · Complete — Clicking a task circle toggles completion.")
+                      .font(.caption)
+                      .foregroundStyle(.secondary)
                   }
                 }
               }
@@ -890,6 +983,57 @@
       .sheet(isPresented: $showingWorkflowEditor) {
         WorkflowEditorSheet(w: w, list: list, plan: $plan, onSave: persist).haruTooltipHost()
       }
+      .alert(
+        pendingWorkflowToggle == true
+          ? String(localized: "Enable workflow scheme?")
+          : String(localized: "Disable workflow scheme?"),
+        isPresented: Binding(
+          get: { pendingWorkflowToggle != nil },
+          set: { if !$0 { pendingWorkflowToggle = nil } }
+        )
+      ) {
+        Button("Cancel", role: .cancel) { pendingWorkflowToggle = nil }
+        Button(pendingWorkflowToggle == true ? String(localized: "Enable workflow") : String(localized: "Disable workflow")) {
+          if let next = pendingWorkflowToggle {
+            applyWorkflowToggle(enabled: next)
+          }
+          pendingWorkflowToggle = nil
+        }
+      } message: {
+        let counts = affectedTasksForWorkflowChange()
+        if pendingWorkflowToggle == true {
+          let defaultOpen = (plan.stages.first { $0.category == "ready" } ?? Stage.standard[1]).name
+          let defaultDone = (plan.stages.first { $0.category == "done" } ?? Stage.standard[5]).name
+          Text(String(localized: "\(counts.incomplete) incomplete tasks → \(defaultOpen)\n\(counts.completed) completed tasks → \(defaultDone)\n\nTask IDs, deadlines, subtasks, and completion history are preserved."))
+        } else {
+          let canceledNote = counts.canceled > 0
+            ? String(localized: "\n\(counts.canceled) canceled tasks remain canceled without workflow status.")
+            : ""
+          Text(String(localized: "\(counts.incomplete) open tasks → Incomplete\n\(counts.completed) completed tasks → Complete\(canceledNote)\n\nTask IDs, deadlines, subtasks, and completion history are preserved."))
+        }
+      }
+    }
+
+    private func affectedTasksForWorkflowChange() -> (incomplete: Int, completed: Int, canceled: Int, total: Int) {
+      let tasks = w.items.filter { !$0.trashed && $0.collectionID == list.id }
+      var incomplete = 0
+      var completed = 0
+      var canceled = 0
+      for task in tasks {
+        if task.completed != nil { completed += 1 }
+        else if task.canceled != nil { canceled += 1 }
+        else { incomplete += 1 }
+      }
+      return (incomplete, completed, canceled, tasks.count)
+    }
+
+    private func applyWorkflowToggle(enabled: Bool) {
+      plan.workflowEnabled = enabled
+      plan.workflowScheme = enabled ? (plan.workflowScheme ?? "development") : nil
+      if enabled && plan.stages.isEmpty {
+        plan.stages = Stage.standard
+      }
+      persist()
     }
 
     @ViewBuilder

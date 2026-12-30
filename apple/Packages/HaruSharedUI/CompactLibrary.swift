@@ -79,7 +79,22 @@ struct CompactItem: View {
           Text(row.name)
             .font(.headline)
             .lineLimit(1)
-            .draggable(row.referenceText)
+            .haruDraggable(
+              payload: { row.referenceText },
+              onBegin: {
+                DragSessionCoordinator.shared.beginReferenceDrag(
+                  payload: row.referenceText,
+                  sourceScope: DropPresentationID(surface: "compact-library")
+                )
+              },
+              onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) }
+            ) {
+              Text(row.name)
+                .font(.headline)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Paper(), in: .rect(cornerRadius: DragDropTuning.previewCornerRadius))
+            }
         #else
           if row.pinned {
             Image(systemName: "pin.fill").font(.caption).foregroundStyle(.tint).accessibilityLabel(
@@ -91,12 +106,29 @@ struct CompactItem: View {
             Text(verbatim: identifier).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
           }
           #endif
-          Text(row.name).draggable(row.referenceText).lineLimit(w.kind == .tasks ? nil : 2)
+          Text(row.name)
+            .lineLimit(w.kind == .tasks ? nil : 2)
             #if TASKS
               .font(.body).strikethrough(row.completed != nil)
             #else
               .font(.headline)
             #endif
+            .haruDraggable(
+              payload: { row.referenceText },
+              onBegin: {
+                DragSessionCoordinator.shared.beginReferenceDrag(
+                  payload: row.referenceText,
+                  sourceScope: DropPresentationID(surface: "compact-library")
+                )
+              },
+              onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) }
+            ) {
+              Text(row.name)
+                .font(w.kind == .tasks ? .body : .headline)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Paper(), in: .rect(cornerRadius: DragDropTuning.previewCornerRadius))
+            }
         #endif
         Spacer(minLength: 0)
         #if TASKS

@@ -1123,7 +1123,7 @@ private func openAppSettings(_ library: AppModel) {
             id: "recent.\(task.id.uuidString)",
             title: task.name,
             detail: taskDetail(task),
-            icon: task.completed != nil ? "checkmark.circle.fill" : "circle",
+            icon: w.statePresentation(for: task).symbol,
             kind: .item,
             action: .execute { [w, onOpenTask] in
               w.jump(task)
@@ -1178,7 +1178,7 @@ private func openAppSettings(_ library: AppModel) {
               id: "task.\(task.id.uuidString)",
               title: task.name,
               detail: taskDetail(task),
-              icon: task.completed != nil ? "checkmark.circle.fill" : "circle",
+              icon: w.statePresentation(for: task).symbol,
               kind: .item,
               action: .execute { [w, onOpenTask] in
                 w.jump(task)
@@ -1256,7 +1256,7 @@ private func openAppSettings(_ library: AppModel) {
           title: task.name,
           subtitle: bodySnippet,
           detail: taskDetail(task),
-          icon: task.completed != nil ? "checkmark.circle.fill" : "circle",
+          icon: w.statePresentation(for: task).symbol,
           kind: isTitleMatch ? .item : .contentMatch,
           action: .execute { [w, onOpenTask] in
             w.jump(task)
@@ -1283,7 +1283,7 @@ private func openAppSettings(_ library: AppModel) {
               title: task.name,
               subtitle: bodySnippet,
               detail: taskDetail(task),
-              icon: task.completed != nil ? "checkmark.circle.fill" : "circle",
+              icon: w.statePresentation(for: task).symbol,
               kind: isTitleMatch ? .item : .contentMatch,
               action: .execute { [w, onOpenTask] in
                 w.jump(task)

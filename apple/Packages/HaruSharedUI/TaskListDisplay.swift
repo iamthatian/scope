@@ -85,6 +85,21 @@
           ) { w.setGrouping($0) }
         }
 
+        HaruPropertyRow(label: "Status text", labelWidth: 72) {
+          HaruSelect(
+            label: "Status text",
+            selection: w.statusLabelMode,
+            options: TaskStatusLabelMode.allCases.map {
+              HaruSelectionOption(id: $0, title: $0.title)
+            },
+            variant: .subtle,
+            scale: .compact,
+            popoverID: "tasks-display-status-mode",
+            expand: true,
+            allowNesting: true
+          ) { w.statusLabelMode = $0 }
+        }
+
         Divider().overlay(HaruColors.borderSubtle)
 
         if w.supportsHabitRows && !w.catalog.groups(.habit).isEmpty {

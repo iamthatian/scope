@@ -158,7 +158,8 @@
       sectionID: String?,
       previousIndent: Int?,
       previousProposal: DropProposal = .none,
-      horizontalDelta: CGFloat = 0
+      horizontalDelta: CGFloat = 0,
+      draggedSubtreeDepth: Int = 0
     ) -> TaskListDropDecision {
       let containerID = sectionID ?? ""
       // Reject dropping onto self or any descendant of a dragged task.
@@ -215,7 +216,7 @@
       let nestRelease = max(0, DragDropTuning.nestingDistance - DragDropTuning.nestingHysteresis)
       let wantsNest = placeAfter && horizontalDelta >= (wasNesting ? nestRelease : nestStart)
 
-      if wantsNest && targetDepth < TaskRowMetrics.maxVisualDepth {
+      if wantsNest && targetDepth + 1 + max(0, draggedSubtreeDepth) <= TaskRowMetrics.maxVisualDepth {
         let nestedIndent = targetDepth + 1
         let destination = TaskDropDestination(
           containerID: containerID,
@@ -447,6 +448,10 @@
     }
 
     private func previewDrop(_ moving: [Todo], _ spec: TaskMoveSpec) {
+      // During native list settlement the table already holds a frozen
+      // insertion slot at the exact landing frame; mutating `dropSections`
+      // here would trigger a redundant geometry transition mid-settlement.
+      guard DragSessionCoordinator.shared.phase != .settling else { return }
       guard layout == .list, spec.orderField != "boardRank", let anchor = spec.anchorID,
         let id = UUID(uuidString: anchor), case .unchanged = spec.parent else { return }
       let ids = Set(moving.map(\.id))

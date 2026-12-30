@@ -3,15 +3,34 @@
 
   extension TaskList {
     /// Aggregate all-tasks boards group by canonical workflow category. A
-    /// project board exposes that project's actual configured stages.
-    var boardUsesCanonicalStages: Bool { boardGrouping == "Status" && group.isEmpty }
+    /// project board without an active workflow scheme (or Inbox) uses binary
+    /// Incomplete / Complete columns. A project board with a workflow scheme
+    /// exposes that project's actual configured stages.
+    var boardUsesBinaryCompletion: Bool {
+      guard boardGrouping == "Status" else { return false }
+      if !group.isEmpty {
+        return !catalog.hasWorkflow(for: group)
+      }
+      return scope == .inbox
+    }
+
+    var boardUsesCanonicalStages: Bool {
+      boardGrouping == "Status" && group.isEmpty && scope != .inbox
+    }
+
+    var binaryBoardStages: [Stage] {
+      [
+        Stage(id: "ready", name: String(localized: "Incomplete"), category: "ready", color: "gray"),
+        Stage(id: "done", name: String(localized: "Complete"), category: "done", color: "mint"),
+      ]
+    }
 
     var canonicalBoardStages: [Stage] {
       [
         Stage(id: "backlog", name: "Backlog", category: "backlog", color: "gray"),
-        Stage(id: "ready", name: "Todo", category: "ready", color: "blue"),
-        Stage(id: "started", name: "In progress", category: "started", color: "orange"),
-        Stage(id: "done", name: "Done", category: "done"),
+        Stage(id: "ready", name: "Todo", category: "ready", color: "gray"),
+        Stage(id: "started", name: "In progress", category: "started", color: "blue"),
+        Stage(id: "done", name: "Done", category: "done", color: "green"),
         Stage(id: "canceled", name: "Canceled", category: "canceled", color: "gray")
       ]
     }
@@ -59,7 +78,7 @@
       }
       let rows = ids.compactMap { item($0) }.filter { !$0.trashed }
       guard rows.count == ids.count else { return nil }
-      if column.canonical || boardUsesCanonicalStages {
+      if column.canonical || boardUsesCanonicalStages || boardUsesBinaryCompletion {
         var updates = [UUID: Stage]()
         var destination: Stage?
         for row in rows {

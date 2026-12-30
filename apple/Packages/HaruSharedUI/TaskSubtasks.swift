@@ -351,58 +351,100 @@
 
         if isSectionExpanded {
           if !nodes.isEmpty {
+            let subtaskScope = DropPresentationID(paneID: ObjectIdentifier(w), surface: "subtasks:\(row.id.uuidString)")
             VStack(alignment: .leading, spacing: 1) {
               ForEach(nodes) { node in
-                EmbeddedSubtaskRow(
-                  w: w,
-                  node: node,
-                  visibleTasks: visibleTasks,
-                  prefs: prefs,
-                  maxNestedDepth: maxNestedDepth,
-                  isDropTarget: dropTargetID == node.id,
-                  open: open,
-                  onToggleExpand: {
-                    withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) {
-                      if expandedSubtasks.contains(node.id) {
-                        expandedSubtasks.remove(node.id)
-                      } else {
-                        expandedSubtasks.insert(node.id)
-                      }
-                    }
-                  },
-                  onAddNestedSubtask: {
-                    expandedSubtasks.insert(node.id)
-                    startQuickAdd(for: node.id)
+                let suppressed = DragSessionCoordinator.shared.isSourceSuppressed(node.id, in: subtaskScope)
+                VStack(alignment: .leading, spacing: 1) {
+                  if dropTargetID == node.id {
+                    DropInsertionGapView(
+                      indentLevel: node.depth,
+                      leadingBase: 8,
+                      height: DragSessionCoordinator.shared.draggedItemHeight ?? 28
+                    )
                   }
-                )
-                .if(prefs.ordering == .manual && !row.trashed) { view in
-                  view
-                    .onDrag {
-                      draggingID = node.id
-                      return NSItemProvider(object: node.id.uuidString as NSString)
+                  EmbeddedSubtaskRow(
+                    w: w,
+                    node: node,
+                    visibleTasks: visibleTasks,
+                    prefs: prefs,
+                    maxNestedDepth: maxNestedDepth,
+                    isDropTarget: false,
+                    open: open,
+                    onToggleExpand: {
+                      withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) {
+                        if expandedSubtasks.contains(node.id) {
+                          expandedSubtasks.remove(node.id)
+                        } else {
+                          expandedSubtasks.insert(node.id)
+                        }
+                      }
+                    },
+                    onAddNestedSubtask: {
+                      expandedSubtasks.insert(node.id)
+                      startQuickAdd(for: node.id)
                     }
-                    .onDrop(
-                      of: [UTType.text],
-                      isTargeted: Binding(
-                        get: { dropTargetID == node.id },
-                        set: { targeted in
-                          if targeted { dropTargetID = node.id }
-                          else if dropTargetID == node.id { dropTargetID = nil }
+                  )
+                  .if(prefs.ordering == .manual && !row.trashed) { view in
+                    view
+                      .sourceDragSource(
+                        payload: { node.task.referenceText },
+                        onBegin: { size in
+                          draggingID = node.id
+                          DragSessionCoordinator.shared.beginTaskDrag(
+                            ids: [node.id],
+                            itemHeight: size.height,
+                            itemWidth: size.width,
+                            sourceKind: .listRow,
+                            sourceScope: subtaskScope
+                          )
+                        },
+                        onEnd: { committed in
+                          draggingID = nil
+                          dropTargetID = nil
+                          DragSessionCoordinator.shared.endDrag(committed: committed)
+                        },
+                        preview: { size in
+                          CalendarUnscheduledTaskPreview(name: node.task.name, showsBlockButton: false, measured: size)
                         }
                       )
-                    ) { _ in
-                      defer {
-                        draggingID = nil
-                        dropTargetID = nil
-                      }
-                      guard let sourceID = draggingID, sourceID != node.id,
-                        let sourceTask = w.item(sourceID)
-                      else { return false }
-                      return w.reorderSubtask(sourceTask, relativeTo: node.task, reparent: false)
-                    }
+                      .haruSpatialStringDrop(
+                        { values, _ in
+                          defer {
+                            draggingID = nil
+                            dropTargetID = nil
+                          }
+                          let sourceTask: Todo? = draggingID.flatMap { w.item($0) }
+                            ?? w.droppedTasks(from: values).first
+                          guard let sourceTask, sourceTask.id != node.id else { return false }
+                          let ok = w.reorderSubtask(sourceTask, relativeTo: node.task, reparent: false)
+                          if DragSessionCoordinator.shared.localPayload == nil {
+                            DragSessionCoordinator.shared.endDrag(committed: ok)
+                          }
+                          return ok
+                        },
+                        isTargeted: { targeted in
+                          withAnimation(reduceMotion ? nil : DragDropTuning.displacementSpring) {
+                            if targeted {
+                              dropTargetID = node.id
+                            } else if dropTargetID == node.id {
+                              dropTargetID = nil
+                            }
+                          }
+                        },
+                        validate: {
+                          let active = DragSessionCoordinator.shared.activeTaskIDs
+                          return active.isEmpty || !active.contains(node.id)
+                        }
+                      )
+                  }
+                  .frame(height: suppressed ? 0 : nil)
+                  .clipped()
+                  .opacity(suppressed ? 0 : 1)
                 }
               }
             }
+            .animation(reduceMotion ? nil : DragDropTuning.displacementSpring, value: dropTargetID)
           }
 
           // Expanded creation mode (full composer)
@@ -680,8 +722,8 @@
               Button {
                 w.toggleSelection(child.id, in: visibleTasks)
               } label: {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                  .font(.system(size: 16))
+                Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                  .font(.system(size: 15))
                   .foregroundStyle(isSelected ? Kind.tasks.tint : .secondary)
                   .frame(width: 24, height: 24)
                   .contentShape(Rectangle())
@@ -701,20 +743,8 @@
               .accessibilityLabel("Priority: \(TaskPriorityGlyph(priority: child.priority).title)")
           }
 
-          // Workflow-aware completion control.
-          Button {
-            w.toggle(child)
-          } label: {
-            Image(systemName: lifecycle.symbol)
-              .font(.system(size: 15))
-              .foregroundStyle(lifecycleColor)
-              .frame(width: 20, height: 22)
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .disabled(isCanceled)
-          .haruTooltip(isCompleted ? "Reopen \(child.name)" : "Complete \(child.name)")
-          .accessibilityLabel(isCompleted ? "Reopen \(child.name)" : "Complete \(child.name)")
+          // Unified workflow-aware circular state control.
+          TaskStateControl(w: w, row: child, size: 15, hitTarget: 22)
 
           // Task title (opens task detail)
           Button {

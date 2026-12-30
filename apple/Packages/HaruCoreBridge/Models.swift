@@ -535,11 +535,11 @@ struct Stage: Codable, Equatable, Identifiable {
   var hidden = false
   static let standard = [
     Stage(id:"backlog", name:"Backlog",category:"backlog",color:"gray"),
-    Stage(id:"ready", name:"Todo",category:"ready",color:"blue"),
-    Stage(id:"prepared", name:"Ready",category:"ready",color:"cyan"),
-    Stage(id:"started", name:"In progress",category:"started",color:"orange"),
+    Stage(id:"ready", name:"Todo",category:"ready",color:"gray"),
+    Stage(id:"prepared", name:"Ready",category:"ready",color:"teal"),
+    Stage(id:"started", name:"In progress",category:"started",color:"blue"),
     Stage(id:"review", name:"In review",category:"started",color:"purple"),
-    Stage(id:"done", name:"Done",category:"done"),
+    Stage(id:"done", name:"Done",category:"done",color:"green"),
     Stage(id:"canceled", name:"Canceled",category:"canceled",color:"gray"),
     Stage(id:"duplicate", name:"Duplicate",category:"canceled",color:"gray")
   ]
@@ -580,6 +580,8 @@ struct ProjectPlan: Codable, Equatable {
   var start, target: Date?
   var priority: Int?
   var labels = ""
+  var workflowEnabled: Bool?
+  var workflowScheme: String?
   var stages = Stage.standard
   var milestones = [Milestone]()
   var requires = [String]()
@@ -589,6 +591,16 @@ struct ProjectPlan: Codable, Equatable {
   var archiveDays = 0
   var scale: String?
   var deadlineLead: Int?
+
+  /// Whether this project explicitly or implicitly enables a workflow scheme.
+  /// - `workflowEnabled == false` or `workflowScheme == "none"` -> `false`
+  /// - `workflowEnabled == true` or non-empty `workflowScheme != "none"` -> `true`
+  /// - Legacy fallback when neither flag is present: `true` iff `stages` is non-empty.
+  var hasWorkflow: Bool {
+    if let workflowEnabled { return workflowEnabled }
+    if let workflowScheme { return !workflowScheme.isEmpty && workflowScheme != "none" }
+    return !stages.isEmpty
+  }
 }
 struct SearchExcerpt: Decodable, Sendable {
   let text: String
@@ -644,6 +656,28 @@ struct SearchFilter: Codable, Equatable {
     }
   }
 }
+enum TaskStatusLabelMode: String, Codable, CaseIterable, Hashable, Sendable {
+  case automatic
+  case always
+  case iconOnly
+
+  var title: String {
+    switch self {
+    case .automatic: String(localized: "Automatic")
+    case .always: String(localized: "Always")
+    case .iconOnly: String(localized: "Icon only")
+    }
+  }
+
+  var summary: String {
+    switch self {
+    case .automatic: String(localized: "Hide default open status; show other statuses")
+    case .always: String(localized: "Show all workflow status names")
+    case .iconOnly: String(localized: "Display only the circular glyph")
+    }
+  }
+}
+
 struct TaskViewPresentation: Codable, Equatable {
   var sort: String?
   var grouping: String?
@@ -652,6 +686,7 @@ struct TaskViewPresentation: Codable, Equatable {
   var boardDetails: Bool?  // Legacy combined display preference.
   var listProperties: Set<String>?
   var boardProperties: Set<String>?
+  var statusLabelMode: TaskStatusLabelMode?
   var boardHidden: Bool?
   var hiddenBoardColumns: [String: Set<String>]?
   var timelineGroup: String?
@@ -797,6 +832,29 @@ struct Catalog: Codable {
   func label(_ id: String?) -> String {
     guard let id else { return "" }
     return paths[id] ?? "Unavailable"
+  }
+  /// Shortest unambiguous name for a collection: returns the leaf name when
+  /// unique among active collections of the same kind, or `Parent / Leaf`
+  /// when another active collection shares the leaf name.
+  func shortLabel(_ id: String?) -> String {
+    guard let id else { return "" }
+    guard let record = records.first(where: { $0.id == id }) else {
+      return paths[id] ?? "Unavailable"
+    }
+    let leaf = record.name
+    let duplicates = records.filter {
+      $0.kind == record.kind && $0.removed != true && $0.trashed != true
+        && $0.archived != true && $0.retired != true && $0.mergedInto == nil
+        && $0.name.caseInsensitiveCompare(leaf) == .orderedSame
+    }
+    if duplicates.count <= 1 {
+      return leaf
+    }
+    if let parentID = record.parentID,
+       let parent = records.first(where: { $0.id == parentID }) {
+      return "\(parent.name) / \(leaf)"
+    }
+    return paths[id] ?? leaf
   }
   func groups(_ kind: GroupKind, includeArchived: Bool = false) -> [CollectionRecord] {
     records.filter {
@@ -960,9 +1018,24 @@ struct Catalog: Codable {
     return anyGroup(id)
   }
 
+  /// Returns the effective workflow stages for a list/project, or `nil` when
+  /// no workflow scheme is active (binary completion mode).
+  func effectiveWorkflowStages(for id: String?) -> [Stage]? {
+    guard let id, !id.isEmpty,
+      let project = effectiveProject(for: id, setting: .workflow),
+      let plan = project.planning,
+      plan.hasWorkflow
+    else { return nil }
+    return plan.stages.isEmpty ? Stage.standard : plan.stages
+  }
+
+  /// Whether tasks in this list/project use a configurable workflow scheme.
+  func hasWorkflow(for id: String?) -> Bool {
+    effectiveWorkflowStages(for: id) != nil
+  }
+
   func effectiveStages(for id: String?) -> [Stage] {
-    let stages = effectiveProject(for: id, setting: .workflow)?.planning?.stages ?? Stage.standard
-    return stages.isEmpty ? Stage.standard : stages
+    effectiveWorkflowStages(for: id) ?? Stage.standard
   }
 
   func effectiveSequential(for id: String?) -> Bool {

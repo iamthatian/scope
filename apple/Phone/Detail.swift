@@ -57,14 +57,7 @@ struct PhoneDetail: View {
           #endif
           HStack {
             #if TASKS
-              Button {
-                w.toggle(row)
-              } label: {
-                Image(systemName: row.completed == nil ? "circle" : "checkmark.circle.fill").font(
-                  .title2
-                ).frame(minWidth: 44, minHeight: 44)
-              }
-              .haruTooltip(row.completed == nil ? "Complete" : "Reopen").accessibilityLabel("Toggle completed")
+              TaskStateControl(w: w, row: row, size: 22, hitTarget: 44)
             #endif
             TextField(
               w.kind == .notes ? "Add title" : "Task", text: w.binding(row, \.title),

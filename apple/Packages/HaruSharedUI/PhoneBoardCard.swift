@@ -79,8 +79,29 @@ struct PhoneBoardCard: UIViewRepresentable {
     @objc private func activate() { open?() }
     @objc private func toggle() {
       guard let source, !Privacy.shared.locked, !source.row.trashed else { return }
-      withAnimation(HaruMotion.taskChange(reduceMotion: environment.accessibilityReduceMotion)) {
-        source.w.toggle(source.row)
+      let presentation = source.w.statePresentation(for: source.row)
+      switch presentation.interaction {
+      case .toggleCompletion:
+        withAnimation(HaruMotion.taskChange(reduceMotion: environment.accessibilityReduceMotion)) {
+          source.w.toggle(source.row)
+        }
+      case .selectWorkflowStatus:
+        let w = source.w
+        let row = source.row
+        presenter.dismiss()
+        presenter.show(from: completion, rect: completion.bounds, environment: environment) { shown in
+          TaskStatusPickerPopover(
+            stages: w.availableStages(for: row),
+            currentStageID: presentation.stage?.id,
+            onSelect: { stage in
+              shown.wrappedValue = false
+              if presentation.stage?.id != stage.id {
+                w.change([row], "stage", .stage(stage))
+              }
+            },
+            onDismiss: { shown.wrappedValue = false }
+          )
+        }
       }
     }
 
@@ -94,13 +115,13 @@ struct PhoneBoardCard: UIViewRepresentable {
       self.open = open
       semanticContentAttribute = env.layoutDirection == .rightToLeft ? .forceRightToLeft : .forceLeftToRight
       let closed = row.completed != nil || row.canceled != nil
-      let symbol = row.canceled != nil ? "xmark.circle" : closed ? "checkmark.circle.fill" : "circle"
+      let statePresentation = w.statePresentation(for: row)
       completion.isHidden = row.trashed
       completion.isEnabled = env.isEnabled && !Privacy.shared.locked
-      completion.setImage(UIImage(systemName: symbol), for: .normal)
-      completion.tintColor = closed ? UIColor(Kind.tasks.tint) : .secondaryLabel
-      completion.accessibilityHint = closed ? String(localized: "Reopen") : String(localized: "Complete")
-      completion.accessibilityLabel = (completion.accessibilityHint ?? "") + " " + row.name
+      completion.setImage(UIImage(systemName: statePresentation.symbol), for: .normal)
+      completion.tintColor = statePresentation.tint == .secondary ? .secondaryLabel : UIColor(statePresentation.tint)
+      completion.accessibilityHint = statePresentation.tooltip
+      completion.accessibilityLabel = statePresentation.accessibilityLabel
       let caption = UIFont.preferredFont(forTextStyle: .caption1, compatibleWith: traitCollection)
       identifier.font = .monospacedDigitSystemFont(ofSize: caption.pointSize, weight: .regular)
       identifier.text = properties.contains(.identifier) ? w.catalog.identifier(for: row, inList: true) : nil
@@ -122,7 +143,15 @@ struct PhoneBoardCard: UIViewRepresentable {
       let progress = properties.contains(.subtasks) ? w.plan.children?[row.id.uuidString].map { "\($0[0])/\($0[1])" } : nil
       let line = NSMutableAttributedString()
       let waiting = blocked ? String(localized: "Blocked") : nil
-      if let waiting { line.append(labeled("lock.fill", waiting, UIColor(HaruColors.statusWaiting))) }
+      if let waiting {
+        let color = UIColor(HaruColors.statusBlocked)
+        let attachment = NSTextAttachment()
+        let barrier = TaskBlockedGlyph.uiImage(size: 11, color: color)
+        attachment.image = barrier
+        attachment.bounds = CGRect(x: 0, y: -1.5, width: barrier.size.width, height: barrier.size.height)
+        line.append(NSAttributedString(attachment: attachment))
+        line.append(NSAttributedString(string: " " + waiting, attributes: [.font: caption, .foregroundColor: color]))
+      }
       if let progress {
         if blocked { line.append(NSAttributedString(string: "  ", attributes: [.font: caption])) }
         line.append(labeled("checklist", progress))

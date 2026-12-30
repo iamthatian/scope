@@ -185,7 +185,9 @@
           key = ""
         default:
           let stage = self.stage(row)
-          if mode == "Status" && boardUsesCanonicalStages {
+          if mode == "Status" && boardUsesBinaryCompletion {
+            key = row.completed != nil ? "done" : (row.canceled != nil ? "canceled" : "ready")
+          } else if mode == "Status" && boardUsesCanonicalStages {
             key = stage.category
           } else {
             key = stageIDs?[row.id.uuidString] ?? stage.id
@@ -252,6 +254,11 @@
         return [Column(id: "", title: "No label")]
           + w.catalog.groups(.tag).map { Column(id: $0.id, title: $0.name) }
       default:
+        if w.boardUsesBinaryCompletion {
+          return w.binaryBoardStages.map {
+            Column(id: $0.category, title: $0.name, stage: $0, canonical: true)
+          }
+        }
         let canonical = w.boardUsesCanonicalStages
         let stages = canonical
           ? w.canonicalBoardStages

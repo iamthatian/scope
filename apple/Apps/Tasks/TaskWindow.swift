@@ -10,6 +10,7 @@ final class TaskWindowContent: NSView {
   // Keep the semantic color stable across updates. Recreating the dynamic
   // NSColor makes an unchanged style compare unequal and repaints every card.
   private let paper = boardColor(HaruColors.surfaceBase)
+  private let cardSurface = boardColor(HaruColors.surfaceCard)
   private var panes: [ObjectIdentifier: Pane] = [:]
   private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
   override var isFlipped: Bool { true }
@@ -188,7 +189,7 @@ final class TaskWindowContent: NSView {
       dark: effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua,
       rtl: userInterfaceLayoutDirection == .rightToLeft,
       accessibilityReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-      inspectorInset: inset, paper: paper)
+      inspectorInset: inset, paper: paper, cardSurface: cardSurface)
     var area = pane.rect
     if next != .list {
       area = area.insetBy(dx: 20, dy: 0)

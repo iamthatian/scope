@@ -72,6 +72,9 @@
     @PlanningState var targetedCardID: UUID?
     @PlanningState var dropDestination: TaskDropDestination?
     @PlanningState private var showDisplayPopover = false
+    private var dragScope: DropPresentationID {
+      DropPresentationID(paneID: ObjectIdentifier(w), surface: "board")
+    }
     private struct Input: Equatable {
       let revision: UInt64
       let grouping: String
@@ -318,6 +321,7 @@
                 ).frame(height: 56).accessibilityLabel("Empty column")
               }
             }
+            .animation(reduceMotion ? nil : DragDropTuning.displacementSpring, value: dropDestination)
           }.scrollIndicators(.hidden)
         }
       }
@@ -331,7 +335,9 @@
           let destination = dropDestination?.containerID == c.id
             ? dropDestination! : boardDestination(c)
           let ok = commitBoardDrop(values, to: destination, column: c)
-          DragSessionCoordinator.shared.endDrag(committed: ok)
+          if DragSessionCoordinator.shared.localPayload == nil {
+            DragSessionCoordinator.shared.endDrag(committed: ok)
+          }
           return ok
         } isTargeted: { targeted in
           withAnimation(DragSessionCoordinator.shared.activeTaskIDs.isEmpty
@@ -411,7 +417,8 @@
         payload: { slot.referenceText },
         onBegin: { size in
           DragSessionCoordinator.shared.beginTaskDrag(ids: [slot.id],
-            itemHeight: size.height, itemWidth: size.width, sourceKind: .boardCard)
+            itemHeight: size.height, itemWidth: size.width, sourceKind: .boardCard,
+            sourceScope: dragScope)
         },
         onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) },
         preview: { size in
@@ -439,7 +446,9 @@
       .haruSpatialStringDrop { values, _ in
         let destination = boardDestination(c, beforeCardID: slot.id)
         let ok = commitBoardDrop(values, to: destination, column: c)
-        DragSessionCoordinator.shared.endDrag(committed: ok)
+        if DragSessionCoordinator.shared.localPayload == nil {
+          DragSessionCoordinator.shared.endDrag(committed: ok)
+        }
         return ok
       } isTargeted: { targeted in
         if DragSessionCoordinator.shared.activeTaskIDSet.contains(slot.id) { return }

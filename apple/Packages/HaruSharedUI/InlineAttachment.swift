@@ -11,6 +11,91 @@ import SwiftUI
 #endif
 
 #if os(macOS)
+  private final class HaruImagePointerView: NSView {
+    var onSelect: (() -> Void)?
+    var onPreview: (() -> Void)?
+    var onMove: ((CGPoint, Bool) -> Void)?
+    weak var mediaHost: NSView?
+
+    private var downPointInWindow: NSPoint?
+    private var dragging = false
+    private var handledDoubleClick = false
+
+    override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func hostPoint(for event: NSEvent) -> CGPoint {
+      guard let host = mediaHost else {
+        let local = convert(event.locationInWindow, from: nil)
+        return CGPoint(x: local.x, y: isFlipped ? local.y : bounds.height - local.y)
+      }
+      let pt = host.convert(event.locationInWindow, from: nil)
+      return CGPoint(x: pt.x, y: host.isFlipped ? pt.y : host.bounds.height - pt.y)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+      downPointInWindow = event.locationInWindow
+      dragging = false
+      handledDoubleClick = false
+      // Immediate selection on mouse-down without waiting for mouse-up,
+      // double-click timeout, or thumbnail decoding.
+      onSelect?()
+      if event.clickCount >= 2 {
+        handledDoubleClick = true
+        onPreview?()
+      }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+      guard !handledDoubleClick, let start = downPointInWindow else { return }
+      let current = event.locationInWindow
+      if !dragging {
+        let distance = hypot(current.x - start.x, current.y - start.y)
+        guard distance >= 5 else { return }
+        dragging = true
+      }
+      onMove?(hostPoint(for: event), false)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+      if dragging {
+        onMove?(hostPoint(for: event), true)
+      }
+      downPointInWindow = nil
+      dragging = false
+      handledDoubleClick = false
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+      onSelect?()
+      super.rightMouseDown(with: event)
+    }
+  }
+
+  private struct NativeImagePointerOverlay: NSViewRepresentable {
+    let attachment: HaruEmbedAttachment
+    let image: CGImage?
+
+    func makeNSView(context: Context) -> HaruImagePointerView {
+      let view = HaruImagePointerView()
+      configure(view)
+      return view
+    }
+
+    func updateNSView(_ nsView: HaruImagePointerView, context: Context) {
+      configure(nsView)
+    }
+
+    private func configure(_ view: HaruImagePointerView) {
+      view.mediaHost = attachment.mediaHost
+      view.onSelect = { attachment.onSelect?() }
+      view.onPreview = { attachment.onPreview?() }
+      view.onMove = { point, finished in
+        attachment.onMove?(image, point, finished)
+      }
+    }
+  }
+
   private final class HaruAttachmentHostView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -393,7 +478,11 @@ struct InlineAttachmentCard: View {
       .onAppear {
         selected = attachment.isSelected
         attachment.onSelectionChanged = { isSel in
-          DispatchQueue.main.async { selected = isSel }
+          if Thread.isMainThread {
+            selected = isSel
+          } else {
+            DispatchQueue.main.async { selected = isSel }
+          }
         }
       }
       .haruContextMenu {
@@ -553,12 +642,13 @@ struct InlineAttachmentCard: View {
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
       .contentShape(Rectangle())
+      #if os(macOS)
+      .overlay {
+        NativeImagePointerOverlay(attachment: attachment, image: image)
+      }
+      #else
       .onTapGesture(count: 2) { attachment.onPreview?() }
       .onTapGesture(count: 1) { attachment.onSelect?() }
-      #if os(macOS)
-      .gesture(DragGesture(minimumDistance: 5, coordinateSpace: .named("mediaHost"))
-        .onChanged { value in attachment.onMove?(image, value.location, false) }
-        .onEnded { value in attachment.onMove?(image, value.location, true) })
       #endif
 
       if hovering || selected {

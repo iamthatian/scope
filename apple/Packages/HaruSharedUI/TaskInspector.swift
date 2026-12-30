@@ -196,10 +196,16 @@
     @InspectorState private var showReminderPicker = false
     @InspectorState private var showSectionEditor = false
     @InspectorState private var pendingRelationshipTool: TaskTool?
+    @InspectorState private var pendingPropertyChoice: PendingPropertyChoice?
+    @InspectorState private var showSeparateDates = false
     @InspectorState private var inlineRelationshipTool: TaskTool?
     @InspectorState private var showAddProperty = false
     @InspectorState private var sectionDraft = ""
     @AppStorage("taskDefaultEarlyAlert") private var defaultEarlyAlert = 0
+
+    private enum PendingPropertyChoice {
+      case estimate, effort, milestone
+    }
 
 
     private var isCompleted: Bool { row.completed != nil }
@@ -226,7 +232,7 @@
       switch row.priority {
       case 3: HaruColors.priorityHigh
       case 2: HaruColors.priorityMedium
-      case 1: .primary
+      case 1: HaruColors.priorityLow
       default: .secondary
       }
     }
@@ -312,26 +318,28 @@
 
           // Core properties
           VStack(alignment: .leading, spacing: 2) {
-            propertyRow("Status", icon: isCanceled ? "xmark.circle" : isCompleted ? "checkmark.circle.fill" : stage.symbol, iconColor: isCanceled ? HaruColors.statusNeutral : isCompleted ? Kind.tasks.tint : stage.tint) {
-              let stageOptions: [HaruSelectionOption<String>] = stages.map { option in
-                HaruSelectionOption(
-                  id: option.id,
-                  title: option.name,
-                  systemImage: option.symbol,
-                  color: option.tint
-                )
-              } + (isCanceled ? [HaruSelectionOption(id: "__reopen__", title: "Reopen", systemImage: "arrow.uturn.backward", color: Kind.tasks.tint)] : [])
-              HaruSelect(
-                label: "Status",
-                selection: (!isCompleted && !isCanceled) ? stage.id : nil,
-                options: stageOptions,
-                placeholder: isCanceled ? "Canceled" : isCompleted ? "Done" : stage.name,
-                popoverID: "task-status-\(row.id)"
-              ) { selectedID in
-                if selectedID == "__reopen__" {
-                  _ = w.change([row], "restore")
-                } else if let option = stages.first(where: { $0.id == selectedID }) {
-                  _ = w.change([row], "stage", .stage(option))
+            if w.hasWorkflow(for: row) {
+              propertyRow("Status", icon: isCanceled ? "xmark.circle" : isCompleted ? "checkmark.circle.fill" : stage.symbol, iconColor: isCanceled ? HaruColors.statusNeutral : isCompleted ? Kind.tasks.tint : stage.tint) {
+                let stageOptions: [HaruSelectionOption<String>] = stages.map { option in
+                  HaruSelectionOption(
+                    id: option.id,
+                    title: option.name,
+                    systemImage: option.symbol,
+                    color: option.tint
+                  )
+                } + (isCanceled ? [HaruSelectionOption(id: "__reopen__", title: "Reopen", systemImage: "arrow.uturn.backward", color: Kind.tasks.tint)] : [])
+                HaruSelect(
+                  label: "Status",
+                  selection: stage.id,
+                  options: stageOptions,
+                  placeholder: isCanceled ? "Canceled" : isCompleted ? "Done" : stage.name,
+                  popoverID: "task-status-\(row.id)"
+                ) { selectedID in
+                  if selectedID == "__reopen__" {
+                    _ = w.change([row], "restore")
+                  } else if let option = stages.first(where: { $0.id == selectedID }) {
+                    _ = w.change([row], "stage", .stage(option))
+                  }
                 }
               }
             }
@@ -339,9 +347,9 @@
             propertyRow("Priority", icon: row.priority != nil ? "flag.fill" : "flag", iconColor: priorityColor) {
               let priorityOptions: [HaruSelectionOption<Int>] = [
                 .init(id: 0, title: "None", taskPriorityGlyph: TaskPriorityGlyph.none, color: HaruColors.statusNeutral),
-                .init(id: 3, title: "High", taskPriorityGlyph: .high, color: HaruColors.statusOverdue),
-                .init(id: 2, title: "Medium", taskPriorityGlyph: .medium, color: HaruColors.statusWaiting),
-                .init(id: 1, title: "Low", taskPriorityGlyph: .low, color: HaruColors.textPrimary),
+                .init(id: 3, title: "High", taskPriorityGlyph: .high, color: HaruColors.priorityHigh),
+                .init(id: 2, title: "Medium", taskPriorityGlyph: .medium, color: HaruColors.priorityMedium),
+                .init(id: 1, title: "Low", taskPriorityGlyph: .low, color: HaruColors.priorityLow),
               ]
               HaruSelect(
                 label: "Priority",
@@ -384,16 +392,15 @@
                 } else {
                   HStack(spacing: 6) {
                     ForEach(assignedTags.prefix(3)) { tag in
-                      HStack(spacing: 4) {
-                        TagDot(color: tag.color, size: 6)
-                        Text(tag.name)
-                          .font(HaruTypography.supporting)
-                          .foregroundStyle(HaruColors.textPrimary)
-                          .lineLimit(1)
-                      }
-                      .padding(.horizontal, 6)
-                      .padding(.vertical, 2)
-                      .background(HaruColors.surfaceSelected, in: Capsule())
+                      let tint = TagColor.resolved(tag.color)
+                      Text(tag.name)
+                        .font(HaruTypography.supporting.weight(.medium))
+                        .foregroundStyle(tint ?? HaruColors.textPrimary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((tint ?? HaruColors.textSecondary).opacity(0.14),
+                          in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
                     if assignedTags.count > 3 {
                       Text("+\(assignedTags.count - 3)")
@@ -425,7 +432,7 @@
             }
           }
 
-          // Schedule properties (Planned and Due remain independently editable)
+          // Schedule properties (unified Date entry point, keeping Planned and Due accessible)
           Text("Schedule")
             .font(HaruTypography.sectionCaption)
             .foregroundStyle(HaruColors.textSecondary)
@@ -433,39 +440,61 @@
             .padding(.bottom, 6)
 
           VStack(alignment: .leading, spacing: 2) {
-            propertyRow("Planned", icon: "calendar", iconColor: row.planned != nil ? Kind.tasks.tint : HaruColors.textSecondary) {
-              HaruDatePicker(
-                label: "Planned date",
-                date: row.planned,
-                placeholder: "Set date",
-                popoverID: "task-planned-\(row.id)",
-                onClear: { _ = w.change([row], "schedule") },
-                onSelect: { date in _ = w.change([row], "schedule", .date(date)) }
+            let datePresentation = w.taskDatePresentation(for: row)
+            let bothDatesSet = row.planned != nil && row.date != nil
+            if bothDatesSet || showSeparateDates {
+              propertyRow("Planned", icon: "calendar", iconColor: row.planned != nil ? HaruColors.statusActive : HaruColors.textSecondary) {
+                HaruDatePicker(
+                  label: "Planned date",
+                  date: row.planned,
+                  placeholder: "Set date",
+                  popoverID: "task-planned-\(row.id)",
+                  onClear: { _ = w.change([row], "schedule") },
+                  onSelect: { date in _ = w.change([row], "schedule", .date(date)) }
+                )
+              }
+              .haruTooltip(
+                title: "Planned date",
+                description: "When you intend to work on this task.",
+                placement: .leading,
+                group: "task-inspector"
               )
-            }
-            .haruTooltip(
-              title: "Planned date",
-              description: "When you intend to work on this task.",
-              placement: .leading,
-              group: "task-inspector"
-            )
 
-            propertyRow("Due", icon: "flag.checkered", iconColor: dueColor) {
-              HaruDatePicker(
-                label: "Due date",
-                date: row.date,
-                placeholder: "Set due date",
-                popoverID: "task-due-\(row.id)",
-                onClear: { _ = w.change([row], "deadline") },
-                onSelect: { date in _ = w.change([row], "deadline", .date(date)) }
+              propertyRow("Due", icon: "flag.checkered", iconColor: dueColor) {
+                HaruDatePicker(
+                  label: "Due date",
+                  date: row.date,
+                  placeholder: "Set due date",
+                  popoverID: "task-due-\(row.id)",
+                  onClear: { _ = w.change([row], "deadline") },
+                  onSelect: { date in _ = w.change([row], "deadline", .date(date)) }
+                )
+              }
+              .haruTooltip(
+                title: "Deadline",
+                description: "When the task must be completed.",
+                placement: .leading,
+                group: "task-inspector"
               )
+            } else {
+              let activeField = datePresentation?.field ?? .planned
+              let dateIcon = activeField == .due ? "flag.checkered" : "calendar"
+              let dateTint: Color = activeField == .due ? dueColor : (datePresentation != nil ? HaruColors.statusActive : HaruColors.textSecondary)
+              propertyRow("Date", icon: dateIcon, iconColor: dateTint) {
+                HaruDatePicker(
+                  label: "Date",
+                  date: datePresentation?.date,
+                  placeholder: "Set date",
+                  popoverID: "task-date-\(row.id)",
+                  onClear: {
+                    _ = w.change([row], activeField == .due ? "deadline" : "schedule")
+                  },
+                  onSelect: { date in
+                    _ = w.change([row], activeField == .due ? "deadline" : "schedule", .date(date))
+                  }
+                )
+              }
             }
-            .haruTooltip(
-              title: "Deadline",
-              description: "When the task must be completed.",
-              placement: .leading,
-              group: "task-inspector"
-            )
 
             if row.reminder != nil || row.alertMinutes?.isEmpty == false || row.snoozedUntil != nil {
               propertyRow("Reminder", icon: row.reminder != nil ? "bell.fill" : "bell", iconColor: row.reminder != nil ? Kind.tasks.tint : HaruColors.textSecondary) {
@@ -657,6 +686,7 @@
             Divider().opacity(0.45).padding(.vertical, 12)
             Button {
               pendingRelationshipTool = nil
+              pendingPropertyChoice = nil
               showAddProperty.toggle()
             } label: {
               HStack(spacing: 6) {
@@ -679,8 +709,72 @@
                   pendingRelationshipTool = nil
                   showAddProperty = false
                 }
+              } else if let choice = pendingPropertyChoice {
+                VStack(alignment: .leading, spacing: 4) {
+                  Button {
+                    pendingPropertyChoice = nil
+                  } label: {
+                    Label("Back", systemImage: "chevron.left")
+                      .font(.caption.weight(.medium))
+                      .foregroundStyle(.secondary)
+                  }
+                  .buttonStyle(.plain)
+                  .padding(.horizontal, 6)
+                  .padding(.bottom, 4)
+
+                  switch choice {
+                  case .estimate:
+                    ForEach([15, 30, 45, 60, 90, 120], id: \.self) { mins in
+                      Button {
+                        w.binding(row, \.duration).wrappedValue = mins
+                        pendingPropertyChoice = nil
+                        showAddProperty = false
+                      } label: {
+                        Label(formatTaskDuration(mins), systemImage: "clock")
+                          .frame(maxWidth: .infinity, alignment: .leading)
+                      }
+                      .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
+                    }
+                  case .effort:
+                    ForEach(effortScale, id: \.self) { value in
+                      Button {
+                        w.binding(row, \.effort).wrappedValue = value
+                        pendingPropertyChoice = nil
+                        showAddProperty = false
+                      } label: {
+                        Label("\(value) pt", systemImage: "chart.bar")
+                          .frame(maxWidth: .infinity, alignment: .leading)
+                      }
+                      .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
+                    }
+                  case .milestone:
+                    ForEach(projectMilestones) { milestone in
+                      Button {
+                        w.binding(row, \.milestoneID).wrappedValue = milestone.id
+                        pendingPropertyChoice = nil
+                        showAddProperty = false
+                      } label: {
+                        Label(milestone.name, systemImage: "diamond")
+                          .frame(maxWidth: .infinity, alignment: .leading)
+                      }
+                      .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
+                    }
+                  }
+                }
+                .padding(10)
+                .frame(width: 210)
               } else {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                  if !(row.planned != nil && row.date != nil) && !showSeparateDates {
+                    Button {
+                      showSeparateDates = true
+                      showAddProperty = false
+                    } label: {
+                      Label("Separate planned & due dates", systemImage: "flag.checkered")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
+                  }
                   if row.reminder == nil {
                     Button {
                       showAddProperty = false
@@ -722,64 +816,31 @@
                     .haruTooltip(String(localized: "Start date"))
                   }
                   if row.duration == nil {
-                    HaruPropertyRow(label: "Estimate", labelWidth: 72) {
-                      HaruSelect(
-                        label: "Estimate",
-                        selection: row.duration,
-                        options: [15, 30, 45, 60, 90, 120].map { mins in
-                          HaruSelectionOption(id: Optional(mins), title: formatDuration(mins), systemImage: "clock")
-                        },
-                        placeholder: "Choose…",
-                        variant: .subtle,
-                        scale: .compact,
-                        popoverID: "task-add-estimate-\(row.id)",
-                        expand: true,
-                        allowNesting: true
-                      ) { mins in
-                        w.binding(row, \.duration).wrappedValue = mins
-                        showAddProperty = false
-                      }
+                    Button {
+                      pendingPropertyChoice = .estimate
+                    } label: {
+                      Label("Estimate", systemImage: "clock")
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
                   }
                   if row.effort == nil {
-                    HaruPropertyRow(label: "Effort", labelWidth: 72) {
-                      HaruSelect(
-                        label: "Effort",
-                        selection: row.effort,
-                        options: effortScale.map { value in
-                          HaruSelectionOption(id: Optional(value), title: "\(value) pt", systemImage: "chart.bar")
-                        },
-                        placeholder: "Choose…",
-                        variant: .subtle,
-                        scale: .compact,
-                        popoverID: "task-add-effort-\(row.id)",
-                        expand: true,
-                        allowNesting: true
-                      ) { value in
-                        w.binding(row, \.effort).wrappedValue = value
-                        showAddProperty = false
-                      }
+                    Button {
+                      pendingPropertyChoice = .effort
+                    } label: {
+                      Label("Effort", systemImage: "chart.bar")
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
                   }
                   if !projectMilestones.isEmpty && row.milestoneID == nil {
-                    HaruPropertyRow(label: "Milestone", labelWidth: 72) {
-                      HaruSelect(
-                        label: "Milestone",
-                        selection: row.milestoneID,
-                        options: projectMilestones.map { milestone in
-                          HaruSelectionOption(id: Optional(milestone.id), title: milestone.name, systemImage: "diamond")
-                        },
-                        placeholder: "Choose…",
-                        variant: .subtle,
-                        scale: .compact,
-                        popoverID: "task-add-milestone-\(row.id)",
-                        expand: true,
-                        allowNesting: true
-                      ) { milestoneID in
-                        w.binding(row, \.milestoneID).wrappedValue = milestoneID
-                        showAddProperty = false
-                      }
+                    Button {
+                      pendingPropertyChoice = .milestone
+                    } label: {
+                      Label("Milestone", systemImage: "diamond")
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
                   }
                   if row.section == nil || row.section?.isEmpty == true {
                     Button {
@@ -1595,9 +1656,9 @@
               if let priority = plan.priority, priority > 0 {
                 listRow("Priority") {
                   let priorityOptions: [HaruSelectionOption<Int>] = [
-                    .init(id: 3, title: "High", taskPriorityGlyph: .high, color: HaruColors.statusOverdue),
-                    .init(id: 2, title: "Medium", taskPriorityGlyph: .medium, color: HaruColors.statusWaiting),
-                    .init(id: 1, title: "Low", taskPriorityGlyph: .low, color: HaruColors.textPrimary),
+                    .init(id: 3, title: "High", taskPriorityGlyph: .high, color: HaruColors.priorityHigh),
+                    .init(id: 2, title: "Medium", taskPriorityGlyph: .medium, color: HaruColors.priorityMedium),
+                    .init(id: 1, title: "Low", taskPriorityGlyph: .low, color: HaruColors.priorityLow),
                     .init(id: 0, title: "Clear priority"),
                   ]
                   HaruSelect(

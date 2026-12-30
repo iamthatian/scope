@@ -611,19 +611,47 @@ import SwiftUI
     let point = convert(event.locationInWindow, from: nil)
     guard hypot(point.x - press.x, point.y - press.y) >= DragDropTuning.activationDistance else { return }
     self.press = nil
-    guard case .record(let row) = value, handle.contains(press),
-      let bitmap = bitmapImageRepForCachingDisplay(in: handle) else { return }
-    cacheDisplay(in: handle, to: bitmap)
-    let image = NSImage(size: handle.size)
-    image.addRepresentation(bitmap)
+    guard case .record(let row) = value, handle.contains(press) else { return }
+    let padding: CGFloat = 6
+    let image: NSImage
+    let draggingRect: NSRect
+    if let snap = NativeDragPreview.snapshot(
+      of: self,
+      rect: handle,
+      padding: padding,
+      cornerRadius: DragDropTuning.previewCornerRadius,
+      surface: NSColor.windowBackgroundColor.withAlphaComponent(0.95),
+      outline: NSColor.labelColor.withAlphaComponent(0.08),
+      shadow: true,
+      scale: window?.backingScaleFactor,
+      appearance: effectiveAppearance
+    ) {
+      image = snap
+      draggingRect = handle.insetBy(dx: -padding, dy: -padding)
+    } else if let bitmap = bitmapImageRepForCachingDisplay(in: handle) {
+      cacheDisplay(in: handle, to: bitmap)
+      let fallback = NSImage(size: handle.size)
+      fallback.addRepresentation(bitmap)
+      image = fallback
+      draggingRect = handle
+    } else {
+      return
+    }
+    let scope = window.map { DropPresentationID(windowID: $0.windowNumber, surface: "library") }
+    DragSessionCoordinator.shared.beginReferenceDrag(payload: row.referenceText, sourceScope: scope)
+    DragSessionCoordinator.shared.beginDragging()
     let item = NSDraggingItem(pasteboardWriter: row.referenceText as NSString)
-    item.setDraggingFrame(handle, contents: image)
-    WindowPointerRouter.dragBegan()
-    beginDraggingSession(with: [item], event: event, source: self)
+    item.setDraggingFrame(draggingRect, contents: image)
+    let session = beginDraggingSession(with: [item], event: event, source: self)
+    session.draggingFormation = .none
   }
 
   func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
     .copy
+  }
+
+  func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+    DragSessionCoordinator.shared.endDrag(committed: operation != [])
   }
 
   private func reference(_ sender: NSDraggingInfo) -> String? {

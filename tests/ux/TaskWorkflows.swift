@@ -731,6 +731,60 @@ import SwiftUI
       fresh.reverseChange()
       check(fresh.item(parent.id)?.completed == nil, "Undo automatic parent completion")
     }
+    do {
+      // Regression: pasting an image saves the attachment synchronously (posting a
+      // Darwin change notification) and immediately schedules an async document write
+      // for the inline embed. refreshFromSync() must defer until pending document
+      // writes drain instead of overwriting the optimistic revision and bricking edits.
+      let pasteTask = Todo(title: "things", body: "", revision: 1, collectionID: p.id)
+      _ = try TaskAccess.create([pasteTask])
+      w.reload()
+      let pngBytes = Data([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+        0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+        0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+        0x44, 0xAE, 0x42, 0x60, 0x82,
+      ])
+      var synced = 0
+      let firstRecord = try w.addAttachment(pngBytes, named: "Image.png", to: pasteTask.id, embedAt: nil)
+      w.updateBodyAndEmbeds(
+        "\u{fffc}\n", embeds: [DocumentEmbed(offset: 0, id: firstRecord.id)],
+        for: pasteTask.id, runs: [])
+      w.refreshFromSync { synced += 1 }
+      w.updateBodyAndEmbeds(
+        "\u{fffc}\nsdlfjlsd\nalsj", embeds: [DocumentEmbed(offset: 0, id: firstRecord.id)],
+        for: pasteTask.id, runs: [])
+      // Also verify pasting a second image while a background text write is still in flight
+      // preserves the newly staged media bytes.
+      let secondBytes = Data(pngBytes + [0x00])
+      let secondRecord = try w.addAttachment(secondBytes, named: "Second.png", to: pasteTask.id, embedAt: nil)
+      w.updateBodyAndEmbeds(
+        "\u{fffc}\nsdlfjlsd\nalsj\n\u{fffc}\n",
+        embeds: [
+          DocumentEmbed(offset: 0, id: firstRecord.id),
+          DocumentEmbed(offset: 16, id: secondRecord.id),
+        ],
+        for: pasteTask.id, runs: [])
+      w.refreshFromSync { synced += 1 }
+      let pasteDeadline = Date().addingTimeInterval(5)
+      while w.hasPendingDocumentWrites || synced < 2 {
+        try await Task.sleep(for: .milliseconds(5))
+        precondition(Date() < pasteDeadline, w.error ?? "Paste + refreshFromSync timed out")
+      }
+      check(w.error == nil && !w.hasDrafts, "Paste + refreshFromSync must not leave unsaved drafts")
+      w.reload()
+      let persisted = w.item(pasteTask.id)!
+      check(persisted.body == "\u{fffc}\nsdlfjlsd\nalsj\n\u{fffc}\n", "Persisted body after image paste")
+      check(persisted.embeds?.count == 2, "Persisted embeds after image paste")
+      check((try? w.file(firstRecord.key, for: pasteTask.id)) == pngBytes, "First pasted image persisted")
+      check((try? w.file(secondRecord.key, for: pasteTask.id)) == secondBytes, "Second pasted image persisted")
+      print("PASS image paste + refreshFromSync deferred document write isolation")
+    }
     try scheduleTests()
     print("PASS priority matrix, focus restore, TickTick preview and browser draft")
     print("PASS task workflows, selection rollback, undo, filters, templates and reload")
@@ -1112,6 +1166,50 @@ import SwiftUI
       TaskLifecycleGlyph.resolve(completed: true, canceled: false,
         stage: customReady, defaultActiveStage: readyStage) == .completed,
       "Terminal state wins over workflow status"
+    )
+    // Unified completion and workflow presentation contract
+    let regularPresentation = TaskStatePresentation.resolve(
+      taskName: "Buy groceries", completed: false, canceled: false,
+      workflowStages: nil, resolvedStage: nil
+    )
+    precondition(regularPresentation.interaction == .toggleCompletion
+      && !regularPresentation.isWorkflow
+      && regularPresentation.showsCompletionPreviewOnHover
+      && regularPresentation.statusLabel(mode: .always) == nil,
+      "Regular tasks toggle completion, show hover completion preview, and never display fake status labels"
+    )
+    let workflowTodoPresentation = TaskStatePresentation.resolve(
+      taskName: "Calendar integration", completed: false, canceled: false,
+      workflowStages: Stage.standard, resolvedStage: readyStage
+    )
+    precondition(workflowTodoPresentation.interaction == .selectWorkflowStatus
+      && workflowTodoPresentation.isWorkflow
+      && !workflowTodoPresentation.showsCompletionPreviewOnHover
+      && workflowTodoPresentation.statusLabel(mode: .automatic) == nil
+      && workflowTodoPresentation.statusLabel(mode: .always) == "Todo"
+      && workflowTodoPresentation.statusLabel(mode: .iconOnly) == nil,
+      "Workflow Todo tasks open status picker, never show checkmark hover preview, and respect status label modes"
+    )
+    let workflowActiveStage = Stage.standard.first { $0.id == "started" }!
+    let workflowActivePresentation = TaskStatePresentation.resolve(
+      taskName: "Calendar integration", completed: false, canceled: false,
+      workflowStages: Stage.standard, resolvedStage: workflowActiveStage
+    )
+    precondition(workflowActivePresentation.interaction == .selectWorkflowStatus
+      && workflowActivePresentation.statusLabel(mode: .automatic) == "In progress"
+      && workflowActivePresentation.statusLabel(mode: .always) == "In progress"
+      && workflowActivePresentation.statusLabel(mode: .iconOnly) == nil,
+      "Workflow active tasks show status text in Automatic and Always modes, and hide it in Icon only mode"
+    )
+    let workflowDoneStage = Stage.standard.first { $0.id == "done" }!
+    let workflowDonePresentation = TaskStatePresentation.resolve(
+      taskName: "Shipped feature", completed: true, canceled: false,
+      workflowStages: Stage.standard, resolvedStage: workflowDoneStage
+    )
+    precondition(workflowDonePresentation.interaction == .selectWorkflowStatus
+      && workflowDonePresentation.isCompleted
+      && !workflowDonePresentation.showsCompletionPreviewOnHover,
+      "Completed workflow tasks still open the status picker on click"
     )
     precondition(TaskDisclosureMetrics.width(for: "2/5") >= 28
       && TaskDisclosureMetrics.width(for: "2/5") == TaskDisclosureMetrics.width(for: "2/5"),
@@ -1914,6 +2012,58 @@ import SwiftUI
     precondition(panel.parent == nil && !panel.isVisible && view.string == checklist)
     scroll.documentView = nil
     window.orderOut(nil)
+
+    // Verify fitsContent WritingScrollView nested inside an ancestor NSScrollView:
+    // the floating bar must stay glued to the selected text as the ancestor scrolls,
+    // hide when scrolled out of the scroll viewport, and reappear when scrolled back.
+    let nestedWindow = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 600, height: 320),
+                                styleMask: .borderless, backing: .buffered, defer: false)
+    let outerScroll = NSScrollView(frame: NSRect(x: 20, y: 20, width: 560, height: 240))
+    outerScroll.hasVerticalScroller = true
+    let outerDoc = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 900))
+    let innerScroll = WritingScrollView(frame: NSRect(x: 0, y: 500, width: 560, height: 220))
+    innerScroll.hasVerticalScroller = false
+    let nestedEditor = ListTextView(usingTextLayoutManager: true)
+    nestedEditor.baseFont = view.baseFont
+    nestedEditor.isRichText = true
+    nestedEditor.isEditable = true
+    nestedEditor.frame = innerScroll.bounds
+    nestedEditor.loadRich("Line one\nTarget selection here\nLine three\n", runs: nil, embeds: [])
+    innerScroll.documentView = nestedEditor
+    outerDoc.addSubview(innerScroll)
+    outerScroll.documentView = outerDoc
+    nestedWindow.contentView!.addSubview(outerScroll)
+    // Scroll so innerScroll (y=500..720 in non-flipped outerDoc) is centered in outerScroll (height=240).
+    outerScroll.contentView.scroll(to: NSPoint(x: 0, y: 520))
+    outerScroll.reflectScrolledClipView(outerScroll.contentView)
+    nestedWindow.display()
+    precondition(nestedWindow.makeFirstResponder(nestedEditor))
+    let targetRange = (nestedEditor.string as NSString).range(of: "Target selection")
+    nestedEditor.setSelectedRange(targetRange)
+    innerScroll.finishMouseSelection()
+    guard let nestedPanel = nestedWindow.childWindows?.first else {
+      preconditionFailure("Nested fitsContent selection did not show formatting panel on mouse up")
+    }
+    let initialY = nestedPanel.frame.origin.y
+    // In non-flipped outerDoc, decreasing clip origin.y by 40pt shifts content UP by 40pt in screen coords.
+    outerScroll.contentView.scroll(to: NSPoint(x: 0, y: 480))
+    outerScroll.reflectScrolledClipView(outerScroll.contentView)
+    let scrolledY = nestedPanel.frame.origin.y
+    precondition(abs((scrolledY - initialY) - 40) < 4,
+      "Expected bar to stick to selected text during ancestor scroll (delta=\(scrolledY - initialY))")
+    // Scroll selected text completely out of viewport: bar must hide rather than float over unrelated text.
+    outerScroll.contentView.scroll(to: NSPoint(x: 0, y: 0))
+    outerScroll.reflectScrolledClipView(outerScroll.contentView)
+    precondition(nestedPanel.parent == nil && !nestedPanel.isVisible,
+      "Bar remained visible after selected text scrolled out of viewport")
+    // Scroll back into view: bar must reappear on top of the selected text.
+    outerScroll.contentView.scroll(to: NSPoint(x: 0, y: 520))
+    outerScroll.reflectScrolledClipView(outerScroll.contentView)
+    precondition(nestedPanel.parent === nestedWindow && nestedPanel.isVisible,
+      "Bar did not reappear when selected text scrolled back into viewport")
+    innerScroll.dismissPalette(reason: "testCleanup")
+    innerScroll.documentView = nil
+    nestedWindow.orderOut(nil)
   }
   print("PASS stable selection and checklist formatting boundaries")
   let editor = ListTextView(usingTextLayoutManager: true)

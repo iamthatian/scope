@@ -106,9 +106,12 @@ func boardPath(_ rect: CGRect, _ radius: CGFloat) -> CGPath {
 }
 
 final class BoardGap: NSView {
+  var cornerRadius: CGFloat = 10
+
   override func draw(_ dirtyRect: NSRect) {
     let tint = boardColor(Kind.tasks.tint)
-    let box = NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10)
+    let box = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+      xRadius: cornerRadius, yRadius: cornerRadius)
     tint.withAlphaComponent(0.075).setFill()
     box.fill()
     tint.withAlphaComponent(0.28).setStroke()

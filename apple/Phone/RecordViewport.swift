@@ -176,7 +176,28 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
 
   func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
     guard !card, dragArea.contains(session.location(in: detail)), let current = library?.item(rowID) else { return [] }
-    return [UIDragItem(itemProvider: NSItemProvider(object: current.referenceText as NSString))]
+    let ref = current.referenceText
+    let scope = DropPresentationID(surface: "record-viewport")
+    DragSessionCoordinator.shared.beginReferenceDrag(payload: ref, sourceScope: scope)
+    DragSessionCoordinator.shared.beginDragging()
+    let item = UIDragItem(itemProvider: NSItemProvider(object: ref as NSString))
+    item.localObject = ref
+    return [item]
+  }
+
+  func dragInteraction(_ interaction: UIDragInteraction, previewForLifting item: UIDragItem,
+    session: UIDragSession) -> UITargetedDragPreview? {
+    guard detail.window != nil, detail.bounds.width > 1, detail.bounds.height > 1 else { return nil }
+    let parameters = UIDragPreviewParameters()
+    parameters.backgroundColor = .clear
+    parameters.visiblePath = UIBezierPath(roundedRect: detail.bounds,
+      cornerRadius: DragDropTuning.previewCornerRadius)
+    return UITargetedDragPreview(view: detail, parameters: parameters)
+  }
+
+  func dragInteraction(_ interaction: UIDragInteraction, session: UIDragSession,
+    didEndWith operation: UIDropOperation) {
+    DragSessionCoordinator.shared.endDrag(committed: operation != .cancel)
   }
 
   func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
@@ -324,7 +345,26 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
   #if TASKS
     @objc private func toggleTask() {
       guard let library, let row = library.item(rowID), !row.trashed else { return }
-      library.toggle(row)
+      let presentation = library.statePresentation(for: row)
+      switch presentation.interaction {
+      case .toggleCompletion:
+        library.toggle(row)
+      case .selectWorkflowStatus:
+        presenter.dismiss()
+        presenter.show(from: completion, rect: completion.bounds, environment: environment) { shown in
+          TaskStatusPickerPopover(
+            stages: library.availableStages(for: row),
+            currentStageID: presentation.stage?.id,
+            onSelect: { stage in
+              shown.wrappedValue = false
+              if presentation.stage?.id != stage.id {
+                library.change([row], "stage", .stage(stage))
+              }
+            },
+            onDismiss: { shown.wrappedValue = false }
+          )
+        }
+      }
     }
 
     @objc private func toggleSubtasks() {
@@ -334,14 +374,13 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
 
     private func configureTask(_ w: TaskList, _ row: Todo, accessible: Bool) {
       let properties = w.listProperties
-      let canceled = row.canceled != nil
       let done = row.completed != nil
-      let name = canceled ? "xmark.circle" : done ? "checkmark.circle.fill" : "circle"
+      let statePresentation = w.statePresentation(for: row)
       completion.setPreferredSymbolConfiguration(.init(font: font(.title2)), forImageIn: .normal)
-      completion.setImage(UIImage(systemName: name), for: .normal)
-      completion.tintColor = canceled ? .secondaryLabel : UIColor(Kind.tasks.tint)
+      completion.setImage(UIImage(systemName: statePresentation.symbol), for: .normal)
+      completion.tintColor = statePresentation.tint == .secondary ? .secondaryLabel : UIColor(statePresentation.tint)
       completion.isEnabled = !row.trashed && environment.isEnabled
-      completion.accessibilityLabel = (canceled || done ? "Reopen " : "Complete ") + row.name
+      completion.accessibilityLabel = statePresentation.accessibilityLabel
       if let counts = w.plan.children?[row.id.uuidString], counts.count == 2 {
         subtasks.isHidden = false
         let face = font(.caption1, mono: true)

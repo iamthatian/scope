@@ -2,6 +2,7 @@
   import AppKit
   import Metal
   import QuartzCore
+  import SwiftUI
 
   // A frame is a single ordered stream of quads. All distances entering the shader
   // are screen points, including line thickness and the signed distance AA fringe.
@@ -263,6 +264,23 @@
       let accent = V(
         Float(rgb.redComponent), Float(rgb.greenComponent), Float(rgb.blueComponent), 1)
       let text = V(ink, ink, ink, 1)
+      let drawingAppearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+      func semanticVector(_ color: Color) -> V {
+        var out = neutral
+        let resolve = {
+          if let srgb = NSColor(color).usingColorSpace(.sRGB) {
+            out = V(
+              Float(srgb.redComponent), Float(srgb.greenComponent), Float(srgb.blueComponent),
+              Float(srgb.alphaComponent))
+          }
+        }
+        if let drawingAppearance {
+          drawingAppearance.performAsCurrentDrawingAppearance(resolve)
+        } else {
+          resolve()
+        }
+        return out
+      }
       quads.removeAll(keepingCapacity: true)
       batches = [(0, 0)]
       if projection != g.identity {
@@ -337,8 +355,12 @@
         let chosen = chosenKey(key)
         let hot = scene.hover == key
         let match = !matches.isEmpty && matches.contains(key)
+        let appearance = node.graphAppearance
         let icon =
-          chosen || match ? accent : node.state == "blocked" ? V(1, 0.55, 0.09, 1) : neutral
+          chosen || match
+          ? accent
+          : (node.state == "default" || appearance.color == HaruColors.statusNeutral
+            ? neutral : semanticVector(appearance.color))
         if overview {
           let d = max(3, min(10, 36 * s))
           shape(mid, d, d, d / 2, hot ? accent : icon, node.state == "completed" ? 1 : 0)
@@ -359,7 +381,7 @@
         }
         shape(mid, w, h, 7 * s, border, chosen ? 1.8 : 1)
         label(
-          "icon." + node.graphSymbol, node.graphSymbol, icon: true,
+          "icon." + appearance.symbol, appearance.symbol, icon: true,
           at: CGPoint(x: left + 12 * s, y: mid.y), width: 14,
           scale: s, color: icon)
         let start = left + 36 * s

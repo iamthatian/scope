@@ -115,21 +115,19 @@ struct TaskCompletionButton: View {
   @ObservedObject var w: TaskList
   let row: Todo
   var size: CGFloat = 14
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var body: some View {
-    let closed = row.completed != nil || row.canceled != nil
     #if os(iOS)
-      let minimum = CGSize(width: size + 4, height: 44)
+      let hitTarget: CGFloat = max(32, size + 12)
     #else
-      let minimum = CGSize(width: size + 2, height: size + 2)
+      let hitTarget: CGFloat = max(20, size + 6)
     #endif
-    let label = (closed ? String(localized: "Reopen ") : String(localized: "Complete ")) + row.name
-    TaskRowSymbol(name: row.canceled != nil ? "xmark.circle" : closed ? "checkmark.circle.fill" : "circle",
-      label: label, size: size, tint: closed ? Kind.tasks.tint : .secondary, minimum: minimum) {
-        withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) { w.toggle(row) }
-      }
-      .disabled(Privacy.shared.locked)
-      .taskHoverTip(closed ? "Reopen" : "Complete")
+    TaskStateControl(
+      w: w,
+      row: row,
+      size: size,
+      hitTarget: hitTarget,
+      disabled: Privacy.shared.locked
+    )
   }
 }
 
@@ -163,6 +161,8 @@ struct ScheduleArrangement: View {
       ScrollView {
         LazyVStack(spacing: 4) {
           ForEach(rows.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { row in
+            let dragRows = selection.contains(row.id) ? selected : [row]
+            let scope = DropPresentationID(paneID: ObjectIdentifier(w), surface: "schedule-arrangement")
             HStack(spacing: 7) {
               TaskCompletionButton(w: w, row: row)
               RecordAction(title: row.name, lines: 2, callout: true) {
@@ -173,7 +173,22 @@ struct ScheduleArrangement: View {
               }.fixedSize()
             }
             .padding(6).background(Kind.tasks.tint.opacity(selection.contains(row.id) ? 0.12 : 0), in: .rect(cornerRadius: 6))
-            .draggable((selection.contains(row.id) ? selected : [row]).map(\.referenceText).joined(separator: "\n"))
+            .sourceDragSource(
+              payload: { dragRows.map(\.referenceText).joined(separator: "\n") },
+              onBegin: { size in
+                DragSessionCoordinator.shared.beginTaskDrag(
+                  ids: dragRows.map(\.id),
+                  itemHeight: size.height,
+                  itemWidth: size.width,
+                  sourceKind: .other,
+                  sourceScope: scope
+                )
+              },
+              onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) },
+              preview: { size in
+                CalendarUnscheduledTaskPreview(name: row.name, showsBlockButton: false, measured: size)
+              }
+            )
           }
         }
       }

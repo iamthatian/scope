@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import Observation
 
-@MainActor private struct TaskTableSurface {
+@MainActor struct TaskTableSurface {
   let w: TaskList
   let sections: [TaskSection]
   let folded: Set<String>
@@ -61,6 +61,7 @@ import Observation
   enum Item: Hashable {
     case header(Int, String)
     case task(Int, UUID)
+    case insertionSlot
     case inlineSubtask(Int, UUID, Int)
     case habitsHeader(Int, String)
     case habit(Int, String, String)
@@ -70,7 +71,7 @@ import Observation
   @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     weak var table: NSTableView?
     private var parent: TaskTableSurface
-    private var items: [Item] = []
+    private(set) var items: [Item] = []
     /// A list can be mounted in both split panes. Only the table under the
     /// pointer may present the destination gap or commit the frozen proposal.
     private var dragScope: DropPresentationID? {
@@ -90,57 +91,45 @@ import Observation
     func observeDrag() {
       dragSubscription = DragSessionCoordinator.shared.$stateRevision.sink { [weak self] _ in
         guard let self else { return }
-        let suppressed = DragSessionCoordinator.shared.suppressedSourceTaskIDs(in: self.dragScope)
-        self.table?.enumerateAvailableRowViews { view, _ in
-          guard let cell = view.view(atColumn: 0) as? AppKitTaskCell else { return }
-          cell.setDragged(suppressed)
+        // While native settlement is animating into the frozen slot, keep the
+        // table geometry frozen until `concludeDragOperation` / `endDrag`.
+        if DragSessionCoordinator.shared.phase == .settling, self.frozenSlot != nil {
+          return
         }
-        self.refreshDragPresentation()
-        self.scheduleDragLayout(animated: true)
+        if DragSessionCoordinator.shared.phase == .idle {
+          self.frozenDestination = nil
+          self.frozenSlot = nil
+          self.frozenScreenRect = nil
+        }
+        let animated = DragSessionCoordinator.shared.phase != .idle
+        self.syncDragPresentation(animated: animated)
       }
     }
 
-    private func refreshDragPresentation() {
-      guard let table else { return }
-      let gap = dragGap()
-      table.enumerateAvailableRowViews { view, _ in
-        guard let cell = view.view(atColumn: 0) as? AppKitTaskCell else { return }
-        self.applyDragGap(to: cell, gap: gap)
-      }
-    }
-
-    private struct DragGap {
-      let row: Int
-      let targetID: UUID
+    struct DragSlotSpec: Equatable {
+      let sectionIndex: Int
+      let targetTaskID: UUID
       let before: Bool
       let indent: Int
       let nested: Bool
       let height: CGFloat
+      let destination: TaskDropDestination
     }
 
-    private func applyDragGap(to cell: AppKitTaskCell, gap: DragGap?) {
-      if let gap {
-        cell.showGap(targetID: gap.targetID, before: gap.before, indent: gap.indent,
-          nested: gap.nested, placeholderHeight: gap.height)
-      } else {
-        cell.showGap(targetID: nil, before: false, indent: 0, nested: false, placeholderHeight: 0)
-      }
-    }
+    private(set) var activeSlot: DragSlotSpec?
 
-    /// Visual gaps follow the destination's sibling position. After a parent
-    /// in a flattened outline, that space sits after the parent's subtree.
-    private func dragGap() -> DragGap? {
-      guard let table, table.numberOfRows == items.count else { return nil }
+    private func resolvedSlot() -> DragSlotSpec? {
+      if let frozenSlot { return frozenSlot }
       let drag = DragSessionCoordinator.shared
       guard case .taskDestination(let destination) = scopedProposal(),
         let sectionIndex = parent.sections.firstIndex(where: { $0.id == destination.containerID }),
         let anchorID = destination.beforeID ?? destination.afterID else { return nil }
       let section = parent.sections[sectionIndex]
-      guard let local = section.rows.firstIndex(where: { $0.id == anchorID }),
-        let anchorRow = items.firstIndex(of: .task(sectionIndex, anchorID)) else { return nil }
-      let before = destination.beforeID != nil
       let suppressed = drag.suppressedSourceTaskIDs(in: dragScope)
-      var row = anchorRow
+      guard let local = section.rows.firstIndex(where: { $0.id == anchorID }),
+        !suppressed.contains(anchorID) else { return nil }
+      let before = destination.beforeID != nil
+      var targetTaskID = anchorID
       if !before, !parent.flatView {
         let anchorDepth = parent.w.plan.depth[anchorID.uuidString] ?? 0
         var next = local + 1
@@ -148,36 +137,67 @@ import Observation
           let candidate = section.rows[next]
           let depth = parent.w.plan.depth[candidate.id.uuidString] ?? 0
           if depth <= anchorDepth { break }
-          if suppressed.contains(candidate.id) {
-            next += 1
-            continue
-          }
-          if let candidateRow = items.firstIndex(of: .task(sectionIndex, candidate.id)) {
-            row = candidateRow
+          if !suppressed.contains(candidate.id) {
+            targetTaskID = candidate.id
           }
           next += 1
         }
       }
-      guard case .task(_, let targetID) = items[row] else { return nil }
       let height = drag.dragSourceKind == .listRow
         ? (drag.draggedItemHeight ?? TaskRowMetrics.rowHeight) : TaskRowMetrics.rowHeight
       let nested = destination.parentID != nil && destination.parentID == destination.afterID?.uuidString
-      return DragGap(row: row, targetID: targetID, before: before, indent: destination.depth,
-        nested: nested, height: max(24, height))
+      return DragSlotSpec(
+        sectionIndex: sectionIndex,
+        targetTaskID: targetTaskID,
+        before: before,
+        indent: destination.depth,
+        nested: nested,
+        height: max(24, height),
+        destination: destination
+      )
+    }
+
+    private func syncDragPresentation(animated: Bool) {
+      guard let table else { return }
+      let oldItems = items
+      let oldSlot = activeSlot
+      let changed = rebuildIndex(parent)
+      if changed {
+        if !applyIncrementalDiff(from: oldItems, in: table, animated: animated) {
+          table.reloadData()
+        }
+      }
+      if let slot = activeSlot, let slotRow = items.firstIndex(of: .insertionSlot) {
+        if let cell = table.view(atColumn: 0, row: slotRow, makeIfNecessary: false) as? DragInsertionSlotCell {
+          cell.configure(
+            indent: slot.indent,
+            nested: slot.nested,
+            showsPriority: parent.properties.contains(.priority),
+            width: parent.listWidth
+          )
+        }
+        if !changed, let oldSlot, abs(oldSlot.height - slot.height) > 0.01 {
+          layoutVersion += 1
+          NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            table.noteHeightOfRows(withIndexesChanged: IndexSet(integer: slotRow))
+          }
+        }
+      }
     }
 
     private var offsets: [Int] = []
-    private var heights: [Int: CGFloat] = [:]
-    private var pending: [Int: CGFloat] = [:]
-    /// Measured base height of each row before any drag placeholder space.
+    /// Measured base height of each non-slot row (e.g. search excerpts, headers).
+    /// Drag presentation never mutates a task row's base height.
     private var baseHeights: [Item: CGFloat] = [:]
+    private var pendingHeightItems: Set<Item> = []
     private var layoutVersion = 0
-    private var cachedDragVersion = -1
-    private var cachedDragIDs = Set<UUID>()
-    private var cachedLogicalStarts: [CGFloat] = []
-    private var cachedLogicalHeights: [CGFloat] = []
-    private var animateNextLayout = false
+    private var cachedProjectedVersion = -1
+    private var cachedProjectedSlotHeight: CGFloat?
+    private var cachedProjectedStarts: [CGFloat] = []
+    private var cachedProjectedHeights: [CGFloat] = []
     private var frozenDestination: TaskDropDestination?
+    private var frozenSlot: DragSlotSpec?
     private var frozenScreenRect: NSRect?
     private var settledResult: Bool?
     private var scheduled = false
@@ -241,7 +261,7 @@ import Observation
       editing = w.editingRowID
 
       let oldItems = items
-      if !sameRows && rebuildIndex(value) {
+      if (!sameRows || hasDragPresentation) && rebuildIndex(value) {
         defer {
           if restore == nil, reveal == nil, !anchors.isEmpty {
             restoreViewport(anchors, table: table)
@@ -265,28 +285,20 @@ import Observation
         }
         if sameContext, previous.folded == value.folded,
           previous.habitsCollapsed == value.habitsCollapsed, moveSingleRow(from: oldItems, in: table) {
-          // The temporary reorder changes only positions. Keep its existing
-          // hosting graphs alive until authoritative row values arrive.
           if w.dropSections == nil { refreshVisibleRows(reuseTasks: false) }
-          if hasDragPresentation {
-            refreshDragPresentation()
-            syncDragHeights()
-            scheduleLayout(animated: true)
-          }
           if restore != nil || reveal != nil { scheduleLayout() }
           return
         }
-        heights.removeAll(keepingCapacity: true)
-        pending.removeAll(keepingCapacity: true)
+        if sameContext, applyIncrementalDiff(from: oldItems, in: table, animated: false) {
+          refreshVisibleRows(reuseTasks: false)
+          if restore != nil || reveal != nil { scheduleLayout() }
+          return
+        }
+        pendingHeightItems.removeAll(keepingCapacity: true)
         table.reloadData()
       } else {
         if resetSizes { invalidateSizes() }
         refreshVisibleRows(reuseTasks: reuseTasks)
-      }
-      if hasDragPresentation {
-        refreshDragPresentation()
-        syncDragHeights()
-        scheduleLayout(animated: true)
       }
       if restore != nil || reveal != nil { scheduleLayout() }
     }
@@ -352,11 +364,8 @@ import Observation
         (1...64).contains(items.count - old.count) else { return false }
       var inserted = IndexSet()
       var next = 0
-      var sizes = [Int: CGFloat](), measurements = [Int: CGFloat]()
       for row in items.indices {
         if next < old.count && items[row] == old[next] {
-          if let height = heights[next] { sizes[row] = height }
-          if let height = pending[next] { measurements[row] = height }
           next += 1
         } else {
           guard case .task = items[row], inserted.count < items.count - old.count else { return false }
@@ -364,10 +373,7 @@ import Observation
         }
       }
       guard next == old.count else { return false }
-      // When the changed suffix consists entirely of unmeasured tasks
-      // below the mounted rows, only the document length and footer move.
       if let first = inserted.first, first >= NSMaxRange(table.rows(in: table.visibleRect)),
-        heights.keys.allSatisfy({ $0 < first }), pending.keys.allSatisfy({ $0 < first }),
         items[first...].dropLast().allSatisfy({ if case .task = $0 { return true }; return false }) {
         var mounted = false
         table.enumerateAvailableRowViews { _, row in if row >= first { mounted = true } }
@@ -378,8 +384,6 @@ import Observation
           return true
         }
       }
-      heights = sizes
-      pending = measurements
       layoutVersion += 1
       NSAnimationContext.runAnimationGroup { context in
         context.duration = 0
@@ -391,9 +395,7 @@ import Observation
     private func moveSingleRow(from old: [Item], in table: NSTableView) -> Bool {
       guard old.count == items.count, table.numberOfRows == items.count,
         let lo = items.indices.first(where: { old[$0] != items[$0] }),
-        let hi = items.indices.last(where: { old[$0] != items[$0] }), lo < hi,
-        case .task(let group, _) = items[lo],
-        items[lo...hi].allSatisfy({ if case .task(group, _) = $0 { return true }; return false })
+        let hi = items.indices.last(where: { old[$0] != items[$0] }), lo < hi
       else { return false }
       let from: Int, to: Int
       if old[hi] == items[lo], old[lo..<hi].elementsEqual(items[(lo + 1)...hi]) {
@@ -403,19 +405,70 @@ import Observation
         from = lo
         to = hi
       } else { return false }
-
-      func remap(_ cache: [Int: CGFloat]) -> [Int: CGFloat] {
-        Dictionary(uniqueKeysWithValues: cache.map { row, value in
-          let shifted = row == from ? to : row + (from < to ? -1 : 1)
-          return ((lo...hi).contains(row) ? shifted : row, value)
-        })
-      }
-      heights = remap(heights)
-      pending = remap(pending)
       layoutVersion += 1
       NSAnimationContext.runAnimationGroup { context in
         context.duration = 0
         table.moveRow(at: from, to: to)
+      }
+      return true
+    }
+
+    // Incrementally insert, remove or move presentation items (such as the
+    // independent drag insertion slot or suppressed source rows) without
+    // resizing or reloading unrelated task cells.
+    private func applyIncrementalDiff(from old: [Item], in table: NSTableView, animated: Bool) -> Bool {
+      guard table.numberOfRows == old.count else { return false }
+      let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+      let duration: TimeInterval = animated && !reduceMotion ? DragDropTuning.displacementSpringResponse : 0
+
+      // Fast path: single item moved (e.g. insertion slot moving across rows).
+      if old.count == items.count,
+        let lo = items.indices.first(where: { old[$0] != items[$0] }),
+        let hi = items.indices.last(where: { old[$0] != items[$0] }), lo < hi {
+        let from: Int?
+        let to: Int?
+        if old[hi] == items[lo], old[lo..<hi].elementsEqual(items[(lo + 1)...hi]) {
+          from = hi; to = lo
+        } else if old[lo] == items[hi], old[(lo + 1)...hi].elementsEqual(items[lo..<hi]) {
+          from = lo; to = hi
+        } else {
+          from = nil; to = nil
+        }
+        if let from, let to {
+          NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            table.beginUpdates()
+            table.moveRow(at: from, to: to)
+            table.endUpdates()
+          }
+          return true
+        }
+      }
+
+      let oldSet = Set(old)
+      let newSet = Set(items)
+      let remainingOld = old.filter { newSet.contains($0) }
+      let remainingNew = items.filter { oldSet.contains($0) }
+      guard remainingOld == remainingNew else { return false }
+
+      var removed = IndexSet()
+      for i in old.indices where !newSet.contains(old[i]) { removed.insert(i) }
+      var inserted = IndexSet()
+      for i in items.indices where !oldSet.contains(items[i]) { inserted.insert(i) }
+      guard !removed.isEmpty || !inserted.isEmpty else { return true }
+
+      NSAnimationContext.runAnimationGroup { context in
+        context.duration = duration
+        context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        table.beginUpdates()
+        if !removed.isEmpty {
+          table.removeRows(at: removed, withAnimation: duration > 0 ? [.effectFade] : [])
+        }
+        if !inserted.isEmpty {
+          table.insertRows(at: inserted, withAnimation: duration > 0 ? [.effectFade] : [])
+        }
+        table.endUpdates()
       }
       return true
     }
@@ -429,20 +482,15 @@ import Observation
       let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
       if items.count > old.count {
         var inserted = IndexSet()
-        var nextHeights = [Int: CGFloat](), nextPending = [Int: CGFloat]()
         var oldIdx = 0
         for nextIdx in items.indices {
           if oldIdx < old.count && items[nextIdx] == old[oldIdx] {
-            if let value = heights[oldIdx] { nextHeights[nextIdx] = value }
-            if let value = pending[oldIdx] { nextPending[nextIdx] = value }
             oldIdx += 1
           } else {
             inserted.insert(nextIdx)
           }
         }
         guard oldIdx == old.count, !inserted.isEmpty else { return false }
-        heights = nextHeights
-        pending = nextPending
         layoutVersion += 1
         NSAnimationContext.runAnimationGroup { context in
           context.duration = reduceMotion ? 0 : 0.18
@@ -454,20 +502,15 @@ import Observation
         return true
       } else {
         var removed = IndexSet()
-        var nextHeights = [Int: CGFloat](), nextPending = [Int: CGFloat]()
         var nextIdx = 0
         for oldIdx in old.indices {
           if nextIdx < items.count && old[oldIdx] == items[nextIdx] {
-            if let value = heights[oldIdx] { nextHeights[nextIdx] = value }
-            if let value = pending[oldIdx] { nextPending[nextIdx] = value }
             nextIdx += 1
           } else {
             removed.insert(oldIdx)
           }
         }
         guard nextIdx == items.count, !removed.isEmpty else { return false }
-        heights = nextHeights
-        pending = nextPending
         layoutVersion += 1
         NSAnimationContext.runAnimationGroup { context in
           context.duration = reduceMotion ? 0 : 0.18
@@ -481,19 +524,21 @@ import Observation
     }
 
     private func rebuildIndex(_ value: TaskTableSurface) -> Bool {
+      let suppressed = DragSessionCoordinator.shared.suppressedSourceTaskIDs(in: dragScope)
+      let slot = resolvedSlot()
+      activeSlot = slot
       var next: [Item] = []
-      offsets.removeAll(keepingCapacity: true)
+      var nextOffsets: [Int] = []
       let depthMap = value.w.plan.depth
       let inlineParent = value.inlineSubtaskParentID
       for (index, section) in value.sections.enumerated() {
         let group = section.id
         if section.label != nil || section.day != nil {
           next.append(.header(index, group))
-          offsets.append(0)
+          nextOffsets.append(0)
           if value.folded.contains(section.id) { continue }
         }
         let rows = section.rows
-        // Locate where the temporary inline subtask row belongs (after parent's last visible descendant).
         var inlineInsertAfter: Int?
         var inlineDepth = 1
         if let inlineParent, let parentIdx = rows.firstIndex(where: { $0.id == inlineParent }) {
@@ -508,43 +553,54 @@ import Observation
           }
           inlineInsertAfter = last
         }
-        // Allow geometric growth for many small grouped sections.
         if value.sections.count == 1 {
-          let extra = inlineInsertAfter == nil ? 1 : 2
+          let extra = (inlineInsertAfter == nil ? 1 : 2) + (slot == nil ? 0 : 1)
           next.reserveCapacity(next.count + rows.count + extra)
+          nextOffsets.reserveCapacity(nextOffsets.count + rows.count + extra)
         }
         for offset in rows.indices {
-          next.append(.task(index, rows[offset].id))
-          offsets.append(offset)
+          let rowID = rows[offset].id
+          if suppressed.contains(rowID) { continue }
+          if let slot, slot.sectionIndex == index, slot.targetTaskID == rowID, slot.before {
+            next.append(.insertionSlot)
+            nextOffsets.append(0)
+          }
+          next.append(.task(index, rowID))
+          nextOffsets.append(offset)
+          if let slot, slot.sectionIndex == index, slot.targetTaskID == rowID, !slot.before {
+            next.append(.insertionSlot)
+            nextOffsets.append(0)
+          }
           if inlineInsertAfter == offset, let inlineParent {
             next.append(.inlineSubtask(index, inlineParent, inlineDepth))
-            offsets.append(offset)
+            nextOffsets.append(offset)
           }
         }
         if !section.habits.isEmpty {
           next.append(.habitsHeader(index, section.id))
-          offsets.append(0)
+          nextOffsets.append(0)
           if !value.habitsCollapsed {
             for (habitOffset, habit) in section.habits.enumerated() {
               next.append(.habit(index, section.id, habit.id))
-              offsets.append(habitOffset)
+              nextOffsets.append(habitOffset)
             }
           }
         }
       }
       if !value.remainder.isEmpty {
         next.append(.habitsHeader(-1, "remainder"))
-        offsets.append(0)
+        nextOffsets.append(0)
         if !value.habitsCollapsed {
           for (habitOffset, habit) in value.remainder.enumerated() {
             next.append(.habit(-1, "remainder", habit.id))
-            offsets.append(habitOffset)
+            nextOffsets.append(habitOffset)
           }
         }
       }
       next.append(.footer)
-      offsets.append(0)
+      nextOffsets.append(0)
 
+      offsets = nextOffsets
       guard items != next else { return false }
       items = next
       layoutVersion += 1
@@ -556,17 +612,24 @@ import Observation
     func tableView(_ table: NSTableView, shouldSelectRow row: Int) -> Bool { false }
 
     func tableView(_ table: NSTableView, heightOfRow row: Int) -> CGFloat {
-      if let height = heights[row] { return height }
-      switch items[row] {
-      case .header(let section, _): return section == 0 ? 34 : 48
-      case .habitsHeader: return 32
-      case .habit: return 34
-      case .footer: return 96
-      case .task, .inlineSubtask: return 34
-      }
+      guard items.indices.contains(row) else { return TaskRowMetrics.rowHeight }
+      return rowHeight(for: items[row])
     }
 
     func tableView(_ table: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
+      if case .insertionSlot = items[row] {
+        let key = NSUserInterfaceItemIdentifier("drag-insertion-slot")
+        let view = table.makeView(withIdentifier: key, owner: self) as? DragInsertionSlotCell ?? DragInsertionSlotCell()
+        view.identifier = key
+        let slot = activeSlot
+        view.configure(
+          indent: slot?.indent ?? 0,
+          nested: slot?.nested ?? false,
+          showsPriority: parent.properties.contains(.priority),
+          width: parent.listWidth
+        )
+        return view
+      }
       if case .inlineSubtask(_, let parentID, let depth) = items[row] {
         guard let style = cellStyle else { preconditionFailure("Inline subtask requested before table configuration") }
         let key = NSUserInterfaceItemIdentifier("inline-subtask")
@@ -595,6 +658,9 @@ import Observation
           self.reveal = id
           self.scheduleLayout()
         }
+        cell.subtreeDragProvider = { [weak self] sourceCell, roots in
+          self?.makeSubtreeDragBundle(from: sourceCell, roots: roots)
+        }
         configure(cell, row: row, style: style)
         return cell
       }
@@ -616,7 +682,6 @@ import Observation
       cell.updateSelection(parent.selecting, parent.selection.contains(section.rows[offsets[row]].id),
         above: neighbors.above, below: neighbors.below)
       measure(row, baseHeight: cell.baseHeight)
-      applyDragGap(to: cell, gap: dragGap())
     }
 
     private func selectedTask(at row: Int) -> Bool {
@@ -631,17 +696,14 @@ import Observation
 
     private func measure(_ row: Int, baseHeight: CGFloat) {
       guard items.indices.contains(row) else { return }
-      let size = ceil(baseHeight * 2) / 2
       let item = items[row]
-      let gap = hasDragPresentation ? dragGap() : nil
-      if baseHeights[item] == size, pending[row] == nil {
-        let desired = desiredHeight(forRow: row, base: size, gap: gap)
-        if abs((heights[row] ?? -1) - desired) < 0.01 { return }
-      }
+      if case .insertionSlot = item { return }
+      let size = ceil(baseHeight * 2) / 2
+      if baseHeights[item] == size { return }
       baseHeights[item] = size
       layoutVersion += 1
-      pending[row] = desiredHeight(forRow: row, base: size, gap: gap)
-      scheduleLayout(animated: hasDragPresentation)
+      pendingHeightItems.insert(item)
+      scheduleLayout()
     }
 
     private func configureHabit(_ cell: HabitTableCell, sectionIndex: Int, row: Int) {
@@ -658,7 +720,7 @@ import Observation
         let rows = i >= 0 ? parent.sections[i].habits : parent.remainder
         view.habitsHeader(rows, key: "habits:\(key)")
       case .footer: view.footer()
-      case .task, .inlineSubtask, .habit: return
+      case .task, .insertionSlot, .inlineSubtask, .habit: return
       }
       measure(row, baseHeight: view.height)
     }
@@ -667,13 +729,18 @@ import Observation
       guard let table else { return }
       table.enumerateAvailableRowViews { rowView, row in
         guard self.items.indices.contains(row), let view = rowView.view(atColumn: 0) as? NSView else { return }
+        if let slotCell = view as? DragInsertionSlotCell, case .insertionSlot = self.items[row],
+          let slot = self.activeSlot {
+          slotCell.configure(indent: slot.indent, nested: slot.nested,
+            showsPriority: self.parent.properties.contains(.priority), width: self.parent.listWidth)
+          return
+        }
         if let cell = view as? AppKitTaskCell, let style = self.cellStyle {
           if reuseTasks, case .task(let section, let id) = self.items[row], cell.task == id,
             cell.state == TaskCellState(self.parent.w, self.parent.sections[section].rows[self.offsets[row]]) {
             let neighbors = self.selectionNeighbors(row)
             cell.updateSelection(self.parent.selecting, self.parent.selection.contains(id),
               above: neighbors.above, below: neighbors.below)
-            self.applyDragGap(to: cell, gap: self.dragGap())
           } else {
             self.configure(cell, row: row, style: style)
           }
@@ -704,11 +771,8 @@ import Observation
     }
 
     private func invalidateSizes() {
-      guard let table else { return }
-      let visible = table.rows(in: table.visibleRect)
-      heights = heights.filter { NSLocationInRange($0.key, visible) }
-      pending = pending.filter { NSLocationInRange($0.key, visible) }
       baseHeights.removeAll(keepingCapacity: true)
+      pendingHeightItems.removeAll(keepingCapacity: true)
       layoutVersion += 1
       resetHeights = true
       scheduleLayout()
@@ -716,8 +780,7 @@ import Observation
 
     // Geometry callbacks can run inside AppKit layout. Batch the changed rows
     // on the next main-loop turn and keep the top visible row anchored.
-    private func scheduleLayout(animated: Bool = false) {
-      if animated { animateNextLayout = true }
+    private func scheduleLayout() {
       guard !scheduled else { return }
       scheduled = true
       DispatchQueue.main.async { [weak self] in self?.layoutRows() }
@@ -728,26 +791,28 @@ import Observation
       guard let table, !items.isEmpty else { return }
       let visible = table.visibleRect
       let anchor = table.rows(in: visible).location
-      let animated = animateNextLayout
-      animateNextLayout = false
       var y: CGFloat?
-      if resetHeights || !pending.isEmpty {
+      if resetHeights || !pendingHeightItems.isEmpty {
         let top = items.indices.contains(anchor) ? table.rect(ofRow: anchor).minY : nil
-        let changed = resetHeights ? IndexSet(integersIn: items.indices) : IndexSet(pending.keys)
-        resetHeights = false
-        heights.merge(pending) { _, new in new }
-        pending.removeAll(keepingCapacity: true)
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        NSAnimationContext.runAnimationGroup { context in
-          context.duration = animated && !reduceMotion ? DragDropTuning.displacementSpringResponse : 0
-          context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-          context.allowsImplicitAnimation = animated && !reduceMotion
-          table.noteHeightOfRows(withIndexesChanged: changed)
+        let changed: IndexSet
+        if resetHeights {
+          changed = IndexSet(integersIn: items.indices)
+        } else {
+          var set = IndexSet()
+          for (row, item) in items.enumerated() where pendingHeightItems.contains(item) {
+            set.insert(row)
+          }
+          changed = set
         }
-        // Keep the clip origin stable while dragging; changing it would move
-        // logical row geometry under a stationary pointer and feed back into
-        // destination resolution.
-        if let top, !animated { y = visible.minY + table.rect(ofRow: anchor).minY - top }
+        resetHeights = false
+        pendingHeightItems.removeAll(keepingCapacity: true)
+        if !changed.isEmpty {
+          NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            table.noteHeightOfRows(withIndexesChanged: changed)
+          }
+        }
+        if let top, !hasDragPresentation { y = visible.minY + table.rect(ofRow: anchor).minY - top }
       }
       if let restore {
         y = restore
@@ -765,85 +830,220 @@ import Observation
       }
     }
 
-    // MARK: - Drag presentation and container-owned hit testing
+    /// Computes the maximum relative depth below `roots` across all descendants
+    /// (including collapsed ones), with cycle protection.
+    func maxSubtreeRelativeDepth(for roots: [Todo]) -> Int {
+      guard !roots.isEmpty else { return 0 }
+      let all = parent.w.tasksByID
+      var childrenByParent: [String: [UUID]] = [:]
+      for task in all.values {
+        if let pid = task.parentID, !pid.isEmpty {
+          childrenByParent[pid, default: []].append(task.id)
+        }
+      }
+      var deepest = 0
+      var visited = Set<UUID>()
+      var stack: [(UUID, Int)] = roots.map { ($0.id, 0) }
+      while let (id, relDepth) = stack.popLast() {
+        guard visited.insert(id).inserted, relDepth < 64 else { continue }
+        if relDepth > deepest { deepest = relDepth }
+        if let kids = childrenByParent[id.uuidString] {
+          for kid in kids { stack.append((kid, relDepth + 1)) }
+        }
+      }
+      return deepest
+    }
 
-    private func fallbackHeight(forRow row: Int) -> CGFloat {
-      switch items[row] {
+    /// Builds a unified subtree drag preview and collects contiguous visible
+    /// descendants in the same section so dragging an expanded parent carries
+    /// its children cleanly without stranding them or crossing section boundaries.
+    func makeSubtreeDragBundle(from cell: AppKitTaskCell, roots: [Todo]) -> SubtreeDragBundle? {
+      guard let style = cellStyle, let primaryID = cell.task else { return nil }
+      let maxRelDepth = maxSubtreeRelativeDepth(for: roots)
+      let leading = TaskLeadingLayout(showsPriority: parent.properties.contains(.priority))
+      let primaryDepth = parent.flatView
+        ? 0 : TaskRowMetrics.clampedDepth(parent.w.plan.depth[primaryID.uuidString] ?? 0)
+      let visualStartX = leading.visualStartX(depth: primaryDepth)
+      let visualWidth = max(1, parent.listWidth - visualStartX - TaskRowMetrics.rowHighlightInset)
+
+      // In flat views, children do not sit contiguously under their parent, so
+      // carry only the grabbed row visually while still reporting subtree depth.
+      guard !parent.flatView else {
+        let rect = CGRect(x: visualStartX, y: 0, width: visualWidth, height: cell.baseHeight)
+        guard let image = NativeDragPreview.snapshot(
+          of: cell, rect: rect, padding: 10, cornerRadius: 7,
+          surface: boardColor(HaruColors.surfaceBase),
+          outline: NSColor.labelColor.withAlphaComponent(0.08), shadow: true
+        ) else { return nil }
+        return SubtreeDragBundle(
+          preview: image,
+          contentRect: rect,
+          carriedDescendantIDs: [],
+          maxRelativeDepth: maxRelDepth
+        )
+      }
+
+      var carriedIDs = Set<UUID>()
+      var primaryChildren: [(sectionIndex: Int, offset: Int, todo: Todo)] = []
+      let rootIDs = Set(roots.map(\.id))
+
+      for root in roots {
+        let rootDepth = TaskRowMetrics.clampedDepth(parent.w.plan.depth[root.id.uuidString] ?? 0)
+        for (sectionIndex, section) in parent.sections.enumerated() {
+          guard let local = section.rows.firstIndex(where: { $0.id == root.id }) else { continue }
+          var next = local + 1
+          while next < section.rows.count {
+            let candidate = section.rows[next]
+            let depth = TaskRowMetrics.clampedDepth(parent.w.plan.depth[candidate.id.uuidString] ?? 0)
+            if depth <= rootDepth { break }
+            if !rootIDs.contains(candidate.id) {
+              carriedIDs.insert(candidate.id)
+              if root.id == primaryID {
+                primaryChildren.append((sectionIndex, next, candidate))
+              }
+            }
+            next += 1
+          }
+          break
+        }
+      }
+
+      // Single-row visual preview (no expanded visible children under grabbed cell).
+      guard !primaryChildren.isEmpty else {
+        let rect = CGRect(x: visualStartX, y: 0, width: visualWidth, height: cell.baseHeight)
+        guard let image = NativeDragPreview.snapshot(
+          of: cell, rect: rect, padding: 10, cornerRadius: 7,
+          surface: boardColor(HaruColors.surfaceBase),
+          outline: NSColor.labelColor.withAlphaComponent(0.08), shadow: true
+        ) else { return nil }
+        return SubtreeDragBundle(
+          preview: image,
+          contentRect: rect,
+          carriedDescendantIDs: carriedIDs,
+          maxRelativeDepth: maxRelDepth
+        )
+      }
+
+      // Cap the stacked visual preview so massive subtrees stay readable and
+      // never exceed reasonable drag-image or insertion-slot bounds.
+      let maxPreviewChildren = 4
+      let shownChildren = primaryChildren.count > maxPreviewChildren
+        ? Array(primaryChildren.prefix(3)) : primaryChildren
+      let overflowCount = primaryChildren.count - shownChildren.count
+      let appearance = cell.effectiveAppearance
+
+      var capturedRows: [(cgImage: CGImage, size: CGSize)] = []
+      let parentRect = CGRect(x: visualStartX, y: 0, width: visualWidth, height: cell.baseHeight)
+      guard let parentCG = NativeDragPreview.captureCGImage(
+        of: cell, rect: parentRect, appearance: appearance
+      ) else { return nil }
+      capturedRows.append((parentCG, parentRect.size))
+
+      for child in shownChildren {
+        let childCell: AppKitTaskCell
+        if let table,
+          let rowIdx = items.firstIndex(of: .task(child.sectionIndex, child.todo.id)),
+          let mounted = table.view(atColumn: 0, row: rowIdx, makeIfNecessary: false) as? AppKitTaskCell {
+          childCell = mounted
+        } else {
+          // Child is scrolled offscreen: render via a temporary offscreen cell.
+          let offscreen = AppKitTaskCell(
+            frame: CGRect(x: 0, y: 0, width: parent.listWidth, height: TaskRowMetrics.rowHeight)
+          )
+          let section = parent.sections[child.sectionIndex]
+          let destination = TaskSection(day: section.day, label: section.label,
+            stage: section.stage, listID: section.listID, milestoneID: section.milestoneID, rows: [])
+          offscreen.configure(parent.w, row: child.todo, section: destination,
+            properties: parent.properties, compactSubtasks: parent.compactSubtasks,
+            flatView: false, width: parent.listWidth, artwork: cellArtwork, style: style)
+          offscreen.frame = CGRect(x: 0, y: 0, width: parent.listWidth, height: offscreen.baseHeight)
+          offscreen.layoutSubtreeIfNeeded()
+          childCell = offscreen
+        }
+        let childRect = CGRect(x: visualStartX, y: 0, width: visualWidth, height: childCell.baseHeight)
+        if let childCG = NativeDragPreview.captureCGImage(
+          of: childCell, rect: childRect, appearance: appearance
+        ) {
+          capturedRows.append((childCG, childRect.size))
+        }
+      }
+
+      let overflowHeight: CGFloat = 26
+      let overflowText: String? = overflowCount > 0
+        ? "+\(overflowCount) more \(overflowCount == 1 ? "subtask" : "subtasks")" : nil
+      let contentHeight = capturedRows.reduce(CGFloat(0)) { $0 + $1.size.height }
+        + (overflowText != nil ? overflowHeight : 0)
+      let scale = table?.window?.backingScaleFactor ?? style.scale
+      guard let stackedImage = NativeDragPreview.composeStack(
+        rows: capturedRows,
+        overflowText: overflowText,
+        overflowHeight: overflowHeight,
+        overflowLeadingInset: max(20, leading.contentX(depth: primaryDepth + 1) - visualStartX),
+        width: visualWidth,
+        padding: 10,
+        cornerRadius: 7,
+        surface: boardColor(HaruColors.surfaceBase),
+        outline: NSColor.labelColor.withAlphaComponent(0.08),
+        shadow: true,
+        scale: scale,
+        appearance: appearance
+      ) else { return nil }
+
+      return SubtreeDragBundle(
+        preview: stackedImage,
+        contentRect: CGRect(x: visualStartX, y: 0, width: visualWidth, height: contentHeight),
+        carriedDescendantIDs: carriedIDs,
+        maxRelativeDepth: maxRelDepth
+      )
+    }
+
+    // MARK: - Unified projected geometry for hit testing and settlement
+
+    private func fallbackHeight(for item: Item) -> CGFloat {
+      switch item {
       case .header(let section, _): return section == 0 ? 34 : 48
       case .habitsHeader: return 32
       case .habit: return 34
       case .footer: return 96
-      case .task, .inlineSubtask: return TaskRowMetrics.rowHeight
+      case .task, .inlineSubtask, .insertionSlot: return TaskRowMetrics.rowHeight
       }
     }
 
-    private func baseHeight(forRow row: Int) -> CGFloat {
-      let item = items[row]
+    private func rowHeight(for item: Item) -> CGFloat {
+      if case .insertionSlot = item {
+        return activeSlot?.height ?? TaskRowMetrics.rowHeight
+      }
       if let base = baseHeights[item] { return base }
-      if case .task = item { return TaskRowMetrics.rowHeight }
-      return heights[row] ?? fallbackHeight(forRow: row)
+      return fallbackHeight(for: item)
     }
 
-    private func desiredHeight(forRow row: Int, base: CGFloat, gap: DragGap?) -> CGFloat {
-      guard case .task(_, let id) = items[row] else { return base }
-      let suppressed = DragSessionCoordinator.shared.suppressedSourceTaskIDs(in: dragScope)
-      // NSTableView requires a positive height; the source cell is also
-      // alpha-zero, so this leaves no visible footprint.
-      if suppressed.contains(id) { return 0.5 }
-      if let gap, gap.row == row { return base + max(0, gap.height) }
-      return base
-    }
-
-    private func syncDragHeights() {
-      guard let table, table.numberOfRows == items.count else { return }
-      let gap = dragGap()
-      for row in items.indices {
-        let base = baseHeight(forRow: row)
-        let desired = desiredHeight(forRow: row, base: base, gap: gap)
-        let committed = heights[row] ?? fallbackHeight(forRow: row)
-        if abs(committed - desired) <= 0.01 {
-          pending.removeValue(forKey: row)
-        } else {
-          pending[row] = desired
-        }
-      }
-    }
-
-    private func scheduleDragLayout(animated: Bool) {
-      syncDragHeights()
-      scheduleLayout(animated: animated)
-    }
-
-    private func logicalLayout() -> (starts: [CGFloat], heights: [CGFloat]) {
-      let suppressed = DragSessionCoordinator.shared.suppressedSourceTaskIDs(in: dragScope)
-      if cachedDragVersion == layoutVersion, cachedDragIDs == suppressed,
-        cachedLogicalStarts.count == items.count {
-        return (cachedLogicalStarts, cachedLogicalHeights)
+    /// Single authoritative row geometry shared by `tableView(_:heightOfRow:)`,
+    /// pointer hit testing (`draggingUpdated`), and settlement targeting.
+    func projectedLayout() -> (starts: [CGFloat], heights: [CGFloat]) {
+      let slotHeight = activeSlot?.height
+      if cachedProjectedVersion == layoutVersion, cachedProjectedSlotHeight == slotHeight,
+        cachedProjectedStarts.count == items.count {
+        return (cachedProjectedStarts, cachedProjectedHeights)
       }
       var starts = [CGFloat]()
       var heights = [CGFloat]()
       starts.reserveCapacity(items.count)
       heights.reserveCapacity(items.count)
       var y: CGFloat = 0
-      for row in items.indices {
+      for item in items {
         starts.append(y)
-        let height: CGFloat
-        if case .task(_, let id) = items[row], suppressed.contains(id) {
-          height = 0
-        } else {
-          height = baseHeight(forRow: row)
-        }
-        heights.append(height)
-        y += height
+        let h = rowHeight(for: item)
+        heights.append(h)
+        y += h
       }
-      cachedDragVersion = layoutVersion
-      cachedDragIDs = suppressed
-      cachedLogicalStarts = starts
-      cachedLogicalHeights = heights
+      cachedProjectedVersion = layoutVersion
+      cachedProjectedSlotHeight = slotHeight
+      cachedProjectedStarts = starts
+      cachedProjectedHeights = heights
       return (starts, heights)
     }
 
-    private func taskRow(atDocumentY y: CGFloat, starts: [CGFloat], heights: [CGFloat]) -> Int? {
+    private func rowIndex(atDocumentY y: CGFloat, starts: [CGFloat], heights: [CGFloat]) -> Int? {
       guard !starts.isEmpty else { return nil }
       var lo = 0, hi = starts.count - 1, index = 0
       while lo <= hi {
@@ -855,12 +1055,7 @@ import Observation
           hi = mid - 1
         }
       }
-      var row = index
-      while row < starts.count, heights[row] <= 0 { row += 1 }
-      if row < starts.count, starts[row] <= y, y < starts[row] + heights[row] { return row }
-      row = index
-      while row >= 0, heights[row] <= 0 { row -= 1 }
-      if row >= 0, starts[row] <= y, y < starts[row] + heights[row] { return row }
+      if starts[index] <= y, y < starts[index] + heights[index] { return index }
       return nil
     }
 
@@ -897,10 +1092,19 @@ import Observation
         clearTableProposal()
         return []
       }
-      let layout = logicalLayout()
+      let layout = projectedLayout()
       let point = table.convert(sender.draggingLocation, from: nil)
-      guard let row = taskRow(atDocumentY: point.y, starts: layout.starts, heights: layout.heights),
-        case .task(let groupIndex, _) = items[row], offsets.indices.contains(row) else {
+      guard let row = rowIndex(atDocumentY: point.y, starts: layout.starts, heights: layout.heights),
+        items.indices.contains(row) else {
+        clearTableProposal()
+        return []
+      }
+      // Pointer is hovering directly inside the open insertion slot: hold the
+      // active destination steady so the slot never oscillates under the cursor.
+      if case .insertionSlot = items[row], destination(in: scopedProposal()) != nil {
+        return .move
+      }
+      guard case .task(let groupIndex, _) = items[row], offsets.indices.contains(row) else {
         clearTableProposal()
         return []
       }
@@ -912,7 +1116,7 @@ import Observation
       let previousIndent = drag.lastIndentTargetID == targetID ? drag.lastResolvedIndent : nil
       let depth = parent.flatView
         ? 0 : TaskRowMetrics.clampedDepth(parent.w.plan.depth[targetID] ?? 0)
-      let base = baseHeight(forRow: row)
+      let rowHeight = layout.heights[row]
       let localY = point.y - layout.starts[row]
       let isGrouped = section.stage != nil || section.day != nil
         || (parent.w.filter.grouping != nil && parent.w.filter.grouping != "None")
@@ -921,7 +1125,7 @@ import Observation
         draggedIDs: drag.activeTaskIDSet,
         targetRow: target,
         targetDepth: depth,
-        rowHeight: base,
+        rowHeight: rowHeight,
         location: CGPoint(x: 0, y: localY),
         allByID: parent.w.tasksByID,
         isManuallySorted: parent.w.filter.sort == nil,
@@ -929,7 +1133,8 @@ import Observation
         sectionID: section.id,
         previousIndent: previousIndent,
         previousProposal: scopedProposal(),
-        horizontalDelta: delta
+        horizontalDelta: delta,
+        draggedSubtreeDepth: drag.draggedSubtreeDepth
       )
       if drag.lastIndentTargetID != targetID {
         if let previous = drag.lastIndentTargetID { drag.springLoader.cancelHover(for: previous) }
@@ -968,29 +1173,39 @@ import Observation
       drag.lastIndentTargetID = nil
       drag.lastResolvedIndent = nil
       frozenDestination = nil
+      frozenSlot = nil
       frozenScreenRect = nil
       clearTableProposal()
     }
 
-    private func placeholderScreenRect(for destination: TaskDropDestination) -> NSRect? {
-      guard let table, let window = table.window, let gap = dragGap() else { return nil }
-      let rowRect = table.rect(ofRow: gap.row)
-      let base = baseHeight(forRow: gap.row)
-      let y = gap.before ? rowRect.minY : rowRect.minY + base
+    /// Computes the screen-space landing rect from the unified projected
+    /// layout (never from an animating `table.rect(ofRow:)`).
+    private func placeholderScreenRect(for slot: DragSlotSpec) -> NSRect? {
+      guard let table, let window = table.window,
+        let slotRow = items.firstIndex(of: .insertionSlot) else { return nil }
+      let layout = projectedLayout()
+      guard layout.starts.indices.contains(slotRow) else { return nil }
       let rect = TaskLeadingLayout(showsPriority: parent.properties.contains(.priority))
-        .visualRect(depth: gap.indent, width: parent.listWidth, y: y, height: gap.height)
+        .visualRect(depth: slot.indent, width: parent.listWidth, y: layout.starts[slotRow], height: layout.heights[slotRow])
       return window.convertToScreen(table.convert(rect, to: nil))
     }
 
     func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
       let drag = DragSessionCoordinator.shared
-      guard let destination = destination(in: scopedProposal()) else {
+      guard let destination = destination(in: scopedProposal()),
+        let slot = resolvedSlot() else {
         frozenDestination = nil
+        frozenSlot = nil
         frozenScreenRect = nil
         return false
       }
+      // Ensure the insertion slot is materialized in `items` before freezing.
+      if items.firstIndex(of: .insertionSlot) == nil {
+        syncDragPresentation(animated: false)
+      }
       frozenDestination = destination
-      frozenScreenRect = placeholderScreenRect(for: destination)
+      frozenSlot = slot
+      frozenScreenRect = placeholderScreenRect(for: slot)
       if drag.localPayload != nil, frozenScreenRect != nil {
         sender.animatesToDestination = true
         drag.beginSettlement()
@@ -1005,6 +1220,7 @@ import Observation
         let sectionIndex = parent.sections.firstIndex(where: { $0.id == destination.containerID })
       else {
         frozenDestination = nil
+        frozenSlot = nil
         frozenScreenRect = nil
         return false
       }
@@ -1015,6 +1231,7 @@ import Observation
       }
       frozenDestination = nil
       frozenScreenRect = nil
+      if !local { frozenSlot = nil }
 
       let events = parent.w.droppedCalendarEvents(from: values)
       if !events.isEmpty {
@@ -1056,10 +1273,51 @@ import Observation
     func concludeDragOperation(_ sender: NSDraggingInfo?) {
       guard let result = settledResult else { return }
       settledResult = nil
+      frozenSlot = nil
       let drag = DragSessionCoordinator.shared
       if drag.localPayload != nil {
         drag.endDrag(committed: result)
       }
+    }
+  }
+}
+
+/// Independent presentation-only row for list drag-and-drop insertion slots.
+/// Keeping the slot separate from `AppKitTaskCell` ensures task cells never
+/// resize or repaint gaps during a drag.
+@MainActor private final class DragInsertionSlotCell: NSTableCellView {
+  override var isFlipped: Bool { true }
+  private var indent: Int = 0
+  private var nested: Bool = false
+  private var showsPriority: Bool = true
+  private var listWidth: CGFloat = 0
+
+  func configure(indent: Int, nested: Bool, showsPriority: Bool, width: CGFloat) {
+    let changed = self.indent != indent || self.nested != nested
+      || self.showsPriority != showsPriority || abs(self.listWidth - width) > 0.5
+    self.indent = indent
+    self.nested = nested
+    self.showsPriority = showsPriority
+    self.listWidth = width
+    if changed { needsDisplay = true }
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    let inset: CGFloat = 2
+    let width = listWidth > 0 ? listWidth : bounds.width
+    let height = max(0, bounds.height - inset * 2)
+    guard height > 1, width > 1 else { return }
+    let rect = TaskLeadingLayout(showsPriority: showsPriority)
+      .visualRect(depth: indent, width: width, y: inset, height: height)
+    let radius = DragDropTuning.previewCornerRadius
+    let shape = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+    let tint = boardColor(Kind.tasks.tint)
+    tint.withAlphaComponent(nested ? 0.11 : 0.075).setFill()
+    shape.fill()
+    if nested {
+      tint.withAlphaComponent(0.35).setStroke()
+      shape.setLineDash([3, 2], count: 2, phase: 0)
+      shape.stroke()
     }
   }
 }
@@ -1091,6 +1349,7 @@ struct TaskCellState: Equatable {
   let children: [Int]?
   let blocked: Bool
   let stage, parent: String?
+  let statusLabelMode: TaskStatusLabelMode
   let query: String
   let titleOnly: Bool
   let excerpt: String?
@@ -1109,6 +1368,7 @@ struct TaskCellState: Equatable {
     blocked = w.plan.blocked.contains(row.id)
     stage = w.plan.stages?[key]
     parent = row.parentID.flatMap { w.item(UUID(uuidString: $0))?.name }
+    statusLabelMode = w.statusLabelMode
     query = w.query
     titleOnly = w.filter.titleOnly
     excerpt = w.searchPassage(row.id)?.0
@@ -1195,6 +1455,8 @@ final class TaskListTable: NSView, NSTextFieldDelegate {
   private let w: TaskList
   private var source: TaskTableSurface.Coordinator?
   private var scroll: NSScrollView?
+  var tableViewForTesting: NSTableView? { scroll?.documentView as? NSTableView }
+  var coordinatorForTesting: TaskTableSurface.Coordinator? { source }
   private let add = BoardFlipped()
   private let field = NSTextField()
   private let empty = ListAccessory()
@@ -1788,36 +2050,91 @@ private final class ListAccessory: NSView {
       bounds.fill()
     }
   }
-  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { targeted = true; return .move }
-  override func draggingExited(_ sender: NSDraggingInfo?) { targeted = false }
+  private func canAccept(_ sender: NSDraggingInfo) -> Bool {
+    guard let w = model, !w.isHistory, w.scope != .trash else { return false }
+    if !DragSessionCoordinator.shared.activeTaskIDs.isEmpty { return true }
+    let values = taskDropValues(sender)
+    return !w.droppedTasks(from: values).isEmpty || !w.droppedCalendarEvents(from: values).isEmpty
+  }
+
+  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    draggingUpdated(sender)
+  }
+  override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    guard canAccept(sender) else {
+      targeted = false
+      return []
+    }
+    targeted = true
+    if let section, let w = model, w.isSectionFolded(section) {
+      let id = section.id
+      DragSessionCoordinator.shared.springLoader.hover(
+        id: "section:\(id)",
+        delay: DragDropTuning.sidebarSpringLoadDelay,
+        expand: { [weak w] in
+          guard let w, w.foldedSections.contains(id) else { return false }
+          w.foldedSections.remove(id)
+          return true
+        },
+        revert: { [weak w] in
+          w?.foldedSections.insert(id)
+        }
+      )
+    }
+    return sender.draggingSourceOperationMask.contains(.move) ? .move : .copy
+  }
+  override func draggingExited(_ sender: NSDraggingInfo?) {
+    targeted = false
+    if let section {
+      DragSessionCoordinator.shared.springLoader.cancelHover(for: "section:\(section.id)")
+    }
+  }
+  override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    guard canAccept(sender) else {
+      targeted = false
+      return false
+    }
+    if DragSessionCoordinator.shared.localPayload != nil, let window {
+      let targetRect = window.convertToScreen(convert(bounds, to: nil))
+      settleDraggingItems(sender, toScreen: targetRect)
+      DragSessionCoordinator.shared.beginSettlement()
+    }
+    return true
+  }
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
     targeted = false
+    if let section {
+      DragSessionCoordinator.shared.springLoader.cancelHover(for: "section:\(section.id)")
+    }
     guard let w = model else { return false }
     let values = taskDropValues(sender)
     let events = w.droppedCalendarEvents(from: values)
+    let ok: Bool
     if let section {
-      let ok = events.isEmpty ? w.moveTasks(w.droppedTasks(from: values), to: section) : w.createTasks(from: events, in: section)
+      ok = events.isEmpty ? w.moveTasks(w.droppedTasks(from: values), to: section) : w.createTasks(from: events, in: section)
       if ok { w.foldedSections.remove(section.id) }
-      return ok
+    } else if !events.isEmpty {
+      ok = w.createTasks(from: events, in: w.sections.last)
+    } else {
+      let tasks = w.droppedTasks(from: values)
+      if tasks.isEmpty {
+        ok = false
+      } else if let lastSection = w.sections.last, w.moveTasks(tasks, to: lastSection) {
+        ok = true
+      } else if !w.group.isEmpty {
+        ok = w.changeFromDrop(tasks, "project", .project(w.group))
+      } else if w.scope == .inbox {
+        ok = w.changeFromDrop(tasks, "project")
+      } else if w.scope == .today {
+        ok = w.changeFromDrop(tasks, "schedule", .date(Date()))
+      } else {
+        ok = false
+      }
     }
-    if !events.isEmpty {
-      return w.createTasks(from: events, in: w.sections.last)
+    if DragSessionCoordinator.shared.localPayload == nil {
+      DragSessionCoordinator.shared.endDrag(committed: ok)
     }
-    let tasks = w.droppedTasks(from: values)
-    guard !tasks.isEmpty else { return false }
-    if let lastSection = w.sections.last, w.moveTasks(tasks, to: lastSection) {
-      return true
-    }
-    if !w.group.isEmpty {
-      return w.changeFromDrop(tasks, "project", .project(w.group))
-    }
-    if w.scope == .inbox {
-      return w.changeFromDrop(tasks, "project")
-    }
-    if w.scope == .today {
-      return w.changeFromDrop(tasks, "schedule", .date(Date()))
-    }
-    return false
+    return ok
   }
 }
 

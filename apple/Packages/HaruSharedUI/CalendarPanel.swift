@@ -81,6 +81,7 @@
     @CalendarPanelState private var timePreview: DropProposal = .none
     @CalendarPanelState private var timedTaskID: UUID?
     @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
       private let touchSize: CGFloat = 44
     #else
@@ -586,7 +587,7 @@
         .haruTooltip(unscheduledExpanded ? "Hide unscheduled tasks" : "Show unscheduled tasks")
 
         if unscheduledExpanded {
-          if tasks.isEmpty {
+          if tasks.isEmpty && !unscheduledDropTargeted {
             Text("Drop a scheduled task here to unschedule it")
               .font(.system(size: 11.5))
               .foregroundStyle(.tertiary)
@@ -594,12 +595,20 @@
               .padding(.vertical, 2)
           } else {
             VStack(alignment: .leading, spacing: 3) {
+              if unscheduledDropTargeted {
+                DropInsertionGapView(
+                  indentLevel: 0,
+                  leadingBase: 0,
+                  height: dragCoordinator.draggedItemHeight ?? 28
+                )
+              }
               ForEach(tasks.prefix(16)) { row in
+                let suppressed = dragCoordinator.isSourceSuppressed(row.id, in: dragScope)
                 SourceSizedDragSource(
                   payload: { row.referenceText },
                   onBegin: { size in
                     dragCoordinator.beginTaskDrag(ids: [row.id], itemHeight: size.height,
-                      itemWidth: size.width, sourceKind: .other)
+                      itemWidth: size.width, sourceKind: .other, sourceScope: dragScope)
                   },
                   onEnd: { dragCoordinator.endDrag(committed: $0) },
                   preview: { size in
@@ -632,8 +641,12 @@
                   .background(HaruColors.primaryTone(opacity: 0.035), in: .rect(cornerRadius: 6))
                   .contentShape(Rectangle())
                 }
+                .frame(height: suppressed ? 0 : nil)
+                .clipped()
+                .opacity(suppressed ? 0 : 1)
               }
             }
+            .animation(reduceMotion ? nil : DragDropTuning.displacementSpring, value: unscheduledDropTargeted)
           }
         }
       }
@@ -894,7 +907,9 @@
                   SourceSizedDragSource(
                     payload: { eventDragPayload(event) },
                     onBegin: { _ in
-                      dragCoordinator.beginEventDrag(payload: event.identifier)
+                      let mins = max(15, Int(event.end.timeIntervalSince(event.start) / 60))
+                      dragCoordinator.beginEventDrag(payload: event.identifier,
+                        durationMinutes: mins, sourceScope: dragScope)
                     },
                     onEnd: { ok in
                       if dragCoordinator.activeEventPayload == event.identifier {
@@ -930,11 +945,12 @@
                   }
                 }
                 ForEach(tasks) { task in
+                  let suppressed = dragCoordinator.isSourceSuppressed(task.id, in: dragScope)
                   SourceSizedDragSource(
                     payload: { task.referenceText },
                     onBegin: { size in
                       dragCoordinator.beginTaskDrag(ids: [task.id], itemHeight: size.height,
-                        itemWidth: size.width, sourceKind: .other)
+                        itemWidth: size.width, sourceKind: .other, sourceScope: dragScope)
                     },
                     onEnd: { dragCoordinator.endDrag(committed: $0) },
                     preview: { size in
@@ -942,12 +958,7 @@
                     }
                   ) {
                     HStack(spacing: 4) {
-                      Button { w.toggle(task) } label: {
-                        Image(systemName: "circle")
-                          .font(.system(size: 10.5))
-                          .foregroundStyle(.secondary)
-                      }.buttonStyle(.plain)
-                      .haruTooltip(String(localized: "Complete task"))
+                      TaskStateControl(w: w, row: task, size: 11, hitTarget: 16)
                       Button { w.jump(task) } label: {
                         Text(task.name)
                           .font(.system(size: 11))
@@ -963,9 +974,20 @@
                     .background(HaruColors.primaryTone(opacity: 0.035), in: .rect(cornerRadius: 5))
                     .contentShape(Rectangle())
                   }
+                  .frame(height: suppressed ? 0 : nil)
+                  .clipped()
+                  .opacity(suppressed ? 0 : 1)
+                }
+                if isTargeted {
+                  DropInsertionGapView(
+                    indentLevel: 0,
+                    leadingBase: 0,
+                    height: min(32, dragCoordinator.draggedItemHeight ?? 24)
+                  )
                 }
                 Spacer(minLength: 16)
               }
+              .animation(reduceMotion ? nil : DragDropTuning.displacementSpring, value: isTargeted)
               .padding(7)
               .frame(maxWidth: .infinity, minHeight: 280, alignment: .topLeading)
               .background(
@@ -1022,7 +1044,11 @@
                 let accent = eventColor(event)
                 SourceSizedDragSource(
                   payload: { eventDragPayload(event) },
-                  onBegin: { _ in dragCoordinator.beginEventDrag(payload: event.identifier) },
+                  onBegin: { _ in
+                    let mins = max(15, Int(event.end.timeIntervalSince(event.start) / 60))
+                    dragCoordinator.beginEventDrag(payload: event.identifier,
+                      durationMinutes: mins, sourceScope: dragScope)
+                  },
                   onEnd: { ok in
                     if dragCoordinator.activeEventPayload == event.identifier {
                       dragCoordinator.endDrag(committed: ok)
@@ -1046,7 +1072,7 @@
                   payload: { task.referenceText },
                   onBegin: { size in
                     dragCoordinator.beginTaskDrag(ids: [task.id], itemHeight: size.height,
-                      itemWidth: size.width, sourceKind: .other)
+                      itemWidth: size.width, sourceKind: .other, sourceScope: dragScope)
                   },
                   onEnd: { dragCoordinator.endDrag(committed: $0) },
                   preview: { size in
@@ -1292,23 +1318,11 @@
           }
 
           if isTargeted {
-            HStack(spacing: 6) {
-              RoundedRectangle(cornerRadius: 1.5)
-                .fill(Kind.tasks.tint)
-                .frame(width: 2.5, height: 16)
-              Text("Schedule for \(cal.isDateInToday(day) ? "Today" : day.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()))")
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Kind.tasks.tint)
-              Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(Kind.tasks.tint.opacity(0.09), in: .rect(cornerRadius: 6))
-            .overlay(
-              RoundedRectangle(cornerRadius: 6)
-                .stroke(Kind.tasks.tint.opacity(0.35), lineWidth: 1)
+            DropInsertionGapView(
+              indentLevel: 0,
+              leadingBase: 0,
+              height: dragCoordinator.draggedItemHeight ?? 30
             )
-            .transition(.opacity)
           } else if tasks.isEmpty && events.isEmpty && habits.isEmpty {
             Text("No events or planned tasks")
               .font(.system(size: 11.5))
@@ -1317,12 +1331,13 @@
               .padding(.vertical, 2)
           }
         }
+        .animation(reduceMotion ? nil : DragDropTuning.displacementSpring, value: isTargeted)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .haruStringDrop { values, _ in
           scheduleDroppedTasks(values, on: day)
         } isTargeted: { targeted in
-          withAnimation(.snappy(duration: 0.14)) {
+          withAnimation(reduceMotion ? nil : DragDropTuning.displacementSpring) {
             if targeted {
               targetedDay = day
             } else if targetedDay.map({ cal.isDate($0, inSameDayAs: day) }) == true {
@@ -1370,7 +1385,8 @@
       }
 
       let activeDraggedTask: Todo? = timedTaskID.flatMap { w.item($0) }
-      let previewMinutes = max(15, activeDraggedTask?.duration ?? 30)
+      let previewMinutes = max(15,
+        dragCoordinator.activeEventDurationMinutes ?? activeDraggedTask?.duration ?? 30)
 
       return VStack(alignment: .leading, spacing: 6) {
         if !allDayEvents.isEmpty || !tasks.isEmpty {
@@ -1446,7 +1462,10 @@
               )
               .sourceDragSource(
                 payload: { eventDragPayload(event) },
-                onBegin: { _ in dragCoordinator.beginEventDrag(payload: event.identifier) },
+                onBegin: { _ in
+                  dragCoordinator.beginEventDrag(payload: event.identifier,
+                    durationMinutes: displayMinutes, sourceScope: dragScope)
+                },
                 onEnd: { ok in
                   if dragCoordinator.activeEventPayload == event.identifier {
                     dragCoordinator.endDrag(committed: ok)
@@ -1493,7 +1512,8 @@
 
           ForEach(habits) { habit in
             if let time = habit.plannedTime {
-              let height = max(30, CGFloat(habit.record.habit?.duration ?? 30) * hourHeight / 60)
+              let durationMinutes = max(15, habit.record.habit?.duration ?? 30)
+              let height = max(30, CGFloat(durationMinutes) * hourHeight / 60)
               HStack(spacing: 6) {
                 HabitCell(w: w, progress: habit)
                 Button(habit.record.name) { w.openHabit(habit.record) }.buttonStyle(.plain).lineLimit(1)
@@ -1504,7 +1524,24 @@
               .background(Kind.tasks.tint.opacity(0.12), in: .rect(cornerRadius: 6))
               .padding(.leading, 42).padding(.trailing, 4)
               .offset(y: max(0, yForDate(time)))
-              .draggable("haru-habit|" + habit.record.id + "|" + HabitGoal.dayKey(day))
+              .sourceDragSource(
+                payload: { "haru-habit|" + habit.record.id + "|" + HabitGoal.dayKey(day) },
+                onBegin: { _ in
+                  dragCoordinator.beginHabitDrag(
+                    id: UUID(uuidString: habit.record.id) ?? UUID(),
+                    durationMinutes: durationMinutes,
+                    sourceScope: dragScope
+                  )
+                },
+                onEnd: { dragCoordinator.endDrag(committed: $0) },
+                preview: { size in
+                  CalendarTimeBlockPreview(
+                    title: habit.record.name,
+                    timeMinutes: "\(time.formatted(date: .omitted, time: .shortened)) · \(durationMinutes)m",
+                    accent: Kind.tasks.tint,
+                    measured: size)
+                }
+              )
             }
           }
 
@@ -1563,7 +1600,10 @@
             onEntered: { loc in
               let start = dateForY(loc.y)
               let end = start.addingTimeInterval(TimeInterval(previewMinutes * 60))
-              let conflict = timedEvents.contains { $0.start < end && $0.end > start }
+              let movingID = dragCoordinator.activeEventPayload
+              let conflict = timedEvents.contains {
+                $0.identifier != movingID && $0.start < end && $0.end > start
+              }
               dragCoordinator.updateProposal(
                 .timeBlockPreview(day: day, start: start, durationMinutes: previewMinutes, hasConflict: conflict),
                 from: dragScope
@@ -1572,7 +1612,10 @@
             onUpdated: { loc in
               let start = dateForY(loc.y)
               let end = start.addingTimeInterval(TimeInterval(previewMinutes * 60))
-              let conflict = timedEvents.contains { $0.start < end && $0.end > start }
+              let movingID = dragCoordinator.activeEventPayload
+              let conflict = timedEvents.contains {
+                $0.identifier != movingID && $0.start < end && $0.end > start
+              }
               dragCoordinator.updateProposal(
                 .timeBlockPreview(day: day, start: start, durationMinutes: previewMinutes, hasConflict: conflict),
                 from: dragScope
@@ -1589,22 +1632,33 @@
             },
             onPerform: { values, loc in
               let start = dateForY(loc.y)
+              let local = dragCoordinator.localPayload != nil
+              if local { dragCoordinator.beginSettlement() }
+              let ok: Bool
               if let result = w.dropHabit(values, on: start, timed: true) {
-                dragCoordinator.endDrag(committed: result)
-                return result
+                ok = result
+              } else if let eventID = dragCoordinator.activeEventPayload {
+                ok = calendar.moveEvent(identifier: eventID, to: start)
+              } else {
+                let dropped = w.droppedTasks(from: values)
+                if dropped.isEmpty {
+                  ok = false
+                } else {
+                  var cursor = start
+                  var anySucceeded = false
+                  for task in dropped {
+                    let minutes = max(15, task.duration ?? 30)
+                    if calendar.createTimeBlock(for: task, start: cursor, minutes: minutes) {
+                      anySucceeded = true
+                      cursor = cursor.addingTimeInterval(TimeInterval(minutes * 60))
+                    }
+                  }
+                  ok = anySucceeded
+                }
               }
-              if let eventID = dragCoordinator.activeEventPayload {
-                let ok = calendar.moveEvent(identifier: eventID, to: start)
+              if !local {
                 dragCoordinator.endDrag(committed: ok)
-                return ok
               }
-              let dropped = w.droppedTasks(from: values)
-              guard let first = dropped.first else {
-                dragCoordinator.endDrag(committed: false)
-                return false
-              }
-              let ok = calendar.createTimeBlock(for: first, start: start, minutes: first.duration ?? 30)
-              dragCoordinator.endDrag(committed: ok)
               return ok
             }
           )
@@ -1615,11 +1669,10 @@
     private func dayTaskRow(_ task: Todo, on day: Date, selectedID: UUID?) -> some View {
       let isCurrentTask = task.id == selectedID
       let isDueOnDay = task.date.map { Calendar.current.isDate($0, inSameDayAs: day) } == true
+      let suppressed = dragCoordinator.isSourceSuppressed(task.id, in: dragScope)
 
       return HStack(spacing: 8) {
-        TaskRowSymbol(name: "circle", label: "Complete " + task.name, size: 12,
-          tint: isCurrentTask ? Kind.tasks.tint : .secondary) { w.toggle(task) }
-          .haruTooltip("Complete " + task.name)
+        TaskStateControl(w: w, row: task, size: 13, hitTarget: 20)
         AgendaTitle(name: task.name, current: isCurrentTask, due: isDueOnDay) { w.jump(task) }
           .haruTooltip(task.name)
         Spacer(minLength: 4)
@@ -1645,7 +1698,7 @@
         payload: { task.referenceText },
         onBegin: { size in
           dragCoordinator.beginTaskDrag(ids: [task.id], itemHeight: size.height,
-            itemWidth: size.width, sourceKind: .other)
+            itemWidth: size.width, sourceKind: .other, sourceScope: dragScope)
         },
         onEnd: { dragCoordinator.endDrag(committed: $0) },
         preview: { size in
@@ -1657,6 +1710,9 @@
             measured: size)
         }
       )
+      .frame(height: suppressed ? 0 : nil)
+      .clipped()
+      .opacity(suppressed ? 0 : 1)
     }
   }
 

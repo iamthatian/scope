@@ -8,11 +8,8 @@ struct HaruColorSwatch: Identifiable, Hashable {
   let title: String
   let color: Color
 
-  static let defaultPalette: [HaruColorSwatch] = [
-    "gray", "red", "orange", "yellow", "green", "mint", "teal", "blue", "indigo", "purple", "pink",
-  ].compactMap { id in
-    guard let color = HaruColors.namedColor(id) else { return nil }
-    return HaruColorSwatch(id: id, title: id.capitalized, color: color)
+  static let defaultPalette: [HaruColorSwatch] = HaruPaletteColor.allCases.map {
+    HaruColorSwatch(id: $0.rawValue, title: $0.localizedName, color: $0.color)
   }
 
   static func resolve(_ id: String?, in palette: [HaruColorSwatch] = defaultPalette) -> HaruColorSwatch? {

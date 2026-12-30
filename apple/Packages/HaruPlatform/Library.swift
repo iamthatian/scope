@@ -1147,6 +1147,7 @@ struct SearchContinuation<Record: Entity>: View {
     finish: @escaping @MainActor (Bool) -> Void = { _ in }) -> Bool {
     let owner = sourceLibrary ?? self
     guard !owner.writingDrop, !hasDrafts, ready else { return false }
+    owner.flushDocumentWrites()
     owner.writingDrop = true
     let version = owner.version
     let domain = kind
@@ -1168,7 +1169,7 @@ struct SearchContinuation<Record: Entity>: View {
         }
         owner.remember(token, action: action, affectedIDs: affectedIDs)
         owner.error = nil
-        if let changes, owner.version == version, !owner.hasDrafts {
+        if let changes, owner.version == version, !owner.hasDrafts, !owner.hasPendingDocumentWrites {
           owner.applyReload(changes)
         } else { owner.reload() }
         finish(true)
@@ -1403,6 +1404,7 @@ struct SearchContinuation<Record: Entity>: View {
   private var previewVersion: Int?
   private var previewSource: EntityRef?
   private var staged: [UUID: [String: Data]] = [:]
+  private var stagedAttachments: [UUID: [String: AttachmentRecord]] = [:]
   private var recentAttachments: [String: AttachmentRecord] = [:]
   func stageFile(_ bytes: Data, for id: UUID) throws -> String {
     if let sourceLibrary { return try sourceLibrary.stageFile(bytes, for: id) }
@@ -1415,7 +1417,35 @@ struct SearchContinuation<Record: Entity>: View {
   }
   func discardStagedMedia(for id: UUID) {
     if let sourceLibrary { sourceLibrary.discardStagedMedia(for: id) }
-    else { staged[id] = nil }
+    else {
+      staged[id] = nil
+      stagedAttachments[id] = nil
+    }
+  }
+  func stagePendingAttachment(
+    _ bytes: Data, named name: String, for id: UUID, displayFraction: Double? = nil,
+    duration: Double? = nil, transcript: String? = nil
+  ) throws -> AttachmentRecord {
+    if let sourceLibrary {
+      return try sourceLibrary.stagePendingAttachment(
+        bytes, named: name, for: id, displayFraction: displayFraction,
+        duration: duration, transcript: transcript)
+    }
+    guard let current = item(id), !current.trashed else {
+      throw CocoaError(.fileWriteUnknown)
+    }
+    var record = try stageAttachment(
+      bytes, named: name, for: id, duration: duration, transcript: transcript)
+    if let displayFraction {
+      record.displayFraction = min(1, max(0.1, displayFraction))
+    }
+    stagedAttachments[id, default: [:]][record.id] = record
+    recentAttachments[record.id] = record
+    return record
+  }
+  func stagedAttachment(_ attachmentID: String, for id: UUID) -> AttachmentRecord? {
+    if let sourceLibrary { return sourceLibrary.stagedAttachment(attachmentID, for: id) }
+    return stagedAttachments[id]?[attachmentID] ?? recentAttachments[attachmentID]
   }
   func stageAttachment(
     _ bytes: Data, named name: String, for id: UUID, duration: Double? = nil,
@@ -1463,6 +1493,7 @@ struct SearchContinuation<Record: Entity>: View {
     _ bytes: Data, named name: String, to id: UUID, embedAt caret: Int? = nil,
     duration: Double? = nil, transcript: String? = nil
   ) throws -> AttachmentRecord {
+    flushDocumentWrites()
     guard var current = item(id), !current.trashed else {
       throw CocoaError(.fileWriteUnknown)
     }
@@ -1582,6 +1613,7 @@ struct SearchContinuation<Record: Entity>: View {
   func replaceAttachment(
     _ attachmentID: String, bytes: Data, width: Int?, height: Int?, in id: UUID
   ) throws {
+    flushDocumentWrites()
     guard !bytes.isEmpty, bytes.count <= TextCapture.fileLimit,
       var current = item(id), !current.trashed,
       var map = current.attachments, var record = map[attachmentID]
@@ -1600,6 +1632,10 @@ struct SearchContinuation<Record: Entity>: View {
     save(current)
   }
   func updateBodyAndEmbeds(_ body: String, embeds: [DocumentEmbed], for id: UUID, runs: [RichRun]? = nil) {
+    if let sourceLibrary {
+      sourceLibrary.updateBodyAndEmbeds(body, embeds: embeds, for: id, runs: runs)
+      return
+    }
     guard var current = item(id), !current.trashed else { return }
     let fallback = current
     let normalized = embeds.isEmpty ? nil : embeds
@@ -1607,12 +1643,20 @@ struct SearchContinuation<Record: Entity>: View {
     let newEmbedIDs = Set(embeds.map(\.id))
     var map = current.attachments ?? [:]
     var attachmentsChanged = false
-    // Restore any attachment brought back by Undo (Cmd+Z).
+    // Merge newly staged attachments (atomic insertion) and restore any attachment
+    // brought back by Undo (Cmd+Z) in the same document snapshot.
     for restoredID in newEmbedIDs where map[restoredID] == nil {
-      if let cached = recentAttachments[restoredID] {
+      if let stagedRecord = stagedAttachments[id]?.removeValue(forKey: restoredID) {
+        map[restoredID] = stagedRecord
+        recentAttachments[restoredID] = stagedRecord
+        attachmentsChanged = true
+      } else if let cached = recentAttachments[restoredID] {
         map[restoredID] = cached
         attachmentsChanged = true
       }
+    }
+    if stagedAttachments[id]?.isEmpty == true {
+      stagedAttachments[id] = nil
     }
     // In inline-first apps (Notes & Journal), deleting an inline embed via
     // Backspace deletes the attachment record too (stashed for Cmd+Z Undo).
@@ -1671,8 +1715,14 @@ struct SearchContinuation<Record: Entity>: View {
     source.secondaryLibrary = self
     ready = source.ready
   }
+  var hasPendingDocumentWrites: Bool {
+    sourceLibrary?.hasPendingDocumentWrites ?? (!activeDocumentJobs.isEmpty || !pendingDocumentJobs.isEmpty)
+  }
+
+  func documentWritesDidDrain() {}
+
   var incrementalVersion: Int? {
-    guard sourceLibrary == nil, drafts.isEmpty,
+    guard sourceLibrary == nil, drafts.isEmpty, !hasPendingDocumentWrites,
       !catalog.records.contains(where: { $0.id.hasPrefix("legacy:") }) else { return nil }
     return version
   }
@@ -1770,7 +1820,10 @@ struct SearchContinuation<Record: Entity>: View {
       }
       remember(token, action: "edit details")
       staged[row.id] = nil
+      stagedAttachments[row.id] = nil
       drafts[next.id] = nil
+      documentWriteBases.removeValue(forKey: next.id)
+      if lastWriteFailure?.recordID == next.id { lastWriteFailure = nil }
       if drafts.isEmpty { error = nil }
     } catch {
       next.revision = row.revision
@@ -1789,6 +1842,22 @@ struct SearchContinuation<Record: Entity>: View {
   }
 
   // MARK: - Ordered document write-behind
+
+  struct DocumentWriteFailure: Equatable {
+    let recordID: UUID
+    let attemptedRevision: Int
+    let durableRevision: Int
+    let underlyingError: String
+    let bodyLength: Int
+    let runCount: Int
+    let embedCount: Int
+    let attachmentCount: Int
+  }
+
+  @Published private(set) var lastWriteFailure: DocumentWriteFailure?
+  #if HARU_BENCH
+    var injectNextDocumentWriteFailure: String?
+  #endif
 
   private let documentWriteQueue = DispatchQueue(
     label: "haru.document-write", qos: .userInitiated)
@@ -1865,6 +1934,8 @@ struct SearchContinuation<Record: Entity>: View {
       comparisonPrior = activeRow
     } else if let pending = pendingDocumentJobs[row.id] {
       comparisonPrior = pending.prior ?? uiPrior
+    } else if let base = documentWriteBases[row.id] {
+      comparisonPrior = base
     } else {
       comparisonPrior = uiPrior
     }
@@ -1895,8 +1966,19 @@ struct SearchContinuation<Record: Entity>: View {
     activeDocumentRows[job.id] = job.row
     let outcomes = documentOutcomes
     let domain = Record.domain
+    #if HARU_BENCH
+      let injectedFailure = injectNextDocumentWriteFailure
+      injectNextDocumentWriteFailure = nil
+    #else
+      let injectedFailure: String? = nil
+    #endif
     HaruEditorTrace.count("library.documentWrites.background")
     documentWriteQueue.async { [weak self] in
+      if let injectedFailure {
+        outcomes.append(.failure(job: job, message: injectedFailure))
+        DispatchQueue.main.async { [weak self] in self?.drainDocumentOutcomes() }
+        return
+      }
       // All document comparisons, media collection, JSON encoding and SQLite
       // work happen off the main actor on immutable snapshots.
       let next = job.row
@@ -1963,8 +2045,12 @@ struct SearchContinuation<Record: Entity>: View {
             items[index] = updated
           }
           if next == nil, pendingDocumentJobs[job.id] == nil {
-            staged[job.id] = nil
+            if let keys = job.stagedMedia?.keys {
+              for key in keys { staged[job.id]?.removeValue(forKey: key) }
+              if staged[job.id]?.isEmpty == true { staged[job.id] = nil }
+            }
             drafts[job.id] = nil
+            if lastWriteFailure?.recordID == job.id { lastWriteFailure = nil }
             if drafts.isEmpty { error = nil }
             if blankPage?.id == job.id { blankPage = nil }
             if let prior = job.row as? Todo, let row = updated as? Todo,
@@ -1988,19 +2074,46 @@ struct SearchContinuation<Record: Entity>: View {
         activeDocumentRows.removeValue(forKey: job.id)
         let queued = pendingDocumentJobs.removeValue(forKey: job.id)
         let failed = queued ?? job
-        let base = documentWriteBases.removeValue(forKey: job.id)
-        if let base, let index = items.firstIndex(where: { $0.id == job.id }),
+        let base = documentWriteBases[job.id]
+        let durableRevision = base?.revision ?? max(0, job.revision - 1)
+        var liveDraft = failed.row
+        liveDraft.revision = durableRevision
+        if let index = items.firstIndex(where: { $0.id == job.id }),
           items[index].revision >= job.revision
         {
-          replacement = (items[index], base)
-          items[index] = base
+          // Never roll back the live editor to `base`. Preserve live content
+          // while aligning its revision to the last durable revision so retry
+          // or subsequent edits persist cleanly against SQLite.
+          var preserved = items[index]
+          preserved.revision = durableRevision
+          replacement = (items[index], preserved)
+          items[index] = preserved
+          liveDraft = preserved
         }
-        var draft = failed.row
-        draft.revision = (base ?? job.row).revision
-        drafts[job.id] = draft
+        drafts[job.id] = liveDraft
+        let failure = DocumentWriteFailure(
+          recordID: job.id,
+          attemptedRevision: job.revision,
+          durableRevision: durableRevision,
+          underlyingError: message,
+          bodyLength: liveDraft.body.utf16.count,
+          runCount: liveDraft.richRuns?.count ?? 0,
+          embedCount: liveDraft.embeds?.count ?? 0,
+          attachmentCount: liveDraft.attachments?.count ?? 0
+        )
+        lastWriteFailure = failure
+        NSLog(
+          "[HaruDocumentWriteFailure] id=%@ attemptedRev=%d durableRev=%d bodyLen=%d runs=%d embeds=%d attachments=%d error=%@",
+          job.id.uuidString, job.revision, durableRevision,
+          failure.bodyLength, failure.runCount, failure.embedCount,
+          failure.attachmentCount, message
+        )
         self.error = "Unsaved changes. " + message
         refreshSearch()
       }
+    }
+    if !hasPendingDocumentWrites {
+      documentWritesDidDrain()
     }
   }
 

@@ -319,13 +319,14 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   /// Recomputes `typingAttributes` from the current insertion context so block-scoped
   /// attributes (`fence`, `code`, `heading`, `tableHeader`, `tableRow`, `quote`, `rule`)
-  /// never leak into subsequent body paragraphs or empty lines.
+  /// and `.attachment` never leak into subsequent body paragraphs or empty lines.
   func sanitizeTypingAttributes() {
     guard richEditing, let storage = textStorage else { return }
     let base = baseFont ?? font ?? HaruDocumentTypography.bodyFont()
     let clean = HaruDocumentTypography.defaultTypingAttributes(base: base)
+    let sel = selectedRange()
     let context = storage.length > 0
-      ? RichDocument.insertionContext(in: storage, at: selectedRange().location)
+      ? RichDocument.insertionContext(in: storage, at: sel.location)
       : RichDocument.InsertionContext.body
     let inCodeNow: Bool
     if case .code = context { inCodeNow = true } else { inCodeNow = false }
@@ -351,11 +352,60 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       return
     }
     if case .code(let lang) = context {
-      typingAttributes = codeTypingAttributes(language: lang, in: storage, at: selectedRange().location, base: base)
+      typingAttributes = codeTypingAttributes(language: lang, in: storage, at: sel.location, base: base)
       return
     }
-    let sel = selectedRange()
+
     let loc = min(max(0, sel.location), storage.length)
+    let ns = storage.string as NSString
+    let prevIsAttachment = loc > 0 && ns.character(at: loc - 1) == 0xFFFC
+    let nextIsAttachment = loc < storage.length && ns.character(at: loc) == 0xFFFC
+    let isEmptyParagraph: Bool = {
+      if loc == storage.length {
+        return loc == 0 || ns.character(at: loc - 1) == 10
+      }
+      let line = ns.lineRange(for: NSRange(location: loc, length: 0))
+      let end = line.length > 0 && ns.character(at: NSMaxRange(line) - 1) == 10
+        ? NSMaxRange(line) - 1 : NSMaxRange(line)
+      return line.location >= end
+    }()
+
+    // Before/after an attachment or on an empty body paragraph: always reset to
+    // canonical body attributes with no inherited attachment or block attributes.
+    if sel.length == 0 && (prevIsAttachment || nextIsAttachment || (isEmptyParagraph && context == .body)) {
+      typingAttributes = clean
+      return
+    }
+
+    var next = typingAttributes
+    // Always strip attachment and incompatible block-level attributes.
+    next.removeValue(forKey: .attachment)
+    next.removeValue(forKey: RichRun.key("fence"))
+    next.removeValue(forKey: RichRun.key("payload"))
+    next.removeValue(forKey: RichRun.key("tableHeader"))
+    next.removeValue(forKey: RichRun.key("tableRow"))
+    next.removeValue(forKey: RichRun.key("rule"))
+
+    switch context {
+    case .body, .list:
+      next.removeValue(forKey: RichRun.key("heading"))
+      next.removeValue(forKey: RichRun.key("quote"))
+      next[.paragraphStyle] = clean[.paragraphStyle]
+      if next[.foregroundColor] == nil { next[.foregroundColor] = clean[.foregroundColor] }
+      if next[.font] == nil { next[.font] = base }
+    case .heading(let level):
+      next.removeValue(forKey: RichRun.key("quote"))
+      next[RichRun.key("heading")] = String(level)
+      next[.font] = HaruDocumentTypography.headingFont(level: level, base: base)
+      if next[.foregroundColor] == nil { next[.foregroundColor] = clean[.foregroundColor] }
+    case .quote:
+      next.removeValue(forKey: RichRun.key("heading"))
+      if next[RichRun.key("quote")] == nil { next[RichRun.key("quote")] = "1" }
+      if next[.font] == nil { next[.font] = base }
+      if next[.foregroundColor] == nil { next[.foregroundColor] = clean[.foregroundColor] }
+    case .code:
+      break
+    }
 
     // If caret is at the very end of an inline `code` span followed by non-code or EOF,
     // stop propagating inline `code` so typing after `foo` returns to prose.
@@ -364,19 +414,18 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       let prevHasCode = storage.attribute(RichRun.key("code"), at: prevIdx, effectiveRange: nil) != nil
       let nextHasCode = loc < storage.length && storage.attribute(RichRun.key("code"), at: loc, effectiveRange: nil) != nil
       if prevHasCode && !nextHasCode {
-        var next = typingAttributes
         next.removeValue(forKey: RichRun.key("code"))
         next.removeValue(forKey: Formatting.inlineCodePill)
         next.removeValue(forKey: NSAttributedString.Key("HaruStyle`"))
-        next[.font] = base
-        typingAttributes = next
+        if case .heading(let level) = context {
+          next[.font] = HaruDocumentTypography.headingFont(level: level, base: base)
+        } else {
+          next[.font] = base
+        }
       }
     }
 
-    // Never allow stale `fence` or `tableHeader`/`tableRow` on non-code/non-table lines.
-    if typingAttributes[RichRun.key("fence")] != nil {
-      typingAttributes = clean
-    }
+    typingAttributes = next
   }
 
   private func codeTypingAttributes(
@@ -590,8 +639,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     breakUndoCoalescing()
     guard shouldChangeText(in: range, replacementString: edit.string) else { return }
     storage.replaceCharacters(in: range, with: edit)
-    didChangeText()
     setSelectedRange(NSRange(location: range.location + insertion, length: 1))
+    didChangeText()
     breakUndoCoalescing()
   }
 
@@ -838,11 +887,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       !inline && NSMaxRange(selection) < ns.length && ns.character(at: NSMaxRange(selection)) == 10
     let suffix = inline || hasTrailingNewline ? "" : "\n"
     let built = NSMutableAttributedString()
-    let attrs: [NSAttributedString.Key: Any] = [
-      .font: baseFont ?? font ?? .systemFont(ofSize: 16),
-      .foregroundColor: NSColor.labelColor,
-      .paragraphStyle: defaultParagraphStyle ?? NSParagraphStyle.default,
-    ]
+    let base = baseFont ?? font ?? HaruDocumentTypography.bodyFont()
+    let attrs = HaruDocumentTypography.defaultTypingAttributes(base: base)
     if !prefix.isEmpty { built.append(NSAttributedString(string: prefix, attributes: attrs)) }
     wireMedia(attachment)
     let embedAttr = NSMutableAttributedString(attachment: attachment)
@@ -854,9 +900,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       storage.replaceCharacters(in: selection, with: built)
       noteSemanticEdit(
         old: selection, new: NSRange(location: selection.location, length: built.length))
-      didChangeText()
       let caret = selection.location + built.length + (hasTrailingNewline ? 1 : 0)
       setSelectedRange(NSRange(location: min(caret, storage.length), length: 0))
+      sanitizeTypingAttributes()
+      didChangeText()
       scrollRangeToVisible(selectedRange())
       window?.makeFirstResponder(self)
     }
@@ -870,13 +917,15 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   private var loadedDocument: RichDocument?
   private var publishedBody: String?
   private var publishedRuns: [RichRun]?
+  private var publishedEmbeds: [DocumentEmbed]?
 
   /// The hosting model echoes the editor's own published document back through
   /// SwiftUI. Remember it so loadRich can acknowledge it without re-enumerating
-  /// the whole storage for semantic runs.
-  func notePublishedDocument(body: String, runs: [RichRun]) {
+  /// the whole storage for semantic runs or touching unchanged embeds.
+  func notePublishedDocument(body: String, runs: [RichRun], embeds: [DocumentEmbed]? = nil) {
     publishedBody = body
     publishedRuns = runs
+    publishedEmbeds = embeds
   }
 
   // MARK: - Incremental semantic runs
@@ -1000,6 +1049,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       publishedBody == source,
       let runs, publishedRuns == runs
     {
+      if publishedEmbeds == embeds {
+        return
+      }
       loadProjection(source, embeds: embeds.map { ($0.offset, $0.id) })
       return
     }
@@ -1177,6 +1229,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       storage.removeAttribute(key, range: range)
     }
     storage.endEditing()
+    noteSemanticEdit(old: range, new: range)
+    recordLayoutEdit(old: range, new: range)
     bumpDocumentRevision()
     let lineSpan = (storage.string as NSString).lineRange(for: range)
     editedSpan = lineSpan
@@ -1215,6 +1269,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       }
     }
     storage.endEditing()
+    noteSemanticEdit(old: fullRange, new: fullRange)
+    recordLayoutEdit(old: fullRange, new: fullRange)
     bumpDocumentRevision()
     let lineSpan = (storage.string as NSString).lineRange(for: fullRange)
     editedSpan = lineSpan
@@ -2792,6 +2848,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     }
     super.mouseDown(with: event)
     selectionChanged?()
+    (enclosingScrollView as? WritingScrollView)?.finishMouseSelection()
     if !sourceMode && richEditing && selectedRange().length == 0,
       event.clickCount == 1,
       let storage = textStorage, i < storage.length

@@ -1,29 +1,33 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct TaskNavigationAppearance {
+  let symbol: String
+  let color: Color
+
+  static let calendar = TaskNavigationAppearance(symbol: "calendar", color: HaruColors.navCalendar)
+  static let projects = TaskNavigationAppearance(symbol: "folder.fill", color: HaruColors.navProjects)
+  static let history = TaskNavigationAppearance(symbol: "book.closed.fill", color: HaruColors.navHistory)
+  static let trash = TaskNavigationAppearance(symbol: "trash.fill", color: HaruColors.navTrash)
+}
+
 extension Scope {
-  var icon: String {
+  var navigationAppearance: TaskNavigationAppearance {
     switch self {
-    case .habits, .habitHistory: "repeat.circle"
-    case .sessionHistory: "timer"
-    case .all: "square.stack"
-    case .inbox: "tray.fill"
-    case .today: "sun.max.fill"
-    case .upcoming: "calendar"
-    case .canceled: "xmark.circle"
-    case .done: "checkmark.circle.fill"
-    case .trash: "trash"
+    case .inbox: .init(symbol: "tray.fill", color: HaruColors.navInbox)
+    case .today: .init(symbol: "sun.max.fill", color: HaruColors.navToday)
+    case .upcoming: .init(symbol: "clock.fill", color: HaruColors.navUpcoming)
+    case .all: .init(symbol: "square.stack.fill", color: HaruColors.navAllTasks)
+    case .habits, .habitHistory: .init(symbol: "repeat.circle.fill", color: HaruColors.navHabits)
+    case .sessionHistory: .init(symbol: "timer", color: HaruColors.navHistory)
+    case .done: .init(symbol: "checkmark.circle.fill", color: HaruColors.statusDone)
+    case .canceled: .init(symbol: "xmark.circle.fill", color: HaruColors.statusNeutral)
+    case .trash: .trash
     }
   }
-  var color: Color {
-    switch self {
-    case .all, .inbox, .habits, .habitHistory, .sessionHistory: .secondary
-    case .today: Kind.journal.tint
-    case .upcoming: .secondary
-    case .done: Kind.tasks.tint
-    case .trash, .canceled: .secondary
-    }
-  }
+
+  var icon: String { navigationAppearance.symbol }
+  var color: Color { navigationAppearance.color }
 }
 private struct SidebarResizeHandle: View {
   @Binding var width: Double
@@ -455,11 +459,13 @@ struct Product: View {
       }
       VStack(alignment: .leading, spacing: 2) {
         Divider().padding(.bottom, 6).padding(.horizontal, 6).opacity(0.45)
-        SidebarFooter("History", icon: "book.closed", style: .task, tint: Kind.tasks.tint,
+        SidebarFooter("History", icon: TaskNavigationAppearance.history.symbol, style: .task,
+          tint: Kind.tasks.tint, iconTint: TaskNavigationAppearance.history.color,
           selected: w.isHistory, drop: completeDroppedTasks) {
           if !w.isHistory { w.browse(.done) }
         }
-        SidebarFooter("Trash", icon: "trash", style: .task, tint: Kind.tasks.tint,
+        SidebarFooter("Trash", icon: TaskNavigationAppearance.trash.symbol, style: .task,
+          tint: Kind.tasks.tint, iconTint: TaskNavigationAppearance.trash.color,
           selected: w.scope == .trash && w.group.isEmpty, drop: trashDroppedTasks) {
           w.browse(.trash)
         }
@@ -681,27 +687,50 @@ struct Product: View {
       tint: tint, selected: composerPresented) { w.openComposer() }]
     for scope in [Scope.inbox, .today, .upcoming] {
       let active = w.scope == scope && w.group.isEmpty && w.namedView == nil && w.paneLayout != .projects
-      var item = SidebarItem("scope:" + scope.rawValue, scope.label, icon: scope.icon,
+      let appearance = scope.navigationAppearance
+      var item = SidebarItem("scope:" + scope.rawValue, scope.label, icon: appearance.symbol,
         style: .task, tint: tint, selected: active) { w.browse(scope) }
+      item.iconTint = appearance.color
+      item.canDrop = { values in
+        !w.droppedTasks(from: values, includeTrashed: true).isEmpty
+          || !w.droppedCalendarEvents(from: values).isEmpty
+      }
       item.drop = { dropOnSidebarScope(scope, values: $0) }
       items.append(item)
     }
-    items.append(SidebarItem("calendar", String(localized: "Calendar"), icon: TaskLayout.calendar.icon,
-      style: .task, tint: tint, selected: w.namedView == "calendar" && w.paneLayout == .calendar) {
-      w.openCalendar()
-    })
+    do {
+      let appearance = TaskNavigationAppearance.calendar
+      var item = SidebarItem("calendar", String(localized: "Calendar"), icon: appearance.symbol,
+        style: .task, tint: tint, selected: w.namedView == "calendar" && w.paneLayout == .calendar) {
+        w.openCalendar()
+      }
+      item.iconTint = appearance.color
+      items.append(item)
+    }
     do {
       let scope = Scope.all
       let active = w.scope == scope && w.group.isEmpty && w.namedView == nil && w.paneLayout != .projects
-      var item = SidebarItem("scope:" + scope.rawValue, scope.label, icon: scope.icon,
+      let appearance = scope.navigationAppearance
+      var item = SidebarItem("scope:" + scope.rawValue, scope.label, icon: appearance.symbol,
         style: .task, tint: tint, selected: active) { w.browse(scope) }
+      item.iconTint = appearance.color
       item.drop = { dropOnSidebarScope(scope, values: $0) }
       items.append(item)
     }
-    items.append(SidebarItem("projects", String(localized: "Projects"), icon: TaskLayout.projects.icon,
-      style: .task, tint: tint, selected: w.paneLayout == .projects) { w.openPortfolio() })
-    items.append(SidebarItem("habits", Scope.habits.label, icon: Scope.habits.icon,
-      style: .task, tint: tint, selected: w.scope == .habits) { w.browse(.habits) })
+    do {
+      let appearance = TaskNavigationAppearance.projects
+      var item = SidebarItem("projects", String(localized: "Projects"), icon: appearance.symbol,
+        style: .task, tint: tint, selected: w.paneLayout == .projects) { w.openPortfolio() }
+      item.iconTint = appearance.color
+      items.append(item)
+    }
+    do {
+      let appearance = Scope.habits.navigationAppearance
+      var item = SidebarItem("habits", Scope.habits.label, icon: appearance.symbol,
+        style: .task, tint: tint, selected: w.scope == .habits) { w.browse(.habits) }
+      item.iconTint = appearance.color
+      items.append(item)
+    }
     let add = {
       newListParentID = nil
       showNewListSheet = true
@@ -775,9 +804,18 @@ struct Product: View {
           .opacity(DragDropTuning.previewOpacity)
         )
       }
+      item.canDrop = { values in
+        if let listID = values.first(where: { $0.hasPrefix("list:") }).map({ String($0.dropFirst(5)) }) {
+          return listID != list.id && !w.catalog.listDescendantIDs(of: listID).contains(list.id)
+        }
+        return !w.droppedTasks(from: values, includeTrashed: true).isEmpty
+          || !w.droppedCalendarEvents(from: values).isEmpty
+      }
       item.drop = { values in
         let ok = dropOnSidebarProject(list, values: values)
-        DragSessionCoordinator.shared.endDrag(committed: ok)
+        if DragSessionCoordinator.shared.localPayload == nil {
+          DragSessionCoordinator.shared.endDrag(committed: ok)
+        }
         return ok
       }
       item.targeted = { targeted in
@@ -1150,35 +1188,8 @@ struct TaskDetailView<CollapsedControls: View, HeaderUtilities: View>: View {
           let titleFontSize = HaruMetrics.documentTitle
           let capHalf = NSFont.systemFont(ofSize: titleFontSize, weight: .semibold).capHeight / 2
           HStack(alignment: .firstTextBaseline, spacing: 12) {
-            if !row.trashed && row.canceled == nil {
-              Button {
-                withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) { w.toggle(row) }
-              } label: {
-                ZStack {
-                  if isCompleted {
-                    Image(systemName: "checkmark.circle.fill")
-                      .font(.system(size: 22, weight: .medium))
-                      .foregroundStyle(Kind.tasks.tint)
-                  } else {
-                    Circle()
-                      .strokeBorder(HaruColors.secondaryTone(opacity: 0.55), lineWidth: 1.75)
-                      .frame(width: 22, height: 22)
-                  }
-                }
-                .frame(width: 22, height: 22)
-                .contentShape(Circle())
-              }
-              .buttonStyle(.plain)
-              .alignmentGuide(.firstTextBaseline) { d in
-                d[VerticalAlignment.center] + capHalf
-              }
-              .accessibilityLabel((isCompleted ? "Reopen " : "Complete ") + row.name)
-              .haruTooltip(isCompleted ? "Reopen" : "Complete")
-            } else if row.canceled != nil && !row.trashed {
-              Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 22))
-                .foregroundStyle(.secondary)
-                .frame(width: 22, height: 22)
+            if !row.trashed {
+              TaskStateControl(w: w, row: row, size: 21, hitTarget: 24)
                 .alignmentGuide(.firstTextBaseline) { d in
                   d[VerticalAlignment.center] + capHalf
                 }

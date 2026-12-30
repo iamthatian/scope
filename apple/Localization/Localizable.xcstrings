@@ -4,6 +4,9 @@
     "" : {
 
     },
+    "\n%lld canceled tasks remain canceled without workflow status." : {
+
+    },
     "–" : {
 
     },
@@ -102,6 +105,19 @@
           "stringUnit" : {
             "state" : "new",
             "value" : "%1$@, %2$lld of %3$lld subtasks complete, %4$@. %5$@"
+          }
+        }
+      }
+    },
+    "%@, current status" : {
+
+    },
+    "%@, status %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@, status %2$@"
           }
         }
       }
@@ -546,6 +562,16 @@
     "%lld entries nearby" : {
 
     },
+    "%lld incomplete tasks → %@\n%lld completed tasks → %@\n\nTask IDs, deadlines, subtasks, and completion history are preserved." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld incomplete tasks → %2$@\n%3$lld completed tasks → %4$@\n\nTask IDs, deadlines, subtasks, and completion history are preserved."
+          }
+        }
+      }
+    },
     "%lld items" : {
 
     },
@@ -982,6 +1008,16 @@
     "%lld open" : {
 
     },
+    "%lld open tasks → Incomplete\n%lld completed tasks → Complete%@\n\nTask IDs, deadlines, subtasks, and completion history are preserved." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld open tasks → Incomplete\n%2$lld completed tasks → Complete%3$@\n\nTask IDs, deadlines, subtasks, and completion history are preserved."
+          }
+        }
+      }
+    },
     "%lld percent" : {
 
     },
@@ -1401,7 +1437,7 @@
     "%lld tasks selected" : {
 
     },
-    "%lld visible stages" : {
+    "%lld visible stages — Clicking a task circle opens the status picker." : {
 
     },
     "%lld visible stages from %@" : {
@@ -1475,7 +1511,13 @@
     "• Move to Todo when unblocked: %@" : {
 
     },
+    "↑ ↓ Navigate" : {
+
+    },
     "↑ ↓ Navigate · ↵ Insert · Esc Close" : {
+
+    },
+    "↵ Apply" : {
 
     },
     "+%lld" : {
@@ -1957,6 +1999,9 @@
     "All filters…" : {
 
     },
+    "All Journals" : {
+
+    },
     "All Notes" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -2201,6 +2246,9 @@
     "Allow place reminders" : {
 
     },
+    "Always" : {
+
+    },
     "Amount" : {
 
     },
@@ -2315,6 +2363,9 @@
     "Auto-complete parent" : {
 
     },
+    "Automatic" : {
+
+    },
     "Automatic local backups" : {
 
     },
@@ -2360,6 +2411,19 @@
     "Blocked by" : {
 
     },
+    "Blocked by %@" : {
+
+    },
+    "Blocked by %@ +%lld more" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Blocked by %1$@ +%2$lld more"
+          }
+        }
+      }
+    },
     "Blocked by…" : {
 
     },
@@ -2381,6 +2445,9 @@
     "Blocks…" : {
 
     },
+    "Blue" : {
+
+    },
     "Board" : {
 
     },
@@ -2394,6 +2461,9 @@
 
     },
     "Briefcase" : {
+
+    },
+    "Brown" : {
 
     },
     "Browse" : {
@@ -2934,6 +3004,12 @@
     "Change status" : {
 
     },
+    "Change status: %@" : {
+
+    },
+    "Change status…" : {
+
+    },
     "Changes since then" : {
 
     },
@@ -2998,6 +3074,9 @@
 
     },
     "Choose labels…" : {
+
+    },
+    "Choose map app" : {
 
     },
     "Choose month and year" : {
@@ -3314,7 +3393,7 @@
     "Conditions" : {
 
     },
-    "Configure workflow…" : {
+    "Configure stages…" : {
 
     },
     "Confirm passphrase" : {
@@ -3493,6 +3572,9 @@
     "Copy as Markdown" : {
 
     },
+    "Copy Entry Privately" : {
+
+    },
     "Copy ID" : {
 
     },
@@ -3514,6 +3596,12 @@
     "Copy public enrollment key" : {
 
     },
+    "Copy Selected Entry" : {
+
+    },
+    "Copy Selected Notes" : {
+
+    },
     "Copy Selected Tasks" : {
 
     },
@@ -3521,6 +3609,9 @@
 
     },
     "Copy title" : {
+
+    },
+    "Coral" : {
 
     },
     "Could not save habit." : {
@@ -3610,6 +3701,9 @@
     "Custom date & time…" : {
 
     },
+    "Cyan" : {
+
+    },
     "Daily" : {
 
     },
@@ -3647,6 +3741,9 @@
 
     },
     "Default" : {
+
+    },
+    "Default color" : {
 
     },
     "Defaults on this device" : {
@@ -3752,6 +3849,9 @@
     "Deselect all" : {
 
     },
+    "Deselect entry" : {
+
+    },
     "Destination" : {
 
     },
@@ -3765,6 +3865,12 @@
 
     },
     "Disable lock" : {
+
+    },
+    "Disable workflow" : {
+
+    },
+    "Disable workflow scheme?" : {
 
     },
     "Discard" : {
@@ -3798,6 +3904,9 @@
 
     },
     "Display · %@" : {
+
+    },
+    "Display only the circular glyph" : {
 
     },
     "Display options" : {
@@ -3962,6 +4071,12 @@
     "Enable task identifiers" : {
 
     },
+    "Enable workflow" : {
+
+    },
+    "Enable workflow scheme?" : {
+
+    },
     "Enabled" : {
 
     },
@@ -3999,6 +4114,9 @@
 
     },
     "Error: %@" : {
+
+    },
+    "Esc Close" : {
 
     },
     "Estimate" : {
@@ -4327,6 +4445,9 @@
     "Footnote" : {
 
     },
+    "Forest" : {
+
+    },
     "Format" : {
 
     },
@@ -4360,7 +4481,16 @@
     "Goal" : {
 
     },
+    "Gold" : {
+
+    },
     "Graph overview" : {
+
+    },
+    "Gray" : {
+
+    },
+    "Green" : {
 
     },
     "Group" : {
@@ -4433,6 +4563,9 @@
 
     },
     "Hide completed" : {
+
+    },
+    "Hide default open status; show other statuses" : {
 
     },
     "Hide details" : {
@@ -4603,6 +4736,9 @@
 
     },
     "Icon & color" : {
+
+    },
+    "Icon only" : {
 
     },
     "Identifier" : {
@@ -4799,6 +4935,12 @@
     "Includes linked files. Anyone with the exported folder can read them." : {
 
     },
+    "Incomplete" : {
+
+    },
+    "Incomplete · Complete — Clicking a task circle toggles completion." : {
+
+    },
     "Incomplete first" : {
 
     },
@@ -4809,6 +4951,9 @@
 
     },
     "Indexed text" : {
+
+    },
+    "Indigo" : {
 
     },
     "Inherit from %@" : {
@@ -4878,6 +5023,9 @@
 
     },
     "Journal is locked" : {
+
+    },
+    "Journal lock" : {
 
     },
     "Journal name" : {
@@ -4971,6 +5119,9 @@
     "Latest scheduled" : {
 
     },
+    "Lavender" : {
+
+    },
     "Layout" : {
 
     },
@@ -4996,6 +5147,9 @@
 
     },
     "Light" : {
+
+    },
+    "Lime" : {
 
     },
     "Limit occurrences" : {
@@ -5040,6 +5194,9 @@
     "Lists" : {
 
     },
+    "Loading" : {
+
+    },
     "Location" : {
 
     },
@@ -5068,6 +5225,9 @@
 
     },
     "Manage backups" : {
+
+    },
+    "Manage dependencies…" : {
 
     },
     "Manage Labels…" : {
@@ -5104,6 +5264,9 @@
 
     },
     "Matrix" : {
+
+    },
+    "Mauve" : {
 
     },
     "Media" : {
@@ -5155,6 +5318,9 @@
 
     },
     "Minimum priority" : {
+
+    },
+    "Mint" : {
 
     },
     "Minutes" : {
@@ -5215,12 +5381,6 @@
 
     },
     "Move to" : {
-
-    },
-    "Move to Folder" : {
-
-    },
-    "Move to Journal" : {
 
     },
     "Move to project or Inbox" : {
@@ -5459,6 +5619,9 @@
     "Next match" : {
 
     },
+    "Next month" : {
+
+    },
     "Next task" : {
 
     },
@@ -5615,6 +5778,9 @@
     "None" : {
 
     },
+    "None (from %@) — Clicking a task circle toggles completion." : {
+
+    },
     "Not" : {
 
     },
@@ -5767,6 +5933,9 @@
     "Oldest first" : {
 
     },
+    "Olive" : {
+
+    },
     "On" : {
 
     },
@@ -5807,6 +5976,9 @@
 
     },
     "Open duration" : {
+
+    },
+    "Open entry" : {
 
     },
     "Open Entry" : {
@@ -6226,6 +6398,9 @@
     "Optional title" : {
 
     },
+    "Orange" : {
+
+    },
     "Order" : {
 
     },
@@ -6292,7 +6467,13 @@
     "Paste and Match Style" : {
 
     },
+    "Paste as Note" : {
+
+    },
     "Paste as Tasks" : {
+
+    },
+    "Paste into Timeline" : {
 
     },
     "Paste map link" : {
@@ -6307,7 +6488,13 @@
     "Pause audio" : {
 
     },
+    "Peach" : {
+
+    },
     "Pen" : {
+
+    },
+    "Pen color and width" : {
 
     },
     "Permanently delete “%@”?" : {
@@ -6345,6 +6532,9 @@
 
     },
     "Pin to top" : {
+
+    },
+    "Pink" : {
 
     },
     "Pinned" : {
@@ -6425,6 +6615,9 @@
     "Previous match" : {
 
     },
+    "Previous month" : {
+
+    },
     "Previous task" : {
 
     },
@@ -6480,6 +6673,9 @@
 
     },
     "Public enrollment key" : {
+
+    },
+    "Purple" : {
 
     },
     "Quarter" : {
@@ -6795,6 +6991,9 @@
     "Recurring task…" : {
 
     },
+    "Red" : {
+
+    },
     "Redo" : {
 
     },
@@ -6998,6 +7197,9 @@
     "Remove link" : {
 
     },
+    "Remove location" : {
+
+    },
     "Remove milestone" : {
 
     },
@@ -7086,6 +7288,9 @@
 
     },
     "Requesting microphone access…" : {
+
+    },
+    "Require device authentication when returning to Journal on this device. This hides the interface. It does not change how entries or backups are encrypted." : {
 
     },
     "Reschedule" : {
@@ -7309,6 +7514,9 @@
     "Running" : {
 
     },
+    "Sage" : {
+
+    },
     "Save" : {
 
     },
@@ -7518,9 +7726,6 @@
     "Schedule existing tasks or choose a date to create one." : {
 
     },
-    "Schedule for %@" : {
-
-    },
     "Schedule selected tasks" : {
 
     },
@@ -7673,6 +7878,9 @@
     "Search media…" : {
 
     },
+    "Search notes" : {
+
+    },
     "Search notes…" : {
 
     },
@@ -7715,6 +7923,9 @@
     "Select all" : {
 
     },
+    "Select entry" : {
+
+    },
     "Select multiple" : {
 
     },
@@ -7752,6 +7963,9 @@
 
     },
     "Separate passphrase (12+ characters)" : {
+
+    },
+    "Separate planned & due dates" : {
 
     },
     "Sequential" : {
@@ -8165,6 +8379,9 @@
     "Show all" : {
 
     },
+    "Show all workflow status names" : {
+
+    },
     "Show ancestors" : {
 
     },
@@ -8232,6 +8449,9 @@
 
     },
     "Skipped occurrences" : {
+
+    },
+    "Sky" : {
 
     },
     "Snooze" : {
@@ -8702,6 +8922,9 @@
     "Tasks completed over the last eight weeks" : {
 
     },
+    "Teal" : {
+
+    },
     "Template…" : {
 
     },
@@ -8709,6 +8932,9 @@
 
     },
     "Templates…" : {
+
+    },
+    "Terracotta" : {
 
     },
     "Text" : {
@@ -9094,9 +9320,6 @@
           }
         }
       }
-    },
-    "Toggle completed" : {
-
     },
     "Toggle Markdown source" : {
 
@@ -9492,13 +9715,25 @@
     "Use a github.com issue or pull request link." : {
 
     },
+    "Use as Default for Journals" : {
+
+    },
+    "Use as Default for Notes" : {
+
+    },
     "Use as Default for Projects" : {
 
     },
     "Use as Default for Task Views" : {
 
     },
+    "Use current location" : {
+
+    },
     "Use Current Location" : {
+
+    },
+    "Use default color" : {
 
     },
     "Use event title, time and duration" : {
@@ -9604,6 +9839,12 @@
     "Work sessions" : {
 
     },
+    "Workflow" : {
+
+    },
+    "Workflow scheme" : {
+
+    },
     "Workflow stage" : {
 
     },
@@ -9620,6 +9861,9 @@
 
     },
     "Years" : {
+
+    },
+    "Yellow" : {
 
     },
     "Yesterday" : {

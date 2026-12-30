@@ -177,6 +177,7 @@ struct GraphCanvas: View {
     let fill = HaruColors.graphSurface
     var labels: [String] = []
     var dots = Path()
+    var activeDots = Path()
     var completed = Path()
     var blocked = Path()
     var highlighted = Path()
@@ -187,7 +188,8 @@ struct GraphCanvas: View {
       let chosen = scene.selection.contains(key)
       let hot = scene.hover == key
       let match = scene.matches.contains(key)
-      let color: Color = chosen || match ? tint : n.state == "blocked" ? HaruColors.statusWaiting : .secondary
+      let appearance = n.graphAppearance
+      let color: Color = chosen || match ? tint : appearance.color
       if scene.overview {
         let d = max(3, min(10, 36 * s))
         let rect = CGRect(
@@ -198,6 +200,8 @@ struct GraphCanvas: View {
           completed.addEllipse(in: rect)
         } else if n.state == "blocked" {
           blocked.addEllipse(in: rect)
+        } else if n.state == "inProgress" {
+          activeDots.addEllipse(in: rect)
         } else {
           dots.addEllipse(in: rect)
         }
@@ -210,8 +214,8 @@ struct GraphCanvas: View {
       ctx.stroke(
         border, with: .color(chosen || match ? tint : HaruColors.secondaryTone(opacity: hot ? 0.65 : 0.28)),
         lineWidth: (chosen ? 1.8 : 1) / s)
-      let symbol = n.graphSymbol
-      let iconKey = (chosen || match ? "selected." : "") + symbol
+      let symbol = appearance.symbol
+      let iconKey = (chosen || match ? "selected." : n.state + ".") + symbol
       if cache.icons[iconKey] == nil {
         cache.icons[iconKey] = ctx.resolve(
           Text(Image(systemName: symbol)).font(.system(size: font)).foregroundColor(color))
@@ -250,8 +254,9 @@ struct GraphCanvas: View {
     }
     if scene.overview {
       ctx.fill(dots, with: .color(.secondary))
-      ctx.stroke(completed, with: .color(.secondary), lineWidth: 1 / s)
-      ctx.fill(blocked, with: .color(HaruColors.statusWaiting))
+      ctx.fill(activeDots, with: .color(HaruColors.statusActive))
+      ctx.stroke(completed, with: .color(HaruColors.statusDone), lineWidth: 1 / s)
+      ctx.fill(blocked, with: .color(HaruColors.statusBlocked))
       ctx.fill(highlighted, with: .color(tint))
     }
     for key in labels {

@@ -348,17 +348,7 @@ private final class BoardDocument: NSView {
           let frame = CGRect(x: 0, y: y, width: width, height: height)
           marker.moveWithSpring(to: frame, reduceMotion: environment.accessibilityReduceMotion)
           marker.needsDisplay = true
-          if marker.alphaValue < 1 {
-            if environment.accessibilityReduceMotion {
-              marker.alphaValue = 1
-            } else {
-              NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.12
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                marker.animator().alphaValue = 1
-              }
-            }
-          }
+          marker.animateDragAppearance(reduceMotion: environment.accessibilityReduceMotion)
           starts[i] = y
           y += height + 9
           i += 1
@@ -615,8 +605,9 @@ private final class BoardDocument: NSView {
       CATransaction.begin()
       CATransaction.setDisableActions(true)
       effectiveAppearance.performAsCurrentDrawingAppearance {
-        shape.strokeColor = NSColor.labelColor.withAlphaComponent(cardHovered ? 0.20 : 0.08).cgColor
-        hoverShape.fillColor = cardHovered ? NSColor.labelColor.withAlphaComponent(0.035).cgColor : nil
+        shape.fillColor = boardColor(HaruColors.surfaceCard).cgColor
+        shape.strokeColor = NSColor.labelColor.withAlphaComponent(cardHovered ? 0.18 : 0.08).cgColor
+        hoverShape.fillColor = cardHovered ? NSColor.labelColor.withAlphaComponent(0.03).cgColor : nil
       }
       CATransaction.commit()
     }
@@ -657,7 +648,7 @@ private final class BoardDocument: NSView {
         self.present(BoardPanel(actions: model.actions(row), width: 246),
           rect: CGRect(origin: point, size: CGSize(width: 1, height: 1)), key: nil)
       }, chips: chips, created: model.properties.contains(.created) ? row.created : nil,
-        expandable: !row.trashed && source.hasEmptyProperties, expanded: expanded, editing: editKey,
+        expandable: false, expanded: false, editing: editKey,
         toggle: { model.w.toggle(row) }, open: { model.open(row) }, expand: expand, edit: { [weak self] key, rect in
           guard let self else { return }
           if self.editKey == key { self.closePanel(); return }
@@ -673,8 +664,9 @@ private final class BoardDocument: NSView {
       surface.layer?.removeAnimation(forKey: "insert")
       view.frame = surface.bounds
       view.layoutSubtreeIfNeeded()
-      let closed = row.completed != nil || row.canceled != nil
-      let opacity: CGFloat = closed ? 0.62 : 1
+      // Communicate completion via checkmark and muted strikethrough title rather
+      // than fading the entire card surface.
+      let opacity: CGFloat = 1
       if !env.accessibilityReduceMotion, !previous.isEmpty, surface.alphaValue != opacity {
         NSAnimationContext.runAnimationGroup { context in
           context.duration = 0.09
@@ -689,7 +681,9 @@ private final class BoardDocument: NSView {
       shape.frame = surface.bounds
       shape.path = boardPath(surface.bounds, 10)
       shape.shadowPath = shape.path
-      shape.fillColor = env.paper.cgColor
+      effectiveAppearance.performAsCurrentDrawingAppearance {
+        shape.fillColor = env.cardSurface.cgColor
+      }
       hoverShape.frame = surface.bounds
       hoverShape.path = shape.path
       CATransaction.commit()
@@ -856,12 +850,11 @@ private final class BoardDocument: NSView {
       place()
     }
 
-    // Back the large surfaces with solid colors. Drawing even a plain
-    // rounded fill in the full-height backing store is costly at first flush.
+    // Keep column backgrounds transparent so elevated solid cards read as movable objects.
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
       guard let layer else { return }
-      layer.backgroundColor = NSColor.labelColor.withAlphaComponent(0.025).cgColor
+      layer.backgroundColor = nil
     }
 
     func endEditingSession() {
@@ -977,33 +970,6 @@ private final class BoardDocument: NSView {
       }
       return model.drop(values, destination)
     }
-  }
-}
-
-private extension NSView {
-  /// Interruptible displacement: retarget from the layer's current
-  /// presentation position instead of restarting from the previous model frame.
-  func moveWithSpring(to frame: CGRect, reduceMotion: Bool) {
-    guard self.frame != frame else { return }
-    guard !reduceMotion, !self.frame.isEmpty, let layer else {
-      self.frame = frame
-      return
-    }
-    let current = layer.presentation()?.position.y ?? layer.position.y
-    self.frame = frame
-    guard let target = self.layer else { return }
-    let final = target.position.y
-    target.removeAnimation(forKey: "displace")
-    let spring = CASpringAnimation(keyPath: "position.y")
-    let frequency = 2 * Double.pi / DragDropTuning.displacementSpringResponse
-    spring.stiffness = frequency * frequency
-    spring.damping = 2 * DragDropTuning.displacementSpringDamping * frequency
-    spring.mass = 1
-    spring.fromValue = current - final
-    spring.toValue = 0
-    spring.isAdditive = true
-    spring.duration = spring.settlingDuration
-    target.add(spring, forKey: "displace")
   }
 }
 #endif

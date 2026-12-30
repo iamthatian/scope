@@ -674,7 +674,7 @@ struct EditorBenchmark {
     let initialLength = host.view.textStorage?.length ?? 0
     var cached = WritingView.fullHeightMeasurement(
       layout: layout, textLength: initialLength, inset: inset)
-    let edits = quick ? ["x", "\n", "y", "z\n"] : ["x", "\n", "y", "z\n", "w", "v", "\n", "u\n"]
+    let edits = quick ? ["x", "\n", "y", "\n", "z\n"] : ["x", "\n", "y", "\n", "z\n", "w", "v", "\n\n", "u\n"]
     var times: [Double] = []
     var mismatches = 0
     var example = ""
@@ -698,18 +698,38 @@ struct EditorBenchmark {
       times.append(ms(nowNanos() - t0))
       let full = WritingView.fullHeightMeasurement(
         layout: layout, textLength: length, inset: inset)
+      let usageHeight = max(28, ceil(layout.usageBoundsForTextContainer.maxY + 2 * inset.height))
       guard let measured else {
         mismatches += 1
         example = "incremental returned nil"
         break
       }
-      if abs(measured.height - full.height) > 0.5 {
+      if abs(measured.height - full.height) > 0.5 || abs(measured.height - usageHeight) > 1.0 {
         mismatches += 1
         if example.isEmpty {
-          example = "local=\(measured.height) full=\(full.height) input=\(input.debugDescription)"
+          example = "local=\(measured.height) full=\(full.height) usage=\(usageHeight) input=\(input.debugDescription)"
         }
       }
       cached = measured
+    }
+    // Also verify backspace deleting a trailing newline and mid-document edits.
+    host.view.deleteBackward(nil)
+    if let oldEdit = host.view.lastLayoutEditOldRange,
+      let edit = host.view.lastLayoutEditRange,
+      let local = WritingView.localLayoutRange(view: host.view, edit: edit)
+    {
+      let length = host.view.textStorage?.length ?? 0
+      let measured = WritingView.measureIncrementalHeight(
+        layout: layout, cached: cached, oldEdit: oldEdit, newEdit: edit,
+        localRange: local, textLength: length, inset: inset)
+      let full = WritingView.fullHeightMeasurement(layout: layout, textLength: length, inset: inset)
+      if let measured {
+        if abs(measured.height - full.height) > 0.5 {
+          mismatches += 1
+          if example.isEmpty { example = "backspace local=\(measured.height) full=\(full.height)" }
+        }
+        cached = measured
+      }
     }
     assertions.append([
       "name": "height.incrementalMatchesFullLayout",
@@ -772,6 +792,316 @@ struct EditorBenchmark {
     results["partialCodePaint"] = ["checked": checked, "mismatches": mismatches]
   }
 
+  // MARK: - Production release acceptance test (11-step durable persistence + UI)
+
+  private static func makeTestPNG(width: Int = 120, height: Int = 80) -> Data {
+    let rep = NSBitmapImageRep(
+      bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+      colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    NSColor.systemBlue.setFill()
+    NSRect(x: 0, y: 0, width: width, height: height).fill()
+    NSGraphicsContext.restoreGraphicsState()
+    return rep.representation(using: .png, properties: [:])!
+  }
+
+  private static func findPointerView(in root: NSView) -> NSView? {
+    if String(describing: type(of: root)).contains("HaruImagePointerView") { return root }
+    for sub in root.subviews {
+      if let found = findPointerView(in: sub) { return found }
+    }
+    return nil
+  }
+
+  static func runProductionAcceptance(assertions: inout [[String: Any]]) {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("haru-editor-acceptance-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    setenv("HARU_TEST_DIR", root.path, 1)
+    let library = TaskList()
+    var wait = 0.0
+    while !library.ready, wait < 2.0 {
+      pump(0.01)
+      wait += 0.01
+    }
+    guard library.ready else {
+      assertions.append([
+        "name": "acceptance.libraryReady", "pass": false, "detail": "library not ready",
+      ])
+      return
+    }
+    let seeded = Todo(title: "Acceptance task")
+    library.save(seeded)
+    guard let initialRow = library.item(seeded.id) else {
+      assertions.append([
+        "name": "acceptance.seededTask", "pass": false, "detail": "seed save failed",
+      ])
+      return
+    }
+
+    // 1. Open a real TaskDetails editor inside an NSWindow with full SwiftUI reconciliation.
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: width, height: viewportHeight),
+      styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    let hosting = NSHostingView(
+      rootView: TaskDetails(
+        w: library, row: initialRow,
+        text: library.binding(initialRow, \.body),
+        query: ""))
+    hosting.frame = NSRect(x: 0, y: 0, width: width, height: viewportHeight)
+    window.contentView = hosting
+    window.makeKeyAndOrderFront(nil)
+    pump(0.05)
+
+    func findListTextView(in view: NSView) -> ListTextView? {
+      if let tv = view as? ListTextView { return tv }
+      for sub in view.subviews {
+        if let found = findListTextView(in: sub) { return found }
+      }
+      return nil
+    }
+
+    guard let textView = findListTextView(in: hosting) else {
+      window.orderOut(nil)
+      assertions.append([
+        "name": "acceptance.mountedEditor", "pass": false, "detail": "ListTextView not found",
+      ])
+      return
+    }
+    window.makeFirstResponder(textView)
+    pump(0.02)
+
+    // 2. Type several paragraphs and blank lines; verify blank-line geometry matches body.
+    textView.insertText("First paragraph\n\nSecond paragraph\n", replacementRange: NSRange(location: NSNotFound, length: 0))
+    pump(0.03)
+    let blankStyle = HaruDocumentTypography.paragraphStyle(
+      for: .empty, base: textView.baseFont ?? HaruDocumentTypography.bodyFont(),
+      isFirstBlock: false, previousAfter: 12, nextIsEmpty: false).style
+    let bodyStyle = HaruDocumentTypography.paragraphStyle(
+      for: .body, base: textView.baseFont ?? HaruDocumentTypography.bodyFont(),
+      isFirstBlock: false, previousAfter: 12, nextIsEmpty: false).style
+    let blankSpacingMatches =
+      abs(blankStyle.minimumLineHeight - bodyStyle.minimumLineHeight) < 0.01
+      && abs(blankStyle.paragraphSpacing - bodyStyle.paragraphSpacing) < 0.01
+      && abs(blankStyle.lineHeightMultiple - bodyStyle.lineHeightMultiple) < 0.01
+    assertions.append([
+      "name": "acceptance.blankLineGeometryUnified",
+      "pass": blankSpacingMatches,
+      "detail": "empty=(h:\(blankStyle.minimumLineHeight),after:\(blankStyle.paragraphSpacing)) body=(h:\(bodyStyle.minimumLineHeight),after:\(bodyStyle.paragraphSpacing))",
+    ])
+
+    // 3. Paste a real screenshot via Cmd+V through the window/menu responder chain.
+    let mainMenu = NSMenu()
+    let editMenuItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+    let editMenu = NSMenu(title: "Edit")
+    editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    editMenuItem.submenu = editMenu
+    mainMenu.addItem(editMenuItem)
+    NSApp.mainMenu = mainMenu
+    let pngData = makeTestPNG()
+    let board = NSPasteboard.general
+    board.clearContents()
+    board.setData(pngData, forType: .png)
+    HaruEditorStats.shared.reset()
+    let pasteEvent = NSEvent.keyEvent(
+      with: .keyDown, location: .zero, modifierFlags: [.command],
+      timestamp: ProcessInfo.processInfo.systemUptime,
+      windowNumber: window.windowNumber, context: nil,
+      characters: "v", charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9)!
+    if NSApp.keyWindow === window {
+      if !(NSApp.mainMenu?.performKeyEquivalent(with: pasteEvent) ?? false) {
+        _ = window.performKeyEquivalent(with: pasteEvent)
+      }
+    } else {
+      _ = NSApp.sendAction(#selector(NSText.paste(_:)), to: window.firstResponder, from: nil)
+    }
+    let pasteStats = HaruEditorStats.shared.snapshot()
+
+    // 4. Immediately verify caret placement below the image and clean typing attributes (no async delay).
+    let embedsAfterPaste = textView.currentEmbeds()
+    let embedOffset = embedsAfterPaste.first?.0 ?? -1
+    let selAfterPaste = textView.selectedRange()
+    let caretBelowImage =
+      embedsAfterPaste.count == 1
+      && selAfterPaste.length == 0
+      && selAfterPaste.location > embedOffset
+      && textView.typingAttributes[.attachment] == nil
+      && (pasteStats.counters["library.documentWrites.scheduled"] ?? 0) == 1
+    assertions.append([
+      "name": "acceptance.atomicPasteAndImmediateCaret",
+      "pass": caretBelowImage,
+      "detail": "embeds=\(embedsAfterPaste.count) embedOffset=\(embedOffset) caret=\(selAfterPaste) hasAttAttr=\(textView.typingAttributes[.attachment] != nil) writes=\(pasteStats.counters["library.documentWrites.scheduled"] ?? 0) attachWired=\(textView.attach != nil) fr=\(window.firstResponder === textView)",
+    ])
+
+    // 5. Click the image via native mouse-down and verify immediate synchronous selection.
+    pump(0.05)
+    let attachment = embedOffset >= 0
+      ? textView.textStorage?.attribute(.attachment, at: embedOffset, effectiveRange: nil) as? HaruEmbedAttachment
+      : nil
+    var immediateSelection = false
+    if let attachment, let host = attachment.mediaHost, let pointerView = findPointerView(in: host) {
+      let center = pointerView.convert(
+        NSPoint(x: pointerView.bounds.midX, y: pointerView.bounds.midY), to: nil)
+      let down = NSEvent.mouseEvent(
+        with: .leftMouseDown, location: center, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: window.windowNumber, context: nil,
+        eventNumber: 1, clickCount: 1, pressure: 1.0)!
+      pointerView.mouseDown(with: down)
+      immediateSelection =
+        attachment.isSelected
+        && textView.selectedRange() == NSRange(location: embedOffset, length: 1)
+    }
+    assertions.append([
+      "name": "acceptance.immediateNativeImageSelection",
+      "pass": immediateSelection,
+      "detail": "selected=\(attachment?.isSelected ?? false) range=\(textView.selectedRange()) hostPresent=\(attachment?.mediaHost != nil)",
+    ])
+
+    // 6. Type above and below the image.
+    textView.setSelectedRange(NSRange(location: 0, length: 0))
+    textView.insertText("Above ", replacementRange: NSRange(location: NSNotFound, length: 0))
+    let endLen = (textView.string as NSString).length
+    textView.setSelectedRange(NSRange(location: endLen, length: 0))
+    textView.insertText("Below", replacementRange: NSRange(location: NSNotFound, length: 0))
+    pump(0.03)
+    let typedAboveAndBelow =
+      textView.string.hasPrefix("Above First paragraph")
+      && textView.string.hasSuffix("Below")
+      && textView.currentEmbeds().count == 1
+      && textView.typingAttributes[.attachment] == nil
+    assertions.append([
+      "name": "acceptance.typeAboveAndBelowImage",
+      "pass": typedAboveAndBelow,
+      "detail": "embeds=\(textView.currentEmbeds().count) prefix=\(textView.string.hasPrefix("Above First paragraph")) suffix=\(textView.string.hasSuffix("Below"))",
+    ])
+
+    // 7. Undo and redo the image insertion cleanly.
+    let beforeUndoBody = textView.string
+    let beforeUndoEmbeds = textView.currentEmbeds().count
+    var undoSteps = 0
+    while textView.currentEmbeds().count > 0 && undoSteps < 10 && textView.undoManager?.canUndo == true {
+      textView.undoManager?.undo()
+      undoSteps += 1
+    }
+    let afterUndoEmbeds = textView.currentEmbeds().count
+    for _ in 0..<undoSteps where textView.undoManager?.canRedo == true {
+      textView.undoManager?.redo()
+    }
+    pump(0.03)
+    let undoRedoOK =
+      beforeUndoEmbeds == 1
+      && afterUndoEmbeds == 0
+      && textView.currentEmbeds().count == 1
+      && textView.string == beforeUndoBody
+    assertions.append([
+      "name": "acceptance.undoRedoImageInsertion",
+      "pass": undoRedoOK,
+      "detail": "steps=\(undoSteps) afterUndoEmbeds=\(afterUndoEmbeds) afterRedoEmbeds=\(textView.currentEmbeds().count) bodyMatch=\(textView.string == beforeUndoBody)",
+    ])
+
+    // 8. Flush persistence and verify zero save errors.
+    library.flushDocumentWrites()
+    pump(0.02)
+    let savedRow = library.item(seeded.id)
+    let flushedClean =
+      library.error == nil
+      && !library.hasDrafts
+      && library.lastWriteFailure == nil
+      && savedRow?.embeds?.count == 1
+      && savedRow?.attachments?.count == 1
+    assertions.append([
+      "name": "acceptance.flushPersistenceClean",
+      "pass": flushedClean,
+      "detail": "error=\(library.error ?? "nil") drafts=\(library.hasDrafts) embeds=\(savedRow?.embeds?.count ?? 0) attachments=\(savedRow?.attachments?.count ?? 0)",
+    ])
+
+    // 9 & 10. Close and reopen from SQLite; verify identical text, runs, embed offsets, and media bytes.
+    window.orderOut(nil)
+    let reopened = TaskList()
+    wait = 0.0
+    while !reopened.ready, wait < 2.0 {
+      pump(0.01)
+      wait += 0.01
+    }
+    let durable = reopened.item(seeded.id)
+    var reloadedMediaMatches = false
+    if let durable, let att = durable.attachments?.values.first {
+      let bytes = try? reopened.file(att.key, for: seeded.id)
+      reloadedMediaMatches = bytes == pngData
+    }
+    let durableMatches =
+      durable?.body == savedRow?.body
+      && durable?.richRuns == savedRow?.richRuns
+      && durable?.embeds == savedRow?.embeds
+      && durable?.attachments?.count == 1
+      && reloadedMediaMatches
+    assertions.append([
+      "name": "acceptance.reopenFromSQLiteMatches",
+      "pass": durableMatches,
+      "detail": "bodyMatch=\(durable?.body == savedRow?.body) runsMatch=\(durable?.richRuns == savedRow?.richRuns) embedsMatch=\(durable?.embeds == savedRow?.embeds) mediaMatch=\(reloadedMediaMatches)",
+    ])
+
+    // 11. Inject a failed save on a live editor and verify the live editor stays intact and retries cleanly.
+    if let durable {
+      let durableRev = durable.revision
+      let win2 = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: width, height: viewportHeight),
+        styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+      let host2 = NSHostingView(
+        rootView: TaskDetails(
+          w: reopened, row: durable,
+          text: reopened.binding(durable, \.body),
+          query: ""))
+      host2.frame = NSRect(x: 0, y: 0, width: width, height: viewportHeight)
+      win2.contentView = host2
+      win2.makeKeyAndOrderFront(nil)
+      pump(0.05)
+      if let tv2 = findListTextView(in: host2) {
+        win2.makeFirstResponder(tv2)
+        reopened.injectNextDocumentWriteFailure = "SQLITE_BUSY: database is locked"
+        tv2.setSelectedRange(NSRange(location: (tv2.string as NSString).length, length: 0))
+        tv2.insertText(" UnsavedEdit", replacementRange: NSRange(location: NSNotFound, length: 0))
+        reopened.flushDocumentWrites()
+        pump(0.05)
+        let preservedOnFailure =
+          reopened.hasDrafts
+          && reopened.lastWriteFailure?.underlyingError == "SQLITE_BUSY: database is locked"
+          && reopened.lastWriteFailure?.durableRevision == durableRev
+          && tv2.string.hasSuffix(" UnsavedEdit")
+          && reopened.item(seeded.id)?.body.hasSuffix(" UnsavedEdit") == true
+          && reopened.item(seeded.id)?.revision == durableRev
+        reopened.retry()
+        reopened.flushDocumentWrites()
+        pump(0.03)
+        let verified = TaskList()
+        wait = 0.0
+        while !verified.ready, wait < 2.0 {
+          pump(0.01)
+          wait += 0.01
+        }
+        let retryPersisted =
+          !reopened.hasDrafts
+          && reopened.error == nil
+          && verified.item(seeded.id)?.body.hasSuffix(" UnsavedEdit") == true
+        assertions.append([
+          "name": "acceptance.failedSavePreservesLiveEditorAndRetries",
+          "pass": preservedOnFailure && retryPersisted,
+          "detail": "preserved=\(preservedOnFailure) retryPersisted=\(retryPersisted) liveSuffix=\(tv2.string.hasSuffix(" UnsavedEdit")) durableAfterRetry=\(verified.item(seeded.id)?.body.hasSuffix(" UnsavedEdit") ?? false)",
+        ])
+      } else {
+        assertions.append([
+          "name": "acceptance.failedSavePreservesLiveEditorAndRetries",
+          "pass": false, "detail": "second ListTextView not found",
+        ])
+      }
+      win2.orderOut(nil)
+    }
+  }
+
   // MARK: - Entry point
 
   @MainActor static func main() async {
@@ -780,12 +1110,13 @@ struct EditorBenchmark {
     let quick = arguments.contains("--quick")
     let strict = arguments.contains("--strict")
     let jsonOnly = arguments.contains("--json")
+    let acceptanceOnly = arguments.contains("--acceptance-only")
     var outputPath: String?
     if let index = arguments.firstIndex(of: "--output"), index + 1 < arguments.count {
       outputPath = arguments[index + 1]
     }
     var assertions: [[String: Any]] = []
-    let documents: [Document] = [
+    let documents: [Document] = acceptanceOnly ? [] : [
       plainDocument(bytes: 10 * 1024),
       mixedDocument(bytes: 100 * 1024),
       longDocument(),
@@ -797,34 +1128,41 @@ struct EditorBenchmark {
     for doc in documents {
       runDocumentScenario(doc, quick: quick, assertions: &assertions)
     }
-    runHighlightBenchmark(quick: quick, assertions: &assertions)
-    runTableResizeBenchmark(quick: quick, assertions: &assertions)
-    runViewportPropagation(quick: quick, assertions: &assertions)
-    runProductionCoordinator(quick: quick, assertions: &assertions)
-    runIncrementalHeight(quick: quick, assertions: &assertions)
-    runPartialCodePaintParity(quick: quick, assertions: &assertions)
-
-    // Async highlight completion on the editor path.
-    let codeDoc = codeDocument(lines: 500)
-    let codeHost = makeHost(codeDoc)
-    let source = codeHost.view.string
-    var waited = 0.0
-    while HaruCodeHighlightCache.cachedTokens(language: "swift", source: source) == nil, waited < 2.0 {
-      try? await Task.sleep(for: .milliseconds(5))
-      waited += 0.005
+    if !acceptanceOnly {
+      runHighlightBenchmark(quick: quick, assertions: &assertions)
+      runTableResizeBenchmark(quick: quick, assertions: &assertions)
+      runViewportPropagation(quick: quick, assertions: &assertions)
+      runProductionCoordinator(quick: quick, assertions: &assertions)
     }
-    let cacheReady = HaruCodeHighlightCache.cachedTokens(language: "swift", source: source) != nil
-    assertions.append([
-      "name": "highlight.asyncCompletionPopulatesCache",
-      "pass": cacheReady,
-      "detail": "waited=\(String(format: "%.2f", waited))s",
-    ])
-    results["asyncHighlight"] = [
-      "cacheReady": cacheReady,
-      "waitMs": waited * 1000,
-      "counters": HaruEditorStats.shared.snapshot().counters,
-    ]
-    codeHost.window.orderOut(nil)
+    runIncrementalHeight(quick: quick, assertions: &assertions)
+    if !acceptanceOnly {
+      runPartialCodePaintParity(quick: quick, assertions: &assertions)
+    }
+    runProductionAcceptance(assertions: &assertions)
+
+    if !acceptanceOnly {
+      // Async highlight completion on the editor path.
+      let codeDoc = codeDocument(lines: 500)
+      let codeHost = makeHost(codeDoc)
+      let source = codeHost.view.string
+      var waited = 0.0
+      while HaruCodeHighlightCache.cachedTokens(language: "swift", source: source) == nil, waited < 2.0 {
+        try? await Task.sleep(for: .milliseconds(5))
+        waited += 0.005
+      }
+      let cacheReady = HaruCodeHighlightCache.cachedTokens(language: "swift", source: source) != nil
+      assertions.append([
+        "name": "highlight.asyncCompletionPopulatesCache",
+        "pass": cacheReady,
+        "detail": "waited=\(String(format: "%.2f", waited))s",
+      ])
+      results["asyncHighlight"] = [
+        "cacheReady": cacheReady,
+        "waitMs": waited * 1000,
+        "counters": HaruEditorStats.shared.snapshot().counters,
+      ]
+      codeHost.window.orderOut(nil)
+    }
 
     let failures = assertions.filter { ($0["pass"] as? Bool) != true }
     let strictBudgetFailures: [[String: Any]] = []

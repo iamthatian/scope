@@ -1,5 +1,6 @@
 import CoreText
 import Foundation
+import SwiftUI
 
 struct GraphCamera: Codable, Equatable {
   var offset = CGPoint.zero
@@ -17,21 +18,32 @@ struct GraphCamera: Codable, Equatable {
   }
 }
 
+struct GraphNodeAppearance {
+  let symbol: String
+  let color: Color
+}
+
 extension GraphSnapshot.Node {
-  var graphSymbol: String {
+  var graphAppearance: GraphNodeAppearance {
     switch state {
-    case "blocked": "lock"
-    case "completed": "checkmark.circle.fill"
-    case "canceled": "xmark.circle"
-    case "inProgress": "circle.lefthalf.filled"
-    case "someday": "circle.dashed"
-    case "unavailable": "questionmark.circle"
-    case "project": "folder"
-    case "habit": "repeat.circle"
-    case "linked": domain == .journal ? "book" : "doc.text"
-    default: "circle"
+    case "blocked": .init(symbol: "lock.fill", color: HaruColors.statusBlocked)
+    case "completed": .init(symbol: "checkmark.circle.fill", color: HaruColors.statusDone)
+    case "canceled": .init(symbol: "xmark.circle", color: HaruColors.statusNeutral)
+    case "inProgress": .init(symbol: "circle.lefthalf.filled", color: HaruColors.statusActive)
+    case "someday": .init(symbol: "circle.dashed", color: HaruColors.statusNeutral)
+    case "unavailable": .init(symbol: "questionmark.circle", color: HaruColors.statusNeutral)
+    case "project": .init(symbol: "folder.fill", color: HaruColors.navProjects)
+    case "habit": .init(symbol: "repeat.circle.fill", color: HaruColors.navHabits)
+    case "linked":
+      .init(
+        symbol: domain == .journal ? "book.closed.fill" : "doc.text.fill",
+        color: HaruColors.domainAccent(for: domain)
+      )
+    default: .init(symbol: "circle", color: HaruColors.statusNeutral)
     }
   }
+
+  var graphSymbol: String { graphAppearance.symbol }
 }
 
 extension GraphSnapshot.Edge {

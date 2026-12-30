@@ -2,8 +2,23 @@
   "sourceLanguage" : "en",
   "strings" : {
     "Capture in ${applicationName}" : {
-      "extractionState" : "extracted_with_value",
       "localizations" : {
+        "ar" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "دوّن في ${applicationName}"
+            ]
+          }
+        },
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "In ${applicationName} erfassen"
+            ]
+          }
+        },
         "en" : {
           "stringSet" : {
             "state" : "translated",
@@ -12,11 +27,43 @@
             ]
           }
         },
-        "ko" : {
+        "es" : {
           "stringSet" : {
             "state" : "translated",
             "values" : [
-              "${applicationName}에서 기록해 줘"
+              "Capturar en ${applicationName}"
+            ]
+          }
+        },
+        "fr" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Saisir dans ${applicationName}"
+            ]
+          }
+        },
+        "hi" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "${applicationName} में दर्ज करो"
+            ]
+          }
+        },
+        "id" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Catat di ${applicationName}"
+            ]
+          }
+        },
+        "it" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Acquisisci in ${applicationName}"
             ]
           }
         },
@@ -28,27 +75,19 @@
             ]
           }
         },
-        "zh-Hans" : {
+        "ko" : {
           "stringSet" : {
             "state" : "translated",
             "values" : [
-              "在${applicationName}中记录"
+              "${applicationName}에서 기록해 줘"
             ]
           }
         },
-        "zh-Hant" : {
+        "nl" : {
           "stringSet" : {
             "state" : "translated",
             "values" : [
-              "在${applicationName}中記錄"
-            ]
-          }
-        },
-        "es" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "Capturar en ${applicationName}"
+              "Leg vast in ${applicationName}"
             ]
           }
         },
@@ -68,67 +107,11 @@
             ]
           }
         },
-        "fr" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "Saisir dans ${applicationName}"
-            ]
-          }
-        },
-        "de" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "In ${applicationName} erfassen"
-            ]
-          }
-        },
-        "it" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "Acquisisci in ${applicationName}"
-            ]
-          }
-        },
-        "nl" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "Leg vast in ${applicationName}"
-            ]
-          }
-        },
         "ru" : {
           "stringSet" : {
             "state" : "translated",
             "values" : [
               "Запиши в ${applicationName}"
-            ]
-          }
-        },
-        "ar" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "دوّن في ${applicationName}"
-            ]
-          }
-        },
-        "hi" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "${applicationName} में दर्ज करो"
-            ]
-          }
-        },
-        "vi" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "Ghi lại trong ${applicationName}"
             ]
           }
         },
@@ -148,19 +131,50 @@
             ]
           }
         },
-        "id" : {
+        "vi" : {
           "stringSet" : {
             "state" : "translated",
             "values" : [
-              "Catat di ${applicationName}"
+              "Ghi lại trong ${applicationName}"
+            ]
+          }
+        },
+        "zh-Hans" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "在${applicationName}中记录"
+            ]
+          }
+        },
+        "zh-Hant" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "在${applicationName}中記錄"
             ]
           }
         }
       }
     },
     "Save a draft in ${applicationName}" : {
-      "extractionState" : "extracted_with_value",
       "localizations" : {
+        "ar" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "احفظ مسودة في ${applicationName}"
+            ]
+          }
+        },
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Einen Entwurf in ${applicationName} sichern"
+            ]
+          }
+        },
         "en" : {
           "stringSet" : {
             "state" : "translated",
@@ -169,11 +183,43 @@
             ]
           }
         },
-        "ko" : {
+        "es" : {
           "stringSet" : {
             "state" : "translated",
             "values" : [
-              "${applicationName}에 초안 저장해 줘"
+              "Guardar un borrador en ${applicationName}"
+            ]
+          }
+        },
+        "fr" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Enregistrer un brouillon dans ${applicationName}"
+            ]
+          }
+        },
+        "hi" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "${applicationName} में ड्राफ़्ट सहेजो"
+            ]
+          }
+        },
+        "id" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Simpan draf di ${applicationName}"
+            ]
+          }
+        },
+        "it" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Salva una bozza in ${applicationName}"
             ]
           }
         },
@@ -185,27 +231,19 @@
             ]
           }
         },
-        "zh-Hans" : {
+        "ko" : {
           "stringSet" : {
             "state" : "translated",
             "values" : [
-              "在${applicationName}中保存草稿"
+              "${applicationName}에 초안 저장해 줘"
             ]
           }
         },
-        "zh-Hant" : {
+        "nl" : {
           "stringSet" : {
             "state" : "translated",
             "values" : [
-              "在${applicationName}中儲存草稿"
-            ]
-          }
-        },
-        "es" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "Guardar un borrador en ${applicationName}"
+              "Bewaar een concept in ${applicationName}"
             ]
           }
         },
@@ -225,67 +263,11 @@
             ]
           }
         },
-        "fr" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "Enregistrer un brouillon dans ${applicationName}"
-            ]
-          }
-        },
-        "de" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "Einen Entwurf in ${applicationName} sichern"
-            ]
-          }
-        },
-        "it" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "Salva una bozza in ${applicationName}"
-            ]
-          }
-        },
-        "nl" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "Bewaar een concept in ${applicationName}"
-            ]
-          }
-        },
         "ru" : {
           "stringSet" : {
             "state" : "translated",
             "values" : [
               "Сохрани черновик в ${applicationName}"
-            ]
-          }
-        },
-        "ar" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "احفظ مسودة في ${applicationName}"
-            ]
-          }
-        },
-        "hi" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "${applicationName} में ड्राफ़्ट सहेजो"
-            ]
-          }
-        },
-        "vi" : {
-          "stringSet" : {
-            "state" : "translated",
-            "values" : [
-              "Lưu bản nháp trong ${applicationName}"
             ]
           }
         },
@@ -305,11 +287,27 @@
             ]
           }
         },
-        "id" : {
+        "vi" : {
           "stringSet" : {
             "state" : "translated",
             "values" : [
-              "Simpan draf di ${applicationName}"
+              "Lưu bản nháp trong ${applicationName}"
+            ]
+          }
+        },
+        "zh-Hans" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "在${applicationName}中保存草稿"
+            ]
+          }
+        },
+        "zh-Hant" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "在${applicationName}中儲存草稿"
             ]
           }
         }

@@ -7,7 +7,7 @@ struct BoardStyle: Equatable {
     lhs.displayScale == rhs.displayScale && lhs.dark == rhs.dark && lhs.rtl == rhs.rtl
       && lhs.bold == rhs.bold && lhs.accessibilityReduceMotion == rhs.accessibilityReduceMotion
       && lhs.locale == rhs.locale && lhs.isEnabled == rhs.isEnabled && lhs.paper == rhs.paper
-      && lhs.inspectorInset == rhs.inspectorInset
+      && lhs.cardSurface == rhs.cardSurface && lhs.inspectorInset == rhs.inspectorInset
   }
   var displayScale: CGFloat = 2
   var dark = false
@@ -18,6 +18,7 @@ struct BoardStyle: Equatable {
   var isEnabled = true
   var inspectorInset: CGFloat = 0
   var paper = NSColor.textBackgroundColor
+  var cardSurface = boardColor(HaruColors.surfaceCard)
 }
 
 @MainActor final class BoardRoot: NSView, BoardOperations {

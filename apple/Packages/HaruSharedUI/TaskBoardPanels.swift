@@ -73,8 +73,14 @@ final class BoardButton: NSButton {
 }
 
 final class BoardPanelSurface: NSView {
+  var onKeyDown: ((NSEvent) -> Bool)?
   override var isFlipped: Bool { true }
   override var wantsUpdateLayer: Bool { true }
+  override var acceptsFirstResponder: Bool { onKeyDown != nil }
+  override func keyDown(with event: NSEvent) {
+    if onKeyDown?(event) == true { return }
+    super.keyDown(with: event)
+  }
   override func updateLayer() {
     effectiveAppearance.performAsCurrentDrawingAppearance {
       layer?.backgroundColor = NSColor(HaruColors.surfacePopover).cgColor
@@ -100,26 +106,39 @@ final class BoardPanelSurface: NSView {
 
 private final class BoardMenuItem: NSButton {
   var click: () -> Void = {}
+  var onHover: (() -> Void)?
+  var keyboardHighlighted = false {
+    didSet { if oldValue != keyboardHighlighted { needsDisplay = true } }
+  }
   private let symbolImage: NSImage?
+  private let hasCustomTint: Bool
   private let priorityGlyph: TaskPriorityGlyph?
   private let showsSelection: Bool
   private let showsSubmenuArrow: Bool
   private var tracking: NSTrackingArea?
   private var inside = false
 
-  init(_ title: String, symbol: String? = nil, glyph: TaskPriorityGlyph? = nil,
+  init(_ title: String, symbol: String? = nil, symbolTint: NSColor? = nil,
+    selected: Bool = false, glyph: TaskPriorityGlyph? = nil,
     submenu: Bool = false, click: @escaping () -> Void) {
     self.click = click
     showsSubmenuArrow = submenu
     priorityGlyph = glyph
-    showsSelection = symbol == "checkmark" && glyph != nil
-    symbolImage = symbol.flatMap {
-      NSImage(systemSymbolName: $0, accessibilityDescription: nil)?
-        .withSymbolConfiguration(.init(pointSize: 12.5, weight: .medium))
+    showsSelection = selected || (symbol == "checkmark" && glyph != nil)
+    hasCustomTint = symbolTint != nil
+    if let symbol {
+      var config = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+      if let symbolTint {
+        config = config.applying(.init(paletteColors: [symbolTint]))
+      }
+      symbolImage = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+        .withSymbolConfiguration(config)
+    } else {
+      symbolImage = nil
     }
     super.init(frame: .zero)
     self.title = title
-    setAccessibilityLabel(title)
+    setAccessibilityLabel(selected ? String(localized: "\(title), current status") : title)
     isBordered = false
     setButtonType(.momentaryChange)
     font = .systemFont(ofSize: 13)
@@ -138,10 +157,14 @@ private final class BoardMenuItem: NSButton {
     tracking = region
     addTrackingArea(region)
   }
-  override func mouseEntered(with event: NSEvent) { inside = true; needsDisplay = true }
+  override func mouseEntered(with event: NSEvent) {
+    inside = true
+    onHover?()
+    needsDisplay = true
+  }
   override func mouseExited(with event: NSEvent) { inside = false; needsDisplay = true }
   override func draw(_ dirtyRect: NSRect) {
-    if inside || window?.firstResponder === self {
+    if inside || keyboardHighlighted || window?.firstResponder === self {
       NSColor(HaruColors.surfaceHover).setFill()
       NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
     }
@@ -158,7 +181,7 @@ private final class BoardMenuItem: NSButton {
       symbolImage.draw(
         in: CGRect(x: x + (16 - size.width) / 2, y: (bounds.height - size.height) / 2,
           width: size.width, height: size.height),
-        from: .zero, operation: .sourceOver, fraction: enabled ? 0.82 : 0.35,
+        from: .zero, operation: .sourceOver, fraction: enabled ? (hasCustomTint ? 1.0 : 0.82) : 0.35,
         respectFlipped: true, hints: nil)
       x += 22
     }
@@ -430,11 +453,23 @@ final class HaruBoardPopup: NSView {
   private let list = NSScrollView()
   private let document = BoardFlipped()
   private let search = BoardSearchField()
+  private let headerLabel = NSTextField(labelWithString: "")
+  private let footerSeparator = NSBox()
+  private let footerLabel = NSTextField(labelWithString: "↑ ↓ Navigate   ↵ Apply   Esc Close")
   private var dateController: NSHostingController<AnyView>?
   private var actions: [BoardAction] = []
+  private var visibleItems: [BoardAction] = []
+  private var itemButtons: [BoardMenuItem] = []
+  private var highlightedIndex: Int?
+  private var typeBuffer = ""
+  private var lastTypeTime = Date.distantPast
+  private weak var previousFirstResponder: NSResponder?
+  private weak var anchorWindow: NSWindow?
   private var history = [[BoardAction]]()
   private var dateSelected: ((Date?) -> Void)?
   private var width: CGFloat = 260
+  private var headerText: String?
+  private var showsKeyboardHints = false
   var reload: (() -> [BoardAction])?
   var create: ((String) -> Void)?
   var closed: (() -> Void)?
@@ -443,22 +478,37 @@ final class HaruBoardPopup: NSView {
   private let rowHeight: CGFloat = 26
   private let rowGap: CGFloat = 1
 
-  init(actions: [BoardAction], width: CGFloat, search placeholder: String? = nil) {
+  init(actions: [BoardAction], width: CGFloat, search placeholder: String? = nil,
+    header: String? = nil, showKeyboardHints: Bool = false) {
     self.actions = actions
     self.width = width
+    self.headerText = header
+    self.showsKeyboardHints = showKeyboardHints
     super.init()
     root.wantsLayer = true
     root.layerContentsRedrawPolicy = .onSetNeedsDisplay
     root.needsDisplay = true
+    root.onKeyDown = { [weak self] event in
+      self?.handleKeyDown(event) ?? false
+    }
+    if let header {
+      headerLabel.stringValue = header
+      headerLabel.font = .systemFont(ofSize: 11, weight: .medium)
+      headerLabel.textColor = .secondaryLabelColor
+      root.addSubview(headerLabel)
+    }
     if let placeholder {
       search.placeholder = placeholder
       search.onChange = { [weak self] _ in self?.rebuild() }
       search.onSubmit = { [weak self] in
         guard let self else { return }
+        if let idx = self.highlightedIndex, self.visibleItems.indices.contains(idx) {
+          self.triggerItem(at: idx)
+          return
+        }
         let query = self.search.field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if self.actions.count == 1, !query.isEmpty {
-          self.close()
-          self.actions[0].run()
+        if self.visibleItems.count == 1, !query.isEmpty {
+          self.triggerItem(at: 0)
         }
       }
       root.addSubview(search)
@@ -469,6 +519,13 @@ final class HaruBoardPopup: NSView {
     list.autohidesScrollers = true
     list.documentView = document
     root.addSubview(list)
+    if showKeyboardHints {
+      footerSeparator.boxType = .separator
+      root.addSubview(footerSeparator)
+      footerLabel.font = .systemFont(ofSize: 10)
+      footerLabel.textColor = .tertiaryLabelColor
+      root.addSubview(footerLabel)
+    }
     rebuild()
   }
 
@@ -508,6 +565,7 @@ final class HaruBoardPopup: NSView {
 
   private func rebuild() {
     document.subviews.forEach { $0.removeFromSuperview() }
+    itemButtons.removeAll(keepingCapacity: true)
     let query = search.superview == nil ? "" : search.field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     var items = query.isEmpty ? actions : actions.filter { $0.title.localizedCaseInsensitiveContains(query) }
     if let create, !query.isEmpty && !items.contains(where: { $0.title.caseInsensitiveCompare(query) == .orderedSame }) {
@@ -520,46 +578,129 @@ final class HaruBoardPopup: NSView {
         self.rebuild()
       }, at: 0)
     }
+    visibleItems = items
     let pitch = rowHeight + rowGap
     let contentHeight = CGFloat(max(1, items.count)) * pitch - rowGap
     let visible = min(contentHeight, 436)
+    let headerHeight: CGFloat = headerText == nil ? 0 : 22
     let searchHeight: CGFloat = search.superview == nil ? 0 : 26 + 6
-    let listY = inset + searchHeight
-    root.frame.size = CGSize(width: width, height: listY + visible + inset)
+    let footerHeight: CGFloat = showsKeyboardHints ? 24 : 0
+    let listY = inset + headerHeight + searchHeight
+    root.frame.size = CGSize(width: width, height: listY + visible + footerHeight + inset)
+    if headerText != nil {
+      headerLabel.frame = CGRect(x: inset + 9, y: inset + 3, width: width - 2 * (inset + 9), height: 16)
+    }
     if search.superview != nil {
-      search.frame = CGRect(x: inset + 1, y: inset, width: width - 2 * (inset + 1), height: 26)
+      search.frame = CGRect(x: inset + 1, y: inset + headerHeight, width: width - 2 * (inset + 1), height: 26)
     }
     list.frame = CGRect(x: inset, y: listY, width: width - 2 * inset, height: visible)
     document.frame = CGRect(x: 0, y: 0, width: width - 2 * inset, height: contentHeight)
+    if showsKeyboardHints {
+      footerSeparator.frame = CGRect(x: inset + 4, y: listY + visible + 4, width: width - 2 * (inset + 4), height: 1)
+      footerLabel.frame = CGRect(x: inset + 9, y: listY + visible + 8, width: width - 2 * (inset + 9), height: 14)
+    }
     for (index, item) in items.enumerated() {
-      let back = index == 0 && !history.isEmpty
-      let button = BoardMenuItem(item.title, symbol: item.symbol, glyph: item.glyph,
-        submenu: !item.children.isEmpty) { [weak self] in
-        guard let self else { return }
-        if back { item.run(); return }
-        if !item.children.isEmpty {
-          self.history.append(self.actions)
-          self.actions = item.children
-          self.rebuild()
-        } else if let reload = self.reload {
-          item.run()
-          self.actions = reload()
-          self.rebuild()
-        } else {
-          self.close()
-          item.run()
-        }
+      let button = BoardMenuItem(item.title, symbol: item.symbol, symbolTint: item.symbolTint,
+        selected: item.selected, glyph: item.glyph, submenu: !item.children.isEmpty) { [weak self] in
+        self?.triggerItem(at: index)
+      }
+      button.onHover = { [weak self] in
+        self?.setHighlight(index, scroll: false)
       }
       button.isEnabled = item.enabled
       button.frame = CGRect(x: 0, y: CGFloat(index) * pitch, width: document.frame.width, height: rowHeight)
       document.addSubview(button)
+      itemButtons.append(button)
     }
-    list.contentView.scroll(to: .zero)
+    let initial = items.firstIndex(where: { $0.selected && $0.enabled })
+      ?? items.firstIndex(where: { $0.enabled })
+    setHighlight(initial, scroll: true)
     if popup.isShown { popup.contentSize = root.frame.size }
   }
 
+  private func setHighlight(_ index: Int?, scroll: Bool) {
+    highlightedIndex = index
+    for (i, button) in itemButtons.enumerated() {
+      button.keyboardHighlighted = (i == index)
+    }
+    if scroll, let index, itemButtons.indices.contains(index) {
+      document.scrollToVisible(itemButtons[index].frame)
+    }
+  }
+
+  private func triggerItem(at index: Int) {
+    guard visibleItems.indices.contains(index) else { return }
+    let item = visibleItems[index]
+    guard item.enabled else { return }
+    let back = index == 0 && !history.isEmpty
+    if back { item.run(); return }
+    if !item.children.isEmpty {
+      history.append(actions)
+      actions = item.children
+      rebuild()
+    } else if let reload = reload {
+      item.run()
+      actions = reload()
+      rebuild()
+    } else {
+      close()
+      item.run()
+    }
+  }
+
+  private func handleKeyDown(_ event: NSEvent) -> Bool {
+    guard !visibleItems.isEmpty else { return false }
+    switch event.keyCode {
+    case 53: // Escape
+      close()
+      return true
+    case 36, 76: // Return / Enter
+      if let idx = highlightedIndex {
+        triggerItem(at: idx)
+        return true
+      }
+      return false
+    case 125: // Down arrow
+      let count = visibleItems.count
+      var next = ((highlightedIndex ?? -1) + 1) % count
+      for _ in 0..<count {
+        if visibleItems[next].enabled { setHighlight(next, scroll: true); return true }
+        next = (next + 1) % count
+      }
+      return true
+    case 126: // Up arrow
+      let count = visibleItems.count
+      var next = ((highlightedIndex ?? 0) - 1 + count) % count
+      for _ in 0..<count {
+        if visibleItems[next].enabled { setHighlight(next, scroll: true); return true }
+        next = (next - 1 + count) % count
+      }
+      return true
+    default:
+      if search.superview == nil,
+        let chars = event.charactersIgnoringModifiers, !chars.isEmpty,
+        !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control),
+        chars.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == " " })
+      {
+        let now = Date()
+        if now.timeIntervalSince(lastTypeTime) > 0.7 { typeBuffer = "" }
+        lastTypeTime = now
+        typeBuffer += chars.lowercased()
+        if let idx = visibleItems.firstIndex(where: { $0.enabled && $0.title.lowercased().hasPrefix(typeBuffer) })
+          ?? visibleItems.firstIndex(where: { $0.enabled && $0.title.lowercased().contains(typeBuffer) })
+        {
+          setHighlight(idx, scroll: true)
+          return true
+        }
+      }
+      return false
+    }
+  }
+
   func show(from view: NSView, rect: CGRect) {
-    guard view.window != nil else { return }
+    guard let window = view.window else { return }
+    anchorWindow = window
+    previousFirstResponder = window.firstResponder
     if let dateController {
       dateController.view.appearance = view.effectiveAppearance
       popup.contentViewController = dateController
@@ -577,12 +718,19 @@ final class HaruBoardPopup: NSView {
     popup.show(relativeTo: rect, of: view, preferredEdge: .maxY)
     if search.superview != nil {
       root.window?.makeFirstResponder(search.field)
+    } else if dateController == nil {
+      root.window?.makeFirstResponder(root)
     }
   }
   func popoverDidClose(_ notification: Notification) { close() }
   func close() {
     popup.delegate = nil
     if popup.isShown { popup.close() }
+    if let window = anchorWindow, let previous = previousFirstResponder, window.firstResponder !== previous {
+      window.makeFirstResponder(previous)
+    }
+    previousFirstResponder = nil
+    anchorWindow = nil
     let done = closed
     closed = nil
     done?()

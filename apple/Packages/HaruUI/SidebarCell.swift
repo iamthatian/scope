@@ -135,8 +135,13 @@ import SwiftUI
     let project = next.style == .project
     glyph = nil
     if !project, let name = next.icon, let image = symbol(name, font.pointSize, next.style == .compose ? .semibold : .regular) {
-      let subdued = next.isFooter ? NSColor.secondaryLabelColor.withAlphaComponent(0.8) : .secondaryLabelColor
-      let color = (next.style == .note && !next.isFooter) || next.selected ? NSColor(next.tint) : subdued
+      let color: NSColor
+      if let iconTint = next.iconTint {
+        color = NSColor(iconTint)
+      } else {
+        let subdued = next.isFooter ? NSColor.secondaryLabelColor.withAlphaComponent(0.8) : .secondaryLabelColor
+        color = (next.style == .note && !next.isFooter) || next.selected ? NSColor(next.tint) : subdued
+      }
       glyph = image.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color]).applying(.preferringMonochrome()))
     }
     primary = button(primary, heading || editing ? nil : next.title) { [weak self] in self?.item?.activate() }
@@ -240,7 +245,7 @@ import SwiftUI
       } else { color = NSColor.labelColor.withAlphaComponent(0.06) }
       color.setFill()
       shape.fill()
-      if targeted && !(item.isFooter && item.icon == "trash") {
+      if targeted && !(item.isFooter && (item.icon == "trash" || item.icon == "trash.fill")) {
         tint.withAlphaComponent(0.45).setStroke()
         shape.stroke()
       }
@@ -417,22 +422,44 @@ import SwiftUI
     item?.targeted?(value)
     needsDisplay = true
   }
+  private func pasteboardValues(_ sender: NSDraggingInfo) -> [String] {
+    sender.draggingPasteboard.pasteboardItems?.compactMap {
+      $0.string(forType: .string) ?? $0.string(forType: .URL)
+        ?? $0.string(forType: .init("public.plain-text")) ?? $0.string(forType: .init("public.text"))
+    } ?? []
+  }
+
+  private func acceptsDrop(_ sender: NSDraggingInfo) -> Bool {
+    guard item?.drop != nil, environment.isEnabled else { return false }
+    if let canDrop = item?.canDrop {
+      let values = pasteboardValues(sender)
+      return !values.isEmpty && canDrop(values)
+    }
+    return true
+  }
+
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
     draggingUpdated(sender)
   }
   override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-    guard item?.drop != nil, environment.isEnabled else { return [] }
+    guard acceptsDrop(sender) else {
+      target(false)
+      return []
+    }
     target(true)
     return sender.draggingSourceOperationMask.contains(.move) ? .move : .copy
   }
   override func draggingExited(_ sender: NSDraggingInfo?) { target(false) }
-  override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { item?.drop != nil }
+  override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    guard acceptsDrop(sender) else {
+      target(false)
+      return false
+    }
+    return true
+  }
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
     defer { target(false) }
-    let values = sender.draggingPasteboard.pasteboardItems?.compactMap {
-      $0.string(forType: .string) ?? $0.string(forType: .URL)
-        ?? $0.string(forType: .init("public.plain-text")) ?? $0.string(forType: .init("public.text"))
-    } ?? []
+    let values = pasteboardValues(sender)
     return !values.isEmpty && item?.drop?(values) == true
   }
 
@@ -444,8 +471,26 @@ import SwiftUI
         isEnabled: { [weak self] in self?.item?.drag != nil && self?.editor == nil },
         payload: { [weak self] in self?.item?.drag.map { "list:" + $0.id } ?? "" },
         preview: { [weak self] in self?.item?.drag?.preview() ?? AnyView(EmptyView()) },
+        nativePreview: { [weak self] in
+          guard let self else { return nil }
+          return NativeDragPreview.snapshot(
+            of: self,
+            padding: 8,
+            cornerRadius: DragDropTuning.previewCornerRadius,
+            surface: NSColor.windowBackgroundColor.withAlphaComponent(0.95),
+            outline: NSColor.labelColor.withAlphaComponent(0.08),
+            shadow: true,
+            scale: self.window?.backingScaleFactor,
+            appearance: self.effectiveAppearance
+          )
+        },
+        sourceView: { [weak self] in self },
         onBegin: { [weak self] in
-          if let id = self?.item?.drag?.id { DragSessionCoordinator.shared.beginListDrag(id: id) }
+          guard let self, let id = self.item?.drag?.id else { return }
+          let scope = self.window.map {
+            DropPresentationID(windowID: $0.windowNumber, surface: "sidebar")
+          }
+          DragSessionCoordinator.shared.beginListDrag(id: id, sourceScope: scope)
         }, onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) }), for: self)
     }
     #endif

@@ -1,13 +1,22 @@
 import SwiftUI
 
 enum TagColor: String, CaseIterable, Identifiable {
-  case gray, red, orange, yellow, green, mint, teal, blue, indigo, purple, pink
+  case red, coral, terracotta, orange, peach, gold
+  case yellow, olive, lime, sage, green, forest
+  case mint, teal, cyan, sky, blue, indigo
+  case lavender, purple, mauve, pink, brown, gray
+
   var id: String { rawValue }
-  var label: String { rawValue.capitalized }
-  var swiftUIColor: Color { HaruColors.namedColor(rawValue) ?? HaruColors.statusNeutral }
+  var paletteColor: HaruPaletteColor {
+    HaruPaletteColor(rawValue: rawValue) ?? .gray
+  }
+  var label: String { paletteColor.localizedName }
+  var swiftUIColor: Color { paletteColor.color }
+  var subtleBackground: Color { paletteColor.subtleBackground }
+
   static func resolved(_ name: String?) -> Color? {
-    guard let name else { return nil }
-    return TagColor(rawValue: name)?.swiftUIColor
+    guard let name, !name.isEmpty else { return nil }
+    return HaruPaletteColor(rawValue: name.lowercased())?.color
   }
 }
 
@@ -384,39 +393,37 @@ private struct GroupForm: View {
       }
       if draft.kind == .tag {
         VStack(alignment: .leading, spacing: 6) {
-          Text("Color").font(.caption).foregroundStyle(.secondary)
-          HStack(spacing: 7) {
+          HStack {
+            Text("Color").font(.caption).foregroundStyle(.secondary)
+            Spacer()
             Button {
               draft.color = nil
             } label: {
-              Circle()
-                .strokeBorder(HaruColors.secondaryTone(opacity: 0.5), lineWidth: 1.25)
-                .frame(width: 16, height: 16)
-                .overlay {
-                  if draft.color == nil {
-                    Image(systemName: "checkmark").font(.system(size: 8, weight: .bold))
-                      .foregroundStyle(.secondary)
-                  }
-                }
+              Text("Default color")
+                .font(.caption)
+                .foregroundStyle(draft.color == nil ? .primary : .secondary)
             }
             .buttonStyle(.plain)
             .haruTooltip(String(localized: "No color"))
+          }
+          LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 8), spacing: 7) {
             ForEach(TagColor.allCases) { option in
               Button {
                 draft.color = option.rawValue
               } label: {
                 Circle()
                   .fill(option.swiftUIColor)
-                  .frame(width: 16, height: 16)
+                  .frame(width: 18, height: 18)
                   .overlay {
                     if draft.color == option.rawValue {
-                      Image(systemName: "checkmark").font(.system(size: 8, weight: .bold))
+                      Image(systemName: "checkmark").font(.system(size: 8.5, weight: .bold))
                         .foregroundStyle(HaruColors.onPrimaryAction)
                     }
                   }
               }
               .buttonStyle(.plain)
               .haruTooltip(option.label)
+              .accessibilityLabel(option.label)
             }
           }
         }

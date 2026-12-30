@@ -283,7 +283,7 @@ extension ListTextView {
 /// Observable formatting state for one persistent toolbar panel.
 @MainActor final class FloatingToolbarModel: ObservableObject {
   @Published var states: [WritingAction.State] = []
-  var width: CGFloat = 0
+  @Published var width: CGFloat = 0
   var tooltipEdge: TooltipPlacement = .top
   var tooltipCoordinator: TooltipCoordinator?
   var toolbarTint: Color = .accentColor
@@ -313,9 +313,16 @@ final class WritingScrollView: NSScrollView {
   private var toolbarModel: FloatingToolbarModel?
   private var pending: Task<Void, Never>?
   private var presentedRange: NSRange?
-  private var presentedSelection: NSRange?
+  private var placedAbove: Bool?
+  private var isHiddenByScroll = false
   private var isPerformingToolbarAction = false
+  private var scrollObservers: [NSObjectProtocol] = []
   private let searchOverlay = SearchScrollbarOverlayView()
+
+  deinit {
+    let center = NotificationCenter.default
+    for observer in scrollObservers { center.removeObserver(observer) }
+  }
 
   func updateSearchMarkers(fractions: [CGFloat], activeFraction: CGFloat?) {
     if searchOverlay.superview == nil {
@@ -349,6 +356,62 @@ final class WritingScrollView: NSScrollView {
   }
   private var toolbarState: ToolbarInteractionState = .hidden
 
+  private func removeScrollObservers() {
+    guard !scrollObservers.isEmpty else { return }
+    let center = NotificationCenter.default
+    for observer in scrollObservers { center.removeObserver(observer) }
+    scrollObservers.removeAll(keepingCapacity: true)
+  }
+
+  private func installScrollObservers() {
+    removeScrollObservers()
+    guard let window else { return }
+    let center = NotificationCenter.default
+
+    // Observe every enclosing scroll view's clip view so `fitsContent` editors
+    // nested inside SwiftUI ScrollViews keep the bar glued to the selected text.
+    var cursor = superview
+    while let current = cursor {
+      if let scroll = current as? NSScrollView {
+        let clip = scroll.contentView
+        clip.postsBoundsChangedNotifications = true
+        scrollObservers.append(
+          center.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: clip, queue: nil
+          ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleAncestorScroll() }
+          }
+        )
+      }
+      cursor = current.superview
+    }
+
+    postsFrameChangedNotifications = true
+    scrollObservers.append(
+      center.addObserver(
+        forName: NSView.frameDidChangeNotification, object: self, queue: nil
+      ) { [weak self] _ in
+        MainActor.assumeIsolated { self?.handleAncestorScroll() }
+      }
+    )
+
+    for name in [NSWindow.didResizeNotification, NSWindow.didMoveNotification] {
+      scrollObservers.append(
+        center.addObserver(forName: name, object: window, queue: nil) { [weak self] _ in
+          MainActor.assumeIsolated { self?.handleAncestorScroll() }
+        }
+      )
+    }
+  }
+
+  private func handleAncestorScroll() {
+    guard palette != nil, !isPerformingToolbarAction, toolbarState != .performingCommand else {
+      return
+    }
+    repositionForScroll()
+    reposition?()
+  }
+
   func dismissPalette(reason: String = "unspecified") {
     if palette != nil || pending != nil {
       HaruEditorTrace.count("palette.dismissed.\(reason)")
@@ -356,7 +419,8 @@ final class WritingScrollView: NSScrollView {
     pending?.cancel()
     pending = nil
     presentedRange = nil
-    presentedSelection = nil
+    placedAbove = nil
+    isHiddenByScroll = false
     toolbarState = .hidden
     if let palette {
       palette.parent?.removeChildWindow(palette)
@@ -367,14 +431,19 @@ final class WritingScrollView: NSScrollView {
   }
 
   override func viewWillMove(toWindow newWindow: NSWindow?) {
+    removeScrollObservers()
     dismissPalette(reason: "windowChange")
     super.viewWillMove(toWindow: newWindow)
   }
 
-  // The window hosts the bar so short editors don't clip it. Track ancestor scrolling too.
-  override func updateTrackingAreas() {
-    super.updateTrackingAreas()
-    if palette != nil, toolbarState != .performingCommand { refreshSelection() }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window != nil { installScrollObservers() }
+  }
+
+  override func viewDidMoveToSuperview() {
+    super.viewDidMoveToSuperview()
+    if window != nil { installScrollObservers() }
   }
 
   override func scrollWheel(with event: NSEvent) {
@@ -389,9 +458,25 @@ final class WritingScrollView: NSScrollView {
   override func reflectScrolledClipView(_ clipView: NSClipView) {
     super.reflectScrolledClipView(clipView)
     if palette != nil, !isPerformingToolbarAction, toolbarState != .performingCommand {
-      refreshSelection()
+      repositionForScroll()
     }
     reposition?()
+  }
+
+  /// Called when a mouse drag selection finishes (`mouseUp`) so the bar appears
+  /// immediately and cleanly on release, never mid-drag.
+  func finishMouseSelection() {
+    if isPerformingToolbarAction || toolbarState == .performingCommand { return }
+    guard let editor = documentView as? ListTextView, let window,
+      window.firstResponder === editor,
+      editor.selectedRange().length > 0
+    else {
+      dismissPalette(reason: "unfocused")
+      return
+    }
+    pending?.cancel()
+    pending = nil
+    positionPalette(animated: true, lockPlacement: false)
   }
 
   func refreshSelection() {
@@ -402,14 +487,19 @@ final class WritingScrollView: NSScrollView {
       dismissPalette(reason: "unfocused")
       return
     }
-    // Never destroy an already-visible persistent toolbar on a selection change;
-    // update its model and anchor in place once the selection settles.
+    // Never show or jitter the toolbar while the user is actively dragging a mouse selection.
+    if NSEvent.pressedMouseButtons & 1 != 0 {
+      if palette != nil || pending != nil {
+        dismissPalette(reason: "dragging")
+      }
+      return
+    }
     let currentRange = editor.selectedRange()
     if palette != nil {
       if presentedRange != currentRange {
         pending?.cancel()
         pending = nil
-        positionPalette()
+        positionPalette(animated: false, lockPlacement: false)
       }
       return
     }
@@ -420,14 +510,128 @@ final class WritingScrollView: NSScrollView {
     guard pending == nil else { return }
     toolbarState = .selecting
     pending = Task { @MainActor [weak self] in
-      try? await Task.sleep(for: .milliseconds(160))
+      try? await Task.sleep(for: .milliseconds(130))
       guard !Task.isCancelled, let self else { return }
       self.pending = nil
-      self.positionPalette()
+      guard NSEvent.pressedMouseButtons & 1 == 0 else { return }
+      self.positionPalette(animated: true, lockPlacement: false)
     }
   }
 
-  private func positionPalette() {
+  /// Computes exact visual selection rects in `WritingScrollView` coordinates using TextKit 2
+  /// highlight segments (avoiding `firstRect(forCharacterRange:)` paragraphSpacingBefore inflation).
+  private func selectionGeometry(in editor: ListTextView, range: NSRange) -> (firstLine: NSRect, bounds: NSRect)? {
+    if let layout = editor.textLayoutManager,
+      let content = layout.textContentManager,
+      let start = content.location(content.documentRange.location, offsetBy: range.location),
+      let end = content.location(start, offsetBy: range.length),
+      let textRange = NSTextRange(location: start, end: end)
+    {
+      layout.ensureLayout(for: textRange)
+      let origin = editor.textContainerOrigin
+      var allRect = NSRect.null
+      var firstLineRect = NSRect.null
+      var firstLineTop: CGFloat?
+      layout.enumerateTextSegments(in: textRange, type: .highlight, options: []) { _, segmentFrame, _, _ in
+        guard !segmentFrame.isNull, !segmentFrame.isEmpty else { return true }
+        let inEditor = segmentFrame.offsetBy(dx: origin.x, dy: origin.y)
+        let inSelf = self.convert(inEditor, from: editor)
+        allRect = allRect.isNull ? inSelf : allRect.union(inSelf)
+        if let top = firstLineTop {
+          if abs(inSelf.minY - top) <= 4 {
+            firstLineRect = firstLineRect.isNull ? inSelf : firstLineRect.union(inSelf)
+          }
+        } else {
+          firstLineTop = inSelf.minY
+          firstLineRect = inSelf
+        }
+        return true
+      }
+      if !allRect.isNull, !firstLineRect.isNull {
+        return (firstLineRect, allRect)
+      }
+    }
+    guard let window else { return nil }
+    func lineRect(_ sel: NSRange) -> NSRect {
+      let screen = editor.firstRect(forCharacterRange: sel, actualRange: nil)
+      return convert(window.convertFromScreen(screen), from: nil)
+    }
+    let first = lineRect(range)
+    let last = lineRect(NSRange(location: NSMaxRange(range) - 1, length: 1))
+    return (first, first.union(last))
+  }
+
+  /// Returns the scroll viewport in `WritingScrollView` coordinates where the bar is allowed
+  /// to appear without clipping into the titlebar or outside the enclosing scroll container.
+  private func scrollViewport(in window: NSWindow) -> NSRect {
+    let windowContent = convert(window.contentLayoutRect, from: nil).insetBy(dx: 4, dy: 4)
+    if !hasVerticalScroller,
+      let parent = HaruDocumentScrollCoordinator.parentDocumentScrollView(for: self)
+    {
+      let parentVisible = convert(parent.contentView.bounds, from: parent.contentView).insetBy(dx: 4, dy: 4)
+      return parentVisible.intersection(windowContent)
+    }
+    return windowContent
+  }
+
+  /// Synchronously tracks the selected text during scrolling. Never flips placement or pins
+  /// the bar to the viewport edge; hides the panel while scrolled out of view and restores it
+  /// if the user scrolls the selected text back into view.
+  private func repositionForScroll() {
+    guard let palette, let editor = documentView as? ListTextView, let window,
+      window.firstResponder === editor,
+      !editor.hasMarkedText(), !editor.sourceMode,
+      editor.isEditable, editor.selectedRanges.count == 1, editor.selectedRange().length > 0,
+      !isHiddenOrHasHiddenAncestor
+    else {
+      dismissPalette(reason: "scrollInvalid")
+      return
+    }
+    let range = editor.selectedRange()
+    guard let geom = selectionGeometry(in: editor, range: range) else {
+      dismissPalette(reason: "noGeometry")
+      return
+    }
+    let visible = contentView.frame.intersection(visibleRect).insetBy(dx: 4, dy: 0)
+    let viewport = scrollViewport(in: window)
+    let height = FloatingEditorToolbar.height
+    let useAbove = placedAbove ?? true
+    let y = useAbove ? (geom.bounds.minY - 6 - height) : (geom.bounds.maxY + 6)
+    let barWidth = min(max(1, visible.width), FloatingEditorToolbar.naturalWidth)
+    let x = max(visible.minX, min(geom.firstLine.midX - barWidth / 2, visible.maxX - barWidth))
+    let frame = NSRect(x: x, y: y, width: barWidth, height: height)
+
+    let anchorVisible = useAbove
+      ? (geom.bounds.minY >= visible.minY - 2 && geom.bounds.minY <= visible.maxY + 2)
+      : (geom.bounds.maxY >= visible.minY - 2 && geom.bounds.maxY <= visible.maxY + 2)
+    let fitsInViewport = visible.width > 0
+      && geom.bounds.intersects(visible)
+      && anchorVisible
+      && frame.minY >= viewport.minY
+      && frame.maxY <= viewport.maxY
+
+    guard fitsInViewport else {
+      if !isHiddenByScroll {
+        palette.parent?.removeChildWindow(palette)
+        palette.orderOut(nil)
+        isHiddenByScroll = true
+      }
+      return
+    }
+
+    let target = window.convertToScreen(convert(frame, to: nil))
+    if palette.frame != target {
+      palette.setFrame(target, display: true)
+    }
+    if isHiddenByScroll {
+      isHiddenByScroll = false
+      palette.alphaValue = 1
+      window.addChildWindow(palette, ordered: .above)
+      palette.orderFront(nil)
+    }
+  }
+
+  private func positionPalette(animated: Bool = false, lockPlacement: Bool = false) {
     guard let editor = documentView as? ListTextView, let window,
       (window.firstResponder === editor || (palette != nil && isPerformingToolbarAction)),
       !editor.hasMarkedText(), !editor.sourceMode,
@@ -439,51 +643,67 @@ final class WritingScrollView: NSScrollView {
       dismissPalette(reason: "invalidSelection")
       return
     }
+    if scrollObservers.isEmpty { installScrollObservers() }
     let range = editor.selectedRange()
     guard !isHiddenOrHasHiddenAncestor else {
       dismissPalette(reason: "hidden")
       return
     }
-    func lineRect(_ selection: NSRange) -> NSRect {
-      let screen = editor.firstRect(forCharacterRange: selection, actualRange: nil)
-      return convert(window.convertFromScreen(screen), from: nil)
+    guard let geom = selectionGeometry(in: editor, range: range) else {
+      dismissPalette(reason: "noGeometry")
+      return
     }
-    let first = lineRect(range)
-    let last = lineRect(NSRange(location: NSMaxRange(range) - 1, length: 1))
-    let selection = first.union(last)
+    let first = geom.firstLine
+    let selection = geom.bounds
     let visible = contentView.frame.intersection(visibleRect).insetBy(dx: 4, dy: 0)
-    let available = convert(window.contentLayoutRect, from: nil).insetBy(dx: 4, dy: 4)
+    let viewport = scrollViewport(in: window)
     guard selection.intersects(visible), visible.width > 0 else {
       dismissPalette(reason: "offscreen")
       return
     }
 
-    // Prefer staying in the editor, then use surrounding window space. Never clamp
-    // the bar back onto selected text, even for a selection filling the viewport.
+    // Prefer staying right above the selected text. Only fall back below on initial
+    // presentation if the top of the viewport would clip it; never flip mid-interaction.
     let height = FloatingEditorToolbar.height
     let above = selection.minY - 6 - height
     let below = selection.maxY + 6
-    let fitsAbove = above >= available.minY && selection.minY >= visible.minY
-    let fitsBelow = below + height <= available.maxY && selection.maxY <= visible.maxY
-    guard fitsAbove || fitsBelow else {
+    let fitsAbove = above >= viewport.minY && selection.minY >= visible.minY - 2
+    let fitsBelow = below + height <= viewport.maxY && selection.maxY <= visible.maxY + 2
+    let useAbove: Bool
+    if lockPlacement, let existing = placedAbove {
+      useAbove = existing
+      if (useAbove && !fitsAbove) || (!useAbove && !fitsBelow) {
+        dismissPalette(reason: "noFit")
+        return
+      }
+    } else if fitsAbove {
+      useAbove = true
+    } else if fitsBelow {
+      useAbove = false
+    } else {
       dismissPalette(reason: "noFit")
       return
     }
-    let useAbove = fitsAbove
+
     let states = WritingAction.bar.map { $0.state(in: storage, selection: range) }
-    let barWidth = min(visible.width, CGFloat(WritingAction.bar.count * 30 + 24))
+    let barWidth = min(visible.width, FloatingEditorToolbar.naturalWidth)
     let frame = NSRect(
       x: max(visible.minX, min(first.midX - barWidth / 2, visible.maxX - barWidth)),
       y: useAbove ? above : below, width: barWidth, height: height)
     let target = window.convertToScreen(convert(frame, to: nil))
+    placedAbove = useAbove
+    isHiddenByScroll = false
+
     if let palette, let model = toolbarModel {
-      // Retain panel, host view and selection ownership; reflect the new
-      // formatting state and reposition only when geometry changed.
       if model.states != states { model.states = states }
-      model.width = visible.width
+      if model.width != visible.width { model.width = visible.width }
       model.tooltipEdge = useAbove ? .top : .bottom
       presentedRange = range
       if palette.frame != target { palette.setFrame(target, display: true) }
+      if palette.parent !== window {
+        window.addChildWindow(palette, ordered: .above)
+        palette.orderFront(nil)
+      }
       return
     }
     let model = FloatingToolbarModel()
@@ -499,6 +719,8 @@ final class WritingScrollView: NSScrollView {
         self.dismissPalette(reason: "emptySelection")
         return
       }
+      let isInlineToggle = action.command == "wrap" || action.command == "highlight"
+      let previousSelection = self.selectionGeometry(in: editor, range: activeRange)?.bounds
       self.isPerformingToolbarAction = true
       self.toolbarState = .performingCommand
       defer {
@@ -506,14 +728,25 @@ final class WritingScrollView: NSScrollView {
         self.toolbarState = self.palette != nil ? .visible : .hidden
       }
       editor.applyStyle(action)
-      // Recalculate button states from the live selection and reposition only after
-      // the formatting transaction settles.
       let postRange = editor.selectedRange()
-      if postRange.length > 0, let storage = editor.textStorage, let model = self.toolbarModel {
-        model.states = WritingAction.bar.map { $0.state(in: storage, selection: postRange) }
-        self.presentedRange = postRange
+      guard postRange.length > 0, let storage = editor.textStorage, let model = self.toolbarModel else {
+        self.dismissPalette(reason: "emptySelection")
+        return
       }
-      self.positionPalette()
+      let newStates = WritingAction.bar.map { $0.state(in: storage, selection: postRange) }
+      if model.states != newStates { model.states = newStates }
+      self.presentedRange = postRange
+      // Keep the toolbar rock-solid under the pointer for inline style toggles unless
+      // the selected text actually shifted vertically (e.g. wrapped onto another line).
+      if isInlineToggle,
+        let prev = previousSelection,
+        let next = self.selectionGeometry(in: editor, range: postRange)?.bounds,
+        abs(next.minY - prev.minY) <= 4,
+        abs(next.maxY - prev.maxY) <= 4
+      {
+        return
+      }
+      self.positionPalette(animated: false, lockPlacement: true)
     }
     let bar = FloatingToolbarHost(model: model)
 
@@ -544,15 +777,35 @@ final class WritingScrollView: NSScrollView {
     toolbarModel = model
     palette = panel
     toolbarState = .visible
-    window.addChildWindow(panel, ordered: .above)
-    panel.orderFront(nil)
+
+    let shouldFade = animated
+      && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+      && window.isVisible
+    if shouldFade {
+      panel.alphaValue = 0
+      window.addChildWindow(panel, ordered: .above)
+      panel.orderFront(nil)
+      NSAnimationContext.runAnimationGroup { context in
+        context.duration = 0.10
+        context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        panel.animator().alphaValue = 1
+      }
+    } else {
+      window.addChildWindow(panel, ordered: .above)
+      panel.orderFront(nil)
+    }
   }
 }
 
 /// Contextual floating formatting toolbar anchored near selected text in Notes, Journal, and Tasks.
 struct FloatingEditorToolbar: View {
   static let height: CGFloat = 34
-  var barWidth: CGFloat { min(width, CGFloat(WritingAction.bar.count * 30 + 24)) }
+  static var naturalWidth: CGFloat {
+    let count = WritingAction.bar.count
+    // 29pt buttons + 1pt spacing + 5pt divider after link + 8pt horizontal padding
+    return CGFloat(count * 29 + max(0, count - 1) + 5 + 8)
+  }
+  var barWidth: CGFloat { min(width, Self.naturalWidth) }
   let states: [WritingAction.State]
   let width: CGFloat
   let tooltipEdge: TooltipPlacement
@@ -587,9 +840,17 @@ struct FloatingEditorToolbar: View {
             if action.marker == "==" {
               Button { choosingColor = true } label: {
                 Image(systemName: "highlighter").frame(width: 29, height: 26)
+                  .background(
+                    .primary.opacity(hoveredIndex == index ? 0.17 : 0), in: .rect(cornerRadius: 6)
+                  )
                   .background(.tint.opacity(state == .on ? 0.22 : 0), in: .rect(cornerRadius: 6))
+                  .contentShape(Rectangle())
               }
               .buttonStyle(.plain)
+              .onHover { inside in
+                if inside { hoveredIndex = index }
+                else if hoveredIndex == index { hoveredIndex = nil }
+              }
               .accessibilityLabel("Highlight color")
               .haruTooltip("Highlight color")
             } else {

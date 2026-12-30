@@ -38,6 +38,7 @@ import SwiftUI
   var toggle: (() -> Void)?
   var editor: Editor?
   var menu: ((@escaping () -> Void) -> AnyView)?
+  var canDrop: (([String]) -> Bool)?
   var drop: (([String]) -> Bool)?
   var targeted: ((Bool) -> Void)?
   var drag: Drag?
@@ -76,10 +77,12 @@ import SwiftUI
 struct SidebarFooter: NSViewRepresentable {
   private let item: SidebarItem
   init(_ title: String, icon: String, style: SidebarItem.Style, tint: Color,
-    selected: Bool, drop: @escaping ([String]) -> Bool, activate: @escaping () -> Void
+    iconTint: Color? = nil, selected: Bool, drop: @escaping ([String]) -> Bool,
+    activate: @escaping () -> Void
   ) {
     var model = SidebarItem(icon, title, icon: icon, style: style, tint: tint, selected: selected,
       height: style == .note ? 31 : style == .journal ? 28 : 27, activate: activate)
+    model.iconTint = iconTint
     model.isFooter = true
     model.drop = drop
     item = model

@@ -66,6 +66,18 @@ enum HaruColors {
     }
   #endif
 
+  static func dynamicHex(light: UInt32, dark: UInt32, alpha: CGFloat = 1) -> Color {
+    func components(_ hex: UInt32) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
+      (
+        CGFloat((hex >> 16) & 0xFF) / 255.0,
+        CGFloat((hex >> 8) & 0xFF) / 255.0,
+        CGFloat(hex & 0xFF) / 255.0,
+        alpha
+      )
+    }
+    return dynamic(light: components(light), dark: components(dark))
+  }
+
   // MARK: - Text
 
   /// Entered values and primary content.
@@ -89,8 +101,8 @@ enum HaruColors {
   static var surfaceBase: Color {
     #if os(macOS)
       dynamic(
-        light: NSColor(red: 0.988, green: 0.988, blue: 0.980, alpha: 1),
-        dark: .textBackgroundColor
+        light: NSColor(srgbRed: 0.988, green: 0.988, blue: 0.980, alpha: 1),
+        dark: NSColor(srgbRed: 0x1E / 255.0, green: 0x1F / 255.0, blue: 0x22 / 255.0, alpha: 1)
       )
     #else
       Color(uiColor: .systemBackground)
@@ -101,11 +113,23 @@ enum HaruColors {
   static var surfaceSidebar: Color {
     #if os(macOS)
       dynamic(
-        light: NSColor(red: 0.945, green: 0.949, blue: 0.933, alpha: 1),
-        dark: .windowBackgroundColor
+        light: NSColor(srgbRed: 0.945, green: 0.949, blue: 0.933, alpha: 1),
+        dark: NSColor(srgbRed: 0x25 / 255.0, green: 0x26 / 255.0, blue: 0x29 / 255.0, alpha: 1)
       )
     #else
       Color(uiColor: .secondarySystemBackground)
+    #endif
+  }
+
+  /// Elevated solid surface for movable objects such as board cards.
+  static var surfaceCard: Color {
+    #if os(macOS)
+      dynamic(
+        light: NSColor(srgbRed: 1.0, green: 1.0, blue: 0.996, alpha: 1),
+        dark: NSColor(srgbRed: 0x2A / 255.0, green: 0x2C / 255.0, blue: 0x30 / 255.0, alpha: 1)
+      )
+    #else
+      Color(uiColor: .secondarySystemGroupedBackground)
     #endif
   }
 
@@ -121,7 +145,7 @@ enum HaruColors {
   static var surfaceHover: Color {
     dynamic(
       light: (0.12, 0.12, 0.12, 0.065),
-      dark: (1.0, 1.0, 1.0, 0.085)
+      dark: (0x30 / 255.0, 0x32 / 255.0, 0x37 / 255.0, 0.85)
     )
   }
 
@@ -315,33 +339,100 @@ enum HaruColors {
     )
   }
 
-  /// Status colors kept distinct from the interactive accent.
-  static var statusActive: Color { .blue }
-  static var statusWaiting: Color { .orange }
-  static var statusDone: Color { accent }
-  static var statusOverdue: Color { .red }
+  // MARK: - Stationery Data Palette
+
+  /// Cohesive warm, solid stationery data colors (adaptive across light and dark appearances).
+  static var dataCornflower: Color {
+    dynamic(
+      light: (0.23, 0.43, 0.78, 1.0),
+      dark: (0x83 / 255.0, 0xA9 / 255.0, 0xE9 / 255.0, 1.0)
+    )
+  }
+
+  static var dataLavender: Color {
+    dynamic(
+      light: (0.45, 0.34, 0.72, 1.0),
+      dark: (0xB9 / 255.0, 0xA0 / 255.0, 0xE8 / 255.0, 1.0)
+    )
+  }
+
+  static var dataSage: Color {
+    dynamic(
+      light: (0.24, 0.54, 0.35, 1.0),
+      dark: (0x8A / 255.0, 0xC4 / 255.0, 0x9B / 255.0, 1.0)
+    )
+  }
+
+  static var dataCoral: Color {
+    dynamic(
+      light: (0.79, 0.28, 0.27, 1.0),
+      dark: (0xF1 / 255.0, 0x7F / 255.0, 0x7D / 255.0, 1.0)
+    )
+  }
+
+  static var dataButter: Color {
+    dynamic(
+      light: (0.72, 0.52, 0.10, 1.0),
+      dark: (0xEA / 255.0, 0xC5 / 255.0, 0x6F / 255.0, 1.0)
+    )
+  }
+
+  static var dataApricot: Color {
+    dynamic(
+      light: (0.77, 0.42, 0.18, 1.0),
+      dark: (0xE5 / 255.0, 0xAA / 255.0, 0x85 / 255.0, 1.0)
+    )
+  }
+
+  static var dataRose: Color {
+    dynamic(
+      light: (0.72, 0.31, 0.44, 1.0),
+      dark: (0xE5 / 255.0, 0xA0 / 255.0, 0xB4 / 255.0, 1.0)
+    )
+  }
+
+  static var dataSeaGlass: Color {
+    dynamic(
+      light: (0.18, 0.53, 0.50, 1.0),
+      dark: (0x86 / 255.0, 0xC9 / 255.0, 0xC4 / 255.0, 1.0)
+    )
+  }
+
+  static var dataIndigo: Color {
+    dynamic(
+      light: (0.31, 0.37, 0.76, 1.0),
+      dark: (0x9B / 255.0, 0xA6 / 255.0, 0xEA / 255.0, 1.0)
+    )
+  }
+
+  /// Independent semantic tokens for workflow, dependency, schedule, and priority.
+  static var statusActive: Color { dataCornflower }
+  static var statusWaiting: Color { dataApricot }
+  static var statusBlocked: Color { dataApricot }
+  static var statusDone: Color { dataSage }
+  static var statusOverdue: Color { dataCoral }
   static var statusNeutral: Color { .secondary }
-  static var priorityHigh: Color { statusOverdue }
-  static var priorityMedium: Color { statusWaiting }
-  static var priorityLow: Color { statusActive }
-  static var recording: Color { statusOverdue }
+  static var priorityHigh: Color { dataCoral }
+  static var priorityMedium: Color { dataButter }
+  static var priorityLow: Color { dataCornflower }
+  static var recording: Color { dataCoral }
+
+  // MARK: - Navigation Destination Palette
+
+  /// Dedicated adaptive colors for built-in sidebar destinations (separate from semantic and user palettes).
+  static var navInbox: Color { dynamicHex(light: 0x3278B8, dark: 0x91C4EF) }
+  static var navToday: Color { dynamicHex(light: 0xB88A1A, dark: 0xEACB73) }
+  static var navUpcoming: Color { dynamicHex(light: 0x2E8780, dark: 0x86C9C4) }
+  static var navCalendar: Color { dynamicHex(light: 0xC93D40, dark: 0xED7779) }
+  static var navAllTasks: Color { dynamicHex(light: 0x6B6E78, dark: 0xA4A6AE) }
+  static var navProjects: Color { dynamicHex(light: 0x6E5EB8, dark: 0xBAAFE7) }
+  static var navHabits: Color { dynamicHex(light: 0x388955, dark: 0x7CC695) }
+  static var navHistory: Color { dynamicHex(light: 0x7D6048, dark: 0xB59A82) }
+  static var navTrash: Color { dynamicHex(light: 0x6B6E78, dark: 0xA4A6AE) }
 
   /// Named data colors for labels, lists, stages, and note ink.
   static func namedColor(_ name: String) -> Color? {
-    switch name.lowercased() {
-    case "gray": .secondary
-    case "red": .red
-    case "orange": .orange
-    case "yellow": .yellow
-    case "green": .green
-    case "mint": .mint
-    case "teal": .teal
-    case "blue": .blue
-    case "indigo": .indigo
-    case "purple": .purple
-    case "pink": .pink
-    default: nil
-    }
+    HaruPaletteColor(rawValue: name.lowercased())?.color
   }
 
   /// Shared divider line color.
@@ -391,6 +482,84 @@ enum HaruColors {
   static var graphSurface: Color {
     dynamic(light: (1, 1, 1, 1), dark: (0.165, 0.165, 0.165, 1))
   }
+}
+
+// MARK: - Expanded User Organization Palette
+
+/// Curated 24-color adaptive palette for user-created lists, projects, and tags.
+/// Stable raw values preserve compatibility with previously stored color identifiers.
+enum HaruPaletteColor: String, CaseIterable, Identifiable {
+  case red, coral, terracotta, orange, peach, gold
+  case yellow, olive, lime, sage, green, forest
+  case mint, teal, cyan, sky, blue, indigo
+  case lavender, purple, mauve, pink, brown, gray
+
+  var id: String { rawValue }
+
+  var localizedName: String {
+    switch self {
+    case .red: String(localized: "Red")
+    case .coral: String(localized: "Coral")
+    case .terracotta: String(localized: "Terracotta")
+    case .orange: String(localized: "Orange")
+    case .peach: String(localized: "Peach")
+    case .gold: String(localized: "Gold")
+    case .yellow: String(localized: "Yellow")
+    case .olive: String(localized: "Olive")
+    case .lime: String(localized: "Lime")
+    case .sage: String(localized: "Sage")
+    case .green: String(localized: "Green")
+    case .forest: String(localized: "Forest")
+    case .mint: String(localized: "Mint")
+    case .teal: String(localized: "Teal")
+    case .cyan: String(localized: "Cyan")
+    case .sky: String(localized: "Sky")
+    case .blue: String(localized: "Blue")
+    case .indigo: String(localized: "Indigo")
+    case .lavender: String(localized: "Lavender")
+    case .purple: String(localized: "Purple")
+    case .mauve: String(localized: "Mauve")
+    case .pink: String(localized: "Pink")
+    case .brown: String(localized: "Brown")
+    case .gray: String(localized: "Gray")
+    }
+  }
+
+  /// Adaptive solid color calibrated for both light and dark Scope surfaces.
+  var color: Color {
+    switch self {
+    case .red: HaruColors.dynamicHex(light: 0xC93D40, dark: 0xED7779)
+    case .coral: HaruColors.dynamicHex(light: 0xD4554B, dark: 0xF18F87)
+    case .terracotta: HaruColors.dynamicHex(light: 0xA8583B, dark: 0xCC8B72)
+    case .orange: HaruColors.dynamicHex(light: 0xC76D22, dark: 0xEDA66C)
+    case .peach: HaruColors.dynamicHex(light: 0xC47B52, dark: 0xF0BD9E)
+    case .gold: HaruColors.dynamicHex(light: 0xA8791F, dark: 0xD8AA58)
+    case .yellow: HaruColors.dynamicHex(light: 0xB88A1A, dark: 0xEACB73)
+    case .olive: HaruColors.dynamicHex(light: 0x787E35, dark: 0xB6BC78)
+    case .lime: HaruColors.dynamicHex(light: 0x6D8F36, dark: 0xB3CF83)
+    case .sage: HaruColors.dynamicHex(light: 0x557D4E, dark: 0xA2BD9B)
+    case .green: HaruColors.dynamicHex(light: 0x388955, dark: 0x7CC695)
+    case .forest: HaruColors.dynamicHex(light: 0x2E6E50, dark: 0x629D80)
+    case .mint: HaruColors.dynamicHex(light: 0x338B6D, dark: 0x9DDCC3)
+    case .teal: HaruColors.dynamicHex(light: 0x2A877F, dark: 0x75C7BF)
+    case .cyan: HaruColors.dynamicHex(light: 0x287E9C, dark: 0x80C7DE)
+    case .sky: HaruColors.dynamicHex(light: 0x3278B8, dark: 0x91C4EF)
+    case .blue: HaruColors.dynamicHex(light: 0x3B6EC7, dark: 0x83A9E9)
+    case .indigo: HaruColors.dynamicHex(light: 0x4E56B8, dark: 0x9296DF)
+    case .lavender: HaruColors.dynamicHex(light: 0x6E5EB8, dark: 0xBAAFE7)
+    case .purple: HaruColors.dynamicHex(light: 0x7F4FA6, dark: 0xBC93DA)
+    case .mauve: HaruColors.dynamicHex(light: 0x8B5A82, dark: 0xC49EBC)
+    case .pink: HaruColors.dynamicHex(light: 0xB55283, dark: 0xE6A4C5)
+    case .brown: HaruColors.dynamicHex(light: 0x7D6048, dark: 0xB59A82)
+    case .gray: HaruColors.dynamicHex(light: 0x6B6E78, dark: 0xA4A6AE)
+    }
+  }
+
+  /// Solid icon tint for filled list/project/tag glyphs.
+  var iconTint: Color { color }
+
+  /// Subtle tinted background for active pills, badges, and highlights.
+  var subtleBackground: Color { color.opacity(0.14) }
 }
 
 // MARK: - Environment Accent & Domain Propagation

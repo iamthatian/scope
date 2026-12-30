@@ -1,11 +1,19 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct DocumentSnapshot: Equatable {
+  let body: String
+  let runs: [RichRun]?
+  let embeds: [DocumentEmbed]
+  let revision: Int
+}
+
 struct WritingView: NSViewRepresentable {
   let view: ListTextView
   @State private var mediaRevision = 0
   @Binding var bodyText: String
   var embeds: [DocumentEmbed] = []
+  var snapshot: DocumentSnapshot? = nil
   let focus: Bool
   var fitsContent = false
   var journal = false
@@ -21,6 +29,21 @@ struct WritingView: NSViewRepresentable {
   private var writingFont: NSFont {
     let baseSize = journal ? HaruDocumentTypography.journalBodySize : HaruDocumentTypography.bodySize
     return .systemFont(ofSize: ((baseSize * CGFloat(scale)) * 2).rounded() / 2)
+  }
+  private var resolvedSnapshot: DocumentSnapshot {
+    if let snapshot { return snapshot }
+    if let record, let item = library.item(record) {
+      return DocumentSnapshot(
+        body: item.body,
+        runs: item.richRuns,
+        embeds: item.embeds ?? [],
+        revision: item.revision)
+    }
+    return DocumentSnapshot(
+      body: bodyText,
+      runs: draftRuns,
+      embeds: embeds,
+      revision: 0)
   }
   let library: AppModel
   let record: UUID?
@@ -104,7 +127,9 @@ struct WritingView: NSViewRepresentable {
           embedID: id, mediaKey: id, title: ref.domain.singular.capitalized,
           transcript: nil, displayFraction: 1)
       }
-      guard let item = library.item(record)?.attachments?[id] else { return nil }
+      guard let item = library.item(record)?.attachments?[id]
+        ?? library.stagedAttachment(id, for: record)
+      else { return nil }
       return HaruEmbedDescriptor(
         embedID: item.id, mediaKey: item.key, title: item.name,
         transcript: item.transcript,
@@ -135,7 +160,8 @@ struct WritingView: NSViewRepresentable {
     view.autoresizingMask = [.width]
     view.maxSize = NSSize(
       width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-    view.loadRich(bodyText, runs: record.flatMap { library.item($0)?.richRuns } ?? draftRuns, embeds: embeds)
+    let initialSnapshot = resolvedSnapshot
+    view.loadRich(initialSnapshot.body, runs: initialSnapshot.runs, embeds: initialSnapshot.embeds)
     view.baseFont = view.baseFont ?? view.font ?? HaruDocumentTypography.bodyFont()
     view.refreshFormatting()
     view.delegate = context.coordinator
@@ -298,8 +324,10 @@ struct WritingView: NSViewRepresentable {
         return true
       }
     }
+    let boundsHeight = layout.usageBoundsForTextContainer.maxY
+    let raw = max(total, boundsHeight.isFinite ? boundsHeight : 0)
     return HeightMeasurement(
-      height: max(28, ceil(total + 2 * inset.height)), rawHeight: total,
+      height: max(28, ceil(raw + 2 * inset.height)), rawHeight: raw,
       fragments: fragments, textLength: textLength)
   }
 
@@ -315,7 +343,9 @@ struct WritingView: NSViewRepresentable {
     textLength: Int,
     inset: NSSize
   ) -> HeightMeasurement? {
-    guard let content = layout.textContentManager else { return nil }
+    guard let content = layout.textContentManager, textLength > 0, cached.textLength > 0 else {
+      return nil
+    }
     let delta = newEdit.length - oldEdit.length
     guard cached.textLength + delta == textLength else { return nil }
     let localStart = max(0, min(localRange.location, textLength))
@@ -330,9 +360,15 @@ struct WritingView: NSViewRepresentable {
       }
       return min(max(0, newEdit.location), cached.textLength)
     }
+    func overlaps(_ fragment: HeightFragment, start: Int, end: Int) -> Bool {
+      if fragment.start == fragment.end {
+        return fragment.start >= start && fragment.start <= end
+      }
+      return fragment.end > start && fragment.start < end
+    }
     let oldStart = mapOld(localStart)
     let oldEnd = mapOld(localEnd)
-    let removed = cached.fragments.filter { $0.end > oldStart && $0.start < oldEnd }
+    let removed = cached.fragments.filter { overlaps($0, start: oldStart, end: oldEnd) }
     let removedHeight = removed.reduce(0) { $0 + $1.height }
     guard let startLocation = content.location(
       content.documentRange.location, offsetBy: localStart)
@@ -345,15 +381,17 @@ struct WritingView: NSViewRepresentable {
     ) { fragment in
       let start = content.offset(from: documentStart, to: fragment.rangeInElement.location)
       let end = content.offset(from: documentStart, to: fragment.rangeInElement.endLocation)
-      if start >= localEnd { return false }
-      guard end > localStart else { return true }
+      if start > localEnd { return false }
+      if start == localEnd && end > start { return false }
+      if end < localStart { return true }
+      if end == localStart && end > start { return true }
       let height = fragment.layoutFragmentFrame.height
       newFragments.append(HeightFragment(start: start, end: end, height: height))
       newHeight += height
       return true
     }
     guard !newFragments.isEmpty else { return nil }
-    var fragments = cached.fragments.filter { !($0.end > oldStart && $0.start < oldEnd) }
+    var fragments = cached.fragments.filter { !overlaps($0, start: oldStart, end: oldEnd) }
     if delta != 0 {
       for index in fragments.indices where fragments[index].start >= oldEnd {
         fragments[index] = HeightFragment(
@@ -362,7 +400,7 @@ struct WritingView: NSViewRepresentable {
       }
     }
     fragments.append(contentsOf: newFragments)
-    fragments.sort { $0.start < $1.start }
+    fragments.sort { $0.start == $1.start ? $0.end < $1.end : $0.start < $1.start }
     let raw = max(0, cached.rawHeight - removedHeight + newHeight)
     return HeightMeasurement(
       height: max(28, ceil(raw + 2 * inset.height)), rawHeight: raw,
@@ -396,7 +434,9 @@ struct WritingView: NSViewRepresentable {
           embedID: id, mediaKey: id, title: ref.domain.singular.capitalized,
           transcript: nil, displayFraction: 1)
       }
-      guard let item = library.item(record)?.attachments?[id] else { return nil }
+      guard let item = library.item(record)?.attachments?[id]
+        ?? library.stagedAttachment(id, for: record)
+      else { return nil }
       return HaruEmbedDescriptor(
         embedID: item.id, mediaKey: item.key, title: item.name,
         transcript: item.transcript,
@@ -405,17 +445,18 @@ struct WritingView: NSViewRepresentable {
     view.linkTargets = { [weak library, record] in library?.linkTargets(excluding: record) ?? [] }
     view.linkPlaceholder = library.kind.linkPlaceholder
     view.isEditable = context.environment.isEnabled
-    if !view.isEditable || view.string != bodyText { context.coordinator.suggestions.dismiss() }
+    let snap = resolvedSnapshot
+    if !view.isEditable || view.string != snap.body { context.coordinator.suggestions.dismiss() }
     if !view.hasMarkedText(),
       view.baseFont != writingFont
     {
       view.baseFont = writingFont
       view.refreshFormatting()
     }
-    if view.string != bodyText {
+    if view.string != snap.body {
       view.bumpDocumentRevision()
     }
-    view.loadRich(bodyText, runs: record.flatMap { library.item($0)?.richRuns } ?? draftRuns, embeds: embeds)
+    view.loadRich(snap.body, runs: snap.runs, embeds: snap.embeds)
     if context.coordinator.lastQuery != query && !view.hasMarkedText() {
       context.coordinator.lastQuery = query
       view.navigate(query, first: true)
@@ -480,7 +521,7 @@ struct WritingView: NSViewRepresentable {
         view.bumpDocumentRevision()
         let currentEmbeds = view.currentEmbeds().map { DocumentEmbed(offset: $0.0, id: $0.1) }
         let publishedRuns = view.currentSemanticRuns()
-        view.notePublishedDocument(body: view.string, runs: publishedRuns)
+        view.notePublishedDocument(body: view.string, runs: publishedRuns, embeds: currentEmbeds)
         if let documentChanged {
           documentChanged(view.string, currentEmbeds)
         } else if let library, let record {
@@ -696,7 +737,7 @@ struct WritingView: NSViewRepresentable {
       guard let library, let view, view.isEditable, !view.hasMarkedText() else { return }
       do {
         guard bytes.count <= TextCapture.fileLimit else { throw CocoaError(.fileReadTooLarge) }
-        let record = try library.addAttachment(bytes, named: name, to: row.id, embedAt: nil)
+        let record = try library.stagePendingAttachment(bytes, named: name, for: row.id)
         if let presenter {
           let embed = AttachmentFactory.makeEmbed(
             id: record.id, library: library, rowID: row.id, presenter: presenter,
@@ -711,11 +752,10 @@ struct WritingView: NSViewRepresentable {
       else { return nil }
       do {
         let filename = copied.title.isEmpty ? "Attachment" : copied.title
-        let record = try library.addAttachment(bytes, named: filename, to: row.id, embedAt: nil)
-        if abs(copied.displayFraction - 1) > 0.001, var updated = library.item(row.id), !updated.trashed {
-          updated.attachments?[record.id]?.displayFraction = min(1, max(0.1, copied.displayFraction))
-          library.save(updated)
-        }
+        let fraction = abs(copied.displayFraction - 1) > 0.001
+          ? min(1, max(0.1, copied.displayFraction)) : nil
+        let record = try library.stagePendingAttachment(
+          bytes, named: filename, for: row.id, displayFraction: fraction)
         return AttachmentFactory.makeEmbed(
           id: record.id, library: library, rowID: row.id, presenter: presenter,
           onSelect: { [weak view] in view?.selectEmbed(id: record.id) })
@@ -870,10 +910,18 @@ struct WritingView: NSViewRepresentable {
     }
 
     var body: some View {
+      let current = w.item(row.id) ?? row
+      let snapshot = DocumentSnapshot(
+        body: current.body,
+        runs: current.richRuns,
+        embeds: current.embeds ?? [],
+        revision: current.revision
+      )
       VStack(alignment: .leading, spacing: 10) {
         HStack(alignment: .top, spacing: 8) {
           WritingView(
-            view: owner.view, bodyText: $text, embeds: row.embeds ?? [], focus: false,
+            view: owner.view, bodyText: $text, embeds: snapshot.embeds, snapshot: snapshot,
+            focus: false,
             fitsContent: true, placeholder: "Add details…",
             query: w.filter.titleOnly ? "" : query,
             onTextDidChange: { text, rev in
@@ -950,6 +998,13 @@ struct WritingView: NSViewRepresentable {
       #endif
     }
     var body: some View {
+      let current = w.item(row.id) ?? row
+      let snapshot = DocumentSnapshot(
+        body: current.body,
+        runs: current.richRuns,
+        embeds: current.embeds ?? [],
+        revision: current.revision
+      )
       VStack(alignment: .leading, spacing: 18) {
         #if NOTES
           TextField("Add title", text: w.binding(row, \.title))
@@ -959,7 +1014,8 @@ struct WritingView: NSViewRepresentable {
             .onSubmit { owner.view.window?.makeFirstResponder(owner.view) }
         #endif
         WritingView(
-          view: owner.view, bodyText: w.binding(row, \.body), embeds: row.embeds ?? [],
+          view: owner.view, bodyText: w.binding(row, \.body), embeds: snapshot.embeds,
+          snapshot: snapshot,
           focus: w.focusBody == row.id,
           journal: journal, placeholder: prompt,
           query: w.filter.titleOnly ? "" : w.query,

@@ -295,8 +295,35 @@ enum Scope: String, CaseIterable {
   func effectiveScale(for row: Todo) -> String? {
     catalog.effectiveRulesPlan(for: row.collectionID)?.scale
   }
+  /// Resolves the effective owning collection ID for a task, inheriting from
+  /// its parent task when a subtask has no direct collection ID.
+  func effectiveCollectionID(for row: Todo) -> String? {
+    if let cid = row.collectionID, !cid.isEmpty { return cid }
+    var currentParent = row.parentID
+    var seen = Set<String>()
+    while let pid = currentParent, seen.insert(pid).inserted,
+      let parentUUID = UUID(uuidString: pid),
+      let parent = item(parentUUID)
+    {
+      if let cid = parent.collectionID, !cid.isEmpty { return cid }
+      currentParent = parent.parentID
+    }
+    return nil
+  }
+
+  /// Returns the effective workflow stages for a task, or `nil` when the task
+  /// belongs to Inbox or a project/list without an active workflow scheme.
+  func effectiveWorkflowStages(for row: Todo) -> [Stage]? {
+    catalog.effectiveWorkflowStages(for: effectiveCollectionID(for: row))
+  }
+
+  /// Whether this task belongs to an effective workflow scheme.
+  func hasWorkflow(for row: Todo) -> Bool {
+    effectiveWorkflowStages(for: row) != nil
+  }
+
   func workflowStages(for row: Todo) -> [Stage] {
-    catalog.effectiveStages(for: row.collectionID)
+    effectiveWorkflowStages(for: row) ?? Stage.standard
   }
   func defaultActiveStage(for row: Todo) -> Stage {
     let stages = workflowStages(for: row)
@@ -325,26 +352,42 @@ enum Scope: String, CaseIterable {
     return defaultActiveStage(for: row)
   }
   func lifecycleGlyph(for row: Todo) -> TaskLifecycleGlyph {
-    TaskLifecycleGlyph.resolve(
+    guard let stages = effectiveWorkflowStages(for: row) else {
+      if row.completed != nil { return .completed }
+      if row.canceled != nil { return .canceled }
+      return .checkbox
+    }
+    let resolved = stage(row)
+    let defaultOpen = stages.first { $0.category == "ready" }
+      ?? stages.first { $0.category != "done" && $0.category != "canceled" }
+      ?? stages.first
+      ?? Stage.standard[1]
+    return TaskLifecycleGlyph.resolve(
       completed: row.completed != nil,
       canceled: row.canceled != nil,
-      stage: stage(row),
-      defaultActiveStage: defaultActiveStage(for: row)
+      stage: resolved,
+      defaultActiveStage: defaultOpen
     )
   }
+
+  /// Single canonical presentation model for any task state control across Haru.
+  func statePresentation(for row: Todo) -> TaskStatePresentation {
+    let stages = effectiveWorkflowStages(for: row)
+    return TaskStatePresentation.resolve(
+      taskName: row.name,
+      completed: row.completed != nil,
+      canceled: row.canceled != nil,
+      workflowStages: stages,
+      resolvedStage: stages != nil ? stage(row) : nil
+    )
+  }
+
   func availableStages(for row: Todo) -> [Stage] {
-    workflowStages(for: row)
+    effectiveWorkflowStages(for: row) ?? Stage.standard
   }
   func availableStages(for rows: [Todo]) -> [Stage] {
     guard let first = rows.first else { return Stage.standard }
-    // A status mutation must follow the task's originating workflow, never
-    // whichever project happens to be open in the sidebar.
-    if let id = first.collectionID,
-      let stages = catalog.records.first(where: { $0.id == id })?.planning?.stages, !stages.isEmpty
-    {
-      return stages
-    }
-    return Stage.standard
+    return effectiveWorkflowStages(for: first) ?? Stage.standard
   }
   func taskDatePresentation(for row: Todo) -> TaskDatePresentation? {
     let planned = row.planned
@@ -1054,6 +1097,24 @@ enum Scope: String, CaseIterable {
   /// allowing compact subtask metadata suppression without overriding deliberate settings.
   var usesDefaultListProperties: Bool {
     displayState.preferences.listProperties == nil
+  }
+  var statusLabelMode: TaskStatusLabelMode {
+    get {
+      if let saved = displayState.preferences.statusLabelMode {
+        return saved
+      }
+      return listProperties.contains(.status) ? .automatic : .iconOnly
+    }
+    set {
+      update(\.statusLabelMode, newValue)
+      var props = listProperties
+      if newValue == .iconOnly {
+        props.remove(.status)
+      } else {
+        props.insert(.status)
+      }
+      update(\.listProperties, Set(props.map(\.rawValue)))
+    }
   }
   var boardProperties: Set<TaskPropertyKey> {
     get {
@@ -2158,25 +2219,42 @@ enum Scope: String, CaseIterable {
 
   private var syncingRows = false
   private var syncAgain = false
+  private var syncAfterDocumentWrites = false
   private var syncWaiters = [@MainActor () -> Void]()
+
+  override func documentWritesDidDrain() {
+    guard syncAfterDocumentWrites else { return }
+    syncAfterDocumentWrites = false
+    refreshFromSync()
+  }
 
   // Keep the displayed rows and plan together until the new generation is ready.
   // The cloud report and Darwin notification may describe the same commit.
   func refreshFromSync(completion: (@MainActor () -> Void)? = nil) {
     if let owner = sourceLibrary as? TaskList { return owner.refreshFromSync(completion: completion) }
     if let completion { syncWaiters.append(completion) }
+    if hasPendingDocumentWrites {
+      syncAfterDocumentWrites = true
+      return
+    }
     if syncingRows { syncAgain = true; return }
     syncingRows = true
     Task(priority: .userInitiated) {
       defer {
         syncingRows = false
-        let waiters = syncWaiters
-        syncWaiters.removeAll()
-        for finish in waiters { finish() }
+        if !syncAfterDocumentWrites {
+          let waiters = syncWaiters
+          syncWaiters.removeAll()
+          for finish in waiters { finish() }
+        }
       }
       do {
         repeat {
           syncAgain = false
+          if hasPendingDocumentWrites {
+            syncAfterDocumentWrites = true
+            return
+          }
           guard ready, let version = incrementalVersion,
             let end = Calendar.current.dateInterval(of: .day, for: Date())?.end
           else { reload(); break }
@@ -2196,6 +2274,10 @@ enum Scope: String, CaseIterable {
             try TaskList.prepareUpdate(version: version, base: base, requests: requests, reusable: reusable)
           }.value
           guard ready else { return }
+          if hasPendingDocumentWrites {
+            syncAfterDocumentWrites = true
+            return
+          }
           guard revision == libraryRevision, version == incrementalVersion else { syncAgain = true; continue }
           let delta = update.delta
           if let generation = delta.version, delta.rows != nil {
@@ -2214,6 +2296,10 @@ enum Scope: String, CaseIterable {
               }.value
             }
             guard ready else { return }
+            if hasPendingDocumentWrites {
+              syncAfterDocumentWrites = true
+              return
+            }
             // A local edit, a newer database generation or a changed view
             // invalidates this preparation. Start over without publishing it.
             guard revision == libraryRevision, version == incrementalVersion, Date() < end,
