@@ -1363,8 +1363,48 @@ struct SearchContinuation<Record: Entity>: View {
       }
     }
   }
+  enum LibraryHealth: Equatable {
+    case healthy
+    case isolatedItems(count: Int)
+    case readOnlyUpgrade
+    case restoredCopy
+  }
+
+  enum DocumentRecoveryStatus: Equatable {
+    case available
+    case isolated
+    case libraryReadOnly
+
+    var isReadOnly: Bool { self != .available }
+  }
+
   @Published private var recoveryIDs = Set<String>()
+  @Published var showingRecoverySheet = false
+  @Published var recoveryFocusID: UUID?
   var recoveryCount: Int { recoveryIDs.count }
+
+  var libraryHealth: LibraryHealth {
+    if restoredCopy { return .restoredCopy }
+    if recoveryOnly { return .readOnlyUpgrade }
+    if recoveryCount > 0 { return .isolatedItems(count: recoveryCount) }
+    return .healthy
+  }
+
+  func recoveryStatus(for id: UUID) -> DocumentRecoveryStatus {
+    if recoveryOnly { return .libraryReadOnly }
+    if recoveryIDs.contains(id.uuidString) { return .isolated }
+    return .available
+  }
+
+  func isReadOnly(_ id: UUID) -> Bool {
+    recoveryStatus(for: id).isReadOnly
+  }
+
+  func openRecovery(focus id: UUID? = nil) {
+    recoveryFocusID = id
+    showingRecoverySheet = true
+  }
+
   private func canWrite(_ id: UUID) -> Bool {
     if recoveryOnly || recoveryIDs.contains(id.uuidString) {
       error = "This document is read-only. Open Library Recovery to review it."
@@ -1374,7 +1414,7 @@ struct SearchContinuation<Record: Entity>: View {
   }
   @Published var recoveryOnly = false
   var restoredCopy: Bool { Storage.restoredCopies[kind] != nil }
-  var needsRecovery: Bool { recoveryOnly || recoveryCount > 0 || restoredCopy }
+  var needsRecovery: Bool { libraryHealth != .healthy }
 
   func refreshRecovery() {
     version = nil

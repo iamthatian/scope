@@ -1,6 +1,35 @@
 //! Only authenticated manifest fields are passed to these gates.
 use serde::{Deserialize, Serialize};
 pub const PROTOCOL: u32 = 3;
+/// Replicated document-format capabilities for this build (reads V1+V2, writes V2).
+pub const FORMAT_CAPABILITY_READER: u32 = 2;
+pub const FORMAT_CAPABILITY_WRITER: u32 = 2;
+
+/// Replicated document-format compatibility policy, kept conceptually separate
+/// from encryption key epochs (`epoch`, `suite`) and device authorization.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatPolicy {
+    pub format_epoch: u32,
+    pub min_reader: u32,
+    pub min_writer: u32,
+}
+
+impl FormatPolicy {
+    pub fn accepts(self, floor: Option<Self>, write: bool) -> bool {
+        self.format_epoch >= 1
+            && self.min_reader >= 1
+            && self.min_reader <= FORMAT_CAPABILITY_READER
+            && self.min_writer >= self.min_reader
+            && (!write || self.min_writer <= FORMAT_CAPABILITY_WRITER)
+            && floor.is_none_or(|old| {
+                self.format_epoch >= old.format_epoch
+                    && self.min_reader >= old.min_reader
+                    && self.min_writer >= old.min_writer
+            })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Policy {
     pub generation: u64,
@@ -9,10 +38,18 @@ pub struct Policy {
     pub reader: u32,
     pub writer: u32,
     pub phase: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<FormatPolicy>,
 }
 impl Policy {
     pub fn accepts(self, floor: Option<Self>, write: bool) -> bool {
-        self.generation >= self.epoch
+        let format_ok = match (self.format, floor.and_then(|old| old.format)) {
+            (Some(fmt), old_fmt) => fmt.accepts(old_fmt, write),
+            (None, Some(_)) => false, // Never silently downgrade once format policy is active.
+            (None, None) => true,
+        };
+        format_ok
+            && self.generation >= self.epoch
             && self.epoch > 0
             && self.suite == super::SUITE
             && self.reader >= 3
@@ -56,6 +93,7 @@ mod tests {
             reader: 3,
             writer: 3,
             phase: 1,
+            format: None,
         };
         for new in [
             Policy {
@@ -90,6 +128,81 @@ mod tests {
         }
         .accepts(Some(old), true));
         assert!(!check("{}", "", true));
+    }
+
+    #[test]
+    fn format_epoch_expand_fence_and_contract_gates() {
+        let base = Policy {
+            generation: 1,
+            epoch: 1,
+            suite: 1,
+            reader: 3,
+            writer: 3,
+            phase: 1,
+            format: Some(FormatPolicy {
+                format_epoch: 2,
+                min_reader: 1,
+                min_writer: 1,
+            }),
+        };
+        assert!(base.accepts(None, true));
+
+        // Fence: V2 client can read and write; older V1 writers would be fenced.
+        let fenced = Policy {
+            generation: 2,
+            format: Some(FormatPolicy {
+                format_epoch: 2,
+                min_reader: 1,
+                min_writer: 2,
+            }),
+            ..base
+        };
+        assert!(fenced.accepts(Some(base), true));
+
+        // Future V3 writer fence: V2 client can STILL read (write=false),
+        // but is fenced from publishing incompatible writes (write=true).
+        let future_v3_write_fence = Policy {
+            generation: 3,
+            format: Some(FormatPolicy {
+                format_epoch: 3,
+                min_reader: 2,
+                min_writer: 3,
+            }),
+            ..fenced
+        };
+        assert!(future_v3_write_fence.accepts(Some(fenced), false));
+        assert!(!future_v3_write_fence.accepts(Some(fenced), true));
+
+        // Future V3 contract: V2 client cannot read or write until updated.
+        let future_v3_contract = Policy {
+            generation: 4,
+            format: Some(FormatPolicy {
+                format_epoch: 3,
+                min_reader: 3,
+                min_writer: 3,
+            }),
+            ..future_v3_write_fence
+        };
+        assert!(!future_v3_contract.accepts(Some(future_v3_write_fence), false));
+        assert!(!future_v3_contract.accepts(Some(future_v3_write_fence), true));
+
+        // Downgrading format_epoch or dropping format policy is rejected.
+        let downgraded = Policy {
+            generation: 3,
+            format: Some(FormatPolicy {
+                format_epoch: 1,
+                min_reader: 1,
+                min_writer: 1,
+            }),
+            ..fenced
+        };
+        assert!(!downgraded.accepts(Some(fenced), true));
+        let stripped = Policy {
+            generation: 3,
+            format: None,
+            ..fenced
+        };
+        assert!(!stripped.accepts(Some(fenced), true));
     }
 }
 
@@ -135,6 +248,7 @@ mod migrations {
             writer: 3,
             phase: 0,
             suite: 1,
+            format: None,
         })
         .unwrap();
         assert!(advance(&p, false, true, false, false).is_none());

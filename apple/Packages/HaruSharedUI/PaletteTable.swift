@@ -25,6 +25,10 @@ struct PaletteTable: NSViewRepresentable {
     scroll.hasVerticalScroller = true
     scroll.autohidesScrollers = true
     scroll.drawsBackground = false
+    scroll.automaticallyAdjustsContentInsets = false
+    scroll.contentInsets = NSEdgeInsetsZero
+    scroll.clipsToBounds = true
+    scroll.contentView.clipsToBounds = true
     let table = Results()
     table.identifier = .init("haru-palette-results")
     table.headerView = nil
@@ -244,13 +248,14 @@ struct PickerResults: View {
       .padding(.horizontal, compact ? HaruMetrics.Menu.rowInset : 0)
       .frame(height: compact ? HaruMetrics.Menu.searchHeight : nil)
       if items.isEmpty {
-        Text(empty).font(.callout).foregroundStyle(.secondary)
+        Text(empty).font(HaruTypography.supporting).foregroundStyle(HaruColors.textTertiary)
           .frame(maxWidth: .infinity).padding(.vertical, 16)
       } else {
         #if os(macOS)
         PaletteTable(sections: sections, revision: results.hashValue, selection: current, compact: compact,
           activate: { choose($0.id) }, hover: { selection.hover($0) })
           .frame(height: listHeight ?? (compact ? min(HaruMetrics.Menu.listHeight, CGFloat(items.count) * HaruMetrics.Menu.rowHeight) : nil))
+          .clipped()
         #else
         PaletteTable(sections: sections, revision: results.hashValue, activate: { choose($0.id) },
           highlighted: current.selectedID)

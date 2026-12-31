@@ -10,7 +10,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-fn raw_key(bytes: &[u8]) -> Result<Zeroizing<String>> {
+pub(crate) fn raw_key(bytes: &[u8]) -> Result<Zeroizing<String>> {
     if bytes.len() != 32 {
         return Err("A library key must contain 32 bytes".into());
     }
@@ -23,7 +23,7 @@ fn raw_key(bytes: &[u8]) -> Result<Zeroizing<String>> {
     text.push('\'');
     Ok(text)
 }
-fn keyed(path: &Path, key: &str) -> Result<Connection> {
+pub(crate) fn keyed(path: &Path, key: &str) -> Result<Connection> {
     let db = Connection::open(path)?;
     // SAFETY: sqlite3_key copies the supplied buffer during this call. The
     // connection is newly created and has no other users or statements.
@@ -166,7 +166,7 @@ impl Store {
                 keyed(file, &key)?
             }
         };
-        let mut store = Self::from_connection(db, domain)?;
+        let mut store = Self::from_connection_with_checkpoint(db, domain, Some((file, Some(&key))))?;
         store.key_id = Some(haru_replica::key(bytes));
         Ok(store)
     }

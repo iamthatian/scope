@@ -48,6 +48,16 @@ extension HoverTarget {
   func exitTooltip() { clearHover() }
 }
 
+/// An opaque overlay surface that blocks hover targets layered behind it
+/// without blocking its own descendants or higher overlays.
+@MainActor protocol HoverBarrier: NSView {
+  var blocksHover: Bool { get }
+}
+
+extension HoverBarrier {
+  var blocksHover: Bool { true }
+}
+
 /// Direct window dispatch bypasses the application event monitor. Normal
 /// moves arrive through both paths and share the router's point filter.
 class HaruPointerWindow: NSWindow {
@@ -64,6 +74,7 @@ class HaruPointerWindow: NSWindow {
   private weak var host: NSView?
   private var tracking: NSTrackingArea?
   private let targets = NSHashTable<NSView>.weakObjects()
+  private let barriers = NSHashTable<NSView>.weakObjects()
   private weak var row: (any HoverTarget)?
   private weak var scope: HoverScope?
   private weak var tip: (any HoverTarget)?
@@ -89,6 +100,7 @@ class HaruPointerWindow: NSWindow {
           region.window === window, let point = router.tooltipPoint,
           region.visibleRect.contains(region.convert(point, from: nil)) else { return }
         guard !region.isHiddenOrHasHiddenAncestor,
+          !router.isOccluded(region, at: point),
           router.preferred(region, than: router.tip) else { return }
         router.tip?.exitTooltip()
         router.tip = region
@@ -126,7 +138,25 @@ class HaruPointerWindow: NSWindow {
     if router.row === target { router.row = nil }
     if router.tip === target { router.tip = nil }
     target.clearHover()
-    if router.targets.count == 0 { router.close() }
+    if router.targets.count == 0 && router.barriers.count == 0 { router.close() }
+  }
+
+  static func attachBarrier(_ barrier: any HoverBarrier, to window: NSWindow) {
+    let key = ObjectIdentifier(window)
+    let router = routers[key] ?? WindowPointerRouter(window)
+    routers[key] = router
+    router.barriers.add(barrier)
+  }
+
+  static func detachBarrier(_ barrier: any HoverBarrier, from window: NSWindow) {
+    guard let router = routers[ObjectIdentifier(window)] else { return }
+    router.barriers.remove(barrier)
+    if router.targets.count == 0 && router.barriers.count == 0 { router.close() }
+  }
+
+  static func refresh(in window: NSWindow) {
+    guard let router = routers[ObjectIdentifier(window)], let point = router.lastPoint else { return }
+    router.resolve(point)
   }
 
   private init(_ window: NSWindow) {
@@ -238,11 +268,20 @@ class HaruPointerWindow: NSWindow {
     #endif
     // NSHostingView.hitTest walks the entire SwiftUI hierarchy and can
     // force layout. Use the mounted regions and their native clipping instead.
+    var activeBarriers: [NSView] = []
+    for case let barrier as any HoverBarrier in barriers.allObjects {
+      guard barrier.blocksHover, !barrier.isHiddenOrHasHiddenAncestor else { continue }
+      let local = barrier.convert(point, from: nil)
+      if barrier.bounds.contains(local), barrier.visibleRect.contains(local) {
+        activeBarriers.append(barrier)
+      }
+    }
     var nextRow: (any HoverTarget)?
     var nextTip: (any HoverTarget)?
     for case let target as any HoverTarget in targets.allObjects {
       let local = target.convert(point, from: nil)
       guard target.bounds.contains(local), target.visibleRect.contains(local), !target.isHiddenOrHasHiddenAncestor else { continue }
+      if !activeBarriers.isEmpty, activeBarriers.contains(where: { isInFront($0, of: target) }) { continue }
       // Prefer an embedded control to its containing row.
       if target.tooltip {
         if preferred(target, than: nextTip) { nextTip = target }
@@ -265,6 +304,44 @@ class HaruPointerWindow: NSWindow {
     tip = nextTip
     row?.movePointer(to: point)
     tip?.movePointer(to: point)
+  }
+
+  private func isOccluded(_ target: NSView, at point: CGPoint) -> Bool {
+    for case let barrier as any HoverBarrier in barriers.allObjects {
+      guard barrier.blocksHover, !barrier.isHiddenOrHasHiddenAncestor else { continue }
+      let local = barrier.convert(point, from: nil)
+      if barrier.bounds.contains(local), barrier.visibleRect.contains(local), isInFront(barrier, of: target) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private func isInFront(_ front: NSView, of back: NSView) -> Bool {
+    if back.isDescendant(of: front) { return false }
+    if front.isDescendant(of: back) { return true }
+    var backChain: [NSView] = []
+    var cursor: NSView? = back
+    while let view = cursor {
+      backChain.append(view)
+      cursor = view.superview
+    }
+    var frontBranch = front
+    var parent = front.superview
+    while let ancestor = parent {
+      if let backIndex = backChain.firstIndex(where: { $0 === ancestor }), backIndex > 0 {
+        let backBranch = backChain[backIndex - 1]
+        let frontZ = frontBranch.layer?.zPosition ?? 0
+        let backZ = backBranch.layer?.zPosition ?? 0
+        if frontZ != backZ { return frontZ > backZ }
+        guard let f = ancestor.subviews.firstIndex(of: frontBranch),
+          let b = ancestor.subviews.firstIndex(of: backBranch) else { return false }
+        return f > b
+      }
+      frontBranch = ancestor
+      parent = ancestor.superview
+    }
+    return false
   }
 
   private func preferred(_ view: NSView, than other: NSView?) -> Bool {

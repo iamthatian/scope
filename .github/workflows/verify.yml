@@ -18,6 +18,7 @@ jobs:
       - run: ./scripts/search-dictionaries.sh
       - run: cargo clippy --workspace --locked --offline --all-targets -- -D warnings
       - run: ./scripts/check.sh
+      - run: cargo test --locked --offline -p haru-crypto policy && cargo test --locked --offline -p haru-storage --test v1_compatibility --test compatibility_matrix
       - run: ./scripts/check-automation.sh
       - run: node tests/platform/clip.mjs
       - run: python3 scripts/check-release.py

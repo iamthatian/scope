@@ -65,7 +65,9 @@ final class PaletteResultCell: NSView {
       return
     }
     hover?(item.id)
-    _ = haruRequestTooltip(id: token, content: item.tooltip, in: targetRect, coordinator: tips)
+    if !compact {
+      _ = haruRequestTooltip(id: token, content: item.tooltip, in: targetRect, coordinator: tips)
+    }
   }
   override func mouseDown(with event: NSEvent) {
     pressed = targetRect.contains(convert(event.locationInWindow, from: nil)) ? item?.id : nil
@@ -108,8 +110,10 @@ final class PaletteResultCell: NSView {
     }
     let area = targetRect
     if highlighted {
-      NSColor(HaruColors.primaryTone(opacity: 0.085)).setFill()
-      NSBezierPath(roundedRect: area, xRadius: 6, yRadius: 6).fill()
+      let radius: CGFloat = compact ? HaruMetrics.Menu.rowRadius : 8
+      let fill = compact ? NSColor(HaruColors.surfaceHover) : NSColor(HaruColors.primaryTone(opacity: 0.085))
+      fill.setFill()
+      NSBezierPath(roundedRect: area, xRadius: radius, yRadius: radius).fill()
     }
     let sub = item.subtitle?.isEmpty == false
     var start: CGFloat = compact ? HaruMetrics.Menu.rowInset : 18

@@ -1466,6 +1466,7 @@ dependencies = [
  "html-escape",
  "html2text",
  "lol_html",
+ "loro",
  "md5",
  "mime",
  "mime_guess",

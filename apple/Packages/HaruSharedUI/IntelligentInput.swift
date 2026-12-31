@@ -65,16 +65,8 @@ extension Library {
         name: group.name, domain: kind)
     }
     if references {
-      var people = Set<String>()
       var seen = Set<String>()
       for item in items where !item.trashed && item.id != id {
-        for word in item.name.split(whereSeparator: { $0.isWhitespace })
-        where word.hasPrefix("@") && word.count > 1 {
-          let name = String(word.dropFirst())
-          if people.insert(name).inserted {
-            options.append(InputOption(kind: "person", id: name, name: name, domain: kind))
-          }
-        }
         options.append(
           InputOption(
             kind: "reference", id: item.referenceText, name: item.name,
@@ -99,166 +91,724 @@ extension Library {
   }
 }
 
-private struct InputKey: Equatable {
-  let text: String
-  let caret: Int?
-  let dismissed: [Int]
-  let row: UUID?
+#if TASKS
+enum CompletionActivation: Equatable {
+  case explicit
+  case implicit
+  case advisory
 }
 
-struct InputStrip<R: Entity>: View {
-  @ObservedObject var library: Library<R>
-  var row: R? = nil
-  let text: String
-  let surface: String
-  var caret: Int? = nil
-  var dismissed: [Int] = []
-  var dismissSpan: ((InputPlan.Span) -> Void)? = nil
-  var replace: (NSRange, String) -> Void
-  @CaptureState private var result: InputPlan?
-  @CaptureState private var analyzed: InputKey?
-  @CaptureState private var hidden: InputKey?
-  private var key: InputKey {
-    InputKey(text: text, caret: caret, dismissed: dismissed, row: row?.id)
+enum TaskCompletionAction: Equatable {
+  case setDestination(String)
+  case addLabel(String)
+  case setPriority(Int)
+  case setTaskDate(TaskDate)
+  case setEstimate(Int)
+  case setRecurrence(RepeatRule)
+  case setReminder(Date)
+  case addDependency(String)
+  case insertText(String)
+  case openTask(UUID)
+}
+
+struct TaskCompletionCandidate: Identifiable, Equatable {
+  let id: String
+  let title: String
+  let secondaryText: String?
+  let symbol: String?
+  let tint: SuggestionTintColor?
+  let replacementRange: NSRange
+  let action: TaskCompletionAction
+}
+
+/// Shared native completion controller for task title editors, quick capture,
+/// task composer, and inline creation surfaces. Uses `SuggestionPresenter`
+/// and `HaruSelectionState` for candidate-only native presentation.
+@MainActor final class TaskCompletionController: ObservableObject, TaskTitleCompletionDelegate {
+  private struct Session {
+    let revision: UInt64
+    let text: String
+    let caret: NSRange
+    let activation: CompletionActivation
+    let candidates: [TaskCompletionCandidate]
+    var selection: HaruSelectionState<String>
+    var isStale = false
+    var replace: (NSRange, String) -> Void
+
+    var options: [HaruSelectionOption<String>] {
+      candidates.map { HaruSelectionOption(id: $0.id, title: $0.title) }
+    }
+
+    var selectedIndex: Int {
+      guard let highlighted = selection.highlightedID,
+        let index = candidates.firstIndex(where: { $0.id == highlighted })
+      else { return 0 }
+      return index
+    }
   }
 
-  var body: some View {
-    VStack(spacing: 0) {
-      if let plan = result, analyzed == key, hidden != key, visible(plan) {
-        ScrollView(.horizontal, showsIndicators: false) {
-          HStack(spacing: 8) {
-            if surface == "title" && !plan.spans.isEmpty && !plan.title.isEmpty {
-              HaruButton("Apply details") {
-                guard var task = library.item(row?.id) as? Todo, task.title == text else { return }
-                plan.apply(to: &task)
-                if let updated = task as? R { library.save(updated) }
-              }
-            }
-            if surface == "search" && !plan.spans.isEmpty {
-              HaruButton("Apply filters") {
-                var filter = library.filter
-                filter.text = plan.title
-                filter.start = plan.fields.start ?? filter.start
-                filter.end = plan.fields.end ?? filter.end
-                filter.tag = plan.fields.tagIDs?.first ?? filter.tag
-                filter.collection = plan.fields.collectionID ?? filter.collection
-                filter.filesOnly = plan.fields.filesOnly ?? filter.filesOnly
-                library.filter = filter
-              }
-            }
-            ForEach(plan.matches.indices, id: \.self) { i in
-              let option = plan.matches[i]
-              HaruButton(verbatim: option.name) { accept(option, plan) }
-                .accessibilityHint(option.kind)
-            }
-            ForEach(plan.spans, id: \.start) { span in
-              if let dismissSpan {
-                Button {
-                  dismissSpan(span)
-                } label: {
-                  Label(span.text, systemImage: "xmark")
-                }
-                .haruTooltip(String(localized: "Keep \(span.text) as text"))
-                .accessibilityLabel("Keep \(span.text) as text")
-              } else {
-                Text(span.text)
-              }
-            }
-            if plan.matches.isEmpty {
-              ForEach(plan.suggestions.indices, id: \.self) { i in
-                let option = plan.suggestions[i]
-                if option.kind == "duplicate" || option.kind == "related" {
-                  if let url = URL(string: option.id) {
-                    Link(
-                      (option.kind == "duplicate" ? "Already exists · " : "Related · ")
-                        + option.name, destination: url)
-                  }
-                } else if let insert = option.insert, !text.contains(insert) {
-                  HaruButton(verbatim: insert) {
-                    replace(NSRange(location: text.utf16.count, length: 0), " " + insert)
-                  }
-                }
-              }
-            }
-            HaruButton("Dismiss suggestions", systemImage: "xmark.circle.fill") {
-              if let dismissSpan { for span in plan.spans { dismissSpan(span) } }
-              hidden = key
-            }.labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
-          }
-          .font(.caption.weight(.medium))
-          .buttonStyle(.bordered)
-          .controlSize(.small)
-          .padding(.vertical, 3)
-        }
-        .transition(.opacity)
-      }
+  @Published private(set) var duplicateMatches: [Todo] = []
+
+  private let presenter = SuggestionPresenter()
+  private var session: Session?
+  private var queryRevision: UInt64 = 0
+  private var pending: Task<Void, Never>?
+  private var duplicateTask: Task<Void, Never>?
+  private weak var lastHostView: TitleCompletionHostView?
+  private var lastAnchorRect: CGRect = .zero
+
+  private weak var taskList: TaskList?
+  private var excludingTaskID: UUID?
+  private var enableDuplicates = false
+  private var onAction: ((TaskCompletionAction) -> Bool)?
+
+  var isActive: Bool { session != nil }
+
+  func configure(
+    library: TaskList,
+    excludingTaskID: UUID? = nil,
+    enableDuplicates: Bool = false,
+    onAction: @escaping (TaskCompletionAction) -> Bool
+  ) {
+    if self.excludingTaskID != excludingTaskID {
+      dismiss()
+      duplicateMatches = []
     }
-    .animation(.easeOut(duration: 0.14), value: result != nil)
-    .task(id: key) {
-      let snapshot = key
-      guard !text.isEmpty else { return }
-      try? await Task.sleep(for: .milliseconds(20))
-      guard !Task.isCancelled else { return }
-      let domain = library.kind
-      let options = library.inputOptions(
-        excluding: row?.id,
-        references: text.contains("@") || text.contains("[[") || surface == "capture"
-          || surface == "title")
-      let mode = surface
-      let work = Task.detached(priority: .userInitiated) { () -> InputPlan? in
-        guard !Task.isCancelled else { return nil }
-        return InputPlan.read(
-          snapshot.text, domain, mode, options, caret: snapshot.caret, dismissed: snapshot.dismissed
-        )
-      }
-      let answer = await withTaskCancellationHandler {
-        await work.value
-      } onCancel: {
-        work.cancel()
-      }
-      guard !Task.isCancelled else { return }
-      analyzed = snapshot
-      result = answer
-    }
+    self.taskList = library
+    self.excludingTaskID = excludingTaskID
+    self.enableDuplicates = enableDuplicates
+    self.onAction = onAction
   }
-  private func visible(_ plan: InputPlan) -> Bool {
-    !plan.matches.isEmpty || !plan.spans.isEmpty || !plan.suggestions.isEmpty
+
+  func dismiss() {
+    pending?.cancel()
+    pending = nil
+    queryRevision &+= 1
+    session = nil
+    presenter.dismiss()
   }
-  private func accept(_ option: InputOption, _ plan: InputPlan) {
-    guard let start = plan.start, let length = plan.length, let insert = option.insert else {
+
+  func titleFieldDidEndEditing() {
+    dismiss()
+    duplicateTask?.cancel()
+    duplicateTask = nil
+  }
+
+  func titleFieldSelectionDidChange(text: String, selection: NSRange, isComposing: Bool) {
+    if isComposing {
+      dismiss()
       return
     }
-    let range = NSRange(location: start, length: length)
-    replace(range, insert + (option.kind == "command" ? "" : " "))
+    if let active = session, active.caret != selection || active.text != text {
+      dismiss()
+    }
   }
-}
 
-#if TASKS
-  struct TitleSuggestions: View {
-    @ObservedObject var w: TaskList
-    let row: Todo
-    var body: some View {
-      InputStrip(library: w, row: row, text: row.title, surface: "title") { range, insert in
-        guard var task = w.item(row.id), task.title == row.title,
-          let slice = Range(range, in: task.title)
-        else { return }
-        task.title.replaceSubrange(slice, with: insert)
-        w.save(task)
+  func titleFieldHandleKey(_ key: TitleCompletionKey) -> Bool {
+    guard var active = session else { return false }
+    if active.isStale {
+      if key == .escape {
+        dismiss()
+        return true
+      }
+      return false
+    }
+    switch key {
+    case .escape:
+      dismiss()
+      return true
+    case .up, .down:
+      active.selection.moveHighlight(by: key == .up ? -1 : 1, in: active.options)
+      session = active
+      presenter.updateInPlace(buildMenu(for: active))
+      return true
+    case .tab:
+      accept(index: active.selectedIndex)
+      return true
+    case .enter:
+      // Implicit recognition never intercepts Enter so normal submission/editing works.
+      guard active.activation == .explicit || active.activation == .advisory else {
+        dismiss()
+        return false
+      }
+      accept(index: active.selectedIndex)
+      return true
+    }
+  }
+
+  func titleFieldDidChange(
+    text: String,
+    selection: NSRange,
+    isComposing: Bool,
+    anchorRect: CGRect,
+    in hostView: TitleCompletionHostView,
+    replace: @escaping (NSRange, String) -> Void
+  ) {
+    lastHostView = hostView
+    lastAnchorRect = anchorRect
+    pending?.cancel()
+    pending = nil
+    queryRevision &+= 1
+    let currentRevision = queryRevision
+
+    guard !isComposing, selection.length == 0, !text.isEmpty, let library = taskList else {
+      dismiss()
+      duplicateMatches = []
+      return
+    }
+
+    // Mark any existing menu stale while async query runs to avoid flickering.
+    session?.isStale = true
+
+    let caret = selection.location
+    let excludedID = excludingTaskID
+    let needsReferences = text.contains("@") || text.contains("[[") || text.contains("/blocked:")
+    let options = library.inputOptions(excluding: excludedID, references: needsReferences)
+
+    pending = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(20))
+      guard !Task.isCancelled, let self, self.queryRevision == currentRevision else { return }
+      let plan = await Task.detached(priority: .userInitiated) {
+        InputPlan.read(text, .tasks, "capture", options, caret: caret)
+      }.value
+      guard !Task.isCancelled, self.queryRevision == currentRevision, let library = self.taskList else { return }
+      self.apply(
+        plan: plan,
+        text: text,
+        selection: selection,
+        revision: currentRevision,
+        library: library,
+        anchorRect: anchorRect,
+        in: hostView,
+        replace: replace
+      )
+    }
+
+    if enableDuplicates {
+      scheduleDuplicateCheck(text: text, library: library, excluding: excludedID)
+    }
+  }
+
+  /// Presents duplicate advisory matches using the same shared `SuggestionPresenter`.
+  func presentDuplicates(from anchorRect: CGRect, in hostView: TitleCompletionHostView) {
+    guard !duplicateMatches.isEmpty, let library = taskList else { return }
+    dismiss()
+    queryRevision &+= 1
+    let currentRevision = queryRevision
+    let candidates = duplicateMatches.map { task -> TaskCompletionCandidate in
+      let projectName = task.collectionID.flatMap { pid in
+        library.catalog.records.first(where: { $0.id == pid && $0.removed != true })?.name
+      }
+      return TaskCompletionCandidate(
+        id: "dup:\(task.id.uuidString)",
+        title: task.title,
+        secondaryText: projectName ?? "Inbox",
+        symbol: task.completed != nil ? "checkmark.circle.fill" : "circle",
+        tint: nil,
+        replacementRange: NSRange(location: 0, length: 0),
+        action: .openTask(task.id)
+      )
+    }
+    var sel = HaruSelectionState<String>()
+    sel.reconcileHighlight(in: candidates.map { HaruSelectionOption(id: $0.id, title: $0.title) })
+    let next = Session(
+      revision: currentRevision,
+      text: "",
+      caret: NSRange(location: 0, length: 0),
+      activation: .advisory,
+      candidates: candidates,
+      selection: sel,
+      isStale: false,
+      replace: { _, _ in }
+    )
+    session = next
+    _ = presenter.present(buildMenu(for: next), anchorRect: anchorRect, in: hostView)
+  }
+
+  /// Presents duplicate matches anchored to the most recent active title field.
+  func presentDuplicatesFromLastAnchor() {
+    guard let hostView = lastHostView else { return }
+    presentDuplicates(from: lastAnchorRect, in: hostView)
+  }
+
+  #if os(macOS)
+  /// Reusable `NSTextFieldDelegate.controlTextDidChange` hook for inline AppKit creation fields.
+  func handleTextFieldChange(_ field: NSTextField, onReplaced: ((String) -> Void)? = nil) {
+    guard let editor = field.currentEditor() as? NSTextView else { return }
+    let composing = editor.hasMarkedText()
+    let selection = editor.selectedRange()
+    let anchor = TaskTitleField.caretAnchorRect(in: editor)
+    titleFieldDidChange(
+      text: editor.string,
+      selection: selection,
+      isComposing: composing,
+      anchorRect: anchor,
+      in: editor
+    ) { [weak field, weak editor] range, replacement in
+      guard let editor, let storage = editor.textStorage,
+        range.location != NSNotFound, NSMaxRange(range) <= storage.length else { return }
+      if editor.shouldChangeText(in: range, replacementString: replacement) {
+        storage.replaceCharacters(in: range, with: replacement)
+        editor.didChangeText()
+        let newCaret = NSRange(location: range.location + (replacement as NSString).length, length: 0)
+        editor.setSelectedRange(newCaret)
+        if let field { onReplaced?(field.stringValue) }
       }
     }
   }
-#endif
 
-struct SearchSuggestions<R: Entity>: View {
-  @ObservedObject var library: Library<R>
-  var body: some View {
-    let snapshot = library.query
-    InputStrip(library: library, text: snapshot, surface: "search") { range, insert in
-      guard library.query == snapshot, let slice = Range(range, in: snapshot) else { return }
-      library.query.replaceSubrange(slice, with: insert)
+  /// Reusable `NSTextFieldDelegate.control(_:textView:doCommandBy:)` hook for inline AppKit fields.
+  func handleTextFieldCommand(_ selector: Selector, textView: NSTextView) -> Bool {
+    guard !textView.hasMarkedText() else { return false }
+    switch selector {
+    case #selector(NSResponder.moveUp(_:)):
+      return titleFieldHandleKey(.up)
+    case #selector(NSResponder.moveDown(_:)):
+      return titleFieldHandleKey(.down)
+    case #selector(NSResponder.insertTab(_:)):
+      return titleFieldHandleKey(.tab)
+    case #selector(NSResponder.cancelOperation(_:)):
+      return titleFieldHandleKey(.escape)
+    case #selector(NSResponder.insertNewline(_:)):
+      return titleFieldHandleKey(.enter)
+    default:
+      return false
     }
   }
+  #endif
+
+  /// Accumulates an accepted completion action into a `TaskCreationContext` for inline creation rows.
+  static func applyAction(
+    _ action: TaskCompletionAction,
+    to context: inout TaskCreationContext,
+    in library: TaskList
+  ) -> Bool {
+    switch action {
+    case .setDestination(let id):
+      guard library.catalog.records.contains(where: { $0.id == id && $0.removed != true }) else { return false }
+      context.projectId = id
+      return true
+    case .addLabel(let id):
+      guard library.catalog.records.contains(where: { $0.id == id && $0.removed != true }) else { return false }
+      if !context.labelIds.contains(id) { context.labelIds.append(id) }
+      return true
+    case .setPriority(let level):
+      context.priority = level == 0 ? nil : level
+      return true
+    case .setTaskDate(let date):
+      context.taskDate = date
+      return true
+    case .setEstimate(let minutes):
+      context.estimate = minutes
+      return true
+    case .insertText:
+      return true
+    case .openTask(let id):
+      library.selected = id
+      return true
+    case .setRecurrence, .setReminder, .addDependency:
+      return false
+    }
+  }
+
+  private func scheduleDuplicateCheck(text: String, library: TaskList, excluding: UUID?) {
+    duplicateTask?.cancel()
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Suppress very short or generic titles.
+    guard trimmed.count >= 5 else {
+      duplicateMatches = []
+      return
+    }
+    duplicateTask = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(320))
+      guard !Task.isCancelled, let self, self.session == nil else { return }
+      let lowered = trimmed.lowercased()
+      let tokens = Set(lowered.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count >= 3 })
+      guard !tokens.isEmpty else {
+        self.duplicateMatches = []
+        return
+      }
+      let ranked: [(Int, Todo)] = library.items.compactMap { item in
+        guard !item.trashed, item.id != excluding else { return nil }
+        let candidateTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !candidateTitle.isEmpty else { return nil }
+        let isCompleted = item.completed != nil || item.canceled != nil
+        if candidateTitle == lowered {
+          return (isCompleted ? 50 : 100, item)
+        }
+        guard !isCompleted else { return nil }
+        let itemTokens = Set(candidateTitle.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count >= 3 })
+        let overlap = tokens.intersection(itemTokens).count
+        let ratio = Double(overlap) / Double(max(tokens.count, itemTokens.count))
+        guard overlap >= 2 && ratio >= 0.6 else { return nil }
+        return (Int(ratio * 80), item)
+      }
+      self.duplicateMatches = ranked.sorted { $0.0 > $1.0 }.prefix(4).map(\.1)
+    }
+  }
+
+  private func apply(
+    plan: InputPlan?,
+    text: String,
+    selection: NSRange,
+    revision: UInt64,
+    library: TaskList,
+    anchorRect: CGRect,
+    in hostView: TitleCompletionHostView,
+    replace: @escaping (NSRange, String) -> Void
+  ) {
+    guard revision == queryRevision, let plan else {
+      dismiss()
+      return
+    }
+
+    var built: [TaskCompletionCandidate] = []
+    let activation: CompletionActivation
+
+    if !plan.matches.isEmpty, let start = plan.start, let length = plan.length {
+      activation = .explicit
+      let range = NSRange(location: start, length: length)
+      let groupsByID = Dictionary(uniqueKeysWithValues: library.catalog.records.map { ($0.id, $0) })
+      let tasksByLink = Dictionary(
+        library.items.filter { !$0.trashed }.map { ($0.referenceText, $0) },
+        uniquingKeysWith: { first, _ in first }
+      )
+
+      for item in plan.matches {
+        if let candidate = makeExplicitCandidate(
+          from: item,
+          range: range,
+          groupsByID: groupsByID,
+          tasksByLink: tasksByLink,
+          library: library
+        ) {
+          built.append(candidate)
+        }
+      }
+    } else if !plan.spans.isEmpty {
+      // Conservative implicit recognition: only surface scheduling/duration/recurrence/reminder
+      // spans that touch or immediately precede the caret.
+      let caret = selection.location
+      let relevantSpans = plan.spans.filter { span in
+        let spanEnd = span.start + span.length
+        return caret >= span.start && caret <= spanEnd + 1
+      }
+      activation = .implicit
+      for span in relevantSpans {
+        let range = NSRange(location: span.start, length: span.length)
+        if let candidate = makeImplicitCandidate(for: span, range: range, fields: plan.fields) {
+          built.append(candidate)
+        }
+      }
+    } else {
+      dismiss()
+      return
+    }
+
+    guard !built.isEmpty else {
+      dismiss()
+      return
+    }
+
+    // Hide duplicate advisory while token completion is active.
+    duplicateMatches = []
+
+    var nextSelection = HaruSelectionState<String>(highlightedID: session?.selection.highlightedID)
+    let nextOptions = built.map { HaruSelectionOption(id: $0.id, title: $0.title) }
+    nextSelection.reconcileHighlight(in: nextOptions)
+
+    let next = Session(
+      revision: revision,
+      text: text,
+      caret: selection,
+      activation: activation,
+      candidates: built,
+      selection: nextSelection,
+      isStale: false,
+      replace: replace
+    )
+    session = next
+    if !presenter.present(buildMenu(for: next), anchorRect: anchorRect, in: hostView) {
+      dismiss()
+    }
+  }
+
+  private func makeExplicitCandidate(
+    from item: InputOption,
+    range: NSRange,
+    groupsByID: [String: CollectionRecord],
+    tasksByLink: [String: Todo],
+    library: TaskList
+  ) -> TaskCompletionCandidate? {
+    switch item.kind {
+    case "destination":
+      let record = groupsByID[item.id]
+      let tint: SuggestionTintColor? = record.map {
+        #if os(macOS)
+        NSColor($0.listTintColor)
+        #else
+        UIColor($0.listTintColor)
+        #endif
+      }
+      return TaskCompletionCandidate(
+        id: "dest:\(item.id)",
+        title: item.name,
+        secondaryText: nil,
+        symbol: record?.listIconName ?? "folder",
+        tint: tint,
+        replacementRange: range,
+        action: .setDestination(item.id)
+      )
+    case "tag":
+      let record = groupsByID[item.id]
+      let tint: SuggestionTintColor? = record.map {
+        #if os(macOS)
+        NSColor($0.listTintColor)
+        #else
+        UIColor($0.listTintColor)
+        #endif
+      }
+      return TaskCompletionCandidate(
+        id: "tag:\(item.id)",
+        title: item.name,
+        secondaryText: nil,
+        symbol: "tag",
+        tint: tint,
+        replacementRange: range,
+        action: .addLabel(item.id)
+      )
+    case "priority":
+      let level: Int
+      switch item.id.lowercased() {
+      case "high", "3": level = 3
+      case "medium", "2": level = 2
+      case "low", "1": level = 1
+      default: level = 0
+      }
+      let glyph = TaskPriorityGlyph(priority: level)
+      let tint: SuggestionTintColor = {
+        #if os(macOS)
+        glyph.nsColor
+        #else
+        UIColor(glyph.color)
+        #endif
+      }()
+      return TaskCompletionCandidate(
+        id: "priority:\(level)",
+        title: glyph.title,
+        secondaryText: nil,
+        symbol: level == 0 ? "flag.slash" : "flag.fill",
+        tint: tint,
+        replacementRange: range,
+        action: .setPriority(level)
+      )
+    case "blocked":
+      let rawID = item.id.split(separator: "/").last.map(String.init) ?? item.id
+      let task = tasksByLink[item.id]
+      let identifier = task.flatMap { library.catalog.identifier(for: $0) }
+      return TaskCompletionCandidate(
+        id: "blocked:\(rawID)",
+        title: item.name,
+        secondaryText: identifier,
+        symbol: "hand.raised",
+        tint: nil,
+        replacementRange: range,
+        action: .addDependency(rawID)
+      )
+    case "reference":
+      guard let insert = item.insert else { return nil }
+      let task = tasksByLink[item.id]
+      let identifier = task.flatMap { library.catalog.identifier(for: $0) } ?? item.domain.singular.capitalized
+      return TaskCompletionCandidate(
+        id: "ref:\(item.id)",
+        title: item.name,
+        secondaryText: identifier,
+        symbol: item.domain == .tasks ? "checkmark.circle" : "doc.text",
+        tint: nil,
+        replacementRange: range,
+        action: .insertText(insert + " ")
+      )
+    default:
+      guard let insert = item.insert else { return nil }
+      return TaskCompletionCandidate(
+        id: "\(item.kind):\(item.id)",
+        title: item.name,
+        secondaryText: nil,
+        symbol: nil,
+        tint: nil,
+        replacementRange: range,
+        action: .insertText(insert)
+      )
+    }
+  }
+
+  private func makeImplicitCandidate(
+    for span: InputPlan.Span,
+    range: NSRange,
+    fields: InputPlan.Fields
+  ) -> TaskCompletionCandidate? {
+    switch span.kind {
+    case "taskDate", "date", "due", "schedule":
+      guard let date = fields.taskDate else { return nil }
+      let formatted = date.start.formatted(.dateTime.month(.abbreviated).day())
+      return TaskCompletionCandidate(
+        id: "date:\(span.start):\(span.length)",
+        title: "Due \(span.text)",
+        secondaryText: formatted,
+        symbol: "calendar",
+        tint: nil,
+        replacementRange: range,
+        action: .setTaskDate(date)
+      )
+    case "estimate":
+      guard let minutes = fields.estimate, minutes > 0 else { return nil }
+      return TaskCompletionCandidate(
+        id: "estimate:\(minutes)",
+        title: "Estimate \(span.text)",
+        secondaryText: "\(minutes)m",
+        symbol: "clock",
+        tint: nil,
+        replacementRange: range,
+        action: .setEstimate(minutes)
+      )
+    case "recurrence":
+      guard let rule = fields.recurrence else { return nil }
+      return TaskCompletionCandidate(
+        id: "recurrence:\(span.start)",
+        title: "Repeat \(span.text)",
+        secondaryText: nil,
+        symbol: "repeat",
+        tint: nil,
+        replacementRange: range,
+        action: .setRecurrence(rule)
+      )
+    case "reminder":
+      guard let reminder = fields.reminder else { return nil }
+      let formatted = reminder.formatted(date: .abbreviated, time: .shortened)
+      return TaskCompletionCandidate(
+        id: "reminder:\(span.start)",
+        title: "Remind \(span.text)",
+        secondaryText: formatted,
+        symbol: "bell",
+        tint: nil,
+        replacementRange: range,
+        action: .setReminder(reminder)
+      )
+    default:
+      return nil
+    }
+  }
+
+  private func buildMenu(for active: Session) -> SuggestionMenu {
+    let rows = active.candidates.map { candidate in
+      SuggestionMenu.Row(
+        id: candidate.id,
+        name: candidate.title,
+        symbol: candidate.symbol,
+        tint: candidate.tint,
+        command: candidate.secondaryText,
+        isShortcut: false
+      )
+    }
+    return SuggestionMenu(
+      items: rows,
+      selected: active.selectedIndex,
+      onHover: { [weak self] row in
+        guard let self, var current = self.session,
+          current.revision == active.revision,
+          current.candidates.indices.contains(row) else { return }
+        let hoveredID = current.candidates[row].id
+        guard current.selection.highlightedID != hoveredID else { return }
+        current.selection.source = .pointer
+        current.selection.highlightedID = hoveredID
+        self.session = current
+        self.presenter.updateInPlace(self.buildMenu(for: current))
+      },
+      choose: { [weak self] index in
+        self?.accept(index: index)
+      }
+    )
+  }
+
+  private func accept(index: Int) {
+    guard let active = session, !active.isStale, active.candidates.indices.contains(index) else {
+      dismiss()
+      return
+    }
+    let candidate = active.candidates[index]
+    dismiss()
+
+    if case .insertText(let text) = candidate.action {
+      active.replace(candidate.replacementRange, text)
+      return
+    }
+    if case .openTask = candidate.action {
+      _ = onAction?(candidate.action)
+      return
+    }
+    // Validate and commit the domain mutation BEFORE removing the trigger range so
+    // failed/stale actions never consume the user's typed text.
+    guard onAction?(candidate.action) == true else { return }
+    let adjusted = expandedRemovalRange(candidate.replacementRange, in: active.text)
+    active.replace(adjusted, "")
+  }
+
+  /// Trims one adjacent space when removing a token so "Review ~har" becomes "Review" cleanly.
+  private func expandedRemovalRange(_ range: NSRange, in text: String) -> NSRange {
+    let ns = text as NSString
+    guard range.location != NSNotFound, NSMaxRange(range) <= ns.length else { return range }
+    if range.location > 0 && ns.character(at: range.location - 1) == 32 {
+      return NSRange(location: range.location - 1, length: range.length + 1)
+    }
+    if NSMaxRange(range) < ns.length && ns.character(at: NSMaxRange(range)) == 32 {
+      return NSRange(location: range.location, length: range.length + 1)
+    }
+    return range
+  }
 }
+
+extension Todo {
+  /// Applies a typed `TaskCompletionAction` directly to a task after validating against `library`.
+  @MainActor static func applyCompletionAction(
+    _ action: TaskCompletionAction,
+    to taskID: UUID,
+    in library: TaskList
+  ) -> Bool {
+    guard var task = library.item(taskID), !task.trashed else { return false }
+    switch action {
+    case .setDestination(let id):
+      guard library.catalog.records.contains(where: { $0.id == id && $0.removed != true }) else { return false }
+      task.collectionID = id
+      task.project = ""
+    case .addLabel(let id):
+      guard library.catalog.records.contains(where: { $0.id == id && $0.removed != true }) else { return false }
+      let existing = Set(task.tagIDs ?? [])
+      if !existing.contains(id) {
+        task.tagIDs = Array(existing.union([id])).sorted()
+      }
+    case .setPriority(let level):
+      task.priority = level == 0 ? nil : level
+    case .setTaskDate(let date):
+      task.taskDate = date
+    case .setEstimate(let minutes):
+      task.estimate = minutes
+    case .setRecurrence(let rule):
+      task.recurrence = rule
+    case .setReminder(let reminder):
+      task.reminder = reminder
+    case .addDependency(let depID):
+      let existing = Set(task.dependencies ?? [])
+      if !existing.contains(depID) {
+        task.dependencies = Array(existing.union([depID])).sorted()
+      }
+    case .insertText, .openTask:
+      return true
+    }
+    library.save(task)
+    return true
+  }
+}
+#endif
 
 #if DEBUG && TASKS
 extension InputPlan {

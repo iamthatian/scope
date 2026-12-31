@@ -45,7 +45,115 @@ import UIKit
   precondition(!controls.open.isEnabled && controls.unlink.isHidden)
   controls.unlink.activate()
   precondition(actions.count == 2)
+  checkEditorV3()
   print("PASS native attachment layout, image reuse and relationship actions")
+}
+
+@MainActor private func checkEditorV3() {
+  // 1. Live Rust UniFFI EditorV3 session: V2->V3 migration, outline, search & atomic replaceAll
+  let session = EditorSession(executor: { haruCommand(input: $0) })
+  let v2Blocks: [[String: Any]] = [
+    ["id": "h-arch", "kind": "heading", "text": "Architecture\n", "marks": [["kind": "heading", "start": 0, "length": 12, "value": "1"]], "objects": []],
+    ["id": "h-model", "kind": "heading", "text": "Model\n", "marks": [["kind": "heading", "start": 0, "length": 5, "value": "2"]], "objects": []],
+    ["id": "p-body", "kind": "paragraph", "text": "Haru engine prose\n", "marks": [], "objects": []],
+    ["id": "c-code", "kind": "code", "text": "let haru = 3;\n", "marks": [["kind": "fence", "start": 0, "length": 14, "value": "rust"]], "objects": []],
+    ["id": "t-blk", "kind": "table", "text": "\u{fffc}", "marks": [], "objects": [[
+      "id": "tbl-1", "offset": 0, "kind": "table",
+      "table": [
+        "alignments": ["l"],
+        "header": ["cells": [["text": "Col", "runs": []]]],
+        "rows": [["cells": [["text": "Haru cell", "runs": []]]]]
+      ]
+    ]]]
+  ]
+  _ = try! session.loadFromV2Blocks(v2Blocks)
+  precondition(session.outline.count == 2)
+  precondition(session.outline[0].headingID == "h-arch" && session.outline[0].directChildHeadingIDs == ["h-model"])
+
+  // Rust unified search across paragraph + code + table cell
+  let hits = try! session.search(query: "haru")
+  precondition(hits.count == 3, "Expected 3 V3 search hits across prose, code, and table cell, got \(hits.count)")
+  let changed = try! session.replaceAll(query: "haru", replacement: "Scope")
+  precondition(changed.count == 3)
+  precondition((try! session.search(query: "haru")).isEmpty)
+  precondition((try! session.search(query: "Scope")).count == 3)
+
+  // 2. ProjectionIndex: bidirectional mapping + incremental delta equivalence + decorator cache
+  session.rebuildProjection()
+  precondition(session.projection.decoratorPositions["tbl-1"] != nil)
+  let pPoint = SemanticTextPoint(nodeID: "p-body", utf16Offset: 5)
+  let nativeOff = session.projection.nativeOffset(for: pPoint)!
+  let roundTripped = session.projection.semanticPoint(forNativeOffset: nativeOff)!
+  precondition(roundTripped.nodeID == "p-body" && roundTripped.utf16Offset == 5)
+  var incremental = session.projection
+  precondition(incremental.applyTextDelta(nodeID: "p-body", deltaUTF16: 4))
+  precondition(incremental.totalUTF16Length == session.projection.totalUTF16Length + 4)
+
+  // 3. VisibilityState: Org-mode Folded -> Children -> Subtree cycling & narrowing
+  var vis = VisibilityState()
+  precondition(vis.cycleVisibility(headingID: "h-arch", outline: session.outline) == .folded)
+  let foldedMask = vis.visibleNodeMask(nodeCount: 5, outline: session.outline)
+  precondition(foldedMask == [true, false, false, false, false])
+  precondition(vis.cycleVisibility(headingID: "h-arch", outline: session.outline) == .children)
+  let childrenMask = vis.visibleNodeMask(nodeCount: 5, outline: session.outline)
+  precondition(childrenMask == [true, true, false, false, false])
+  vis.reveal(nodeIndex: 2, outline: session.outline)
+  precondition(vis.visibleNodeMask(nodeCount: 5, outline: session.outline) == [true, true, true, true, true])
+  vis.narrow(to: "h-model")
+  precondition(vis.visibleNodeMask(nodeCount: 5, outline: session.outline) == [false, true, true, true, true])
+  vis.widen()
+
+  // 4. CompositionCoordinator + ExtensionRegistry IME safety
+  var comp = CompositionCoordinator()
+  let ext = ExtensionRegistry.haruDefaults()
+  precondition(ext.matchInputRule(lineText: "## ", caretUTF16: 3, composition: comp)?.payload == "2")
+  comp.beginComposition(nodeID: "p-body", originSelection: pPoint, markedRange: NSRange(location: 0, length: 1), provisionalText: "ㅎ")
+  precondition(!comp.shouldPublishNativeEdit && !comp.shouldTriggerInputRules && !comp.shouldReconcileSelection)
+  precondition(ext.matchInputRule(lineText: "## ", caretUTF16: 3, composition: comp) == nil)
+  precondition(comp.classifyRemoteUpdate(revision: 4, affectedNodeIDs: ["c-code"]) == .applyImmediately)
+  precondition(comp.classifyRemoteUpdate(revision: 5, affectedNodeIDs: ["p-body"]) == .deferUntilCommit)
+  let committed = comp.commitComposition(finalText: "한글", survivingNodeIDs: ["h-arch"])
+  precondition(committed.recovery == .insertRecoveredParagraph(text: "한글") && committed.deferredRevisions == [5])
+
+  // 5. BlockSchema non-negotiable V3 Section 9.1 invariant
+  precondition(!BlockSchema.spec(for: .paragraph).capabilities.repositionable)
+  precondition(!BlockSchema.spec(for: .heading).capabilities.repositionable)
+  precondition(BlockSchema.spec(for: .media).capabilities.repositionable)
+
+  // 6. Live OutlineNavigatorModel (EditorSession + VisibilityState + Rust outline commands)
+  let nav = OutlineNavigatorModel()
+  nav.sync(
+    noteID: "note-outline-1",
+    revision: 1,
+    body: "# Architecture\n## Model\nModel body\n## Rendering\n### TextKit\nTextKit body",
+    richBlocks: nil
+  )
+  precondition(nav.entries.count == 4)
+  precondition(nav.entries[0].title == "Architecture" && nav.entries[0].level == 1)
+  nav.cycleVisibility(headingID: nav.entries[0].id)
+  precondition(nav.entries[0].visibility == .folded && nav.entries[1].isHiddenByAncestor)
+  nav.cycleVisibility(headingID: nav.entries[0].id)
+  precondition(nav.entries[0].visibility == .children && !nav.entries[1].isHiddenByAncestor && nav.entries[3].isHiddenByAncestor)
+  nav.toggleNarrow(headingID: nav.entries[2].id)
+  precondition(nav.narrowedTitle == "Rendering")
+  nav.widen()
+  precondition(nav.narrowedTitle == nil)
+  let promoted = nav.applyOutlineCommand("Promote", headingID: nav.entries[2].id)
+  precondition(promoted != nil && promoted!.contains("# Rendering") && promoted!.contains("## TextKit"))
+
+  // 7. V3 Storage Feature Flag gating `SemanticVersion` (.v2 default, .v3 when enabled)
+  precondition(!HaruEditorV3Flags.storageV3Enabled)
+  HaruEditorV3Flags.setStorageV3EnabledForTesting(true)
+  precondition(HaruEditorV3Flags.storageV3Enabled)
+  var sampleNote = Note(title: "V3 Flag Test", body: "Hello")
+  sampleNote.setSemanticRuns([])
+  precondition(sampleNote.richVersion == .v3)
+  HaruEditorV3Flags.setStorageV3EnabledForTesting(false)
+  sampleNote.setSemanticRuns([])
+  precondition(sampleNote.richVersion == .v2)
+  HaruEditorV3Flags.setStorageV3EnabledForTesting(nil)
+
+  print("PASS Editor V3 UniFFI session, ProjectionIndex, VisibilityState, CompositionCoordinator, ExtensionRegistry, OutlineNavigator & V3 Storage Flag")
 }
 
 #if os(macOS)
@@ -203,6 +311,35 @@ import UIKit
     let noOpAfter = BlockDropResolver.resolveDropGap(at: 185, sourceBlock: sourceBlock, in: dropDoc, logicalLength: dropDoc.length) { yMap[$0.location] }
     precondition(noOpBefore == nil && noOpAfter == nil, "Adjacent no-op gaps around source block must return nil")
 
+    // Edge auto-scroll velocity math (flipped and non-flipped clip views)
+    precondition(BlockDropResolver.autoScrollDelta(pointerYInClip: 250, clipHeight: 500, isFlipped: true) == 0,
+      "Mid-viewport pointer must not auto-scroll")
+    precondition(BlockDropResolver.autoScrollDelta(pointerYInClip: 10, clipHeight: 500, isFlipped: true) < 0,
+      "Pointer near top edge of flipped clip must scroll up (negative)")
+    precondition(BlockDropResolver.autoScrollDelta(pointerYInClip: -30, clipHeight: 500, isFlipped: true)
+      < BlockDropResolver.autoScrollDelta(pointerYInClip: 20, clipHeight: 500, isFlipped: true),
+      "Pointer above viewport must scroll up faster than inner edge zone")
+    precondition(BlockDropResolver.autoScrollDelta(pointerYInClip: 490, clipHeight: 500, isFlipped: true) > 0,
+      "Pointer near bottom edge of flipped clip must scroll down (positive)")
+    precondition(BlockDropResolver.autoScrollDelta(pointerYInClip: 490, clipHeight: 500, isFlipped: false) < 0,
+      "Pointer near top edge of non-flipped clip must scroll up (negative)")
+    precondition(BlockDropResolver.autoScrollDelta(pointerYInClip: 10, clipHeight: 500, isFlipped: false) > 0,
+      "Pointer near bottom edge of non-flipped clip must scroll down (positive)")
+
+    // Blank lines with layout rects are distinct valid drop targets (Linear parity)
+    let fullYMap: [Int: CGRect] = [
+      0: CGRect(x: 0, y: 0, width: 400, height: 20),     // "Alpha\n"
+      6: CGRect(x: 0, y: 20, width: 400, height: 20),    // "\n" (blank 1)
+      7: CGRect(x: 0, y: 40, width: 400, height: 20),    // "\n" (blank 2)
+      8: CGRect(x: 0, y: 60, width: 400, height: 20),    // "Beta\n"
+      13: CGRect(x: 0, y: 80, width: 400, height: 100),  // "\u{fffc}\n" (source)
+      15: CGRect(x: 0, y: 180, width: 400, height: 20),  // "Gamma"
+    ]
+    let blankGap1 = BlockDropResolver.resolveDropGap(at: 25, sourceBlock: sourceBlock, in: dropDoc, logicalLength: dropDoc.length) { fullYMap[$0.location] }
+    let blankGap2 = BlockDropResolver.resolveDropGap(at: 45, sourceBlock: sourceBlock, in: dropDoc, logicalLength: dropDoc.length) { fullYMap[$0.location] }
+    precondition(blankGap1?.insertionOffset == 6 && blankGap2?.insertionOffset == 7,
+      "Blank paragraphs with layout rects must resolve to distinct drop targets: got \(String(describing: blankGap1)) / \(String(describing: blankGap2))")
+
     // 3. Callout Enter-Enter exit & Backspace re-entry (BlockCommands — Linear Clip 3 parity)
     let bodyAttrs = HaruDocumentTypography.defaultTypingAttributes(base: NSFont.systemFont(ofSize: 15))
     let calloutDoc = NSMutableAttributedString(string: "test\n\nNextBlock")
@@ -256,17 +393,22 @@ import UIKit
       preconditionFailure("Unified BlockSearchIndex.search failed")
     }
 
-    // 5. BlockSchema & BlockSelection & universal moveVisualBlock (moving a paragraph block)
-    precondition(BlockSchema.spec(for: .quote).exitsOnDoubleReturn)
-    precondition(BlockSchema.spec(for: .table).isAtomic && BlockSchema.spec(for: .table).isContainer)
+    // 5. BlockSchema (V3 Section 9.1 roles & capabilities) & BlockSelection
+    precondition(BlockSchema.spec(for: .paragraph).editingRole == .textFlow)
+    precondition(!BlockSchema.spec(for: .paragraph).capabilities.repositionable)
+    precondition(!BlockSchema.spec(for: .heading).capabilities.repositionable)
+    precondition(BlockSchema.spec(for: .heading).capabilities.collapsible)
+    precondition(BlockSchema.spec(for: .quote).editingRole == .editableContainer && BlockSchema.spec(for: .quote).exitsOnDoubleReturn)
+    precondition(BlockSchema.spec(for: .table).editingRole == .interactiveObject && BlockSchema.spec(for: .table).isContainer)
+    precondition(BlockSchema.spec(for: .media).capabilities.repositionable)
     let nodeSel = BlockSelection.resolve(selection: NSRange(location: 17, length: 1), in: searchStorage)
     precondition(nodeSel == .node(range: NSRange(location: 17, length: 1), kind: .media))
     editor.loadRich("First\nSecond\nThird", runs: [], embeds: [])
-    editor.moveVisualBlock(NSRange(location: 0, length: 6), to: 18) // Move "First\n" to end
+    editor.moveEmbeddedRange(NSRange(location: 0, length: 6), to: 18)
     precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "Second\nThird\nFirst",
       "Expected 'Second\\nThird\\nFirst', got '\(HaruBlockSentinel.logicalString(of: editor.textStorage!))'")
 
-    print("PASS block model: 0pt trailing shift, Hangul IME, single-gap drag/drop, callout exit/re-entry, unified block search, schema & universal move")
+    print("PASS block model: 0pt trailing shift, Hangul IME, single-gap drag/drop, callout exit/re-entry, unified block search, V3 schema roles")
   }
 }
 #else

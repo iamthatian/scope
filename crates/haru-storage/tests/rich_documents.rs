@@ -212,7 +212,7 @@ flowchart LR
 }
 
 #[test]
-fn valid_v1_is_rejected_without_rewriting_rows() -> Result<()> {
+fn valid_v1_is_migrated_on_upgrade_without_manual_recovery() -> Result<()> {
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("notes.sqlite");
     let open = || Store::open(path.to_str().unwrap(), Domain::Notes);
@@ -220,22 +220,14 @@ fn valid_v1_is_rejected_without_rewriting_rows() -> Result<()> {
     let raw = rusqlite::Connection::open(&path)?;
     raw.pragma_update(None, "user_version", 12)?;
     for (id, length) in [("one", 2), ("two", 2)] {
-        let row = json!({"id":id,"revision":1,"body":"🌱","richVersion":1,
+        let row = json!({"id":id,"revision":1,"modified":1,"title":id,"folder":"","pinned":false,
+            "trashed":false,"links":[],"body":"🌱","richVersion":1,
             "richRuns":[{"kind":"bold","start":0,"length":length,"value":"1"}]});
         raw.execute("INSERT INTO notes VALUES(?,1,?)", [id, &row.to_string()])?;
     }
-    assert!(open().is_err());
-    assert_eq!(
-        raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        12
-    );
-    assert_eq!(
-        raw.query_row(
-            "SELECT count(*) FROM notes WHERE json_extract(data,'$.richVersion')=1",
-            [],
-            |r| r.get::<_, i64>(0)
-        )?,
-        2
-    );
+    let store = open()?;
+    assert_eq!(store.get("one")?["richVersion"], 2);
+    assert_eq!(store.get("two")?["richVersion"], 2);
+    assert_eq!(haru_model::rich::export(&store.get("one")?)["body"], "**🌱**");
     Ok(())
 }

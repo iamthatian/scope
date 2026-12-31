@@ -523,7 +523,7 @@ fn v5_upgrade_keeps_outbound_history() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        14
+        15
     );
     drop(conn);
 }

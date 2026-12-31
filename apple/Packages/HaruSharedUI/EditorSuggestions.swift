@@ -8,7 +8,15 @@ private extension InputOption {
     return WritingAction.block(alias: id, insertion: insert)
   }
 
-  var symbol: String {
+  var candidateKey: String {
+    "\(kind):\(id)"
+  }
+
+  var symbol: String? {
+    if kind == "emoji" { return nil }
+    if let descriptor = EditorCommandRegistry.byID[id], kind == "command" {
+      return descriptor.symbol
+    }
     if let style { return style.symbol }
     switch kind == "command" ? id : kind {
     case "collapse": return "chevron.up.chevron.down"
@@ -33,6 +41,12 @@ private extension InputOption {
     case "file": return "paperclip"
     case "audio": return "waveform"
     case "template": return "doc.on.doc"
+    case "reference":
+      switch domain {
+      case .tasks: return "checkmark.circle"
+      case .notes: return "doc.text"
+      case .journal: return "book.closed"
+      }
     default: return "link"
     }
   }
@@ -48,14 +62,28 @@ private extension InputOption {
 
 @MainActor final class EditorSuggestions {
   private struct Session {
+    let revision: UInt64
     let body: String
     let caret: NSRange
     let range: NSRange
     let items: [InputOption]
-    var index = 0
+    var selection: HaruSelectionState<String>
+    var isStale = false
+
+    var options: [HaruSelectionOption<String>] {
+      items.map { HaruSelectionOption(id: $0.candidateKey, title: $0.name) }
+    }
+
+    var selectedIndex: Int {
+      guard let highlighted = selection.highlightedID,
+        let index = items.firstIndex(where: { $0.candidateKey == highlighted })
+      else { return 0 }
+      return index
+    }
   }
 
   private var session: Session?
+  private var queryRevision: UInt64 = 0
 
   // The catalog uses "tag" as the storage kind for both labels and tags.
   // Only expose the vocabulary and actions supported by this editor.
@@ -88,6 +116,10 @@ private extension InputOption {
     if replacement == "/" || replacement == "#" || replacement == "@" || replacement == "~" || replacement == "[[" {
       dismiss()
       token = Token(marker: replacement, start: range.location, end: end)
+    } else if replacement == ":",
+      range.location == 0 || isBoundaryBefore(range.location) {
+      dismiss()
+      token = Token(marker: ":", start: range.location, end: end)
     } else if replacement == "[", range.location > 0,
       let text = textAtCaret?()?.0 ?? selection().map({ $0.0 as NSString }),
       range.location <= text.length, text.character(at: range.location - 1) == 91 {
@@ -95,7 +127,15 @@ private extension InputOption {
       token = Token(marker: "[[", start: range.location - 1, end: end)
     } else if let active = token, NSMaxRange(range) == active.end,
       range.location >= active.start + active.marker.utf16.count,
-      !replacement.contains(where: \.isWhitespace) {
+      !replacement.contains(where: \.isNewline) {
+      let queryLengthBefore = active.end - (active.start + active.marker.utf16.count)
+      // A space immediately after a bare marker ("/ ", "# ", "~ ", "@ ") or inside an emoji shortcode dismisses.
+      if replacement.contains(where: \.isWhitespace) {
+        if active.marker == ":" || queryLengthBefore == 0 {
+          dismiss()
+          return
+        }
+      }
       token?.end = end
     } else {
       if token != nil { dismiss() }
@@ -103,9 +143,17 @@ private extension InputOption {
     }
     awaitingEdit = true
   }
+
+  private func isBoundaryBefore(_ location: Int) -> Bool {
+    guard location > 0,
+      let text = textAtCaret?()?.0 ?? selection().map({ $0.0 as NSString }),
+      location <= text.length
+    else { return true }
+    let ch = text.character(at: location - 1)
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 40
+  }
+
   private var create: ((String) -> Void)?
-  private weak var layoutManager: NSTextLayoutManager?
-  private var tinted: NSRange?
 
   func createTask() {
     guard let (body, range) = selection(), range.length > 0,
@@ -117,33 +165,12 @@ private extension InputOption {
     if !title.isEmpty { create?(title) }
   }
 
-  // Rendering attributes never enter the document, typing style or undo history.
-  private func tint(_ next: NSRange?, in layout: NSTextLayoutManager?) {
-    guard next != tinted || layoutManager !== layout else { return }
-    func paint(_ range: NSRange, _ manager: NSTextLayoutManager?, add: Bool) {
-      guard let manager, let content = manager.textContentManager,
-        let start = content.location(content.documentRange.location, offsetBy: range.location),
-        let end = content.location(start, offsetBy: min(range.length, content.offset(from: start, to: content.documentRange.endLocation))),
-        let text = NSTextRange(location: start, end: end) else { return }
-      if add {
-        manager.addRenderingAttribute(.foregroundColor, value: PlatformColor.systemBlue, for: text)
-        manager.addRenderingAttribute(.backgroundColor, value: PlatformColor.systemBlue.withAlphaComponent(0.10), for: text)
-      } else {
-        manager.removeRenderingAttribute(.foregroundColor, for: text)
-        manager.removeRenderingAttribute(.backgroundColor, for: text)
-      }
-    }
-    if let tinted { paint(tinted, layoutManager, add: false) }
-    layoutManager = layout
-    tinted = next
-    if let next { paint(next, layout, add: true) }
-  }
   private var record: UUID?
   private var domain = Kind.notes
   private var candidates: (Bool) -> [InputOption] = { _ in [] }
   private var templates: () -> [CollectionRecord] = { [] }
   private var current: (String) -> Bool = { _ in false }
-  private var classify: (InputOption, NSRange) -> Void = { _, _ in }
+  private var classify: (InputOption, NSRange) -> Bool = { _, _ in false }
   var selection: () -> (String, NSRange)? = { nil }
   var textAtCaret: (() -> (NSString, NSRange)?)?
   weak var storage: NSTextStorage?
@@ -157,11 +184,10 @@ private extension InputOption {
   var extraCommands: [(id: String, title: String, perform: () -> Void)] = []
   var position: (() -> Void)?
   private var pending: Task<Void, Never>?
+  private let presenter = SuggestionPresenter()
   #if os(macOS)
     var hasVisibleSuggestions: Bool { session != nil }
-    private var panel: SuggestionPanel?
   #endif
-  private var host: SuggestionSurface?
 
   func configure<R: Entity>(_ library: Library<R>, id: UUID?) {
     if record != id || domain != library.kind { dismiss() }
@@ -192,14 +218,26 @@ private extension InputOption {
       return row.body.utf8.elementsEqual(body.utf8)
     }
     classify = { [weak library] item, _ in
-      guard let library, var row = library.item(id), !row.trashed else { return }
+      guard let library, var row = library.item(id), !row.trashed else { return false }
       if item.kind == "tag" {
-        row.tagIDs = Array(Set((row.tagIDs ?? []) + [item.id])).sorted()
+        guard library.catalog.records.contains(where: { $0.id == item.id && $0.removed != true }) else {
+          return false
+        }
+        let existing = Set(row.tagIDs ?? [])
+        if !existing.contains(item.id) {
+          row.tagIDs = Array(existing.union([item.id])).sorted()
+          library.save(row)
+        }
+        return true
       } else {
+        guard library.catalog.records.contains(where: { $0.id == item.id && $0.removed != true }) else {
+          return false
+        }
         row.collectionID = item.id
         row.clearLegacyGroup()
+        library.save(row)
+        return true
       }
-      library.save(row)
     }
   }
 
@@ -208,18 +246,9 @@ private extension InputOption {
     awaitingEdit = false
     pending?.cancel()
     pending = nil
+    queryRevision &+= 1
     session = nil
-    tint(nil, in: nil)
-    #if os(macOS)
-      if let panel {
-        panel.parent?.removeChildWindow(panel)
-        panel.orderOut(nil)
-      }
-      panel = nil
-    #else
-      host?.removeFromSuperview()
-    #endif
-    host = nil
+    presenter.dismiss()
   }
 
   func validate() {
@@ -229,7 +258,7 @@ private extension InputOption {
   }
 
   private func valid(_ session: Session) -> Bool {
-    guard let (body, caret) = selection(), caret == session.caret else { return false }
+    guard !session.isStale, let (body, caret) = selection(), caret == session.caret else { return false }
     return body.utf8.elementsEqual(session.body.utf8)
   }
 
@@ -239,6 +268,9 @@ private extension InputOption {
     awaitingEdit = false
     pending?.cancel()
     pending = nil
+    queryRevision &+= 1
+    let currentRevision = queryRevision
+
     // Check the native backing string before bridging a full document to
     // Swift or reading the library. Only a live trigger needs a snapshot.
     let context: (NSString, NSRange)?
@@ -249,7 +281,12 @@ private extension InputOption {
     let length = token.end - token.start
     guard caret.location == token.end, length <= 256 else { dismiss(); return }
     let fragment = text.substring(with: NSRange(location: token.start, length: length))
-    guard fragment.hasPrefix(token.marker), !fragment.contains(where: \.isWhitespace) else { dismiss(); return }
+    guard fragment.hasPrefix(token.marker), !fragment.contains(where: \.isNewline) else { dismiss(); return }
+
+    // Reject a lone space immediately after the marker (e.g. "/ ").
+    let rawQuery = String(fragment.dropFirst(token.marker.count))
+    if rawQuery.first?.isWhitespace == true { dismiss(); return }
+
     if let storage, caret.location <= storage.length {
       let index = caret.location - 1
       if storage.attribute(RichRun.key("fence"), at: index, effectiveRange: nil) != nil ||
@@ -259,68 +296,105 @@ private extension InputOption {
         return
       }
     }
+
     let domain = domain
-    if token.marker == "/" {
+    if token.marker == ":" {
+      guard rawQuery.count >= 2, !rawQuery.contains(where: \.isWhitespace),
+        let (body, _) = selection() else {
+        session = nil
+        presenter.dismiss()
+        return
+      }
+      let emojis = EmojiCompletionCatalog.search(rawQuery)
+      if emojis.isEmpty {
+        dismiss()
+      } else {
+        let items = emojis.map {
+          InputOption(kind: "emoji", id: $0.shortcode, name: $0.shortcode, domain: domain, insert: $0.glyph)
+        }
+        show(matches: items, start: token.start, length: length, body: body, caret: caret, revision: currentRevision)
+      }
+    } else if token.marker == "/" {
       let prefixStart = max(0, token.start - 256)
       let prefix = text.substring(with: NSRange(location: prefixStart, length: token.start - prefixStart))
       let word = prefix.reversed().prefix { !$0.isWhitespace }
       guard !String(word.reversed()).contains(":/"), word.first != ":",
         let (body, _) = selection() else { dismiss(); return }
-      let query = fragment.dropFirst().lowercased()
+      let query = rawQuery.trimmingCharacters(in: .whitespaces).lowercased()
       // Ask the catalog about the token alone. The surrounding paragraph can
       // contain rich headings, links, emoji or an unrelated earlier slash.
-      let basePlan = InputPlan.read("/" + query, domain, "body", [])
+      let basePlan = query.contains(where: \.isWhitespace) ? nil : InputPlan.read("/" + query, domain, "body", [])
       let start = token.start
       let merged = augmentSlashCommands(basePlan?.matches ?? [], query: query, domain: domain)
       if merged.isEmpty {
         dismiss()
       } else {
-        show(matches: merged, start: start, length: length, body: body, caret: caret)
+        show(matches: merged, start: start, length: length, body: body, caret: caret, revision: currentRevision)
       }
     } else {
       if token.marker == "#" && record == nil { dismiss(); return }
-      if session != nil {
-        session = nil
-        #if os(macOS)
-        panel?.orderOut(nil)
-        #else
-        host?.isHidden = true
-        #endif
-      }
-      tint(NSRange(location: token.start, length: length), in: layoutManager)
+      // Keep any currently visible surface in place to avoid flicker while async results arrive,
+      // but mark the existing session stale so Enter/Tab cannot commit outdated candidates.
+      session?.isStale = true
+      let activeMarker = token.marker
+      let tokenStart = token.start
       pending = Task { [weak self] in
         try? await Task.sleep(for: .milliseconds(20))
-        guard !Task.isCancelled, let (body, currentCaret) = self?.selection(), currentCaret == caret,
-          let options = self?.candidates(token.marker == "@" || token.marker == "[[") else { return }
+        guard !Task.isCancelled, let self, self.queryRevision == currentRevision,
+          let (body, currentCaret) = self.selection(), currentCaret == caret else { return }
+        let options = self.candidates(activeMarker == "@" || activeMarker == "[[")
+        let queryBody: String
+        let queryCaret: Int
+        if rawQuery.contains(where: \.isWhitespace) && (activeMarker == "~" || activeMarker == "#" || activeMarker == "@") {
+          // Wrap multiword query in quotes for haru-input's tokenizer.
+          let quoted = activeMarker + "\"" + rawQuery + "\""
+          queryBody = quoted
+          queryCaret = quoted.utf16.count
+        } else {
+          queryBody = body
+          queryCaret = caret.location
+        }
         let work = Task.detached(priority: .userInitiated) {
-          InputPlan.read(body, domain, "body", options, caret: caret.location)
+          InputPlan.read(queryBody, domain, "body", options, caret: queryCaret)
         }
         let plan = await work.value
-        guard !Task.isCancelled else { return }
-        if let plan, plan.start == token.start, plan.length == length, !plan.matches.isEmpty {
-          self?.show(plan, body, caret)
-        } else {
-          self?.dismiss()
+        guard !Task.isCancelled, self.queryRevision == currentRevision else { return }
+        if let plan, !plan.matches.isEmpty {
+          let expectedStart = queryBody == body ? tokenStart : 0
+          let expectedLength = queryBody == body ? length : queryBody.utf16.count
+          if plan.start == expectedStart && plan.length == expectedLength {
+            self.show(matches: plan.matches, start: tokenStart, length: length, body: body, caret: caret, revision: currentRevision)
+            return
+          }
         }
+        self.dismiss()
       }
     }
   }
 
-  private func show(_ plan: InputPlan?, _ body: String, _ caret: NSRange) {
-    guard let plan, !plan.matches.isEmpty, let start = plan.start, let length = plan.length else { return }
-    show(matches: plan.matches, start: start, length: length, body: body, caret: caret)
-  }
-
-  private func show(matches: [InputOption], start: Int, length: Int, body: String, caret: NSRange) {
+  private func show(
+    matches: [InputOption], start: Int, length: Int, body: String, caret: NSRange, revision: UInt64
+  ) {
+    guard revision == queryRevision else { return }
     let matches = record == nil ? matches.filter { item in
       item.kind != "tag" && item.kind != "destination"
         && !(item.kind == "command" && ["file", "audio", "task", "note", "journal", "label"].contains(item.id))
     } : matches
     guard !matches.isEmpty else { dismiss(); return }
-    let next = Session(body: body, caret: caret, range: NSRange(location: start, length: length), items: matches)
+    var nextSelection = HaruSelectionState<String>(highlightedID: session?.selection.highlightedID)
+    let nextOptions = matches.map { HaruSelectionOption(id: $0.candidateKey, title: $0.name) }
+    nextSelection.reconcileHighlight(in: nextOptions)
+    let next = Session(
+      revision: revision,
+      body: body,
+      caret: caret,
+      range: NSRange(location: start, length: length),
+      items: matches,
+      selection: nextSelection,
+      isStale: false
+    )
     guard valid(next) else { dismiss(); return }
     session = next
-    host?.isHidden = false
     position?()
   }
 
@@ -329,15 +403,25 @@ private extension InputOption {
       dismiss()
       return true
     }
-    guard let active = session else { return false }
-    guard valid(active) else { dismiss(); return false }
+    guard var active = session else { return false }
+    guard valid(active) else {
+      if active.isStale { return false }
+      dismiss()
+      return false
+    }
     switch key {
-    case .cancel: dismiss()
-    case .accept: commit(active.index)
+    case .cancel:
+      dismiss()
+    case .accept:
+      commit(active.selectedIndex)
     case .up, .down:
-      let count = active.items.count
-      session?.index = (active.index + (key == .up ? count - 1 : 1)) % count
-      position?()
+      active.selection.moveHighlight(by: key == .up ? -1 : 1, in: active.options)
+      session = active
+      if presenter.isVisible {
+        presenter.updateInPlace(buildMenu(for: active))
+      } else {
+        position?()
+      }
     }
     return true
   }
@@ -347,6 +431,14 @@ private extension InputOption {
       active.items.indices.contains(index) else { dismiss(); return }
     let item = active.items[index]
     dismiss()
+    if item.kind == "emoji", let glyph = item.insert {
+      if let insertRich {
+        insertRich(active.range, nil, glyph)
+      } else if let edit = item.edit(active.body, range: active.range) {
+        apply(edit)
+      }
+      return
+    }
     if item.kind == "command" {
       if let action = extraCommands.first(where: { $0.id == item.id }) {
         removeRange?(active.range)
@@ -383,10 +475,11 @@ private extension InputOption {
       }
     }
     if item.kind == "tag" || item.kind == "destination" {
-      // Remove trigger text through the editor's semantic transaction so richRuns
-      // and embed offsets remain exact, then apply the metadata classification.
-      removeRange?(active.range)
-      classify(item, active.range)
+      // Validate and apply classification before consuming the trigger token so a deleted
+      // or invalid candidate never silently erases the user's text.
+      if classify(item, active.range) {
+        removeRange?(active.range)
+      }
     } else if let insertRich, let insert = item.insert {
       insertRich(active.range, item.style, insert)
     } else if let edit = item.edit(active.body, range: active.range) {
@@ -398,64 +491,81 @@ private extension InputOption {
     }
   }
 
+  private func buildMenu(for active: Session) -> SuggestionMenu {
+    let rows = active.items.map { item -> SuggestionMenu.Row in
+      let template = item.id.hasPrefix("template:")
+      if item.kind == "emoji" {
+        return SuggestionMenu.Row(
+          id: item.candidateKey,
+          name: item.name,
+          glyph: item.insert,
+          command: nil,
+          isShortcut: false
+        )
+      }
+      let symbol: String? = item.kind == "tag" || (item.kind == "command" && ["tag", "label"].contains(item.id))
+        ? Self.classification(for: domain).symbol
+        : (template ? "doc.on.doc" : item.symbol)
+      let displayName = item.id == "task" && item.kind == "command" ? "Task" : item.name
+      let trailing: String?
+      let isShortcut: Bool
+      if item.kind == "command" && !template {
+        trailing = EditorCommandRegistry.shortcut(for: item.id)
+        isShortcut = true
+      } else if item.kind == "reference" {
+        trailing = item.domain.singular.capitalized
+        isShortcut = false
+      } else {
+        trailing = nil
+        isShortcut = false
+      }
+      return SuggestionMenu.Row(
+        id: item.candidateKey,
+        name: displayName,
+        symbol: symbol,
+        command: trailing,
+        isShortcut: isShortcut
+      )
+    }
+    return SuggestionMenu(
+      items: rows,
+      selected: active.selectedIndex,
+      onHover: { [weak self] row in
+        guard let self, var current = self.session,
+          current.revision == active.revision,
+          current.items.indices.contains(row) else { return }
+        let hoveredID = current.items[row].candidateKey
+        guard current.selection.highlightedID != hoveredID else { return }
+        current.selection.source = .pointer
+        current.selection.highlightedID = hoveredID
+        self.session = current
+        self.presenter.updateInPlace(self.buildMenu(for: current))
+      },
+      choose: { [weak self] index in
+        guard let self, self.session?.caret == active.caret, self.session?.body == active.body else { return }
+        self.commit(index)
+      }
+    )
+  }
+
   #if os(macOS)
     func present(_ view: NSTextView, caretRect: @autoclosure () -> NSRect?) {
-      guard session != nil, let window = view.window, let parent = window.contentView else { return }
-      tint(session?.range, in: view.textLayoutManager)
+      guard let active = session, !active.isStale else { return }
       // Read the editor's insertion segment directly. Asking the input method
       // for a screen rect during textDidChange can trigger another layout.
       guard let rect = caretRect() else { dismiss(); return }
-      let caret = parent.convert(rect, from: view)
-      guard parent.convert(view.visibleRect, from: view).intersects(caret.insetBy(dx: -1, dy: 0))
-      else { dismiss(); return }
-      layout(caret, in: parent.bounds, flipped: parent.isFlipped) { menu, frame in
-        let windowRect = parent.convert(frame, to: nil)
-        let screenRect = window.convertToScreen(windowRect)
-        if let panel, let host {
-          if panel.frame != screenRect { panel.setFrame(screenRect, display: false) }
-          host.update(menu)
-          if panel.parent !== window {
-            panel.parent?.removeChildWindow(panel)
-            window.addChildWindow(panel, ordered: .above)
-          }
-          if !panel.isVisible { panel.orderFront(nil) }
-        } else {
-          let overlay = SuggestionSurface(frame: CGRect(origin: .zero, size: frame.size))
-          overlay.update(menu)
-          let floating = SuggestionPanel(
-            contentRect: screenRect,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false)
-          floating.isOpaque = false
-          floating.backgroundColor = .clear
-          floating.hasShadow = true
-          floating.level = .popUpMenu
-          floating.isReleasedWhenClosed = false
-          floating.hidesOnDeactivate = true
-          floating.contentView = overlay
-          window.addChildWindow(floating, ordered: .above)
-          floating.orderFront(nil)
-          host = overlay
-          panel = floating
-        }
+      let menu = buildMenu(for: active)
+      if !presenter.present(menu, anchorRect: rect, in: view) {
+        dismiss()
       }
     }
   #else
     func present(_ view: UITextView) {
-      guard session != nil, let window = view.window, let range = view.selectedTextRange else { return }
-      tint(session?.range, in: view.textLayoutManager)
+      guard let active = session, !active.isStale, let range = view.selectedTextRange else { return }
       let caret = view.caretRect(for: range.start)
-      guard view.bounds.intersects(caret) else { dismiss(); return }
-      var bounds = window.safeAreaLayoutGuide.layoutFrame
-      let top = window.keyboardLayoutGuide.layoutFrame.minY
-      if top > bounds.minY { bounds.size.height = min(bounds.height, top - bounds.minY) }
-      layout(view.convert(caret, to: window), in: bounds, flipped: true) { menu, frame in
-        let overlay = host ?? SuggestionSurface(frame: frame)
-        if overlay.superview !== window { window.addSubview(overlay) }
-        overlay.frame = frame
-        overlay.update(menu)
-        host = overlay
+      let menu = buildMenu(for: active)
+      if !presenter.present(menu, anchorRect: caret, in: view) {
+        dismiss()
       }
     }
   #endif
@@ -465,17 +575,21 @@ private extension InputOption {
     var extra: [InputOption] = [
       InputOption(kind: "command", id: "table", name: "Table", domain: domain, insert: "| Heading | Heading |\n| --- | --- |\n|   |   |"),
       InputOption(kind: "command", id: "fence", name: "Code block", domain: domain, insert: "```\n\n```"),
-      InputOption(kind: "command", id: "latex", name: "LaTeX equation", domain: domain, insert: "$$"),
+      InputOption(kind: "command", id: "latex", name: "Equation", domain: domain, insert: "$$"),
       InputOption(kind: "command", id: "mermaid", name: "Mermaid diagram", domain: domain, insert: "```mermaid"),
       InputOption(kind: "command", id: "callout", name: "Callout", domain: domain, insert: "> [!NOTE] "),
+      InputOption(kind: "command", id: "collapse", name: "Collapsible section", domain: domain, insert: ""),
       InputOption(kind: "command", id: "footnote", name: "Footnote", domain: domain, insert: "[^1]"),
       InputOption(kind: "command", id: "media", name: "Insert media", domain: domain, insert: ""),
       InputOption(kind: "command", id: "file", name: "Attach file", domain: domain, insert: ""),
       InputOption(kind: "command", id: "audio", name: "Record audio", domain: domain, insert: ""),
+      InputOption(kind: "command", id: "bold", name: "Bold", domain: domain, insert: "****"),
+      InputOption(kind: "command", id: "italic", name: "Italic", domain: domain, insert: "**"),
+      InputOption(kind: "command", id: "underline", name: "Underline", domain: domain, insert: "++++"),
+      InputOption(kind: "command", id: "strike", name: "Strikethrough", domain: domain, insert: "~~~~"),
+      InputOption(kind: "command", id: "highlight", name: "Highlight", domain: domain, insert: "===="),
+      InputOption(kind: "command", id: "code", name: "Inline code", domain: domain, insert: "``"),
     ]
-    #if os(macOS)
-    extra.append(InputOption(kind: "command", id: "collapse", name: "Collapsible section", domain: domain, insert: ""))
-    #endif
     for command in extraCommands {
       extra.append(InputOption(kind: "command", id: command.id, name: command.title, domain: domain, insert: ""))
     }
@@ -493,9 +607,14 @@ private extension InputOption {
       if option.id == "audio", recordAudioRequest == nil { return false }
       if option.id == "file" || option.id == "media" {
         guard attachFileRequest != nil else { return false }
-        if option.id == "media", ["image", "photo", "screenshot", "svg"].contains(query) { return true }
       }
-      if query.isEmpty { return true }
+      if query.isEmpty {
+        // Keep the empty `/` menu focused on structural blocks; inline formatting is discoverable by typing.
+        return !["bold", "italic", "underline", "strike", "highlight", "code"].contains(option.id)
+      }
+      if let descriptor = EditorCommandRegistry.byID[option.id] {
+        return descriptor.matchRank(for: query) > 0
+      }
       return option.name.lowercased().contains(query) || option.id.lowercased().contains(query)
     }
     let classification = Self.classification(for: domain)
@@ -517,53 +636,18 @@ private extension InputOption {
         options.append(InputOption(kind: "command", id: "task", name: "Task", domain: domain, insert: ""))
       }
     }
-    let order = ["body","h1","h2","h3","ul","ol","todo","media","draw","file","audio","blockquote","callout","collapse","fence","table","hr","date","mermaid","latex","task","note","journal","labels","subtask"]
     return options.sorted { left, right in
-      if !query.isEmpty { return left.id == query && right.id != query }
-      return (order.firstIndex(of: left.id) ?? order.count) < (order.firstIndex(of: right.id) ?? order.count)
+      if !query.isEmpty {
+        let leftRank = EditorCommandRegistry.byID[left.id]?.matchRank(for: query)
+          ?? (left.id.lowercased() == query ? 6 : (left.name.lowercased().hasPrefix(query) ? 4 : 2))
+        let rightRank = EditorCommandRegistry.byID[right.id]?.matchRank(for: query)
+          ?? (right.id.lowercased() == query ? 6 : (right.name.lowercased().hasPrefix(query) ? 4 : 2))
+        if leftRank != rightRank { return leftRank > rightRank }
+      }
+      return EditorCommandRegistry.orderIndex(for: left.id) < EditorCommandRegistry.orderIndex(for: right.id)
     }
-  }
-
-  private func layout(_ caret: CGRect, in bounds: CGRect, flipped: Bool,
-                      display: (SuggestionMenu, CGRect) -> Void) {
-    guard let active = session else { return }
-    let area = bounds.insetBy(dx: 8, dy: 8)
-    let low = caret.minY - area.minY - 5
-    let high = area.maxY - caret.maxY - 5
-    let footerHeight = SuggestionMenu.footerHeight
-    let desired = CGFloat(min(13, active.items.count)) * SuggestionMenu.rowHeight + 8 + footerHeight
-    let height = min(desired, max(low, high))
-    guard area.width > 0, height >= SuggestionMenu.rowHeight, area.intersects(caret.insetBy(dx: -1, dy: -1))
-    else { dismiss(); return }
-    let width = min(area.width, 244)
-    let x = max(area.minX, min(caret.minX, area.maxX - width))
-    // Filtering changes the number of rows. Keep the menu on the side
-    // with more space so narrowing a query does not flip it across the caret.
-    let useHigh = high == low ? flipped : high > low
-    let y = useHigh ? caret.maxY + 5 : caret.minY - height - 5
-    let shortcuts = ["h1":"#", "h2":"##", "h3":"###", "ul":"-", "ol":"1.", "todo":"[]", "blockquote":">", "callout":"!!", "collapse":">>>", "fence":"```", "table":"|--", "hr":"---", "latex":"$$", "equation":"$$"]
-    let rows = active.items.enumerated().map { index, item in
-      let template = item.id.hasPrefix("template:")
-      let symbol = item.kind == "tag" || (item.kind == "command" && ["tag", "label"].contains(item.id))
-        ? Self.classification(for: domain).symbol : item.symbol
-      return SuggestionMenu.Row(name: item.id == "task" && item.kind == "command" ? "Task" : item.name, symbol: template ? "doc.on.doc" : symbol,
-        command: item.kind == "command" && !template ? shortcuts[item.id] : nil,
-        beginsGroup: index > 0 && item.kind == "command" && ["media", "blockquote", "task"].contains(item.id))
-    }
-    let menu = SuggestionMenu(items: rows, selected: active.index) { [weak self] index in
-      guard let self, self.session?.caret == active.caret, self.session?.body == active.body else { return }
-      self.commit(index)
-    }
-    display(menu, CGRect(x: x, y: y, width: width, height: height))
   }
 }
-
-#if os(macOS)
-  private final class SuggestionPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-  }
-#endif
 
 // Keep editable source in the same payload format as pasted Markdown. A
 // preview is disposable and never replaces the source in the saved document.

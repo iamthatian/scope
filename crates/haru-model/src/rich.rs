@@ -42,6 +42,7 @@ pub struct Run {
     pub value: String,
 }
 
+pub mod compat;
 mod document;
 pub(crate) use document::table_cells;
 pub use document::{export_fragment, replica_runs, runs, set_runs, validate_fragment};

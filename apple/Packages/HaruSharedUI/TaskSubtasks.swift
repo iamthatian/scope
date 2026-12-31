@@ -463,11 +463,13 @@
               }
 
               InlineQuickSubtaskField(
+                w: w,
+                parent: activeQuickAddParent,
                 text: $quickAddText,
                 focusNonce: quickAddFocusNonce,
                 placeholder: String(localized: "Subtask title"),
-                onSubmitAndContinue: { commitQuickAdd(keepOpen: true) },
-                onSubmitAndExit: { commitQuickAdd(keepOpen: false) },
+                onSubmitAndContinue: { ctx in commitQuickAdd(keepOpen: true, overrides: ctx) },
+                onSubmitAndExit: { ctx in commitQuickAdd(keepOpen: false, overrides: ctx) },
                 onCancel: { cancelQuickAdd() },
                 onExpand: { expandQuickAddToFullComposer() },
                 onPasteLines: { lines in
@@ -565,13 +567,22 @@
       quickAddFocusNonce += 1
     }
 
-    private func commitQuickAdd(keepOpen: Bool) {
+    private func commitQuickAdd(keepOpen: Bool, overrides: TaskCreationContext? = nil) {
       let trimmed = quickAddText.trimmingCharacters(in: .whitespacesAndNewlines)
       if trimmed.isEmpty {
         if !keepOpen { cancelQuickAdd() }
         return
       }
-      if w.createQuickSubtasks(titles: [trimmed], parent: activeQuickAddParent) {
+      let created: Bool
+      if var ctx = overrides {
+        ctx.origin = .subtask
+        ctx.parentId = activeQuickAddParent.id.uuidString
+        ctx.projectId = ctx.projectId ?? activeQuickAddParent.collectionID
+        created = w.createInlineTask(trimmed, context: ctx)
+      } else {
+        created = w.createQuickSubtasks(titles: [trimmed], parent: activeQuickAddParent)
+      }
+      if created {
         quickAddText = ""
         pendingMultilineTitles = []
         if keepOpen {
@@ -884,15 +895,28 @@
   // MARK: - Lightweight Inline Subtask Creator (macOS + iOS)
 
   private struct InlineQuickSubtaskField: View {
+    @ObservedObject var w: TaskList
+    let parent: Todo
     @Binding var text: String
     let focusNonce: Int
     let placeholder: String
-    let onSubmitAndContinue: () -> Void
-    let onSubmitAndExit: () -> Void
+    let onSubmitAndContinue: (TaskCreationContext?) -> Void
+    let onSubmitAndExit: (TaskCreationContext?) -> Void
     let onCancel: () -> Void
     let onExpand: () -> Void
     let onPasteLines: ([String]) -> Void
+    @StateObject private var completion = TaskCompletionController()
+    @SwiftUI.State private var pendingContext = TaskCreationContext()
+    @SwiftUI.State private var hasPendingContext = false
 
+    private func consumeContext() -> TaskCreationContext? {
+      defer {
+        pendingContext = TaskCreationContext()
+        hasPendingContext = false
+        completion.dismiss()
+      }
+      return hasPendingContext ? pendingContext : nil
+    }
 
     var body: some View {
       HStack(spacing: 6) {
@@ -909,15 +933,19 @@
             text: $text,
             focusNonce: focusNonce,
             placeholder: placeholder,
-            onReturn: onSubmitAndContinue,
-            onCmdReturn: onSubmitAndExit,
-            onEscape: onCancel,
+            completion: completion,
+            onReturn: { onSubmitAndContinue(consumeContext()) },
+            onCmdReturn: { onSubmitAndExit(consumeContext()) },
+            onEscape: {
+              completion.dismiss()
+              onCancel()
+            },
             onPasteLines: onPasteLines
           )
           .frame(height: 22)
         #else
           PopoverField(text: $text, placeholder: placeholder, inline: true, escape: onCancel,
-            submit: onSubmitAndContinue)
+            submit: { onSubmitAndContinue(consumeContext()) })
             .id(focusNonce)
             .onChange(of: text) { _, newValue in
               let lines = newValue
@@ -945,6 +973,14 @@
         RoundedRectangle(cornerRadius: 6, style: .continuous)
           .fill(HaruColors.surfaceSelected.opacity(0.35))
       )
+      .onAppear {
+        completion.configure(library: w, excludingTaskID: parent.id, enableDuplicates: false) { action in
+          let applied = TaskCompletionController.applyAction(action, to: &pendingContext, in: w)
+          if applied { hasPendingContext = true }
+          return applied
+        }
+      }
+      .onDisappear { completion.dismiss() }
     }
   }
 
@@ -953,6 +989,7 @@
       @Binding var text: String
       let focusNonce: Int
       let placeholder: String
+      let completion: TaskCompletionController
       let onReturn: () -> Void
       let onCmdReturn: () -> Void
       let onEscape: () -> Void
@@ -1018,15 +1055,24 @@
               .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
               .filter { !$0.isEmpty }
             if lines.count > 1 {
+              parent.completion.dismiss()
               parent.text = lines[0]
               field.stringValue = lines[0]
               parent.onPasteLines(lines)
               return
             }
           }
-          if parent.text != value {
+          let editor = field.currentEditor() as? NSTextView
+          if editor?.hasMarkedText() != true && parent.text != value {
             parent.text = value
           }
+          parent.completion.handleTextFieldChange(field) { [weak self] updated in
+            self?.parent.text = updated
+          }
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+          parent.completion.titleFieldDidEndEditing()
         }
 
         func control(
@@ -1037,15 +1083,26 @@
           if textView.hasMarkedText() { return false }
           let flags = NSApp.currentEvent?.modifierFlags.intersection(.deviceIndependentFlagsMask) ?? []
           switch commandSelector {
+          case #selector(NSResponder.moveUp(_:)),
+            #selector(NSResponder.moveDown(_:)),
+            #selector(NSResponder.insertTab(_:)):
+            return parent.completion.handleTextFieldCommand(commandSelector, textView: textView)
           case #selector(NSResponder.insertNewline(_:)),
             #selector(NSResponder.insertLineBreak(_:)):
             if flags.contains(.command) {
+              parent.completion.dismiss()
               parent.onCmdReturn()
-            } else {
-              parent.onReturn()
+              return true
             }
+            if parent.completion.handleTextFieldCommand(commandSelector, textView: textView) {
+              return true
+            }
+            parent.onReturn()
             return true
           case #selector(NSResponder.cancelOperation(_:)):
+            if parent.completion.handleTextFieldCommand(commandSelector, textView: textView) {
+              return true
+            }
             parent.onEscape()
             return true
           default:

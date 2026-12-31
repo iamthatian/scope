@@ -7,7 +7,7 @@ struct DataSettings<Record: Entity, Sync: View>: View {
   @SwiftUI.State private var hasKey = false
 
   private enum Detail: Int, Identifiable {
-    case account, security, recovery, backups, importing, exporting
+    case account, security, recovery, libraryRecovery, backups, importing, exporting
     var id: Int { rawValue }
   }
 
@@ -29,6 +29,17 @@ struct DataSettings<Record: Entity, Sync: View>: View {
       }
     }
     BackupSummary(state: library.backups) { detail = .backups }
+    SettingsSection(title: "Library maintenance") {
+      SettingsRow(title: "Library Recovery") {
+        HaruButton(library.needsRecovery ? "Review…" : "Open") {
+          detail = .libraryRecovery
+        }
+        .buttonStyle(.haru(.secondary, scale: .compact))
+      }
+      Text(libraryRecoverySummary)
+        .font(HaruTypography.supporting)
+        .foregroundStyle(library.needsRecovery ? HaruSemantic.waiting : HaruColors.textSecondary)
+    }
     SettingsSection(title: "Data portability") {
       HaruButton.navigation(title: "Import data", icon: "square.and.arrow.down") {
         detail = .importing
@@ -62,6 +73,8 @@ struct DataSettings<Record: Entity, Sync: View>: View {
         }
       case .recovery:
         SettingsSheet(title: "Recovery key") { ProtectionControls(library: library) }
+      case .libraryRecovery:
+        LibraryRecoveryView(library: library)
       case .backups:
         SettingsSheet(title: "Manage backups") {
           BackupControls(state: library.backups, library: library)
@@ -76,6 +89,20 @@ struct DataSettings<Record: Entity, Sync: View>: View {
       }
       }
       .haruTooltipHost()
+    }
+  }
+
+  private var libraryRecoverySummary: String {
+    switch library.libraryHealth {
+    case .healthy:
+      return "All documents verified"
+    case .isolatedItems(let count):
+      let noun = count == 1 ? "item needs" : "items need"
+      return "\(count) \(noun) attention"
+    case .readOnlyUpgrade:
+      return "Library is temporarily read-only"
+    case .restoredCopy:
+      return "Viewing restored local backup"
     }
   }
 

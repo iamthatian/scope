@@ -125,12 +125,18 @@ import Foundation
     enabled: Bool,
     hasMarkedText: Bool,
     typingAttributes: [NSAttributedString.Key: Any],
-    undoManager: UndoManager?
+    undoManager: UndoManager?,
+    updateAttributes: Bool = true
   ) -> Bool {
     let currentlyHas = hasSentinel(in: storage)
     let logicalLen = storage.length - (currentlyHas ? 1 : 0)
     let endsWithNewline = logicalLen > 0 && storage.mutableString.character(at: logicalLen - 1) == 10
     let shouldHave = enabled && !hasMarkedText && endsWithNewline
+
+    // Fast path: sentinel presence is already correct and we don't need to repaint its attributes.
+    if shouldHave == currentlyHas && (!shouldHave || !updateAttributes) {
+      return false
+    }
 
     // Build clean sentinel attributes (never carry .attachment or stale payload).
     var attrs = typingAttributes

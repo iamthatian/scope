@@ -335,6 +335,14 @@ struct Application: App {
             Button("Import Haru JSON…") { delegate.workspace.chooseArchive() }
             Button("Export " + Product.kind.rawValue + "…") { delegate.workspace.export() }
               .keyboardShortcut("e", modifiers: [.command, .shift])
+            Divider()
+            Button(
+              delegate.workspace.recoveryCount > 0
+                ? "Library Recovery (\(delegate.workspace.recoveryCount))…"
+                : "Library Recovery…"
+            ) {
+              delegate.workspace.openRecovery()
+            }
           }
         }
         #if NOTES

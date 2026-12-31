@@ -251,6 +251,111 @@ import SwiftUI
     precondition(actual == 0, "SwiftUI first row \(actual)")
     move(40, 555)
     precondition(actual == 1, "SwiftUI second row \(actual)")
+
+    // HoverBarrier blocks targets layered behind it, while preserving
+    // targets inside the barrier and overlays layered in front of it.
+    final class BarrierView: NSView, HoverBarrier {
+      var blocksHover = true
+      override func viewWillMove(toWindow next: NSWindow?) {
+        if let window, window !== next { WindowPointerRouter.detachBarrier(self, from: window) }
+        super.viewWillMove(toWindow: next)
+      }
+      override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let window { WindowPointerRouter.attachBarrier(self, to: window) }
+      }
+    }
+    struct BarrierBox: NSViewRepresentable {
+      let active: Bool
+      func makeNSView(context: Context) -> BarrierView {
+        let v = BarrierView()
+        v.blocksHover = active
+        return v
+      }
+      func updateNSView(_ view: BarrierView, context: Context) {
+        view.blocksHover = active
+        if let window = view.window {
+          WindowPointerRouter.attachBarrier(view, to: window)
+          WindowPointerRouter.refresh(in: window)
+        }
+      }
+      static func dismantleNSView(_ view: BarrierView, coordinator: ()) {
+        if let window = view.window { WindowPointerRouter.detachBarrier(view, from: window) }
+      }
+    }
+    for child in host.subviews { child.removeFromSuperview() }
+    let behindTable = Table(count: 20, variable: false)
+    let behindScroll = NSScrollView(frame: host.bounds)
+    behindScroll.documentView = behindTable
+    behindTable.reloadData()
+    behindScroll.layoutSubtreeIfNeeded()
+    host.addSubview(behindScroll)
+    WindowPointerRouter.attach(behindTable, to: window)
+
+    let barrier = BarrierView(frame: NSRect(x: 350, y: 0, width: 250, height: 600))
+    host.addSubview(barrier)
+    WindowPointerRouter.attachBarrier(barrier, to: window)
+
+    var insideHovered = false
+    let insideTarget = HoverRegion(frame: NSRect(x: 20, y: 400, width: 100, height: 40))
+    insideTarget.changed = { insideHovered = $0 }
+    barrier.addSubview(insideTarget)
+
+    var aboveHovered = false
+    let aboveTarget = HoverRegion(frame: NSRect(x: 400, y: 500, width: 100, height: 40))
+    aboveTarget.changed = { aboveHovered = $0 }
+    host.addSubview(aboveTarget)
+
+    // Left of barrier: table hovers normally.
+    move(100, 420)
+    precondition(behindTable.state.hoveredID != nil, "Table should hover outside barrier")
+    // Over empty area of barrier: table hover is cleared.
+    move(500, 420)
+    precondition(behindTable.state.hoveredID == nil, "Barrier must block table behind it")
+    precondition(!insideHovered && !aboveHovered)
+    // Over target inside barrier: descendant target hovers, table stays cleared.
+    move(400, 420)
+    precondition(insideHovered && behindTable.state.hoveredID == nil, "Descendant of barrier must still hover")
+    // Over target in front of barrier: higher overlay hovers, table stays cleared.
+    move(450, 520)
+    precondition(aboveHovered && !insideHovered && behindTable.state.hoveredID == nil, "Overlay above barrier must still hover")
+    // Disabling barrier lets table hover through again.
+    move(500, 420)
+    precondition(behindTable.state.hoveredID == nil)
+    barrier.blocksHover = false
+    WindowPointerRouter.refresh(in: window)
+    precondition(behindTable.state.hoveredID != nil, "Inactive barrier must not block table")
+    // Re-enabling barrier immediately clears table hover on refresh.
+    barrier.blocksHover = true
+    WindowPointerRouter.refresh(in: window)
+    precondition(behindTable.state.hoveredID == nil, "Re-enabled barrier must clear table hover")
+
+    WindowPointerRouter.detachBarrier(barrier, from: window)
+    WindowPointerRouter.detach(behindTable, from: window)
+
+    // SwiftUI overlay barrier blocks underlying SwiftUI hover targets.
+    for child in host.subviews { child.removeFromSuperview() }
+    var swiftRow = -1
+    let overlaid = ScrollView {
+      LazyVStack(spacing: 0) {
+        ForEach(0..<20, id: \.self) { i in
+          Text("Row \(i)").frame(maxWidth: .infinity).frame(height: 30)
+            .haruHover(id: i) { swiftRow = $0 ? i : (swiftRow == i ? -1 : swiftRow) }
+        }
+      }
+    }
+    .frame(width: 600, height: 600)
+    .overlay(alignment: .trailing) {
+      BarrierBox(active: true).frame(width: 240, height: 600)
+    }
+    let overlayHost = NSHostingView(rootView: overlaid)
+    overlayHost.frame = host.bounds
+    host.addSubview(overlayHost)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    move(100, 585)
+    precondition(swiftRow == 0, "SwiftUI row outside overlay should hover, got \(swiftRow)")
+    move(480, 585)
+    precondition(swiftRow == -1, "SwiftUI overlay barrier must block row behind it, got \(swiftRow)")
     window.close()
     print("Hover tests passed")
   }

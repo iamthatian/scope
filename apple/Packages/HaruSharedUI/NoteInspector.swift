@@ -39,15 +39,25 @@
     @ObservedObject var w: Notebook
     let row: Note
     var onClose: (() -> Void)? = nil
+    var onJumpToOffset: ((Int) -> Void)? = nil
+    var onApplyBody: ((String) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @GraphState private var graph = false
     @GraphState private var editingAliases = false
     @GraphState private var tab: NoteSidebarTab = .details
     @StateObject private var draft: MetadataDraft
-    init(w: Notebook, row: Note, onClose: (() -> Void)? = nil) {
+    init(
+      w: Notebook,
+      row: Note,
+      onClose: (() -> Void)? = nil,
+      onJumpToOffset: ((Int) -> Void)? = nil,
+      onApplyBody: ((String) -> Void)? = nil
+    ) {
       self.w = w
       self.row = row
       self.onClose = onClose
+      self.onJumpToOffset = onJumpToOffset
+      self.onApplyBody = onApplyBody
       _draft = StateObject(wrappedValue: MetadataDraft(row))
     }
 
@@ -288,30 +298,60 @@
       }
     }
 
+    @ViewBuilder
     private var outlineTab: some View {
-      VStack(alignment: .leading, spacing: 6) {
-        if headings.isEmpty {
-          Text("Add Markdown headings (#, ##, ###) to build a document outline.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.vertical, 8)
-        } else {
-          ForEach(headings) { item in
-            HStack(spacing: 6) {
-              Text(item.title)
-                .font(
-                  item.level == 1
-                    ? .callout.weight(.semibold)
-                    : item.level == 2 ? .callout : .caption
-                )
-                .foregroundStyle(item.level <= 2 ? .primary : .secondary)
-                .lineLimit(2)
-              Spacer()
+      if HaruEditorV3Flags.outlineV3Enabled {
+        OutlineNavigatorView(
+          noteID: row.id.uuidString,
+          revision: row.revision,
+          bodyText: row.body,
+          richBlocks: row.richBlocks,
+          onJumpToOffset: { offset in
+            if let onJumpToOffset {
+              onJumpToOffset(offset)
+            } else {
+              NotificationCenter.default.post(
+                name: .haruOutlineJumpToOffset,
+                object: nil,
+                userInfo: ["noteID": row.id.uuidString, "offset": offset]
+              )
             }
-            .padding(.leading, CGFloat(max(0, item.level - 1)) * 12)
-            .padding(.vertical, 4)
-            .padding(.horizontal, 8)
-            .background(HaruColors.primaryTone(opacity: 0.03), in: .rect(cornerRadius: 6))
+          },
+          onApplyBody: { updatedBody in
+            if let onApplyBody {
+              onApplyBody(updatedBody)
+            } else {
+              var copy = row
+              copy.body = updatedBody
+              w.save(copy)
+            }
+          }
+        )
+      } else {
+        VStack(alignment: .leading, spacing: 6) {
+          if headings.isEmpty {
+            Text("Add Markdown headings (#, ##, ###) to build a document outline.")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .padding(.vertical, 8)
+          } else {
+            ForEach(headings) { item in
+              HStack(spacing: 6) {
+                Text(item.title)
+                  .font(
+                    item.level == 1
+                      ? .callout.weight(.semibold)
+                      : item.level == 2 ? .callout : .caption
+                  )
+                  .foregroundStyle(item.level <= 2 ? .primary : .secondary)
+                  .lineLimit(2)
+                Spacer()
+              }
+              .padding(.leading, CGFloat(max(0, item.level - 1)) * 12)
+              .padding(.vertical, 4)
+              .padding(.horizontal, 8)
+              .background(HaruColors.primaryTone(opacity: 0.03), in: .rect(cornerRadius: 6))
+            }
           }
         }
       }

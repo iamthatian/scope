@@ -2608,7 +2608,8 @@ struct EditorBenchmark {
       let timeout = Date().addingTimeInterval(5)
       while !reopened.ready && Date() < timeout { pump(0.01) }
       guard let saved = reopened.item(row.id), let current = library.item(row.id) else { return false }
-      return library.lastWriteFailure == nil && !library.hasDrafts && saved.body.utf8.elementsEqual(view.string.utf8)
+      return library.lastWriteFailure == nil && !library.hasDrafts
+        && saved.body.utf8.elementsEqual(HaruBlockSentinel.logicalString(of: view.textStorage!).utf8)
         && saved.richRuns == current.richRuns && saved.embeds == current.embeds && saved.attachments == current.attachments
     })
   }
@@ -2719,13 +2720,14 @@ struct EditorBenchmark {
       }
       func type(_ value: String) { view.insertText(value, replacementRange: end) }
       func check(_ expected: String, _ label: String) {
-        if storage.length != anchor + expected.utf16.count ||
-          storage.mutableString.substring(from: min(anchor, storage.length)) != expected { failures.append(label) }
+        let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
+        if logicalLen != anchor + expected.utf16.count ||
+          storage.mutableString.substring(with: NSRange(location: min(anchor, logicalLen), length: max(0, logicalLen - min(anchor, logicalLen)))) != expected { failures.append(label) }
       }
       let word = "hello한🌱"
       switch i {
       case 0:
-        anchor = storage.length
+        anchor = HaruBlockSentinel.logicalLength(of: storage)
         select(anchor)
         view.scrollRangeToVisible(view.selectedRange())
         return "jumpToEnd"
@@ -3128,9 +3130,9 @@ struct EditorBenchmark {
         host.window.makeFirstResponder(view)
         select(storage.length)
         type("\n\n")
-        let length = storage.length
+        let length = HaruBlockSentinel.logicalLength(of: storage)
         measure("insert." + command) { view.executeSlashCommand(command, replacing: view.selectedRange()) }
-        if storage.length <= length { failures.append(command) }
+        if HaruBlockSentinel.logicalLength(of: storage) <= length { failures.append(command) }
       }
       for (name, markdown) in [("wiki", "[[Example]]"), ("link", "[link](https://example.org)"), ("mermaid", "```mermaid\ngraph TD\nA --> B\n```"),
         ("latex", "$$\nx^2\n$$"), ("table", "| A | B |\n| --- | --- |\n| 1 | 2 |"), ("code", "```swift\nlet x = 1\n```")] {

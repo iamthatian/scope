@@ -25,6 +25,17 @@ struct EpochKeys: Codable, Sendable {
 }
 
 struct SecurityManifest: Codable, Sendable {
+  struct FormatPolicy: Codable, Equatable, Sendable {
+    var formatEpoch: UInt32 = 2
+    var minReader: UInt32 = 1
+    var minWriter: UInt32 = 2
+
+    static let currentReaderCapability: UInt32 = 2
+    static let currentWriterCapability: UInt32 = 2
+
+    var canReadLocally: Bool { minReader <= Self.currentReaderCapability }
+    var canWriteLocally: Bool { minWriter <= Self.currentWriterCapability }
+  }
   struct Policy: Codable, Equatable, Sendable {
     var generation: UInt64 = 1
     var epoch: UInt64 = 1
@@ -32,6 +43,7 @@ struct SecurityManifest: Codable, Sendable {
     var reader = 3
     var writer = 3
     var phase = 0
+    var format: FormatPolicy? = nil
     func json() throws -> String { String(decoding: try JSONEncoder().encode(self), as: UTF8.self) }
   }
   struct Recipient: Codable, Sendable {
@@ -59,6 +71,16 @@ struct SecurityManifest: Codable, Sendable {
     let digest: Data
   }
   func validate(_ pin: Pin?, digest: Data, write: Bool) throws {
+    if let format = policy.format {
+      if !format.canReadLocally {
+        throw LibraryProtection.Failure(
+          "This library uses a newer document format. Update Haru to continue syncing.")
+      }
+      if write && !format.canWriteLocally {
+        throw LibraryProtection.Failure(
+          "This library requires a newer version of Haru to publish changes. Your local edits are preserved on this device.")
+      }
+    }
     guard library.count == 32, (initial != nil) == (policy.epoch == 1),
       try haruPolicy(current: policy.json(), previous: pin?.policy.json() ?? "", write: write),
       pin.map({

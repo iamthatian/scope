@@ -835,7 +835,7 @@ private struct HaruActionRowStyle: ButtonStyle {
           .background(
             configuration.isPressed ? HaruColors.surfacePressed :
               (hovered && enabled ? HaruColors.surfaceHover : .clear),
-            in: RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius)
+            in: RoundedRectangle(cornerRadius: HaruMetrics.Menu.rowRadius, style: .continuous)
           )
           .opacity(enabled ? 1 : 0.45)
           .haruHover(navigation: menu?.child != nil) { inside in
@@ -899,7 +899,7 @@ struct HaruActionGroup<Content: View>: View {
           .buttonStyle(HaruActionRowStyle(group: id) { hovering = $0 })
           .background(
             presented.wrappedValue ? HaruColors.surfaceHover : .clear,
-            in: RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius)
+            in: RoundedRectangle(cornerRadius: HaruMetrics.Menu.rowRadius, style: .continuous)
           )
           .task(id: hovering) {
             guard hovering, enabled else { return }

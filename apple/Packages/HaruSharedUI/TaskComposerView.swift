@@ -80,11 +80,10 @@
       @Binding var caretOffset: Int?
       let placeholder: String
       let focusNonce: Int
+      var completion: (any TaskTitleCompletionDelegate)?
       let onSubmit: () -> Void
       let onContinueSubmit: () -> Void
       let onReturn: () -> Void
-      let onMoveUp: () -> Bool
-      let onMoveDown: () -> Bool
       let onEscape: () -> Void
 
       func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -156,9 +155,34 @@
           if let sel = editor?.selectedRange {
             parent.caretOffset = sel.location
           }
-          if parent.text != field.stringValue {
+          if !composing && parent.text != field.stringValue {
             parent.text = field.stringValue
           }
+          if let editor, let completion = parent.completion {
+            let selection = editor.selectedRange()
+            let anchor = TaskTitleField.caretAnchorRect(in: editor)
+            completion.titleFieldDidChange(
+              text: editor.string,
+              selection: selection,
+              isComposing: composing,
+              anchorRect: anchor,
+              in: editor
+            ) { [weak field, weak editor, weak self] range, replacement in
+              guard let editor, let storage = editor.textStorage,
+                range.location != NSNotFound, NSMaxRange(range) <= storage.length else { return }
+              if editor.shouldChangeText(in: range, replacementString: replacement) {
+                storage.replaceCharacters(in: range, with: replacement)
+                editor.didChangeText()
+                let newCaret = NSRange(location: range.location + (replacement as NSString).length, length: 0)
+                editor.setSelectedRange(newCaret)
+                if let field { self?.parent.text = field.stringValue }
+              }
+            }
+          }
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+          parent.completion?.titleFieldDidEndEditing()
         }
 
         func control(
@@ -177,22 +201,32 @@
 
           switch commandSelector {
           case #selector(NSResponder.moveUp(_:)):
-            return parent.onMoveUp()
+            return parent.completion?.titleFieldHandleKey(.up) == true
           case #selector(NSResponder.moveDown(_:)):
-            return parent.onMoveDown()
+            return parent.completion?.titleFieldHandleKey(.down) == true
+          case #selector(NSResponder.insertTab(_:)):
+            return parent.completion?.titleFieldHandleKey(.tab) == true
           case #selector(NSResponder.insertNewline(_:)),
             #selector(NSResponder.insertLineBreak(_:)):
             if flags.contains(.command) && flags.contains(.shift) {
+              parent.completion?.titleFieldDidEndEditing()
               parent.onContinueSubmit()
               return true
             }
             if flags.contains(.command) {
+              parent.completion?.titleFieldDidEndEditing()
               parent.onSubmit()
+              return true
+            }
+            if parent.completion?.titleFieldHandleKey(.enter) == true {
               return true
             }
             parent.onReturn()
             return true
           case #selector(NSResponder.cancelOperation(_:)):
+            if parent.completion?.titleFieldHandleKey(.escape) == true {
+              return true
+            }
             parent.onEscape()
             return true
           default:
@@ -224,7 +258,8 @@
     @SwiftUI.State private var showReminderPopover = false
     @SwiftUI.State private var showDurationPopover = false
     @SwiftUI.State private var showSubtasks = false
-    @SwiftUI.State private var autocompleteCursor = 0
+    @StateObject private var titleCompletion = TaskCompletionController()
+    @SwiftUI.State private var iosTitleEditing = false
 
     @FocusState private var iosTitleFocused: Bool
     @FocusState private var descriptionFocused: Bool
@@ -284,23 +319,21 @@
       return true
     }
 
-    private var autocompleteMatches: [InputOption] {
-      coordinator.nlpPlan?.matches ?? []
-    }
-
-    private var recognizedSpans: [InputPlan.Span] {
-      coordinator.nlpPlan?.spans ?? []
-    }
-
     var body: some View {
       VStack(alignment: .leading, spacing: 10) {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
           titleInputRow
-
-          if !autocompleteMatches.isEmpty {
-            autocompleteBar
-          } else if !recognizedSpans.isEmpty {
-            recognizedSpansBar
+          if !titleCompletion.isActive && !titleCompletion.duplicateMatches.isEmpty {
+            let count = titleCompletion.duplicateMatches.count
+            Button {
+              titleCompletion.presentDuplicatesFromLastAnchor()
+            } label: {
+              Text(count == 1 ? "1 similar task" : "\(count) similar tasks")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(count == 1 ? "1 similar task" : "\(count) similar tasks")
           }
         }
         .padding(.horizontal, 16)
@@ -449,10 +482,16 @@
         radius: inline ? 1.5 : 3,
         y: 1
       )
+      .onAppear {
+        titleCompletion.configure(library: w, excludingTaskID: nil, enableDuplicates: coordinator.draft.habitGoal == nil) { action in
+          coordinator.applyCompletionAction(action, in: w)
+        }
+      }
+      .onDisappear {
+        titleCompletion.dismiss()
+      }
       .onChange(of: coordinator.draft.title) {
-        autocompleteCursor = 0
         coordinator.validationError = nil
-        coordinator.scheduleNLP(in: w)
       }
       .onChange(of: coordinator.focusDescriptionNonce) {
         #if os(macOS)
@@ -502,6 +541,7 @@
           caretOffset: $coordinator.caretOffset,
           placeholder: coordinator.draft.habitGoal != nil ? "Habit name" : inline ? "Subtask title" : "What needs to be done?",
           focusNonce: coordinator.focusTitleNonce,
+          completion: coordinator.draft.habitGoal == nil ? titleCompletion : nil,
           onSubmit: {
             coordinator.submit(in: w, continueAdding: false)
           },
@@ -509,22 +549,7 @@
             coordinator.submit(in: w, continueAdding: true)
           },
           onReturn: {
-            if !autocompleteMatches.isEmpty {
-              let idx = min(autocompleteCursor, autocompleteMatches.count - 1)
-              coordinator.acceptAutocompleteOption(autocompleteMatches[idx], in: w)
-            } else {
-              coordinator.revealDescription()
-            }
-          },
-          onMoveUp: {
-            guard !autocompleteMatches.isEmpty else { return false }
-            autocompleteCursor = max(0, autocompleteCursor - 1)
-            return true
-          },
-          onMoveDown: {
-            guard !autocompleteMatches.isEmpty else { return false }
-            autocompleteCursor = min(autocompleteMatches.count - 1, autocompleteCursor + 1)
-            return true
+            coordinator.revealDescription()
           },
           onEscape: {
             handleEscape()
@@ -532,81 +557,17 @@
         )
         .frame(height: 26)
       #else
-        TextField(
-          coordinator.draft.habitGoal != nil ? "Habit name" : inline ? "Subtask title" : "What needs to be done?", text: $coordinator.draft.title,
-          axis: .vertical
+        TaskTitleField(
+          text: $coordinator.draft.title,
+          editing: $iosTitleEditing,
+          placeholder: coordinator.draft.habitGoal != nil ? "Habit name" : inline ? "Subtask title" : "What needs to be done?",
+          accessibilityTitle: coordinator.draft.habitGoal == nil ? "Task title" : "Habit name",
+          style: .body,
+          bold: false,
+          maxLines: 4,
+          completion: coordinator.draft.habitGoal == nil ? titleCompletion : nil
         )
-          .font(.system(size: 17, weight: .regular))
-          .lineLimit(1...4)
-          .focused($iosTitleFocused)
-          .submitLabel(.done)
-          .accessibilityLabel(coordinator.draft.habitGoal == nil ? "Task title" : "Habit name")
-          .onSubmit {
-            if !autocompleteMatches.isEmpty {
-              coordinator.acceptAutocompleteOption(autocompleteMatches[0], in: w)
-            } else {
-              coordinator.submit(in: w, continueAdding: false)
-            }
-          }
       #endif
-    }
-
-    // MARK: - NLP Autocomplete & Recognized Spans
-
-    private var autocompleteBar: some View {
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 6) {
-          ForEach(Array(autocompleteMatches.prefix(6).enumerated()), id: \.offset) { idx, option in
-            let selected = idx == min(autocompleteCursor, autocompleteMatches.count - 1)
-            Button {
-              coordinator.acceptAutocompleteOption(option, in: w)
-            } label: {
-              HStack(spacing: 4) {
-                Text(option.name)
-                  .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                Text(option.kind)
-                  .font(.system(size: 10.5))
-                  .foregroundStyle(.secondary)
-              }
-              .padding(.horizontal, 8)
-              .padding(.vertical, 3.5)
-              .background(
-                selected ? Kind.tasks.tint.opacity(0.16) : HaruColors.primaryTone(opacity: 0.05),
-                in: RoundedRectangle(cornerRadius: 6)
-              )
-            }
-            .buttonStyle(.plain)
-            .haruTooltip(option.name)
-          }
-        }
-      }
-    }
-
-    private var recognizedSpansBar: some View {
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 6) {
-          ForEach(recognizedSpans, id: \.start) { span in
-            Button {
-              coordinator.dismissNLPSpan(span, in: w)
-            } label: {
-              HStack(spacing: 4) {
-                Text(span.text)
-                  .font(.system(size: 11.5, weight: .medium))
-                Image(systemName: "arrow.uturn.backward")
-                  .font(.system(size: 9.5))
-                  .foregroundStyle(.secondary)
-              }
-              .foregroundStyle(Kind.tasks.tint)
-              .padding(.horizontal, 7)
-              .padding(.vertical, 2.5)
-              .background(Kind.tasks.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
-            }
-            .buttonStyle(.plain)
-            .haruTooltip("Keep \"\(span.text)\" as literal title text")
-            .accessibilityLabel("Keep \(span.text) as literal text")
-          }
-        }
-      }
     }
 
     // MARK: - Description Editor
@@ -1197,11 +1158,8 @@
     private func handleEscape() {
       if coordinator.isComposingIME { return }
       if coordinator.pendingDiscardPrompt != nil { return }
+      if titleCompletion.titleFieldHandleKey(.escape) { return }
       if closeOpenPopovers() { return }
-      if !autocompleteMatches.isEmpty {
-        coordinator.nlpPlan = nil
-        return
-      }
       coordinator.requestDismiss()
     }
 

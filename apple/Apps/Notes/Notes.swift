@@ -283,8 +283,13 @@ struct Product: View {
             if w.showsBoard(row.id) && row.revision > 0 && !w.focusMode {
               NoteBoard(w: w, id: row.id, embedded: true).id(row.id)
             } else {
-              Manuscript(w: w, row: row).id(row.id).frame(maxWidth: w.wide ? .infinity : 680)
-                .padding(.horizontal, 44).padding(.top, 28).padding(.bottom, 24)
+              VStack(alignment: .leading, spacing: 12) {
+                DocumentRecoveryNotice(library: w, id: row.id)
+                Manuscript(w: w, row: row).id(row.id)
+                  .disabled(w.isReadOnly(row.id))
+              }
+              .frame(maxWidth: w.wide ? .infinity : 680)
+              .padding(.horizontal, 44).padding(.top, 28).padding(.bottom, 24)
             }
           } else {
             ContentUnavailableView {
@@ -569,7 +574,9 @@ struct Product: View {
           actions(row)
         }
       }.foregroundStyle(.secondary)
+      DocumentRecoveryNotice(library: w, id: row.id)
       Manuscript(w: w, row: row, secondary: secondary, onFocus: { activePane = row.id }).id(row.id)
+        .disabled(w.isReadOnly(row.id))
     }.padding(16).frame(minWidth: 310)
       .overlay(alignment: .top) {
         Rectangle().fill(Kind.notes.tint).frame(height: 2)
@@ -673,7 +680,9 @@ struct NoteWindow: View {
   var body: some View {
     VStack {
       if let row = w.item(id) {
+        DocumentRecoveryNotice(library: w, id: row.id)
         Manuscript(w: w, row: row, secondary: true).id(row.id).navigationTitle(row.name)
+          .disabled(w.isReadOnly(row.id))
       } else {
         Text("This note is unavailable.")
       }

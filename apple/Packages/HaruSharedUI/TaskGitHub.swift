@@ -131,61 +131,96 @@
     @PlanningState private var busy = false
     @Environment(\.dismiss) private var dismiss
     var body: some View {
-      Section {
-        TextField("GitHub issue or pull request URL", text: $address).textFieldStyle(.roundedBorder)
+      VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("Issue or pull request URL")
+            .font(HaruTypography.sectionCaption)
+            .foregroundStyle(HaruColors.textSecondary)
+          HaruTextField(
+            title: "GitHub issue or pull request URL",
+            text: $address,
+            placeholder: "https://github.com/owner/repo/issues/123",
+            variant: .form,
+            scale: .regular,
+            leadingIcon: "link",
+            showClearButton: true
+          )
           .onChange(of: address) {
             result = nil
             message = nil
             token = ""
             connected = false
           }
+        }
+
         if let ref = GitHubReference(address) {
-          Link(ref.label, destination: ref.url)
-          if current.githubURL != ref.url.absoluteString {
-            HaruButton("Save link") { save(ref.url.absoluteString) }.buttonStyle(.borderedProminent)
-          } else {
-            HaruButton(busy ? "Checking…" : "Refresh status") { refresh(ref) }
-              .disabled(busy)
-              .task(id: ref.url) {
-                do {
-                  connected = try GitHubAccess.token(ref.repository) != nil
-                  if connected { refresh(ref) }
-                } catch { message = error.localizedDescription }
-              }
+          HStack(spacing: 10) {
+            Link(destination: ref.url) {
+              Label(ref.label, systemImage: "arrow.up.right.square")
+                .font(HaruTypography.controlMedium)
+            }
+            Spacer(minLength: 0)
+            if current.githubURL != ref.url.absoluteString {
+              HaruButton("Save link") { save(ref.url.absoluteString) }
+                .buttonStyle(.haru(.primary, scale: .compact))
+            } else {
+              HaruButton(busy ? "Checking…" : "Refresh status") { refresh(ref) }
+                .buttonStyle(.haru(.secondary, scale: .compact, isPending: busy))
+                .disabled(busy)
+                .task(id: ref.url) {
+                  do {
+                    connected = try GitHubAccess.token(ref.repository) != nil
+                    if connected { refresh(ref) }
+                  } catch { message = error.localizedDescription }
+                }
+            }
+          }
+
+          if current.githubURL == ref.url.absoluteString {
+            Divider().overlay(HaruColors.borderSubtle)
+
             DisclosureGroup(
               connected ? "Connected to " + ref.repository : "Private repository access"
             ) {
-              if connected {
-                HaruButton("Disconnect repository", role: .destructive) {
-                  do {
-                    try GitHubAccess.set(nil, for: ref.repository)
-                    watcher.invalidate()
-                    connected = false
-                    result = nil
-                    message = nil
-                  } catch { message = error.localizedDescription }
-                }.disabled(busy)
-              } else {
-                Text(
-                  "Use a fine-grained token with read access to Issues or Pull requests for this repository. It stays in this device’s Keychain."
-                )
-                .font(.caption).foregroundStyle(.secondary)
-                HaruSecureField(
-                  title: "GitHub token",
-                  text: $token,
-                  placeholder: "ghp_…",
-                  variant: .form,
-                  allowReveal: true
-                )
-                .autocorrectionDisabled()
-                HaruButton("Verify and connect") { refresh(ref, connecting: true) }
-                  .buttonStyle(.haru(.primary, scale: .compact, isPending: busy))
-                  .disabled(busy || token.isEmpty)
+              VStack(alignment: .leading, spacing: 8) {
+                if connected {
+                  HaruButton("Disconnect repository", role: .destructive) {
+                    do {
+                      try GitHubAccess.set(nil, for: ref.repository)
+                      watcher.invalidate()
+                      connected = false
+                      result = nil
+                      message = nil
+                    } catch { message = error.localizedDescription }
+                  }
+                  .buttonStyle(.haru(.destructive, scale: .compact))
+                  .disabled(busy)
+                } else {
+                  Text(
+                    "Use a fine-grained token with read access to Issues or Pull requests for this repository. It stays in this device’s Keychain."
+                  )
+                  .font(HaruTypography.supporting)
+                  .foregroundStyle(HaruColors.textSecondary)
+                  .fixedSize(horizontal: false, vertical: true)
+                  HaruSecureField(
+                    title: "GitHub token",
+                    text: $token,
+                    placeholder: "ghp_…",
+                    variant: .form,
+                    allowReveal: true
+                  )
+                  .autocorrectionDisabled()
+                  HaruButton("Verify and connect") { refresh(ref, connecting: true) }
+                    .buttonStyle(.haru(.primary, scale: .compact, isPending: busy))
+                    .disabled(busy || token.isEmpty)
+                }
               }
+              .padding(.top, 6)
             }
+
             if current.recurrence == nil {
-              Toggle(
-                "Watch status changes",
+              HaruSwitch(
+                title: "Watch status changes",
                 isOn: Binding(
                   get: { current.githubWatch == true },
                   set: { on in
@@ -193,39 +228,73 @@
                     updated.githubWatch = on
                     w.save(updated)
                     if on && polling { refresh(ref) }
-                  })
-              ).disabled(busy)
+                  }),
+                scale: .compact
+              )
+              .disabled(busy)
+
               if current.githubWatch == true {
-                Toggle("Refresh watched links on this device", isOn: $polling)
+                HaruSwitch(title: "Refresh watched links on this device", isOn: $polling, scale: .compact)
                 if let state = current.githubState {
-                  LabeledContent("Recorded status", value: state.capitalized)
+                  HaruPropertyRow(label: "Recorded status", labelWidth: 110) {
+                    Text(state.capitalized)
+                      .font(HaruTypography.compactControlMedium)
+                      .foregroundStyle(HaruColors.textPrimary)
+                  }
                 }
                 if let date = watcher.checked[row.id] {
-                  Text("Checked " + date.formatted(date: .abbreviated, time: .shortened)).font(
-                    .caption)
+                  Text("Checked " + date.formatted(date: .abbreviated, time: .shortened))
+                    .font(HaruTypography.supporting)
+                    .foregroundStyle(HaruColors.textTertiary)
                 }
-                if let error = watcher.errors[row.id] { Text(error).foregroundStyle(.secondary) }
+                if let error = watcher.errors[row.id] {
+                  HaruFieldMessage(validation: .warning(error))
+                }
                 Text(
                   "Refreshes about every 15 minutes while Tasks is active. Set merge and issue actions in Project overview → Workflow."
-                ).font(.caption).foregroundStyle(.secondary)
+                )
+                .font(HaruTypography.supporting)
+                .foregroundStyle(HaruColors.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
               }
             }
+
             if let result {
-              Text(result.title).font(.headline)
-              Text(result.merged == true ? "Merged" : result.state.capitalized)
-              if result.resolved && current.completed == nil && current.canceled == nil {
-                HaruButton("Complete linked task") { if w.change([current], "toggle") { dismiss() } }
-                  .buttonStyle(.borderedProminent)
+              VStack(alignment: .leading, spacing: 6) {
+                Text(result.title)
+                  .font(HaruTypography.controlMedium)
+                  .foregroundStyle(HaruColors.textPrimary)
+                  .fixedSize(horizontal: false, vertical: true)
+                Text(result.merged == true ? "Merged" : result.state.capitalized)
+                  .font(HaruTypography.supporting)
+                  .foregroundStyle(HaruColors.textSecondary)
+                if result.resolved && current.completed == nil && current.canceled == nil {
+                  HaruButton("Complete linked task") { if w.change([current], "toggle") { dismiss() } }
+                    .buttonStyle(.haru(.primary, scale: .compact))
+                }
               }
+              .padding(10)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .background(HaruColors.surfaceInput, in: RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous))
             }
           }
         } else if !address.isEmpty {
-          Text("Use a github.com issue or pull request link.").foregroundStyle(.secondary)
+          HaruFieldMessage(validation: .warning("Use a github.com issue or pull request link."))
         }
-        if let message { Text(message).foregroundStyle(HaruColors.validationError) }
-        if row.githubURL != nil { HaruButton("Remove link", role: .destructive) { save(nil) } }
-      } footer: {
+
+        if let message {
+          HaruFieldMessage(validation: .error(message))
+        }
+
+        if row.githubURL != nil {
+          HaruButton("Remove link", role: .destructive) { save(nil) }
+            .buttonStyle(.haru(.destructive, scale: .compact))
+        }
+
         Text("Connected repositories refresh when you open this link. The task body stays private.")
+          .font(HaruTypography.supporting)
+          .foregroundStyle(HaruColors.textTertiary)
+          .fixedSize(horizontal: false, vertical: true)
       }
     }
     func refresh(_ ref: GitHubReference, connecting: Bool = false) {

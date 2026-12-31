@@ -118,7 +118,7 @@ private struct HaruButtonBody<Label: View>: View {
   private var foregroundColor: Color {
     switch variant {
     case .primary:
-      if contrast != .increased && (scheme == .dark || accent == HaruColors.accent) { return HaruColors.canvasInk }
+      if contrast != .increased && scheme == .dark { return HaruColors.canvasInk }
       return HaruColors.onPrimaryAction
     case .secondary:
       return HaruColors.textPrimary

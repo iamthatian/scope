@@ -914,33 +914,59 @@ struct HaruDurationField: View {
       isPresented: $isPresented
     ) {
       VStack(alignment: .leading, spacing: 10) {
-        PopoverField(text: $draft, placeholder: "e.g. 45m, 1h 30m, 2h", label: label) { commitDraft() }
+        PopoverField(text: $draft, placeholder: "e.g. 45m, 1h 30m, 2h", label: label, inline: true) {
+          commitDraft()
+        }
+        .haruInputChrome(variant: .subtle, scale: .compact)
+
         if let error { HaruFieldMessage(validation: .error(error)) }
 
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 56), spacing: 6)], spacing: 6) {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
           ForEach(presets, id: \.self) { preset in
             let selected = minutes == preset
             let title = HaruDurationParser.format(minutes: preset)
-            NativeChoice(label: title, title: title, expand: true, action: {
+            Button {
               onCommit(preset)
               isPresented = false
-            })
-            .background(selected ? accent.opacity(0.14) : HaruColors.surfaceInput, in: RoundedRectangle(cornerRadius: 6))
+            } label: {
+              Text(title)
+                .font(selected ? HaruTypography.compactControlMedium : HaruTypography.compactControl)
+                .foregroundStyle(selected ? accent : HaruColors.textPrimary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, minHeight: 28)
+                .background(
+                  selected ? accent.opacity(0.14) : HaruColors.surfaceInput,
+                  in: RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
+                )
+                .overlay(
+                  RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
+                    .strokeBorder(selected ? accent.opacity(0.45) : HaruColors.borderSubtle, lineWidth: HaruMetrics.borderWidth)
+                )
+            }
+            .buttonStyle(.plain)
             .accessibilityAddTraits(selected ? .isSelected : [])
           }
         }
 
-        if let onClear, minutes != nil {
-          Divider().overlay(HaruColors.borderSubtle)
-          HaruButton("Clear duration") {
-            onClear()
-            isPresented = false
+        Divider().overlay(HaruColors.borderSubtle)
+        HStack {
+          if let onClear, minutes != nil {
+            Button(String(localized: "Clear")) {
+              onClear()
+              isPresented = false
+            }
+            .buttonStyle(.haru(.ghost, scale: .compact))
           }
-          .buttonStyle(.haru(.ghost, scale: .compact))
+          Spacer(minLength: 0)
+          Button(String(localized: "Apply")) {
+            commitDraft()
+          }
+          .buttonStyle(.haru(.primary, scale: .compact))
+          .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
       }
-      .padding(HaruMetrics.popoverPadding + 4)
-      .frame(width: 240)
+      .padding(12)
+      .frame(width: 248)
     }
   }
 

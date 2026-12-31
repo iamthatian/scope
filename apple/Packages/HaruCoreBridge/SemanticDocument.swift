@@ -1,6 +1,9 @@
 import Foundation
 
-enum SemanticVersion: Int, Codable { case v2 = 2 }
+enum SemanticVersion: Int, Codable {
+  case v2 = 2
+  case v3 = 3
+}
 
 extension Entity {
   var richRuns: [RichRun]? {
@@ -13,7 +16,7 @@ extension Entity {
 
   mutating func setSemanticRuns(_ runs: [RichRun], edit: EditorPositionMap? = nil) {
     richBlocks = SemanticBlocks(body: body, runs: runs, embeds: embeds ?? [], previous: richBlocks, edit: edit)
-    richVersion = .v2
+    richVersion = HaruEditorV3Flags.storageV3Enabled ? .v3 : .v2
   }
 }
 

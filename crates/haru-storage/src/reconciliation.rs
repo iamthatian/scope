@@ -5,15 +5,75 @@ use crate::{search, Store};
 use haru_model::{attachments, rich, Domain, Result};
 use haru_replica::Document;
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecoveryReason {
+    UnsupportedLegacyFormat,
+    RequiresNewerClient,
+    StaleProjection,
+    MissingDependencies,
+    MissingAttachment,
+    DivergentContent,
+    InvalidReplica,
+    InvalidLocalRecord,
+    StorageCorruption,
+}
+
+impl RecoveryReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedLegacyFormat => "unsupportedLegacyFormat",
+            Self::RequiresNewerClient => "requiresNewerClient",
+            Self::StaleProjection => "staleProjection",
+            Self::MissingDependencies => "missingDependencies",
+            Self::MissingAttachment => "missingAttachment",
+            Self::DivergentContent => "divergentContent",
+            Self::InvalidReplica => "invalidReplica",
+            Self::InvalidLocalRecord => "invalidLocalRecord",
+            Self::StorageCorruption => "storageCorruption",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecoveryState {
+    Pending,
+    Repairing,
+    AwaitingDependency,
+    AwaitingUpgrade,
+    NeedsReview,
+    Resolved,
+    Archived,
+}
+
+impl RecoveryState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Repairing => "repairing",
+            Self::AwaitingDependency => "awaitingDependency",
+            Self::AwaitingUpgrade => "awaitingUpgrade",
+            Self::NeedsReview => "needsReview",
+            Self::Resolved => "resolved",
+            Self::Archived => "archived",
+        }
+    }
+}
+
 impl Store {
-    /// Run the same verification and index rebuild independently of a schema change.
+    /// Run versioned compatibility migrations, verification, index rebuild, and
+    /// quarantined packet reprocessing independently of a schema change.
     pub fn reconcile_documents(&mut self) -> Result<usize> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::migrations::migrate_v1_rows(&tx, self.domain, self.table)?;
         let count = rebuild(&tx, self.domain, self.table)?;
+        crate::migrations::reprocess_quarantined_packets(&tx, self.domain, self.table)?;
         tx.commit()?;
         self.ranked.get_mut().take();
         Ok(count)
@@ -68,8 +128,20 @@ pub(super) fn prepare(tx: &Transaction) -> Result<()> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS document_recovery(
         ticket INTEGER PRIMARY KEY, entity TEXT NOT NULL, revision INTEGER NOT NULL,
         original TEXT, snapshot BLOB, reason TEXT NOT NULL, readable INTEGER NOT NULL,
-        pending_revision INTEGER, resolved INTEGER NOT NULL DEFAULT 0);
+        pending_revision INTEGER, resolved INTEGER NOT NULL DEFAULT 0,
+        reason_code TEXT, state TEXT);
         CREATE UNIQUE INDEX IF NOT EXISTS recovery_active ON document_recovery(entity) WHERE resolved<>1;")?;
+    let mut cols = tx.prepare("PRAGMA table_info(document_recovery)")?;
+    let existing: Vec<String> = cols
+        .query_map([], |r| r.get(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(cols);
+    if !existing.iter().any(|c| c == "reason_code") {
+        tx.execute("ALTER TABLE document_recovery ADD COLUMN reason_code TEXT", [])?;
+    }
+    if !existing.iter().any(|c| c == "state") {
+        tx.execute("ALTER TABLE document_recovery ADD COLUMN state TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -86,14 +158,33 @@ fn project(
     id: &str,
     rev: i64,
     snapshot: Option<&[u8]>,
-) -> std::result::Result<Value, &'static str> {
-    let bytes = snapshot.ok_or("Missing history")?;
-    let doc = Document::restore(Some(bytes)).map_err(|_| "Unreadable history")?;
+) -> std::result::Result<Value, (RecoveryReason, &'static str)> {
+    let bytes = snapshot.ok_or((RecoveryReason::InvalidReplica, "Missing history"))?;
+    let doc =
+        Document::restore(Some(bytes)).map_err(|_| (RecoveryReason::InvalidReplica, "Unreadable history"))?;
+    if doc.rich_version().is_some_and(|v| v > 2) {
+        return Err((
+            RecoveryReason::RequiresNewerClient,
+            "Requires newer version of Haru",
+        ));
+    }
     let head = doc
         .project(domain, id, rev)
-        .map_err(|_| "Unreadable document")?;
-    haru_model::validate(domain, &head).map_err(|_| "Invalid history projection")?;
+        .map_err(|_| (RecoveryReason::InvalidReplica, "Unreadable document"))?;
+    haru_model::validate(domain, &head)
+        .map_err(|_| (RecoveryReason::InvalidReplica, "Invalid history projection"))?;
     Ok(head)
+}
+
+fn normalize_original(domain: Domain, original: &str) -> Option<Value> {
+    let parsed: Value = serde_json::from_str(original).ok()?;
+    let candidate = if rich::compat::is_v1(&parsed) {
+        rich::compat::migrate_v1(&parsed).ok()?
+    } else {
+        parsed
+    };
+    haru_model::validate(domain, &candidate).ok()?;
+    Some(candidate)
 }
 
 fn invalidate(tx: &Transaction) -> Result<()> {
@@ -103,30 +194,76 @@ fn invalidate(tx: &Transaction) -> Result<()> {
 }
 
 // Re-check isolated snapshots on explicit retry or a subsequent format
-// upgrade. Keep the original ticket and bytes even after a successful retry.
+// upgrade. Auto-resolve tickets when the preserved local record (including
+// migrated V1 content) is semantically equivalent to the verified replica head.
 fn retry_isolated(tx: &Transaction, domain: Domain, table: &str) -> Result<bool> {
     let mut query = tx.prepare(
-        "SELECT r.ticket,r.entity,r.revision,r.pending_revision,d.snapshot
+        "SELECT r.ticket,r.entity,r.revision,r.pending_revision,r.original,r.readable,d.snapshot
         FROM document_recovery r JOIN documents d ON d.id=r.entity
-        WHERE r.resolved=0 AND r.readable=0 AND r.original IS NOT NULL",
+        WHERE r.resolved=0 AND r.original IS NOT NULL",
     )?;
-    let mut rows = query.query([])?;
+    let candidates: Vec<(i64, String, i64, Option<i64>, String, bool, Vec<u8>)> = query
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(query);
+
     let mut changed = false;
-    while let Some(r) = rows.next()? {
-        let id: String = r.get(1)?;
-        let rev: i64 = r.get(2)?;
-        let snapshot: Vec<u8> = r.get(4)?;
-        if let Ok(head) = project(domain, &id, rev, Some(&snapshot)) {
-            tx.execute(
-                &format!("INSERT INTO {table}(id,revision,data) VALUES(?,?,?)"),
-                params![id, rev, head.to_string()],
-            )?;
-            if let Some(pending) = r.get::<_, Option<i64>>(3)? {
-                tx.execute("INSERT INTO pending VALUES(?,?)", params![id, pending])?;
+    for (ticket, id, rev, pending_rev, original, was_readable, snapshot) in candidates {
+        let Ok(head) = project(domain, &id, rev, Some(&snapshot)) else {
+            continue;
+        };
+        let normalized = normalize_original(domain, &original);
+        let semantically_equivalent = normalized.as_ref().is_some_and(|local| {
+            local["id"] == id && local["revision"] == rev && compare(local, &head).is_ok()
+        });
+
+        if semantically_equivalent {
+            if !was_readable {
+                tx.execute(
+                    &format!("INSERT OR REPLACE INTO {table}(id,revision,data) VALUES(?,?,?)"),
+                    params![id, rev, head.to_string()],
+                )?;
+                if let Some(pending) = pending_rev {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO pending VALUES(?,?)",
+                        params![id, pending],
+                    )?;
+                }
             }
             tx.execute(
-                "UPDATE document_recovery SET readable=1 WHERE ticket=?",
-                [r.get::<_, i64>(0)?],
+                "UPDATE document_recovery SET readable=1, resolved=1, state=? WHERE ticket=?",
+                params![RecoveryState::Resolved.as_str(), ticket],
+            )?;
+            let _ = crate::replication::apply(tx, domain, table, &id);
+            changed = true;
+        } else if !was_readable {
+            tx.execute(
+                &format!("INSERT OR REPLACE INTO {table}(id,revision,data) VALUES(?,?,?)"),
+                params![id, rev, head.to_string()],
+            )?;
+            if let Some(pending) = pending_rev {
+                tx.execute(
+                    "INSERT OR REPLACE INTO pending VALUES(?,?)",
+                    params![id, pending],
+                )?;
+            }
+            tx.execute(
+                "UPDATE document_recovery SET readable=1, reason_code=?, state=? WHERE ticket=?",
+                params![
+                    RecoveryReason::DivergentContent.as_str(),
+                    RecoveryState::NeedsReview.as_str(),
+                    ticket
+                ],
             )?;
             changed = true;
         }
@@ -163,31 +300,51 @@ pub(super) fn rebuild(tx: &Transaction, domain: Domain, table: &str) -> Result<u
             .as_ref()
             .and_then(|s| serde_json::from_str::<Value>(&s.1).ok());
         let head = project(domain, &id, rev, snapshot.as_deref());
-        let reason = match (&row, &head) {
-            (_, Err(reason)) => *reason,
-            (None, _) => "Missing or unreadable local document",
-            (Some(r), _) if r["id"] != id || r["revision"] != rev => {
-                "Identity or revision mismatch"
-            }
-            (Some(r), Ok(_)) if haru_model::validate(domain, r).is_err() => {
-                "Invalid local document"
-            }
+        let (reason_code, state, reason) = match (&row, &head) {
+            (_, Err((code, reason))) => (
+                *code,
+                if *code == RecoveryReason::RequiresNewerClient {
+                    RecoveryState::AwaitingUpgrade
+                } else {
+                    RecoveryState::NeedsReview
+                },
+                *reason,
+            ),
+            (None, _) => (
+                RecoveryReason::InvalidLocalRecord,
+                RecoveryState::NeedsReview,
+                "Missing or unreadable local document",
+            ),
+            (Some(r), _) if r["id"] != id || r["revision"] != rev => (
+                RecoveryReason::InvalidLocalRecord,
+                RecoveryState::NeedsReview,
+                "Identity or revision mismatch",
+            ),
+            (Some(r), Ok(_)) if haru_model::validate(domain, r).is_err() => (
+                RecoveryReason::InvalidLocalRecord,
+                RecoveryState::NeedsReview,
+                "Invalid local document",
+            ),
             (Some(r), Ok(h)) => match compare(r, h) {
                 Ok(()) => {
                     count += 1;
                     continue;
                 }
-                Err(reason) => reason,
+                Err(reason) => (
+                    RecoveryReason::DivergentContent,
+                    RecoveryState::NeedsReview,
+                    reason,
+                ),
             },
         };
         // A snapshot with no row has no reliable local revision. Don't
         // resurrect it automatically (it may have been deliberately purged).
         let readable = stored.is_some() && head.is_ok();
-        tx.execute("INSERT INTO document_recovery(entity,revision,original,snapshot,reason,readable,pending_revision)
-            VALUES(?1,?2,?3,?4,?5,?6,(SELECT revision FROM pending WHERE id=?1))",
-            params![id,rev,stored.as_ref().map(|s| &s.1),snapshot,reason,readable])?;
+        tx.execute("INSERT INTO document_recovery(entity,revision,original,snapshot,reason,readable,pending_revision,reason_code,state)
+            VALUES(?1,?2,?3,?4,?5,?6,(SELECT revision FROM pending WHERE id=?1),?7,?8)",
+            params![id,rev,stored.as_ref().map(|s| &s.1),snapshot,reason,readable,reason_code.as_str(),state.as_str()])?;
         if readable {
-            let mut recovered = head?;
+            let mut recovered = head.map_err(|(_, e)| e)?;
             if let Some(local) = &row {
                 // Keep the visible task rollup if it was computed locally.
                 if domain == Domain::Tasks
@@ -263,16 +420,39 @@ impl Store {
         } else if !matches!(command, "list" | "retry") {
             return Err("Unknown recovery option".into());
         }
-        let mut q = self.db.prepare(&format!("SELECT d.ticket,d.reason,d.original,d.readable,r.data
+        let mut q = self.db.prepare(&format!("SELECT d.ticket,d.entity,d.revision,d.reason,d.original,d.readable,r.data,d.reason_code,d.state
             FROM document_recovery d LEFT JOIN {} r ON r.id=d.entity WHERE d.resolved=0 ORDER BY d.ticket",self.table))?;
         let rows = q
             .query_map([], |r| {
-                let original = r.get::<_, Option<String>>(2)?;
-                let current = r.get::<_, Option<String>>(4)?;
-                Ok(
-                    json!({"ticket":r.get::<_,i64>(0)?,"reason":r.get::<_,String>(1)?,
-                "original":original,"current":current,"readable":r.get::<_,bool>(3)?}),
-                )
+                let original = r.get::<_, Option<String>>(4)?;
+                let current = r.get::<_, Option<String>>(6)?;
+                let readable = r.get::<_, bool>(5)?;
+                let reason = r.get::<_, String>(3)?;
+                let reason_code = r
+                    .get::<_, Option<String>>(7)?
+                    .unwrap_or_else(|| {
+                        if readable {
+                            RecoveryReason::DivergentContent.as_str().to_owned()
+                        } else {
+                            RecoveryReason::InvalidReplica.as_str().to_owned()
+                        }
+                    });
+                let state = r
+                    .get::<_, Option<String>>(8)?
+                    .unwrap_or_else(|| RecoveryState::NeedsReview.as_str().to_owned());
+                Ok(json!({
+                    "ticket": r.get::<_, i64>(0)?,
+                    "entity": r.get::<_, String>(1)?,
+                    "revision": r.get::<_, i64>(2)?,
+                    "reason": reason,
+                    "reasonCode": reason_code,
+                    "state": state,
+                    "original": original,
+                    "current": current,
+                    "readable": readable,
+                    "hasLocalVersion": original.is_some(),
+                    "hasHistoryVersion": current.is_some() && readable,
+                }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"rows":rows}))
@@ -287,7 +467,12 @@ impl Store {
         let original:String = tx.query_row(
             "SELECT original FROM document_recovery WHERE ticket=? AND resolved=0 AND readable=0 AND original IS NOT NULL",
             [ticket],|r|r.get(0)).optional()?.ok_or("No isolated document to copy.")?;
-        let source: Value = serde_json::from_str(&original)?;
+        let parsed: Value = serde_json::from_str(&original)?;
+        let source = if rich::compat::is_v1(&parsed) {
+            rich::compat::migrate_v1(&parsed)?
+        } else {
+            parsed
+        };
         if source.get("kind").is_some() || source["purged"] == true {
             return Err("Export this record for manual recovery.".into());
         }
@@ -361,15 +546,20 @@ impl Store {
             tx.query_row("SELECT snapshot FROM documents WHERE id=?", [&id], |r| {
                 r.get(0)
             })?;
-        let head = project(self.domain, &id, rev, Some(&snapshot))?;
+        let head = project(self.domain, &id, rev, Some(&snapshot)).map_err(|(_, e)| e)?;
         compare(&row, &head)?;
         tx.execute(
-            "UPDATE document_recovery SET resolved=1 WHERE ticket=?",
-            [ticket],
+            "UPDATE document_recovery SET resolved=1, state=? WHERE ticket=?",
+            params![RecoveryState::Resolved.as_str(), ticket],
         )?;
         if local {
-            let original: Value =
+            let parsed: Value =
                 serde_json::from_str(data.as_deref().ok_or("Missing original document")?)?;
+            let original = if rich::compat::is_v1(&parsed) {
+                rich::compat::migrate_v1(&parsed)?
+            } else {
+                parsed
+            };
             if original["id"] != id || original["revision"] != rev {
                 return Err("The original document has a different identity or revision.".into());
             }
@@ -614,14 +804,37 @@ mod tests {
         assert_eq!(store.rows()?.len(), 1);
         let before = store.recovery("retry", None)?;
         assert_eq!(before["rows"][0]["readable"], false);
+        // Restoring an identical snapshot auto-resolves the ticket under the same identity.
         store.db.execute(
             "UPDATE documents SET snapshot=? WHERE id='rich'",
-            [snapshot],
+            [&snapshot],
         )?;
         let after = store.recovery("retry", None)?;
-        assert_eq!(after["rows"][0]["ticket"], before["rows"][0]["ticket"]);
-        assert_eq!(after["rows"][0]["readable"], true);
-        store.recovery("history", after["rows"][0]["ticket"].as_i64())?;
+        assert_eq!(after["rows"], json!([]));
+        assert_eq!(store.rows()?.len(), 2);
+        assert_eq!(store.recovery_count()?, 0);
+
+        // When local content diverges from the restored snapshot, retry marks it readable
+        // without duplicating the ticket and waits for manual review.
+        store.db.execute_batch(
+            "UPDATE notes SET data=json_set(data,'$.title','Unsaved edit') WHERE id='rich';
+             UPDATE documents SET snapshot=x'00' WHERE id='rich'",
+        )?;
+        store.reconcile_documents()?;
+        let divergent_before = store.recovery("retry", None)?;
+        assert_eq!(divergent_before["rows"][0]["readable"], false);
+        store.db.execute(
+            "UPDATE documents SET snapshot=? WHERE id='rich'",
+            [&snapshot],
+        )?;
+        let divergent_after = store.recovery("retry", None)?;
+        assert_eq!(
+            divergent_after["rows"][0]["ticket"],
+            divergent_before["rows"][0]["ticket"]
+        );
+        assert_eq!(divergent_after["rows"][0]["readable"], true);
+        assert_eq!(divergent_after["rows"][0]["reasonCode"], "divergentContent");
+        store.recovery("history", divergent_after["rows"][0]["ticket"].as_i64())?;
         assert_eq!(store.rows()?.len(), 2);
         assert_eq!(store.recovery_count()?, 0);
         Ok(())

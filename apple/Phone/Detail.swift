@@ -11,6 +11,9 @@ struct PhoneDetail: View {
   #if TASKS || NOTES
   @ViewState private var editingTitle = false
   #endif
+  #if TASKS
+  @StateObject private var titleCompletion = TaskCompletionController()
+  #endif
   @ViewState private var showingProperties = false
 
   private func closeDetail() {
@@ -21,8 +24,12 @@ struct PhoneDetail: View {
     TaskViewport { documentBody(row) }.id(row.id).environment(\.nativeInspectorControls, true)
   }
 
+  @ViewBuilder
   private func documentBody(_ row: Row) -> some View {
-      VStack(alignment: .leading, spacing: 18) {
+      let readOnly = row.trashed || w.isReadOnly(row.id)
+      VStack(alignment: .leading, spacing: 14) {
+        DocumentRecoveryNotice(library: w, id: row.id)
+        VStack(alignment: .leading, spacing: 18) {
         #if JOURNAL
           VStack(alignment: .leading, spacing: 10) {
             EntryTitleField(w: w, row: row).id(row.id)
@@ -52,12 +59,21 @@ struct PhoneDetail: View {
               .buttonStyle(.plain)
               .haruTooltip("Copy identifier")
             }
-            if editingTitle { TitleSuggestions(w: w, row: row) }
           #endif
           HStack {
             #if TASKS
               TaskStateControl(w: w, row: row, size: 22, hitTarget: 44)
-              TaskTitleField(text: w.binding(row, \.title), editing: $editingTitle)
+              TaskTitleField(text: w.binding(row, \.title), editing: $editingTitle, completion: titleCompletion)
+                .onAppear {
+                  titleCompletion.configure(library: w, excludingTaskID: row.id, enableDuplicates: false) { action in
+                    Todo.applyCompletionAction(action, to: row.id, in: w)
+                  }
+                }
+                .onChange(of: row.id) { _, newID in
+                  titleCompletion.configure(library: w, excludingTaskID: newID, enableDuplicates: false) { action in
+                    Todo.applyCompletionAction(action, to: newID, in: w)
+                  }
+                }
             #else
               TaskTitleField(text: w.binding(row, \.title), editing: $editingTitle,
                 placeholder: "Add title", accessibilityTitle: "Add title", style: .title1)
@@ -88,7 +104,8 @@ struct PhoneDetail: View {
             }.padding(.vertical, 12)
           }.foregroundStyle(.secondary)
         #endif
-      }.padding(.horizontal, 20).padding(.vertical, 12).disabled(row.trashed)
+        }.disabled(readOnly)
+      }.padding(.horizontal, 20).padding(.vertical, 12)
   }
 
   var body: some View {

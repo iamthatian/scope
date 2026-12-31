@@ -23,9 +23,29 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     observeSemanticEdits()
     if window == nil {
       renders.cancel()
+      endMoveDrag(resetCancelled: true)
       stopObservingExternalViewport()
+      if let obs = outlineJumpObserver {
+        NotificationCenter.default.removeObserver(obs)
+        outlineJumpObserver = nil
+      }
     } else {
       observeExternalViewport()
+      if outlineJumpObserver == nil {
+        outlineJumpObserver = NotificationCenter.default.addObserver(
+          forName: .haruOutlineJumpToOffset, object: nil, queue: .main
+        ) { [weak self] note in
+          guard let offset = note.userInfo?["offset"] as? Int else { return }
+          MainActor.assumeIsolated {
+            guard let self, self.window != nil else { return }
+            let clamped = min(max(0, offset), (self.string as NSString).length)
+            let target = NSRange(location: clamped, length: 0)
+            self.setSelectedRange(target)
+            self.scrollRangeToVisible(target)
+            self.window?.makeFirstResponder(self)
+          }
+        }
+      }
       if richEditing { refreshFormatting() }
     }
   }
@@ -33,6 +53,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   // MARK: - Outer scroll notifications for fits-content editors
 
   private var externalViewportObservers: [NSObjectProtocol] = []
+  private var outlineJumpObserver: NSObjectProtocol?
   private weak var externalViewportClip: NSClipView?
   private var lastExternalRect: NSRect?
 
@@ -601,9 +622,22 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     _ = HaruBlockSentinel.removeIfPresent(in: storage, undoManager: undoManager)
   }
 
+  /// Removes the view-only EOF sentinel ONLY when the incoming edit actually
+  /// touches EOF, avoiding offscreen EOF layout invalidation during mid-document edits.
+  private func removeTrailingSentinelIfTouchingEOF(_ range: NSRange) {
+    guard let storage = textStorage, HaruBlockSentinel.hasSentinel(in: storage) else { return }
+    let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
+    let effective = range.location == NSNotFound ? selectedRange() : range
+    if NSMaxRange(effective) >= logicalLen {
+      removeTrailingSentinel()
+    }
+  }
+
   private func reconcileTrailingSentinel() {
     guard let storage = textStorage else { return }
     let enabled = richEditing && !sourceMode
+    let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
+    let caretAtEOF = selectedRange().location >= logicalLen
     projection.suppressingSentinelChanges = true
     let changed: Bool
     do {
@@ -613,7 +647,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         enabled: enabled,
         hasMarkedText: hasMarkedText(),
         typingAttributes: typingAttributes,
-        undoManager: undoManager
+        undoManager: undoManager,
+        updateAttributes: caretAtEOF
       )
     }
     if changed {
@@ -642,7 +677,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-    removeTrailingSentinel()
+    removeTrailingSentinelIfTouchingEOF(replacementRange)
     super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
   }
 
@@ -945,8 +980,60 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   var onMediaLayout: (() -> Void)?
-  private var dragThumbnail: NSImageView?
+  private final class MoveInsertionGuideView: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+      NSColor.controlAccentColor.setFill()
+      NSBezierPath(roundedRect: bounds, xRadius: 1.5, yRadius: 1.5).fill()
+    }
+  }
+
+  private final class MoveDragPreviewView: NSView {
+    private let imageView = NSImageView()
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(image: CGImage) {
+      let maxW: CGFloat = 136
+      let maxH: CGFloat = 92
+      let w = CGFloat(max(1, image.width))
+      let h = CGFloat(max(1, image.height))
+      let scale = min(maxW / w, maxH / h, 1)
+      let size = NSSize(width: max(48, round(w * scale)), height: max(36, round(h * scale)))
+      super.init(frame: NSRect(origin: .zero, size: size))
+      wantsLayer = true
+      layer?.cornerRadius = 8
+      layer?.masksToBounds = false
+      layer?.shadowColor = NSColor.black.cgColor
+      layer?.shadowOpacity = 0.24
+      layer?.shadowRadius = 10
+      layer?.shadowOffset = CGSize(width: 0, height: -4)
+
+      imageView.frame = bounds
+      imageView.autoresizingMask = [.width, .height]
+      imageView.image = NSImage(cgImage: image, size: size)
+      imageView.imageScaling = .scaleAxesIndependently
+      imageView.wantsLayer = true
+      imageView.layer?.cornerRadius = 8
+      imageView.layer?.masksToBounds = true
+      imageView.layer?.borderColor = NSColor.separatorColor.cgColor
+      imageView.layer?.borderWidth = 0.5
+      alphaValue = 0.94
+      addSubview(imageView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+  }
+
   private var insertionGuide: NSView?
+  private var moveDragPreview: MoveDragPreviewView?
+  private weak var activeMoveEmbed: HaruEmbedAttachment?
+  private var moveAutoScrollTimer: Timer?
+  private var moveEventMonitor: Any?
+  private var moveCursorPushed = false
+  private var moveDragCancelled = false
+  private var lastMoveGap: BlockDropResolver.DropGap?
 
   private func wireMedia(_ embed: HaruEmbedAttachment) {
     if embed.kindRaw == "bookmark" {
@@ -974,23 +1061,150 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       onMediaLayout?()
     }
     guard embed.kindRaw == "image" || embed.kindRaw == "video" else { return }
-    embed.onMove = { [weak self, weak embed] image, location, finished in
-      guard let self, let embed, let host = embed.mediaHost else { return }
-      let local = CGPoint(x: location.x, y: host.isFlipped ? location.y : host.bounds.height - location.y)
-      trackMove(embed, image: image, point: convert(local, from: host), finished: finished)
+    embed.onMove = { [weak self, weak embed] image, windowPoint, finished in
+      guard let self, let embed else { return }
+      trackMove(embed, image: image, windowPoint: windowPoint, finished: finished)
     }
   }
 
-  private func trackMove(_ embed: HaruEmbedAttachment, image: CGImage?, point: CGPoint, finished: Bool) {
-    defer {
-      if finished {
-        dragThumbnail?.removeFromSuperview()
-        insertionGuide?.removeFromSuperview()
-        dragThumbnail = nil
-        insertionGuide = nil
+  private func activeDocumentScrollView() -> NSScrollView? {
+    if let outer = outerDocumentScrollView { return outer }
+    if let scroll = enclosingScrollView, scroll.documentView === self { return scroll }
+    return HaruDocumentScrollCoordinator.parentDocumentScrollView(for: self)
+  }
+
+  private func endMoveDrag(resetCancelled: Bool) {
+    moveAutoScrollTimer?.invalidate()
+    moveAutoScrollTimer = nil
+    if let monitor = moveEventMonitor {
+      NSEvent.removeMonitor(monitor)
+      moveEventMonitor = nil
+    }
+    if moveCursorPushed {
+      NSCursor.pop()
+      moveCursorPushed = false
+    }
+    insertionGuide?.removeFromSuperview()
+    insertionGuide = nil
+    moveDragPreview?.removeFromSuperview()
+    moveDragPreview = nil
+    activeMoveEmbed = nil
+    lastMoveGap = nil
+    if resetCancelled { moveDragCancelled = false }
+  }
+
+  private func startMoveDrag(for embed: HaruEmbedAttachment, image: CGImage?) {
+    activeMoveEmbed = embed
+    selectEmbed(id: embed.embedID)
+    if let image {
+      let preview = MoveDragPreviewView(image: image)
+      addSubview(preview, positioned: .above, relativeTo: nil)
+      preview.layer?.zPosition = 9998
+      moveDragPreview = preview
+    }
+    let guide = MoveInsertionGuideView()
+    guide.wantsLayer = true
+    guide.isHidden = true
+    addSubview(guide, positioned: .above, relativeTo: nil)
+    guide.layer?.zPosition = 9999
+    insertionGuide = guide
+    if !moveCursorPushed {
+      NSCursor.closedHand.push()
+      moveCursorPushed = true
+    }
+    if moveEventMonitor == nil {
+      moveEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .keyDown]) { [weak self] event in
+        if event.type == .leftMouseUp {
+          let loc = event.locationInWindow
+          MainActor.assumeIsolated {
+            self?.finishMoveDrag(windowPoint: loc)
+          }
+          return event
+        }
+        if event.type == .keyDown, event.keyCode == 53 {
+          MainActor.assumeIsolated {
+            self?.moveDragCancelled = true
+            self?.endMoveDrag(resetCancelled: false)
+          }
+          return nil
+        }
+        return event
       }
     }
-    guard isEditable, !hasMarkedText(), let window, let storage = textStorage else { return }
+    if moveAutoScrollTimer == nil {
+      let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated { self?.tickMoveAutoScroll() }
+      }
+      RunLoop.main.add(timer, forMode: .common)
+      moveAutoScrollTimer = timer
+    }
+  }
+
+  private func finishMoveDrag(windowPoint: CGPoint) {
+    guard let embed = activeMoveEmbed else { return }
+    let point = convert(windowPoint, from: nil)
+    let gap = updateMoveGuide(for: embed, at: point) ?? lastMoveGap
+    let inBounds: Bool
+    if let scroll = activeDocumentScrollView() {
+      let ptInScroll = scroll.convert(windowPoint, from: nil)
+      inBounds = scroll.bounds.insetBy(dx: -48, dy: -48).contains(ptInScroll)
+    } else {
+      inBounds = visibleRect.insetBy(dx: -48, dy: -48).contains(point)
+    }
+    endMoveDrag(resetCancelled: true)
+    if let gap, inBounds {
+      moveBlock(embed, to: gap.insertionOffset)
+    }
+  }
+
+  private func positionMovePreview(at point: CGPoint) {
+    guard let preview = moveDragPreview else { return }
+    let size = preview.frame.size
+    let x = min(max(4, point.x + 12), max(4, bounds.width - size.width - 4))
+    let y = point.y + 14
+    preview.frame = NSRect(origin: NSPoint(x: x, y: y), size: size)
+  }
+
+  private func tickMoveAutoScroll() {
+    guard let embed = activeMoveEmbed, let window else {
+      endMoveDrag(resetCancelled: true)
+      return
+    }
+    let windowPoint = window.mouseLocationOutsideOfEventStream
+    if (NSEvent.pressedMouseButtons & 1) == 0 {
+      finishMoveDrag(windowPoint: windowPoint)
+      return
+    }
+    if let scroll = activeDocumentScrollView() {
+      let clip = scroll.contentView
+      let ptInClip = clip.convert(windowPoint, from: nil)
+      let delta = BlockDropResolver.autoScrollDelta(
+        pointerYInClip: ptInClip.y - clip.bounds.minY,
+        clipHeight: clip.bounds.height,
+        isFlipped: clip.isFlipped
+      )
+      if delta != 0 {
+        var target = clip.bounds
+        target.origin.y += clip.isFlipped ? delta : -delta
+        let constrained = clip.constrainBoundsRect(target)
+        if abs(constrained.minY - clip.bounds.minY) > 0.25 {
+          clip.scroll(to: constrained.origin)
+          scroll.reflectScrolledClipView(clip)
+        }
+      }
+    }
+    let localPoint = convert(windowPoint, from: nil)
+    positionMovePreview(at: localPoint)
+    updateMoveGuide(for: embed, at: localPoint)
+  }
+
+  @discardableResult
+  private func updateMoveGuide(for embed: HaruEmbedAttachment, at point: CGPoint) -> BlockDropResolver.DropGap? {
+    guard isEditable, !hasMarkedText(), let window, let storage = textStorage else {
+      insertionGuide?.isHidden = true
+      lastMoveGap = nil
+      return nil
+    }
     let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
     let text = storage.mutableString
     let sourceOffset = currentEmbeds().first(where: {
@@ -1004,6 +1218,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       sourceBlock = NSRange(location: NSNotFound, length: 0)
     }
 
+    let visibleBand = visibleTextRange(for: visibleRect.insetBy(dx: 0, dy: -160))
     let gap = BlockDropResolver.resolveDropGap(
       at: point.y,
       sourceBlock: sourceBlock,
@@ -1012,6 +1227,11 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       rectForRange: { [weak self] range in
         guard let self else { return nil }
         if let box = self.blockBounds(for: range, ensureLayout: false) { return box }
+        if NSIntersectionRange(range, visibleBand).length > 0,
+          let box = self.blockBounds(for: range, ensureLayout: true)
+        {
+          return box
+        }
         var actual = NSRange()
         let screen = self.firstRect(forCharacterRange: NSRange(location: range.location, length: 0), actualRange: &actual)
         guard screen.height > 0 else { return nil }
@@ -1019,39 +1239,48 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       }
     )
 
-    if finished {
-      if let gap, visibleRect.insetBy(dx: -8, dy: -8).contains(point) {
-        moveBlock(embed, to: gap.insertionOffset)
-      }
-      return
-    }
-    if dragThumbnail == nil {
-      selectEmbed(id: embed.embedID)
-      let guide = NSView()
-      guide.wantsLayer = true
-      guide.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-      addSubview(guide)
-      insertionGuide = guide
-      let thumb = NSImageView()
-      if let image { thumb.image = NSImage(cgImage: image, size: .zero) }
-      thumb.imageScaling = .scaleProportionallyUpOrDown
-      thumb.alphaValue = 0.82
-      addSubview(thumb)
-      dragThumbnail = thumb
-    }
-    dragThumbnail?.frame = NSRect(x: point.x - 70, y: point.y - 46, width: 140, height: 92)
+    lastMoveGap = gap
     if let gap {
+      let pad = textContainer?.lineFragmentPadding ?? 0
+      let guideX = textContainerOrigin.x + pad
+      let containerWidth = (textContainer?.size.width ?? bounds.width) - pad * 2
+      let maxGuideWidth = max(24, bounds.width - guideX - pad)
+      let guideWidth = min(maxGuideWidth, max(24, containerWidth))
+      let guideY = min(max(2, gap.guideY), max(2, bounds.height - 2))
       insertionGuide?.isHidden = false
-      insertionGuide?.frame = NSRect(x: 0, y: gap.guideY - 1, width: bounds.width, height: 2)
+      insertionGuide?.frame = NSRect(x: guideX, y: guideY - 1.5, width: guideWidth, height: 3)
+      insertionGuide?.needsDisplay = true
     } else {
       insertionGuide?.isHidden = true
     }
+    return gap
   }
 
-  /// Reorders any visual block (paragraph, heading, callout, code block, list item,
-  /// divider, table, equation, diagram, or media) to a canonical inter-block gap offset
-  /// as a single atomic undoable transaction.
-  func moveVisualBlock(_ blockRange: NSRange, to destination: Int) {
+  private func trackMove(_ embed: HaruEmbedAttachment, image: CGImage?, windowPoint: CGPoint, finished: Bool) {
+    if moveDragCancelled {
+      if finished { moveDragCancelled = false }
+      return
+    }
+    guard isEditable, !hasMarkedText(), window != nil else {
+      if finished { endMoveDrag(resetCancelled: true) }
+      return
+    }
+    if finished {
+      finishMoveDrag(windowPoint: windowPoint)
+      return
+    }
+    if activeMoveEmbed == nil {
+      startMoveDrag(for: embed, image: image)
+    }
+    let point = convert(windowPoint, from: nil)
+    positionMovePreview(at: point)
+    updateMoveGuide(for: embed, at: point)
+  }
+
+  /// Internal range-move primitive used by embedded-object repositioning and
+  /// outline section transformations. Ordinary paragraphs are never exposed as
+  /// draggable objects in the writing surface (V3 Section 9.1).
+  func moveEmbeddedRange(_ blockRange: NSRange, to destination: Int) {
     guard isEditable, !hasMarkedText(), let storage = textStorage else { return }
     let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
     let base = baseFont ?? font ?? HaruDocumentTypography.bodyFont()
@@ -1076,7 +1305,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     let rawBlock = source.lineRange(for: NSRange(location: offset, length: 1))
     let block = NSRange(location: rawBlock.location, length: min(NSMaxRange(rawBlock), logicalLen) - rawBlock.location)
     guard source.substring(with: block).trimmingCharacters(in: .newlines) == "\u{fffc}" else { return }
-    moveVisualBlock(block, to: destination)
+    moveEmbeddedRange(block, to: destination)
   }
 
   /// Installs or updates native `HaruTableAttachment` views for every collapsed table
@@ -1568,6 +1797,20 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       return
     }
     let base = baseFont ?? font ?? HaruDocumentTypography.bodyFont()
+    if action.command == "wrap" {
+      applyReplacement(EditorReplacement(triggerRange, NSAttributedString(string: ""),
+        selection: NSRange(location: triggerRange.location, length: 0)))
+      let map: [String: (String, Any)] = [
+        "**": ("bold", "1"), "*": ("italic", "1"), "~~": ("strike", "1"),
+        "++": ("underline", "1"), "==": ("highlight", "yellow"), "`": ("code", "1"),
+      ]
+      if let (name, value) = map[action.marker] {
+        var next = typingAttributes
+        next[RichRun.key(name)] = value
+        typingAttributes = next
+      }
+      return
+    }
     guard let (patch, attributes) = Formatting.slashStyle(action, in: storage, trigger: triggerRange, base: base)
     else { return }
     applyReplacement(patch)
@@ -1586,6 +1829,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   func executeSlashCommand(_ command: String, replacing triggerRange: NSRange) {
+    removeTrailingSentinelIfTouchingEOF(triggerRange)
     if command == "collapse", richEditing, isEditable, !hasMarkedText(),
       let storage = textStorage, NSMaxRange(triggerRange) <= storage.length {
       let ns = string as NSString
@@ -1709,7 +1953,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   private func applyReplacement(_ patch: EditorReplacement, removedSnapshot: NSAttributedString? = nil) {
     guard isEditable, !hasMarkedText(), let storage = textStorage else { return }
-    removeTrailingSentinel()
+    removeTrailingSentinelIfTouchingEOF(patch.range)
     guard patch.valid(in: storage) else {
       reconcileTrailingSentinel()
       return
@@ -1821,6 +2065,11 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     -> Bool
   {
     if richEditing, ["template","footnote","formula","row","column"].contains(action) {
+      if action == "footnote" {
+        removeTrailingSentinel()
+      } else {
+        removeTrailingSentinelIfTouchingEOF(selectedRange())
+      }
       guard isEditable, !hasMarkedText(), let storage = textStorage,
         let (range, part) = Formatting.insertion(action, label: label, storage: storage, selection: selectedRange()) else { return false }
       replaceRich(range, with: part, select: action == "formula")
@@ -2550,7 +2799,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     }
     if richEditing, !applying, !hasMarkedText(), let value, input is String {
       if richInput(value, range: range) { return }
-      removeTrailingSentinel()
+      removeTrailingSentinelIfTouchingEOF(range)
       return super.insertText(input, replacementRange: range)
     }
     if !sourceMode, value == " ", singleCaret, !insideCode(selectedRange().location),
@@ -2560,7 +2809,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       let s = string as NSString
       let previous = s.character(at: selectedRange().location - 1)
       guard let scalar = Unicode.Scalar(previous), "-*+.)]".unicodeScalars.contains(scalar) else {
-        removeTrailingSentinel()
+        removeTrailingSentinelIfTouchingEOF(range)
         return super.insertText(input, replacementRange: range)
       }
       let start = s.lineRange(for: selectedRange()).location
@@ -2574,7 +2823,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         return
       }
     }
-    removeTrailingSentinel()
+    removeTrailingSentinelIfTouchingEOF(range)
     super.insertText(input, replacementRange: range)
   }
 
@@ -3904,14 +4153,14 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   override func deleteBackward(_ sender: Any?) {
     if !leaveQuote(onReturn: false), !deleteBlock(backwards: true) {
-      removeTrailingSentinel()
+      removeTrailingSentinelIfTouchingEOF(selectedRange())
       super.deleteBackward(sender)
     }
   }
 
   override func deleteForward(_ sender: Any?) {
     if !deleteBlock(backwards: false) {
-      removeTrailingSentinel()
+      removeTrailingSentinelIfTouchingEOF(selectedRange())
       super.deleteForward(sender)
     }
   }

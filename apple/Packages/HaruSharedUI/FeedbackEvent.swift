@@ -32,6 +32,7 @@ enum FeedbackFeature: String, Hashable, Sendable {
   case reminders
   case sync
   case attachments
+  case recovery
 }
 
 /// Presentation scope for a feedback item.

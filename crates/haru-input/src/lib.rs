@@ -271,7 +271,9 @@ fn complete(
     } else {
         let mut best: Vec<(u8, &Candidate)> = Vec::with_capacity(9);
         for &c in options.iter().filter(|c| {
-            c.kind == kind || (kind == Blocked && c.kind == Reference && c.domain == Domain::Tasks)
+            c.kind == kind
+                || (kind == Blocked && c.kind == Reference && c.domain == Domain::Tasks)
+                || (kind == Person && matches!(c.kind, Reference | Destination))
         }) {
             // A full prefix shortlist can only be improved by an exact match.
             // Most candidates already use composed names. Avoid allocating a folded
@@ -305,12 +307,29 @@ fn complete(
         for (rank, c) in best {
             let insert = if kind == Blocked {
                 format!("/blocked:\"{}\"", c.name.replace('"', ""))
-            } else if kind == Reference {
+            } else if c.kind == Reference {
                 format!("[{}]({})", c.name.replace(['[', ']'], ""), c.id)
+            } else if kind == Person && c.kind == Destination {
+                format!("@{}", c.name)
             } else {
-                token(kind, &c.name)
+                token(c.kind, &c.name)
             };
-            offer(&c.id, &c.name, insert, rank, c.domain)
+            let emitted_kind = if kind == Person && c.kind != Person {
+                c.kind
+            } else {
+                kind
+            };
+            let position = matches.partition_point(|(r, _)| *r >= rank);
+            if position < 8 {
+                matches.insert(
+                    position,
+                    (
+                        rank,
+                        json!({"kind":emitted_kind,"name":c.name,"id":c.id,"insert":insert,"domain":c.domain}),
+                    ),
+                );
+                matches.truncate(8);
+            }
         }
     }
     matches.into_iter().map(|(_, v)| v).collect()

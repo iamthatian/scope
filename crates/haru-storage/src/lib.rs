@@ -1,8 +1,10 @@
 mod automation;
 mod calendar;
 mod capture;
+pub mod checkpoint;
 mod cipher;
 mod database;
+mod migrations;
 mod projection;
 mod reconciliation;
 mod replication;

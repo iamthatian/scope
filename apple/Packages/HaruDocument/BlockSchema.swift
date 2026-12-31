@@ -5,18 +5,40 @@ import Foundation
   import UIKit
 #endif
 
-/// Formal schema metadata for Haru's canonical block kinds, mirroring
-/// ProseMirror / Lexical node specs (atomicity, container grouping, inline-mark
-/// eligibility, drag-and-drop movability, and keyboard exit rules).
+/// Formal schema metadata for Haru's canonical node kinds, separating semantic
+/// editing roles from presentation capabilities (V3 Section 9).
 enum BlockSchema {
+  /// Defines how a node behaves during continuous native text editing.
+  enum EditingRole: Equatable, Sendable {
+    /// Ordinary continuous text (paragraphs, headings, list items).
+    case textFlow
+    /// Multi-line container holding editable child content (callouts, quotes, code).
+    case editableContainer
+    /// Single selectable non-text object (image, equation, divider).
+    case atomicObject
+    /// Specialized interactive native view (table, video, audio, diagram, drawing).
+    case interactiveObject
+  }
+
+  /// Presentation affordances, explicitly decoupled from semantic identity.
+  struct PresentationCapabilities: Equatable, Sendable {
+    let contextualControls: Bool
+    let sourceEditor: Bool
+    let resizable: Bool
+    /// Only supported embedded objects (e.g. image/video) are repositionable in the
+    /// writing surface. Ordinary paragraphs, headings, lists, and containers are NOT.
+    let repositionable: Bool
+    let collapsible: Bool
+  }
+
   struct Spec: Equatable, Sendable {
     let kind: SemanticBlocks.Kind
+    let editingRole: EditingRole
+    let capabilities: PresentationCapabilities
     /// Single selectable unit (image, video, table, equation, diagram, divider).
-    let isAtomic: Bool
+    var isAtomic: Bool { editingRole == .atomicObject || editingRole == .interactiveObject }
     /// Multi-line block container whose contiguous lines form one visual unit.
     let isContainer: Bool
-    /// Whether the block can be dragged/reordered as a unit via `BlockDropResolver`.
-    let isMovable: Bool
     /// Whether inline rich marks (bold/italic/link/etc.) are permitted inside.
     let allowsInlineMarks: Bool
     /// Whether pressing Return on an empty trailing line lifts out into a sibling paragraph.
@@ -28,35 +50,55 @@ enum BlockSchema {
   static func spec(for kind: SemanticBlocks.Kind) -> Spec {
     switch kind {
     case .paragraph:
-      return Spec(kind: kind, isAtomic: false, isContainer: false, isMovable: true,
-        allowsInlineMarks: true, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+      return Spec(
+        kind: kind, editingRole: .textFlow,
+        capabilities: PresentationCapabilities(contextualControls: false, sourceEditor: false, resizable: false, repositionable: false, collapsible: false),
+        isContainer: false, allowsInlineMarks: true, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     case .heading:
-      return Spec(kind: kind, isAtomic: false, isContainer: false, isMovable: true,
-        allowsInlineMarks: true, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+      return Spec(
+        kind: kind, editingRole: .textFlow,
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: false, repositionable: false, collapsible: true),
+        isContainer: false, allowsInlineMarks: true, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     case .quote:
-      return Spec(kind: kind, isAtomic: false, isContainer: true, isMovable: true,
-        allowsInlineMarks: true, exitsOnDoubleReturn: true, containerAttributeKey: "quote")
+      return Spec(
+        kind: kind, editingRole: .editableContainer,
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: false, repositionable: false, collapsible: true),
+        isContainer: true, allowsInlineMarks: true, exitsOnDoubleReturn: true, containerAttributeKey: "quote")
     case .list:
-      return Spec(kind: kind, isAtomic: false, isContainer: false, isMovable: true,
-        allowsInlineMarks: true, exitsOnDoubleReturn: true, containerAttributeKey: nil)
+      return Spec(
+        kind: kind, editingRole: .textFlow,
+        capabilities: PresentationCapabilities(contextualControls: false, sourceEditor: false, resizable: false, repositionable: false, collapsible: false),
+        isContainer: false, allowsInlineMarks: true, exitsOnDoubleReturn: true, containerAttributeKey: nil)
     case .code:
-      return Spec(kind: kind, isAtomic: false, isContainer: true, isMovable: true,
-        allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: "fence")
+      return Spec(
+        kind: kind, editingRole: .editableContainer,
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, repositionable: false, collapsible: true),
+        isContainer: true, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: "fence")
     case .divider:
-      return Spec(kind: kind, isAtomic: true, isContainer: false, isMovable: true,
-        allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+      return Spec(
+        kind: kind, editingRole: .atomicObject,
+        capabilities: PresentationCapabilities(contextualControls: false, sourceEditor: false, resizable: false, repositionable: false, collapsible: false),
+        isContainer: false, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     case .table:
-      return Spec(kind: kind, isAtomic: true, isContainer: true, isMovable: true,
-        allowsInlineMarks: true, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+      return Spec(
+        kind: kind, editingRole: .interactiveObject,
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: true, repositionable: false, collapsible: false),
+        isContainer: true, allowsInlineMarks: true, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     case .equation:
-      return Spec(kind: kind, isAtomic: true, isContainer: false, isMovable: true,
-        allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+      return Spec(
+        kind: kind, editingRole: .atomicObject,
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, repositionable: false, collapsible: false),
+        isContainer: false, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     case .diagram:
-      return Spec(kind: kind, isAtomic: true, isContainer: false, isMovable: true,
-        allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+      return Spec(
+        kind: kind, editingRole: .interactiveObject,
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, repositionable: false, collapsible: false),
+        isContainer: false, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     case .media, .image:
-      return Spec(kind: kind, isAtomic: true, isContainer: false, isMovable: true,
-        allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
+      return Spec(
+        kind: kind, editingRole: .atomicObject,
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: true, repositionable: true, collapsible: false),
+        isContainer: false, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     }
   }
 

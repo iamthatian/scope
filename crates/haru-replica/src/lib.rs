@@ -1,5 +1,6 @@
 //! One Loro document per entity. The local optimistic revision never travels.
 mod body;
+pub mod editor_tree;
 mod inline;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use haru_model::{field, Domain, Result};
@@ -44,12 +45,74 @@ impl Document {
         doc.config_text_style(styles);
         Ok(Self(doc))
     }
+    pub fn rich_version(&self) -> Option<i64> {
+        self.0
+            .get_map("fields")
+            .get("v:richVersion")
+            .map(|v| v.get_deep_value().to_json_value())
+            .as_ref()
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<i64>().ok())
+    }
     pub fn is_rich(&self) -> bool {
+        matches!(self.rich_version(), Some(1 | 2))
+    }
+    pub fn is_v3(&self) -> bool {
         matches!(
             self.0.get_map("fields").get("v:richVersion")
                 .map(|v| v.get_deep_value().to_json_value()).as_ref().and_then(Value::as_str),
-            Some("2")
+            Some("3")
         )
+    }
+    /// Persists a validated V3 semantic document into this entity's Loro replica
+    /// and sets the `v:richVersion = "3"` gate so V2-only clients cannot silently
+    /// overwrite or misinterpret it (V3 Section 47).
+    pub fn write_v3(
+        &self,
+        domain: Domain,
+        id: &str,
+        v3: &haru_model::editor_v3::DocumentV3,
+        peer: u64,
+    ) -> Result<Change> {
+        self.0
+            .set_peer_id(peer)
+            .map_err(haru_model::Error::replica)?;
+        let before = self.0.oplog_vv();
+        let fields = self.0.get_map("fields");
+        let old = fields.get_deep_value().to_json_value();
+        if old.get("id").is_none() {
+            fields
+                .insert("id", id)
+                .map_err(haru_model::Error::replica)?;
+            fields
+                .insert("domain", domain.name())
+                .map_err(haru_model::Error::replica)?;
+        } else if old["id"] != id || old["domain"] != domain.name() {
+            return Err("Mismatched document".into());
+        }
+        fields
+            .insert("v:richVersion", "3")
+            .map_err(haru_model::Error::replica)?;
+        let tree_replica = editor_tree::EditorTreeReplica::from_loro_doc(self.0.clone());
+        tree_replica.load_v3(v3)?;
+        let payload = self
+            .0
+            .export(ExportMode::Updates {
+                from: std::borrow::Cow::Owned(before),
+            })
+            .map_err(haru_model::Error::replica)?;
+        Ok(Change {
+            snapshot: self.snapshot()?,
+            payload,
+        })
+    }
+    /// Projects this entity's V3 semantic document directly from `v3_doc`.
+    pub fn read_v3(&self) -> Result<haru_model::editor_v3::DocumentV3> {
+        if !self.is_v3() {
+            return Err("Document is not V3".into());
+        }
+        let tree_replica = editor_tree::EditorTreeReplica::from_loro_doc(self.0.clone());
+        tree_replica.project_v3()
     }
     pub fn frontier_is_empty(&self) -> bool {
         self.0.oplog_frontiers().is_empty()
@@ -82,16 +145,32 @@ impl Document {
         Ok(status.pending.is_none())
     }
     pub fn project(&self, domain: Domain, id: &str, revision: i64) -> Result<Value> {
+        self.project_with_v3(domain, id, revision, false)
+    }
+    /// Projects an entity row from Loro. When `allow_v3` is `false` (the default for V2
+    /// clients), any `v:richVersion == "3"` replica is rejected with
+    /// `"Unsupported document version"`. When `allow_v3` is `true`, V3 replicas project
+    /// `richVersion: 3` and `richDocumentV3` directly from `v3_doc`.
+    pub fn project_with_v3(
+        &self,
+        domain: Domain,
+        id: &str,
+        revision: i64,
+        allow_v3: bool,
+    ) -> Result<Value> {
         let map = self.0.get_map("fields").get_deep_value().to_json_value();
         if map["domain"] != domain.name() || map["id"] != id {
             return Err("Loro identity mismatch".into());
         }
         let text = self.0.get_text("body");
-        if map.get("v:richVersion").is_some_and(|v| v != "2") {
-            return Err("Unsupported document version".into());
-        }
-        let rich = map["v:richVersion"] == "2";
-        let (body, embeds) = if rich {
+        let rich_version = match map.get("v:richVersion") {
+            None => None,
+            Some(v) if v == "1" => Some(1),
+            Some(v) if v == "2" => Some(2),
+            Some(v) if v == "3" && allow_v3 => Some(3),
+            Some(_) => return Err("Unsupported document version".into()),
+        };
+        let (body, embeds) = if rich_version.is_some() {
             body::rich_project(&text)
         } else {
             body::project(&text)?
@@ -165,15 +244,27 @@ impl Document {
             dependencies.sort_unstable();
             row["dependencies"] = json!(dependencies);
         }
-        if rich {
-            haru_model::rich::set_runs(&mut row, inline::Runs::rich(&text));
-            if let Some(tail) = row["richBlocks"].as_array_mut().and_then(|b| b.last_mut()) {
-                if tail["text"] == "" && map["tail"].is_string() {
-                    tail["id"] = map["tail"].clone();
+        match rich_version {
+            Some(3) => {
+                row["richVersion"] = json!(3);
+                row["richDocumentV3"] = serde_json::to_value(self.read_v3()?)?;
+            }
+            Some(2) => {
+                haru_model::rich::set_runs(&mut row, inline::Runs::rich(&text));
+                if let Some(tail) = row["richBlocks"].as_array_mut().and_then(|b| b.last_mut()) {
+                    if tail["text"] == "" && map["tail"].is_string() {
+                        tail["id"] = map["tail"].clone();
+                    }
                 }
             }
-        } else if row.get("richVersion").is_some() {
-            return Err("Unsupported document version".into());
+            Some(1) => {
+                haru_model::rich::compat::migrate_v1_runs(&mut row, inline::Runs::rich(&text))?;
+            }
+            _ => {
+                if row.get("richVersion").is_some() {
+                    return Err("Unsupported document version".into());
+                }
+            }
         }
         Ok(row)
     }
@@ -184,7 +275,13 @@ impl Document {
         let before = self.0.oplog_vv();
         let fields = self.0.get_map("fields");
         let old = fields.get_deep_value().to_json_value();
-        if old.get("v:richVersion").is_some_and(|v| v != "2")
+        let writing_v3 = row.get("richVersion") == Some(&json!(3))
+            && row.get("richDocumentV3").is_some();
+        if writing_v3 {
+            if old.get("v:richVersion").is_some_and(|v| v != "1" && v != "2" && v != "3") {
+                return Err("Unsupported document version".into());
+            }
+        } else if old.get("v:richVersion").is_some_and(|v| v != "1" && v != "2")
             || row.get("richVersion").is_some_and(|v| v != 2)
         {
             return Err("Unsupported document version".into());
@@ -348,7 +445,17 @@ impl Document {
             }
         }
         let embeds = haru_model::attachments::embeds(row);
-        if row.get("richVersion").is_some() {
+        if writing_v3 {
+            let v3: haru_model::editor_v3::DocumentV3 =
+                serde_json::from_value(row["richDocumentV3"].clone())?;
+            haru_model::editor_v3::validate(&v3)?;
+            fields
+                .insert("v:richVersion", "3")
+                .map_err(haru_model::Error::replica)?;
+            body::edit(&self.0.get_text("body"), field(row, "body")?, &embeds)?;
+            let tree_replica = editor_tree::EditorTreeReplica::from_loro_doc(self.0.clone());
+            tree_replica.load_v3(&v3)?;
+        } else if row.get("richVersion").is_some() {
             if let Some(tail) = row["richBlocks"]
                 .as_array()
                 .and_then(|b| b.last())
@@ -366,8 +473,14 @@ impl Document {
         } else {
             body::edit(&self.0.get_text("body"), field(row, "body")?, &embeds)?;
         }
-        self.finish_change(domain, id, &before,
-            row["richVersion"] == 2 || old["v:richVersion"] == "2")
+        self.finish_change(
+            domain,
+            id,
+            &before,
+            row["richVersion"] == 2
+                || old["v:richVersion"] == "2"
+                || old["v:richVersion"] == "1",
+        )
     }
 
     /// The storage layer has verified that only these independent map entries
@@ -417,18 +530,8 @@ pub fn unpack(domain: Domain, record: &str, bytes: &[u8]) -> Result<(String, Vec
         return Err("Invalid record digest".into());
     }
     let packet: Value = serde_json::from_slice(bytes)?;
-    if (packet["format"] != 1
-        && packet["format"] != 2
-        && packet["format"] != 3
-        && packet["format"] != 4
-        && packet["format"] != 5
-        && packet["format"] != 6
-        && packet["format"] != 7
-        && packet["format"] != 8
-        && packet["format"] != 9
-        && packet["format"] != 11)
-        || packet["domain"] != domain.name()
-    {
+    let format = packet["format"].as_i64().unwrap_or(0);
+    if !(1..=11).contains(&format) || packet["domain"] != domain.name() {
         return Err("Unexpected update format or domain".into());
     }
     Ok((
@@ -450,7 +553,7 @@ mod tests {
         assert!(a.import(&delta).unwrap());
     }
     #[test]
-    fn v1_packets_snapshots_and_history_are_rejected() {
+    fn v1_packets_snapshots_and_history_are_supported_and_migrated() {
         let old = Document::restore(None).unwrap();
         let fields = old.0.get_map("fields");
         fields.insert("domain", "Notes").unwrap();
@@ -465,13 +568,35 @@ mod tests {
         )
         .unwrap();
         let domain = Domain::Notes;
-        assert!(unpack(domain, &key(&payload), &payload).is_err());
+        let (id, delta) = unpack(domain, &key(&payload), &payload).unwrap();
+        assert_eq!(id, "abc");
         let doc = Document::restore(None).unwrap();
-        assert!(doc.import(&bytes).unwrap());
+        assert!(doc.import(&delta).unwrap());
+        assert_eq!(doc.rich_version(), Some(1));
+        assert!(doc.is_rich());
         let frontier = doc.frontier();
-        assert!(doc.project(domain, "abc", 1).is_err());
-        assert!(doc.project_at(domain, "abc", 1, &frontier).is_err());
-        assert!(doc.edit(domain, &json!({"id":"abc","body":"new"}), 23).is_err());
+        let projected = doc.project(domain, "abc", 1).unwrap();
+        assert_eq!(projected["richVersion"], 2);
+        assert_eq!(projected["body"], "🌱\n**literal**");
+        assert_eq!(projected["richBlocks"][0]["marks"][0]["kind"], "bold");
+        // Historical V1 frontier remains readable via project_at.
+        let past = doc.project_at(domain, "abc", 1, &frontier).unwrap();
+        assert_eq!(past, projected);
+        // Editing the V1 replica upgrades it to V2 in place while preserving history.
+        let mut edited = projected.clone();
+        edited["body"] = json!("🌱\n**literal**!");
+        edited["richBlocks"][1]["text"] = json!("**literal**!");
+        let change = doc.edit(domain, &edited, 23).unwrap();
+        let after = Document::restore(Some(&change.snapshot)).unwrap();
+        assert_eq!(after.rich_version(), Some(2));
+        assert_eq!(after.project(domain, "abc", 2).unwrap()["body"], "🌱\n**literal**!");
+        assert_eq!(after.project_at(domain, "abc", 1, &frontier).unwrap()["body"], "🌱\n**literal**");
+        // Unknown future versions and formats are still rejected.
+        let future_payload = serde_json::to_vec(
+            &json!({"format":99,"domain":"Notes","id":"abc","delta":encode(&bytes)}),
+        )
+        .unwrap();
+        assert!(unpack(domain, &key(&future_payload), &future_payload).is_err());
     }
 
     #[test]

@@ -357,7 +357,14 @@
             }.padding(12).background(.quaternary, in: .rect(cornerRadius: 10)).padding(.horizontal)
               .padding(.bottom, 8)
           }
-          if !tool.isCreationPrompt && tool != .rename {
+          if tool == .github {
+            ScrollView {
+              content
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+          } else if !tool.isCreationPrompt && tool != .rename {
             ScrollViewReader { reader in
               List { content }.listStyle(.plain).buttonStyle(.plain)
                 .onChange(of: cursor) { reader.scrollTo(cursor, anchor: .center) }
@@ -408,7 +415,7 @@
       #if os(macOS)
         .frame(
           width: 450,
-          height: (tool.isCreationPrompt || tool == .rename) ? 150 : (tool == .schedule ? 650 : 400))
+          height: (tool.isCreationPrompt || tool == .rename) ? 150 : (tool == .schedule ? 650 : (tool == .github ? 280 : 400)))
       #else
         .presentationDetents(
           (tool.isCreationPrompt || tool == .rename) ? [.height(180)] : [.medium, .large])

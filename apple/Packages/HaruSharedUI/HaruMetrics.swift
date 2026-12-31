@@ -18,11 +18,23 @@ enum HaruMetrics {
     static let iconTextSpacing: CGFloat = 7
     static let hierarchyIndent: CGFloat = 18
     static let padding: CGFloat = 6
-    static let cornerRadius: CGFloat = 10
+    static var cornerRadius: CGFloat {
+      #if os(macOS)
+        20
+      #else
+        12
+      #endif
+    }
     static let maxHeight: CGFloat = 360
     static let rowSpacing: CGFloat = 0
-    static let rowInset = HaruMetrics.inputHorizontalPadding
-    static let rowRadius = cornerRadius - 4
+    static var rowInset: CGFloat {
+      #if os(macOS)
+        10
+      #else
+        HaruMetrics.inputHorizontalPadding
+      #endif
+    }
+    static var rowRadius: CGFloat { min(cornerRadius - padding, rowHeight / 2) }
     static let accessorySize: CGFloat = 12
     static let searchGap: CGFloat = 4
     static let compactWidth: CGFloat = 196
@@ -165,7 +177,7 @@ enum HaruMetrics {
   /// Popover and dropdown surface corner radius.
   static var popoverCornerRadius: CGFloat {
     #if os(macOS)
-      10
+      20
     #else
       12
     #endif

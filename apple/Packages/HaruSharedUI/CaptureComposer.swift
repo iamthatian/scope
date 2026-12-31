@@ -159,14 +159,6 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
     if draft.destination == w.kind && draft.append == nil && draft.batch != true
       && draft.title.isEmpty
     {
-      let snapshot = draft.body
-      InputStrip(
-        library: w, text: snapshot, surface: w.kind == .tasks ? "capture" : "body",
-        caret: snapshot.utf16.count
-      ) { range, insert in
-        guard draft.body == snapshot, let slice = Range(range, in: snapshot) else { return }
-        draft.body.replaceSubrange(slice, with: insert)
-      }
       if w.kind == .tasks && (!recognized.isEmpty || draft.parse) {
         Toggle("Apply task details", isOn: $draft.parse).font(.callout)
       }

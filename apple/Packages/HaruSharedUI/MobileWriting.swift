@@ -66,7 +66,17 @@
       _ = HaruBlockSentinel.removeIfPresent(in: textStorage, undoManager: undoManager)
     }
 
+    func removeTrailingSentinelIfTouchingEOF(_ range: NSRange) {
+      guard HaruBlockSentinel.hasSentinel(in: textStorage) else { return }
+      let logicalLen = HaruBlockSentinel.logicalLength(of: textStorage)
+      if NSMaxRange(range) >= logicalLen {
+        removeTrailingSentinel()
+      }
+    }
+
     func reconcileTrailingSentinel(source: Bool) {
+      let logicalLen = HaruBlockSentinel.logicalLength(of: textStorage)
+      let caretAtEOF = selectedRange.location >= logicalLen
       projection.suppressingSentinelChanges = true
       let changed: Bool
       do {
@@ -76,7 +86,8 @@
           enabled: !source,
           hasMarkedText: markedTextRange != nil,
           typingAttributes: typingAttributes,
-          undoManager: undoManager
+          undoManager: undoManager,
+          updateAttributes: caretAtEOF
         )
       }
       if changed {
@@ -86,7 +97,7 @@
     }
 
     override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
-      removeTrailingSentinel()
+      removeTrailingSentinelIfTouchingEOF(self.selectedRange)
       super.setMarkedText(markedText, selectedRange: selectedRange)
     }
 
@@ -653,7 +664,7 @@
       }
       suggestions.willEdit(range, replacement: text)
       transactions.begin(view.selectedRange, owner: .native)
-      (view as? BodyTextView)?.removeTrailingSentinel()
+      (view as? BodyTextView)?.removeTrailingSentinelIfTouchingEOF(range)
       return true
     }
     @discardableResult func edit(_ command: String, target: String? = nil, label: String? = nil, copied: ((String) -> Void)? = nil)
@@ -792,6 +803,19 @@
       session.suggestions.insertRich = { [weak view, weak session] range, style, insert in
         guard let view, let session else { return }
         if let style {
+          if style.command == "wrap" {
+            session.replaceRich(view, range, NSAttributedString(string: ""))
+            let map: [String: (String, Any)] = [
+              "**": ("bold", "1"), "*": ("italic", "1"), "~~": ("strike", "1"),
+              "++": ("underline", "1"), "==": ("highlight", "yellow"), "`": ("code", "1"),
+            ]
+            if let (name, value) = map[style.marker] {
+              var next = view.typingAttributes
+              next[RichRun.key(name)] = value
+              view.typingAttributes = next
+            }
+            return
+          }
           guard let (patch, attributes) = Formatting.slashStyle(style, in: view.textStorage,
             trigger: range, base: view.font ?? .preferredFont(forTextStyle: .body)) else { return }
           session.applyReplacement(view, patch)
@@ -802,6 +826,14 @@
       }
       session.suggestions.insertCommand = { [weak view, weak session] command, range in
         guard let view, let session else { return }
+        if command == "collapse", NSMaxRange(range) <= view.textStorage.length {
+          let ns = view.text as NSString
+          let prefix = range.location > 0 && ns.character(at: range.location - 1) != 10 ? "\n" : ""
+          let part = NSAttributedString(string: prefix + "▾ \n    \n\n")
+          session.applyReplacement(view, EditorReplacement(range, part,
+            selection: NSRange(location: range.location + prefix.utf16.count + 2, length: 0)))
+          return
+        }
         if let object = WritingObject.new(command) {
           view.editWritingObject(object, replacing: range)
           return
@@ -813,11 +845,13 @@
       session.suggestions.removeRange = { [weak view, weak session] range in
         if let view { session?.replaceRich(view, range, NSAttributedString(string: "")) }
       }
-      session.suggestions.attachFileRequest = { [weak session] range in
-        session?.suggestions.removeRange?(range)
+      session.suggestions.attachFileRequest = { [weak view, weak session] range in
+        guard let view, NSMaxRange(range) <= view.textStorage.length else { return }
+        // Keep trigger selected so canceling the attachment picker preserves typed text.
+        view.selectedRange = range
         session?.inserting = true
       }
-      session.suggestions.recordAudioRequest = session.suggestions.attachFileRequest
+      session.suggestions.recordAudioRequest = nil
       session.suggestions.embedRequest = { [weak session] kind, range in
         session?.embedRange = range
         session?.embedInitialQuery = ""

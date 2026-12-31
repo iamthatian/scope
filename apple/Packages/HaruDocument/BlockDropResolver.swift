@@ -52,7 +52,7 @@ import Foundation
       let isAtomic: Bool
       let container: String?
       if !isEmpty {
-        let hasAttachment = storage.attribute(.attachment, at: line.location, effectiveRange: nil) is HaruEmbedAttachment
+        let hasAttachment = storage.attribute(.attachment, at: line.location, effectiveRange: nil) != nil
           && contentLen == 1
         let hasRule = storage.attribute(RichRun.key("rule"), at: line.location, effectiveRange: nil) != nil
         isAtomic = hasAttachment || hasRule
@@ -108,14 +108,11 @@ import Foundation
     rectForRange: (NSRange) -> CGRect?
   ) -> DropGap? {
     let all = visualBlocks(in: storage, logicalLength: logicalLength)
-    // Filter to non-empty visual blocks (empty spacer lines collapse into the
-    // single gap between their surrounding non-empty blocks).
-    let visible = all.filter { !$0.isEmpty }
-    guard !visible.isEmpty else { return nil }
+    guard !all.isEmpty else { return nil }
 
     var rects: [(block: VisualBlock, rect: CGRect)] = []
-    rects.reserveCapacity(visible.count)
-    for block in visible {
+    rects.reserveCapacity(all.count)
+    for block in all {
       if let rect = rectForRange(block.contentRange.length > 0 ? block.contentRange : block.range) {
         rects.append((block, rect))
       }
@@ -158,6 +155,30 @@ import Foundation
     }
 
     return DropGap(insertionOffset: insertionOffset, guideY: guideY, gapIndex: gapIndex)
+  }
+
+  /// Computes per-tick vertical auto-scroll delta (in points, positive = scroll down
+  /// toward later document content, negative = scroll up toward earlier content) when
+  /// a drag pointer approaches or passes the top/bottom edge of a scroll clip view.
+  static func autoScrollDelta(
+    pointerYInClip: CGFloat,
+    clipHeight: CGFloat,
+    isFlipped: Bool,
+    edgeZone: CGFloat = 56,
+    maxSpeed: CGFloat = 22
+  ) -> CGFloat {
+    guard clipHeight > 0, edgeZone > 0, maxSpeed > 0 else { return 0 }
+    let distFromTop = isFlipped ? pointerYInClip : (clipHeight - pointerYInClip)
+    let distFromBottom = isFlipped ? (clipHeight - pointerYInClip) : pointerYInClip
+    if distFromTop < edgeZone {
+      let t = min(1.35, max(0, (edgeZone - distFromTop) / edgeZone))
+      return -(maxSpeed * (0.12 + 0.88 * t * t))
+    }
+    if distFromBottom < edgeZone {
+      let t = min(1.35, max(0, (edgeZone - distFromBottom) / edgeZone))
+      return maxSpeed * (0.12 + 0.88 * t * t)
+    }
+    return 0
   }
 
   /// Plans an atomic single-transaction `EditorReplacement` that moves a block-level

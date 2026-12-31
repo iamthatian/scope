@@ -193,6 +193,7 @@ final class BoardComposer: NSView, NSTextFieldDelegate {
   private let field = NSTextField()
   private let calendar = BoardButton("", symbol: "calendar") {}
   private let more = BoardButton("", symbol: "chevron.down") {}
+  private let completion = TaskCompletionController()
   private var panel: BoardPanel?
   private var monitor: Any?
   private var selectedDate: TaskDate? {
@@ -233,6 +234,14 @@ final class BoardComposer: NSView, NSTextFieldDelegate {
     more.click = { [weak self] in self?.expand() }
     addSubview(calendar)
     addSubview(more)
+    completion.configure(library: w, excludingTaskID: nil, enableDuplicates: false) { [weak self] action in
+      guard let self else { return false }
+      if case .setTaskDate(let date) = action {
+        self.selectedDate = date
+        return true
+      }
+      return TaskCompletionController.applyAction(action, to: &self.destination, in: self.w)
+    }
   }
   required init?(coder: NSCoder) { fatalError("Programmatic Board composer") }
   override func layout() {
@@ -257,14 +266,23 @@ final class BoardComposer: NSView, NSTextFieldDelegate {
   private func focus() { window?.makeFirstResponder(field) }
   override func mouseDown(with event: NSEvent) { focus() }
   func endEditingSession() {
+    completion.dismiss()
     panel?.close()
     if window?.firstResponder === field.currentEditor(), field.currentEditor() != nil { window?.makeFirstResponder(nil) }
   }
+  func controlTextDidChange(_ obj: Notification) {
+    completion.handleTextFieldChange(field)
+  }
+  func controlTextDidEndEditing(_ obj: Notification) {
+    completion.titleFieldDidEndEditing()
+  }
   func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+    if completion.handleTextFieldCommand(commandSelector, textView: textView) { return true }
     if commandSelector == #selector(NSResponder.cancelOperation(_:)) { dismiss(); return true }
     return false
   }
   @objc private func submit() {
+    completion.dismiss()
     destination.taskDate = selectedDate
     if w.createInlineTask(field.stringValue, context: destination) {
       field.stringValue = ""

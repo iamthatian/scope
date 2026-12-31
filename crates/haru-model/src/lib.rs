@@ -10,6 +10,7 @@ pub mod canvas;
 pub mod composer;
 pub mod highlight;
 pub mod editor;
+pub mod editor_v3;
 pub mod clipboard;
 pub mod filters;
 pub mod graph;

@@ -1038,6 +1038,7 @@ struct TaskDetailView<HeaderUtilities: View>: View {
   @SwiftUI.State private var pdfDocument: PrintDocument?
   @SwiftUI.State private var showingVersionHistory = false
   @StateObject private var findSession = DocumentFindSession()
+  @StateObject private var titleCompletion = TaskCompletionController()
   private func close() {
     w.highlighted = nil
     w.selected = nil
@@ -1223,13 +1224,16 @@ struct TaskDetailView<HeaderUtilities: View>: View {
             .overlay(
               RoundedRectangle(cornerRadius: 10).stroke(HaruColors.primaryTone(opacity: 0.08), lineWidth: 1))
           }
+          DocumentRecoveryNotice(library: w, id: row.id)
 
+          let readOnly = row.trashed || w.isReadOnly(row.id)
           // Title & completion control
           let titleFontSize = HaruMetrics.documentTitle
           let capHalf = NSFont.systemFont(ofSize: titleFontSize, weight: .semibold).capHeight / 2
           HStack(alignment: .firstTextBaseline, spacing: 12) {
             if !row.trashed {
               TaskStateControl(w: w, row: row, size: 21, hitTarget: 24)
+                .disabled(readOnly)
                 .alignmentGuide(.firstTextBaseline) { d in
                   d[VerticalAlignment.center] + capHalf
                 }
@@ -1238,22 +1242,25 @@ struct TaskDetailView<HeaderUtilities: View>: View {
             VStack(alignment: .leading, spacing: sectionSpacing) {
               VStack(alignment: .leading, spacing: 6) {
                 TaskTitleField(text: w.binding(row, \.title), editing: $editingTitle,
-                  size: titleFontSize, completed: isCompleted || row.canceled != nil)
-                  .disabled(row.trashed)
+                  size: titleFontSize, completed: isCompleted || row.canceled != nil,
+                  completion: titleCompletion)
+                  .disabled(readOnly)
+                  .onAppear {
+                    titleCompletion.configure(library: w, excludingTaskID: row.id, enableDuplicates: false) { action in
+                      Todo.applyCompletionAction(action, to: row.id, in: w)
+                    }
+                  }
+                  .onChange(of: row.id) { _, newID in
+                    titleCompletion.configure(library: w, excludingTaskID: newID, enableDuplicates: false) { action in
+                      Todo.applyCompletionAction(action, to: newID, in: w)
+                    }
+                  }
                 if row.canceled != nil && !row.trashed {
                   HStack(spacing: 8) {
                     Text("Canceled").font(.caption.weight(.medium)).foregroundStyle(.secondary)
                     HaruButton("Restore") { w.change([row], "restore") }
                       .buttonStyle(.bordered).controlSize(.mini)
                   }
-                }
-              }
-              // Use the existing gap so focusing the title never moves the editor.
-              .overlay(alignment: .bottomLeading) {
-                if editingTitle {
-                  TitleSuggestions(w: w, row: row)
-                    .frame(height: sectionSpacing)
-                    .alignmentGuide(.bottom) { d in d[.top] }
                 }
               }
 
@@ -1263,13 +1270,13 @@ struct TaskDetailView<HeaderUtilities: View>: View {
                 findSession: findSession
               )
               .textFieldStyle(.plain)
-              .disabled(row.trashed)
+              .disabled(readOnly)
 
               TaskSubtasksSection(w: w, row: row) { target in
                 w.highlighted = nil
                 w.selected = target.id
               }
-              .disabled(row.trashed)
+              .disabled(readOnly)
 
               TaskActivitySection(w: w, row: row)
             }

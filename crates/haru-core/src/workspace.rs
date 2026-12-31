@@ -354,6 +354,9 @@ pub fn request_with_key(input: &str, key: Option<&[u8]>) -> Result<Value> {
     request_value(haru_api::decode_json(input)?,key)
 }
 pub fn request_value(v:Value,key:Option<&[u8]>)->Result<Value> {
+    if v.get("action").and_then(Value::as_str) == Some("editorV3") {
+        return dispatch_editor_v3(&v);
+    }
     let command = decode_native(&v)?;
     // Only fixed schema identifiers are allowed in diagnostics.
     let _span = tracing::debug_span!(target:"haru.operations","request", action=command.action()).entered();
@@ -446,4 +449,86 @@ pub(crate) fn pure(command: &Command, v: &Value) -> Option<Result<Value>> {
         Command::ListMarker(q) => Ok(lists::marker(&q.line)),
         _ => return None,
     })
+}
+
+fn dispatch_editor_v3(v: &Value) -> Result<Value> {
+    use haru_model::editor_v3::{
+        apply_outline_command, migrate_from_v2, normalize, replace_all, search, validate,
+        DocumentV3, EditorEngine, OutlineCommand, OutlineIndex, SearchOptions, Transaction,
+    };
+    let op = field(v, "op")?;
+    match op {
+        "migrateV2" => {
+            let doc = migrate_from_v2(&v["blocks"])?;
+            Ok(json!({ "doc": doc }))
+        }
+        "validate" => {
+            let doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
+            validate(&doc)?;
+            Ok(json!({ "valid": true }))
+        }
+        "normalize" => {
+            let mut doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
+            normalize(&mut doc);
+            validate(&doc)?;
+            Ok(json!({ "doc": doc }))
+        }
+        "outline" => {
+            let doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
+            let index = OutlineIndex::derive(&doc);
+            Ok(json!({ "outline": index }))
+        }
+        "outlineCommand" => {
+            let mut doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
+            let cmd: OutlineCommand = serde_json::from_value(v["command"].clone())?;
+            apply_outline_command(&mut doc, cmd)?;
+            let index = OutlineIndex::derive(&doc);
+            Ok(json!({ "doc": doc, "outline": index }))
+        }
+        "dispatch" => {
+            let doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
+            let tx: Transaction = serde_json::from_value(v["tx"].clone())?;
+            let mut engine = EditorEngine::new(doc)?;
+            if let Some(rev) = v["revision"].as_u64() {
+                engine.revision = rev;
+            }
+            let res = engine.dispatch(tx)?;
+            Ok(json!({
+                "doc": engine.doc,
+                "revision": res.revision,
+                "selection": res.selection,
+                "changedNodes": res.changed_nodes,
+                "removedNodes": res.removed_nodes,
+            }))
+        }
+        "search" => {
+            let doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
+            let query = field(v, "query")?;
+            let opts = SearchOptions {
+                case_sensitive: v["caseSensitive"].as_bool().unwrap_or(false),
+                whole_word: v["wholeWord"].as_bool().unwrap_or(false),
+            };
+            let engine = EditorEngine::new(doc)?;
+            let matches = search(&engine, query, opts);
+            Ok(json!({ "matches": matches }))
+        }
+        "replaceAll" => {
+            let doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
+            let query = field(v, "query")?;
+            let replacement = field(v, "replacement")?;
+            let opts = SearchOptions {
+                case_sensitive: v["caseSensitive"].as_bool().unwrap_or(false),
+                whole_word: v["wholeWord"].as_bool().unwrap_or(false),
+            };
+            let mut engine = EditorEngine::new(doc)?;
+            let rev = engine.revision;
+            let res = replace_all(&mut engine, query, replacement, opts, rev)?;
+            Ok(json!({
+                "doc": engine.doc,
+                "revision": res.revision,
+                "changedNodes": res.changed_nodes,
+            }))
+        }
+        _ => Err("Unknown editorV3 operation".into()),
+    }
 }

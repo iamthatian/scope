@@ -61,12 +61,12 @@ import SwiftUI
         guard distance >= 5 else { return }
         dragging = true
       }
-      onMove?(hostPoint(for: event), false)
+      onMove?(current, false)
     }
 
     override func mouseUp(with event: NSEvent) {
       if dragging {
-        onMove?(hostPoint(for: event), true)
+        onMove?(event.locationInWindow, true)
       } else if opensBoard && bounds.contains(convert(event.locationInWindow, from: nil)) { onPreview?() }
       downPointInWindow = nil
       dragging = false

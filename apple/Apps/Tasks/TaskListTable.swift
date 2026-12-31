@@ -1478,6 +1478,9 @@ final class TaskListTable: NSView, NSTextFieldDelegate {
   private let add = BoardFlipped()
   private let field = NSTextField()
   private let empty = ListAccessory()
+  private let completion = TaskCompletionController()
+  private var pendingContext = TaskCreationContext()
+  private var hasPendingContext = false
 
   init(w: TaskList) {
     self.w = w
@@ -1502,20 +1505,44 @@ final class TaskListTable: NSView, NSTextFieldDelegate {
     field.delegate = self
     add.addSubview(field)
     addSubview(empty)
+    completion.configure(library: w, excludingTaskID: nil, enableDuplicates: false) { [weak self] action in
+      guard let self else { return false }
+      let applied = TaskCompletionController.applyAction(action, to: &self.pendingContext, in: self.w)
+      if applied { self.hasPendingContext = true }
+      return applied
+    }
   }
   required init?(coder: NSCoder) { fatalError() }
 
+  func controlTextDidChange(_ note: Notification) {
+    guard let sender = note.object as? NSTextField, sender === field else { return }
+    completion.handleTextFieldChange(field)
+  }
+
   func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+    if completion.handleTextFieldCommand(command, textView: textView) { return true }
     if command == #selector(cancelOperation(_:)) {
+      completion.dismiss()
       field.stringValue = ""
+      pendingContext = TaskCreationContext()
+      hasPendingContext = false
       window?.makeFirstResponder(nil)
     } else if command == #selector(insertNewline(_:)) {
-      if w.createInlineTask(field.stringValue, context: nil) { field.stringValue = "" }
+      let ctx: TaskCreationContext? = hasPendingContext ? pendingContext : nil
+      if w.createInlineTask(field.stringValue, context: ctx) {
+        completion.dismiss()
+        field.stringValue = ""
+        pendingContext = TaskCreationContext()
+        hasPendingContext = false
+      }
     } else { return false }
     return true
   }
   func controlTextDidBeginEditing(_ note: Notification) { focus(true) }
-  func controlTextDidEndEditing(_ note: Notification) { focus(false) }
+  func controlTextDidEndEditing(_ note: Notification) {
+    completion.titleFieldDidEndEditing()
+    focus(false)
+  }
   private func focus(_ value: Bool) {
     effectiveAppearance.performAsCurrentDrawingAppearance {
       add.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(value ? 0.015 : 0.04).cgColor

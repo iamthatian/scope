@@ -1033,7 +1033,13 @@
     "%lld scheduled" : {
 
     },
+    "%lld sections" : {
+
+    },
     "%lld selected" : {
+
+    },
+    "%lld similar tasks" : {
 
     },
     "%lld subtasks are unfinished." : {
@@ -1526,6 +1532,9 @@
     "+5" : {
 
     },
+    "− Previous version    + Local version" : {
+
+    },
     "− Selected version    + Current version" : {
 
     },
@@ -1553,6 +1562,9 @@
     "1 pinned entry" : {
 
     },
+    "1 similar task" : {
+
+    },
     "1 subtask belongs to this task." : {
 
     },
@@ -1566,9 +1578,6 @@
 
     },
     "A habit changed since the widget refreshed. Review its check-in in Tasks." : {
-
-    },
-    "A new copy keeps readable content and attachment references. It syncs independently without the original history or collection." : {
 
     },
     "A task changed during the drag. Please try again." : {
@@ -1993,6 +2002,9 @@
     "All day" : {
 
     },
+    "All documents in this library are verified and syncing normally." : {
+
+    },
     "All filters…" : {
 
     },
@@ -2280,12 +2292,6 @@
 
     },
     "Apply" : {
-
-    },
-    "Apply details" : {
-
-    },
-    "Apply filters" : {
 
     },
     "Apply parsed date %@" : {
@@ -3055,7 +3061,7 @@
     "Choose a Day One or Apple Journal ZIP or folder, including its media. For Diarium, export JSON with separate attachments and choose the folder containing both the JSON and media. Dates without time zones in JSON use UTC." : {
 
     },
-    "Choose a version to resume sync. Choosing the original saves its document content as a new revision." : {
+    "Choose a document on the left to review available versions." : {
 
     },
     "Choose an end date on or after the start date." : {
@@ -3140,9 +3146,6 @@
 
     },
     "Clear due date" : {
-
-    },
-    "Clear duration" : {
 
     },
     "Clear estimate" : {
@@ -3704,6 +3707,9 @@
     "Creates new areas, projects and labels. Original repeat and alert text stays in the description. Unsupported patterns remain text. Missing completion dates use the import date." : {
 
     },
+    "Creating a new %@ preserves this readable content and its attachment references, but cannot retain the original sync history or collection links." : {
+
+    },
     "Credit card" : {
 
     },
@@ -3726,6 +3732,12 @@
 
     },
     "Cyan" : {
+
+    },
+    "Cycle global outline visibility (Folded / Children / Subtree)" : {
+
+    },
+    "Cycle visibility" : {
 
     },
     "Daily" : {
@@ -3837,6 +3849,9 @@
     "Deleted items will appear here until they are permanently removed." : {
 
     },
+    "Demote section" : {
+
+    },
     "Dependencies" : {
 
     },
@@ -3909,9 +3924,6 @@
     "Dismiss" : {
 
     },
-    "Dismiss suggestions" : {
-
-    },
     "Display" : {
 
     },
@@ -3928,12 +3940,6 @@
 
     },
     "Document" : {
-
-    },
-    "Document %lld" : {
-
-    },
-    "Document details" : {
 
     },
     "Done" : {
@@ -4215,10 +4221,10 @@
     "Export %lld with attachments…" : {
 
     },
-    "Export available documents as readable JSON…" : {
+    "Export data" : {
 
     },
-    "Export data" : {
+    "Export diagnostic archive…" : {
 
     },
     "Export JSON" : {
@@ -4228,9 +4234,6 @@
 
     },
     "Export Markdown…" : {
-
-    },
-    "Export original JSON…" : {
 
     },
     "Export PDF…" : {
@@ -4469,10 +4472,16 @@
     "Focus in menu bar" : {
 
     },
+    "Focus section (Narrow)" : {
+
+    },
     "Focus sessions" : {
 
     },
     "Focus…" : {
+
+    },
+    "Focused: %@" : {
 
     },
     "Focusing on %@" : {
@@ -4583,12 +4592,6 @@
     "Haru %@ library unavailable" : {
 
     },
-    "Haru couldn’t finish the upgrade. You can read and export available documents. Editing and sync are paused." : {
-
-    },
-    "Haru couldn’t verify this document’s history. The original stays isolated." : {
-
-    },
     "Haru JSON" : {
 
     },
@@ -4614,6 +4617,9 @@
 
     },
     "Hide %@" : {
+
+    },
+    "Hide backups" : {
 
     },
     "Hide column" : {
@@ -5073,6 +5079,9 @@
     "Is" : {
 
     },
+    "Issue or pull request URL" : {
+
+    },
     "Issue…" : {
 
     },
@@ -5104,15 +5113,6 @@
 
     },
     "Jump to date" : {
-
-    },
-    "Keep \"%@\" as literal title text" : {
-
-    },
-    "Keep %@ as literal text" : {
-
-    },
-    "Keep %@ as text" : {
 
     },
     "Keep as one" : {
@@ -5209,7 +5209,22 @@
     "Library encryption could not be verified. Check your recovery key before continuing." : {
 
     },
+    "Library maintenance" : {
+
+    },
+    "Library Recovery" : {
+
+    },
+    "Library Recovery (%lld)…" : {
+
+    },
+    "Library Recovery…" : {
+
+    },
     "Library tools" : {
+
+    },
+    "Library update paused" : {
 
     },
     "Light" : {
@@ -5401,6 +5416,9 @@
     "Modified" : {
 
     },
+    "Modified %@" : {
+
+    },
     "Month" : {
 
     },
@@ -5449,6 +5467,12 @@
     "Move one day later" : {
 
     },
+    "Move section down" : {
+
+    },
+    "Move section up" : {
+
+    },
     "Move selected tasks to a project" : {
 
     },
@@ -5486,6 +5510,9 @@
 
     },
     "Navigate" : {
+
+    },
+    "NEEDS ATTENTION" : {
 
     },
     "Nested subtasks" : {
@@ -5718,7 +5745,7 @@
     "No custom properties yet." : {
 
     },
-    "No documents are waiting for review." : {
+    "No documents need attention" : {
 
     },
     "No earlier versions" : {
@@ -6214,7 +6241,7 @@
     "Open on GitHub" : {
 
     },
-    "Open original on next launch" : {
+    "Open original library on next launch" : {
 
     },
     "Open overview" : {
@@ -6473,6 +6500,9 @@
     "Open video" : {
 
     },
+    "Opens on your next launch with sync off. Your original library stays untouched." : {
+
+    },
     "Optional title" : {
 
     },
@@ -6495,9 +6525,6 @@
 
     },
     "Original owner recovery key" : {
-
-    },
-    "Other documents remain available. Editing and sync are paused for the documents below. Automatic backups will resume after review." : {
 
     },
     "Other Haru apps" : {
@@ -6754,6 +6781,9 @@
 
     },
     "Projects appear here when a list has a status, health, dates, milestones or dependencies." : {
+
+    },
+    "Promote section" : {
 
     },
     "Properties" : {
@@ -7431,6 +7461,9 @@
     "Restore a separate local copy" : {
 
     },
+    "Restore backup…" : {
+
+    },
     "Restore encrypted backup…" : {
 
     },
@@ -7470,13 +7503,16 @@
     "Retry" : {
 
     },
+    "Retry automatic recovery" : {
+
+    },
     "Retry image" : {
 
     },
     "Retry preview" : {
 
     },
-    "Retry recovery" : {
+    "Retry update" : {
 
     },
     "Return to %@" : {
@@ -7664,6 +7700,9 @@
     "Save as filter" : {
 
     },
+    "Save as new %@" : {
+
+    },
     "Save as new view…" : {
 
     },
@@ -7674,9 +7713,6 @@
 
     },
     "Save changes" : {
-
-    },
-    "Save content as a new document" : {
 
     },
     "Save draft" : {
@@ -8041,6 +8077,9 @@
 
     },
     "Select %@" : {
+
+    },
+    "Select a document" : {
 
     },
     "Select a journal entry to see its details." : {
@@ -8539,6 +8578,9 @@
 
     },
     "Show details" : {
+
+    },
+    "Show full document" : {
 
     },
     "Show full URL" : {
@@ -9102,9 +9144,6 @@
     "Text to capture" : {
 
     },
-    "The backup opens on your next launch with sync off. Your original library stays in place." : {
-
-    },
     "The board changed. Try again." : {
 
     },
@@ -9121,6 +9160,9 @@
 
     },
     "Then" : {
+
+    },
+    "This %@ is temporarily read-only." : {
 
     },
     "This block can’t be updated. Unlink it to keep the event unchanged." : {
@@ -9164,6 +9206,9 @@
     "This journal will be moved to Trash." : {
 
     },
+    "This library is temporarily read-only." : {
+
+    },
     "This library, including Trash, will sync with the current iCloud account. The other Haru apps have their own settings." : {
 
     },
@@ -9202,7 +9247,7 @@
     "This replaces the label on all tasks and saved views. This cannot be undone." : {
 
     },
-    "This restored copy stays on this device. The original library is unchanged." : {
+    "This restored copy stays on this device with sync off. Your original library is unchanged." : {
 
     },
     "This task is in Trash." : {
@@ -9913,9 +9958,6 @@
     "Use Full Width" : {
 
     },
-    "Use original content" : {
-
-    },
     "Use page title" : {
 
     },
@@ -9928,9 +9970,6 @@
     "Use Reading Width" : {
 
     },
-    "Use recovered version" : {
-
-    },
     "Use Selection for Find" : {
 
     },
@@ -9938,6 +9977,9 @@
 
     },
     "Using rules from %@:" : {
+
+    },
+    "V3 semantic storage active" : {
 
     },
     "Verify and connect" : {
@@ -9958,7 +10000,13 @@
     "View name" : {
 
     },
+    "Viewing restored local backup" : {
+
+    },
     "Views in %@" : {
+
+    },
+    "Visible title and text are identical." : {
 
     },
     "Voice Memo" : {
@@ -9982,6 +10030,16 @@
     "Week containing" : {
 
     },
+    "Week of %@ · %lld completed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Week of %1$@ · %2$lld completed"
+          }
+        }
+      }
+    },
     "Weekly goal" : {
 
     },
@@ -10001,6 +10059,9 @@
 
     },
     "Whole Word" : {
+
+    },
+    "Widen" : {
 
     },
     "Width" : {
@@ -10040,6 +10101,9 @@
 
     },
     "Yesterday" : {
+
+    },
+    "You can read and export available documents. Editing and sync remain paused until the update succeeds." : {
 
     },
     "You have a habit reminder." : {

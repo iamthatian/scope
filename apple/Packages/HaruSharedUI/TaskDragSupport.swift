@@ -78,8 +78,9 @@
 
     /// Leading edge of the task's visual bounds (immediately before the first
     /// permanent priority/status control, excluding the transient selection
-    /// checkbox gutter at x=27..41). Shared by hover fill, drag snapshot,
-    /// insertion placeholder and settlement destination.
+    /// checkbox gutter at x=27..41). Shared by drag snapshot, insertion
+    /// placeholder and settlement destination (row hover/selection highlights
+    /// encompass the checkbox gutter via `TaskRowMetrics.rowHighlightInset`).
     func visualStartX(depth: Int) -> CGFloat {
       priorityX(depth: depth) - 4
     }

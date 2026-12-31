@@ -2,7 +2,7 @@ use haru_model::{Domain, Result};
 use rusqlite::Connection;
 use serde_json::Value;
 
-pub(crate) const SCHEMA_VERSION: i64 = 14;
+pub(crate) const SCHEMA_VERSION: i64 = 15;
 
 pub struct Store {
     pub(crate) recovery_only: bool,
@@ -27,7 +27,7 @@ fn stored_row(data: &str) -> Result<Value> {
 }
 
 // Schema 13 is the last pre-production upgrade. Every subsequent upgrade
-// must pass reconciliation before an older writer is fenced out.
+// runs versioned migrations before reconciliation and packet reprocessing.
 fn finish_upgrade(
     tx: &rusqlite::Transaction,
     domain: Domain,
@@ -38,9 +38,15 @@ fn finish_upgrade(
     if previous >= target {
         return Ok(());
     }
-    if previous >= 13 || (target > 14 && previous > 0) {
+    let migrated = crate::migrations::migrate_v1_rows(tx, domain, table)?;
+    if previous >= 13 {
         crate::reconciliation::rebuild(tx, domain, table)?;
+        crate::migrations::reprocess_quarantined_packets(tx, domain, table)?;
     } else {
+        if migrated > 0 {
+            tx.execute_batch("DROP TABLE IF EXISTS search_text; DROP TABLE IF EXISTS search_ids;")?;
+            crate::search::build(tx, table)?;
+        }
         crate::search::migrate(tx)?;
     }
     tx.pragma_update(None, "user_version", target)?;
@@ -95,9 +101,18 @@ impl Store {
         stored_row(&data)
     }
     pub fn open(path: &str, domain: Domain) -> Result<Self> {
-        Self::from_connection(Connection::open(path)?, domain)
+        let checkpoint_ctx = (path != ":memory:").then(|| (std::path::Path::new(path), None));
+        Self::from_connection_with_checkpoint(Connection::open(path)?, domain, checkpoint_ctx)
     }
-    pub(crate) fn from_connection(mut db: Connection, domain: Domain) -> Result<Self> {
+    #[cfg(test)]
+    pub(crate) fn from_connection(db: Connection, domain: Domain) -> Result<Self> {
+        Self::from_connection_with_checkpoint(db, domain, None)
+    }
+    pub(crate) fn from_connection_with_checkpoint(
+        mut db: Connection,
+        domain: Domain,
+        checkpoint_ctx: Option<(&std::path::Path, Option<&str>)>,
+    ) -> Result<Self> {
         let (table, tag) = match domain {
             Domain::Tasks => ("tasks", 101),
             Domain::Notes => ("notes", 102),
@@ -106,7 +121,7 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_millis(800))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         let peer: i64 = db.query_row("SELECT abs(random())", [], |r| r.get(0))?;
-        let recovery_only = match Self::upgrade(&mut db, domain, table, tag, peer) {
+        let recovery_only = match Self::upgrade(&mut db, domain, table, tag, peer, checkpoint_ctx) {
             Ok(()) => false,
             Err(error) => {
                 // Never reinterpret a foreign, newer, unkeyed or empty file.
@@ -144,7 +159,21 @@ impl Store {
         table: &str,
         tag: i64,
         peer: i64,
+        checkpoint_ctx: Option<(&std::path::Path, Option<&str>)>,
     ) -> Result<()> {
+        if let Some((path, key)) = checkpoint_ctx {
+            let current_version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let current_owner: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+            if current_version > 0 && current_version < SCHEMA_VERSION && current_owner == tag {
+                crate::checkpoint::create_pre_upgrade_checkpoint(
+                    db,
+                    path,
+                    key,
+                    current_version,
+                    SCHEMA_VERSION,
+                )?;
+            }
+        }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let owner: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
@@ -159,15 +188,6 @@ impl Store {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS recognized(file TEXT PRIMARY KEY, content TEXT NOT NULL)",
         )?;
-        if version < 13 && tx.table_exists(None, table)? {
-            if tx.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE json_extract(data,'$.richVersion') IS NOT NULL AND json_extract(data,'$.richVersion') != 2)"),
-                [],
-                |r| r.get::<_, bool>(0),
-            )? {
-                return Err("Unsupported document version".into());
-            }
-        }
         if version < 2 {
             tx.execute_batch(&format!("
         CREATE TABLE IF NOT EXISTS {table}(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
@@ -221,7 +241,7 @@ impl Store {
         };
         self.db.pragma_update(None, "query_only", false)?;
         if let Err(error) =
-            Self::upgrade(&mut self.db, self.domain, self.table, tag, self.peer as i64)
+            Self::upgrade(&mut self.db, self.domain, self.table, tag, self.peer as i64, None)
         {
             self.db.pragma_update(None, "query_only", true)?;
             return Err(error);

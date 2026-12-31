@@ -134,6 +134,10 @@ private final class BoardMenuItem: NSButton {
     isBordered = false
     setButtonType(.momentaryChange)
     font = .systemFont(ofSize: HaruMetrics.Menu.textSize)
+    wantsLayer = true
+    layer?.cornerRadius = HaruMetrics.Menu.rowRadius
+    layer?.cornerCurve = .continuous
+    layer?.masksToBounds = true
     target = self
     action = #selector(activate)
   }
@@ -156,10 +160,8 @@ private final class BoardMenuItem: NSButton {
   }
   override func mouseExited(with event: NSEvent) { inside = false; needsDisplay = true }
   override func draw(_ dirtyRect: NSRect) {
-    if inside || keyboardHighlighted || window?.firstResponder === self {
-      NSColor(HaruColors.surfaceHover).setFill()
-      NSBezierPath(roundedRect: bounds, xRadius: HaruMetrics.Menu.rowRadius, yRadius: HaruMetrics.Menu.rowRadius).fill()
-    }
+    let highlighted = inside || keyboardHighlighted || window?.firstResponder === self
+    layer?.backgroundColor = highlighted ? NSColor(HaruColors.surfaceHover).cgColor : nil
     let enabled = isEnabled
     let inset = HaruMetrics.Menu.rowInset
     let side = HaruMetrics.Menu.iconSize

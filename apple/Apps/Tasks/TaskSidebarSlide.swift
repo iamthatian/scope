@@ -26,9 +26,10 @@ struct TaskSidebarSlide<Content: View>: NSViewRepresentable {
   }
 }
 
-final class TaskSidebarHost: NSView {
+final class TaskSidebarHost: NSView, HoverBarrier {
   let host = NSHostingView(rootView: AnyView(EmptyView()))
   private(set) var shown: Bool?
+  var blocksHover: Bool { shown == true }
   var retainContents = false
   private var revision = 0
   static let slideKey = "taskSidebarSlide"
@@ -45,6 +46,20 @@ final class TaskSidebarHost: NSView {
 
   required init?(coder: NSCoder) { fatalError("Programmatic sidebar") }
 
+  override func viewWillMove(toWindow next: NSWindow?) {
+    if let window, window !== next {
+      WindowPointerRouter.detachBarrier(self, from: window)
+    }
+    super.viewWillMove(toWindow: next)
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if let window {
+      WindowPointerRouter.attachBarrier(self, to: window)
+    }
+  }
+
   override func hitTest(_ point: NSPoint) -> NSView? {
     shown == true ? super.hitTest(point) : nil
   }
@@ -53,6 +68,7 @@ final class TaskSidebarHost: NSView {
     guard shown != visible else { return }
     let animate = shown != nil && window?.isVisible == true && !reduceMotion
     shown = visible
+    if let window { WindowPointerRouter.refresh(in: window) }
     revision += 1
     let current = revision
     guard animate, let layer = host.layer else {

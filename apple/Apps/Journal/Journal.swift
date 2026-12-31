@@ -704,10 +704,12 @@ struct JournalEditorPane: View {
       }
 
       if let row = w.item(w.selected) {
+        let readOnly = row.trashed || w.isReadOnly(row.id)
+        DocumentRecoveryNotice(library: w, id: row.id)
         VStack(alignment: .leading, spacing: 10) {
           // Editable entry title + single New Entry action
           HStack(alignment: .firstTextBaseline, spacing: 10) {
-            EntryTitleField(w: w, row: row).id(row.id).disabled(row.trashed)
+            EntryTitleField(w: w, row: row).id(row.id).disabled(readOnly)
 
             if showNewEntryButton && w.scope != .trash {
               NativeChoice(label: "New Entry", title: "", symbol: "square.and.pencil",
@@ -722,7 +724,7 @@ struct JournalEditorPane: View {
             + " · " + row.date.formatted(date: .omitted, time: .shortened)
           NativeChoice(label: String(localized: "Change entry date and time"), title: dateTitle,
             symbol: "calendar", placeholder: true, action: { editingDate.toggle() })
-          .disabled(row.trashed)
+          .disabled(readOnly)
           .haruTooltip(String(localized: "Change entry date and time"))
           .haruAnchoredPopover(id: "journal-entry-date-\(row.id)", isPresented: $editingDate, edge: .bottom) {
             HaruDatePickerContent(
@@ -749,7 +751,7 @@ struct JournalEditorPane: View {
         }
         .padding(.bottom, 4)
 
-        Manuscript(w: w, row: row).id(row.id)
+        Manuscript(w: w, row: row).id(row.id).disabled(readOnly)
       } else if w.scope == .trash {
         ContentUnavailableView {
           Label(w.query.isEmpty ? "Recently Deleted is empty" : "No matching entries", systemImage: "trash")

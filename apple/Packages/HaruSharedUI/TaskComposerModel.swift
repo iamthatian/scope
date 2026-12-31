@@ -266,15 +266,14 @@
       UserDefaults.standard.set(Array(list.prefix(5)), forKey: Self.recentProjectsKey)
     }
 
-    // MARK: - Effective Properties (Provenance Precedence: Explicit > NLP > Inherited > Default)
+    // MARK: - Effective Properties (Provenance Precedence: Explicit > Inherited > Default)
+    // Recognized natural-language spans never mutate properties or strip title text until explicitly accepted.
 
     var effectiveProjectID: String? {
       switch draft.projectID.source {
       case .explicit: return draft.projectID.value
       case .explicitlyCleared: return nil
-      default:
-        if let nlp = nlpPlan?.fields.collectionID, !nlp.isEmpty { return nlp }
-        return draft.projectID.value
+      default: return draft.projectID.value
       }
     }
 
@@ -290,7 +289,7 @@
       switch draft.taskDate.source {
       case .explicit: return draft.taskDate.value
       case .explicitlyCleared: return nil
-      default: return nlpPlan?.fields.taskDate ?? draft.taskDate.value
+      default: return draft.taskDate.value
       }
     }
 
@@ -298,31 +297,23 @@
       switch draft.priority.source {
       case .explicit: return draft.priority.value
       case .explicitlyCleared: return nil
-      default:
-        if let nlp = nlpPlan?.fields.priority, (1...3).contains(nlp) { return nlp }
-        return draft.priority.value
+      default: return draft.priority.value
       }
     }
 
     var effectiveTagIDs: [String] {
-      let base: [String]
       switch draft.tagIDs.source {
-      case .explicit: base = draft.tagIDs.value ?? []
-      case .explicitlyCleared: base = []
-      default: base = draft.tagIDs.value ?? []
+      case .explicit: return (draft.tagIDs.value ?? []).sorted()
+      case .explicitlyCleared: return []
+      default: return (draft.tagIDs.value ?? []).sorted()
       }
-      if draft.tagIDs.source == .explicitlyCleared { return [] }
-      let nlpTags = nlpPlan?.fields.tagIDs ?? []
-      return Array(Set(base + nlpTags)).sorted()
     }
 
     var effectiveRecurrence: RepeatRule? {
       switch draft.recurrence.source {
       case .explicit: return draft.recurrence.value
       case .explicitlyCleared: return nil
-      default:
-        if let nlp = nlpPlan?.fields.recurrence { return nlp }
-        return draft.recurrence.value
+      default: return draft.recurrence.value
       }
     }
 
@@ -330,9 +321,7 @@
       switch draft.estimate.source {
       case .explicit: return draft.estimate.value
       case .explicitlyCleared: return nil
-      default:
-        if let nlp = nlpPlan?.fields.estimate, nlp > 0 { return nlp }
-        return draft.estimate.value
+      default: return draft.estimate.value
       }
     }
 
@@ -340,9 +329,7 @@
       switch draft.reminder.source {
       case .explicit: return draft.reminder.value
       case .explicitlyCleared: return nil
-      default:
-        if let nlp = nlpPlan?.fields.reminder { return nlp }
-        return draft.reminder.value
+      default: return draft.reminder.value
       }
     }
 
@@ -371,17 +358,11 @@
     }
 
     var effectiveDependencies: [String] {
-      Array(Set(draft.dependencies + (nlpPlan?.fields.dependencies ?? []))).sorted()
+      Array(Set(draft.dependencies)).sorted()
     }
 
     var normalizedTitle: String {
-      let raw = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !raw.isEmpty else { return "" }
-      if let plan = nlpPlan, !plan.spans.isEmpty {
-        let stripped = plan.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !stripped.isEmpty { return stripped }
-      }
-      return raw
+      draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var canSubmit: Bool {
@@ -742,14 +723,56 @@
       focusDescriptionNonce += 1
     }
 
-    // MARK: - NLP Analysis
+    // MARK: - Completion Acceptance & NLP Analysis
+
+    func applyCompletionAction(_ action: TaskCompletionAction, in w: TaskList) -> Bool {
+      switch action {
+      case .setDestination(let id):
+        guard w.catalog.records.contains(where: { $0.id == id && $0.removed != true }) else { return false }
+        selectDestination(id, in: w)
+        return true
+      case .addLabel(let id):
+        guard w.catalog.records.contains(where: { $0.id == id && $0.removed != true }) else { return false }
+        var current = Set(effectiveTagIDs)
+        current.insert(id)
+        draft.tagIDs = .explicit(current.sorted())
+        validationError = nil
+        return true
+      case .setPriority(let level):
+        setPriority(level == 0 ? nil : level)
+        return true
+      case .setTaskDate(let date):
+        setTaskDate(date)
+        return true
+      case .setEstimate(let minutes):
+        setDuration(minutes)
+        return true
+      case .setRecurrence(let rule):
+        setRecurrence(rule)
+        return true
+      case .setReminder(let reminder):
+        setReminder(reminder)
+        return true
+      case .addDependency(let depID):
+        if !draft.dependencies.contains(depID) {
+          draft.dependencies.append(depID)
+        }
+        return true
+      case .openTask(let taskID):
+        dismiss()
+        w.selected = taskID
+        return true
+      case .insertText:
+        return true
+      }
+    }
 
     func scheduleNLP(in w: TaskList) {
       nlpTask?.cancel()
+      nlpPlan = nil
       guard !isComposingIME, draft.habitGoal == nil else { return }
       let text = draft.title
       guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        nlpPlan = nil
         return
       }
       let caret = caretOffset

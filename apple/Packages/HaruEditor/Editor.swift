@@ -102,15 +102,14 @@ struct WritingView: NSViewRepresentable {
       }
     }
     suggestions.attachFileRequest = { [weak view] range in
-      guard let view else { return }
+      guard let view, let storage = view.textStorage, NSMaxRange(range) <= storage.length else { return }
+      // Preserve the trigger token until insertion succeeds so canceling never deletes typed input.
       view.setSelectedRange(range)
-      view.insertText("", replacementRange: range)
       onAttachFile?()
     }
     suggestions.recordAudioRequest = { [weak view] range in
-      guard let view else { return }
+      guard let view, let storage = view.textStorage, NSMaxRange(range) <= storage.length else { return }
       view.setSelectedRange(range)
-      view.insertText("", replacementRange: range)
       onRecordAudio?()
     }
     if onAttachFile == nil { suggestions.attachFileRequest = nil }

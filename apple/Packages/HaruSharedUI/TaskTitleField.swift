@@ -2,7 +2,33 @@
 import SwiftUI
 #if os(macOS)
 import AppKit
+typealias TitleCompletionHostView = NSView
+#else
+import UIKit
+typealias TitleCompletionHostView = UIView
+#endif
 
+enum TitleCompletionKey {
+  case up, down, enter, tab, escape
+}
+
+/// Lightweight native completion hook shared by `TaskTitleField` and composer title inputs
+/// without coupling `TaskTitleField` to task-domain types.
+@MainActor protocol TaskTitleCompletionDelegate: AnyObject {
+  func titleFieldDidChange(
+    text: String,
+    selection: NSRange,
+    isComposing: Bool,
+    anchorRect: CGRect,
+    in hostView: TitleCompletionHostView,
+    replace: @escaping (NSRange, String) -> Void
+  )
+  func titleFieldSelectionDidChange(text: String, selection: NSRange, isComposing: Bool)
+  func titleFieldHandleKey(_ key: TitleCompletionKey) -> Bool
+  func titleFieldDidEndEditing()
+}
+
+#if os(macOS)
 struct TaskTitleField: NSViewRepresentable {
   @Binding var text: String
   @Binding var editing: Bool
@@ -12,6 +38,7 @@ struct TaskTitleField: NSViewRepresentable {
   var accessibilityTitle = String(localized: "Task title")
   var bold = false
   var multiline = false
+  var completion: (any TaskTitleCompletionDelegate)? = nil
   var submit: (() -> Void)?
 
   func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -54,31 +81,97 @@ struct TaskTitleField: NSViewRepresentable {
     return CGSize(width: width, height: max(ceil(size * 1.2), ceil(height)))
   }
 
+  static func caretAnchorRect(in textView: NSTextView) -> NSRect {
+    let selection = textView.selectedRange()
+    let caret = NSRange(location: selection.location, length: 0)
+    if let layoutManager = textView.layoutManager, let container = textView.textContainer {
+      let glyphRange = layoutManager.glyphRange(forCharacterRange: caret, actualCharacterRange: nil)
+      var rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: container)
+      rect.origin.x += textView.textContainerOrigin.x
+      rect.origin.y += textView.textContainerOrigin.y
+      if rect.height <= 0 { rect.size.height = textView.font?.pointSize ?? 16 }
+      if rect.width <= 0 { rect.size.width = 1 }
+      return rect
+    }
+    if let window = textView.window {
+      let screenRect = textView.firstRect(forCharacterRange: caret, actualRange: nil)
+      if screenRect != .zero {
+        let winRect = window.convertFromScreen(screenRect)
+        return textView.convert(winRect, from: nil)
+      }
+    }
+    return NSRect(x: 0, y: 0, width: 1, height: max(16, textView.bounds.height))
+  }
+
   final class Coordinator: NSObject, NSTextFieldDelegate {
     var parent: TaskTitleField
     init(_ parent: TaskTitleField) { self.parent = parent }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-      guard selector == #selector(NSResponder.insertNewline(_:)), !textView.hasMarkedText() else { return false }
-      if parent.multiline {
-        textView.insertNewlineIgnoringFieldEditor(nil)
+      guard !textView.hasMarkedText() else { return false }
+      switch selector {
+      case #selector(NSResponder.moveUp(_:)):
+        return parent.completion?.titleFieldHandleKey(.up) == true
+      case #selector(NSResponder.moveDown(_:)):
+        return parent.completion?.titleFieldHandleKey(.down) == true
+      case #selector(NSResponder.insertTab(_:)):
+        return parent.completion?.titleFieldHandleKey(.tab) == true
+      case #selector(NSResponder.cancelOperation(_:)):
+        return parent.completion?.titleFieldHandleKey(.escape) == true
+      case #selector(NSResponder.insertNewline(_:)):
+        if parent.completion?.titleFieldHandleKey(.enter) == true { return true }
+        if parent.multiline {
+          textView.insertNewlineIgnoringFieldEditor(nil)
+          return true
+        }
+        guard let submit = parent.submit else { return false }
+        parent.text = textView.string
+        submit()
         return true
+      default:
+        return false
       }
-      guard let submit = parent.submit else { return false }
-      parent.text = textView.string
-      submit()
-      return true
     }
+
     func controlTextDidBeginEditing(_ note: Notification) { parent.editing = true }
+
     func controlTextDidChange(_ note: Notification) {
-      guard let field = note.object as? NSTextField, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
-      parent.text = field.stringValue
+      guard let field = note.object as? NSTextField else { return }
+      let editor = field.currentEditor() as? NSTextView
+      let composing = editor?.hasMarkedText() == true
+      if !composing {
+        parent.text = field.stringValue
+      }
+      if let editor, let completion = parent.completion {
+        let selection = editor.selectedRange()
+        let anchor = TaskTitleField.caretAnchorRect(in: editor)
+        completion.titleFieldDidChange(
+          text: editor.string,
+          selection: selection,
+          isComposing: composing,
+          anchorRect: anchor,
+          in: editor
+        ) { [weak field, weak editor, weak self] range, replacement in
+          guard let editor, let storage = editor.textStorage,
+            range.location != NSNotFound, NSMaxRange(range) <= storage.length else { return }
+          if editor.shouldChangeText(in: range, replacementString: replacement) {
+            storage.replaceCharacters(in: range, with: replacement)
+            editor.didChangeText()
+            let newCaret = NSRange(location: range.location + (replacement as NSString).length, length: 0)
+            editor.setSelectedRange(newCaret)
+            if let field { self?.parent.text = field.stringValue }
+          }
+        }
+      }
     }
-    func controlTextDidEndEditing(_ note: Notification) { parent.editing = false }
+
+    func controlTextDidEndEditing(_ note: Notification) {
+      parent.completion?.titleFieldDidEndEditing()
+      parent.editing = false
+    }
   }
 }
 #else
-import UIKit
-
 struct TaskTitleField: UIViewRepresentable {
   @Binding var text: String
   @Binding var editing: Bool
@@ -89,6 +182,7 @@ struct TaskTitleField: UIViewRepresentable {
   var style: UIFont.TextStyle = .title2
   var bold = true
   var maxLines: Int?
+  var completion: (any TaskTitleCompletionDelegate)? = nil
 
   func makeUIView(context: Context) -> UITextView {
     let field = UITextView()
@@ -136,12 +230,52 @@ struct TaskTitleField: UIViewRepresentable {
     var parent: TaskTitleField
     let hint = UILabel()
     init(_ parent: TaskTitleField) { self.parent = parent }
+
     func textViewDidBeginEditing(_ field: UITextView) { parent.editing = true }
+
+    func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+      guard textView.markedTextRange == nil else { return true }
+      if text == "\n", parent.completion?.titleFieldHandleKey(.enter) == true { return false }
+      if text == "\t", parent.completion?.titleFieldHandleKey(.tab) == true { return false }
+      return true
+    }
+
     func textViewDidChange(_ field: UITextView) {
       hint.isHidden = !field.text.isEmpty
-      if field.markedTextRange == nil { parent.text = field.text }
+      let composing = field.markedTextRange != nil
+      if !composing { parent.text = field.text }
+      if let completion = parent.completion {
+        let caret = field.selectedTextRange.map { field.caretRect(for: $0.start) } ?? CGRect(x: 0, y: 0, width: 1, height: 24)
+        completion.titleFieldDidChange(
+          text: field.text ?? "",
+          selection: field.selectedRange,
+          isComposing: composing,
+          anchorRect: caret,
+          in: field
+        ) { [weak field, weak self] range, replacement in
+          guard let field, let current = field.text as NSString?,
+            range.location != NSNotFound, NSMaxRange(range) <= current.length else { return }
+          field.text = current.replacingCharacters(in: range, with: replacement)
+          let newCaret = NSRange(location: range.location + (replacement as NSString).length, length: 0)
+          field.selectedRange = newCaret
+          self?.hint.isHidden = !field.text.isEmpty
+          self?.parent.text = field.text
+        }
+      }
     }
-    func textViewDidEndEditing(_ field: UITextView) { parent.editing = false }
+
+    func textViewDidChangeSelection(_ field: UITextView) {
+      parent.completion?.titleFieldSelectionDidChange(
+        text: field.text ?? "",
+        selection: field.selectedRange,
+        isComposing: field.markedTextRange != nil
+      )
+    }
+
+    func textViewDidEndEditing(_ field: UITextView) {
+      parent.completion?.titleFieldDidEndEditing()
+      parent.editing = false
+    }
   }
 }
 #endif

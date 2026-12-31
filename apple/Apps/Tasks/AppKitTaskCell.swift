@@ -1186,11 +1186,9 @@ struct TaskRowLayoutSnapshot: Equatable {
       fill.cornerRadius = 7
       fill.cornerCurve = .continuous
       fill.backgroundColor = NSColor.labelColor.withAlphaComponent(0.03).cgColor
-      // Begin the hover highlight at the task's visual bounds (immediately
-      // before the first permanent control, excluding the selection gutter).
-      let depth = flatView ? 0 : TaskRowMetrics.clampedDepth(state?.depth ?? 0)
-      let area = taskVisualRect(depth: depth, y: 0, height: contentHeight)
-      fill.frame = layer.convert(area, to: parent)
+      // Encompass the selection checkbox gutter as part of the row hover
+      // background (drag previews and drop slots still use `taskVisualRect`).
+      fill.frame = layer.convert(rowHighlightRect, to: parent)
       if fill.superlayer !== parent { parent.insertSublayer(fill, below: layer) }
       hoverFill = fill
     } else {
@@ -1271,11 +1269,7 @@ struct TaskRowLayoutSnapshot: Equatable {
 
   private func render(_ dirtyRect: NSRect, excludingControls: Bool = false, excludingCompletion: Bool = false) {
     guard style != nil, let context = NSGraphicsContext.current?.cgContext else { return }
-    let depth = flatView ? 0 : TaskRowMetrics.clampedDepth(state?.depth ?? 0)
-    let selectionRect = CGRect(x: TaskRowMetrics.rowHighlightInset, y: 0,
-      width: max(0, width - TaskRowMetrics.rowHighlightInset * 2), height: contentHeight)
-    let visualRect = taskVisualRect(depth: depth, y: 0, height: contentHeight)
-    let rect = selected ? selectionRect : visualRect
+    let rect = rowHighlightRect
     let path = selected ? selectionPath(rect) : CGPath(roundedRect: rect, cornerWidth: 7, cornerHeight: 7, transform: nil)
     let tint = boardColor(Kind.tasks.tint)
     if selected || state?.highlighted == true || (hovered && !excludingControls) {
@@ -1921,6 +1915,11 @@ struct TaskRowLayoutSnapshot: Equatable {
     guard let window, let model else { return nil }
     return DropPresentationID(windowID: window.windowNumber,
       paneID: ObjectIdentifier(model), surface: "list")
+  }
+
+  private var rowHighlightRect: CGRect {
+    CGRect(x: TaskRowMetrics.rowHighlightInset, y: 0,
+      width: max(0, width - TaskRowMetrics.rowHighlightInset * 2), height: contentHeight)
   }
 
   private func taskVisualRect(depth: Int, y: CGFloat, height: CGFloat) -> CGRect {

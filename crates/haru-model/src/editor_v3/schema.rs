@@ -1,0 +1,467 @@
+//! V3 document schema, editing roles, presentation capabilities, validation,
+//! and deterministic idempotent normalization (V3 Sections 9 & 49).
+use super::node::*;
+use crate::Result;
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditingRole {
+    TextFlow,
+    EditableContainer,
+    AtomicObject,
+    InteractiveObject,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentationCapabilities {
+    pub contextual_controls: bool,
+    pub source_editor: bool,
+    pub resizable: bool,
+    pub repositionable: bool,
+    pub collapsible: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeSpec {
+    pub editing_role: EditingRole,
+    pub capabilities: PresentationCapabilities,
+    pub allows_inline_marks: bool,
+    pub isolating: bool,
+}
+
+pub fn spec(kind: &NodeKind) -> NodeSpec {
+    match kind {
+        NodeKind::Paragraph { .. } | NodeKind::ListItem { .. } => NodeSpec {
+            editing_role: EditingRole::TextFlow,
+            capabilities: PresentationCapabilities {
+                contextual_controls: false,
+                source_editor: false,
+                resizable: false,
+                repositionable: false,
+                collapsible: false,
+            },
+            allows_inline_marks: true,
+            isolating: false,
+        },
+        NodeKind::Heading { .. } => NodeSpec {
+            editing_role: EditingRole::TextFlow,
+            capabilities: PresentationCapabilities {
+                contextual_controls: true,
+                source_editor: false,
+                resizable: false,
+                repositionable: false,
+                collapsible: true,
+            },
+            allows_inline_marks: true,
+            isolating: false,
+        },
+        NodeKind::BulletList { .. }
+        | NodeKind::OrderedList { .. }
+        | NodeKind::Checklist { .. } => NodeSpec {
+            editing_role: EditingRole::TextFlow,
+            capabilities: PresentationCapabilities {
+                contextual_controls: false,
+                source_editor: false,
+                resizable: false,
+                repositionable: false,
+                collapsible: false,
+            },
+            allows_inline_marks: false,
+            isolating: false,
+        },
+        NodeKind::Blockquote { .. } | NodeKind::Callout { .. } => NodeSpec {
+            editing_role: EditingRole::EditableContainer,
+            capabilities: PresentationCapabilities {
+                contextual_controls: true,
+                source_editor: false,
+                resizable: false,
+                repositionable: false,
+                collapsible: true,
+            },
+            allows_inline_marks: false,
+            isolating: true,
+        },
+        NodeKind::CodeBlock { .. } => NodeSpec {
+            editing_role: EditingRole::EditableContainer,
+            capabilities: PresentationCapabilities {
+                contextual_controls: true,
+                source_editor: true,
+                resizable: false,
+                repositionable: false,
+                collapsible: true,
+            },
+            allows_inline_marks: false,
+            isolating: true,
+        },
+        NodeKind::Divider => NodeSpec {
+            editing_role: EditingRole::AtomicObject,
+            capabilities: PresentationCapabilities {
+                contextual_controls: false,
+                source_editor: false,
+                resizable: false,
+                repositionable: false,
+                collapsible: false,
+            },
+            allows_inline_marks: false,
+            isolating: true,
+        },
+        NodeKind::Table { .. } => NodeSpec {
+            editing_role: EditingRole::InteractiveObject,
+            capabilities: PresentationCapabilities {
+                contextual_controls: true,
+                source_editor: false,
+                resizable: true,
+                repositionable: false,
+                collapsible: false,
+            },
+            allows_inline_marks: false,
+            isolating: true,
+        },
+        NodeKind::Image { .. } => NodeSpec {
+            editing_role: EditingRole::AtomicObject,
+            capabilities: PresentationCapabilities {
+                contextual_controls: true,
+                source_editor: false,
+                resizable: true,
+                repositionable: true,
+                collapsible: false,
+            },
+            allows_inline_marks: false,
+            isolating: true,
+        },
+        NodeKind::Video { .. } => NodeSpec {
+            editing_role: EditingRole::InteractiveObject,
+            capabilities: PresentationCapabilities {
+                contextual_controls: true,
+                source_editor: false,
+                resizable: true,
+                repositionable: true,
+                collapsible: false,
+            },
+            allows_inline_marks: false,
+            isolating: true,
+        },
+        NodeKind::Audio { .. } | NodeKind::File { .. } | NodeKind::Bookmark { .. }
+        | NodeKind::EntityEmbed { .. } | NodeKind::Drawing { .. } | NodeKind::Custom { .. } => {
+            NodeSpec {
+                editing_role: EditingRole::InteractiveObject,
+                capabilities: PresentationCapabilities {
+                    contextual_controls: true,
+                    source_editor: false,
+                    resizable: false,
+                    repositionable: false,
+                    collapsible: false,
+                },
+                allows_inline_marks: false,
+                isolating: true,
+            }
+        }
+        NodeKind::Equation { .. } => NodeSpec {
+            editing_role: EditingRole::AtomicObject,
+            capabilities: PresentationCapabilities {
+                contextual_controls: true,
+                source_editor: true,
+                resizable: false,
+                repositionable: false,
+                collapsible: false,
+            },
+            allows_inline_marks: false,
+            isolating: true,
+        },
+        NodeKind::Diagram { .. } => NodeSpec {
+            editing_role: EditingRole::InteractiveObject,
+            capabilities: PresentationCapabilities {
+                contextual_controls: true,
+                source_editor: true,
+                resizable: false,
+                repositionable: false,
+                collapsible: false,
+            },
+            allows_inline_marks: false,
+            isolating: true,
+        },
+    }
+}
+
+/// Checks whether UTF-16 code-unit offset `offset` is a valid char boundary in `text`.
+pub fn utf16_boundaries(text: &str) -> Vec<bool> {
+    let mut b = vec![true];
+    for c in text.chars() {
+        if c.len_utf16() == 2 {
+            b.push(false);
+        }
+        b.push(true);
+    }
+    b
+}
+
+pub fn validate_text_content(content: &TextContent) -> Result<()> {
+    let bounds = utf16_boundaries(&content.text);
+    for mark in &content.marks {
+        let end = mark
+            .start
+            .checked_add(mark.length)
+            .ok_or("InlineMark range overflow")?;
+        if mark.length == 0 || end >= bounds.len() || !bounds[mark.start] || !bounds[end] {
+            return Err("Invalid inline mark UTF-16 boundary".into());
+        }
+    }
+    Ok(())
+}
+
+/// Validates schema rules, content nesting, unique `NodeId`s, table dimensions,
+/// and UTF-16 mark boundaries across the entire `DocumentV3`.
+pub fn validate(doc: &DocumentV3) -> Result<()> {
+    if doc.version != DocumentV3::VERSION {
+        return Err("Unsupported V3 document version".into());
+    }
+    if doc.nodes.is_empty() {
+        return Err("Document must contain at least one node".into());
+    }
+    let mut ids = HashSet::new();
+    for node in &doc.nodes {
+        validate_node(node, ParentContext::Document, &mut ids)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParentContext {
+    Document,
+    List,
+    ListItem,
+    Container,
+}
+
+fn validate_node(node: &Node, parent: ParentContext, ids: &mut HashSet<NodeId>) -> Result<()> {
+    if node.id.is_empty() || !ids.insert(node.id.clone()) {
+        return Err("Duplicate or empty NodeId".into());
+    }
+    match &node.kind {
+        NodeKind::ListItem { children, .. } => {
+            if parent != ParentContext::List {
+                return Err("ListItem is only valid inside a list container".into());
+            }
+            if children.is_empty() {
+                return Err("ListItem must contain at least one child node".into());
+            }
+            for child in children {
+                validate_node(child, ParentContext::ListItem, ids)?;
+            }
+        }
+        NodeKind::BulletList { items }
+        | NodeKind::OrderedList { items, .. }
+        | NodeKind::Checklist { items } => {
+            if parent == ParentContext::List {
+                return Err("List cannot directly contain another list without a ListItem".into());
+            }
+            if items.is_empty() {
+                return Err("List container must contain at least one ListItem".into());
+            }
+            for item in items {
+                if !matches!(item.kind, NodeKind::ListItem { .. }) {
+                    return Err("List container children must be ListItem nodes".into());
+                }
+                validate_node(item, ParentContext::List, ids)?;
+            }
+        }
+        NodeKind::Paragraph { content } => {
+            if parent == ParentContext::List {
+                return Err("Paragraph cannot sit directly under a List".into());
+            }
+            validate_text_content(content)?;
+        }
+        NodeKind::Heading { level, content, .. } => {
+            if parent == ParentContext::List {
+                return Err("Heading cannot sit directly under a List".into());
+            }
+            if !(1..=6).contains(level) {
+                return Err("Heading level must be in 1..=6".into());
+            }
+            validate_text_content(content)?;
+        }
+        NodeKind::Blockquote { children, .. } | NodeKind::Callout { children, .. } => {
+            if parent == ParentContext::List {
+                return Err("Container cannot sit directly under a List".into());
+            }
+            if children.is_empty() {
+                return Err("Container must contain at least one child node".into());
+            }
+            for child in children {
+                validate_node(child, ParentContext::Container, ids)?;
+            }
+        }
+        NodeKind::Table {
+            columns,
+            header,
+            rows,
+        } => {
+            if parent == ParentContext::List {
+                return Err("Table cannot sit directly under a List".into());
+            }
+            if columns.is_empty() {
+                return Err("Table must have at least one column".into());
+            }
+            for col in columns {
+                if col.id.is_empty() || !ids.insert(col.id.clone()) {
+                    return Err("Duplicate or empty TableColumn id".into());
+                }
+                if let Some(w) = col.width {
+                    if !w.is_finite() || w <= 0.0 {
+                        return Err("Invalid TableColumn width".into());
+                    }
+                }
+            }
+            for row in std::iter::once(header).chain(rows.iter()) {
+                if row.id.is_empty() || !ids.insert(row.id.clone()) {
+                    return Err("Duplicate or empty TableRow id".into());
+                }
+                if row.cells.len() != columns.len() {
+                    return Err("TableRow cell count mismatch".into());
+                }
+                for cell in &row.cells {
+                    if cell.id.is_empty() || !ids.insert(cell.id.clone()) {
+                        return Err("Duplicate or empty TableCell id".into());
+                    }
+                    validate_text_content(&cell.content)?;
+                }
+            }
+        }
+        NodeKind::CodeBlock { .. }
+        | NodeKind::Divider
+        | NodeKind::Image { .. }
+        | NodeKind::Video { .. }
+        | NodeKind::Audio { .. }
+        | NodeKind::File { .. }
+        | NodeKind::Equation { .. }
+        | NodeKind::Diagram { .. }
+        | NodeKind::Bookmark { .. }
+        | NodeKind::EntityEmbed { .. }
+        | NodeKind::Drawing { .. }
+        | NodeKind::Custom { .. } => {
+            if parent == ParentContext::List {
+                return Err("Non-ListItem node cannot sit directly under a List".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic, idempotent normalization (V3 Sections 9.3 & 49).
+///
+/// Repairs empty list containers, empty callout/quote/list-item containers,
+/// invalid mark ordering/coalescing, and empty documents using deterministic
+/// derived IDs so replicas normalizing identical state produce identical trees.
+pub fn normalize(doc: &mut DocumentV3) {
+    doc.version = DocumentV3::VERSION;
+    normalize_list(&mut doc.nodes);
+    if doc.nodes.is_empty() {
+        doc.nodes.push(Node::paragraph("doc:root:p0", ""));
+    }
+}
+
+fn normalize_list(nodes: &mut Vec<Node>) {
+    let mut out = Vec::with_capacity(nodes.len());
+    for mut node in nodes.drain(..) {
+        match &mut node.kind {
+            NodeKind::Paragraph { content } => {
+                normalize_text_content(content);
+                out.push(node);
+            }
+            NodeKind::Heading { level, content, .. } => {
+                *level = (*level).clamp(1, 6);
+                normalize_text_content(content);
+                out.push(node);
+            }
+            NodeKind::BulletList { items }
+            | NodeKind::OrderedList { items, .. }
+            | NodeKind::Checklist { items } => {
+                items.retain(|i| matches!(i.kind, NodeKind::ListItem { .. }));
+                for item in items.iter_mut() {
+                    if let NodeKind::ListItem { children, .. } = &mut item.kind {
+                        normalize_list(children);
+                        if children.is_empty() {
+                            children.push(Node::paragraph(
+                                format!("{}:empty", item.id.as_str()),
+                                "",
+                            ));
+                        }
+                    }
+                }
+                if !items.is_empty() {
+                    out.push(node);
+                }
+            }
+            NodeKind::Blockquote { children, .. } | NodeKind::Callout { children, .. } => {
+                normalize_list(children);
+                if children.is_empty() {
+                    children.push(Node::paragraph(format!("{}:empty", node.id.as_str()), ""));
+                }
+                out.push(node);
+            }
+            NodeKind::Table {
+                columns,
+                header,
+                rows,
+            } => {
+                if columns.is_empty() {
+                    columns.push(TableColumn {
+                        id: NodeId::new(format!("{}:col0", node.id.as_str())),
+                        alignment: TableAlignment::None,
+                        width: None,
+                    });
+                }
+                let n = columns.len();
+                for row in std::iter::once(header).chain(rows.iter_mut()) {
+                    row.cells.truncate(n);
+                    while row.cells.len() < n {
+                        let c = row.cells.len();
+                        row.cells.push(TableCell {
+                            id: NodeId::new(format!("{}:c{c}", row.id.as_str())),
+                            content: TextContent::plain(""),
+                        });
+                    }
+                    for cell in &mut row.cells {
+                        normalize_text_content(&mut cell.content);
+                    }
+                }
+                out.push(node);
+            }
+            NodeKind::ListItem { .. } => {
+                // Stray ListItem directly under a non-list parent: lift its children.
+                if let NodeKind::ListItem { mut children, .. } = node.kind {
+                    normalize_list(&mut children);
+                    out.extend(children);
+                }
+            }
+            _ => out.push(node),
+        }
+    }
+    *nodes = out;
+}
+
+fn normalize_text_content(content: &mut TextContent) {
+    let bounds = utf16_boundaries(&content.text);
+    content.marks.retain(|m| {
+        m.length > 0
+            && m.start.checked_add(m.length).is_some_and(|end| {
+                end < bounds.len() && bounds[m.start] && bounds[end]
+            })
+    });
+    content
+        .marks
+        .sort_by(|a, b| a.kind.cmp(&b.kind).then(a.start.cmp(&b.start)).then(a.length.cmp(&b.length)));
+    // Coalesce adjacent or overlapping identical marks.
+    let mut merged: Vec<InlineMark> = Vec::with_capacity(content.marks.len());
+    for mark in content.marks.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if last.kind == mark.kind && mark.start <= last.start + last.length {
+                let end = (last.start + last.length).max(mark.start + mark.length);
+                last.length = end - last.start;
+                continue;
+            }
+        }
+        merged.push(mark);
+    }
+    content.marks = merged;
+}
