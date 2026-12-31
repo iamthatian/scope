@@ -110,8 +110,8 @@ private final class BoardMenuItem: NSButton {
   var keyboardHighlighted = false {
     didSet { if oldValue != keyboardHighlighted { needsDisplay = true } }
   }
-  private let symbolImage: NSImage?
-  private let hasCustomTint: Bool
+  private let symbolName: String?
+  private let symbolTint: NSColor?
   private let priorityGlyph: TaskPriorityGlyph?
   private let showsSelection: Bool
   private let showsSubmenuArrow: Bool
@@ -125,17 +125,8 @@ private final class BoardMenuItem: NSButton {
     showsSubmenuArrow = submenu
     priorityGlyph = glyph
     showsSelection = selected || symbol == "checkmark"
-    hasCustomTint = symbolTint != nil
-    if let symbol, symbol != "checkmark" {
-      var config = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-      if let symbolTint {
-        config = config.applying(.init(paletteColors: [symbolTint]))
-      }
-      symbolImage = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-        .withSymbolConfiguration(config)
-    } else {
-      symbolImage = nil
-    }
+    self.symbolName = (symbol != nil && symbol != "checkmark") ? symbol : nil
+    self.symbolTint = symbolTint
     super.init(frame: .zero)
     self.title = title
     setAccessibilityLabel(title)
@@ -179,13 +170,19 @@ private final class BoardMenuItem: NSButton {
         from: .zero, operation: .sourceOver, fraction: enabled ? 1 : 0.35,
         respectFlipped: true, hints: nil)
       x += HaruMetrics.Menu.iconColumn
-    } else if let symbolImage {
-      let size = symbolImage.size
-      symbolImage.draw(
-        in: CGRect(x: x + (side - size.width) / 2, y: (bounds.height - size.height) / 2,
-          width: size.width, height: size.height),
-        from: .zero, operation: .sourceOver, fraction: enabled ? (hasCustomTint ? 1.0 : 0.82) : 0.35,
-        respectFlipped: true, hints: nil)
+    } else if let symbolName {
+      let tint = symbolTint ?? NSColor(HaruColors.textPrimary)
+      let config = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+        .applying(.init(paletteColors: [tint]))
+      if let symbolImage = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+        .withSymbolConfiguration(config) {
+        let size = symbolImage.size
+        symbolImage.draw(
+          in: CGRect(x: x + (side - size.width) / 2, y: (bounds.height - size.height) / 2,
+            width: size.width, height: size.height),
+          from: .zero, operation: .sourceOver, fraction: enabled ? (symbolTint != nil ? 1.0 : 0.82) : 0.35,
+          respectFlipped: true, hints: nil)
+      }
       x += HaruMetrics.Menu.iconColumn
     }
     let arrowSpace: CGFloat = showsSubmenuArrow || showsSelection ? HaruMetrics.Menu.iconColumn : 0
@@ -194,7 +191,7 @@ private final class BoardMenuItem: NSButton {
     paragraph.alignment = .left
     let attrs: [NSAttributedString.Key: Any] = [
       .font: font ?? NSFont.systemFont(ofSize: HaruMetrics.Menu.textSize),
-      .foregroundColor: enabled ? NSColor.labelColor : NSColor.labelColor.withAlphaComponent(0.42),
+      .foregroundColor: enabled ? NSColor(HaruColors.textPrimary) : NSColor(HaruColors.textPrimary).withAlphaComponent(0.42),
       .paragraphStyle: paragraph,
     ]
     let textHeight = ceil((title as NSString).size(withAttributes: attrs).height)
@@ -204,12 +201,15 @@ private final class BoardMenuItem: NSButton {
       attributes: attrs)
     if showsSubmenuArrow,
       let arrow = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
-        .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold)) {
+        .withSymbolConfiguration(
+          NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+            .applying(.init(paletteColors: [NSColor(HaruColors.textSecondary)]))
+        ) {
       let size = arrow.size
       arrow.draw(
         in: CGRect(x: bounds.width - inset - (side + size.width) / 2, y: (bounds.height - size.height) / 2,
           width: size.width, height: size.height),
-        from: .zero, operation: .sourceOver, fraction: enabled ? 0.55 : 0.25,
+        from: .zero, operation: .sourceOver, fraction: enabled ? 0.8 : 0.3,
         respectFlipped: true, hints: nil)
     } else if showsSelection,
       let check = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
@@ -245,7 +245,7 @@ final class BoardSearchField: NSView, NSTextFieldDelegate {
     wantsLayer = true
     icon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
       .withSymbolConfiguration(.init(pointSize: 12.5, weight: .medium))
-    icon.contentTintColor = .tertiaryLabelColor
+    icon.contentTintColor = NSColor(HaruColors.textTertiary)
     addSubview(icon)
     field.isBordered = false
     field.drawsBackground = false
@@ -525,6 +525,7 @@ final class HaruBoardPopup: NSView {
     width = 310
     let picker = TaskDateEditor(date) { [weak self] picked in self?.finish(picked) }
     .background(HaruColors.surfacePopover)
+    .environment(\.haruAccent, Kind.tasks.tint)
     .tint(Kind.tasks.tint)
     .haruTooltipHost()
     let controller = NSHostingController(rootView: AnyView(picker))

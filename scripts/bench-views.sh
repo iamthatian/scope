@@ -7,7 +7,7 @@ trap 'rm -rf "$work"' EXIT
 # Use one revision across products even if another build regenerates bindings
 # or Swift files change while the benchmarks are running.
 cp -R apple/Apps apple/Packages build/bindings tests/ux/{InteractionBench,TaskEvents,TaskTableBench,ScaleBench,DropCommits,NativeDrops,NativeLibraryChecks}.swift \
-  target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a "$work/"
+  target/release/libharu_ffi.a "$work/"
 products=(Tasks Notes Journal)
 events=${HARU_EVENTS:-0}
 if [[ "$events" == native-drops ]]; then
@@ -49,15 +49,15 @@ for product in "${products[@]}"; do
   runner="$work/runner-$product"
   echo "$product • $optimization • ${HARU_BENCH_COUNT:-250} requested documents"
   flags=("$optimization" -D HARU_BENCH -D ${product:u} -module-cache-path build/modules
-    -I apple/Doodle -I "$work"/bindings -Xcc -fmodule-map-file="$work"/bindings/haru_ffiFFI.modulemap)
+    -I "$work"/bindings -Xcc -fmodule-map-file="$work"/bindings/haru_ffiFFI.modulemap)
   if [[ "${HARU_LIBRARY_CHECKS:-0}" == 1 && "$product" != Tasks ]]; then
     flags+=(-D HARU_LIBRARY_CHECKS)
   fi
   if [[ "$compare_rows" == 1 || "${HARU_AUDIT:-0}" == 1 ]]; then flags+=(-gline-tables-only); fi
   sources=("$work"/bindings/haru_ffi.swift
-    "$work"/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift
+    "$work"/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift
     "$work"/Apps/$product/*.swift)
-  libraries=("$work"/libharu_ffi.a "$work"/libHaruScene.a -framework Metal -framework QuartzCore -lsqlite3)
+  libraries=("$work"/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3)
   module=(-whole-module-optimization -import-objc-header "$work"/Packages/HaruCoreBridge/Core.h)
   if [[ "$events" == native-drops ]]; then
     case "$product" in

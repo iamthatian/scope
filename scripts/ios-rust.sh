@@ -16,5 +16,3 @@ export IPHONEOS_DEPLOYMENT_TARGET=17.0
 export SDKROOT="$(xcrun --sdk "${PLATFORM_NAME:-iphoneos}" --show-sdk-path)"
 DYLD_LIBRARY_PATH="$rust_lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" cargo build --offline --locked --release --lib -p haru-ffi --target "$triple"
 (unset IPHONEOS_DEPLOYMENT_TARGET SDKROOT RUSTC; ./scripts/bindings.sh)
-
-./scripts/doodle.sh "${PLATFORM_NAME:-iphoneos}"

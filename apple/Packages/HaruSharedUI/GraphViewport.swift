@@ -1,11 +1,4 @@
 import SwiftUI
-#if canImport(HaruScene)
-  import Metal
-  // A linked renderer can still run without a GPU. Draw the first frame
-  // in Core Graphics instead of waiting for a failed Metal layer submission.
-  private let needsGraphCanvas = MTLCreateSystemDefaultDevice() == nil
-#endif
-
 private struct ScrollTarget: Equatable { let key: String?; let jump: Int; let scene: UUID? }
 
 struct GraphViewport<Card: View>: View {
@@ -25,22 +18,16 @@ struct GraphViewport<Card: View>: View {
   var tool: CanvasTool? = nil
   var motion: BoardMotion? = nil
   var selectionSet: Set<String> = []
+  var handles: ((CanvasCamera) -> CanvasHandles?)?
   @StateObject private var cache = CanvasGeometryCache()
   let card: (GraphSnapshot.Node) -> Card
-  #if canImport(HaruScene)
-    @GraphState private var fallback = needsGraphCanvas
-  #endif
-  @Environment(\.displayScale) private var displayScale
+  @GraphState private var compact: Bool?
   @GraphState private var origin = CGPoint.zero
   @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
   var body: some View {
     GeometryReader { frame in
-      #if canImport(HaruScene)
-        let overview = zoom < 0.4 && !voiceOver && !fallback
-      #else
-        let overview = false
-      #endif
+      let overview = !voiceOver && (compact ?? (zoom < 0.4))
       let geometry = cache.resolve(graph)
       let anchor = selection ?? focus ?? (boardMode ? nil : graph.nodes.first?.key)
       let size = frame.size
@@ -48,12 +35,9 @@ struct GraphViewport<Card: View>: View {
       let height = max(size.height, graph.height * zoom)
       let padding = CGPoint(
         x: (width - graph.width * zoom) / 2, y: (height - graph.height * zoom) / 2)
-      let bounds = CGRect(origin: CGPoint(x: -origin.x, y: -origin.y), size: size)
-        .insetBy(dx: -220, dy: -150)
       let offset = CGPoint(x: origin.x + padding.x, y: origin.y + padding.y)
-      let world = CGRect(
-        x: (bounds.minX - padding.x) / zoom, y: (bounds.minY - padding.y) / zoom,
-        width: bounds.width / zoom, height: bounds.height / zoom)
+      let camera = CanvasCamera(origin: offset, zoom: zoom)
+      let world = camera.viewport(size).insetBy(dx: -220 / zoom, dy: -150 / zoom)
       let (visible, edges) = geometry.visible(graph, in: world, motion: motion, all: voiceOver)
       ScrollViewReader { reader in
         ScrollView([.horizontal, .vertical]) {
@@ -64,17 +48,20 @@ struct GraphViewport<Card: View>: View {
                 .onTapGesture { point in
                   let x = (point.x - padding.x) / zoom
                   let y = (point.y - padding.y) / zoom
-                  if let i = geometry.nodes.query(CGRect(x: x, y: y, width: 0.1, height: 0.1)).last
+                  if let i = geometry.nodes.query(CGRect(x: x, y: y, width: 0.1, height: 0.1)).last(where: {
+                    !boardMode || graph.hit(graph.nodes[$0], at: CGPoint(x: x, y: y), zoom: zoom)
+                  })
                   {
                     select(graph.nodes[i].key)
                   }
                 }
             } else {
               ForEach(visible, id: \.key) { node in
-                let box = graph.box(node)
+                let box = graph.placement(node).rect
                 card(node)
                   .frame(width: box.width, height: box.height)
-                  .scaleEffect(zoom)
+                  .scaleEffect(zoom * (node.scale ?? 1))
+                  .rotationEffect(.radians(Double(node.rotation ?? 0)))
                   .position(x: padding.x + box.midX * zoom, y: padding.y + box.midY * zoom)
               }
             }
@@ -91,6 +78,12 @@ struct GraphViewport<Card: View>: View {
           if let tool {
             CanvasInput(tool: tool, offset: offset, zoom: zoom, scene: graph, geometry: geometry)
           }
+        }
+        .overlay {
+          if let motion, motion.guideX != nil || motion.guideY != nil {
+            CanvasGuides(camera: camera, x: motion.guideX, y: motion.guideY)
+          }
+          if let handles { handles(camera) }
         }
         .overlay(alignment: .bottomTrailing) {
           if minimap && !voiceOver {
@@ -126,71 +119,15 @@ struct GraphViewport<Card: View>: View {
         }
         .background {
           // The canvas is always viewport-sized, even for very long chains.
-          let canvas = GraphEdgeCanvas(
-            edges: edges, selection: selection,
-            highlight: highlight, tint: tint, origin: offset, zoom: zoom)
-          #if canImport(HaruScene)
-            if fallback {
-              canvas
-            } else {
-              DoodleSurface(
-                graph: graph, visible: visible, edges: edges, selectedKeys: selectionSet,
-                overview: overview, selection: selection,
-                highlight: highlight, tint: tint, origin: offset, zoom: zoom,
-                scale: displayScale
-              ) { fallback = true }
-              .allowsHitTesting(false).accessibilityHidden(true)
-            }
-          #else
-            canvas
-          #endif
+          CanvasSurface(graph: graph, visible: visible, edges: edges, selectedKeys: selectionSet,
+                        overview: overview, selection: selection, highlight: highlight,
+                        tint: tint, camera: camera)
         }
       }
-    }.background(Paper(sidebar: true)).clipShape(.rect(cornerRadius: 14))
-  }
-}
-
-private struct GraphEdgeCanvas: View {
-  let edges: [GraphSnapshot.Edge]
-  let selection: String?
-  let highlight: [String: String]
-  let tint: Color
-  let origin: CGPoint
-  let zoom: CGFloat
-
-  var body: some View {
-    NativeDrawing { context, size, _ in
-      let paint = GraphPaint(context: context)
-      context.translateBy(x: origin.x, y: origin.y)
-      context.scaleBy(x: zoom, y: zoom)
-      let visible = CGRect(
-        x: -origin.x / zoom, y: -origin.y / zoom,
-        width: size.width / zoom, height: size.height / zoom
-      ).insetBy(dx: -10, dy: -10)
-      for edge in edges {
-        let points = edge.points.map { CGPoint(x: $0[0], y: $0[1]) }
-        guard points.count >= 2 else { continue }
-        var path = Path()
-        path.addLines(points)
-        guard path.boundingRect.insetBy(dx: -1, dy: -1).intersects(visible) else { continue }
-        let active =
-          highlight.isEmpty
-          ? edge.blocking || edge.source == selection || edge.target == selection
-          : highlight[edge.source] == edge.target
-        let color: Color = active ? tint : HaruColors.secondaryTone(opacity: selection == nil ? 0.6 : 0.32)
-        paint.stroke(path, color, width: active ? 2.4 : 1.5, dash: edge.kind == "blocks" ? [] : [5, 4])
-        let tip = points[points.count - 1]
-        let tail = points[points.count - 2]
-        let angle = atan2(tip.y - tail.y, tip.x - tail.x)
-        var arrow = Path()
-        arrow.move(to: tip)
-        for delta in [-0.48, 0.48] as [CGFloat] {
-          arrow.addLine(
-            to: CGPoint(x: tip.x - 9 * cos(angle + delta), y: tip.y - 9 * sin(angle + delta)))
-        }
-        arrow.closeSubpath()
-        paint.fill(arrow, color)
-      }
-    }.allowsHitTesting(false).accessibilityHidden(true)
+    }
+    .onChange(of: zoom, initial: true) {
+      if compact == nil || zoom <= 0.38 || zoom >= 0.42 { compact = zoom < 0.4 }
+    }
+    .background(Paper(sidebar: true)).clipShape(.rect(cornerRadius: 14))
   }
 }

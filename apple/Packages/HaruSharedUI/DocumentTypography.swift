@@ -532,16 +532,16 @@
         b = ((b &+ value) &* 0x0000_0100_0000_01b3) ^ (b >> 29)
       }
     }
-    let contiguous = source.utf8.withContiguousStorageIfAvailable { buffer in
-      mix(buffer)
-      return true
-    }
-    if contiguous != true {
-      for byte in source.utf8 {
-        let value = UInt64(byte)
-        a = (a ^ value) &* 0x0000_0100_0000_01b3
-        b = ((b &+ value) &* 0x0000_0100_0000_01b3) ^ (b >> 29)
-        count += 1
+    // A slice of NSTextStorage may be a noncontiguous NSString. Swift's
+    // UTF-8 iterator then fetches individual code units through AppKit.
+    if source.utf8.withContiguousStorageIfAvailable({ mix($0) }) == nil {
+      let text = source as NSString
+      if text.length > 0 {
+        withUnsafeTemporaryAllocation(of: unichar.self, capacity: text.length) { units in
+          text.getCharacters(units.baseAddress!, range: NSRange(location: 0, length: units.count))
+          var utf8 = String(decoding: units, as: UTF16.self)
+          utf8.withUTF8 { mix($0) }
+        }
       }
     }
     return Key(
@@ -613,7 +613,7 @@
     if let hit = lookup(key) { return hit }
     // Even a one-line block can compile a new Tree-sitter query. Only
     // parse synchronously when the language already has a cached result.
-    if source.utf8.count <= 4096, cache.keys.contains(where: { $0.language == lang }) {
+    if key.length <= 4096, cache.keys.contains(where: { $0.language == lang }) {
       return tokens(language: language, source: source)
     }
     let sessionKey = SessionKey(storage: storage, slot: slot)
@@ -627,7 +627,7 @@
       key: key, language: lang, source: source, sessionID: sessionID(for: sessionKey),
       serial: serial, completions: [completion])
     HaruEditorTrace.count("highlight.asyncRequests")
-    HaruEditorTrace.count("highlight.sourceBytes", UInt64(source.utf8.count))
+    HaruEditorTrace.count("highlight.sourceBytes", UInt64(key.length))
     enqueue(sessionKey, request)
     return nil
   }

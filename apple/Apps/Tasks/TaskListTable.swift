@@ -1702,7 +1702,7 @@ private final class DisclosureHeaderView: NSView {
     arrowLayer.contentsScale = scale
     effectiveAppearance.performAsCurrentDrawingAppearance {
       let config = NSImage.SymbolConfiguration(pointSize: 8, weight: .regular)
-        .applying(.init(paletteColors: [.tertiaryLabelColor]))
+        .applying(.init(paletteColors: [NSColor(HaruColors.decorativeControl)]))
       let image = NSImage(systemSymbolName: "arrowtriangle.right.fill", accessibilityDescription: nil)?
         .withSymbolConfiguration(config)
       CATransaction.begin()

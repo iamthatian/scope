@@ -56,7 +56,7 @@ xcrun swiftc -O -whole-module-optimization -num-threads 2 -parse-as-library \
   -module-cache-path build/modules -sdk "$SDKROOT" -target arm64-apple-ios17.0-simulator \
   "${flags[@]}" -D ${product:u} -D HARU_BENCH -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
   -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
-  build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift \
+  build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift \
   apple/Apps/$product/Model.swift "${sources[@]:#apple/Phone/Phone.swift}" "$dir/Fixture.swift" \
   target/$triple/release/libharu_ffi.a -lsqlite3 -o "$app/$product"
 codesign -s - -f "$app"

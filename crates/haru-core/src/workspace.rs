@@ -300,6 +300,19 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
             refresh(store);
             Ok(json!({}))
         }
+        Command::EditBoard(_) => {
+            let (row, token) = store.edit_board(
+                field(v, "id")?,
+                v["revision"].as_i64().ok_or("Missing revision")?,
+                &v["changes"],
+                v["now"].as_f64().ok_or("Missing timestamp")?,
+                &v["media"],
+            )?;
+            if let Some(path) = index {
+                let _ = store.index(path, Some(&row));
+            }
+            Ok(json!({"name":token}))
+        }
         Command::Save(_) | Command::SaveProperties(_) => {
             let row: Value = serde_json::from_str(field(v, "data")?)?;
             let token = if action == "saveProperties" {
@@ -413,6 +426,8 @@ pub(crate) fn pure(command: &Command, v: &Value) -> Option<Result<Value>> {
             q.backward.unwrap_or(false),
         )),
         Command::Statistics(q) => Ok(writing::statistics(&q.body)),
+        Command::CanvasDocument(q) => haru_model::canvas::CanvasDocument::read(&q.data)
+            .and_then(|document| Ok(serde_json::to_value(document)?)),
         Command::PasteHtml(q) => haru_model::clipboard::markdown(&q.body).map(Value::String),
         Command::EditText(_) => editor::command(v),
         Command::Decorations(q) => Ok(editor::decorations(&q.body)),

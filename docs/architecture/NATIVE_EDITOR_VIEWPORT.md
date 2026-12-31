@@ -22,6 +22,18 @@ The two cycles per app each used 24 window changes. All 144 changes completed. T
 | Notes | 648 | 240 | 0 | 13.43 / 11.14 |
 | Journal | 764 | 151 | 0 | 9.04 / 5.65 |
 
+## Scrolling in the Mac editor
+
+Run the editor workload separately from the list and resize probes on a 120 Hz display.
+
+```sh
+HARU_EDITOR_SCROLL=1 HARU_AUDIT=1 HARU_BENCH_COUNT=1000 HARU_CYCLES=2 scripts/bench-views.sh
+```
+
+The [interaction benchmark](../../tests/ux/InteractionBench.swift) opens a long synthetic record in each app and locates the scroll view that actually moves the editor. Each cycle requests 300 callbacks at 60 Hz and 300 at 120 Hz, moving 2,400 pt and returning three times per rate. It checks the final offset, peak travel, editor identity, selected record, exact UTF-16 text and selection. An unsupported display rate leaves that rate untested.
+
+Read the observed rate, late callbacks and gaps alongside the p95 and p99 work times. A gap counts one interval longer than 1.5 times the median. The [rich document audit](../../tests/editor/Benchmark.swift) separately counts every estimated missed tick and checks blank frames and stalls. The two workloads have different content and frame counts. Neither measures GPU presentation directly.
+
 ## Physical iPhone control
 
 The plugged-in iPhone 17 ran the existing signed Phase 9 display fixtures with 1,000 synthetic records per app. This repeats the UIKit baseline. The new Mac probes exercise AppKit only. All three temporary apps were uninstalled and the device inventory was checked after the runs.

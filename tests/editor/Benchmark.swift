@@ -1,4 +1,5 @@
 import AppKit
+import AVKit
 import PDFKit
 import WebKit
 import Foundation
@@ -223,7 +224,7 @@ struct EditorBenchmark {
 
   static func nowNanos() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 
-  static func renderSlice(_ view: ListTextView, rect: NSRect) -> Double {
+  static func renderSlice(_ view: ListTextView, rect: NSRect, capture: ((Data) -> Void)? = nil) -> Double {
     let scale: CGFloat = 2
     let w = max(1, Int(ceil(rect.width * scale)))
     let h = max(1, Int(ceil(rect.height * scale)))
@@ -233,6 +234,7 @@ struct EditorBenchmark {
         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
         bytesPerRow: 0, bitsPerPixel: 0)
     else { return 0 }
+    if capture != nil { rep.bitmapData?.initialize(repeating: 0, count: rep.bytesPerRow * h) }
     rep.size = NSSize(width: rect.width, height: rect.height)
     guard let base = NSGraphicsContext(bitmapImageRep: rep) else { return 0 }
     let flipped = NSGraphicsContext(cgContext: base.cgContext, flipped: true)
@@ -243,7 +245,44 @@ struct EditorBenchmark {
     flipped.cgContext.translateBy(x: -rect.minX, y: -rect.minY)
     view.draw(rect)
     NSGraphicsContext.restoreGraphicsState()
-    return Double(nowNanos() - start) / 1_000_000
+    let elapsed = Double(nowNanos() - start) / 1_000_000
+    if let capture, let bytes = rep.bitmapData {
+      capture(Data(bytes: bytes, count: rep.bytesPerRow * h))
+    }
+    return elapsed
+  }
+
+  static func checkWrappedCodeDrawing(assertions: inout [[String: Any]]) {
+    var builder = Builder()
+    for _ in 0..<36 {
+      builder.add("A wrapping paragraph with 한글 and 🌱, followed by ")
+      builder.add("x + y", kind: "code")
+      builder.add(" and more prose, then ")
+      builder.add("longer inline code that can wrap across several visual lines", kind: "code")
+      builder.add(".\n")
+    }
+    let host = makeHost(Document(name: "wrapped-code", body: builder.text, runs: builder.runs, embeds: []))
+    defer { host.window.orderOut(nil) }
+    var failures = 0
+    for (index, column) in [CGFloat(380), 380, 560, 380].enumerated() {
+      host.resize(to: column)
+      if index == 3 {
+        host.view.insertText("new text ", replacementRange: NSRange(location: 0, length: 0))
+      }
+      let clip = host.scroll.contentView
+      clip.scroll(to: NSPoint(x: 0, y: index == 1 ? 52 : 0))
+      host.scroll.reflectScrolledClipView(clip)
+      host.scroll.layoutSubtreeIfNeeded()
+      let rect = host.view.visibleRect
+      _ = renderSlice(host.view, rect: rect)
+      var cached = Data(), fresh = Data()
+      _ = renderSlice(host.view, rect: rect) { cached = $0 }
+      host.view.clearPillGeometryForBenchmark()
+      _ = renderSlice(host.view, rect: rect) { fresh = $0 }
+      if cached.isEmpty || cached != fresh { failures += 1 }
+    }
+    assertions.append(["name": "draw.wrappedCodeMatchesFreshLayout", "pass": failures == 0,
+      "detail": "4 cases, failures=\(failures)"])
   }
 
   static func percentile(_ values: [Double], _ p: Double) -> Double {
@@ -345,6 +384,29 @@ struct EditorBenchmark {
     check("groupedMarksUndo", beforeMarks != afterMarks && view.currentSemanticRuns() == beforeMarks, 14)
     view.undoManager?.redo()
     check("groupedMarksRedo", view.currentSemanticRuns() == afterMarks, 15)
+
+    // A formatting command and native typing can share one AppKit undo
+    // group. The untouched paragraphs between them must not be repainted.
+    let body = String(repeating: "Paragraph 한글 🌱\n", count: 500)
+    let mixed = makeHost(Document(name: "mixed-undo", body: body, runs: [], embeds: []))
+    defer { mixed.window.orderOut(nil) }
+    let editor = mixed.view
+    editor.undoManager?.beginUndoGrouping()
+    editor.setSelectedRange(NSRange(location: body.utf16.count, length: 0))
+    editor.insertText("끝", replacementRange: NSRange(location: NSNotFound, length: 0))
+    editor.setSelectedRange(NSRange(location: 0, length: 4))
+    editor.applyStyle(WritingAction.inline[0])
+    editor.undoManager?.endUndoGrouping()
+    let marked = editor.currentSemanticRuns()
+    HaruEditorStats.shared.reset()
+    editor.undoManager?.undo()
+    let restored = HaruBlockSentinel.logicalString(of: editor.textStorage!) == body && editor.currentSemanticRuns().isEmpty
+    editor.undoManager?.redo()
+    let repainted = HaruEditorStats.shared.snapshot().counters["Formatting.paint.characters"] ?? 0
+    assertions.append(["name": "mixedUndo.localPaint",
+      "pass": restored && !marked.isEmpty && HaruBlockSentinel.logicalString(of: editor.textStorage!) == body + "끝"
+        && editor.currentSemanticRuns() == marked && repainted < 500,
+      "detail": "repainted=\(repainted), restored=\(restored)"])
   }
 
   // Measure synchronous editing through the production delegate. The frame
@@ -860,6 +922,13 @@ struct EditorBenchmark {
         "Incremental highlight diverged from stateless parse")
     }
     haruHighlightSessionClose(sessionId: session)
+    let sample = String(repeating: "let sample = 42 // 한글 e\u{301} 🌱\n", count: 256)
+    let native = HaruCodeHighlightCache.tokens(language: "swift", source: sample)
+    let storage = NSTextStorage(string: "[" + sample + "]")
+    let slice = storage.mutableString.substring(with: NSRange(location: 1, length: storage.length - 2))
+    let bridged = HaruCodeHighlightCache.cachedTokens(language: "swift", source: slice)
+    assertions.append(["name": "highlight.nativeAndStorageSliceMatch",
+      "pass": !native.isEmpty && native == bridged, "detail": "tokens=\(native.count)"])
     let incP50 = percentile(incrementalTimes, 0.5)
     let statP50 = percentile(statelessTimes, 0.5)
     assertions.append([
@@ -1038,7 +1107,7 @@ struct EditorBenchmark {
       try? FileManager.default.removeItem(at: root)
     }
     HaruEditorStats.shared.reset()
-    let length = (host.view.string as NSString).length
+    let length = HaruBlockSentinel.logicalLength(of: host.view.textStorage!)
     host.view.setSelectedRange(NSRange(location: length, length: 0))
     let iterations = quick ? 8 : 24
     var times: [Double] = []
@@ -1118,6 +1187,52 @@ struct EditorBenchmark {
       "detail": failures.joined(separator: ", ")])
   }
 
+  static func checkPublicationBody(assertions: inout [[String: Any]]) {
+    let projection = EditorProjection()
+    let prefix = String(repeating: "한", count: 33_000)
+    let storage = NSTextStorage(string: prefix + "😀")
+    let end = NSRange(location: 33_000, length: 2)
+    func matches(_ expected: String) -> Bool {
+      projection.publication(in: storage).body.utf16.elementsEqual(expected.utf16)
+    }
+    let initial = matches(prefix + "😀")
+    storage.addAttribute(.foregroundColor, value: NSColor.red, range: end)
+    projection.recordAttributes(in: end)
+    let styled = matches(prefix + "😀")
+    storage.beginEditing()
+    storage.replaceCharacters(in: end, with: "e\u{301}")
+    let pending = matches(prefix + "e\u{301}")
+    storage.endEditing()
+    let committed = matches(prefix + "e\u{301}")
+    storage.replaceCharacters(in: end, with: "ab")
+    let replaced = matches(prefix + "ab")
+    let other = NSTextStorage(string: prefix + "cd")
+    let switched = projection.publication(in: other).body == prefix + "cd"
+    assertions.append(["name": "projection.largePublicationBody",
+      "pass": initial && styled && pending && committed && replaced && switched])
+  }
+
+  static func checkEmptyBlockHints(assertions: inout [[String: Any]]) {
+    let view = ListTextView(usingTextLayoutManager: true)
+    view.loadRich("\n\n\n\ntext\n", runs: [], embeds: [])
+    let storage = view.textStorage!
+    let fence = RichRun.key("fence")
+    let quote = RichRun.key("quote")
+    let blank = NSRange(location: 1, length: 2)
+    storage.addAttribute(fence, value: "swift", range: blank)
+    storage.addAttribute(.foregroundColor, value: NSColor.red, range: NSRange(location: 2, length: 1))
+    storage.addAttribute(quote, value: "1", range: NSRange(location: 3, length: 6))
+    let initial = view.emptyBlock("fence", at: 0) == nil
+      && view.emptyBlock("fence", at: 1) == "swift"
+      && view.emptyBlock("fence", at: 2) == nil
+      && view.emptyBlock("quote", at: 3) == nil
+    storage.removeAttribute(fence, range: blank)
+    storage.removeAttribute(quote, range: NSRange(location: 4, length: 5))
+    let updated = view.emptyBlock("fence", at: 1) == nil && view.emptyBlock("quote", at: 3) == "1"
+    assertions.append(["name": "draw.emptyBlockHints", "pass": initial && updated,
+      "detail": "initial=\(initial) updated=\(updated)"])
+  }
+
   static func runIncrementalHeight(quick: Bool, assertions: inout [[String: Any]]) {
     let doc = mixedDocument(bytes: 200 * 1024)
     let host = makeHost(doc)
@@ -1132,7 +1247,7 @@ struct EditorBenchmark {
     var times: [Double] = []
     var mismatches = 0
     var example = ""
-    let start = (host.view.string as NSString).length
+    let start = HaruBlockSentinel.logicalLength(of: host.view.textStorage!)
     host.view.setSelectedRange(NSRange(location: start, length: 0))
     for input in edits {
       host.view.insertText(input, replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -1188,26 +1303,29 @@ struct EditorBenchmark {
     }
     // Remove the trailing newline, then the remaining multi-line suffix.
     // The collapsed selection is at EOF in both cases.
-    for lowerBound in [cached.textLength - 1, start] {
-      guard lowerBound >= 0, lowerBound < cached.textLength else {
+    let eofLogical = HaruBlockSentinel.logicalLength(of: host.view.textStorage!)
+    for lowerBound in [eofLogical - 1, start] {
+      let currentLogical = HaruBlockSentinel.logicalLength(of: host.view.textStorage!)
+      guard lowerBound >= 0, lowerBound < currentLogical else {
         mismatches += 1
         break
       }
-      host.view.setSelectedRange(NSRange(location: lowerBound, length: cached.textLength - lowerBound))
+      host.view.setSelectedRange(NSRange(location: lowerBound, length: currentLogical - lowerBound))
       host.view.deleteBackward(nil)
       guard let oldEdit = host.view.lastLayoutEditOldRange,
         let edit = host.view.lastLayoutEditRange,
         let local = WritingView.localLayoutRange(view: host.view, edit: edit),
-        let length = host.view.textStorage?.length, length == lowerBound,
+        let storage = host.view.textStorage,
+        HaruBlockSentinel.logicalLength(of: storage) == lowerBound,
         let measured = WritingView.measureIncrementalHeight(
           layout: layout, cached: cached, oldEdit: oldEdit, newEdit: edit,
-          localRange: local, textLength: length, inset: inset)
+          localRange: local, textLength: storage.length, inset: inset)
       else {
         mismatches += 1
         if example.isEmpty { example = "missing EOF deletion measurement" }
         break
       }
-      let full = WritingView.fullHeightMeasurement(layout: layout, textLength: length, inset: inset)
+      let full = WritingView.fullHeightMeasurement(layout: layout, textLength: storage.length, inset: inset)
       if abs(measured.height - full.height) > 0.5 || measured.fragments.count != full.fragments.count {
         mismatches += 1
         if example.isEmpty { example = "backspace local=\(measured.height) full=\(full.height)" }
@@ -1321,11 +1439,15 @@ struct EditorBenchmark {
       }
       guard let window = node.window, !node.bounds.isEmpty else { return false }
       let point = node.convert(NSPoint(x: node.bounds.midX, y: node.bounds.midY), to: nil)
-      for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+      for kind in [NSEvent.EventType.leftMouseUp, .leftMouseDown] {
         guard let event = NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
           context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { return false }
-        NSApp.postEvent(event, atStart: false)
+        if kind == .leftMouseUp { NSApp.postEvent(event, atStart: true) }
+        else { NSApp.sendEvent(event) }
+      }
+      if let up = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true) {
+        NSApp.sendEvent(up)
       }
       pump(0.08)
       return true
@@ -1348,12 +1470,12 @@ struct EditorBenchmark {
       let host = card.mediaHost else { check("mount", false); return }
     let original = host.frame
     if target == "pdf" {
-      check("read", press("Read", in: host))
+      check("read", press("Read", in: host), "frame=\(host.frame) expanded=\(card.expanded)")
       pump(0.35)
       let reader = find(PDFView.self, in: host)
       reader?.goToLastPage(nil)
       pump(0.15)
-      check("pdf.pages", reader?.document?.pageCount == 2 && reader?.currentPage === reader?.document?.page(at: 1) && host.bounds.height == 480)
+      check("pdf.pages", reader?.document?.pageCount == 2 && reader?.currentPage === reader?.document?.page(at: 1) && host.bounds.height == 480, "frame=\(host.frame) reader=\(reader != nil) expanded=\(card.expanded)")
     } else {
       guard wait(2, { card.bookmark != nil }) else { check("bookmark", false); return }
       let selection = view.selectedRange()
@@ -1389,10 +1511,23 @@ struct EditorBenchmark {
       check("web.content", !content.isEmpty && (!local || content.contains("Local reader")) && host.bounds.height == 440,
         "\(web.bounds) \(content)")
       if youtube {
-        _ = script("document.querySelector('.ytp-large-play-button')?.click(); 'play'")
-        pump(3)
-        let state = script("JSON.stringify([document.querySelector('video')?.currentTime,document.querySelector('.ytp-error-content-wrap')?.innerText])")
-        check("player", script("String(document.querySelector('video')?.currentTime > 0)") == "true", state)
+        if link?.readerURL.lastPathComponent == "jNQXAC9IVRw" {
+          check("video.title", title == "Me at the zoo", title)
+        }
+        // Let the player finish installing its controls. Exercise the visible
+        // play target without depending on a provider-specific CSS class.
+        let ready = wait(5) {
+          script("String(!!document.querySelector('video') && !!document.elementFromPoint(innerWidth/2,innerHeight/2))") == "true"
+        }
+        guard ready else { check("player.ready", false); return }
+        _ = script("document.querySelector('video').muted=true; document.elementFromPoint(innerWidth/2,innerHeight/2).click(); 'play'")
+        let playing = wait(10) {
+          pump(0.1)
+          return script("String(document.querySelector('video')?.currentTime > 0.2)") == "true"
+        }
+        let state = script("JSON.stringify([document.querySelector('video')?.currentTime,document.body.innerText.slice(0,220)])")
+        _ = script("document.querySelector('video').pause(); 'paused'")
+        check("player", playing, state)
       }
       _ = script("window.haruCheck = 'alive'")
       view.setSelectedRange(NSRange(location: 1, length: 0))
@@ -2280,6 +2415,32 @@ struct EditorBenchmark {
     }
     assertions.append(["name": "semantic.commandPreservesUnchangedSuffix",
       "pass": preserved, "detail": "cases=\(samples.count)"])
+    // Compare incremental marks against native storage, including a mark
+    // that crosses both edit boundaries and a replacement that joins it.
+    let marked = NSMutableAttributedString(string: "abcdefgh")
+    marked.addAttribute(RichRun.key("bold"), value: "1", range: NSRange(location: 1, length: 6))
+    marked.addAttribute(RichRun.key("italic"), value: "1", range: NSRange(location: 0, length: 4))
+    marked.addAttribute(RichRun.key("underline"), value: "1", range: NSRange(location: 4, length: 4))
+    let originalMarks = RichDocument.runs(in: marked)
+    var spliceFailures = 0
+    for start in 0...marked.length {
+      for end in start...marked.length {
+        for word in ["", "한", "🌱abc"] {
+          let part = NSMutableAttributedString(string: word)
+          if part.length > 0 {
+            part.addAttribute(RichRun.key("bold"), value: "1", range: NSRange(location: 0, length: part.length))
+          }
+          let changed = NSMutableAttributedString(attributedString: marked)
+          let removed = NSRange(location: start, length: end - start)
+          changed.replaceCharacters(in: removed, with: part)
+          let inserted = RichDocument.runs(in: changed, range: NSRange(location: start, length: part.length))
+          let spliced = RichDocument.spliceRuns(originalMarks, replacing: removed, newLength: part.length, with: inserted)
+          if spliced != RichDocument.runs(in: changed) { spliceFailures += 1 }
+        }
+      }
+    }
+    assertions.append(["name": "semantic.spliceMatchesNativeStorage", "pass": spliceFailures == 0,
+      "detail": "135 cases, failures=\(spliceFailures)"])
     // Two adjacent copies of one diagram remain independent through both
     // native attribute extraction and an incremental insertion.
     let source = "\"graph TD\""
@@ -2732,7 +2893,13 @@ struct EditorBenchmark {
     func run() -> [String: Any] {
       host.window.center()
       host.window.makeKeyAndOrderFront(nil)
-      defer { host.window.orderOut(nil) }
+      defer {
+        // Release the SwiftUI graph and observers before the next display-link
+        // case. Ordered-out windows still receive library notifications.
+        host.window.orderOut(nil)
+        host.window.contentView = nil
+        host.window.close()
+      }
       pump(0.2)
       let maximum = host.window.screen?.maximumFramesPerSecond ?? 60
       let hardware = maximum >= hz
@@ -2822,11 +2989,19 @@ struct EditorBenchmark {
     func center(_ fraction: CGFloat = 0.30) {
       view.scrollRangeToVisible(view.selectedRange())
       pump(0.15)
-      var bounds = clip.bounds
-      bounds.origin.y += caret() - bounds.height * fraction
-      clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
-      host.scroll.reflectScrolledClipView(clip)
-      pump(0.2)
+      // A cold long-distance seek refines estimated fragment positions.
+      // Settle only the setup seek. Never recenter inside a measured edit.
+      for _ in 0..<8 {
+        var bounds = clip.bounds
+        let delta = caret() - bounds.height * fraction
+        if abs(delta) < 2 { break }
+        bounds.origin.y += delta
+        clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+        host.scroll.reflectScrolledClipView(clip)
+        pump(0.1)
+      }
+      let y = caret()
+      if !(0...clip.bounds.height).contains(y) { failures.append("offscreen setup caret: \(y)") }
     }
     func measure(_ name: String, track: Bool = false, wait: Double = 0.03, _ action: () -> Void) {
       let y = clip.bounds.minY, before = track ? caret() : 0
@@ -2848,6 +3023,7 @@ struct EditorBenchmark {
     let text = storage.mutableString
     let middle = NSRange(location: storage.length * 2 / 3, length: 0)
     select(NSMaxRange(text.paragraphRange(for: middle)))
+    center()
     type("\n\n\n")
     let anchor = view.selectedRange().location - 2
     select(anchor + 1)
@@ -2867,6 +3043,36 @@ struct EditorBenchmark {
       if let ready { samples["prepare." + name] = [ready] }
       else { failures.append("prepare." + name) }
       if view.currentEmbeds().count != n + 1 { failures.append(name) }
+      if name == "test.mp4" {
+        let attachment = HaruEmbedAttachment(embedID: UUID().uuidString, title: name, kindRaw: "video")
+        var reads = 0
+        attachment.loadData = { reads += 1; return bytes }
+        let session = InlineVideoSession(key: .init(scope: "audit", assetKey: attachment.mediaKey, pixelSize: 0))
+        let first = UUID(), second = UUID()
+        session.attach(first, to: attachment)
+        for _ in 0..<20 {
+          session.detach(first)
+          session.attach(first, to: attachment)
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while session.player == nil && !session.unavailable && Date() < deadline { pump(0.01) }
+        let original = session.player
+        original?.isMuted = true
+        original?.play()
+        for _ in 0..<100 {
+          session.attach(second, to: attachment)
+          session.detach(first)
+          session.detach(second)
+          session.attach(first, to: attachment)
+        }
+        pump(0.05)
+        if original == nil || original !== session.player || reads != 1 || original?.rate == 0 {
+          failures.append("videoRemount")
+        }
+        session.detach(first)
+        pump(0.1)
+        if let original, original.rate != 0 { failures.append("videoOffscreenPause") }
+      }
     }
     select(anchor)
     center()
@@ -2990,6 +3196,72 @@ struct EditorBenchmark {
       "settledGap": settled, "preserved": preserved, "pass": preserved && late == 0 && clipped == 0]
   }
 
+  // Exercise the live TextKit provider, including the interval between
+  // synchronous layout and the following run-loop turn.
+  static func videoAudit(_ doc: Document) -> [String: Any] {
+    let host = makeTaskHost(doc)
+    defer { host.window.orderOut(nil) }
+    let view = host.view
+    func fail(_ reason: String) -> [String: Any] { ["pass": false, "failures": [reason]] }
+    guard let storage = view.textStorage,
+      let position = view.currentEmbeds().first(where: {
+        (storage.attribute(.attachment, at: $0.0, effectiveRange: nil) as? HaruEmbedAttachment)?.kindRaw == "video"
+      })?.0 else { return fail("Missing synthetic video") }
+    let end = NSRange(location: NSNotFound, length: 0)
+    view.setSelectedRange(NSRange(location: position, length: 0))
+    view.insertText("\n\n", replacementRange: end)
+    view.setSelectedRange(NSRange(location: position + 1, length: 0))
+    view.scrollRangeToVisible(view.selectedRange())
+    pump(0.25)
+    func findPlayer(_ root: NSView) -> AVPlayerView? {
+      if let player = root as? AVPlayerView { return player }
+      for child in root.subviews {
+        if let player = findPlayer(child) { return player }
+      }
+      return nil
+    }
+    guard let caret = view.caretSelectionRect(for: view.selectedRange()) else { return fail("Missing caret") }
+    let clip = host.scroll.contentView
+    var target = clip.bounds
+    target.origin.y = view.convert(caret, to: host.scroll.documentView).minY - 64
+    clip.scroll(to: clip.constrainBoundsRect(target).origin)
+    host.scroll.reflectScrolledClipView(clip)
+    let deadline = Date().addingTimeInterval(4)
+    while findPlayer(view)?.isReadyForDisplay != true && Date() < deadline { pump(0.01) }
+    guard let original = findPlayer(view), original.isReadyForDisplay, let player = original.player else {
+      return fail("Video never became ready")
+    }
+    player.isMuted = true
+    player.play()
+    defer { player.pause() }
+    let startDeadline = Date().addingTimeInterval(2)
+    while player.currentTime().seconds < 0.05 && Date() < startDeadline { pump(0.01) }
+    let start = player.currentTime().seconds
+    guard start >= 0.05 else { return fail("Video never started before editing") }
+    var samples = 0, hidden = 0, replaced = 0, unready = 0, paused = 0
+    func sample() {
+      samples += 1
+      guard let current = findPlayer(view), current.window === host.window,
+        !current.isHiddenOrHasHiddenAncestor, !current.visibleRect.isEmpty else { hidden += 1; return }
+      if current !== original || current.player !== player { replaced += 1 }
+      if player.rate == 0 { paused += 1 }
+      if !current.isReadyForDisplay || current.videoBounds.isEmpty { unready += 1 }
+    }
+    for step in 0..<48 {
+      if step % 12 == 11 { view.deleteBackward(nil) }
+      else if step % 12 == 10 { view.insertNewline(nil) }
+      else { view.insertText("ㅎ", replacementRange: end) }
+      host.window.displayIfNeeded()
+      sample()
+      pump(0.018)
+      sample()
+    }
+    let elapsed = player.currentTime().seconds - start
+    return ["samples": samples, "hidden": hidden, "replaced": replaced, "unready": unready,
+      "paused": paused, "playbackSeconds": elapsed.isFinite ? elapsed : 0,
+      "pass": hidden + replaced + unready + paused == 0 && elapsed > 0.25]
+  }
+
   static func scrollAudit(_ arguments: [String]) -> Bool {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("haru-scroll-\(UUID().uuidString)")
     try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -3016,21 +3288,29 @@ struct EditorBenchmark {
     NSApp.setActivationPolicy(.regular)
     NSApp.finishLaunching()
     NSApp.activate(ignoringOtherApps: true)
+    if arguments.contains("--video-audit") && !["--task-window", "--rich-blocks", "--media-dir"].allSatisfy(arguments.contains) {
+      print("Video audit requires --task-window --rich-blocks --media-dir <directory>")
+      exit(2)
+    }
     let editing = arguments.contains("--edit-audit") || arguments.contains("--middle-audit")
     if (editing || arguments.contains("--operation-audit")) && !arguments.contains("--task-window") {
       print("Editing and operation audits require --task-window")
       exit(2)
     }
     var rows = [[String: Any]]()
-    if arguments.contains("--return-audit") {
+    if arguments.contains("--video-audit") {
+      rows.append(videoAudit(doc))
+    } else if arguments.contains("--return-audit") {
       rows.append(returnAudit(doc))
     } else if arguments.contains("--operation-audit") {
       rows.append(operationAudit(doc, arguments))
     } else {
       for hz in [60, 120] {
         for speed: CGFloat in [2400, 36000] {
-          rows.append(ScrollProbe(doc: doc, hz: hz, speed: speed,
-            seconds: arguments.contains("--quick") ? 2 : (editing ? 16 : 8)).run())
+          rows.append(autoreleasepool {
+            ScrollProbe(doc: doc, hz: hz, speed: speed,
+              seconds: arguments.contains("--quick") ? 2 : (editing ? 16 : 8)).run()
+          })
         }
       }
     }
@@ -3049,7 +3329,7 @@ struct EditorBenchmark {
   @MainActor static func main() async {
     _ = NSApplication.shared
     let arguments = CommandLine.arguments
-    if arguments.contains("--return-audit") || arguments.contains("--middle-audit") || arguments.contains("--operation-audit") || arguments.contains("--scroll-audit") || arguments.contains("--edit-audit") { exit(scrollAudit(arguments) ? 0 : 1) }
+    if arguments.contains("--video-audit") || arguments.contains("--return-audit") || arguments.contains("--middle-audit") || arguments.contains("--operation-audit") || arguments.contains("--scroll-audit") || arguments.contains("--edit-audit") { exit(scrollAudit(arguments) ? 0 : 1) }
     if arguments.contains("--display-audit") {
       NSApp.setActivationPolicy(.regular)
       NSApp.finishLaunching()
@@ -3107,6 +3387,9 @@ struct EditorBenchmark {
       runProductionCoordinator(quick: quick, assertions: &assertions)
     }
     runOpeningHeight(assertions: &assertions)
+    checkPublicationBody(assertions: &assertions)
+    checkEmptyBlockHints(assertions: &assertions)
+    checkWrappedCodeDrawing(assertions: &assertions)
     runIncrementalHeight(quick: quick, assertions: &assertions)
     if !acceptanceOnly {
       runPartialCodePaintParity(quick: quick, assertions: &assertions)

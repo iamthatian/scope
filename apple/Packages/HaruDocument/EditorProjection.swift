@@ -10,6 +10,9 @@
 @MainActor final class EditorProjection {
   private weak var storage: NSTextStorage?
   private var observer: NSObjectProtocol?
+  // Keep only the last large publication. The saved document already
+  // shares this immutable String until the next character edit.
+  private var publishedBody: String?
   private var cachedRuns: [RichRun]?
   private var cachedEmbeds: [DocumentEmbed]?
   private var length = 0
@@ -22,6 +25,9 @@
   }
   var onStorageEdit: (() -> Void)?
   var onCharacters: ((NSRange, NSRange) -> Void)?
+  /// Set while adding/removing the view-only trailing-break sentinel so
+  /// sentinel housekeeping never dirties projections, revisions, or edit maps.
+  var suppressingSentinelChanges = false
 
   deinit {
     if let observer { NotificationCenter.default.removeObserver(observer) }
@@ -37,12 +43,14 @@
     ) { [weak self] notification in
       MainActor.assumeIsolated {
         guard let self, let storage = notification.object as? NSTextStorage else { return }
+        if self.suppressingSentinelChanges { return }
+        if storage.editedMask.contains(.editedCharacters) { self.publishedBody = nil }
         self.onStorageEdit?()
         guard storage.editedMask.contains(.editedCharacters) else { return }
         let new = storage.editedRange
         let old = NSRange(location: new.location, length: max(0, new.length - storage.changeInLength))
         if let combined = self.record(old, new), let notify = self.onCombinedCharacters {
-          notify(combined.removed, combined.inserted)
+          notify(combined.removed, combined.inserted, old, new)
         } else {
           self.onCharacters?(old, new)
         }
@@ -51,6 +59,7 @@
   }
 
   func invalidate() {
+    publishedBody = nil
     compound = true
     cachedRuns = nil
     cachedEmbeds = nil
@@ -61,6 +70,7 @@
   func invalidateEmbeds() { cachedEmbeds = nil }
 
   func seed(_ runs: [RichRun], length: Int) {
+    publishedBody = nil
     cachedRuns = runs
     compound = false
     self.length = length
@@ -69,10 +79,14 @@
     cachedEmbeds = nil
   }
 
-  var onCombinedCharacters: ((NSRange, NSRange) -> Void)?
+  var onCombinedCharacters: ((NSRange, NSRange, NSRange, NSRange) -> Void)?
 
-  @discardableResult
-  func record(_ old: NSRange, _ new: NSRange) -> EditorPositionMap? {
+  // Attribute splices update semantic runs without changing the UTF-16 body.
+  func recordAttributes(in range: NSRange) {
+    _ = record(range, range)
+  }
+
+  private func record(_ old: NSRange, _ new: NSRange) -> EditorPositionMap? {
     // AppKit replaces the marked range when committing it. These coordinates
     // refer to the inserted text, so the original removal stays unchanged.
     if let prior = edit, old.length > 0, old.location == new.location,
@@ -106,7 +120,7 @@
     observe(storage)
     reconcile(storage)
     if let cachedEmbeds { return cachedEmbeds }
-    let result = scan(storage, NSRange(location: 0, length: storage.length))
+    let result = scan(storage, NSRange(location: 0, length: HaruBlockSentinel.logicalLength(of: storage)))
     cachedEmbeds = result
     return result
   }
@@ -122,13 +136,14 @@
   }
 
   private func reconcile(_ storage: NSTextStorage) {
-    defer { length = storage.length; edit = nil }
+    let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
+    defer { length = logicalLen; edit = nil }
     guard let edit else {
-      if length != storage.length { invalidate() }
+      if length != logicalLen { invalidate() }
       return
     }
-    guard length - edit.removed.length + edit.insertedLength == storage.length,
-      NSMaxRange(edit.inserted) <= storage.length else { invalidate(); return }
+    guard length - edit.removed.length + edit.insertedLength == logicalLen,
+      NSMaxRange(edit.inserted) <= logicalLen else { invalidate(); return }
     if let runs = cachedRuns {
       let replacement = RichDocument.runs(in: storage, range: edit.inserted)
       // Appending unmarked prose cannot shift or split an existing mark.
@@ -162,9 +177,10 @@ extension EditorProjection {
     invalidate()
     storage.setAttributedString(document.attributed())
     restore(projected)
+    let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
     seed(document.runs.filter {
-      $0.start >= 0 && $0.length > 0 && $0.start <= storage.length - $0.length
-    }, length: storage.length)
+      $0.start >= 0 && $0.length > 0 && $0.start <= logicalLen - $0.length
+    }, length: logicalLen)
     return true
   }
 
@@ -172,10 +188,11 @@ extension EditorProjection {
   /// Replace native storage only for a different body or semantic marks.
   func externalSelection(for document: RichDocument, in storage: NSTextStorage,
     selection: NSRange) -> NSRange? {
-    if storage.mutableString.isEqual(to: document.body) {
+    let current = HaruBlockSentinel.logicalString(of: storage)
+    if current == document.body {
       return runs(in: storage) == document.runs ? nil : selection
     }
-    return Writing.project(selection, from: storage.string, to: document.body)
+    return Writing.project(selection, from: current, to: document.body)
   }
 
   struct Publication {
@@ -190,23 +207,21 @@ extension EditorProjection {
   }
 
   func publication(in storage: NSTextStorage) -> Publication {
+    observe(storage)
     // Snapshot once in native Swift storage. Comparing separate bridged
     // NSTextStorage strings on a style-only edit repeatedly normalizes text.
     let body: String
-    if storage.length >= 32_768 {
-      // A bridged, non-contiguous NSTextStorage string otherwise takes the
-      // per-character UTF-8 conversion path on every IME commit. Read UTF-16
-      // in bulk, preserving the native offsets and decomposed characters.
-      body = withUnsafeTemporaryAllocation(of: unichar.self, capacity: storage.length) { buffer in
-        storage.mutableString.getCharacters(buffer.baseAddress!, range: NSRange(location: 0, length: buffer.count))
-        return String(decoding: buffer, as: UTF16.self)
-      }
+    let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
+    // An open editing transaction may not have delivered its notification yet.
+    let reusable = logicalLen >= 32_768 && !storage.editedMask.contains(.editedCharacters)
+    if reusable, let publishedBody {
+      body = publishedBody
     } else {
-      var value = storage.string
-      value.makeContiguousUTF8()
-      body = value
+      body = HaruBlockSentinel.logicalString(of: storage)
     }
-    return Publication(body: body, embeds: embeds(in: storage), runs: runs(in: storage), edit: takeEdit())
+    let snapshot = Publication(body: body, embeds: embeds(in: storage), runs: runs(in: storage), edit: takeEdit())
+    publishedBody = reusable ? body : nil
+    return snapshot
   }
 }
 

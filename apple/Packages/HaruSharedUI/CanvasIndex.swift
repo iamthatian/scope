@@ -1,47 +1,91 @@
 import SwiftUI
 
-#if canImport(HaruScene)
-  import HaruScene
-#endif
-
-// The arrays and R-tree have identical lifetimes. Indices are in draw order.
+// Immutable, packed R-tree. Sort each level into vertical strips, then pack
+// adjacent entries by y. Large connectors occupy one slot regardless of span.
 final class CanvasIndex {
-  private let rects: [CGRect]
-  #if canImport(HaruScene)
-    private let tree: OpaquePointer?
-    deinit { haru_index_destroy(tree) }
-  #endif
-  init(_ rects: [CGRect]) {
-    self.rects = rects
-    #if canImport(HaruScene)
-      let entries = rects.map {
-        HaruBounds(x: $0.minX, y: $0.minY, right: $0.maxX, bottom: $0.maxY)
-      }
-      tree = haru_index_create(entries, entries.count)
-    #endif
+  private struct Entry {
+    let left, top, right, bottom: CGFloat
+    let index: Int
+
+    init(_ rect: CGRect, _ index: Int) {
+      left = rect.minX
+      top = rect.minY
+      right = rect.maxX
+      bottom = rect.maxY
+      self.index = index
+    }
+
+    func overlaps(_ other: Entry) -> Bool {
+      right >= other.left && left <= other.right && bottom >= other.top && top <= other.bottom
+    }
   }
-  func query(_ rect: CGRect) -> [Int] {
-    #if canImport(HaruScene)
-      if let tree {
-        let bounds = HaruBounds(x: rect.minX, y: rect.minY, right: rect.maxX, bottom: rect.maxY)
-        var indices = [UInt32](repeating: 0, count: min(128, rects.count))
-        let count = haru_index_query(tree, bounds, &indices, indices.count)
-        if count > indices.count {
-          indices = [UInt32](repeating: 0, count: count)
-          haru_index_query(tree, bounds, &indices, count)
-        }
-        return indices.prefix(count).map(Int.init).sorted()
+
+  private static let capacity = 8
+  private let levels: [[Entry]]
+
+  init(_ rects: [CGRect]) {
+    var level = rects.indices.compactMap { rects[$0].isNull ? nil : Entry(rects[$0], $0) }
+    var packed = [[Entry]]()
+    let fanout = Self.capacity
+    while level.count > fanout {
+      let pages = (level.count + fanout - 1) / fanout
+      let strip = Int(ceil(sqrt(Double(pages)))) * fanout
+      level.sort { $0.left + $0.right < $1.left + $1.right }
+      for start in stride(from: 0, to: level.count, by: strip) {
+        level[start..<min(start + strip, level.count)].sort { $0.top + $0.bottom < $1.top + $1.bottom }
       }
-    #endif
-    return rects.indices.filter { rects[$0].intersects(rect) }
+      var parents = [Entry]()
+      for start in stride(from: 0, to: level.count, by: fanout) {
+        var bounds = CGRect.null
+        for item in level[start..<min(start + fanout, level.count)] {
+          bounds = bounds.union(CGRect(x: item.left, y: item.top,
+            width: item.right - item.left, height: item.bottom - item.top))
+        }
+        parents.append(Entry(bounds, start))
+      }
+      packed.append(level)
+      level = parents
+    }
+    packed.append(level)
+    levels = packed
+  }
+
+  func query(_ rect: CGRect) -> [Int] {
+    guard !rect.isNull else { return [] }
+    var hits = [Int]()
+    collect(Entry(rect, 0), level: levels.count - 1, start: 0, into: &hits)
+    hits.sort()
+    return hits
+  }
+
+  private func collect(_ query: Entry, level: Int, start: Int, into hits: inout [Int]) {
+    let entries = levels[level]
+    for i in start..<min(start + Self.capacity, entries.count) {
+      let item = entries[i]
+      guard item.overlaps(query) else { continue }
+      if level == 0 { hits.append(item.index) }
+      else { collect(query, level: level - 1, start: item.index, into: &hits) }
+    }
   }
 }
 
 extension GraphSnapshot {
-  func box(_ node: Node) -> CGRect {
-    CGRect(
+  func placement(_ node: Node) -> CanvasBox {
+    CanvasBox(rect: CGRect(
       x: node.x, y: node.y, width: node.objectWidth ?? cardWidth,
-      height: node.objectHeight ?? cardHeight)
+      height: node.objectHeight ?? cardHeight),
+      scale: node.scale ?? 1, angle: node.rotation ?? 0)
+  }
+
+  func box(_ node: Node) -> CGRect { placement(node).bounds }
+
+  func hit(_ node: Node, at point: CGPoint, zoom: CGFloat) -> Bool {
+    let box = placement(node)
+    let p = box.local(point)
+    guard let path = node.stroke else { return box.rect.contains(p) }
+    let width = (node.weight ?? 3) + 10 / (zoom * box.scale)
+    return path.strokedPath(StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round))
+      .contains(CGPoint(x: p.x-node.x, y: p.y-node.y))
   }
 }
 
@@ -80,15 +124,15 @@ final class CanvasGeometry {
       if let id = byKey[key] { objectIDs.insert(id) }
       edgeIDs.formUnion(incident[key] ?? [])
     }
-    let objects = objectIDs.sorted().map { motion.apply(graph.nodes[$0]) }
+    let objects = objectIDs.sorted().map { motion.apply(graph.nodes[$0], in: graph) }
     let links = edgeIDs.sorted().map { id -> GraphSnapshot.Edge in
       let edge = graph.edges[id]
       guard motion.keys.contains(edge.source) || motion.keys.contains(edge.target),
             let a = byKey[edge.source], let b = byKey[edge.target] else { return edge }
-      let start = motion.apply(graph.nodes[a]), end = motion.apply(graph.nodes[b])
+      let start = motion.apply(graph.nodes[a], in: graph), end = motion.apply(graph.nodes[b], in: graph)
       return .init(source: edge.source, target: edge.target, kind: edge.kind,
         context: edge.context, blocking: edge.blocking,
-        points: BoardMotion.route(start.x,start.y,end.x,end.y))
+        points: BoardMotion.route(graph.placement(start), graph.placement(end)))
     }
     return (objects, links)
   }
@@ -98,19 +142,30 @@ struct BoardMotion {
   let keys: Set<String>
   let dx, dy: CGFloat
 
-  func apply(_ node: GraphSnapshot.Node) -> GraphSnapshot.Node {
+  var delta: CanvasDelta?
+  var guideX, guideY: CGFloat?
+
+  func apply(_ node: GraphSnapshot.Node, in graph: GraphSnapshot) -> GraphSnapshot.Node {
     guard keys.contains(node.key) else { return node }
     var copy = node
+    if let delta {
+      let next = graph.placement(node).applying(delta)
+      copy.x = next.rect.minX
+      copy.y = next.rect.minY
+      copy.scale = next.scale
+      copy.rotation = next.angle
+    }
     copy.x += dx
     copy.y += dy
     return copy
   }
 
-  static func route(_ x: CGFloat, _ y: CGFloat, _ toX: CGFloat, _ toY: CGFloat) -> [[CGFloat]] {
-    let dx = toX - x, dy = toY - y
-    let distance = max(abs(dx)/110,abs(dy)/77)
-    guard distance > 2 else { return [] }
-    return [[x+110+dx/distance,y+77+dy/distance],[toX+110-dx/distance,toY+77-dy/distance]]
+  static func route(_ a: CanvasBox, _ b: CanvasBox) -> [[CGFloat]] {
+    let from = a.exitFraction(toward: b.center), to = b.exitFraction(toward: a.center)
+    guard from + to < 1 else { return [] }
+    let dx = b.center.x - a.center.x, dy = b.center.y - a.center.y
+    return [[a.center.x + dx*from, a.center.y + dy*from],
+            [b.center.x - dx*to, b.center.y - dy*to]]
   }
 }
 
@@ -194,7 +249,10 @@ struct CanvasInput: View {
               x: first.x, y: first.y, width: last.x - first.x,
               height: last.y - first.y
             ).standardized.insetBy(dx: -0.5, dy: -0.5)
-            hits = Set(geometry.nodes.query(rect).map { scene.nodes[$0].key })
+            hits = Set(geometry.nodes.query(rect).compactMap {
+              let node = scene.nodes[$0]
+              return scene.placement(node).intersects(rect) ? node.key : nil
+            })
           } else if tool.mode == .erase {
             let radius = 10 / zoom
             var previous = first
@@ -209,10 +267,12 @@ struct CanvasInput: View {
                 for i in geometry.nodes.query(rect) {
                   let node = scene.nodes[i]
                   if let path = node.stroke, !hits.contains(node.key) {
-                    let local = CGPoint(x: point.x - node.x, y: point.y - node.y)
+                    let box = scene.placement(node)
+                    let p = box.local(point)
+                    let local = CGPoint(x: p.x - node.x, y: p.y - node.y)
                     if path.strokedPath(
                       StrokeStyle(
-                        lineWidth: radius * 2 + (node.weight ?? 3),
+                        lineWidth: radius * 2 / box.scale + (node.weight ?? 3),
                         lineCap: .round, lineJoin: .round)
                     ).contains(local) {
                       hits.insert(node.key)

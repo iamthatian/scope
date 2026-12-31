@@ -1856,10 +1856,18 @@ struct SearchContinuation<Record: Entity>: View {
     let prepared = prepareSave(row, at: index)
     var next = prepared.next
     do {
-      let token = try Storage.write(
-        next, in: kind, media: prepared.media, properties: prepared.properties,
-        updateLinks: prepared.updateLinks
-      ) { next = $0 }
+      let token: String?
+      if let index, drafts[row.id] == nil, let prior = items[index] as? Note,
+        let note = row as? Note, let edit = Storage.BoardEdit.between(prior, note)
+      {
+        token = try Storage.editBoard(row.id, revision: row.revision, edit: edit,
+          modified: next.modified, media: prepared.media, updateLinks: prepared.updateLinks)
+      } else {
+        token = try Storage.write(
+          next, in: kind, media: prepared.media, properties: prepared.properties,
+          updateLinks: prepared.updateLinks
+        ) { next = $0 }
+      }
       if row.revision == 0 && !next.trashed && kind != .tasks {
         HabitActivitySource.shared?.record(kind)
       }
@@ -1928,7 +1936,7 @@ struct SearchContinuation<Record: Entity>: View {
     if next.revision == 0 { next.initializeRichBody() }
     next.modified = Date()
     next.revision += 1
-    let boardAssets = Set((next as? Note)?.board?.values.compactMap(\.image) ?? [])
+    let boardAssets = Set((next as? Note)?.board?.values.flatMap(\.assets) ?? [])
     let attachmentAssets = Set(next.attachments?.values.map(\.key) ?? [])
     let media = staged[row.id]?.filter {
       attachmentAssets.contains($0.key) || boardAssets.contains($0.key)
@@ -2047,7 +2055,7 @@ struct SearchContinuation<Record: Entity>: View {
       // All document comparisons, media collection, JSON encoding and SQLite
       // work happen off the main actor on immutable snapshots.
       let next = job.row
-      let boardAssets = Set((next as? Note)?.board?.values.compactMap(\.image) ?? [])
+      let boardAssets = Set((next as? Note)?.board?.values.flatMap(\.assets) ?? [])
       let attachmentAssets = Set(next.attachments?.values.map(\.key) ?? [])
       let media = job.stagedMedia?.filter {
         attachmentAssets.contains($0.key) || boardAssets.contains($0.key)
@@ -2232,7 +2240,7 @@ struct SearchContinuation<Record: Entity>: View {
       }
     }
     for case let note as Note in items {
-      for key in note.board?.values.compactMap(\.image) ?? [] {
+      for key in note.board?.values.flatMap(\.assets) ?? [] {
         bodies.append("](haru-file:" + key + ")")
       }
     }

@@ -8,10 +8,10 @@ mkdir -p build/modules "$work/library"
 cp -R apple/Apps apple/Packages build/bindings "$work/"
 swiftc -O -whole-module-optimization -num-threads 8 -D TASKS -D HARU_BENCH \
   -module-cache-path build/modules -enable-bare-slash-regex -parse-as-library \
-  -import-objc-header "$work/Packages/HaruCoreBridge/Core.h" -I apple/Doodle -I "$work/bindings" \
+  -import-objc-header "$work/Packages/HaruCoreBridge/Core.h" -I "$work/bindings" \
   -Xcc -fmodule-map-file="$work/bindings/haru_ffiFFI.modulemap" "$work/bindings/haru_ffi.swift" \
-  "$work"/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit,HaruUI,HaruSharedUI,HaruEditor}/*.swift \
+  "$work"/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit,HaruUI,HaruDocument,HaruSharedUI,HaruEditor}/*.swift \
   "$work"/Apps/Tasks/*.swift tests/ux/TaskSidebarSmoke.swift \
-  target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a \
+  target/release/libharu_ffi.a \
   -framework Metal -framework QuartzCore -lsqlite3 -o "$work/sidebar"
 HARU_TEST_DIR="$work/library" "$work/sidebar"

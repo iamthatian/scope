@@ -46,7 +46,8 @@ impl Document {
     }
     pub fn is_rich(&self) -> bool {
         matches!(
-            self.0.get_map("fields").get_deep_value().to_json_value()["v:richVersion"].as_str(),
+            self.0.get_map("fields").get("v:richVersion")
+                .map(|v| v.get_deep_value().to_json_value()).as_ref().and_then(Value::as_str),
             Some("2")
         )
     }
@@ -365,13 +366,44 @@ impl Document {
         } else {
             body::edit(&self.0.get_text("body"), field(row, "body")?, &embeds)?;
         }
+        self.finish_change(domain, id, &before,
+            row["richVersion"] == 2 || old["v:richVersion"] == "2")
+    }
+
+    /// The storage layer has verified that only these independent map entries
+    /// and the modification time changed. Leave text and unrelated keys alone.
+    pub fn edit_board(&self, row: &Value, keys: &[String], peer: u64) -> Result<Change> {
+        let id = field(row, "id")?;
+        let fields = self.0.get_map("fields");
+        let get = |name: &str| fields.get(name).map(|v| v.get_deep_value().to_json_value());
+        if get("id").as_ref().and_then(Value::as_str) != Some(id)
+            || get("domain").as_ref().and_then(Value::as_str) != Some(Domain::Notes.name())
+            || get("v:richVersion") != row.get("richVersion").map(|v| Value::String(v.to_string()))
+        {
+            return Err("Mismatched board document".into());
+        }
+        self.0.set_peer_id(peer).map_err(haru_model::Error::replica)?;
+        let before = self.0.oplog_vv();
+        for key in keys {
+            let slot = format!("b:{key}");
+            if let Some(card) = row["board"].get(key) {
+                fields.insert(&slot, card.to_string()).map_err(haru_model::Error::replica)?;
+            } else {
+                fields.delete(&slot).map_err(haru_model::Error::replica)?;
+            }
+        }
+        fields.insert("v:modified", row["modified"].to_string()).map_err(haru_model::Error::replica)?;
+        self.finish_change(Domain::Notes, id, &before, row["richVersion"] == 2)
+    }
+
+    fn finish_change(&self, domain: Domain, id: &str, before: &loro::VersionVector, rich: bool) -> Result<Change> {
         self.0.commit();
         let delta = self
             .0
-            .export(ExportMode::updates(&before))
+            .export(ExportMode::updates(before))
             .map_err(haru_model::Error::replica)?;
         let payload = serde_json::to_vec(
-            &json!({"format":if row["richVersion"] == 2 || matches!(old["v:richVersion"].as_str(), Some("2")) {11} else {7},"domain":domain.name(),"id":id,"delta":encode(&delta)}),
+            &json!({"format":if rich {11} else {7},"domain":domain.name(),"id":id,"delta":encode(&delta)}),
         )?;
         Ok(Change {
             snapshot: self.snapshot()?,

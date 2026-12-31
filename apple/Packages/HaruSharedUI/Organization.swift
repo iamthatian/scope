@@ -69,6 +69,7 @@ struct TagPickerPopover: View {
   let onToggle: (CollectionRecord) -> Void
   var onCreate: ((String) -> Void)? = nil
   @SwiftUI.State private var search = ""
+  @SwiftUI.State private var hoveredID: String?
 
   private var trimmedSearch: String {
     search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -91,8 +92,12 @@ struct TagPickerPopover: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      PopoverField(text: $search, placeholder: "Search or create \(domain.tagSingular)…", search: true,
+    VStack(alignment: .leading, spacing: HaruMetrics.Menu.searchGap) {
+      PopoverField(
+        text: $search,
+        placeholder: "Search or create \(domain.tagSingular)…",
+        search: true,
+        inline: true,
         submit: {
           if canCreate, let onCreate {
             let name = trimmedSearch
@@ -103,48 +108,59 @@ struct TagPickerPopover: View {
           }
         }
       )
+      .padding(.horizontal, HaruMetrics.Menu.rowInset)
+      .frame(height: HaruMetrics.Menu.searchHeight)
 
       if matchingTags.isEmpty && !canCreate {
         Text("No \(domain.tagPlural) yet")
-          .font(.caption)
-          .foregroundStyle(.secondary)
+          .font(HaruTypography.supporting)
+          .foregroundStyle(HaruColors.textTertiary)
           .frame(maxWidth: .infinity, alignment: .center)
-          .padding(.vertical, 12)
+          .padding(.vertical, 14)
       } else {
         ScrollView {
-          LazyVStack(alignment: .leading, spacing: 2) {
+          LazyVStack(alignment: .leading, spacing: HaruMetrics.Menu.rowSpacing) {
             ForEach(matchingTags) { tag in
               let active = selectedIDs.contains(tag.id)
               let title = catalog.label(tag.id)
-              PopoverOption(title: title, symbol: tag.color == nil ? "circle" : "circle.fill",
-                tint: TagColor.resolved(tag.color) ?? .secondary, selected: active, accent: tint,
-                action: { onToggle(tag) })
-                .background(active ? tint.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 6))
-                .haruTooltip(tag.name)
+              let option = HaruSelectionOption(
+                id: tag.id,
+                title: title,
+                systemImage: tag.color == nil ? "tag" : nil,
+                color: TagColor.resolved(tag.color)
+              )
+              HaruSelectionRow(
+                option: option,
+                isSelected: active,
+                isHighlighted: hoveredID == tag.id,
+                multiSelect: true,
+                onSelect: { onToggle(tag) },
+                onHoverChanged: { hovering in
+                  if hovering { hoveredID = tag.id }
+                  else if hoveredID == tag.id { hoveredID = nil }
+                }
+              )
             }
           }
         }
-        #if os(macOS)
-        .frame(height: min(220, CGFloat(matchingTags.count) * 30))
-        #else
-        .frame(height: min(220, CGFloat(matchingTags.count) * 46))
-        #endif
+        .frame(maxHeight: HaruMetrics.Menu.listHeight)
+        .fixedSize(horizontal: false, vertical: true)
+
         if canCreate, let onCreate {
-          if !matchingTags.isEmpty { Divider() }
-          let title = String(localized: "Create \"\(trimmedSearch)\"")
-          NativeChoice(label: title, title: title, symbol: "plus.circle.fill", tint: tint, expand: true, action: {
+          if !matchingTags.isEmpty { Divider().overlay(HaruColors.borderSubtle) }
+          Button {
             let name = trimmedSearch
             search = ""
             onCreate(name)
-          })
-          .haruTooltip(String(localized: "Create tag"))
+          } label: {
+            Label("Create \"\(trimmedSearch)\"", systemImage: "plus")
+          }
+          .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
         }
-
       }
     }
-    .padding(10)
-    .frame(width: 240)
-    .fixedSize(horizontal: false, vertical: true)
+    .padding(HaruMetrics.Menu.padding)
+    .frame(width: HaruMetrics.Menu.width)
   }
 }
 

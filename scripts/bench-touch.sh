@@ -37,7 +37,7 @@ with open(app + "/Info.plist", "wb") as f:
 PY
   work="$dir/$product"
   mkdir -p "$work/obj"
-  sources=("$dir/bindings/haru_ffi.swift" "$dir"/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift
+  sources=("$dir/bindings/haru_ffi.swift" "$dir"/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift
     "$dir/Apps/$product/Model.swift")
   python3 - "$work" "${sources[@]}" <<'PY'
 import json, sys

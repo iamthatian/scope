@@ -1,6 +1,5 @@
 import SwiftUI
-import HaruScene
-import Metal
+import QuartzCore
 
 typealias GraphState<T> = SwiftUI.State<T>
 enum Kind: String, Decodable, Sendable { case tasks = "Tasks", notes = "Notes" }
@@ -75,7 +74,7 @@ private func checkPressure() {
   }
   precondition(InkDynamics.width(10,nil,0) == 10)
   precondition(InkDynamics.width(10,[0],0) == 10)
-  NSLog("HARU_METAL simulated pressure PASS")
+  NSLog("HARU_CANVAS simulated pressure PASS")
 }
 
 private struct Detail: View {
@@ -110,21 +109,22 @@ private struct Detail: View {
   @Environment(\.displayScale) var scale
   @GraphState private var phase = 0
   @GraphState private var results: [String] = []
-  @GraphState private var failed = false
   @GraphState private var clock = Date()
-  init() {
+  static let fixtures: [GraphSnapshot] = {
     checkPressure()
     let data = try! Data(contentsOf: Bundle.main.url(forResource:"layout",withExtension:"json")!)
     let dag = try! JSONDecoder().decode(GraphSnapshot.self, from: data)
-    scenes = [whiteboard(),dag]
+    return [whiteboard(),dag]
+  }()
+  init() {
+    scenes = Self.fixtures
     indices = scenes.map(CanvasGeometry.init)
   }
   var body: some View {
     VStack {
-      Text(MTLCreateSystemDefaultDevice()?.name ?? "NO METAL").font(.headline)
+      Text("Native canvas").font(.headline)
       Text("360 × 420 pt @\(Int(scale))x · 180 samples")
-      if failed { Text("METAL FAILED").foregroundStyle(.red) }
-      TimelineView(.animation(minimumInterval: 1.0/60, paused: phase >= names.count || failed)) { context in
+      TimelineView(.animation(minimumInterval: 1.0/60, paused: phase >= names.count)) { context in
         frame(context.date.timeIntervalSince(clock))
       }.frame(width:360,height:420).clipped()
       ForEach(results, id: \.self) { result in Text(result).font(.caption.monospaced()).fixedSize(horizontal:false,vertical:true) }
@@ -147,9 +147,8 @@ private struct Detail: View {
     let (nodes,lines) = indices[i].visible(scene,in:rect,motion:motion)
     let key = detail && !nodes.isEmpty ? nodes[Int(t*4)%nodes.count].key : nil
     return ZStack(alignment:.topLeading) {
-      DoodleSurface(graph:scene,visible:nodes,edges:lines,selectedKeys:[],overview:!detail,
-        selection:key,highlight:[:],tint:i == 0 ? .blue : .green,origin:origin,zoom:z,
-        scale:scale) { failed = true }
+      CanvasSurface(graph:scene,visible:nodes,edges:lines,selectedKeys:[],overview:!detail,
+        selection:key,highlight:[:],tint:i == 0 ? .blue : .green,camera: CanvasCamera(origin: origin, zoom: z))
       if detail {
         ForEach(nodes,id: \.key) { node in
           let box = scene.box(node)
@@ -163,16 +162,22 @@ private struct Detail: View {
   }
 
   func begin() {
+    #if os(macOS)
+    NSApp.activate(ignoringOtherApps: true)
+    #endif
     phase = 0; results = []; clock = Date()
     let samples = SceneSamples.shared
     samples.complete = { line in
       let row = names[phase] + " " + line
       results.append(row)
-      print("HARU_METAL \(row)")
+      print("HARU_CANVAS \(row)")
       fflush(stdout)
-      NSLog("HARU_METAL %@",row)
+      NSLog("HARU_CANVAS %@",row)
       phase += 1
       if phase < names.count { samples.reset(scenes[phase%2]) }
+      #if os(macOS)
+      if phase == names.count && CommandLine.arguments.contains("--once") { NSApp.terminate(nil) }
+      #endif
     }
     samples.reset(scenes[0])
   }

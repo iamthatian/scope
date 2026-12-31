@@ -6,12 +6,12 @@ export HARU_TEST_DIR=$(mktemp -d /tmp/haru-bench.XXXXXX)
 trap 'rm -rf "$HARU_TEST_DIR"' EXIT
 for product in Notes Tasks Journal; do
   echo "$product • ${HARU_BENCH_COUNT:-250} local documents"
-  swiftc -I apple/Doodle -enable-bare-slash-regex -D HARU_BENCH -O -whole-module-optimization -num-threads 4 -D ${product:u} -module-cache-path build/modules -parse-as-library \
+  swiftc -enable-bare-slash-regex -D HARU_BENCH -O -whole-module-optimization -num-threads 4 -D ${product:u} -module-cache-path build/modules -parse-as-library \
     -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings \
     -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift \
-    apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruEditor,HaruCloudKit,HaruUI}/*.swift \
+    apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruEditor,HaruCloudKit,HaruUI}/*.swift \
     apple/Apps/$product/*.swift tests/ux/Bench.swift target/release/libharu_ffi.a \
-    build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore -lsqlite3 -o "$HARU_TEST_DIR/bench"
+    -framework Metal -framework QuartzCore -lsqlite3 -o "$HARU_TEST_DIR/bench"
   "$HARU_TEST_DIR/bench" seed
   python3 - "$HARU_TEST_DIR/bench" <<'PY'
 import subprocess, sys, time

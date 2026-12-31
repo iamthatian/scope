@@ -43,7 +43,7 @@ With a JDK on PATH, `tests/search/nori/run.zsh` runs Lucene 9.12.1 KoreanAnalyze
 
 ## Encrypted app flows
 
-Prepare generated bindings and scene libraries with `scripts/bindings.sh` and `scripts/doodle.sh iphoneos`. Run `tests/search/mac.zsh` for the Mac. Run `tests/search/build.zsh` and open `tests/search/SearchBench.xcodeproj` for the physical phone. Choose HaruSearchBench and run on the phone. The console prints HARU_SEARCH lines.
+Prepare generated bindings with `scripts/bindings.sh`. Run `tests/search/mac.zsh` for the Mac. Run `tests/search/build.zsh` and open `tests/search/SearchBench.xcodeproj` for the physical phone. Choose HaruSearchBench and run on the phone. The console prints HARU_SEARCH lines.
 
 The test host compiles each product model in a separate module with the shared search worker, storage bridge and fixture key provider. Each uses its own temporary directory. The functional checks save 110 records via the ordinary Swift and Rust/Loro path, inspect the database and WAL for a plaintext marker, reload the model, search across four languages, render excerpts offscreen and verify pagination. The phone host then runs the release Rust scale test. The functional modules use unoptimized Swift. The host does not exercise production Keychain, CloudKit, app groups or UI gestures.
 

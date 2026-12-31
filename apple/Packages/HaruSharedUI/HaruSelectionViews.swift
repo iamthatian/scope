@@ -357,23 +357,8 @@ struct HaruSelect<ID: Hashable>: View {
     return options.first { $0.id == selection }
   }
 
-  @Environment(\.nativeInspectorControls) private var native
-
   var body: some View {
-    if native && !searchable {
-      let selected = selectedOption
-      NativeChoice(label: label, title: selected?.title ?? placeholder,
-        symbol: selected?.systemImage ?? (selected?.color == nil || selected?.taskPriorityGlyph != nil ? nil : "circle.fill"),
-        priority: selected?.taskPriorityGlyph, tint: selected?.color, placeholder: selected == nil, expand: expand,
-        items: options.map { option in
-          NativeChoice.Item(title: option.title, symbol: option.systemImage, priority: option.taskPriorityGlyph,
-            tint: option.color, checked: option.id == selection, enabled: option.isEnabled,
-            help: option.disabledReason ?? option.subtitle, group: option.section) { onSelect(option.id) }
-        })
-        .haruTooltip(label, description: selected?.title)
-    } else {
-      picker
-    }
+    picker
   }
 
   private var picker: some View {

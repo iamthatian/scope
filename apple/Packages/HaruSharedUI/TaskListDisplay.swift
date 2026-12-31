@@ -1,4 +1,4 @@
-#if TASKS && os(iOS)
+#if TASKS
   import SwiftUI
 
   struct TaskListDisplay: View {
@@ -101,15 +101,12 @@
 
         Divider().overlay(HaruColors.borderSubtle)
 
-        if w.supportsHabitRows && !w.catalog.groups(.habit).isEmpty {
-          Toggle("Show habits", isOn: $w.showHabits)
-            .font(HaruTypography.compactControl).toggleStyle(.switch).controlSize(.mini)
+        let hasHabits = w.supportsHabitRows && !w.catalog.groups(.habit).isEmpty
+        if hasHabits {
+          HaruSwitch(title: "Show habits", isOn: $w.showHabits, scale: .compact)
         }
-        if !w.group.isEmpty || (w.supportsHabitRows && w.showHabits && !w.catalog.groups(.habit).isEmpty) {
-          Toggle("Show completed", isOn: $w.showCompletedInList)
-            .font(HaruTypography.compactControl)
-            .toggleStyle(.switch)
-            .controlSize(.mini)
+        if !w.group.isEmpty || w.scope == .today || (hasHabits && w.showHabits) {
+          HaruSwitch(title: "Show completed", isOn: $w.showCompletedInList, scale: .compact)
         }
         TaskPropertyVisibility(title: "List properties", selection: $w.listProperties)
       }

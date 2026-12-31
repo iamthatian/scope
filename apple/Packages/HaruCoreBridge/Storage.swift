@@ -124,6 +124,46 @@ enum Storage {
     }
     return reply
   }
+  struct BoardEdit: Encodable, Sendable {
+    var put: [String: BoardCard] = [:]
+    var positions: [String: [CGFloat]] = [:]
+    var remove: Set<String> = []
+
+    // Only take the fast path for a pure board change. Draft saves may
+    // also need to commit text, rich runs, or other note properties.
+    static func between(_ old: Note, _ new: Note) -> Self? {
+      var check = new
+      check.board = old.board
+      guard old.revision > 0, check == old, !old.trashed, old.board != new.board else { return nil }
+      let prior = old.board ?? [:], next = new.board ?? [:]
+      var edit = Self()
+      edit.remove = Set(prior.keys).subtracting(next.keys)
+      for (key, card) in next where prior[key] != card {
+        if var moved = prior[key] {
+          moved.x = card.x
+          moved.y = card.y
+          if moved == card {
+            edit.positions[key] = [card.x, card.y]
+            continue
+          }
+        }
+        edit.put[key] = card
+      }
+      return edit
+    }
+  }
+
+  static func editBoard(_ id: UUID, revision: Int, edit: BoardEdit, modified: Date,
+                        media: [String: Data]? = nil, updateLinks: Bool = false) throws -> String? {
+    let operation = HaruOperation.editBoard(id: id.uuidString, revision: Int64(revision),
+      changes: try JSONEncoder().encode(edit), media: media?.mapValues { $0.base64EncodedString() })
+    var request = try Request(.notes, operation, now: modified)
+    if !updateLinks { request.index = nil }
+    let reply = try perform(request, as: Note.self)
+    notify_post(Kind.notes.scheme + ".changed")
+    return reply.name
+  }
+
   static func write<T: Entity>(_ row: T) throws {
     try write(row, in: T.domain)
   }

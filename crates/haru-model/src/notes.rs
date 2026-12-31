@@ -2,6 +2,77 @@ use crate::{field, writing::normalize, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardEdit {
+    #[serde(default)]
+    put: std::collections::BTreeMap<String, Value>,
+    #[serde(default)]
+    positions: std::collections::BTreeMap<String, [f64; 2]>,
+    #[serde(default)]
+    remove: BTreeSet<String>,
+}
+
+/// Each ID has one operation. Moving an ink stroke preserves all its samples
+/// and any fields written by a newer client.
+pub fn edit_board(
+    mut note: Value,
+    revision: i64,
+    changes: &Value,
+    now: f64,
+) -> Result<(Value, serde_json::Map<String, Value>)> {
+    if note["revision"] != revision || note["trashed"] == true || note.get("kind").is_some() {
+        return Err(crate::Error::Conflict("Note changed. Try again."));
+    }
+    let edit: BoardEdit = serde_json::from_value(changes.clone())?;
+    if note["board"].is_null() {
+        note["board"] = json!({});
+    }
+    let board = note["board"].as_object_mut().ok_or("Invalid board")?;
+    let mut prior = serde_json::Map::new();
+    for (key, card) in edit.put {
+        if edit.positions.contains_key(&key) || edit.remove.contains(&key) {
+            return Err("Conflicting board operations".into());
+        }
+        if board.get(&key) != Some(&card) {
+            let old = board.insert(key.clone(), card).unwrap_or(Value::Null);
+            prior.insert(key, old);
+        }
+    }
+    for (key, [x, y]) in edit.positions {
+        if edit.remove.contains(&key) {
+            return Err("Conflicting board operations".into());
+        }
+        let card = board.get_mut(&key).ok_or("Missing board card")?;
+        if card["x"].as_f64() != Some(x) || card["y"].as_f64() != Some(y) {
+            prior.insert(key, card.clone());
+            card["x"] = json!(x);
+            card["y"] = json!(y);
+        }
+    }
+    for key in &edit.remove {
+        prior.insert(key.clone(), board.remove(key).ok_or("Missing board card")?);
+    }
+    if !edit.remove.is_empty() {
+        for (key, card) in board.iter_mut() {
+            if card["target"].as_str().is_some_and(|id| edit.remove.contains(id)) {
+                prior.entry(key.clone()).or_insert_with(|| card.clone());
+                card.as_object_mut().ok_or("Invalid card")?.remove("target");
+            }
+        }
+    }
+    if prior.is_empty() {
+        return Err("Empty board edit".into());
+    }
+    if board.is_empty() {
+        note.as_object_mut().ok_or("Invalid note")?.remove("board");
+    }
+    note["revision"] = json!(revision.checked_add(1).ok_or("Invalid revision")?);
+    note["modified"] = json!(now);
+    // The storage commit validates the complete note before writing it.
+    Ok((note, prior))
+}
+
 pub fn validate(row: &Value) -> Result<()> {
     if let Some(board) = row.get("board").filter(|v| !v.is_null()) {
         for (key, card) in board.as_object().ok_or("Invalid board")? {
@@ -10,6 +81,11 @@ pub fn validate(row: &Value) -> Result<()> {
                     && s.len() <= 64
                     && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
             };
+            if !card["drawing"].is_null()
+                && (card["image"].is_null() || !crate::markdown::valid_key(field(card, "drawing")?))
+            {
+                return Err("Invalid board drawing".into());
+            }
             if !card["image"].is_null()
                 && (!crate::markdown::valid_key(field(card, "image")?)
                     || !card["note"].is_null()
@@ -51,6 +127,16 @@ pub fn validate(row: &Value) -> Result<()> {
                 {
                     return Err("Invalid whiteboard stroke".into());
                 }
+            }
+            if (!card["scale"].is_null() || !card["rotation"].is_null() || !card["groupID"].is_null())
+                && ((!card["groupID"].is_null() && !card["groupID"].is_string())
+                    || (!card["scale"].is_null() && !card["scale"].is_number())
+                    || (!card["rotation"].is_null() && !card["rotation"].is_number())
+                    || !crate::canvas::valid_placement(
+                        card["groupID"].as_str(), card["scale"].as_f64(), card["rotation"].as_f64(),
+                    ))
+            {
+                return Err("Invalid board transform".into());
             }
             if !valid_id(key)
                 || field(card, "text")?.len() > 65536

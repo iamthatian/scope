@@ -1032,8 +1032,13 @@ final class InlineVideoSession: ObservableObject {
 
   func detach(_ host: UUID) {
     guard hosts.remove(host) != nil, hosts.isEmpty else { return }
-    player?.pause()
     eviction = Task { [weak self] in
+      // Moving the hosting view between TextKit providers can fire
+      // onDisappear and onAppear during the same edit. Let reattachment
+      // cancel the pause as well as the more expensive teardown.
+      try? await Task.sleep(for: .milliseconds(40))
+      guard !Task.isCancelled, self?.hosts.isEmpty == true else { return }
+      self?.player?.pause()
       try? await Task.sleep(for: .seconds(1))
       guard !Task.isCancelled, let self, hosts.isEmpty else { return }
       loading?.cancel()
@@ -1121,7 +1126,15 @@ struct WebBookmark {
     #endif
     let provider = LPMetadataProvider()
     provider.timeout = 10
+    // LinkPresentation sometimes labels a YouTube video with its channel.
+    // Use the canonical video ID only, leaving tracking parameters behind.
+    let reader = readerURL
+    async let video = Self.videoInfo(for: reader)
     let info = try await provider.startFetchingMetadata(for: url)
+    if let video = await video {
+      info.title = video.title
+      detail = video.author_name + " · YouTube"
+    }
     metadata = info
     guard let item = info.imageProvider ?? info.iconProvider else { return }
     thumbnail = await withCheckedContinuation { continuation in
@@ -1138,6 +1151,30 @@ struct WebBookmark {
         continuation.resume(returning: CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary))
       }
     }
+  }
+
+  private struct VideoInfo: Decodable, Sendable {
+    let title: String
+    let author_name: String
+  }
+
+  private static func videoInfo(for reader: URL) async -> VideoInfo? {
+    guard reader.host == "www.youtube-nocookie.com", reader.path.hasPrefix("/embed/") else { return nil }
+    let id = reader.lastPathComponent
+    guard validVideoID(id),
+      let endpoint = URL(string: "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D\(id)")
+    else { return nil }
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.finishTasksAndInvalidate() }
+    guard let (bytes, response) = try? await session.data(for: URLRequest(url: endpoint, timeoutInterval: 4)),
+      (response as? HTTPURLResponse)?.statusCode == 200,
+      let result = try? JSONDecoder().decode(VideoInfo.self, from: bytes), !result.title.isEmpty
+    else { return nil }
+    return result
+  }
+
+  private static func validVideoID(_ id: String) -> Bool {
+    id.count == 11 && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
   }
 
   static func url(_ text: String) -> URL? {
@@ -1190,7 +1227,7 @@ struct WebBookmark {
       } else { id = nil }
     default: id = nil
     }
-    guard let id, id.count == 11, id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }),
+    guard let id, Self.validVideoID(id),
       let player = URL(string: "https://www.youtube-nocookie.com/embed/\(id)") else { return url }
     return player
   }

@@ -6,6 +6,7 @@ pub use haru_api::Error;
 pub type Result<T> = std::result::Result<T, Error>;
 pub mod attachments;
 pub mod calendar;
+pub mod canvas;
 pub mod composer;
 pub mod highlight;
 pub mod editor;

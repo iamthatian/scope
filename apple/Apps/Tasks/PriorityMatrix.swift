@@ -524,7 +524,11 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     row.label = label
     row.toggle = toggle
     if !compact {
-      let menu = BoardButton("", symbol: "ellipsis", click: label.menuAction)
+      let menu = BoardButton("", symbol: "ellipsis") {}
+      menu.click = { [weak self, weak menu] in
+        guard let self, let menu else { return }
+        self.showMenu(task, index, menu)
+      }
       menu.frame = CGRect(x: width - inset - 28, y: round(firstLineMidY - 14), width: 28, height: 28)
       menu.setAccessibilityLabel("Move or edit " + task.name)
       row.addSubview(menu)
@@ -561,18 +565,18 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     return row
   }
 
-  private func showMenu(_ task: Todo, _ index: Int, _ label: NSView) {
+  private func showMenu(_ task: Todo, _ index: Int, _ anchor: NSView) {
     panel?.close()
     let moves = headings.indices.filter { $0 != index }.map { i in
-      BoardAction(headings[i]) { [weak self] in self?.move([task], to: i) }
+      BoardAction(headings[i], "arrow.right") { [weak self] in self?.move([task], to: i) }
     }
     panel = BoardPanel(actions: [
-      BoardAction(task.pinned ? "Unpin" : "Pin") { [weak w] in w?.togglePinned([task]) },
-      BoardAction("Due today") { [weak w] in w?.change([task], "deadline", .date(.now)) },
-      BoardAction("Clear deadline") { [weak w] in w?.change([task], "deadline") },
-      BoardAction("Move to", children: moves)
+      BoardAction(task.pinned ? "Unpin" : "Pin", task.pinned ? "pin.slash" : "pin") { [weak w] in w?.togglePinned([task]) },
+      BoardAction("Due today", "calendar") { [weak w] in w?.change([task], "deadline", .date(.now)) },
+      BoardAction("Clear deadline", "calendar.badge.minus") { [weak w] in w?.change([task], "deadline") },
+      BoardAction("Move to", "arrow.right.circle", children: moves)
     ], width: 230)
-    panel?.show(from: label, rect: label.bounds)
+    panel?.show(from: anchor, rect: anchor.bounds)
   }
   private func dragRows(_ task: Todo) -> [Todo] {
     guard w.selecting, w.selection.contains(task.id) else { return [task] }

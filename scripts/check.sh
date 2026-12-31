@@ -5,6 +5,7 @@ cd "$root"
 python3 scripts/check-localization.py
 cargo test --workspace --locked --offline
 ./scripts/build.sh
+./scripts/check-canvas.sh --with-bindings
 ./scripts/check-task-workflows.sh
 ./scripts/check-reminders.sh
 ./scripts/check-journal-tracking.sh
@@ -13,20 +14,20 @@ cargo test --workspace --locked --offline
 ./scripts/check-security.sh
 swiftc -D HARU_BENCH -D TASKS -whole-module-optimization -num-threads 4 -parse-as-library \
   -module-cache-path build/modules -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
-  -I apple/Doodle -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
-  build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
-  apple/Apps/Tasks/*.swift tests/editor/Lists.swift target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore -lsqlite3 -o build/testLists
+  -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
+  build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
+  apple/Apps/Tasks/*.swift tests/editor/Lists.swift target/release/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3 -o build/testLists
 build/testLists
 swiftc -D HARU_BENCH -D TASKS -whole-module-optimization -num-threads 4 -parse-as-library \
   -module-cache-path build/modules -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
-  -I apple/Doodle -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
-  build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
-  apple/Apps/Tasks/*.swift tests/ux/DragLifecycleTests.swift target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore -lsqlite3 -o build/testDragLifecycle
+  -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
+  build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
+  apple/Apps/Tasks/*.swift tests/ux/DragLifecycleTests.swift target/release/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3 -o build/testDragLifecycle
 HARU_TEST_DIR=$(mktemp -d /tmp/haru-drag-tests.XXXXXX) build/testDragLifecycle
 HARU_TEST_DIR=$(mktemp -d /tmp/haru-smoke.XXXXXX)
 export HARU_TEST_DIR
 for product in Notes Tasks Journal; do
-  swiftc -whole-module-optimization -num-threads 4 -D ${product:u} -I apple/Doodle -enable-bare-slash-regex -module-cache-path build/modules -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruCloudKit,HaruEditor}/*.swift apple/Apps/$product/Model.swift tests/multiprocess/Smoke.swift target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore -lsqlite3 -o build/smoke$product
+  swiftc -whole-module-optimization -num-threads 4 -D ${product:u} -enable-bare-slash-regex -module-cache-path build/modules -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit,HaruEditor}/*.swift apple/Apps/$product/Model.swift tests/multiprocess/Smoke.swift target/release/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3 -o build/smoke$product
 done
 HARU_TEST_DIR="$HARU_TEST_DIR/input" build/smokeTasks intelligentInput
 HARU_TEST_DIR="$HARU_TEST_DIR/suggestions" build/smokeNotes suggestions

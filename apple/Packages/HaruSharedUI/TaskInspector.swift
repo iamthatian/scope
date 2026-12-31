@@ -645,7 +645,8 @@
             .haruTooltip(String(localized: "Add property"))
             .haruAnchoredPopover(
               id: "task-add-property-\(row.id)",
-              isPresented: $showAddProperty
+              isPresented: $showAddProperty,
+              edge: .leading
             ) {
               if let tool = pendingRelationshipTool {
                 TaskConnectionPicker(w: w, rows: [row], tool: tool) {
@@ -1479,7 +1480,8 @@
             .haruTooltip(String(localized: "Add property"))
             .haruAnchoredPopover(
               id: "project-add-property-\(project.id)",
-              isPresented: $showAddProperty
+              isPresented: $showAddProperty,
+              edge: .leading
             ) {
               VStack(alignment: .leading, spacing: 8) {
                 if plan.status == nil {

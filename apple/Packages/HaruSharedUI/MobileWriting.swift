@@ -59,6 +59,44 @@
 
     let projection = EditorProjection()
 
+    func removeTrailingSentinel() {
+      guard HaruBlockSentinel.hasSentinel(in: textStorage) else { return }
+      projection.suppressingSentinelChanges = true
+      defer { projection.suppressingSentinelChanges = false }
+      _ = HaruBlockSentinel.removeIfPresent(in: textStorage, undoManager: undoManager)
+    }
+
+    func reconcileTrailingSentinel(source: Bool) {
+      projection.suppressingSentinelChanges = true
+      let changed: Bool
+      do {
+        defer { projection.suppressingSentinelChanges = false }
+        changed = HaruBlockSentinel.reconcile(
+          in: textStorage,
+          enabled: !source,
+          hasMarkedText: markedTextRange != nil,
+          typingAttributes: typingAttributes,
+          undoManager: undoManager
+        )
+      }
+      if changed {
+        let clamped = HaruBlockSentinel.clampRange(selectedRange, in: textStorage)
+        if clamped != selectedRange { selectedRange = clamped }
+      }
+    }
+
+    override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+      removeTrailingSentinel()
+      super.setMarkedText(markedText, selectedRange: selectedRange)
+    }
+
+    override func unmarkText() {
+      super.unmarkText()
+      if let session = delegate as? WritingSession {
+        reconcileTrailingSentinel(source: session.source)
+      }
+    }
+
     func currentEmbeds() -> [DocumentEmbed] { projection.embeds(in: textStorage) }
 
     var describeAttachment: ((String) -> HaruEmbedDescriptor?)?
@@ -460,8 +498,13 @@
     }
 
     fileprivate func applyReplacement(_ view: UITextView, _ patch: EditorReplacement) {
-      guard self.view === view, view.isEditable, !applying, view.markedTextRange == nil,
-        patch.valid(in: view.textStorage) else { return }
+      guard self.view === view, view.isEditable, !applying, view.markedTextRange == nil else { return }
+      if let body = view as? BodyTextView, HaruBlockSentinel.hasSentinel(in: view.textStorage) {
+        body.projection.suppressingSentinelChanges = true
+        _ = HaruBlockSentinel.removeIfPresent(in: view.textStorage, undoManager: view.undoManager)
+        body.projection.suppressingSentinelChanges = false
+      }
+      guard patch.valid(in: view.textStorage) else { return }
       if replay == nil { transactions.begin(view.selectedRange, owner: .command) }
       applying = true
       patch.apply(to: view.textStorage, before: view.selectedRange, history: view.undoManager,
@@ -479,6 +522,7 @@
       applying = true
       defer { applying = false }
       view.style(source: source, changed: range)
+      view.reconcileTrailingSentinel(source: source)
       if editing && !source { view.tools.update(view) }
     }
     var applying = false
@@ -512,6 +556,7 @@
       if !source, transaction.owner == .native, let span = transaction.changed,
         Formatting.isOrdinaryBodyProseEdit(span, in: textView.textStorage)
       {
+        (textView as? BodyTextView)?.reconcileTrailingSentinel(source: source)
         if editing { (textView as? BodyTextView)?.tools.update(textView) }
       } else {
         restyle(transaction.changed)
@@ -532,6 +577,10 @@
     var embedRange: NSRange?
     var embedInitialQuery = ""
     func textViewDidChangeSelection(_ textView: UITextView) {
+      let clamped = HaruBlockSentinel.clampRange(textView.selectedRange, in: textView.textStorage)
+      if clamped != textView.selectedRange {
+        textView.selectedRange = clamped
+      }
       if !applying && editing {
         suggestions.validate()
         (textView as? BodyTextView)?.tools.update(textView)
@@ -572,11 +621,19 @@
       }
       if text == "\n" && range == view.selectedRange && suggestions.handle(.accept) { return false }
       if (text == "\n" && range == view.selectedRange) ||
-        (text.isEmpty && range.length == 1 && NSMaxRange(range) == view.selectedRange.location),
-        let patch = EditorKeyboard.unwrapQuote(in: view.textStorage, selection: view.selectedRange, onReturn: !text.isEmpty) {
-        applyReplacement(view, patch)
-        view.typingAttributes.removeValue(forKey: RichRun.key("quote"))
-        return false
+        (text.isEmpty && range.length == 1 && NSMaxRange(range) == view.selectedRange.location) {
+        let logicalLen = HaruBlockSentinel.logicalLength(of: view.textStorage)
+        let base = (view as? BodyTextView)?.writingFont ?? .preferredFont(forTextStyle: .body)
+        let bodyAttrs = HaruDocumentTypography.defaultTypingAttributes(base: base)
+        let patch = !text.isEmpty
+          ? BlockCommands.calloutReturn(in: view.textStorage, logicalLength: logicalLen, selection: view.selectedRange, bodyAttributes: bodyAttrs)
+          : BlockCommands.containerBackspace(in: view.textStorage, logicalLength: logicalLen, selection: view.selectedRange, bodyAttributes: bodyAttrs)
+        if let patch {
+          applyReplacement(view, patch)
+          view.typingAttributes.removeValue(forKey: RichRun.key("quote"))
+          view.typingAttributes.removeValue(forKey: RichRun.key("fence"))
+          return false
+        }
       }
       if text == "\n", let patch = EditorKeyboard.codeReturn(in: view.textStorage, selection: range, attributes: {
         HaruDocumentTypography.codeTypingAttributes(language: $0,
@@ -596,6 +653,7 @@
       }
       suggestions.willEdit(range, replacement: text)
       transactions.begin(view.selectedRange, owner: .native)
+      (view as? BodyTextView)?.removeTrailingSentinel()
       return true
     }
     @discardableResult func edit(_ command: String, target: String? = nil, label: String? = nil, copied: ((String) -> Void)? = nil)

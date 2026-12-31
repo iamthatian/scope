@@ -14,5 +14,5 @@ cat >"$out/Info.plist" <<'PLIST'
 PLIST
 swiftc -module-cache-path build/modules -parse-as-library -O -D HARU_SEARCH_WINDOW tests/search/Bench.swift \
   build/search/macosx/{Notes,Tasks,Journal}.o "${CARGO_TARGET_DIR:-target/search-release}/release/libharu_ffi.a" \
-  build/doodle/macosx/libHaruScene.a -lsqlite3 -framework Metal -framework QuartzCore -o "$out/MacOS/HaruSearchBench"
+  -lsqlite3 -framework Metal -framework QuartzCore -o "$out/MacOS/HaruSearchBench"
 codesign --force --sign - build/search/HaruSearchBench.app

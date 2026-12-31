@@ -35,7 +35,7 @@ if ! ./scripts/bench-editor.sh --display-audit >"$out/display.log" 2>&1; then
 fi
 # The operation runner creates both fixtures for subsequent window scenarios.
 run_editor_case operation --operation-audit "${args[@]}"
-for scenario in return scroll edit middle; do
+for scenario in video return scroll edit middle; do
   run_editor_case "$scenario" "--$scenario-audit" "${args[@]}" --media-dir build/benchmarks/operation-media
 done
 python3 scripts/report-editor-audit.py "$out" >"$out/report.md"

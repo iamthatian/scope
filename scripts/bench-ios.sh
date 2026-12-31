@@ -17,7 +17,7 @@ for product in Notes Tasks Journal; do
     -module-cache-path build/modules -sdk "$SDKROOT" -target arm64-apple-ios17.0-simulator \
     -D ${product:u} -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
     -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
-    build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift \
+    build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift \
     apple/Apps/$product/Model.swift tests/ux/Bench.swift target/$triple/release/libharu_ffi.a \
     -lsqlite3 -o "$dir/bench-$product"
   echo "Built $product simulator benchmark"

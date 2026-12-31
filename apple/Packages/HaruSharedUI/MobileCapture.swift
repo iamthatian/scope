@@ -52,6 +52,10 @@
     let canvas: PKCanvasView
     func makeUIView(context: Context) -> PKCanvasView {
       canvas.drawingPolicy = .anyInput
+      canvas.maximumSupportedContentVersion = .version2
+      let bounds = canvas.drawing.bounds.isEmpty ? CGRect.zero : canvas.drawing.bounds
+      canvas.contentSize = CGSize(width: max(1024, bounds.maxX + 32),
+                                  height: max(1366, bounds.maxY + 32))
       canvas.tool = PKInkingTool(.pen, color: UIColor(HaruColors.canvasInk), width: 3)
       canvas.overrideUserInterfaceStyle = .light
       canvas.backgroundColor = UIColor(HaruColors.canvasPaper)
@@ -62,15 +66,25 @@
   @MainActor private final class CaptureSession: ObservableObject {
     @Published var scan = false
     @Published var sketch = false
-    lazy var canvas = PKCanvasView()
+  }
+
+  @MainActor private final class InkSession: ObservableObject {
+    let canvas = PKCanvasView()
+    init(_ drawing: PKDrawing) {
+      canvas.maximumSupportedContentVersion = .version2
+      canvas.drawing = drawing
+    }
     func image() -> Data? {
       let drawing = canvas.drawing
       guard !drawing.bounds.isEmpty else { return nil }
       let box = drawing.bounds.insetBy(dx: -12, dy: -12)
-      return UIGraphicsImageRenderer(size: box.size).image { context in
+      guard box.width.isFinite, box.height.isFinite, max(box.width, box.height) <= 16384 else { return nil }
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = min(2, 2048 / max(box.width, box.height))
+      return UIGraphicsImageRenderer(size: box.size, format: format).image { context in
         UIColor(HaruColors.canvasPaper).setFill()
         context.fill(CGRect(origin: .zero, size: box.size))
-        drawing.image(from: box, scale: 2).draw(at: .zero)
+        drawing.image(from: box, scale: format.scale).draw(at: .zero)
       }.pngData()
     }
   }
@@ -84,7 +98,6 @@
           HaruButton("Scan document", systemImage: "doc.viewfinder") { state.scan = true }
         }
         HaruButton("Sketch", systemImage: "pencil.tip") {
-          state.canvas.drawing = PKDrawing()
           state.sketch = true
         }
       } label: {
@@ -100,43 +113,64 @@
         }.ignoresSafeArea()
       }
       .fullScreenCover(isPresented: $state.sketch) {
-        NavigationStack {
-          SketchSurface(canvas: state.canvas)
-            .navigationTitle("Sketch")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-              ToolbarItem(placement: .cancellationAction) {
-                HaruButton("Cancel") { state.sketch = false }
+        HandwritingEditor { _, preview in insert(preview, "Sketch.png") }
+      }
+    }
+  }
+
+  struct HandwritingEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var state: InkSession
+    @GraphState private var failure: String?
+    let commit: (PKDrawing, Data) throws -> Void
+
+    init(drawing: PKDrawing = PKDrawing(), commit: @escaping (PKDrawing, Data) throws -> Void) {
+      _state = StateObject(wrappedValue: InkSession(drawing))
+      self.commit = commit
+    }
+
+    var body: some View {
+      NavigationStack {
+        SketchSurface(canvas: state.canvas)
+          .navigationTitle("Sketch")
+          .navigationBarTitleDisplayMode(.inline)
+          .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+              HaruButton("Cancel") { dismiss() }
+            }
+            ToolbarItemGroup(placement: .bottomBar) {
+              HaruButton("Pen") {
+                state.canvas.tool = PKInkingTool(.pen, color: UIColor(HaruColors.canvasInk), width: 3)
               }
-              ToolbarItemGroup(placement: .bottomBar) {
-                HaruButton("Pen") {
-                  state.canvas.tool = PKInkingTool(.pen, color: UIColor(HaruColors.canvasInk), width: 3)
-                }
-                HaruButton("Pencil") {
-                  state.canvas.tool = PKInkingTool(.pencil, color: UIColor(HaruColors.canvasInk), width: 5)
-                }
-                Menu {
-                  ForEach(HighlightShade.allCases, id: \.self) { shade in
-                    Button(shade.rawValue.capitalized) {
-                      state.canvas.tool = PKInkingTool(.marker, color: shade.color, width: 18)
-                    }
-                  }
-                } label: { Label("Highlighter", systemImage: "highlighter") }
-                HaruButton("Eraser") { state.canvas.tool = PKEraserTool(.bitmap) }
-                HaruButton("Undo") { state.canvas.undoManager?.undo() }
-                HaruButton("Redo") { state.canvas.undoManager?.redo() }
+              HaruButton("Pencil") {
+                state.canvas.tool = PKInkingTool(.pencil, color: UIColor(HaruColors.canvasInk), width: 5)
               }
-              ToolbarItem(placement: .confirmationAction) {
-                HaruButton("Attach") {
-                  if let data = state.image() {
-                    state.sketch = false
-                    insert(data, "Sketch.png")
+              Menu {
+                ForEach(HighlightShade.allCases, id: \.self) { shade in
+                  Button(shade.rawValue.capitalized) {
+                    state.canvas.tool = PKInkingTool(.marker, color: shade.color, width: 18)
                   }
                 }
+              } label: { Label("Highlighter", systemImage: "highlighter") }
+              HaruButton("Eraser") { state.canvas.tool = PKEraserTool(.bitmap) }
+              HaruButton("Undo") { state.canvas.undoManager?.undo() }
+              HaruButton("Redo") { state.canvas.undoManager?.redo() }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+              HaruButton("Attach") {
+                if let data = state.image() {
+                  do {
+                    try commit(state.canvas.drawing, data)
+                    dismiss()
+                  } catch { failure = error.localizedDescription }
+                } else { failure = String(localized: "Could not encode the drawing") }
               }
             }
-        }.interactiveDismissDisabled()
-      }
+          }
+      }.interactiveDismissDisabled()
+        .alert("Could not save drawing", isPresented: Binding(
+          get: { failure != nil }, set: { if !$0 { failure = nil } }
+        )) { Button("OK") { failure = nil } } message: { Text(failure ?? "") }
     }
   }
 #endif

@@ -133,6 +133,58 @@ impl Store {
         let inverse = self.reverse_selection(data, now)?;
         Ok((inverse, stack))
     }
+    pub fn edit_board(
+        &mut self,
+        id: &str,
+        revision: i64,
+        changes: &Value,
+        now: f64,
+        files: &Value,
+    ) -> Result<(std::sync::Arc<Value>, String)> {
+        use std::sync::Arc;
+
+        if self.domain != haru_model::Domain::Notes {
+            return Err("Board edits require Notes".into());
+        }
+        let generation = self.version()?;
+        // Taking ownership prevents a failed mutation from polluting the next read.
+        // If another reader retained the previous result, reload instead of cloning.
+        let before = match self.board_cache.take() {
+            Some((version, row)) if version == generation && row["id"] == id => {
+                match Arc::try_unwrap(row) {
+                    Ok(row) => row,
+                    Err(_) => self.get(id)?,
+                }
+            }
+            _ => self.get(id)?,
+        };
+        let missing = before.get("board").is_none();
+        let null = before["board"].is_null();
+        let (next, prior) = haru_model::notes::edit_board(before, revision, changes, now)?;
+        let keys = prior.keys().cloned().collect::<Vec<_>>();
+        // Match reversal's wire format without cloning or comparing untouched strokes.
+        let inverse = if missing {
+            serde_json::json!({})
+        } else if null {
+            serde_json::json!({"prior": null})
+        } else if next.get("board").is_none() {
+            serde_json::json!({"prior": prior})
+        } else {
+            serde_json::json!({"cards": prior})
+        };
+        let token = serde_json::to_string(&[serde_json::json!({
+            "id": id, "revision": next["revision"], "base": revision, "values": {"board": inverse}
+        })])?;
+        self.commit_inner(std::slice::from_ref(&next), false, files, Some(generation), None, Some(&keys))?;
+        // One local checkpoint advances generation exactly once. Never sample it
+        // after commit: another writer could already have advanced it again.
+        let next = Arc::new(next);
+        if let Some(version) = generation.checked_add(1) {
+            self.board_cache = Some((version, Arc::clone(&next)));
+        }
+        Ok((next, token))
+    }
+
     /// Native editors own text undo. Retain just the fields changed by
     /// property controls, using the persisted row as the source of truth.
     pub fn save_properties(&mut self, row: &Value, files: &Value) -> Result<Option<String>> {
@@ -1767,6 +1819,20 @@ impl Store {
         &mut self, rows:&[Value], importing:bool, media:&Value, expected:Option<i64>,
         receipt:Option<(&str,&str)>
     )->Result<()> {
+        self.commit_inner(rows, importing, media, expected, receipt, None)
+    }
+
+    fn commit_inner(
+        &mut self,
+        rows: &[Value],
+        importing: bool,
+        media: &Value,
+        expected: Option<i64>,
+        receipt: Option<(&str, &str)>,
+        board_keys: Option<&[String]>,
+    ) -> Result<()> {
+        debug_assert!(board_keys.is_none() || (self.domain == haru_model::Domain::Notes
+            && rows.len() == 1 && expected.is_some() && !importing));
         let table = self.table;
         let tx = self
             .db
@@ -1800,7 +1866,9 @@ impl Store {
                 origin.check(&tx, table, self.domain, v, id, rev)?;
                 origin.record(&tx, id, rev)?;
             }
-            if !deferred {
+            // A typed board edit cannot change collection, tag, or task edges.
+            // Its revision and generation still have to match under this lock.
+            if !deferred && board_keys.is_none() {
                 check_edges(&tx, table, self.domain, v, false, &mut None)?;
             }
             let data = v.to_string();
@@ -1822,12 +1890,15 @@ impl Store {
                     "This item changed elsewhere. Export your draft before reopening.".into(),
                 );
             }
-            crate::search::update(&tx, v)?;
+            // Search terms come from title, aliases, body and attachments.
+            if board_keys.is_none() {
+                crate::search::update(&tx, v)?;
+            }
             if v["purged"] == true {
                 tx.execute("DELETE FROM rich_original WHERE entity=?1", [id])?;
                 tx.execute("DELETE FROM history WHERE entity=?1", [id])?;
             }
-            crate::replication::local(&tx, self.domain, self.peer, id, v)?;
+            crate::replication::local_change(&tx, self.domain, self.peer, id, v, board_keys)?;
             tx.execute(
                 "INSERT OR REPLACE INTO pending VALUES(?1,?2)",
                 params![id, rev],

@@ -789,9 +789,8 @@ struct Lists {
       table.needsLayout = true
       table.layoutSubtreeIfNeeded()
 
-      guard let scroll = table.subviews.compactMap({ $0 as? NSScrollView }).first,
-        let grid = scroll.documentView
-      else { preconditionFailure("Table grid missing") }
+      guard table.subviews.count == 1, let grid = table.subviews.first, !(grid is NSScrollView)
+      else { preconditionFailure("A fitting table should mount just the grid") }
       func event(_ point: NSPoint, number: Int) -> NSEvent {
         let windowPoint = table.convert(point, to: nil)
         return NSEvent.mouseEvent(
@@ -800,13 +799,12 @@ struct Lists {
           windowNumber: window.windowNumber, context: nil, eventNumber: number,
           clickCount: 1, pressure: 0)!
       }
-      guard let menuButton = table.subviews.compactMap({ $0 as? NSButton }).first(where: {
-        $0.frame.minY < HaruTableLayout.topRailHeight && $0.frame.maxX > 500
-      }) else { preconditionFailure("Table menu button missing") }
-      precondition(menuButton.isHidden, "Table controls should start hidden")
-
+      precondition(!table.subviews.contains { $0 is NSButton }, "Offscreen controls should be lazy")
       let cellPoint = NSPoint(x: 120, y: HaruTableLayout.topRailHeight + 24)
       grid.mouseMoved(with: event(cellPoint, number: 1))
+      guard let menuButton = table.subviews.compactMap({ $0 as? NSButton }).first(where: {
+        $0.frame.minY < HaruTableLayout.topRailHeight && $0.frame.maxX > 500
+      }) else { preconditionFailure("Table menu button missing after hover") }
       precondition(!menuButton.isHidden, "Menu button did not reveal on table cells")
 
       let buttonCenter = NSPoint(x: menuButton.frame.midX, y: menuButton.frame.midY)
@@ -816,6 +814,18 @@ struct Lists {
       let hit = table.hitTest(hitPoint)
       precondition(hit is NSButton, "Top-right table menu is not hittable: \(String(describing: hit))")
       precondition(menuButton.target === table && menuButton.action != nil, "Menu action missing")
+      table.mouseExited(with: event(NSPoint(x: -10, y: -10), number: 3))
+      precondition(menuButton.isHidden, "Controls should hide after leaving the table")
+      grid.mouseMoved(with: event(cellPoint, number: 4))
+      precondition(!menuButton.isHidden && table.subviews.filter { $0 is NSButton }.count == 3,
+        "Table controls should be reused on re-entry")
+      table.beginEditing(cell: HaruTableCellPos(row: 1, col: 0))
+      guard let scroll = table.subviews.compactMap({ $0 as? NSScrollView }).first,
+        scroll.documentView === grid else { preconditionFailure("Editing lost the original table grid") }
+      let responder = window.firstResponder
+      table.frame.size.width = 320
+      table.recomputeLayoutNow()
+      precondition(responder is NSTextView && window.firstResponder === responder, "Resize lost cell focus")
       window.orderOut(nil)
     }
 
@@ -1350,10 +1360,10 @@ struct Lists {
       editor.doCommand(by: NSSelectorFromString("insertNewline:"))
       precondition(editor.string == "  9. item\n  10. ")
       editor.doCommand(by: NSSelectorFromString("insertNewline:"))
-      precondition(editor.string == "  9. item\n")
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "  9. item\n")
       editor.doCommand(by: NSSelectorFromString("insertNewline:"))
       let caret = editor.caretSelectionRect(for: editor.selectedRange())
-      precondition(editor.string.hasSuffix("\n\n") && (caret?.height ?? 0) > 0)
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!).hasSuffix("\n\n") && (caret?.height ?? 0) > 0)
       editor.loadRich("☐ item\n☑ item", runs: [], embeds: [])
       editor.setSelectedRange(NSRange(location: 0, length: editor.textStorage!.length))
       editor.applyStyle(WritingAction.inline[0])
@@ -1499,7 +1509,7 @@ struct Lists {
       editor.cut(nil)
       precondition(editor.string.isEmpty)
       editor.paste(nil)
-      precondition(editor.string == body && editor.currentSemanticRuns() == styled)
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == body && editor.currentSemanticRuns() == styled)
       let partial = NSRange(location: 3, length: body.utf16.count - 10)
       let expected = (body as NSString).substring(with: partial)
       editor.setSelectedRange(partial)

@@ -6,7 +6,7 @@ mkdir -p build/drag-lab
 out=$(mktemp -d build/drag-lab/eventkit.XXXXXX)
 app=$out/EventKitDrop.app
 mkdir -p "$app" "$out/src"
-cp apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift apple/Phone/*.swift apple/Apps/Tasks/Model.swift tests/drag-lab/checks/EventKitDrop.swift "$out/src/"
+cp apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift apple/Phone/*.swift apple/Apps/Tasks/Model.swift tests/drag-lab/checks/EventKitDrop.swift "$out/src/"
 sed -i '' 's/@main struct HaruPhone/struct HaruPhone/' "$out/src/Phone.swift"
 export SDKROOT="$(xcrun --sdk iphonesimulator --show-sdk-path)"
 xcrun swiftc -whole-module-optimization -num-threads 3 -parse-as-library -D TASKS -module-cache-path build/modules \

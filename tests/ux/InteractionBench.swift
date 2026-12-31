@@ -57,7 +57,11 @@ import SwiftUI
           return
         }
       #endif
-      if ScaleBench.env["HARU_SCALE"] == "1" { try ScaleBench.seed() } else { try UXWorkload.seed() }
+      if ScaleBench.env["HARU_SCALE"] == "1" || ScaleBench.env["HARU_EDITOR_SCROLL"] == "1" {
+        try ScaleBench.seed()
+      } else {
+        try UXWorkload.seed()
+      }
       return
     }
     NSApplication.shared.setActivationPolicy(.accessory)
@@ -212,7 +216,7 @@ import SwiftUI
   }
 
   static func exercise() {
-    let scale = ScaleBench.env["HARU_SCALE"] == "1"
+    let scale = ScaleBench.env["HARU_SCALE"] == "1" && ScaleBench.env["HARU_EDITOR_SCROLL"] != "1"
     let startLoad = CACurrentMediaTime()
     let w = AppModel()
     if scale {
@@ -830,8 +834,10 @@ import SwiftUI
       return
     }
     #endif
-    if ScaleBench.env["HARU_EDITOR_RESIZE"] == "1" {
-      guard let record = w.visible.first else { preconditionFailure("Missing resize fixture") }
+    let scrollEditor = ScaleBench.env["HARU_EDITOR_SCROLL"] == "1"
+    if scrollEditor || ScaleBench.env["HARU_EDITOR_RESIZE"] == "1" {
+      let fixture = scrollEditor ? w.visible.first(where: { $0.body.utf16.count >= 32768 }) : w.visible.first
+      guard let record = fixture else { preconditionFailure("Missing editor fixture. Seed with HARU_EDITOR_SCROLL=1 for scrolling.") }
       #if JOURNAL
         w.selectEntry(record)
       #else
@@ -850,6 +856,33 @@ import SwiftUI
       let size = window.contentLayoutRect.size
       let original = editor.string
       precondition(!original.isEmpty)
+      #if !HARU_EVENT_MODULE
+      if scrollEditor {
+        var parent = editor.enclosingScrollView
+        while let scroll = parent, !scroll.hasVerticalScroller ||
+          (scroll.documentView?.frame.height ?? 0) - scroll.contentSize.height < 2400 {
+          parent = scroll.superview?.enclosingScrollView
+        }
+        guard let scroll = parent else { preconditionFailure("No scrollable editor") }
+        let selection = editor.selectedRange()
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        for rate: Float in [60, 120] {
+          let audit = ListDisplayAudit()
+          audit.run(scroll, window, hz: rate)
+          guard !audit.costs.isEmpty else { print("unsupported display", rate); continue }
+          precondition(audit.costs.count == 300 && audit.peak >= 2399 && abs(scroll.contentView.bounds.minY) < 1)
+          precondition(editor.string.utf16.elementsEqual(original.utf16) && editor.selectedRange() == selection)
+          precondition(w.selected == record.id && editor === visibleEditor(window.contentView!))
+          print("editorScroll", rate, "p99", audit.costs.sorted()[296], "peak", audit.peak, "length", original.utf16.count)
+        }
+        window.orderOut(nil)
+        window.contentView = nil
+        window.close()
+        return
+      }
+      #endif
       editor.setSelectedRange((original as NSString).rangeOfComposedCharacterSequence(at: original.utf16.count / 2))
       let selection = editor.selectedRange()
       let width = editor.bounds.width
@@ -989,6 +1022,7 @@ import SwiftUI
   var gaps = [Double]()
   var costs = [Double]()
   var late = 0
+  var peak: CGFloat = 0
   @objc func tick(_ link: CADisplayLink) {
     if let previous { gaps.append(1000 * (link.timestamp - previous)) }
     previous = link.timestamp
@@ -1000,6 +1034,7 @@ import SwiftUI
     scroll.window?.displayIfNeeded()
     CATransaction.flush()
     let end = CACurrentMediaTime()
+    peak = max(peak, scroll.contentView.bounds.minY)
     costs.append(1000*(end-start))
     if end > link.targetTimestamp { late += 1 }
     if costs.count == 300 { link.invalidate() }

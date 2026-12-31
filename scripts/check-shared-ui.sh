@@ -5,8 +5,8 @@ cd "${0:A:h:h}"
 sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
 for product in Notes Tasks Journal; do
   swiftc -whole-module-optimization -typecheck -module-cache-path build/modules -sdk "$sdk" -target arm64-apple-ios17.0-simulator \
-    -D ${product:u} -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I apple/Doodle -I build/bindings \
+    -D ${product:u} -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings \
     -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift \
-    apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift apple/Apps/$product/Model.swift
+    apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift apple/Apps/$product/Model.swift
   echo "PASS iOS Simulator type check: $product"
 done

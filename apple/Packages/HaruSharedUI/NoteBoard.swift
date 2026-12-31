@@ -3,6 +3,14 @@
   import ImageIO
   import UniformTypeIdentifiers
   import PhotosUI
+  #if os(iOS)
+    import PencilKit
+    private struct InkDraft: Identifiable {
+      let id: String
+      let original: BoardCard?
+      let drawing: PKDrawing
+    }
+  #endif
 
   struct NoteViewMenu: View {
     @ObservedObject var w: Notebook
@@ -118,6 +126,26 @@
     }
   }
 
+  private final class BoardLayout {
+    let boxes: [String: CanvasBox]
+    var groups = [String: Set<String>]()
+    private var previous: (Set<String>, CanvasAlignment.Targets)?
+
+    init(_ scene: GraphSnapshot, _ cards: [String: BoardCard]) {
+      boxes = Dictionary(uniqueKeysWithValues: scene.nodes.map { ($0.key, scene.placement($0)) })
+      for (key, card) in cards {
+        if let id = card.groupID { groups[id, default: []].insert(key) }
+      }
+    }
+
+    func targets(excluding keys: Set<String>) -> CanvasAlignment.Targets {
+      if let previous, previous.0 == keys { return previous.1 }
+      let targets = CanvasAlignment.Targets(boxes.compactMap { keys.contains($0.key) ? nil : $0.value.bounds })
+      previous = (keys, targets)
+      return targets
+    }
+  }
+
   struct NoteBoard: View {
     @ObservedObject var w: Notebook
     let id: UUID
@@ -133,8 +161,14 @@
     @GraphState private var importing = false
     @GraphState private var photo: PhotosPickerItem?
     @GraphState private var cached: GraphSnapshot?
+    @GraphState private var layout: BoardLayout?
+    @GraphState private var snapping = true
+    @GraphState private var transform: CanvasDelta?
     @GraphState private var multiselect = false
     @GraphState private var draft: CardDraft?
+    #if os(iOS)
+      @GraphState private var handwriting: InkDraft?
+    #endif
     @GraphState private var scale: CGFloat = 1
     @GestureState private var magnification: CGFloat = 1
     @GraphState private var pendingMove: (String, CGSize)?
@@ -160,13 +194,19 @@
         }
       }
       .onChange(of: w.items, initial: true) {
-        cached = scene()
+        let snapshot = scene()
+        cached = snapshot
+        layout = BoardLayout(snapshot, cards)
+        transform = nil
         group.formIntersection(cards.keys)
         if let key = selected, cards[key] == nil { selected = nil }
       }
       .onChange(of: privacy.locked) {
         if privacy.locked {
           draft = nil
+          #if os(iOS)
+            handwriting = nil
+          #endif
           if !embedded { dismiss() }
         }
       }
@@ -210,6 +250,30 @@
           }.haruTooltipHost()
         }
       }
+      #if os(iOS)
+        .fullScreenCover(item: $handwriting) { value in
+          if !privacy.locked {
+            HandwritingEditor(drawing: value.drawing) { drawing, preview in
+              guard !privacy.locked, let row = w.item(id), !row.trashed,
+                    cards[value.id] == value.original else {
+                throw CocoaError(.fileWriteFileExists)
+              }
+              let source = drawing.dataRepresentation()
+              guard source.count <= 32 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
+              var card = value.original ?? newCard()
+              card.text = String(localized: "Sketch")
+              card.drawing = String(try w.stageFile(source, for: id).dropFirst("haru-file:".count))
+              card.image = String(try w.stageFile(preview, for: id).dropFirst("haru-file:".count))
+              save(value.id, card)
+              guard w.error == nil, cards[value.id] == card else { throw CocoaError(.fileWriteUnknown) }
+              mode = .pan
+              group = []
+              multiselect = false
+              selected = value.id
+            }
+          }
+        }
+      #endif
       .sheet(item: $draft) { value in
         BoardEditor(value: value) { text in
           guard cards[value.id] == value.original else { return false }
@@ -293,6 +357,11 @@
         .haruTooltip(String(localized: "Add text card"))
 
         HaruActionPopover {
+          #if os(iOS)
+            HaruButton("Sketch", systemImage: "pencil.tip") {
+              handwriting = InkDraft(id: UUID().uuidString, original: nil, drawing: PKDrawing())
+            }
+          #endif
           HaruButton("Photo Library", systemImage: "photo.on.rectangle") { choosingPhoto = true }
           HaruButton("Choose file…", systemImage: "folder") { importing = true }
         } label: {
@@ -364,7 +433,7 @@
           Button {
             multiselect.toggle()
             if multiselect {
-              group = Set([selected].compactMap { $0 })
+              group = selectionKeys
               selected = nil
               connecting = nil
             } else {
@@ -410,6 +479,7 @@
             HaruButton("Actual size (100%)") { scale = 1 }
             HaruButton("Find on board", systemImage: "magnifyingglass") { findCard = true }
             Divider()
+            Toggle("Snap and show guides", isOn: $snapping)
             Toggle("Minimap", isOn: $showMap)
             HaruButton("Zoom to selection") { scale = 1; jump += 1 }.disabled(selected == nil)
           } label: {
@@ -451,7 +521,7 @@
         case .erase: remove(hits)
         case .select:
           mode = .pan
-          group = hits
+          group = expanded(hits)
           multiselect = true
         case .pan: break
         }
@@ -460,7 +530,8 @@
 
     private func choose(_ key: String) {
       if multiselect {
-        if !group.insert(key).inserted { group.remove(key) }
+        let members = expanded([key])
+        if group.contains(key) { group.subtract(members) } else { group.formUnion(members) }
         return
       }
       if let source = connecting, source != key, var card = cards[source], cards[key]?.ink == nil {
@@ -471,9 +542,62 @@
       selected = key
     }
 
+    private func expanded(_ keys: Set<String>) -> Set<String> {
+      var result = keys
+      var seen = Set<String>()
+      let values = cards
+      for key in keys {
+        if let id = values[key]?.groupID, seen.insert(id).inserted,
+           let members = layout?.groups[id] { result.formUnion(members) }
+      }
+      return result
+    }
+
+    private var selectionKeys: Set<String> {
+      if multiselect { return group }
+      return selected.map { expanded([$0]) } ?? []
+    }
+
+    private func updateSelection(_ keys: Set<String>, delta: CanvasDelta? = nil, groupID: String? = nil) {
+      guard !privacy.locked, var row = w.item(id), !row.trashed, var values = row.board,
+            let layout, !keys.isEmpty else { return }
+      for key in keys {
+        guard var card = values[key], let box = layout.boxes[key] else { return }
+        if let delta {
+          let next = box.applying(delta)
+          guard (0...100000).contains(next.rect.minX), (0...100000).contains(next.rect.minY) else {
+            w.error = "Move the selection farther from the board edge first."
+            return
+          }
+          card.x = next.rect.minX
+          card.y = next.rect.minY
+          card.scale = min(10, max(0.1, next.scale))
+          card.rotation = next.angle
+        } else {
+          card.groupID = groupID
+        }
+        values[key] = card
+      }
+      row.board = values
+      w.save(row)
+    }
+
+    private func handles(_ camera: CanvasCamera) -> CanvasHandles? {
+      guard mode == .pan, connecting == nil, move == nil, pendingMove == nil,
+            let layout else { return nil }
+      let keys = selectionKeys
+      guard !keys.isEmpty else { return nil }
+      return CanvasHandles(camera: camera, boxes: keys.compactMap { layout.boxes[$0] },
+        snap: snapping, preview: $transform) { delta in updateSelection(keys, delta: delta) }
+    }
+
+    private var projection: BoardMotion? {
+      if let transform { return BoardMotion(keys: selectionKeys, dx: 0, dy: 0, delta: transform) }
+      return (move ?? pendingMove).map { motion(cards, $0.0, $0.1) }
+    }
+
     private var board: some View {
-      let needsRefresh =
-        selected.map { key in cached?.nodes.contains(where: { $0.key == key }) != true } ?? false
+      let needsRefresh = selected.map { layout?.boxes[$0] == nil } ?? false
       let snapshot = !needsRefresh ? (cached ?? scene()) : scene()
       return VStack {
         GraphViewport(
@@ -484,10 +608,11 @@
             scale = 1
           },
           boardMode: true, minimap: showMap, jump: jump, tool: input,
-          motion: (move ?? pendingMove).map { motion(cards, $0.0, $0.1) }, selectionSet: group
+          motion: projection, selectionSet: selectionKeys, handles: handles
         ) { node in
           Group {
-            if snapshot.edges.isEmpty && group.isEmpty && !showMap && node.stroke == nil {
+            if !snapping && snapshot.edges.isEmpty && group.isEmpty && !showMap && node.stroke == nil
+                && node.scale == nil && node.rotation == nil && cards[node.key]?.groupID == nil {
               let card = cards[node.key]
               let x = card?.x ?? node.x, y = card?.y ?? node.y
               let scale = zoom
@@ -517,8 +642,14 @@
               HaruButton("Done") { mode = .pan }.buttonStyle(.bordered).controlSize(.small)
             }
           } else if multiselect {
-            HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+              HStack(spacing: 8) {
               Text("\(group.count) selected").font(.callout.weight(.semibold))
+              HaruButton("Group") { updateSelection(group, groupID: UUID().uuidString) }
+                .disabled(group.count < 2)
+              if group.contains(where: { cards[$0]?.groupID != nil }) {
+                HaruButton("Ungroup") { updateSelection(group) }
+              }
               HaruButton("Select all") { group = Set(cards.keys) }.buttonStyle(.bordered).controlSize(.small)
               HaruButton("Clear") { group = [] }.buttonStyle(.bordered).controlSize(.small)
               Spacer()
@@ -526,6 +657,7 @@
                 .buttonStyle(.bordered).controlSize(.small).disabled(group.isEmpty)
               HaruButton("Done") { multiselect = false; group = [] }
                 .buttonStyle(.borderedProminent).controlSize(.small)
+              }.fixedSize()
             }
           } else if connecting != nil {
             HStack {
@@ -536,6 +668,9 @@
             }
           } else if let key = selected, let card = cards[key] {
             HStack(spacing: 8) {
+              if card.groupID != nil {
+                HaruButton("Ungroup") { updateSelection(selectionKeys) }
+              }
               if let note = card.note {
                 HaruButton("Open note", systemImage: "arrow.up.right") {
                   if let row = w.item(UUID(uuidString: note)), !row.trashed {
@@ -548,6 +683,19 @@
                   draft = CardDraft(id: key, original: card, text: card.text)
                 }.buttonStyle(.borderedProminent).controlSize(.small)
               }
+              #if os(iOS)
+                if let source = card.drawing {
+                  HaruButton("Edit", systemImage: "pencil.tip") {
+                    do {
+                      let bytes = try w.file(source, for: id)
+                      let drawing = try PKDrawing(data: bytes)
+                      guard drawing.requiredContentVersion.rawValue <= PKContentVersion.version2.rawValue
+                      else { throw CocoaError(.fileReadUnsupportedScheme) }
+                      handwriting = InkDraft(id: key, original: card, drawing: drawing)
+                    } catch { w.error = error.localizedDescription }
+                  }.buttonStyle(.borderedProminent).controlSize(.small)
+                }
+              #endif
               if card.target != nil {
                 HaruButton("Disconnect", systemImage: "link.badge.minus") {
                   var next = card
@@ -560,7 +708,7 @@
               }
               Spacer()
               HaruButton("Remove", systemImage: "trash", role: .destructive) {
-                save(key, nil)
+                if card.groupID != nil { remove(selectionKeys) } else { save(key, nil) }
                 selected = nil
               }.buttonStyle(.bordered).controlSize(.small)
             }
@@ -597,23 +745,29 @@
           return
         }
         let shift = motion(values, key, event.translation)
-        var moved = values
+        guard shift.dx != 0 || shift.dy != 0 else { return }
+        var positions = [String: [CGFloat]]()
         for k in shift.keys {
-          moved[k]?.x += shift.dx
-          moved[k]?.y += shift.dy
+          guard let card = values[k] else { continue }
+          positions[k] = [card.x + shift.dx, card.y + shift.dy]
         }
-        guard moved != values else { return }
-        row.board = moved
-        guard row.revision > 0, !w.hasDrafts else { w.save(row); return }
-        row.modified = Date()
-        row.revision += 1
-        let snapshot = row
+        guard !positions.isEmpty else { return }
+        guard row.revision > 0, !w.hasDrafts else {
+          for (key, point) in positions {
+            row.board?[key]?.x = point[0]
+            row.board?[key]?.y = point[1]
+          }
+          w.save(row)
+          return
+        }
+        let edit = Storage.BoardEdit(positions: positions)
+        let noteID = row.id, revision = row.revision, modified = Date()
         if !w.submitDrop(action: "edit details", preview: {
           // Keep a free card on its existing transform until the scene catches up.
           if let pending { pending.wrappedValue = CGSize(width: shift.dx, height: shift.dy) }
           else { pendingMove = (key, event.translation) }
         },
-          write: { try Storage.write(snapshot, in: .notes, properties: true, updateLinks: false) },
+          write: { try Storage.editBoard(noteID, revision: revision, edit: edit, modified: modified) },
           finish: { _ in
             if let pending { pending.wrappedValue = nil }
             else { pendingMove = nil }
@@ -627,24 +781,9 @@
       pending: Binding<CGSize?>? = nil) -> some View {
       let key = node.key
       let original = cards[key]
-      let active = selected == key || group.contains(key)
+      let active = selectionKeys.contains(key)
       if let path = node.stroke {
-        Canvas { context, _ in
-          let color = GraphicsContext.Shading.color(inkColor(node.pigment))
-          if let samples = node.ink, let pressure = node.pressure {
-            for i in samples.indices.dropFirst() {
-              let a = samples[i-1], b = samples[i]
-              var segment = Path()
-              segment.move(to: CGPoint(x:a[0],y:a[1]))
-              segment.addLine(to: CGPoint(x:b[0],y:b[1]))
-              context.stroke(segment, with: color, style: StrokeStyle(
-                lineWidth: InkDynamics.width(node.weight ?? 3, pressure, i-1), lineCap: .round))
-            }
-          } else {
-            context.stroke(path, with: color, style: StrokeStyle(
-              lineWidth: node.weight ?? 3, lineCap: .round, lineJoin: .round))
-          }
-        }
+        NativeDrawing { context, _, _ in CanvasPaint.ink(node, in: context) }
         .contentShape(path.strokedPath(StrokeStyle(lineWidth: max(16, node.weight ?? 3))))
         .overlay {
           if active {
@@ -705,16 +844,28 @@
     private func motion(_ values: [String: BoardCard], _ key: String, _ delta: CGSize)
       -> BoardMotion
     {
-      let keys = group.contains(key) ? group : [key]
+      let keys = group.contains(key) ? group : expanded([key])
       var dx = delta.width / zoom
       var dy = delta.height / zoom
+      var guides: CanvasAlignment?
+      if snapping, let layout, delta != .zero {
+        let bounds = keys.reduce(CGRect.null) { $0.union(layout.boxes[$1]?.bounds ?? .null) }
+        if !bounds.isNull {
+          let match = layout.targets(excluding: keys).align(bounds, dx: dx, dy: dy, zoom: zoom)
+          guides = match
+          dx = match.dx
+          dy = match.dy
+        }
+      }
       for k in keys {
         guard let c = values[k] else { continue }
         let bounded = Self.displacement(CGSize(width: dx, height: dy), zoom: 1, x: c.x, y: c.y)
         dx = bounded.width
         dy = bounded.height
       }
-      return BoardMotion(keys: keys, dx: dx, dy: dy)
+      return BoardMotion(keys: keys, dx: dx, dy: dy,
+                         guideX: guides?.dx == dx ? guides?.guideX : nil,
+                         guideY: guides?.dy == dy ? guides?.guideY : nil)
     }
 
     private func remove(_ keys: Set<String>) {
@@ -763,41 +914,53 @@
       var edges = [GraphSnapshot.Edge]()
       var width: CGFloat = 1600
       var height: CGFloat = 1200
-      for key in values.keys.sorted() {
-        guard let card = values[key] else { continue }
-        if let ink = card.ink {
-          let pad = (card.weight ?? 3) / 2 + 2
-          let sw = (ink.map { $0[0] }.max() ?? 0) + pad
-          let sh = (ink.map { $0[1] }.max() ?? 0) + pad
-          nodes.append(
-            .init(
-              key: key, id: key, title: "Ink", state: "ink", domain: .notes,
-              revision: nil, x: card.x, y: card.y, objectWidth: sw, objectHeight: sh,
-              weight: card.weight, ink: ink, pigment: card.pigment, pressure: card.pressure))
-          width = max(width, card.x + sw + 600)
-          height = max(height, card.y + sh + 600)
+      let document = CanvasDocument.whiteboard(id: id, cards: values)
+      nodes.reserveCapacity(values.count)
+      var links = [(String, String)]()
+      for element in document.elements {
+        let key = element.id
+        let x = element.x, y = element.y
+        let title: String
+        switch element.content {
+        case .connector(let source, let target):
+          if values[source]?.ink == nil { links.append((source, target)) }
           continue
-        }
-        var title = card.text
-        if let ref = card.note {
+        case .ink(let ink, let pressure, let weight, let pigment, _, _):
+          nodes.append(.init(key: key, id: key, title: "Ink", state: "ink", domain: .notes,
+            revision: nil, x: x, y: y, objectWidth: element.width, objectHeight: element.height,
+            weight: weight, ink: ink, pigment: pigment, pressure: pressure,
+            scale: element.scale, rotation: element.rotation))
+          width = max(width, x + element.width + 600)
+          height = max(height, y + element.height + 600)
+          continue
+        case .reference(let ref, _):
           if let note = w.item(UUID(uuidString: ref)), !note.trashed {
             title = note.name
           } else {
             title = "Unavailable note"
           }
+        case .text(let value), .image(_, _, let value):
+          title = value
+        case .shape:
+          continue // The legacy Notes adapter never emits sketch shapes.
         }
-        nodes.append(
-          .init(
-            key: key, id: key, title: title, state: "linked", domain: .notes,
-            revision: nil, x: card.x, y: card.y))
-        width = max(width, card.x + 820)
-        height = max(height, card.y + 754)
-        guard let target = card.target, let end = values[target] else { continue }
-        let points = BoardMotion.route(card.x,card.y,end.x,end.y)
-        edges.append(
-          .init(
-            source: key, target: target, kind: "related", context: nil,
-            blocking: false, points: points))
+        nodes.append(.init(key: key, id: key, title: title, state: "linked", domain: .notes,
+                           revision: nil, x: x, y: y, scale: element.scale, rotation: element.rotation))
+        width = max(width, x + element.width + 600)
+        height = max(height, y + element.height + 600)
+      }
+      var placements = [String: CanvasBox]()
+      for node in nodes {
+        let box = CanvasBox(rect: CGRect(x: node.x, y: node.y, width: node.objectWidth ?? 220,
+          height: node.objectHeight ?? 154), scale: node.scale ?? 1, angle: node.rotation ?? 0)
+        width = max(width, box.bounds.maxX + 600)
+        height = max(height, box.bounds.maxY + 600)
+        if !links.isEmpty { placements[node.key] = box }
+      }
+      for (source, target) in links {
+        guard let a = placements[source], let b = placements[target] else { continue }
+        edges.append(.init(source: source, target: target, kind: "related", context: nil,
+          blocking: false, points: BoardMotion.route(a, b)))
       }
       return GraphSnapshot(
         nodes: nodes, edges: edges, conflicts: [], width: width, height: height,

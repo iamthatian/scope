@@ -1050,8 +1050,14 @@ extension Formatting {
     }
 
     func classifyLine(_ line: NSRange) -> RawBlock {
-      let contentLen = line.length > 0 && text.character(at: NSMaxRange(line) - 1) == 10
+      var contentLen = line.length > 0 && text.character(at: NSMaxRange(line) - 1) == 10
         ? line.length - 1 : line.length
+      if contentLen == 1, line.location < text.length,
+        text.character(at: line.location) == HaruBlockSentinel.character,
+        storage.attribute(HaruBlockSentinel.attributeKey, at: line.location, effectiveRange: nil) != nil
+      {
+        contentLen = 0
+      }
       if contentLen == 0 {
         if line.location < text.length,
           storage.attribute(RichRun.key("fence"), at: line.location, effectiveRange: nil) != nil,

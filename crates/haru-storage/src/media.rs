@@ -35,13 +35,7 @@ pub(crate) fn references(body: &str) -> impl Iterator<Item = &str> {
 pub fn row_references(row: &Value) -> impl Iterator<Item = &str> {
     references(row["body"].as_str().unwrap_or(""))
         .chain(haru_model::attachments::blob_keys(row))
-        .chain(
-            row["board"]
-                .as_object()
-                .into_iter()
-                .flat_map(|m| m.values())
-                .filter_map(|card| card["image"].as_str()),
-        )
+        .chain(haru_model::canvas::assets(&row["board"]))
 }
 pub(crate) fn write(
     tx: &Transaction,

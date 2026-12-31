@@ -18,7 +18,39 @@ struct PopoverField {
 
 #if os(macOS)
 import AppKit
-extension PopoverField: NSViewRepresentable {
+
+extension PopoverField: View {
+  var body: some View {
+    if search && inline {
+      HStack(spacing: HaruMetrics.Menu.iconTextSpacing) {
+        Image(systemName: "magnifyingglass")
+          .font(.system(size: 12.5, weight: .medium))
+          .foregroundStyle(HaruColors.textTertiary)
+          .frame(width: HaruMetrics.Menu.iconSize, height: HaruMetrics.Menu.iconSize)
+          .accessibilityHidden(true)
+        PopoverFieldRepresentable(field: self, useNativeSearchField: false)
+        if !text.isEmpty {
+          Button {
+            text = ""
+          } label: {
+            Image(systemName: "xmark.circle.fill")
+              .font(.system(size: 12))
+              .foregroundStyle(HaruColors.textTertiary)
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Clear search")
+        }
+      }
+    } else {
+      PopoverFieldRepresentable(field: self, useNativeSearchField: search)
+    }
+  }
+}
+
+private struct PopoverFieldRepresentable: NSViewRepresentable {
+  let field: PopoverField
+  let useNativeSearchField: Bool
+
   final class Coordinator: NSObject, NSTextFieldDelegate {
     var field: PopoverField
     init(_ field: PopoverField) { self.field = field }
@@ -57,16 +89,16 @@ extension PopoverField: NSViewRepresentable {
       if sender.stringValue.isEmpty { field.text = "" }
     }
   }
-  func makeCoordinator() -> Coordinator { Coordinator(self) }
+  func makeCoordinator() -> Coordinator { Coordinator(field) }
   func makeNSView(context: Context) -> NSTextField {
-    let input: NSTextField = search ? NSSearchField() : NSTextField()
+    let input: NSTextField = useNativeSearchField ? NSSearchField() : NSTextField()
     input.delegate = context.coordinator
     input.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    if search {
+    if useNativeSearchField {
       input.target = context.coordinator
       input.action = #selector(Coordinator.changed(_:))
     }
-    if autoFocus {
+    if field.autoFocus {
       DispatchQueue.main.async { [weak input] in
         if let input, input.isEnabled { input.window?.makeFirstResponder(input) }
       }
@@ -74,18 +106,21 @@ extension PopoverField: NSViewRepresentable {
     return input
   }
   func updateNSView(_ input: NSTextField, context: Context) {
-    context.coordinator.field = self
+    context.coordinator.field = field
     input.isEnabled = context.environment.isEnabled
-    input.isBezeled = !inline
-    if inline {
+    input.isBezeled = !field.inline
+    if field.inline {
+      input.isBordered = false
       input.drawsBackground = false
       input.focusRingType = .none
+      input.font = .systemFont(ofSize: HaruMetrics.Menu.textSize)
+      input.textColor = NSColor(HaruColors.textPrimary)
     }
-    if numeric { input.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular) }
-    input.placeholderString = placeholder
-    input.setAccessibilityLabel(label ?? placeholder)
-    if (input.currentEditor() as? NSTextView)?.hasMarkedText() != true && input.stringValue != text {
-      input.stringValue = text
+    if field.numeric { input.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular) }
+    input.placeholderString = field.placeholder
+    input.setAccessibilityLabel(field.label ?? field.placeholder)
+    if (input.currentEditor() as? NSTextView)?.hasMarkedText() != true && input.stringValue != field.text {
+      input.stringValue = field.text
     }
   }
 }

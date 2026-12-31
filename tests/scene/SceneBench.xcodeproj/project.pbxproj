@@ -6,11 +6,11 @@
  objects = {
  A00000000000000000000001 = {isa = PBXProject; buildConfigurationList = A00000000000000000000002; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; knownRegions = (en, Base); mainGroup = A00000000000000000000003; projectDirPath = ""; projectRoot = ""; targets = (A00000000000000000000004); };
  A00000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000005); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
- A00000000000000000000003 = {isa = PBXGroup; children = (B00000000000000000000001,B00000000000000000000002,B00000000000000000000003,B00000000000000000000004,B00000000000000000000005,B00000000000000000000006); sourceTree = "<group>"; };
+ A00000000000000000000003 = {isa = PBXGroup; children = (B00000000000000000000001,B00000000000000000000002,B00000000000000000000003,B00000000000000000000007,B00000000000000000000008,B00000000000000000000004,B00000000000000000000005,B00000000000000000000006); sourceTree = "<group>"; };
  A00000000000000000000004 = {isa = PBXNativeTarget; buildConfigurationList = A00000000000000000000006; buildPhases = (A00000000000000000000007,A00000000000000000000008); buildRules = (); dependencies = (); name = HaruSceneBench; productName = HaruSceneBench; productReference = B00000000000000000000006; productType = "com.apple.product-type.application"; };
  A00000000000000000000005 = {isa = XCBuildConfiguration; name = Release; buildSettings = {SDKROOT = iphoneos; SWIFT_VERSION = 5.0; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_OPTIMIZATION_LEVEL = "-O"; SWIFT_COMPILATION_MODE = wholemodule; }; };
  A00000000000000000000006 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000009); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
- A00000000000000000000007 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (C00000000000000000000001,C00000000000000000000002,C00000000000000000000003,C00000000000000000000004); runOnlyForDeploymentPostprocessing = 0; };
+ A00000000000000000000007 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (C00000000000000000000001,C00000000000000000000002,C00000000000000000000003,C00000000000000000000004,C00000000000000000000007,C00000000000000000000008); runOnlyForDeploymentPostprocessing = 0; };
  A00000000000000000000008 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (C00000000000000000000005); runOnlyForDeploymentPostprocessing = 0; };
  A00000000000000000000009 = {isa = XCBuildConfiguration; name = Release; buildSettings = {
  DEVELOPMENT_TEAM = NY5862KS94;
@@ -24,19 +24,21 @@
  CURRENT_PROJECT_VERSION = 1;
  TARGETED_DEVICE_FAMILY = 1;
  SWIFT_ACTIVE_COMPILATION_CONDITIONS = SCENE_BENCH;
- SWIFT_INCLUDE_PATHS = "$(SRCROOT)/../../apple/Doodle";
- OTHER_LDFLAGS = ("$(SRCROOT)/../../build/doodle/$(PLATFORM_NAME)/libHaruScene.a", "-framework", Metal, "-framework", QuartzCore);
  }; };
  B00000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Bench.swift; sourceTree = "<group>"; };
  B00000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/Packages/HaruCoreBridge/Graph.swift; sourceTree = "<group>"; };
  B00000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/Packages/HaruSharedUI/CanvasIndex.swift; sourceTree = "<group>"; };
- B00000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/Packages/HaruSharedUI/DoodleSurface.swift; sourceTree = "<group>"; };
- B00000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text.json; path = ../../build/doodle/layout.json; sourceTree = "<group>"; };
+ B00000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/Packages/HaruSharedUI/CanvasSurface.swift; sourceTree = "<group>"; };
+ B00000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/Packages/HaruSharedUI/NativeDrawing.swift; sourceTree = "<group>"; };
+ B00000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Palette.swift; sourceTree = "<group>"; };
+ B00000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text.json; path = ../../build/canvas/layout.json; sourceTree = "<group>"; };
  B00000000000000000000006 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = HaruSceneBench.app; sourceTree = BUILT_PRODUCTS_DIR; };
  C00000000000000000000001 = {isa = PBXBuildFile; fileRef = B00000000000000000000001; };
  C00000000000000000000002 = {isa = PBXBuildFile; fileRef = B00000000000000000000002; };
  C00000000000000000000003 = {isa = PBXBuildFile; fileRef = B00000000000000000000003; };
  C00000000000000000000004 = {isa = PBXBuildFile; fileRef = B00000000000000000000004; };
+ C00000000000000000000008 = {isa = PBXBuildFile; fileRef = B00000000000000000000008; };
+ C00000000000000000000007 = {isa = PBXBuildFile; fileRef = B00000000000000000000007; };
  C00000000000000000000005 = {isa = PBXBuildFile; fileRef = B00000000000000000000005; };
  };
  rootObject = A00000000000000000000001;

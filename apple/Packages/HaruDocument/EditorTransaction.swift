@@ -117,16 +117,18 @@ extension EditorReplacement {
   // Dividers may have several backing characters. Their visible unit is
   // one selectable block, just like the single glyph backing an image.
   static func atomicBlock(in storage: NSAttributedString, at index: Int, rich: Bool) -> NSRange? {
-    guard index >= 0, index < storage.length else { return nil }
+    let limit = HaruBlockSentinel.logicalLength(of: storage)
+    guard index >= 0, index < limit else { return nil }
     if let embed = storage.attribute(.attachment, at: index, effectiveRange: nil) as? HaruEmbedAttachment,
       embed.kindRaw != "entity" { return NSRange(location: index, length: 1) }
     let key = RichRun.key("rule")
     guard rich, storage.attribute(key, at: index, effectiveRange: nil) != nil else { return nil }
     let text = storage.string as NSString
+    let rawLine = text.lineRange(for: NSRange(location: index, length: 0))
+    let clampedLine = NSRange(location: rawLine.location, length: min(NSMaxRange(rawLine), limit) - rawLine.location)
     var range = NSRange()
-    _ = storage.attribute(key, at: index, longestEffectiveRange: &range,
-      in: text.lineRange(for: NSRange(location: index, length: 0)))
-    if text.character(at: NSMaxRange(range) - 1) == 10 { range.length -= 1 }
+    _ = storage.attribute(key, at: index, longestEffectiveRange: &range, in: clampedLine)
+    if range.length > 0, text.character(at: NSMaxRange(range) - 1) == 10 { range.length -= 1 }
     return range.length > 0 ? range : nil
   }
 
@@ -134,14 +136,15 @@ extension EditorReplacement {
 
   static func deleteBlock(in storage: NSAttributedString, selection: NSRange,
     backwards: Bool, rich: Bool = true) -> BlockDeletion? {
+    let limit = HaruBlockSentinel.logicalLength(of: storage)
     guard selection.location >= 0, selection.length >= 0,
-      selection.location <= storage.length - selection.length else { return nil }
+      selection.location <= limit - selection.length else { return nil }
     let text = storage.string as NSString
     if selection.length > 0 {
       guard atomicBlock(in: storage, at: selection.location, rich: rich) == selection,
         storage.attribute(RichRun.key("rule"), at: selection.location, effectiveRange: nil) != nil else { return nil }
       var target = selection
-      if NSMaxRange(target) < text.length, text.character(at: NSMaxRange(target)) == 10 { target.length += 1 }
+      if NSMaxRange(target) < limit, text.character(at: NSMaxRange(target)) == 10 { target.length += 1 }
       return .remove(EditorReplacement(target, NSAttributedString(string: "")))
     }
     var index = selection.location
@@ -149,7 +152,7 @@ extension EditorReplacement {
       guard index > 0 else { return nil }
       index -= 1
       if text.character(at: index) == 10 { index -= 1 }
-    } else if index < text.length, text.character(at: index) == 10 {
+    } else if index < limit, text.character(at: index) == 10 {
       index += 1
     }
     return atomicBlock(in: storage, at: index, rich: rich).map(BlockDeletion.select)
@@ -188,10 +191,11 @@ extension EditorReplacement {
   // a plain paragraph in front of the following content in either case.
   static func exitBlock(in storage: NSAttributedString, block: NSRange,
     rendering preview: NSAttributedString? = nil, newParagraph: Bool = true) -> EditorReplacement {
+    let limit = HaruBlockSentinel.logicalLength(of: storage)
     let text = storage.string as NSString
-    let end = NSMaxRange(block)
-    let terminated = text.character(at: end - 1) == 10
-    let outsideBreak = !terminated && end < text.length && text.character(at: end) == 10
+    let end = min(NSMaxRange(block), limit)
+    let terminated = end > block.location && text.character(at: end - 1) == 10
+    let outsideBreak = !terminated && end < limit && text.character(at: end) == 10
     let after = end + (outsideBreak ? 1 : 0)
     let target = preview == nil ? NSRange(location: after, length: 0)
       : NSRange(location: block.location, length: after - block.location)
@@ -202,7 +206,7 @@ extension EditorReplacement {
     let caret = NSRange(location: target.location + part.length, length: 0)
     let endsInCode = terminated && preview == nil &&
       storage.attribute(RichRun.key("fence"), at: end - 1, effectiveRange: nil) != nil
-    if newParagraph && (after < text.length || endsInCode) {
+    if newParagraph && (after < limit || endsInCode) {
       part.append(NSAttributedString(string: "\n"))
     }
     return EditorReplacement(target, part, selection: caret)
@@ -210,13 +214,14 @@ extension EditorReplacement {
 
   static func exitCode(in storage: NSAttributedString, at location: Int,
     replace: (EditorReplacement) -> Void) -> Bool {
-    guard location <= storage.length else { return false }
-    let start = (storage.string as NSString).lineRange(for: NSRange(location: location, length: 0)).location
-    guard start < storage.length, storage.attribute(RichRun.key("payload"), at: start, effectiveRange: nil) == nil else { return false }
+    let limit = HaruBlockSentinel.logicalLength(of: storage)
+    guard location <= limit else { return false }
+    let start = (storage.string as NSString).lineRange(for: NSRange(location: min(location, max(0, limit - 1)), length: 0)).location
+    guard start < limit, storage.attribute(RichRun.key("payload"), at: start, effectiveRange: nil) == nil else { return false }
     for kind in ["fence", "quote"] {
       var block = NSRange()
       if storage.attribute(RichRun.key(kind), at: start, longestEffectiveRange: &block,
-        in: NSRange(location: 0, length: storage.length)) != nil {
+        in: NSRange(location: 0, length: limit)) != nil {
         replace(exitBlock(in: storage, block: block))
         return true
       }

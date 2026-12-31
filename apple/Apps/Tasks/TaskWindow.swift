@@ -2,6 +2,7 @@
 import AppKit
 import Combine
 import Observation
+import SwiftUI
 
 /// AppKit owns the toolbar and all three task surfaces in each pane.
 final class TaskWindowContent: NSView {
@@ -272,18 +273,20 @@ final class TaskWindowContent: NSView {
   func toggleSettings(_ w: TaskList, at rect: CGRect) {
     guard let pane = panes[ObjectIdentifier(w)] else { return }
     if let popup = pane.display, popup.isShown { popup.close(); return }
-    let settings = BoardSettings()
-    settings.configure(w)
-    settings.setFrameSize(settings.intrinsicContentSize)
-    let controller = NSViewController()
-    let surface = boardPopoverSurface(settings)
-    controller.view = surface
+    let root = TaskBoardDisplay(w: w)
+      .background(HaruColors.surfacePopover)
+      .environment(\.haruAccent, Kind.tasks.tint)
+      .haruPresentationScope()
+      .haruTooltipHost()
+    let controller = NSHostingController(rootView: root)
+    controller.sizingOptions = [.preferredContentSize]
     let popup = NSPopover()
     popup.contentViewController = controller
-    popup.contentSize = surface.frame.size
+    popup.contentSize = controller.view.fittingSize
     popup.behavior = .transient
+    popup.animates = false
     pane.display = popup
-    pane.settings = settings
+    pane.settings = nil
     popup.show(relativeTo: rect, of: self, preferredEdge: .maxY)
   }
 }

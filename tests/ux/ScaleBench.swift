@@ -39,7 +39,10 @@ import SwiftUI
     let now = Date()
     let items = (0..<UXWorkload.count).map { i -> Row in
       let body: String
-      if syncWorkload {
+      if !syncWorkload, i < 24, env["HARU_EDITOR_SCROLL"] == "1" {
+        let paragraph = "Section \(i) · **Important** details, `inline code`, 한글, café and 🌱. Read this paragraph before the next step.\n"
+        body = String(repeating: paragraph, count: 480)
+      } else if syncWorkload {
         let paragraph = "Review the handoff for team \(i % groups). Follow up with design about the next milestone. 회의 메모 · café \(i)\n"
         #if TASKS
         body = i % 3 == 0 ? "" : String(repeating: paragraph, count: i % 19 == 0 ? 12 : 1)

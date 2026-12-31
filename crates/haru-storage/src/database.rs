@@ -8,6 +8,8 @@ pub struct Store {
     pub(crate) recovery_only: bool,
     pub(crate) auto_complete_parent: Option<bool>,
     pub(crate) ranked: std::cell::RefCell<Option<crate::search::Ranking>>,
+    // At most one warm Notes projection. Never use it across library generations.
+    pub(crate) board_cache: Option<(i64, std::sync::Arc<Value>)>,
     pub(crate) task_cache: Option<crate::schedule::Cache>,
     pub(crate) automation: Option<crate::automation::Origin>,
     pub(crate) key_id: Option<String>,
@@ -125,6 +127,7 @@ impl Store {
             recovery_only,
             auto_complete_parent: None,
             ranked: Default::default(),
+            board_cache: None,
             task_cache: None,
             key_id: None,
             automation: None,

@@ -155,7 +155,7 @@ Over time, Haru should make migration from competing products easy.
 | Todoist CSV             | Haru Tasks             |
 | Day One exports         | Haru Journal           |
 | ICS calendars           | Haru Calendar          |
-| Excalidraw JSON         | Haru Doodle            |
+| Excalidraw JSON         | Haru Canvas            |
 
 Some competitors do not expose convenient programmatic export mechanisms, so import support will depend on their available export formats.
 
@@ -325,7 +325,7 @@ Even with all these libraries available, certain components constitute Haru's in
 | Structured document semantics           | Yes                          |
 | Task completion and recurrence policies | Yes                          |
 | Native interaction design               | Yes                          |
-| Graphics engine                         | Reuse Doodle                 |
+| Graphics engine                         | Core Graphics                 |
 | CRDT algorithms                         | No                           |
 | Database engine                         | No                           |
 | Text layout                             | No, except specialized needs |

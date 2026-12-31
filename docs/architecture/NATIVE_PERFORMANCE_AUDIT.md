@@ -71,7 +71,7 @@ A paired iPhone 17 became unreachable before installation. No physical iPad was 
 
 ## Reproduction
 
-Use a local Apple Silicon development checkout with Xcode and the release FFI and Doodle libraries built. The fixtures seed 1,000 records with the same repeating multilingual text and numbered search keys in disposable stores. IDs and creation times vary. UI, layout and available interactions follow each product. Never use a personal library for a replay.
+Use a local Apple Silicon development checkout with Xcode and the release FFI library built. The fixtures seed 1,000 records with the same repeating multilingual text and numbered search keys in disposable stores. IDs and creation times vary. UI, layout and available interactions follow each product. Never use a personal library for a replay.
 
 ```sh
 HARU_BENCH_COUNT=1000 HARU_CYCLES=2 HARU_AUDIT=1 scripts/bench-views.sh

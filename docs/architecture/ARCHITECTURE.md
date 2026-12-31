@@ -41,7 +41,7 @@ Apple Developer Documentation+1
 | Desktop UI                         | SwiftUI + AppKit                                    |
 | Mobile UI                          | SwiftUI + UIKit                                     |
 | Rich-text editing                  | TextKit 2, with a Haru document adapter             |
-| Canvas rendering                   | Doodle                               |
+| Canvas rendering                   | Core Graphics                               |
 | Rust–Swift FFI                     | UniFFI                                              |
 | Domain data and validation         | Haru Core                                           |
 | Replication                        | Loro                                                |
@@ -206,11 +206,11 @@ Avoid turning Haru into an EAV database or a universal Notion-like object system
 
 | Entity        | Primary application | Other consumers          |
 | ------------- | ------------------- | ------------------------ |
-| Note          | Notes               | Journal, Tasks, Doodle   |
+| Note          | Notes               | Journal, Tasks, Canvas   |
 | Task          | Tasks               | Notes, Apple Calendar, Journal |
 | Project       | Tasks               | All applications         |
 | Journal entry | Journal             | Notes, Tracker           |
-| Canvas        | Doodle              | Notes, Projects          |
+| Canvas        | Notes               | Notes, Projects          |
 | Tracker       | Tracker             | Journal, Apple Calendar        |
 | Measurement   | Tracker             | Journal                  |
 | Focus session | Tasks / Tracker     | Apple Calendar, Journal        |
@@ -576,7 +576,7 @@ Focus can initially be a functionality of Tasks, with Tracker aggregating the re
 
 See [Editor transactions](EDITOR_TRANSACTIONS.md) for the current native editing lifecycle and benchmark commands.
 
-Notes, Journal, task descriptions and textual Doodle cards should reuse one editing system.
+Notes, Journal, task descriptions and textual Canvas cards should reuse one editing system.
 
 ```plaintext
 HaruEditor
@@ -616,30 +616,9 @@ Loro
 
 Do not maintain a separate full editor implementation for each app.
 
-## **19. Doodle integration**
+## **19. Native canvas**
 
-Doodle should remain a specialized graphics engine rather than becoming the universal rendering engine for the entire Haru suite.
-
-```plaintext
-Haru Doodle
-     │
-Canvas Controller
-     │
- ┌───┴─────────────────┐
- │                     │
-Doodle Engine       Haru Core
- │                     │
-Metal rendering     Loro scene model
-Spatial index       SQLite persistence
-Hit testing         Entity references
-Geometry            CloudKit replication
-```
-
-The canonical canvas scene lives in Haru's replicated model. Doodle maintains the runtime rendering representation, spatial indexes and GPU resources derived from it.
-
-GPU buffers, tessellated geometry, cached glyphs and spatial indexes are not replicated.
-
-This cleanly separates document state from rendering state and allows you to reuse the existing Doodle engine.
+Notes and Tasks share the native drawing host, camera and Core Graphics stroke primitives. Notes owns replicated board cards and attachment digests. Tasks keeps editable sketch source in PNG attachments. Spatial indices, transient motion and overview caches are local to the presentation layer. See [Native canvas](../canvas.md) for measurements and compatibility.
 
 ## **20. Application state and FFI**
 
@@ -797,7 +776,7 @@ struct AttachmentRef {
 }
 ```
 
-This permits a PDF to appear in Notes, Journal and Doodle without creating three independent binary copies on the device.
+This permits a PDF to appear in Notes, Journal and Canvas without creating three independent binary copies on the device.
 
 Large attachments should support deferred downloading where the CloudKit access strategy permits it, and users should be able to reclaim local cache storage without deleting cloud data.
 
@@ -879,7 +858,7 @@ We should embrace the Apple ecosystem instead of implementing equivalent service
 | AppKit                 | Advanced desktop interactions             |
 | UIKit                  | Advanced mobile text and gesture handling |
 | TextKit 2              | Text editing                              |
-| Metal                  | Doodle rendering                          |
+| Metal                  | Relationship graph                          |
 | EventKit               | Access to system calendar data            |
 | WidgetKit              | Today tasks, upcoming events, habits      |
 | App Intents            | Shortcuts and automation                  |
@@ -1056,9 +1035,9 @@ Scheduling, time blocking, recurrence and EventKit integration.
 
 Phase 6
 
-**Haru Doodle**
+**Native canvas**
 
-Integrate the existing graphics engine with the shared entity and replication systems.
+Extend shared native editing and replicated canvas operations.
 
 Phase 7
 

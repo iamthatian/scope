@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 enum ProjectRequest {
   case appearance, child, move, delete, description
@@ -248,7 +249,7 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
         button("display", "Display", "slider.horizontal.3", "", take(34), 34, active: active, pill: true) { bar, b in
           if bar.w.layout == .board, let desktop = bar.w.taskWindow {
             desktop.toggleSettings(bar.w, at: b.convert(b.bounds, to: desktop))
-          } else { bar.show(ListSettings(bar.w), from: b) }
+          } else { bar.showPopover(TaskListDisplay(w: bar.w), from: b) }
         }
       }
       let filters = w.filterConditions
@@ -451,6 +452,24 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     panel?.close()
     panel = BoardPanel(actions: actions, width: HaruMetrics.Menu.width, search: search)
     panel?.show(from: b, rect: b.bounds)
+  }
+  private func showPopover<V: View>(_ content: V, from b: NSView) {
+    popup?.close()
+    let root = content
+      .background(HaruColors.surfacePopover)
+      .environment(\.haruAccent, Kind.tasks.tint)
+      .haruPresentationScope()
+      .haruTooltipHost()
+    let controller = NSHostingController(rootView: root)
+    controller.sizingOptions = [.preferredContentSize]
+    let pop = NSPopover()
+    popup = pop
+    pop.contentViewController = controller
+    pop.behavior = .transient
+    pop.animates = false
+    pop.delegate = self
+    pop.contentSize = controller.view.fittingSize
+    pop.show(relativeTo: b.bounds, of: b, preferredEdge: .maxY)
   }
   private func show(_ view: NSView, from b: NSView) {
     popup?.close()

@@ -7,11 +7,11 @@ mkdir -p build/modules build/editor-phase
 dir=$(mktemp -d build/editor-phase/check.XXXXXX)
 export HARU_TEST_DIR=$(mktemp -d /tmp/haru-editor-check.XXXXXX)
 mkdir "$dir/src"
-cp apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift tests/ux/EditorSurfaces.swift "$dir/src/"
+cp apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift tests/ux/EditorSurfaces.swift "$dir/src/"
 if (( $# == 0 )); then
   cp apple/Packages/{HaruUI,HaruEditor}/*.swift apple/Apps/Tasks/*.swift "$dir/src/"
-  flags=(-I apple/Doodle)
-  libs=(target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore)
+  flags=()
+  libs=(target/release/libharu_ffi.a -framework Metal -framework QuartzCore)
   bin=$dir/EditorSurfaces
 else
   device=$1

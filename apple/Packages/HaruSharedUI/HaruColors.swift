@@ -115,12 +115,12 @@ enum HaruColors {
     #if os(macOS)
       dynamic(
         light: NSColor(srgbRed: 0x73 / 255.0, green: 0x77 / 255.0, blue: 0x7D / 255.0, alpha: 1),
-        dark: .tertiaryLabelColor
+        dark: NSColor(white: 1.0, alpha: 0.48)
       )
     #else
       dynamic(
         light: UIColor(red: 0x73 / 255.0, green: 0x77 / 255.0, blue: 0x7D / 255.0, alpha: 1),
-        dark: .tertiaryLabel
+        dark: UIColor(white: 1.0, alpha: 0.48)
       )
     #endif
   }
@@ -129,13 +129,13 @@ enum HaruColors {
   static var decorativeControl: Color {
     #if os(macOS)
       dynamic(
-        light: NSColor(srgbRed: 0xB9 / 255.0, green: 0xBE / 255.0, blue: 0xC4 / 255.0, alpha: 1),
-        dark: .quaternaryLabelColor
+        light: NSColor(srgbRed: 0x8B / 255.0, green: 0x90 / 255.0, blue: 0x98 / 255.0, alpha: 1),
+        dark: NSColor(white: 1.0, alpha: 0.46)
       )
     #else
       dynamic(
-        light: UIColor(red: 0xB9 / 255.0, green: 0xBE / 255.0, blue: 0xC4 / 255.0, alpha: 1),
-        dark: .quaternaryLabel
+        light: UIColor(red: 0x8B / 255.0, green: 0x90 / 255.0, blue: 0x98 / 255.0, alpha: 1),
+        dark: UIColor(white: 1.0, alpha: 0.46)
       )
     #endif
   }

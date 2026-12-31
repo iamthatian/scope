@@ -1,15 +1,13 @@
 #!/bin/zsh
 set -eu
 cd "${0:A:h:h}"
-mkdir -p build/doodle
+mkdir -p build/canvas
 if [[ ${1:-} != --reuse ]]; then
-  cargo run --offline --locked -p haru-model --example scene_dag > build/doodle/layout.json
-  scripts/doodle.sh macosx
-  scripts/doodle.sh iphoneos
+  cargo run --offline --locked -p haru-model --example scene_dag > build/canvas/layout.json
 fi
-app=build/doodle/HaruSceneBench.app/Contents
+app=build/canvas/HaruSceneBench.app/Contents
 mkdir -p "$app/MacOS" "$app/Resources"
-cp build/doodle/layout.json "$app/Resources/"
+cp build/canvas/layout.json "$app/Resources/"
 cat >"$app/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleName</key><string>HaruSceneBench</string>
@@ -20,5 +18,5 @@ cat >"$app/Info.plist" <<PLIST
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
 PLIST
-swiftc -target arm64-apple-macos26 -module-cache-path build/modules -D SCENE_BENCH -O -whole-module-optimization -parse-as-library -I apple/Doodle tests/scene/Bench.swift apple/Packages/HaruCoreBridge/Graph.swift apple/Packages/HaruSharedUI/{DoodleSurface,CanvasIndex}.swift build/doodle/macosx/libHaruScene.a -framework Metal -framework QuartzCore -o "$app/MacOS/HaruSceneBench"
+swiftc -target arm64-apple-macos26 -module-cache-path build/modules -D SCENE_BENCH -O -whole-module-optimization -parse-as-library tests/scene/{Bench,Palette}.swift apple/Packages/HaruCoreBridge/Graph.swift apple/Packages/HaruSharedUI/{CanvasSurface,NativeDrawing,CanvasIndex}.swift -framework QuartzCore -o "$app/MacOS/HaruSceneBench"
 codesign --force --sign - "${app:h}"

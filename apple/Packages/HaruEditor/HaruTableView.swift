@@ -536,7 +536,7 @@ final class HaruTableRailButton: NSButton {
 
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
-    if let area { removeTrackingArea(area) }
+    guard area == nil else { return }
     let next = NSTrackingArea(
       rect: .zero,
       options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
@@ -802,7 +802,7 @@ private final class HaruTableCellEditor: NSTextView {
 @MainActor
 final class HaruTableView: NSView, NSTextViewDelegate {
   unowned let attachment: HaruTableAttachment
-  private let scrollView = HaruEmbeddedScrollView(policy: .table)
+  private var scrollView: HaruEmbeddedScrollView?
   private let gridView: HaruTableGridCanvas
   private lazy var cellEditor: HaruTableCellEditor = makeCellEditor()
 
@@ -835,15 +835,15 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       }
     }
   }
-  private let leftFade = CAGradientLayer()
-  private let rightFade = CAGradientLayer()
+  private lazy var leftFade = CAGradientLayer()
+  private lazy var rightFade = CAGradientLayer()
   private var scrollObserver: NSObjectProtocol?
 
   // Quiet perimeter controls (reserved outside the table grid — shown only on hover or focus)
-  private let tableCaption = NSTextField(labelWithString: "Table")
-  private let menuButton = HaruTableRailButton()
-  private let addRowButton = HaruTableRailButton()
-  private let addColButton = HaruTableRailButton()
+  private lazy var tableCaption = NSTextField(labelWithString: "Table")
+  private lazy var menuButton = HaruTableRailButton()
+  private lazy var addRowButton = HaruTableRailButton()
+  private lazy var addColButton = HaruTableRailButton()
 
   override var isFlipped: Bool { true }
   override var acceptsFirstResponder: Bool { true }
@@ -855,18 +855,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     identifier = NSUserInterfaceItemIdentifier("HaruAttachmentHost")
     wantsLayer = true
 
-    scrollView.documentView = gridView
-    addSubview(scrollView)
-    scrollView.contentView.postsBoundsChangedNotifications = true
-    scrollObserver = NotificationCenter.default.addObserver(
-      forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main
-    ) { [weak self] _ in
-      Task { @MainActor [weak self] in self?.updateOverflowFades() }
-    }
-    leftFade.isHidden = true
-    rightFade.isHidden = true
-    layer?.addSublayer(leftFade)
-    layer?.addSublayer(rightFade)
+    addSubview(gridView)
 
     gridView.onCellClick = { [weak self] pos, shift in
       self?.handleCellClick(pos, extending: shift)
@@ -885,14 +874,18 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       self.updateHoverRegion(at: self.convert(windowLocation, from: nil))
     }
 
-    configurePerimeterControls()
     refreshLayout()
   }
 
   @available(*, unavailable)
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  private func configurePerimeterControls() {
+  // Tables crossing the viewport only need their grid. Build the controls
+  // when the pointer or keyboard first enters the table.
+  private var controlsInstalled = false
+  private func prepareControls() {
+    guard !controlsInstalled else { return }
+    controlsInstalled = true
     tableCaption.font = NSFont.systemFont(ofSize: 11, weight: .medium)
     tableCaption.textColor = .tertiaryLabelColor
     tableCaption.isHidden = true
@@ -914,6 +907,27 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     styleRail(menuButton, kind: .menu, symbol: "ellipsis", tooltip: "Table options", action: #selector(openTableMenu(_:)))
     styleRail(addRowButton, kind: .addRow, symbol: "plus", tooltip: "Add row below", action: #selector(appendRowAction(_:)))
     styleRail(addColButton, kind: .addCol, symbol: "plus", tooltip: "Add column on right", action: #selector(appendColumnAction(_:)))
+    positionControls()
+  }
+
+  // Most tables fit the editor. Mount the horizontal clip only for
+  // overflow or before editing, so a resize never reparents a focused field.
+  private func installScrollView() {
+    guard scrollView == nil else { return }
+    let scrollView = HaruEmbeddedScrollView(policy: .table)
+    self.scrollView = scrollView
+    scrollView.documentView = gridView
+    addSubview(scrollView, positioned: .below, relativeTo: nil)
+    scrollView.contentView.postsBoundsChangedNotifications = true
+    scrollObserver = NotificationCenter.default.addObserver(
+      forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor [weak self] in self?.updateOverflowFades() }
+    }
+    leftFade.isHidden = true
+    rightFade.isHidden = true
+    layer?.addSublayer(leftFade)
+    layer?.addSublayer(rightFade)
   }
 
   private func makeCellEditor() -> HaruTableCellEditor {
@@ -966,11 +980,31 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     let tableH = attachment.layout.totalHeight
     let topY: CGFloat = attachment.isEditable ? HaruTableLayout.topRailHeight : 0
 
-    scrollView.frame = NSRect(x: 0, y: topY, width: viewportW, height: tableH)
-    scrollView.hasHorizontalScroller = tableW > viewportW + 0.5
-    gridView.frame = NSRect(x: 0, y: 0, width: max(viewportW, tableW), height: tableH)
+    let overflowing = tableW > viewportW + 0.5
+    if overflowing && bounds.width > 0 { installScrollView() }
+    let viewport = NSRect(x: 0, y: topY, width: viewportW, height: tableH)
+    if let scrollView {
+      scrollView.frame = viewport
+      scrollView.hasHorizontalScroller = overflowing
+      gridView.frame = NSRect(x: 0, y: 0, width: max(viewportW, tableW), height: tableH)
+    } else {
+      gridView.frame = viewport
+    }
 
-    let visibleRight = min(viewportW, tableW)
+    if controlsInstalled { positionControls() }
+    updateControlVisibility()
+    updateOverflowFades()
+
+    if isEditingCell, let cell = activeCell {
+      positionCellEditor(at: cell)
+    }
+    gridView.needsDisplay = true
+  }
+
+  private func positionControls() {
+    let tableH = attachment.layout.totalHeight
+    let topY = attachment.isEditable ? HaruTableLayout.topRailHeight : 0
+    let visibleRight = min(tableViewportWidth, attachment.layout.totalWidth)
     // Top bar: strictly above header row (y: 0..<topRailHeight)
     tableCaption.frame = NSRect(x: 2, y: 3, width: 64, height: 15)
     menuButton.frame = NSRect(x: max(68, visibleRight - 26), y: 2, width: 26, height: 18)
@@ -988,14 +1022,6 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       width: visibleRight,
       height: HaruTableLayout.bottomRailHeight
     )
-
-    updateControlVisibility()
-    updateOverflowFades()
-
-    if isEditingCell, let cell = activeCell {
-      positionCellEditor(at: cell)
-    }
-    gridView.needsDisplay = true
   }
 
   private func updateControlVisibility() {
@@ -1006,6 +1032,8 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     let menuVisible = editable && (region != nil || interacting || isEditingCell || cellSelection != nil)
     let columnVisible = editable && (region == .rightEdge || interaction.pressedControl == .addCol)
     let rowVisible = editable && (region == .bottomEdge || interaction.pressedControl == .addRow)
+    guard controlsInstalled || menuVisible else { return }
+    prepareControls()
     tableCaption.isHidden = !menuVisible
     menuButton.updateChrome()
     addRowButton.updateChrome()
@@ -1016,7 +1044,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   }
 
   private func updateOverflowFades() {
-    guard bounds.width > 0 else { return }
+    guard let scrollView, bounds.width > 0 else { return }
     let viewportW = tableViewportWidth
     let topY: CGFloat = attachment.isEditable ? HaruTableLayout.topRailHeight : 0
     let tableH = min(attachment.layout.totalHeight, max(0, bounds.height - topY))
@@ -1027,6 +1055,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     let base = isDark ? NSColor(white: 0.11, alpha: 1) : NSColor(white: 0.98, alpha: 1)
     let showLeft = offsetX > 0.5 && attachment.isEditable
     let showRight = attachment.isEditable && offsetX + viewportW < contentW - 0.5
+    if !showLeft && !showRight && leftFade.isHidden && rightFade.isHidden { return }
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     leftFade.frame = CGRect(x: 0, y: topY, width: fadeWidth, height: tableH)
@@ -1057,7 +1086,8 @@ final class HaruTableView: NSView, NSTextViewDelegate {
 
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
-    if let area = trackingAreaRef { removeTrackingArea(area) }
+    // AppKit tracks .inVisibleRect automatically as the document scrolls.
+    guard trackingAreaRef == nil else { return }
     let area = NSTrackingArea(
       rect: .zero,
       options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
@@ -1100,6 +1130,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       return
     }
     let topY: CGFloat = HaruTableLayout.topRailHeight
+    prepareControls()
     let menuHit = menuButton.frame.insetBy(dx: -8, dy: -4)
     let topBand = NSRect(x: 0, y: 0, width: bounds.width, height: topY)
     let rightHit = addColButton.frame.insetBy(dx: -6, dy: 0)
@@ -1111,7 +1142,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       next = .bottomEdge
     } else if menuHit.contains(point) || topBand.contains(point) {
       next = .topBar
-    } else if scrollView.frame.contains(point) {
+    } else if (scrollView?.frame ?? gridView.frame).contains(point) {
       next = .cells
     } else {
       next = nil
@@ -1184,6 +1215,10 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     cellSelection = nil
     isEditingCell = true
 
+    if scrollView == nil {
+      installScrollView()
+      recomputeLayoutNow()
+    }
     // Ensure layout is up-to-date before positioning editor (critical right after add-col/add-row).
     if attachment.layout.columnWidths.count != attachment.table.columnCount
       || attachment.layout.rowHeights.count != attachment.table.totalRowCount
@@ -1665,7 +1700,8 @@ private final class HaruTableGridCanvas: NSView {
 
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
-    if let area = trackingAreaRef { removeTrackingArea(area) }
+    // AppKit tracks .inVisibleRect automatically as the document scrolls.
+    guard trackingAreaRef == nil else { return }
     let area = NSTrackingArea(
       rect: .zero,
       options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],

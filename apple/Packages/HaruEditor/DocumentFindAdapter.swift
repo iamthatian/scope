@@ -3,11 +3,21 @@ import AppKit
 // MARK: - Transient TextKit 2 Search Highlights & Revision-Safe Replace
 
 extension ListTextView {
+  /// Searches across both flat document text and collapsed structured blocks
+  /// (tables, equations, diagrams, and media/bookmark titles) in document order.
+  func searchAllBlocks(
+    query: String,
+    options: BlockSearchIndex.Options = BlockSearchIndex.Options()
+  ) -> Result<[BlockSearchMatch], Error> {
+    guard let storage = textStorage else { return .success([]) }
+    return BlockSearchIndex.search(query: query, in: storage, options: options)
+  }
+
   /// Applies transient search match highlights drawn directly in `drawBackground(in:)`
   /// using TextKit 2 segment geometry. Never mutates `NSTextStorage`, never triggers
   /// `textDidChange`, never adds undo entries, and never alters text or image selection.
   func applySearchHighlights(_ matches: [NSRange], activeIndex: Int) {
-    let docLength = (string as NSString).length
+    let docLength = textStorage.map { HaruBlockSentinel.logicalLength(of: $0) } ?? (string as NSString).length
     let valid = matches.filter { $0.location >= 0 && NSMaxRange($0) <= docLength && $0.length > 0 }
     appliedSearchHighlightRanges = valid
     searchHighlightActiveIndex = valid.indices.contains(activeIndex) ? activeIndex : 0

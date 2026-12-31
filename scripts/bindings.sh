@@ -21,5 +21,3 @@ for generated in "$tmp"/*; do
   dest="build/bindings/${generated:t}"
   if ! cmp -s "$generated" "$dest"; then mv "$generated" "$dest"; fi
 done
-
-./scripts/doodle.sh macosx

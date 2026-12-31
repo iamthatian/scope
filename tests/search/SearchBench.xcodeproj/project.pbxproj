@@ -23,7 +23,7 @@
  MARKETING_VERSION = 1.0;
  CURRENT_PROJECT_VERSION = 1;
  TARGETED_DEVICE_FAMILY = 1;
- OTHER_LDFLAGS = ("$(SRCROOT)/../../build/search/iphoneos/libharu_ffi.a", "$(SRCROOT)/../../build/search/iphoneos/Notes.o", "$(SRCROOT)/../../build/search/iphoneos/Tasks.o", "$(SRCROOT)/../../build/search/iphoneos/Journal.o", "$(SRCROOT)/../../build/doodle/iphoneos/libHaruScene.a", "-lsqlite3", "-framework", Metal, "-framework", QuartzCore, "-framework", CoreFoundation, "-framework", Security, "-framework", SystemConfiguration, "-liconv", "-lz");
+ OTHER_LDFLAGS = ("$(SRCROOT)/../../build/search/iphoneos/libharu_ffi.a", "$(SRCROOT)/../../build/search/iphoneos/Notes.o", "$(SRCROOT)/../../build/search/iphoneos/Tasks.o", "$(SRCROOT)/../../build/search/iphoneos/Journal.o", "-lsqlite3", "-framework", Metal, "-framework", QuartzCore, "-framework", CoreFoundation, "-framework", Security, "-framework", SystemConfiguration, "-liconv", "-lz");
  }; };
  B00000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Bench.swift; sourceTree = "<group>"; };
  B00000000000000000000006 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = HaruSearchBench.app; sourceTree = BUILT_PRODUCTS_DIR; };

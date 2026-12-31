@@ -3,6 +3,12 @@
 #
 #   ./scripts/bench-editor.sh [--json] [--strict] [--quick] [--output path]
 #
+#   ./scripts/bench-editor.sh --bookmark-audit
+#   python3 tests/editor/link_preview.py build/benchmarks/benchEditor [--live]
+# The first command checks local persistence, caret stability and undo.
+# The second drives preview, embed, editing and PDF controls with a loopback
+# fixture. --live adds a public GitHub PR and muted YouTube playback.
+#
 #   ./scripts/bench-editor.sh --stress --rich-blocks [--stress-markdown path]
 # The rich workload prepends 32 sections with diagrams, equations and tables.
 #
@@ -30,6 +36,11 @@
 # marked Hangul input bursts with downward scrolling. Omit --quick for both.
 # Use --media-dir build/benchmarks/operation-media for video and audio too.
 #
+#   ./scripts/bench-editor.sh --video-audit --task-window --rich-blocks --strict
+# Sample the native player during edits above a synthetic inline movie.
+#   ./scripts/bench-editor.sh --visual-video-audit
+# Check captured pixels as well. Requires Screen Recording access and Pillow.
+#
 #   ./scripts/bench-editor.sh --operation-audit --task-window --rich-blocks --strict --output build/benchmarks/operations.json
 # Includes per-command timings, typed lines above media and caret/scroll deltas.
 # Supply --media-dir with test.mp4 and test.m4a to override generated fixtures.
@@ -49,7 +60,11 @@ set -eu
 cd "${0:A:h:h}"
 [[ -f build/bindings/haru_ffi.swift ]] || ./scripts/bindings.sh
 mkdir -p build/benchmarks
-if (( ${@[(I)--operation-audit]} && ! ${@[(I)--media-dir]} )); then
+if [[ "${1:-}" == "--visual-video-audit" && $# != 1 ]]; then
+  print -u2 'The visual audit uses its own fixed window and testsrc2 fixture.'
+  exit 2
+fi
+if (( (${@[(I)--operation-audit]} || ${@[(I)--video-audit]} || ${@[(I)--visual-video-audit]}) && ! ${@[(I)--media-dir]} )); then
   media=build/benchmarks/operation-media
   mkdir -p "$media"
   ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=24:duration=2 -c:v libx264 -pix_fmt yuv420p "$media/test.mp4"
@@ -60,14 +75,20 @@ binary=build/benchmarks/benchEditor
 if [[ ! -x "$binary" || "${HARU_BENCH_REBUILD:-1}" == "1" ]]; then
   swiftc -O -whole-module-optimization -D HARU_BENCH -D TASKS -num-threads 4 \
     -parse-as-library -module-cache-path build/modules \
-    -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I apple/Doodle -I build/bindings \
+    -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings \
     -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift \
-    apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
+    apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
     apple/Apps/Tasks/*.swift tests/editor/Benchmark.swift \
-    target/release/libharu_ffi.a build/doodle/macosx/libHaruScene.a \
+    target/release/libharu_ffi.a \
     -framework Metal -framework QuartzCore -framework AppKit -lsqlite3 -o "$binary"
 fi
-if [[ "${1:-}" == "--profile" ]]; then
+if [[ "${1:-}" == "--visual-video-audit" ]]; then
+  out=$(mktemp -d build/benchmarks/visual-video.XXXXXXXX)
+  print "Visual audit directory $out"
+  swiftc -O -parse-as-library -module-cache-path build/modules tests/editor/CaptureVideo.swift -o "$out/capture"
+  "$out/capture" "$binary" "$media" "$out/frames" >"$out/capture.log"
+  exec python3 tests/editor/check_video.py "$out/frames"
+elif [[ "${1:-}" == "--profile" ]]; then
   shift
   template="${1:-Time Profiler}"
   [[ $# -gt 0 ]] && shift

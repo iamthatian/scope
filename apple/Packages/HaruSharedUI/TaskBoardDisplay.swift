@@ -79,7 +79,6 @@
     }
   }
 
-  #if os(iOS)
   struct TaskBoardDisplay: View {
     @ObservedObject var w: TaskList
 
@@ -120,10 +119,7 @@
 
         Divider().overlay(HaruColors.borderSubtle)
 
-        Toggle("Show hidden and archived", isOn: $w.boardHidden)
-          .font(HaruTypography.compactControl)
-          .toggleStyle(.switch)
-          .controlSize(.mini)
+        HaruSwitch(title: "Show hidden and archived", isOn: $w.boardHidden, scale: .compact)
         Divider().overlay(HaruColors.borderSubtle)
         TaskPropertyVisibility(title: "Card properties", selection: $w.boardProperties)
       }
@@ -131,5 +127,4 @@
       .frame(width: 310)
     }
   }
-#endif
 #endif

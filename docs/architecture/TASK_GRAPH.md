@@ -20,7 +20,7 @@ For manual acceptance, open Details, select several tasks with Shift, move them,
 
 ### Measuring presentation in Haru Tasks
 
-With the release bridge, bindings and Doodle library built, run these commands from the repository root on macOS.
+With the release bridge and bindings built, run these commands from the repository root on macOS.
 
 ```sh
 scripts/profile-task-graph.sh build
@@ -43,4 +43,4 @@ GRAPH_120_ONLY=1 GRAPH_SECONDS=10 GRAPH_VERIFY_120=1 scripts/profile-task-graph.
 
 The verifier requires one distinct, ordered presentation per input, average cadence within 0.1 fps of 120 and every gap strictly between half and one and a half refresh periods. Set `GRAPH_MAXIMIZE=1` to test a maximized window. The capture retains failed cadence measurements for analysis. GPU execution time comes from the Metal command buffer. The `gpu>cut` column compares completion against the display link's deadline to call present. A GPU completion after that cutoff alone does not establish a missed frame.
 
-Inspect consecutive `target` timestamps to detect skipped display targets. Compare `gpu` completion with `deadline` and the eventual `present` timestamp. A zero presentation timestamp cannot be counted as a displayed frame. A frame that finished early can still go unpresented. The graph in Tasks uses GraphMetal directly. The Doodle-backed viewport in Notes is a different rendering path.
+Inspect consecutive `target` timestamps to detect skipped display targets. Compare `gpu` completion with `deadline` and the eventual `present` timestamp. A zero presentation timestamp cannot be counted as a displayed frame. A frame that finished early can still go unpresented. The graph in Tasks uses GraphMetal directly. The Core Graphics viewport in Notes is a different rendering path.

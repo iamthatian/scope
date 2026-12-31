@@ -29,6 +29,7 @@ struct GraphSnapshot: Decodable, Sendable {
     var ink: [[CGFloat]]?
     var pigment: String?
     var pressure: [CGFloat]?
+    var scale, rotation: CGFloat?
     var ref: EntityRef? { UUID(uuidString: id).map { EntityRef(domain: domain, id: $0) } }
   }
   struct Edge: Decodable, Sendable, Equatable {

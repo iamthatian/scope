@@ -1568,6 +1568,9 @@
     "A habit changed since the widget refreshed. Review its check-in in Tasks." : {
 
     },
+    "A new copy keeps readable content and attachment references. It syncs independently without the original history or collection." : {
+
+    },
     "A task changed during the drag. Please try again." : {
 
     },
@@ -3052,6 +3055,9 @@
     "Choose a Day One or Apple Journal ZIP or folder, including its media. For Diarium, export JSON with separate attachments and choose the folder containing both the JSON and media. Dates without time zones in JSON use UTC." : {
 
     },
+    "Choose a version to resume sync. Choosing the original saves its document content as a new revision." : {
+
+    },
     "Choose an end date on or after the start date." : {
 
     },
@@ -3062,6 +3068,9 @@
 
     },
     "Choose date…" : {
+
+    },
+    "Choose encrypted backup…" : {
 
     },
     "Choose Evernote ENEX or a folder or ZIP of Apple Notes, Obsidian or Notion Markdown and HTML exports." : {
@@ -3677,9 +3686,6 @@
     "Create sublist" : {
 
     },
-    "Create tag" : {
-
-    },
     "Create task" : {
 
     },
@@ -3924,6 +3930,12 @@
     "Document" : {
 
     },
+    "Document %lld" : {
+
+    },
+    "Document details" : {
+
+    },
     "Done" : {
 
     },
@@ -4045,6 +4057,9 @@
 
     },
     "Email to Task" : {
+
+    },
+    "Embed" : {
 
     },
     "Embed item" : {
@@ -4200,6 +4215,9 @@
     "Export %lld with attachments…" : {
 
     },
+    "Export available documents as readable JSON…" : {
+
+    },
     "Export data" : {
 
     },
@@ -4210,6 +4228,9 @@
 
     },
     "Export Markdown…" : {
+
+    },
+    "Export original JSON…" : {
 
     },
     "Export PDF…" : {
@@ -4560,6 +4581,12 @@
 
     },
     "Haru %@ library unavailable" : {
+
+    },
+    "Haru couldn’t finish the upgrade. You can read and export available documents. Editing and sync are paused." : {
+
+    },
+    "Haru couldn’t verify this document’s history. The original stays isolated." : {
 
     },
     "Haru JSON" : {
@@ -5230,6 +5257,9 @@
     "Lists" : {
 
     },
+    "Load preview" : {
+
+    },
     "Loading" : {
 
     },
@@ -5282,6 +5312,9 @@
 
     },
     "Manual" : {
+
+    },
+    "Map URL" : {
 
     },
     "Maps" : {
@@ -5372,6 +5405,9 @@
 
     },
     "Months" : {
+
+    },
+    "Mood" : {
 
     },
     "More actions" : {
@@ -5680,6 +5716,9 @@
 
     },
     "No custom properties yet." : {
+
+    },
+    "No documents are waiting for review." : {
 
     },
     "No earlier versions" : {
@@ -6175,6 +6214,9 @@
     "Open on GitHub" : {
 
     },
+    "Open original on next launch" : {
+
+    },
     "Open overview" : {
 
     },
@@ -6455,6 +6497,9 @@
     "Original owner recovery key" : {
 
     },
+    "Other documents remain available. Editing and sync are paused for the documents below. Automatic backups will resume after review." : {
+
+    },
     "Other Haru apps" : {
 
     },
@@ -6507,6 +6552,9 @@
 
     },
     "Paste and Match Style" : {
+
+    },
+    "Paste as bookmark" : {
 
     },
     "Paste as Note" : {
@@ -6867,6 +6915,9 @@
 
     },
     "Re-record" : {
+
+    },
+    "Read" : {
 
     },
     "Recent places" : {
@@ -7371,7 +7422,13 @@
     "Resize panes" : {
 
     },
+    "Resize selection" : {
+
+    },
     "Restore" : {
+
+    },
+    "Restore a separate local copy" : {
 
     },
     "Restore encrypted backup…" : {
@@ -7381,6 +7438,9 @@
 
     },
     "Restore label" : {
+
+    },
+    "Restore local copy" : {
 
     },
     "Restore local key" : {
@@ -7411,6 +7471,12 @@
 
     },
     "Retry image" : {
+
+    },
+    "Retry preview" : {
+
+    },
+    "Retry recovery" : {
 
     },
     "Return to %@" : {
@@ -7559,6 +7625,9 @@
     "Review…" : {
 
     },
+    "Rotate selection" : {
+
+    },
     "Rotate sync keys…" : {
 
     },
@@ -7605,6 +7674,9 @@
 
     },
     "Save changes" : {
+
+    },
+    "Save content as a new document" : {
 
     },
     "Save draft" : {
@@ -8451,6 +8523,12 @@
     "Show ancestors" : {
 
     },
+    "Show as bookmark" : {
+
+    },
+    "Show as link" : {
+
+    },
     "Show backlinks" : {
 
     },
@@ -8461,6 +8539,9 @@
 
     },
     "Show details" : {
+
+    },
+    "Show full URL" : {
 
     },
     "Show habits" : {
@@ -8515,6 +8596,9 @@
 
     },
     "Sky" : {
+
+    },
+    "Snap" : {
 
     },
     "Snooze" : {
@@ -9018,6 +9102,9 @@
     "Text to capture" : {
 
     },
+    "The backup opens on your next launch with sync off. Your original library stays in place." : {
+
+    },
     "The board changed. Try again." : {
 
     },
@@ -9113,6 +9200,9 @@
 
     },
     "This replaces the label on all tasks and saved views. This cannot be undone." : {
+
+    },
+    "This restored copy stays on this device. The original library is unchanged." : {
 
     },
     "This task is in Trash." : {
@@ -9611,6 +9701,9 @@
     "Unfinished" : {
 
     },
+    "Ungroup" : {
+
+    },
     "Unlink" : {
 
     },
@@ -9820,6 +9913,12 @@
     "Use Full Width" : {
 
     },
+    "Use original content" : {
+
+    },
+    "Use page title" : {
+
+    },
     "Use passphrase" : {
 
     },
@@ -9827,6 +9926,9 @@
 
     },
     "Use Reading Width" : {
+
+    },
+    "Use recovered version" : {
 
     },
     "Use Selection for Find" : {
@@ -9879,16 +9981,6 @@
     },
     "Week containing" : {
 
-    },
-    "Week of %@ · %lld completed" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Week of %1$@ · %2$lld completed"
-          }
-        }
-      }
     },
     "Weekly goal" : {
 

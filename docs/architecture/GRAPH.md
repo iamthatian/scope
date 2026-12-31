@@ -34,7 +34,7 @@ Each column shows medians in milliseconds across 11 fresh processes per build, a
 
 Median whole-process peak RSS from macOS wait4 fell from 41.59 to 14.42 MiB. Every run reported zero overlapping cards. Backlinks use the unchanged radial layout. Snapshot timings exclude storage, serialization and presentation.
 
-### Live Doodle Metal run
+### Historical Doodle Metal run
 
 SceneBench loaded the regenerated Rust layout on both devices. Each row includes 180 GPU samples in a 360 × 420 pt viewport. The phone ran through Xcode. The Mac ran the signed desktop harness. Both tests use precomputed geometry and exclude cold layout.
 
@@ -45,7 +45,7 @@ SceneBench loaded the regenerated Rust layout on both devices. Each row includes
 | iPhone | DAG navigation 25% | 60.0 | 16.658 / 17.224 | 0.666 |
 | iPhone | DAG selection 100% | 60.0 | 16.687 / 17.393 | 0.727 |
 
-Mac intervals measure completion callbacks, which can arrive in bursts. Selection still misses the 16.7 ms frame budget. GPU timings alone cannot explain the stalls. See docs/doodle.md for the renderer and measurement method.
+Mac intervals measure completion callbacks, which can arrive in bursts. Selection still misses the 16.7 ms frame budget. GPU timings alone cannot explain the stalls. See docs/canvas.md for the renderer and measurement method.
 
 ## Original Dagre integration measurements on Apple silicon
 
@@ -78,4 +78,4 @@ Notes, Tasks and Journal share the viewport and navigator. Find searches the cur
 
 Tasks exposes dependency, backlink and combined projections, project scope, direction, depth, relationship and completion filters, and automatic, horizontal or vertical layout. The navigator reads order, ready tasks and critical path directly from the Rust snapshot. A task can be assigned a prerequisite via drag and drop or the searchable picker. Both issue the same revision-checked command. Conflict resolution, removal, completion, reopening, focus and opening the original item remain available. Results and picker choices are scoped to the bounded projection. Filtering can omit a candidate.
 
-The model tests cover pinned references, private targets, traversal, critical path, overlapping cycles, cycle exclusions before truncation, dense routes, deterministic placement, both orientations and card overlap. See docs/doodle.md for hardware rendering measurements and limitations.
+The model tests cover pinned references, private targets, traversal, critical path, overlapping cycles, cycle exclusions before truncation, dense routes, deterministic placement, both orientations and card overlap. See docs/canvas.md for hardware rendering measurements and limitations.

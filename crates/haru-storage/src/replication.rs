@@ -57,6 +57,17 @@ pub(crate) fn local(
     id: &str,
     value: &Value,
 ) -> Result<()> {
+    local_change(tx, domain, peer, id, value, None)
+}
+
+pub(crate) fn local_change(
+    tx: &Transaction,
+    domain: Domain,
+    peer: u64,
+    id: &str,
+    value: &Value,
+    board_keys: Option<&[String]>,
+) -> Result<()> {
     if crate::reconciliation::paused(tx, id)? {
         return Err("Review this document in Library Recovery before editing it.".into());
     }
@@ -78,7 +89,10 @@ pub(crate) fn local(
             &doc.frontier(),
         )?;
     }
-    let change = doc.edit(domain, value, peer)?;
+    let change = match board_keys {
+        Some(keys) if !doc.frontier_is_empty() => doc.edit_board(value, keys, peer)?,
+        _ => doc.edit(domain, value, peer)?,
+    };
     checkpoint(tx, id, &change.snapshot)?;
     let record = key(&change.payload);
     tx.execute(

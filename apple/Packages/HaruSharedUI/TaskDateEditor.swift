@@ -77,9 +77,16 @@ struct TaskDateEditor: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      DateRangeControl(range: $draft.range)
-        .frame(maxWidth: .infinity)
-        .onChange(of: draft.range) { _, _ in draft.pending = nil; draft.highlight() }
+      HaruSegmentedControl(
+        segments: [
+          .init(false, title: String(localized: "Date")),
+          .init(true, title: String(localized: "Range")),
+        ],
+        selection: $draft.range,
+        scale: .compact,
+        expand: true
+      )
+      .onChange(of: draft.range) { _, _ in draft.pending = nil; draft.highlight() }
       HaruDateInput(text: $query, parsedPreview: parsed, errorMessage: error, calendar: .current,
         includeTime: true, onCommit: submit, onCommitDate: { _ in submit() })
       HaruCalendarView(calendar: .current, state: $draft.selection) { day in
@@ -87,21 +94,23 @@ struct TaskDateEditor: View {
         error = nil
         draft.pick(day)
       }
-      HStack {
-        Text("Include time").accessibilityHidden(true)
-        Spacer()
-        IncludeTimeControl(timed: $draft.timed).fixedSize()
-      }
+      HaruSwitch(title: "Include time", isOn: $draft.timed, scale: .compact)
       if draft.timed {
         let firstLabel = draft.range ? String(localized: "From") : String(localized: "Time")
         HStack {
-          Text(firstLabel).accessibilityHidden(true)
+          Text(firstLabel)
+            .font(HaruTypography.compactControl)
+            .foregroundStyle(HaruColors.textSecondary)
+            .accessibilityHidden(true)
           Spacer()
           TaskClockControl(label: firstLabel, time: $draft.first).fixedSize()
         }
         if draft.range {
           HStack {
-            Text("To").accessibilityHidden(true)
+            Text("To")
+              .font(HaruTypography.compactControl)
+              .foregroundStyle(HaruColors.textSecondary)
+              .accessibilityHidden(true)
             Spacer()
             TaskClockControl(label: String(localized: "To"), time: $draft.last).fixedSize()
           }
@@ -109,16 +118,20 @@ struct TaskDateEditor: View {
       }
       if draft.range {
         Text(draft.value?.label ?? (draft.pending == nil ? String(localized: "End must follow start") : String(localized: "Select end date")))
-          .font(.caption).foregroundStyle(.secondary)
+          .font(HaruTypography.supporting)
+          .foregroundStyle(HaruColors.textSecondary)
       }
       HStack {
-        let clear = String(localized: "Clear")
-        NativeChoice(label: clear, title: clear, action: { commit(nil) })
+        Button(String(localized: "Clear")) { commit(nil) }
+          .buttonStyle(.haru(.ghost, scale: .compact))
         Spacer()
-        let apply = String(localized: "Apply")
-        NativeChoice(label: apply, title: apply, symbol: "checkmark", tint: Kind.tasks.tint, action: {
+        Button {
           if !query.isEmpty { submit() } else if let value = draft.value { commit(value) }
-        }).disabled(query.isEmpty && draft.value == nil)
+        } label: {
+          Label(String(localized: "Apply"), systemImage: "checkmark")
+        }
+        .buttonStyle(.haru(.primary, scale: .compact))
+        .disabled(query.isEmpty && draft.value == nil)
       }
     }.padding(12).frame(width: 310)
   }

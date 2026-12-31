@@ -448,6 +448,8 @@ commands! {
     NormalizeLists "normalizeLists" ALL Read true "Normalize list numbering." {before:String,body:String}
     ListMarker "listMarker" ALL Read true "Parse a list marker." {line:String}
     Save "save" PRIVATE Internal false "Native document commit" {data:String,media:Option<Media>}
+    CanvasDocument "canvasDocument" PRIVATE Internal false "Validate and order a versioned canvas" {data:String}
+    EditBoard "editBoard" PRIVATE Internal false "Commit a revision-checked Notes board edit" {id:String,revision:i64,changes:Map,media:Option<Media>}
     SaveProperties "saveProperties" PRIVATE Internal false "Native property commit" {data:String,media:Option<Media>}
     PasteHtml "pasteHtml" PRIVATE Internal false "Convert a native clipboard fragment without fetching resources" {body:String}
     LocalSchedule "localSchedule" PRIVATE Internal false "Project a committed task catalog at one exact generation" {version:i64,data:String}

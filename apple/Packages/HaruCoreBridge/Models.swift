@@ -258,17 +258,6 @@ struct Todo: Pinnable {
   var name: String { title.isEmpty ? "Untitled task" : title }
   var isSubscribed: Bool { subscribed != false }
 }
-struct BoardCard: Codable, Equatable, Sendable {
-  var text: String
-  var x, y: CGFloat
-  var note, target: String?
-  var image: String?
-  var ink: [[CGFloat]]?
-  var weight: CGFloat?
-  var pigment: String?
-  var pressure: [CGFloat]?
-}
-
 struct Note: Pinnable, Written {
   var board: [String: BoardCard]?
   static let domain = Kind.notes
@@ -1242,10 +1231,22 @@ struct RichDocument: Equatable {
     case quote
   }
 
+  private static let trailingBreakKey = NSAttributedString.Key("HaruTrailingBreak")
+
+  static func logicalLength(of storage: NSAttributedString) -> Int {
+    let len = storage.length
+    guard len >= 2 else { return len }
+    let ns = (storage as? NSMutableAttributedString)?.mutableString ?? (storage.string as NSString)
+    guard ns.character(at: len - 1) == 0x200B,
+      storage.attribute(trailingBreakKey, at: len - 1, effectiveRange: nil) != nil
+    else { return len }
+    return len - 1
+  }
+
   static func insertionContext(in storage: NSAttributedString, at index: Int) -> InsertionContext {
-    let length = storage.length
+    let length = logicalLength(of: storage)
     guard length > 0 else { return .body }
-    let ns = storage.string as NSString
+    let ns = (storage as? NSMutableAttributedString)?.mutableString ?? (storage.string as NSString)
     let loc = min(max(0, index), length)
 
     // The paragraph that will receive inserted characters.
@@ -1267,6 +1268,13 @@ struct RichDocument: Equatable {
         let lang = attrs[RichRun.key("fence")] as? String
       {
         return .code(language: lang)
+      }
+      if attrs[RichRun.key("payload")] == nil,
+        attrs[RichRun.key("quote")] != nil,
+        attrs[RichRun.key("tableHeader")] == nil,
+        attrs[RichRun.key("tableRow")] == nil
+      {
+        return .quote
       }
       return .body
     }
@@ -1469,6 +1477,7 @@ struct RichDocument: Equatable {
   // Canonical ordering of serialized semantic runs; also the set of attributes
   // the editor persists. Keep this list in sync with crates/haru-model/src/rich.rs.
   static let runKinds = ["bold", "code", "definition", "fence", "footnote", "heading", "headingAttrs", "highlight", "html", "image", "italic", "math", "payload", "quote", "rule", "strike", "tableHeader", "tableRow", "term", "title", "underline", "url", "wiki"]
+  private static let runKindIndex = Dictionary(uniqueKeysWithValues: runKinds.enumerated().map { ($1, $0) })
   private static let runKindByAttribute: [String: Int] = {
     var map = [String: Int](minimumCapacity: runKinds.count)
     for (index, kind) in runKinds.enumerated() { map[RichRun.key(kind).rawValue] = index }
@@ -1478,22 +1487,25 @@ struct RichDocument: Equatable {
   static func runs(in storage: NSAttributedString) -> [RichRun] {
     let trace = HaruEditorTrace.begin("RichDocument.runs")
     defer { trace.end() }
+    let len = logicalLength(of: storage)
     HaruEditorTrace.count("RichDocument.runs.calls")
-    HaruEditorTrace.count("RichDocument.runs.characterPasses", UInt64(storage.length))
-    return extractRuns(in: storage, range: NSRange(location: 0, length: storage.length))
+    HaruEditorTrace.count("RichDocument.runs.characterPasses", UInt64(len))
+    return extractRuns(in: storage, range: NSRange(location: 0, length: len))
   }
 
   /// Extracts semantic runs clipped to `range` in a single attribute traversal.
   /// `enumerateAttributes` may split at visual-only attribute changes (fonts,
   /// syntax colors), so contiguous fragments with the same semantic value merge.
   static func runs(in storage: NSAttributedString, range: NSRange) -> [RichRun] {
-    let length = storage.length
+    let length = logicalLength(of: storage)
     guard range.location != NSNotFound, range.location >= 0, range.location <= length,
-      range.length >= 0, range.length <= length - range.location
+      range.length >= 0
     else { return [] }
+    let clampedLength = min(range.length, length - range.location)
+    let clamped = NSRange(location: range.location, length: clampedLength)
     HaruEditorTrace.count("RichDocument.runs.rangeCalls")
-    HaruEditorTrace.count("RichDocument.runs.characterPasses", UInt64(range.length))
-    return extractRuns(in: storage, range: range)
+    HaruEditorTrace.count("RichDocument.runs.characterPasses", UInt64(clamped.length))
+    return extractRuns(in: storage, range: clamped)
   }
 
   private static func extractRuns(in storage: NSAttributedString, range: NSRange)
@@ -1545,59 +1557,49 @@ struct RichDocument: Equatable {
     let oldEnd = NSMaxRange(oldRange)
     let delta = newLength - oldRange.length
     let replacementEnd = oldRange.location + newLength
-    var oldBuckets = [[RichRun]](repeating: [], count: runKinds.count)
-    var newBuckets = [[RichRun]](repeating: [], count: runKinds.count)
-    for run in runs {
-      guard run.start >= 0, run.length > 0,
-        let index = runKindByAttribute[RichRun.key(run.kind).rawValue]
-      else { return nil }
-      oldBuckets[index].append(run)
+    // A small edit can have thousands of untouched marks. Group indices,
+    // preserving input order within each kind, and write directly to the
+    // canonical result instead of copying entire runs into suffix buffers.
+    var oldBuckets = [[Int]](repeating: [], count: runKinds.count)
+    var newBuckets = [[Int]](repeating: [], count: runKinds.count)
+    for (i, run) in runs.enumerated() {
+      guard run.start >= 0, run.length > 0, let index = runKindIndex[run.kind] else { return nil }
+      oldBuckets[index].append(i)
     }
-    for run in replacement {
+    for (i, run) in replacement.enumerated() {
       guard run.start >= oldRange.location, run.start + run.length <= replacementEnd,
-        let index = runKindByAttribute[RichRun.key(run.kind).rawValue]
+        let index = runKindIndex[run.kind]
       else { return nil }
-      newBuckets[index].append(run)
-    }
-    func appendMerged(_ run: RichRun, to bucket: inout [RichRun]) {
-      guard run.length > 0 else { return }
-      if run.kind != "payload", var last = bucket.last, last.start + last.length == run.start, last.value == run.value {
-        last.length += run.length
-        bucket[bucket.count - 1] = last
-      } else {
-        bucket.append(run)
-      }
+      newBuckets[index].append(i)
     }
     var result: [RichRun] = []
     result.reserveCapacity(runs.count + replacement.count + 4)
-    for kind in runKinds.indices {
-      var out: [RichRun] = []
-      var suffix: [RichRun] = []
-      for run in oldBuckets[kind] {
-        let runEnd = run.start + run.length
-        if runEnd <= oldRange.location {
-          appendMerged(run, to: &out)
-        } else if run.start >= oldEnd {
-          var shifted = run
-          shifted.start += delta
-          appendMerged(shifted, to: &suffix)
-        } else {
-          if run.start < oldRange.location {
-            var prefix = run
-            prefix.length = oldRange.location - run.start
-            appendMerged(prefix, to: &out)
-          }
-          if runEnd > oldEnd {
-            var tail = run
-            tail.start = oldEnd + delta
-            tail.length = runEnd - oldEnd
-            appendMerged(tail, to: &suffix)
-          }
-        }
+    func appendMerged(_ run: RichRun) {
+      guard run.length > 0 else { return }
+      if run.kind != "payload", let last = result.last, last.kind == run.kind,
+        last.start + last.length == run.start, last.value == run.value {
+        result[result.count - 1].length += run.length
+      } else {
+        result.append(run)
       }
-      for run in newBuckets[kind] { appendMerged(run, to: &out) }
-      for run in suffix { appendMerged(run, to: &out) }
-      result.append(contentsOf: out)
+    }
+    for kind in runKinds.indices {
+      let indices = oldBuckets[kind]
+      for i in indices where runs[i].start < oldRange.location {
+        var prefix = runs[i]
+        prefix.length = min(prefix.length, oldRange.location - prefix.start)
+        appendMerged(prefix)
+      }
+      for i in newBuckets[kind] { appendMerged(replacement[i]) }
+      for i in indices {
+        let end = runs[i].start + runs[i].length
+        guard end > oldEnd else { continue }
+        var suffix = runs[i]
+        suffix.start = max(suffix.start, oldEnd)
+        suffix.length = end - suffix.start
+        suffix.start += delta
+        appendMerged(suffix)
+      }
     }
     return result
   }

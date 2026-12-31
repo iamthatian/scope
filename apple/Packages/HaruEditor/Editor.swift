@@ -237,15 +237,11 @@ struct WritingView: NSViewRepresentable {
     }
     HaruEditorTrace.count("sizeThatFits.cacheMisses")
     let textLength = view.textStorage?.length ?? 0
-    // One ordinary edit since the previous measurement at this width/font:
-    // measure only fragments intersecting the touched lines and apply the
-    // height delta to the cached total. TextKit may discard offscreen
-    // fragments, so the cache (not every live fragment) is the source of truth.
+    // Coalesce contiguous edits only when every layout revision is
+    // accounted for. Independent geometry changes still require a full pass.
     if let cached = coordinator.measuredHeights[key],
-      cached.editSerial &+ 1 == view.layoutEditSerial,
-      cached.layoutRevision &+ 1 == view.layoutRevision,
-      let oldEdit = view.lastLayoutEditOldRange,
-      let edit = view.lastLayoutEditRange,
+      cached.layoutRevision &+ (view.layoutEditSerial &- cached.editSerial) == view.layoutRevision,
+      let (oldEdit, edit) = view.layoutChange(since: cached.editSerial),
       let local = Self.localLayoutRange(view: view, edit: edit),
       let measured = Self.measureIncrementalHeight(
         layout: layout, cached: cached.measurement, oldEdit: oldEdit, newEdit: edit,
@@ -390,9 +386,12 @@ struct WritingView: NSViewRepresentable {
       return nil
     }
     let delta = newEdit.length - oldEdit.length
-    guard cached.textLength + delta == textLength else { return nil }
+    let sentinelDelta = textLength - (cached.textLength + delta)
+    guard abs(sentinelDelta) <= 1 else { return nil }
+    let effectiveDelta = delta + sentinelDelta
     let localStart = max(0, min(localRange.location, textLength))
-    let localEnd = max(localStart, min(NSMaxRange(localRange), textLength))
+    let rawLocalEnd = max(localStart, min(NSMaxRange(localRange), textLength))
+    let localEnd = sentinelDelta != 0 ? textLength : rawLocalEnd
     guard localEnd > localStart, oldEdit.location == newEdit.location,
       localStart <= newEdit.location, NSMaxRange(newEdit) <= localEnd
     else { return nil }
@@ -400,7 +399,7 @@ struct WritingView: NSViewRepresentable {
     // deletion its leading edge maps before the deleted text and its trailing
     // edge maps after it, including when the new document ends at the caret.
     let oldStart = localStart
-    let oldEnd = localEnd - delta
+    let oldEnd = max(oldStart, min(cached.textLength, localEnd - effectiveDelta))
     // Fragments are in document order. Locate the changed slice without
     // filtering and sorting the entire document on every keystroke.
     let previous = cached.fragments
@@ -445,10 +444,10 @@ struct WritingView: NSViewRepresentable {
     guard !newFragments.isEmpty else { return nil }
     var fragments = previous
     fragments.replaceSubrange(lower..<upper, with: newFragments)
-    if delta != 0 {
+    if effectiveDelta != 0 {
       for index in (lower + newFragments.count)..<fragments.count {
         let old = fragments[index]
-        fragments[index] = HeightFragment(start: old.start + delta, end: old.end + delta, height: old.height)
+        fragments[index] = HeightFragment(start: old.start + effectiveDelta, end: old.end + effectiveDelta, height: old.height)
       }
     }
     var raw = max(0, cached.rawHeight - removedHeight + newHeight)

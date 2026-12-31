@@ -258,6 +258,11 @@
 			path = Packages/HaruSharedUI;
 			sourceTree = "<group>";
 		};
+		F00000000000000000000023 /* Packages/HaruDocument */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Packages/HaruDocument;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXGroup section */
@@ -290,6 +295,7 @@
 				F00000000000000000000020 /* Packages/HaruPlatform */,
 				F00000000000000000000021 /* Packages/HaruCloudKit */,
 				F00000000000000000000022 /* Packages/HaruSharedUI */,
+				F00000000000000000000023 /* Packages/HaruDocument */,
 				F00000000000000000000005 /* ../build/bindings/haru_ffi.swift */,
 				F00000000000000000000006 /* PhoneConfig/Phone.xcconfig */,
 				F00000000000000000000069 /* Apps/Tasks/Model.swift */,
@@ -458,6 +464,7 @@
 				F00000000000000000000020 /* Packages/HaruPlatform */,
 				F00000000000000000000021 /* Packages/HaruCloudKit */,
 				F00000000000000000000022 /* Packages/HaruSharedUI */,
+				F00000000000000000000023 /* Packages/HaruDocument */,
 			);
 			name = HaruTasksPhone;
 			productName = HaruTasks;
@@ -485,6 +492,7 @@
 				F00000000000000000000020 /* Packages/HaruPlatform */,
 				F00000000000000000000021 /* Packages/HaruCloudKit */,
 				F00000000000000000000022 /* Packages/HaruSharedUI */,
+				F00000000000000000000023 /* Packages/HaruDocument */,
 			);
 			name = HaruNotesPhone;
 			productName = HaruNotes;
@@ -512,6 +520,7 @@
 				F00000000000000000000020 /* Packages/HaruPlatform */,
 				F00000000000000000000021 /* Packages/HaruCloudKit */,
 				F00000000000000000000022 /* Packages/HaruSharedUI */,
+				F00000000000000000000023 /* Packages/HaruDocument */,
 			);
 			name = HaruJournalPhone;
 			productName = HaruJournal;

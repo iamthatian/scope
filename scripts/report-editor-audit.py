@@ -40,16 +40,22 @@ if fail:
     )
 metrics = ["typingAtEOF", "formatting", "widthResize", "steadyScroll", "rapidScroll"]
 a = suite["results"]
-table(
-    ["Fixture p95"] + metrics + ["Drag p95", "Release"],
-    [
-        [k]
-        + [v[m]["p95Ms"] for m in metrics]
-        + [v["liveResize"]["p95Ms"], v["liveResize"]["releaseMs"]]
-        for k, v in a.items()
-        if "steadyScroll" in v
-    ],
-)
+
+
+def corpus_table(results):
+    table(
+        ["Fixture p95"] + metrics + ["Drag p95", "Release"],
+        [
+            [k]
+            + [v[m]["p95Ms"] for m in metrics]
+            + [v["liveResize"]["p95Ms"], v["liveResize"]["releaseMs"]]
+            for k, v in results.items()
+            if "steadyScroll" in v
+        ],
+    )
+
+
+corpus_table(a)
 print(
     "The corpus uses offscreen drawing. The formatting test changes a short range within each fixture. The following editor microbenchmarks exclude presentation.\n"
 )
@@ -57,6 +63,14 @@ table(
     ["Editor action", "p95"], [(k, v["p95Ms"]) for k, v in a["editingFrames"].items()]
 )
 doc = load("scroll")
+if (root / "repeat.json").exists():
+    repeat = load("repeat")
+    print("## Repeat of the optimized Mac corpus\n")
+    failed = [x for x in repeat["assertions"] if not x["pass"]]
+    print(f"{len(failed)} failed checks on repeat. The first run is retained above.\n")
+    if failed:
+        table(["Failed check", "Observed"], [(x["name"], x["detail"].replace("|", "/")) for x in failed])
+    corpus_table(repeat["results"])
 print("## Tasks with navigation and properties open\n")
 print(f"Fixture {doc['document']} ({doc['bytes']:,} bytes)\n")
 print(
@@ -131,5 +145,16 @@ table(
         for k, y in x["operations"].items()
     ],
 )
+if (root / "video.json").exists():
+    video = load("video")["scroll"][0]
+    print("## Inline video during editing\n")
+    print("Passed." if video["pass"] else "Failed.", *video.get("failures", []))
+    print("Samples check native view visibility, player identity and readiness. They cannot detect every on-screen flash.\n")
+    if "samples" in video:
+        table(
+            ["Samples", "Hidden", "Replaced", "Unready", "Paused", "Playback (s)"],
+            [[video.get(k, "—") for k in ("samples", "hidden", "replaced", "unready", "paused", "playbackSeconds")]],
+        )
+
 print("## Alternating editing and scrolling\n")
 table(["Action", "Scenario", "Count", "p50", "p95", "Maximum"], sorted(ops))
