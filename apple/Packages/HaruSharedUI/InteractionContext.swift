@@ -67,7 +67,10 @@ struct InteractionRegion {
   static let ownershipChanged = Notification.Name("HaruInteractionOwnershipChanged")
   private weak var window: NSWindow?
   private var presentations: [PresentationToken] = []
-  private var tracking = Set<ObjectIdentifier>()
+  private struct Tracking {
+    weak var object: NSObject?
+  }
+  private var tracking: [Tracking] = []
   private weak var dismissalEvent: NSEvent?
   private var cancelPress: (() -> Void)?
   private weak var pressed: NSView?
@@ -77,7 +80,7 @@ struct InteractionRegion {
   private(set) var dragging = false
   var modalRoot: NSView? { presentations.last?.root }
   var blocked: Bool { !presentations.isEmpty }
-  var nativeTracking: Bool { !tracking.isEmpty || window?.attachedSheet != nil }
+  var nativeTracking: Bool { tracking.contains { $0.object != nil } || window?.attachedSheet != nil }
 
   init(_ window: NSWindow) {
     self.window = window
@@ -99,11 +102,16 @@ struct InteractionRegion {
   @objc private func began(_ note: Notification) {
     guard let window, window.isKeyWindow || window === NSApp.keyWindow?.parent,
       let object = note.object as? NSObject else { return }
-    if tracking.insert(ObjectIdentifier(object)).inserted { interrupt() }
+    tracking.removeAll { $0.object == nil }
+    guard !tracking.contains(where: { $0.object === object }) else { return }
+    tracking.append(Tracking(object: object))
+    interrupt()
   }
 
   @objc private func ended(_ note: Notification) {
-    guard let object = note.object as? NSObject, tracking.remove(ObjectIdentifier(object)) != nil else { return }
+    guard let object = note.object as? NSObject,
+      let index = tracking.firstIndex(where: { $0.object === object }) else { return }
+    tracking.remove(at: index)
     dismissalEvent = NSApp.currentEvent
     revision &+= 1
   }
@@ -121,7 +129,13 @@ struct InteractionRegion {
     revision &+= 1
     releasePress()
     help?.suspendHelp()
-    if let window { WindowPointerRouter.suspend(in: window) }
+    if let window {
+      WindowPointerRouter.suspend(in: window)
+      if window.isKeyWindow, !dragging, window.frame.contains(NSEvent.mouseLocation),
+        NSCursor.current == .resizeLeftRight || NSCursor.current == .resizeUpDown {
+        NSCursor.arrow.set()
+      }
+    }
   }
 
   func capture(_ view: NSView, cancel: @escaping () -> Void) {
@@ -204,6 +218,9 @@ struct InteractionRegion {
   }
 
   private func publishOwnership() {
+    // Cursor rectangles installed before a modal mounted must not outlive
+    // the owning subtree. Rebuild again when that subtree becomes eligible.
+    window?.resetCursorRects()
     NotificationCenter.default.post(name: Self.ownershipChanged, object: window)
   }
 
@@ -214,8 +231,18 @@ struct InteractionRegion {
   }
 
   func consumeEscape(_ event: NSEvent) -> Bool {
-    guard event.type == .keyDown, event.keyCode == 53, !nativeTracking,
+    guard event.type == .keyDown, event.keyCode == 53, window?.attachedSheet == nil,
       (window?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+    // Non-key popovers leave Escape with the owning workspace. Let AppKit
+    // handle menus and any popover with its own key responder.
+    if let top = tracking.last(where: { $0.object != nil })?.object {
+      guard let popover = top as? NSPopover, popover.isShown,
+        let window, NSApp.keyWindow === window,
+        (popover.contentViewController?.view.window?.firstResponder as? NSTextView)?.hasMarkedText() != true
+      else { return false }
+      if !event.isARepeat && event !== dismissalEvent { popover.performClose(nil) }
+      return true
+    }
     if event.isARepeat || event === dismissalEvent { return true }
     return help?.cancelHelp() == true
   }

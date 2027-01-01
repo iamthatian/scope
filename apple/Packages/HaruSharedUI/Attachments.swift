@@ -69,10 +69,17 @@ final class AttachmentPresenter<Record: Entity>: ObservableObject {
   func presentCrop(recordID: String, key: String, name: String, library: Library<Record>, rowID: UUID) {
     do {
       let data = try library.file(key, for: rowID)
-      lightbox = nil
-      cropping = ImageViewerRequest(
-        recordID: recordID, rowID: rowID, key: key, name: name, data: data)
+      beginCrop(ImageViewerRequest(
+        recordID: recordID, rowID: rowID, key: key, name: name, data: data))
     } catch { library.error = error.localizedDescription }
+  }
+
+  func beginCrop(_ request: ImageViewerRequest) {
+    // On macOS the editor is a child panel above the live viewer.
+    #if !os(macOS)
+      lightbox = nil
+    #endif
+    cropping = request
   }
 
   func copyImage(data: Data, library: Library<Record>) {
@@ -307,10 +314,7 @@ private struct AttachmentGallery<Record: Entity>: View {
       request: request,
       onCopy: { presenter.copyImage(data: request.data, library: library) },
       onCrop: request.recordID.map { _ in
-        {
-          presenter.lightbox = nil
-          presenter.cropping = request
-        }
+        { presenter.beginCrop(request) }
       },
       onLink: copyLink,
       onDownload: {
@@ -336,7 +340,9 @@ private struct AttachmentPresenterModifier<Record: Entity>: ViewModifier {
       .imagePresentation($presenter.lightbox, fullWindow: true) { request in
         AttachmentGallery(presenter: presenter, library: library, request: request)
           .haruFeedbackHost(library.feedback)
+          #if !os(macOS)
           .haruTooltipHost()
+          #endif
       }
       .imagePresentation($presenter.cropping) { request in
         ImageCropSheet(
@@ -352,10 +358,14 @@ private struct AttachmentPresenterModifier<Record: Entity>: ViewModifier {
                 } else { throw CocoaError(.fileWriteFileExists) }
               } catch { library.error = error.localizedDescription; return }
             }
+            if presenter.lightbox?.key == request.key { presenter.lightbox = nil }
             presenter.cropping = nil
           },
           onCancel: { presenter.cropping = nil }
-        ).haruTooltipHost()
+        )
+        #if !os(macOS)
+        .haruTooltipHost()
+        #endif
       }
       .fileExporter(
         isPresented: $presenter.saving,

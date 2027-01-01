@@ -524,7 +524,6 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
       : boardColor(statePresentation.tint)
     toggle.frame = CGRect(x: inset - 2, y: round(firstLineMidY - 11), width: 22, height: 22)
     toggle.setAccessibilityLabel(statePresentation.accessibilityLabel)
-    toggle.haruTip = HaruTooltipContent(title: statePresentation.tooltip)
     row.addSubview(toggle)
     row.taskTitle = task.name
     row.label = label

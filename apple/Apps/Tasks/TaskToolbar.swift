@@ -463,6 +463,7 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
         owner.focusRequest = nil
       }
       configurationAnchor = nil
+      popup?.contentViewController = nil
       popup = nil
       refreshDisplayButton()
     }

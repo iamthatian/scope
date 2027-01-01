@@ -1,6 +1,13 @@
 #if os(macOS)
 import SwiftUI
 
+// The menu builder has its own update cycle, independent of the app scene.
+struct WorkspaceCommands<Content: Commands>: Commands {
+  @ObservedObject var availability: WorkspaceCommandAvailability
+  @CommandsBuilder var content: (Bool) -> Content
+  var body: some Commands { content(availability.enabled) }
+}
+
 /// Scene commands follow the key workspace. Native editing commands stay
 /// available to the field editor in the active presentation.
 @MainActor final class WorkspaceCommandAvailability: NSObject, ObservableObject {
@@ -14,7 +21,13 @@ import SwiftUI
   }
 
   @objc private func update() {
-    let window = NSApp?.keyWindow
+    #if TASKS
+    // Tasks' menu belongs to its one desktop. A popover can temporarily
+    // become key or leave the application without a key window.
+    let window = NSApp?.windows.first { $0 is TaskWindow && $0.isVisible }
+    #else
+    let window = NSApp?.keyWindow ?? NSApp?.mainWindow
+    #endif
     let allowed = window?.interaction.blocked != true && window?.parent?.interaction.blocked != true
     if enabled != allowed { enabled = allowed }
   }
@@ -31,10 +44,6 @@ struct NativeModalHost<Content: View>: NSViewRepresentable {
       guard frame.contains(point) else { return nil }
       guard window?.interaction.permits(.activate, self) == true else { return self }
       return super.hitTest(point) ?? self
-    }
-    override func resetCursorRects() {
-      super.resetCursorRects()
-      addCursorRect(bounds, cursor: .arrow)
     }
   }
 

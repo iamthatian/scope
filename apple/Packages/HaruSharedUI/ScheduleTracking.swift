@@ -53,7 +53,7 @@ extension ScheduleTracking: NSViewRepresentable {
     override var isFlipped: Bool { true }
     override func resetCursorRects() {
       super.resetCursorRects()
-      guard let mode = model?.mode, mode != .body else { return }
+      guard window?.interaction.permits(.cursor, self) == true, let mode = model?.mode, mode != .body else { return }
       addCursorRect(bounds, cursor: mode == .vertical ? .resizeUpDown : .resizeLeftRight)
     }
     private func position(_ event: NSEvent) -> CGPoint {
@@ -66,6 +66,15 @@ extension ScheduleTracking: NSViewRepresentable {
     }
     override func mouseDown(with event: NSEvent) {
       indicate(nil)
+      guard let policy = window?.interaction, policy.permits(.activate, self) else { return }
+      policy.capture(self) { [weak self] in
+        guard let self, let start = self.start else { return }
+        self.start = nil
+        if self.dragging, let model = self.model, model.enabled {
+          model.drag(.init(startLocation: start, location: start, cancelled: true), true)
+        }
+        self.dragging = false
+      }
       start = position(event)
       dragging = false
     }
@@ -80,6 +89,7 @@ extension ScheduleTracking: NSViewRepresentable {
     override func mouseUp(with event: NSEvent) {
       guard let start, let model else { return }
       self.start = nil
+      window?.interaction.releasePress(self)
       if dragging {
         if model.enabled { model.drag(.init(startLocation: start, location: position(event)), true) }
       } else if event.clickCount == 2, let open = model.open { open() }

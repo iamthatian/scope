@@ -78,6 +78,9 @@ class HaruPointerWindow: NSWindow {
 
 @MainActor final class WindowPointerRouter: NSObject {
   private static var routers: [ObjectIdentifier: WindowPointerRouter] = [:]
+  #if HARU_BENCH
+  static var registrationCounts: [Int] { [routers.count, monitor == nil ? 0 : 1] }
+  #endif
   private static var monitor: Any?
   private weak var window: NSWindow?
   private weak var host: NSView?

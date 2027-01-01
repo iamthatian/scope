@@ -37,7 +37,10 @@ final class BoardButton: NSButton {
     action = #selector(activate)
   }
   required init?(coder: NSCoder) { fatalError("Programmatic Board action") }
-  @objc private func activate() { click() }
+  @objc private func activate() {
+    guard window?.interaction.permits(.activate, self) != false else { return }
+    click()
+  }
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
     if let tracking { removeTrackingArea(tracking) }
@@ -47,6 +50,7 @@ final class BoardButton: NSButton {
     addTrackingArea(region)
   }
   override func mouseEntered(with event: NSEvent) {
+    guard window?.interaction.permits(.hover, self) == true else { return }
     inside = true
     needsDisplay = true
     if let haruTip { _ = haruRequestTooltip(id: tipID, content: haruTip, in: bounds) }
@@ -57,11 +61,24 @@ final class BoardButton: NSButton {
     haruExitTooltip(id: tipID)
   }
   override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if let window {
+      NotificationCenter.default.removeObserver(self, name: InteractionContext.ownershipChanged, object: window)
+    }
+    if let newWindow {
+      NotificationCenter.default.addObserver(self, selector: #selector(ownershipChanged),
+        name: InteractionContext.ownershipChanged, object: newWindow)
+    }
     if window != nil, newWindow == nil {
       inside = false
       haruInvalidateTooltip(id: tipID)
     }
     super.viewWillMove(toWindow: newWindow)
+  }
+  @objc private func ownershipChanged() {
+    guard inside, window?.interaction.permits(.hover, self) != true else { return }
+    inside = false
+    needsDisplay = true
+    haruInvalidateTooltip(id: tipID)
   }
   override func draw(_ dirtyRect: NSRect) {
     if showsHoverBackground && (inside || window?.firstResponder === self) {

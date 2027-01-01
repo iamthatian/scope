@@ -19,7 +19,7 @@ import SwiftUI
   }
 #endif
 
-@MainActor final class Delegate: NSObject, NSApplicationDelegate {
+@MainActor final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let syncStatus = DesktopSyncStatus()
   @MainActor let workspace = AppModel()
   private lazy var cloud = CloudSync(domain: Product.kind) { [weak self] problem in
@@ -182,9 +182,19 @@ import SwiftUI
     private var mainWindow: TaskWindowController?
     private func showTasks() {
       if mainWindow == nil {
-        mainWindow = TaskWindowController(content: taskDesktop(workspace), width: Product.width)
+        let controller = TaskWindowController(content: taskDesktop(workspace), width: Product.width)
+        mainWindow = controller
+        controller.window?.delegate = self
       }
       mainWindow?.showWindow(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+      guard let window = notification.object as? TaskWindow, window === mainWindow?.window else { return }
+      // Detach native rows and SwiftUI anchors even if a focus session keeps
+      // the process alive. Reopening builds a fresh desktop for the same model.
+      window.contentView = nil
+      mainWindow = nil
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -271,6 +281,13 @@ struct Application: App {
   @AppStorage("GlobalCapture") private var globalCapture = false
   @ObservedObject private var privacy = Privacy.shared
   @NSApplicationDelegateAdaptor(Delegate.self) var delegate
+  private var canRunWorkspaceCommand: Bool {
+    #if TASKS
+      delegate.workspace.taskWindow?.window?.interaction.blocked == false
+    #else
+      commands.enabled
+    #endif
+  }
   private var commandWorkspace: AppModel {
     #if TASKS
       delegate.workspace.activePane
@@ -303,13 +320,14 @@ struct Application: App {
     #endif
   }
   var body: some Scene {
-    primaryScene
-      .commands {
-        if !privacy.locked && commands.enabled { WritingCommands() }
+    primaryScene.commands {
+      WorkspaceCommands(availability: commands) { commandsEnabled in
+        if !privacy.locked && commandsEnabled { WritingCommands() }
         CommandGroup(replacing: .newItem) {
-          if !privacy.locked && commands.enabled {
+          if !privacy.locked && commandsEnabled {
             Button("New " + Product.kind.singular.capitalized) {
               #if TASKS
+                guard canRunWorkspaceCommand else { return }
                 delegate.workspace.activePane.create()
               #else
                 delegate.workspace.create()
@@ -361,12 +379,12 @@ struct Application: App {
         }
         #if TASKS
           CommandGroup(after: .sidebar) {
-            if !privacy.locked && commands.enabled { TaskWorkspaceCommands(w: delegate.workspace) }
+            if !privacy.locked && commandsEnabled { TaskWorkspaceCommands(w: delegate.workspace) }
           }
         #endif
         #if NOTES
           CommandGroup(after: .sidebar) {
-            if commands.enabled { NoteViewCommands(w: delegate.workspace) }
+            if commandsEnabled { NoteViewCommands(w: delegate.workspace) }
           }
         #endif
         CommandGroup(replacing: .undoRedo) {
@@ -376,9 +394,9 @@ struct Application: App {
               "z", modifiers: [.command, .shift])
           }
         }
-        ClipboardCommands(workspace: delegate.workspace, locked: privacy.locked)
+        ClipboardCommands(workspace: delegate.workspace, locked: privacy.locked || !commandsEnabled)
         CommandGroup(after: .textEditing) {
-          if !privacy.locked && commands.enabled {
+          if !privacy.locked && commandsEnabled {
             Button("Back") { commandWorkspace.travel(back: true, in: commandWorkspace.visible) }
               .keyboardShortcut("[")
             Button("Forward") {
@@ -420,10 +438,14 @@ struct Application: App {
               }.keyboardShortcut(.return, modifiers: .command)
             #endif
             Divider()
-            Button("Commands…") { delegate.workspace.openPalette(.command) }
+            Button("Commands…") {
+              guard canRunWorkspaceCommand else { return }
+              commandWorkspace.openPalette(.command)
+            }
               .keyboardShortcut("k")
             Button("Search " + Product.kind.rawValue + "…") {
-              delegate.workspace.openPalette(.search)
+              guard canRunWorkspaceCommand else { return }
+              commandWorkspace.openPalette(.search)
             }
             .keyboardShortcut("f", modifiers: [.command, .shift])
             Button("Find…") {
@@ -451,6 +473,7 @@ struct Application: App {
           }
         }
       }
+    }
     #if TASKS
       FocusMenuScene(w: delegate.workspace, appearance: appearance)
     #endif
@@ -478,6 +501,7 @@ struct Application: App {
     let typing = window?.firstResponder is NSTextView
     let library = delegate.workspace
     let action = redo ? library.redoName : library.actionName
+    if !canRunWorkspaceCommand && !typing { return }
     if !typing && window?.sheetParent == nil && action != nil && !library.hasDrafts {
       library.reverseChange(redo: redo)
     } else if let manager, redo ? manager.canRedo : manager.canUndo {

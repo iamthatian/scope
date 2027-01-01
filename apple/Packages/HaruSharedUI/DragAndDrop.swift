@@ -749,12 +749,14 @@ struct SpatialStringDropDelegate: DropDelegate {
     private var activeSessions: [ObjectIdentifier: ActiveNativeSession] = [:]
     private var sessionActive = false
 
-    private override init() {
-      super.init()
-      installMonitor()
-    }
+    #if HARU_BENCH
+    var registrationCounts: [Int] { [entries.count, monitor == nil ? 0 : 1] }
+    #endif
+
+    private override init() { super.init() }
 
     func register(_ entry: Entry, for view: NSView) {
+      installMonitor()
       entries[ObjectIdentifier(view)] = entry
     }
 
@@ -765,6 +767,10 @@ struct SpatialStringDropDelegate: DropDelegate {
     func unregister(for view: NSView) {
       invalidatePress(for: view)
       entries.removeValue(forKey: ObjectIdentifier(view))
+      if entries.isEmpty, let monitor {
+        NSEvent.removeMonitor(monitor)
+        self.monitor = nil
+      }
     }
 
     private func cancelPress() {

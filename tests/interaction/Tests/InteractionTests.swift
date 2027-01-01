@@ -15,13 +15,14 @@ final class InteractionTests: XCTestCase {
         expand: { expanded.append(id); return true },
         revert: { XCTAssertEqual(expanded.popLast(), id) })
     }
+    let delay = Duration.seconds(DragDropTuning.collapsedParentExpandDelay)
     enter("cancel")
-    await clock.advance(by: .milliseconds(499))
+    await clock.advance(by: delay - .milliseconds(1))
     XCTAssertTrue(expanded.isEmpty)
     controller.cancelHover()
     for id in ["parent", "child"] {
       enter(id)
-      await clock.advance(by: .milliseconds(500))
+      await clock.advance(by: delay)
     }
     XCTAssertEqual(expanded, ["parent", "child"])
     controller.finish(committed: false)
@@ -65,7 +66,7 @@ final class InteractionTests: XCTestCase {
     var expired = [UUID]()
     timer.onExpire = { expired.append($0) }
     timer.start(id: id, lifetime: .information)
-    await clock.advance(by: .milliseconds(2900))
+    await clock.advance(by: .milliseconds(2400))
     timer.setPaused(true)
     await clock.advance(by: .seconds(30))
     timer.setPaused(false)

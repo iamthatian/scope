@@ -12,7 +12,7 @@ extension TaskFocusAnchor { var interactionID: AnyHashable? { focusTaskID } }
 
 /// AppKit owns the toolbar and all three task surfaces in each pane.
 final class TaskWindowContent: NSView {
-  private let workspace: TaskList
+  let workspace: TaskList
   private let chrome: NSView
   // Keep the semantic color stable across updates. Recreating the dynamic
   // NSColor makes an unchanged style compare unequal and repaints every card.

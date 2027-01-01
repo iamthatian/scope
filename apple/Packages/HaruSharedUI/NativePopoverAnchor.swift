@@ -9,6 +9,14 @@ struct NativePopoverAnchor {
 
 #if os(macOS)
 extension NativePopoverAnchor: NSViewRepresentable {
+  final class Host: NSHostingController<AnyView> {
+    weak var presentation: NSPopover?
+    override func cancelOperation(_ sender: Any?) {
+      guard let presentation, presentation.isShown else { super.cancelOperation(sender); return }
+      presentation.performClose(sender)
+    }
+  }
+
   final class Anchor: NSView, NSPopoverDelegate {
     var popup: NSPopover?
     var dismissed: (() -> Void)?
@@ -44,7 +52,8 @@ extension NativePopoverAnchor: NSViewRepresentable {
       return
     }
     let popup = NSPopover()
-    let host = NSHostingController(rootView: root)
+    let host = Host(rootView: root)
+    host.presentation = popup
     host.sizingOptions = [.preferredContentSize]
     popup.contentViewController = host
     popup.contentSize = host.view.fittingSize
