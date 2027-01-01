@@ -813,13 +813,15 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
       precondition(abs(height(1) - wide) < 2)
       let drag = DragSessionCoordinator.shared
       let sectionID = w.sections.first { $0.rows.contains { $0.id == second } }?.id ?? "all"
+      let scope = DropPresentationID(windowID: window.windowNumber, paneID: ObjectIdentifier(w), surface: "list")
       drag.beginTaskDrag(ids: [first], itemHeight: TaskRowMetrics.rowHeight, sourceKind: .listRow)
       drag.updateProposal(.taskDestination(TaskDropDestination(
         containerID: sectionID, parentID: w.item(second)?.parentID,
-        beforeID: nil, afterID: second, depth: 0)))
+        beforeID: nil, afterID: second, depth: 0)), from: scope)
       pump(0.5)
       report("gap")
-      precondition(abs(height(2) - wide - TaskRowMetrics.rowHeight) < 2)
+      precondition(abs(height(2) - TaskRowMetrics.rowHeight) < 2)
+      precondition(table.view(atColumn: 0, row: 2, makeIfNecessary: true)?.identifier?.rawValue == "drag-insertion-slot")
       drag.cancelDrag()
       pump(0.5)
       report("cancel")
@@ -861,13 +863,15 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
       // Let the source row collapse so the target anchor reflects the live
       // layout the pointer will actually resolve against.
       pump(0.2)
+      guard let targetRow = (0..<table.numberOfRows).first(where: { row in
+        (table.view(atColumn: 0, row: row, makeIfNecessary: false) as? AppKitTaskCell)?.task == second
+      }) else { fatalError("Missing second task after source suppression") }
       let info = RowDrop(view: target, payload: rows[0].referenceText,
-        point: CGPoint(x: 130, y: table.rect(ofRow: 2).minY + 29))
+        point: CGPoint(x: 130, y: table.rect(ofRow: targetRow).minY + 19))
       defer { info.draggingPasteboard.releaseGlobally() }
-      drag.dragStartWindowX = info.draggingLocation.x - 40
       precondition(target.draggingEntered(info).contains(.move))
       precondition(target.draggingUpdated(info).contains(.move))
-      pump(0.4)
+      pump(DragDropTuning.nestingDwell + 0.1)
       precondition(target.prepareForDragOperation(info) && target.performDragOperation(info))
       target.concludeDragOperation(info)
       pump(0.8)

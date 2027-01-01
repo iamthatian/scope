@@ -112,6 +112,35 @@ enum Scope: String, CaseIterable {
     selected = nil
     selectedHabitID = record.id
   }
+  // Only explicit folds are serialized. Each drag owns its projection until
+  // cancellation or the asynchronous move result, independent of native landing.
+  @Published private var dragExpansions: [UInt64: Set<UUID>] = [:] {
+    didSet { invalidateRows() }
+  }
+  var effectiveFolded: Set<UUID> {
+    dragExpansions.values.reduce(folded) { $0.subtracting($1) }
+  }
+
+  func revealForDrop(_ id: UUID, session: UInt64) {
+    guard folded.contains(id), dragExpansions[session]?.contains(id) != true else { return }
+    dragExpansions[session, default: []].insert(id)
+  }
+
+  func finishDropExpansion(session: UInt64, destination: String? = nil) {
+    guard let expanded = dragExpansions[session] else { return }
+    var keep = Set<UUID>()
+    var cursor = destination.flatMap(UUID.init(uuidString:))
+    while let id = cursor, keep.insert(id).inserted {
+      cursor = tasksByID[id]?.parentID.flatMap(UUID.init(uuidString:))
+    }
+    let retained = expanded.intersection(keep)
+    if !retained.isEmpty {
+      folded.subtract(retained)
+      savePersistedFolds()
+    }
+    dragExpansions.removeValue(forKey: session)
+  }
+
   @Published var folded = Set<UUID>() { didSet { invalidateRows() } }
   // Section disclosure changes only the rows shown in the list. Publishing
   // through TaskList would refresh every row, the toolbar and both sidebars.
@@ -2579,6 +2608,7 @@ enum Scope: String, CaseIterable {
     let statusGrouping = filter.grouping == "Status" && scope != .done && scope != .canceled && scope != .trash
     let drilldown = attentionDrilldown
     // Temporarily expand folded branches while searching so matching subtasks are visible.
+    let folded = effectiveFolded
     let checkDepth = !isFlatSubtaskView && !folded.isEmpty && query.isEmpty && !hasViewSearch
     var hiddenBelow: Int?
     let ordered = prepared ?? orderedItems(plan.order)

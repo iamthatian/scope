@@ -1009,42 +1009,63 @@ impl Store {
             let anchor_id = spec.get("anchorID").and_then(|v| v.as_str());
             let after = spec.get("after").and_then(|v| v.as_bool()).unwrap_or(false);
 
-            // Build the sibling list in the destination parent from caller hint or storage state.
+            let effective_parent = if has_parent {
+                target_parent.as_deref()
+            } else {
+                moving_ids
+                    .first()
+                    .and_then(|id| after_map.get(id))
+                    .and_then(|r| r["parentID"].as_str())
+            };
+            let project = moving_ids.first().and_then(|id| after_map.get(id))
+                .and_then(|row| row["collectionID"].as_str());
+            // Board columns order cards independently of the list hierarchy.
+            // Project positions belong to one collection. Manual list ranks
+            // can span projects, but only among siblings.
+            let in_scope = |row: &Value| {
+                row.get("kind").is_none() && row["trashed"] != true
+                    && (json_key == "boardRank" || row["parentID"].as_str() == effective_parent)
+                    && (json_key != "position" || row["collectionID"].as_str() == project)
+            };
             let mut siblings: Vec<String> = Vec::new();
             let mut seen_sib = HashSet::new();
-            if let Some(hint) = spec.get("siblingIDs").and_then(|v| v.as_array()) {
-                for item in hint {
-                    if let Some(sid) = item.as_str() {
-                        if !moving_set.contains(sid)
-                            && by_id.get(sid).is_some_and(|r| {
-                                r.get("kind").is_none() && r["trashed"] != true
-                            })
-                            && seen_sib.insert(sid.to_owned())
-                        {
-                            siblings.push(sid.to_owned());
-                        }
+            let hint = spec.get("siblingIDs").and_then(Value::as_array);
+            // An explicit append must include children hidden by folds or filters.
+            let append = anchor_id.is_none() && after && json_key != "boardRank";
+            if let Some(hint) = hint.filter(|_| !append) {
+                for sid in hint.iter().filter_map(Value::as_str) {
+                    if !moving_set.contains(sid)
+                        && by_id.get(sid).is_some_and(in_scope)
+                        && seen_sib.insert(sid.to_owned())
+                    {
+                        siblings.push(sid.to_owned());
                     }
                 }
             } else {
-                let effective_parent = if has_parent {
-                    target_parent.as_deref()
-                } else {
-                    moving_ids
-                        .first()
-                        .and_then(|id| after_map.get(id))
-                        .and_then(|r| r["parentID"].as_str())
-                };
                 let mut pool: Vec<(&String, u64)> = by_id
                     .iter()
                     .filter(|(id, r)| {
-                        !moving_set.contains(*id)
-                            && r.get("kind").is_none()
-                            && r["trashed"] != true
-                            && r["parentID"].as_str() == effective_parent
+                        !moving_set.contains(*id) && in_scope(r)
                     })
                     .map(|(id, r)| (id, r[json_key].as_u64().unwrap_or(u64::MAX)))
                     .collect();
-                pool.sort_by_key(|(id, rank)| (*rank, (*id).clone()));
+                // Match the planner's tie-breaks before assigning ranks to
+                // unranked children, preserving their existing relative order.
+                let date = |id: &String| {
+                    haru_model::organization::schedule(&by_id[id], now).unwrap_or(f64::INFINITY)
+                };
+                pool.sort_unstable_by(|(a, ar), (b, br)| {
+                    ar.cmp(br)
+                        .then_with(|| {
+                            if json_key == "position" {
+                                std::cmp::Ordering::Equal
+                            } else {
+                                (by_id[*b]["pinned"] == true).cmp(&(by_id[*a]["pinned"] == true))
+                                    .then_with(|| date(a).total_cmp(&date(b)))
+                            }
+                        })
+                        .then_with(|| a.cmp(b))
+                });
                 for (id, _) in pool {
                     if seen_sib.insert(id.clone()) {
                         siblings.push(id.clone());
@@ -1055,8 +1076,10 @@ impl Store {
             let insert_idx = if let Some(aid) = anchor_id {
                 if let Some(pos) = siblings.iter().position(|s| s == aid) {
                     if after { pos + 1 } else { pos }
-                } else {
+                } else if json_key == "boardRank" {
                     siblings.len()
+                } else {
+                    return Err(haru_model::Error::Conflict("Destination task changed."));
                 }
             } else if after {
                 siblings.len()
@@ -2221,6 +2244,28 @@ mod task_move_tests {
         assert_eq!(delegated["pinned"], false);
         assert_eq!(delegated["priority"], 1);
         assert_eq!(delegated["taskDate"]["start"], 200.0);
+    }
+
+    #[test]
+    fn append_includes_hidden_children_and_ignores_foreign_hints() {
+        let mut store = temp_store("hidden_append");
+        seed_task(&mut store, "parent", "Parent", None, 0);
+        seed_task(&mut store, "a", "Visible", Some("parent"), 0);
+        seed_task(&mut store, "b", "Hidden", Some("parent"), 9);
+        seed_task(&mut store, "foreign", "Unrelated", None, 1);
+        seed_task(&mut store, "moving", "Loose", None, 2);
+        let mut request = json!({
+            "command":"move", "now":200.0, "targets":[{"id":"moving","revision":1}],
+            "value":{"parent":"parent","orderField":"position","siblingIDs":["foreign","a"],
+                     "after":true, "anchorID":"foreign"}
+        });
+        assert!(store.change_selection(&request, true).is_err());
+        request["value"].as_object_mut().unwrap().remove("anchorID");
+        let token = store.change_selection(&request, true).unwrap();
+        assert!(store.get("moving").unwrap()["position"].as_u64().unwrap() > 9);
+        assert_eq!(store.get("foreign").unwrap()["revision"], 1);
+        store.reverse_stack(&token, 210.0, vec![]).unwrap();
+        assert!(store.get("moving").unwrap()["parentID"].is_null());
     }
 
     #[test]

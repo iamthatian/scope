@@ -34,6 +34,10 @@
       rowLeading + selectionLane + CGFloat(clampedDepth(depth)) * indentation
     }
 
+    static func hierarchyGuideX(parentDepth: Int) -> CGFloat {
+      outlineX(depth: parentDepth) + indentation / 2
+    }
+
     static func priorityCenterX(depth: Int) -> CGFloat {
       outlineX(depth: depth) + priorityLane / 2
     }
@@ -97,6 +101,69 @@
     }
   }
 
+  /// Rows are occurrences in a section's visible preorder, including composers and slots.
+  struct TaskHierarchyIndex {
+    struct Node: Equatable {
+      let section: Int
+      let depth: Int
+      let task: UUID?
+      var parentID: UUID? = nil
+    }
+
+    let nodes: [Node?]
+    let parents: [Int?]
+    let ends: [Int]
+
+    init(_ nodes: [Node?] = []) {
+      self.nodes = nodes
+      var parents = Array<Int?>(repeating: nil, count: nodes.count)
+      var ends = Array(nodes.indices)
+      var stack: [Int] = []
+      for (row, node) in nodes.enumerated() {
+        while let last = stack.last {
+          if let node, let ancestor = nodes[last], ancestor.section == node.section,
+            ancestor.depth + 1 == node.depth, ancestor.task == node.parentID { break }
+          ends[stack.removeLast()] = row - 1
+        }
+        guard let node else { continue }
+        parents[row] = stack.last
+        if node.task != nil { stack.append(row) }
+      }
+      for row in stack { ends[row] = nodes.count - 1 }
+      self.parents = parents
+      self.ends = ends
+    }
+
+    func owner(at row: Int, collapsed: Set<UUID>) -> Int? {
+      guard nodes.indices.contains(row), let node = nodes[row] else { return nil }
+      if ends[row] > row { return row }
+      if let id = node.task, collapsed.contains(id) { return nil }
+      return parents[row]
+    }
+  }
+
+  struct TaskHierarchyGeometry {
+    let wash: CGRect
+    let guide: CGRect
+
+    init(depth: Int, parent: CGRect, last: CGRect, placeholder: Bool,
+      width: CGFloat, rtl: Bool, scale: CGFloat, backingOriginX: CGFloat = 0) {
+      var rect = TaskLeadingLayout(showsPriority: false).visualRect(depth: depth,
+        width: width, y: parent.minY + 1, height: max(0, last.maxY - parent.minY - 2))
+      if rtl { rect.origin.x = width - rect.maxX }
+      wash = rect
+      let logical = TaskRowMetrics.hierarchyGuideX(parentDepth: depth)
+      let x = rtl ? width - logical : logical
+      let start = parent.maxY + 2
+      let limit = rect.maxY - 8
+      let end = placeholder ? limit : min(limit,
+        last.minY + (TaskRowMetrics.rowHeight + TaskRowMetrics.completionGlyph) / 2)
+      // A filled one-pixel rect has butt ends and no stroke-cap overhang.
+      guide = CGRect(x: (floor(x * scale + backingOriginX) - backingOriginX) / scale,
+        y: start, width: 1 / scale, height: max(0, end - start))
+    }
+  }
+
   // MARK: - Subtree Selection Normalization
 
   /// Removes any task whose ancestor is also present in `tasks`, preserving relative order.
@@ -132,6 +199,40 @@
     return false
   }
 
+  // A filtered root can still have a parent in storage.
+  func taskChildDepth(_ parent: UUID, all: [UUID: Todo]) -> Int? {
+    var seen = Set<UUID>()
+    var current: UUID? = parent
+    while let id = current {
+      guard seen.insert(id).inserted, let row = all[id], !row.trashed else { return nil }
+      current = row.parentID.flatMap(UUID.init(uuidString:))
+    }
+    return seen.count
+  }
+
+  /// Computes the maximum relative depth below `roots` across all descendants
+  /// (including collapsed ones), with cycle protection.
+  func taskSubtreeDepth(_ roots: [Todo], all: [UUID: Todo]) -> Int {
+    guard !roots.isEmpty else { return 0 }
+    var childrenByParent: [String: [UUID]] = [:]
+    for task in all.values {
+      if let pid = task.parentID, !pid.isEmpty {
+        childrenByParent[pid, default: []].append(task.id)
+      }
+    }
+    var deepest = 0
+    var visited = Set<UUID>()
+    var stack: [(UUID, Int)] = roots.map { ($0.id, 0) }
+    while let (id, relDepth) = stack.popLast() {
+      guard visited.insert(id).inserted else { continue }
+      if relDepth > deepest { deepest = relDepth }
+      if let kids = childrenByParent[id.uuidString] {
+        for kid in kids { stack.append((kid, relDepth + 1)) }
+      }
+    }
+    return deepest
+  }
+
   // MARK: - Task List Spatial Drop Resolver
 
   struct TaskListDropDecision: Equatable {
@@ -146,7 +247,15 @@
     var after: Bool { destination?.insertAfter ?? false }
   }
 
+  enum ListDropIntent: Equatable {
+    case ordinary
+    case appendChild(parentID: UUID)
+  }
+
   enum TaskListDropResolver {
+    // Preserve the list's existing move limit independently of the drawing clamp.
+    static let maximumMoveDepth = 6
+
     static func resolve(
       draggedIDs: Set<UUID>,
       targetRow: Todo,
@@ -157,14 +266,13 @@
       isManuallySorted: Bool,
       isGrouped: Bool,
       sectionID: String?,
-      previousIndent: Int?,
       previousProposal: DropProposal = .none,
-      horizontalDelta: CGFloat = 0,
+      intent: ListDropIntent = .ordinary,
       draggedSubtreeDepth: Int = 0
     ) -> TaskListDropDecision {
       let containerID = sectionID ?? ""
       // Reject dropping onto self or any descendant of a dragged task.
-      if !draggedIDs.isEmpty && isTaskDescendant(targetRow.id, ofAny: draggedIDs, all: allByID) {
+      if targetRow.trashed || !draggedIDs.isEmpty && isTaskDescendant(targetRow.id, ofAny: draggedIDs, all: allByID) {
         return TaskListDropDecision(
           proposal: .invalid,
           destination: nil,
@@ -210,20 +318,26 @@
       }
       let placeAfter = location.y >= threshold
 
-      // Nesting is requested by deliberate horizontal travel from the original
-      // grab point, never by the absolute x of a wide row.
-      let wasNesting = previousIndent == targetDepth + 1
-      let nestStart = DragDropTuning.nestingDistance
-      let nestRelease = max(0, DragDropTuning.nestingDistance - DragDropTuning.nestingHysteresis)
-      let wantsNest = placeAfter && horizontalDelta >= (wasNesting ? nestRelease : nestStart)
-
-      if wantsNest && targetDepth + 1 + max(0, draggedSubtreeDepth) <= TaskRowMetrics.maxVisualDepth {
+      let invalid = TaskListDropDecision(proposal: .invalid, destination: nil, isValid: false,
+        isNestingIntoTarget: false, resolvedIndentLevel: targetDepth)
+      let nesting = intent != .ordinary
+      let parent = nesting ? targetRow.id.uuidString : targetRow.parentID
+      var depth = targetDepth + (nesting ? 1 : 0)
+      if let parent {
+        guard let id = UUID(uuidString: parent), let actual = taskChildDepth(id, all: allByID)
+        else { return invalid }
+        depth = max(depth, actual)
+      }
+      if depth + max(0, draggedSubtreeDepth) > maximumMoveDepth,
+        nesting || draggedIDs.contains(where: { allByID[$0]?.parentID != parent }) { return invalid }
+      if case .appendChild(let id) = intent {
+        guard id == targetRow.id else { return invalid }
         let nestedIndent = targetDepth + 1
         let destination = TaskDropDestination(
           containerID: containerID,
           parentID: targetRow.id.uuidString,
           beforeID: nil,
-          afterID: targetRow.id,
+          afterID: nil,
           depth: nestedIndent
         )
         return TaskListDropDecision(
@@ -233,38 +347,6 @@
           isNestingIntoTarget: true,
           resolvedIndentLevel: nestedIndent
         )
-      }
-
-      // Outdent to the parent's parent after deliberate leftward travel on a nested row.
-      if targetDepth > 0 && placeAfter {
-        let currentParentRow = targetRow.parentID.flatMap { UUID(uuidString: $0) }.flatMap { allByID[$0] }
-        let promotedParentID = currentParentRow?.parentID
-        let anchorForPromotion = currentParentRow?.id ?? targetRow.id
-        let promotedIndent = max(0, targetDepth - 1)
-        let outdentStart = -DragDropTuning.nestingDistance
-        let outdentRelease = -max(0, DragDropTuning.nestingDistance - DragDropTuning.nestingHysteresis)
-        let wasOutdenting: Bool
-        if case .taskDestination(let previous) = previousProposal {
-          wasOutdenting = previous.parentID == promotedParentID && previous.afterID == anchorForPromotion
-        } else {
-          wasOutdenting = false
-        }
-        if horizontalDelta <= (wasOutdenting ? outdentRelease : outdentStart) {
-          let destination = TaskDropDestination(
-            containerID: containerID,
-            parentID: promotedParentID,
-            beforeID: nil,
-            afterID: anchorForPromotion,
-            depth: promotedIndent
-          )
-          return TaskListDropDecision(
-            proposal: .taskDestination(destination),
-            destination: destination,
-            isValid: true,
-            isNestingIntoTarget: false,
-            resolvedIndentLevel: promotedIndent
-          )
-        }
       }
 
       // Standard sibling reorder at the target row's hierarchy level.
@@ -635,7 +717,9 @@
 
       if includeOrdering && filter.sort == nil {
         let effectiveParent: String? = parentID ?? tasks.first?.parentID
-        let siblings = visible.filter { $0.parentID == effectiveParent }.map { $0.id.uuidString }
+        // Storage resolves unanchored appends against all siblings, even when folded.
+        let siblings = anchorID == nil && after ? [] :
+          visible.filter { $0.parentID == effectiveParent }.map { $0.id.uuidString }
         spec.orderField = manualOrderField
         spec.anchorID = anchorID?.uuidString
         spec.after = after
@@ -702,6 +786,9 @@
       guard let newParent = siblings[..<leadIdx].last(where: { !movingIDs.contains($0.id) }) else {
         return false
       }
+      guard let depth = taskChildDepth(newParent.id, all: tasksByID),
+        depth + taskSubtreeDepth(normalized, all: tasksByID) <= TaskListDropResolver.maximumMoveDepth
+      else { return false }
       var spec = TaskMoveSpec()
       spec.parent = .set(newParent.id.uuidString)
       if filter.sort == nil {
@@ -722,6 +809,9 @@
       else { return false }
       var spec = TaskMoveSpec()
       if let grandParent = parentRow.parentID {
+        guard let id = UUID(uuidString: grandParent), let depth = taskChildDepth(id, all: tasksByID),
+          depth + taskSubtreeDepth(normalized, all: tasksByID) <= TaskListDropResolver.maximumMoveDepth
+        else { return false }
         spec.parent = .set(grandParent)
       } else {
         spec.parent = .clear

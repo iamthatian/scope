@@ -372,8 +372,13 @@ private func testProductionListPresentationAndStress() {
   precondition(info.capturedView == nil && info.capturedFrames.count == 1,
     "List settlement must use screen coordinates via settleDraggingItems")
   coordinator.concludeDragOperation(info)
-  precondition(drag.phase == .idle && !coordinator.items.contains(.insertionSlot),
-    "concludeDragOperation must end drag and clear insertion slot")
+  precondition(drag.phase == .idle)
+  let timeout = Date().addingTimeInterval(3)
+  while coordinator.activeSlot != nil && Date() < timeout {
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+  }
+  precondition(!coordinator.items.contains(.insertionSlot),
+    "Storage handoff must clear the insertion slot")
 
   // Test leaving the list entirely, re-entering, leaving again, and cancelling:
   // the list must collapse cleanly on exit, re-open on re-entry, and restore
@@ -427,6 +432,40 @@ private func testProductionListPresentationAndStress() {
 
 @MainActor
 private func testTaskLeadingVisualGeometry() {
+  precondition(TaskRowMetrics.rowHeight == 34 && TaskRowMetrics.indentation == 20)
+  for scale: CGFloat in [1, 2, 3] {
+    for rtl in [true, false] {
+      let parent = CGRect(x: 0, y: 0, width: 500, height: 34)
+      func geometry(_ height: CGFloat, slot: Bool = false) -> TaskHierarchyGeometry {
+        TaskHierarchyGeometry(depth: 0, parent: parent,
+          last: CGRect(x: 0, y: 102, width: 500, height: height), placeholder: slot,
+          width: 500, rtl: rtl, scale: scale, backingOriginX: 0.25)
+      }
+      let normal = geometry(34)
+      precondition(normal.wash == CGRect(x: rtl ? 14 : 42, y: 1, width: 444, height: 134))
+      precondition(normal.guide.minY == 36 && normal.guide.maxY == 127)
+      precondition(normal.guide.width == 1 / scale)
+      precondition(abs(normal.guide.minX * scale + 0.25 - (rtl ? 444 : 56) * scale) < 0.001)
+      precondition(geometry(72).guide.maxY == 127 && geometry(72).wash.maxY == 173)
+      let tall = geometry(162, slot: true)
+      precondition(tall.wash.maxY - tall.guide.maxY == 8)
+    }
+  }
+  let repeated = UUID()
+  let child = UUID()
+  let tree = TaskHierarchyIndex([
+    .init(section: 0, depth: 6, task: repeated), .init(section: 0, depth: 7, task: child, parentID: repeated),
+    .init(section: 0, depth: 8, task: UUID(), parentID: child),
+    .init(section: 0, depth: 7, task: nil, parentID: repeated),
+    .init(section: 1, depth: 8, task: repeated), nil,
+  ])
+  precondition(tree.ends == [3, 2, 2, 3, 4, 5])
+  precondition(tree.owner(at: 3, collapsed: []) == 0 && tree.owner(at: 4, collapsed: []) == nil)
+  let filtered = TaskHierarchyIndex([
+    .init(section: 0, depth: 0, task: repeated),
+    .init(section: 0, depth: 1, task: child, parentID: UUID()),
+  ])
+  precondition(filtered.ends == [0, 1] && filtered.parents[1] == nil)
   let layout = TaskLeadingLayout(showsPriority: true)
   let gutterRightEdge = TaskRowMetrics.selectionCenterX + TaskRowMetrics.selectionGlyph / 2
   let start0 = layout.visualStartX(depth: 0)
@@ -574,8 +613,25 @@ private func testSubtreeDragCarryAndEdgeCases() {
 
   // 1. Expanded 3-level subtree (rootA + childA1 + grandchildA1a + childA2 = 4 rows)
   let rootARow = coordinator.items.firstIndex(of: .task(0, rootA.id))!
+  let original = coordinator.projectedLayout()
+  let frames = coordinator.items.indices.map { table.rect(ofRow: $0) }
+  for hovered in [rootARow, rootARow + 1, rootARow + 2, -1] {
+    let router = table as! HoverTarget
+    if hovered < 0 { router.clearHover() }
+    else { router.movePointer(to: table.convert(CGPoint(x: 120, y: frames[hovered].midY), to: nil)) }
+    precondition(!((table.layer?.sublayers ?? []).contains { $0.cornerRadius == 6 && $0.opacity > 0 }))
+    let current = coordinator.projectedLayout()
+    precondition(current.starts == original.starts && current.heights == original.heights)
+    precondition(frames == coordinator.items.indices.map { table.rect(ofRow: $0) })
+  }
   let rootACell = table.view(atColumn: 0, row: rootARow, makeIfNecessary: true) as! AppKitTaskCell
   rootACell.layoutSubtreeIfNeeded()
+  let capsule = rootACell.layoutSnapshot().parts.first { $0.kind == "subtaskDisclosure" }!
+  precondition(capsule.frame.height == 20 && capsule.frame.width >= 28)
+  rootACell.movePointer(to: rootACell.convert(
+    CGPoint(x: capsule.frame.midX, y: capsule.frame.midY), to: nil))
+  precondition(rootACell.layoutSnapshot().parts.contains(capsule))
+  rootACell.clearHover()
   guard let bundleA = coordinator.makeSubtreeDragBundle(from: rootACell, roots: [rootA]) else {
     fatalError("Expected SubtreeDragBundle for expanded parent")
   }
@@ -659,6 +715,57 @@ private func testSubtreeDragCarryAndEdgeCases() {
   precondition(abs(foldedBundle.contentRect.height - TaskRowMetrics.rowHeight) < 1, "Collapsed parent preview must be 1 row")
   precondition(foldedBundle.maxRelativeDepth == 2, "Collapsed parent must still report full subtree depth")
 
+  // A stationary pointer over the upper body stays eligible even when the
+  // ordinary slot opens under it and displaces the collapsed parent.
+  func hoverCollapsed() {
+    drag.beginTaskDrag(ids: [sibling.id], sourceKind: .listRow, sourceScope: scope)
+    drag.localPayload = sibling.referenceText
+    drag.beginDragging()
+    let row = coordinator.items.firstIndex(of: .task(0, rootA.id))!
+    let start = coordinator.projectedLayout().starts[row]
+    info.mockLocation = table.convert(NSPoint(x: 120, y: start + 14), to: nil)
+    precondition(coordinator.draggingUpdated(info) == .move)
+    precondition(coordinator.activeSlot?.destination.beforeID == rootA.id)
+    precondition(coordinator.draggingUpdated(info) == .move)
+  }
+  hoverCollapsed()
+  drag.cancelDrag()
+  drag.beginTaskDrag(ids: [childA2.id], sourceKind: .listRow, sourceScope: scope)
+  drag.localPayload = childA2.referenceText
+  let footer = coordinator.items.firstIndex(of: .footer)!
+  info.mockLocation = table.convert(NSPoint(x: 100, y: coordinator.projectedLayout().starts[footer] + 4), to: nil)
+  precondition(coordinator.draggingUpdated(info) == .move)
+  RunLoop.main.run(until: Date().addingTimeInterval(DragDropTuning.nestingDwell + 0.1))
+  precondition(coordinator.activeSlot?.indent == 0 && coordinator.activeSlot?.destination.anchorID == nil)
+  precondition(w.effectiveFolded.contains(rootA.id))
+  drag.cancelDrag()
+  hoverCollapsed()
+  RunLoop.main.run(until: Date().addingTimeInterval(DragDropTuning.nestingDwell + 0.1))
+  precondition(coordinator.activeSlot?.nested == true)
+  precondition(coordinator.activeSlot?.destination.parentID == rootA.id.uuidString)
+  precondition(w.folded.contains(rootA.id) && !w.effectiveFolded.contains(rootA.id))
+  precondition(w.sections.flatMap { $0.rows }.contains { $0.id == childA1.id })
+  drag.cancelDrag()
+  precondition(w.effectiveFolded.contains(rootA.id))
+
+  // Force a revision conflict after native acceptance. The async callback
+  // must reconcile temporary folds and leave the failed move unapplied.
+  var stale = w.item(sibling.id)!
+  stale.revision += 1
+  let failedSession = drag.session
+  w.revealForDrop(rootA.id, session: failedSession)
+  var failed: Bool?
+  var move = TaskMoveSpec()
+  move.parent = .set(rootA.id.uuidString)
+  precondition(w.commitTaskDrop([stale], spec: move) { success in
+    failed = !success
+    w.finishDropExpansion(session: failedSession, destination: success ? rootA.id.uuidString : nil)
+  })
+  let deadline = Date().addingTimeInterval(3)
+  while failed == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+  precondition(failed == true && w.error != nil && w.effectiveFolded.contains(rootA.id))
+  precondition(w.item(sibling.id)?.parentID == nil)
+
   // 4. Max nesting depth guard in TaskListDropResolver:
   // targetDepth=4 + 1 + subtreeDepth=2 = 7 > maxVisualDepth(6) -> must NOT nest!
   let deepBlocked = TaskListDropResolver.resolve(
@@ -671,8 +778,7 @@ private func testSubtreeDragCarryAndEdgeCases() {
     isManuallySorted: true,
     isGrouped: false,
     sectionID: "all",
-    previousIndent: nil,
-    horizontalDelta: 40,
+    intent: .appendChild(parentID: sibling.id),
     draggedSubtreeDepth: 2
   )
   precondition(!deepBlocked.isNestingIntoTarget,
@@ -688,8 +794,7 @@ private func testSubtreeDragCarryAndEdgeCases() {
     isManuallySorted: true,
     isGrouped: false,
     sectionID: "all",
-    previousIndent: nil,
-    horizontalDelta: 40,
+    intent: .appendChild(parentID: sibling.id),
     draggedSubtreeDepth: 2
   )
   precondition(deepAllowed.isNestingIntoTarget && deepAllowed.resolvedIndentLevel == 4,
@@ -737,11 +842,27 @@ private func testSubtreeDragCarryAndEdgeCases() {
     allByID: w.tasksByID,
     isManuallySorted: true,
     isGrouped: true,
-    sectionID: sec1.id,
-    previousIndent: nil
+    sectionID: sec1.id
   )
   precondition(!cycleDecision.isValid && cycleDecision.proposal == .invalid,
     "Cycle prevention must still reject dropping parent onto child in another section")
+
+  w.setFold(bigParent.id, collapsed: true)
+  w.setFold(rootA.id, collapsed: true)
+  coordinator.update(foldedSurface, style: style)
+  hoverCollapsed()
+  w.revealForDrop(bigParent.id, session: drag.session)
+  RunLoop.main.run(until: Date().addingTimeInterval(DragDropTuning.nestingDwell + 0.1))
+  precondition(coordinator.activeSlot?.nested == true)
+  precondition(coordinator.prepareForDragOperation(info) && coordinator.performDragOperation(info))
+  coordinator.concludeDragOperation(info)
+  let handoff = Date().addingTimeInterval(3)
+  while w.item(sibling.id)?.parentID == nil && Date() < handoff {
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+  }
+  precondition(w.item(sibling.id)?.parentID == rootA.id.uuidString)
+  precondition(w.visible.last { $0.parentID == rootA.id.uuidString }?.id == sibling.id)
+  precondition(!w.folded.contains(rootA.id) && w.effectiveFolded.contains(bigParent.id))
 }
 
 @MainActor
@@ -889,14 +1010,150 @@ private func testHoverSelectionCheckboxAndDragExclusion() {
   }
 }
 
+// Opt in with HARU_DRAG_FRAMES=1 on a Mac with an active display.
+// Use an empty HARU_TEST_DIR, just like the regular lifecycle suite.
+@MainActor private final class ListFrameProbe: NSObject {
+  let model = TaskList()
+  let window = NSWindow(contentRect: NSRect(x: 60, y: 60, width: 1080, height: 740),
+    styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+  let drag = DragSessionCoordinator.shared
+  let info = MockDraggingInfo()
+  var table: NSTableView!
+  var coordinator: TaskTableSurface.Coordinator!
+  var phase = "rest"
+  var samples: [String: Int] = [:]
+  var worst: [String: CGFloat] = [:]
+  var rows: [Todo] = []
+
+  func pump(_ seconds: Double) {
+    RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+  }
+
+  func locate(_ view: NSView) -> NSTableView? {
+    if let list = view as? NSTableView, list.dataSource is TaskTableSurface.Coordinator { return list }
+    for child in view.subviews { if let hit = locate(child) { return hit } }
+    return nil
+  }
+
+  func index(_ i: Int) -> Int {
+    coordinator.items.firstIndex(of: .task(0, rows[i].id))!
+  }
+
+  @objc func frame(_ link: CADisplayLink) {
+    func top(_ i: Int) -> CGFloat? {
+      guard let row = table.rowView(atRow: index(i), makeIfNecessary: false) else { return nil }
+      return row.layer?.presentation()?.frame.minY ?? row.frame.minY
+    }
+    // Read presentation layers, never the already-updated model frames.
+    let layers = table.layer?.sublayers ?? []
+    let x = TaskRowMetrics.hierarchyGuideX(parentDepth: 0)
+    guard let parent = top(0), let next = top(4),
+      let guide = layers.first(where: { $0.frame.width <= 1 && abs($0.frame.minX - x) <= 1 }),
+      let line = guide.presentation()?.frame else { return }
+    var error = max(abs(line.minY - parent - 36), abs(line.maxY - next + 9))
+    if let wash = layers.first(where: { $0.cornerRadius == 6 })?.presentation(), wash.opacity > 0.002 {
+      error = max(error, abs(wash.frame.minY - parent - 1), abs(wash.frame.maxY - next + 1))
+    }
+    samples[phase, default: 0] += 1
+    worst[phase] = max(worst[phase] ?? 0, error)
+  }
+
+  func pickup() {
+    let scope = DropPresentationID(windowID: window.windowNumber, paneID: ObjectIdentifier(model), surface: "list")
+    drag.beginTaskDrag(ids: [rows[6].id], itemHeight: 34, sourceKind: .listRow, sourceScope: scope)
+    drag.localPayload = rows[6].referenceText
+    drag.beginDragging()
+  }
+
+  func point(_ i: Int, _ y: CGFloat) {
+    info.mockLocation = table.convert(CGPoint(x: 145, y: coordinator.projectedLayout().starts[index(i)] + y), to: nil)
+    precondition(table.draggingUpdated(info) == .move)
+  }
+
+  func run() throws {
+    for i in 0..<8 {
+      var row = Todo(title: "Frame sample \(i)", revision: 1)
+      row.listRank = i * 100
+      if (1...3).contains(i) { row.parentID = rows[0].id.uuidString }
+      rows.append(row)
+    }
+    try TaskAccess.create(rows)
+    model.reload()
+    model.browse(.all)
+    model.layout = .list
+    model.setGrouping(nil)
+    window.contentView = taskDesktop(model)
+    window.isReleasedWhenClosed = false
+    window.makeKeyAndOrderFront(nil)
+    pump(0.5)
+    table = locate(window.contentView!)
+    coordinator = table.dataSource as? TaskTableSurface.Coordinator
+    info.mockWindow = window
+    let link = window.displayLink(target: self, selector: #selector(frame(_:)))
+    link.add(to: .main, forMode: .common)
+    pump(0.15)
+    phase = "pickup"
+    pickup()
+    pump(0.24)
+    phase = "inside"
+    point(2, 3)
+    pump(0.30)
+    phase = "outside"
+    point(5, 31)
+    pump(0.30)
+    for i in 0..<16 {
+      phase = "rapid"
+      point([1, 3, 5, 2][i % 4], 3)
+      pump(0.044)
+    }
+    phase = "cancel"
+    drag.cancelDrag()
+    pump(0.36)
+    phase = "pending"
+    pickup()
+    point(0, 14)
+    pump(0.29)
+    phase = "leave"
+    coordinator.draggingExited()
+    drag.cancelDrag()
+    pump(0.32)
+    phase = "hold"
+    pickup()
+    point(0, 14)
+    pump(0.78)
+    precondition(coordinator.activeSlot?.nested == true)
+    phase = "settle"
+    precondition(table.prepareForDragOperation(info) && table.performDragOperation(info))
+    pump(0.20)
+    phase = "handoff"
+    table.concludeDragOperation(info)
+    pump(0.38)
+    link.invalidate()
+    for name in samples.keys.sorted() {
+      print(name, samples[name]!, "frames, maximum alignment error (pt)", worst[name]!)
+    }
+    for name in ["inside", "outside", "rapid", "cancel", "hold", "settle", "handoff"] {
+      precondition(samples[name, default: 0] > 0, "No presentation frames for \(name)")
+      precondition(worst[name, default: 0] <= 1 / window.backingScaleFactor,
+        "Hierarchy detached from its rows during \(name)")
+    }
+    precondition(model.item(rows[6].id)?.parentID == rows[0].id.uuidString)
+    window.orderOut(nil)
+  }
+}
+
 @main
 struct DragLifecycleTests {
   @MainActor
   static func main() {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    if ProcessInfo.processInfo.environment["HARU_DRAG_FRAMES"] == "1" {
+      app.finishLaunching()
+      try! ListFrameProbe().run()
+      return
+    }
     testSettleDraggingItemsUsesScreenCoordinatesAndPadding()
-    testPreviewPipelineAcrossSurfaces()
     testProductionListPresentationAndStress()
     testSubtreeDragCarryAndEdgeCases()
     testHoverSelectionCheckboxAndDragExclusion()
@@ -905,6 +1162,8 @@ struct DragLifecycleTests {
     testPresentationScopedSourceVisibility()
     testMatrixPresentationReconciliationAndAnimations()
     testSuiteWideDragLifecycleAndReferenceCopy()
+    // The synthetic native drag starts a tracking loop on the next run-loop turn.
+    testPreviewPipelineAcrossSurfaces()
     print("All production drag lifecycle regression tests passed!")
   }
 }

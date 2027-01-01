@@ -1498,8 +1498,8 @@ import SwiftUI
       "Completed workflow tasks still open the status picker on click"
     )
     precondition(TaskDisclosureMetrics.width(for: "2/5") >= 28
-      && TaskDisclosureMetrics.width(for: "2/5") == TaskDisclosureMetrics.width(for: "2/5"),
-      "Disclosure width stays fixed for count and chevron artwork")
+      && TaskDisclosureMetrics.width(for: "127/185") > TaskDisclosureMetrics.width(for: "2/5"),
+      "Disclosure width accommodates large fractions")
 
     precondition(Set<TaskPropertyKey>.defaultList.contains(.date))
     precondition(TaskPropertyKey.migrated(["planned"]).contains(.date),
@@ -1675,32 +1675,32 @@ import SwiftUI
     let dropSelf = TaskListDropResolver.resolve(
       draggedIDs: [root.id], targetRow: grand, targetDepth: 2, rowHeight: 34,
       location: CGPoint(x: TaskRowMetrics.outlineX(depth: 2), y: 24),
-      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: nil
+      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil
     )
     precondition(!dropSelf.isValid, "Rejects dropping ancestor into descendant")
-    // Absolute x in a wide row must not nest without deliberate horizontal travel.
+    // Absolute x in a wide row must not nest without explicit dwell intent.
     let narrow = TaskListDropResolver.resolve(
       draggedIDs: [childB.id], targetRow: root, targetDepth: 0, rowHeight: 34,
       location: CGPoint(x: TaskRowMetrics.outlineX(depth: 0) + 200, y: 24),
-      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: nil,
-      horizontalDelta: 0
+      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil,
+      intent: .ordinary
     )
     precondition(!narrow.isNestingIntoTarget, "Vertical movement alone preserves the target's hierarchy level")
     let dropNest = TaskListDropResolver.resolve(
       draggedIDs: [childB.id], targetRow: root, targetDepth: 0, rowHeight: 34,
       location: CGPoint(x: 0, y: 24),
-      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: nil,
-      horizontalDelta: DragDropTuning.nestingDistance + 1
+      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil,
+      intent: .appendChild(parentID: root.id)
     )
     precondition(dropNest.isValid && dropNest.isNestingIntoTarget && dropNest.targetParentID == root.id.uuidString,
-      "Deliberate rightward travel nests under the target")
+      "Explicit dwell intent nests under the target")
     let keepNest = TaskListDropResolver.resolve(
       draggedIDs: [childB.id], targetRow: root, targetDepth: 0, rowHeight: 34,
       location: CGPoint(x: 0, y: 24),
-      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil, previousIndent: 1,
-      horizontalDelta: DragDropTuning.nestingDistance - 1
+      allByID: byID, isManuallySorted: true, isGrouped: false, sectionID: nil,
+      intent: .appendChild(parentID: grand.id)
     )
-    precondition(keepNest.isNestingIntoTarget, "Hysteresis holds nesting near boundary")
+    precondition(!keepNest.isValid, "Stale dwell cannot nest under another target")
 
     // 5. Flat vs nested view presentation rules (Section 10)
     w.browse(.today)

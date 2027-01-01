@@ -14,9 +14,8 @@ enum DragDropTuning {
   static let settlementDuration = 0.20
   static let previewCornerRadius: CGFloat = 7
   static let indentStep: CGFloat = 20
-  /// Deliberate horizontal travel from the original grab point before a task nests.
-  static let nestingDistance: CGFloat = 24
-  static let nestingHysteresis: CGFloat = 8
+  static let nestingDwell: TimeInterval = 0.4
+  static let nestingTolerance: CGFloat = 6
   static let collapsedParentExpandDelay: Double = 0.55
   static let sidebarSpringLoadDelay: Double = 0.60
   static let autoscrollBand: CGFloat = 40
@@ -63,7 +62,6 @@ struct DragPreviewGeometry: Equatable, Sendable {
   let imagePadding: CGFloat
   let backingScale: CGFloat
   let pointerOffset: CGPoint
-  let startWindowX: CGFloat
 }
 
 /// Shared presentation contract implemented by drag-capable surfaces (list,
@@ -76,6 +74,19 @@ protocol DragPresentationSurface: AnyObject {
   func presentDestination(_ destination: TaskDropDestination?)
   func destinationScreenRect(for destination: TaskDropDestination) -> CGRect?
   func completeSettlement(committed: Bool)
+}
+
+struct ListNestingCandidate: Equatable {
+  let session: UInt64
+  let scope: DropPresentationID
+  let sectionID: String
+  let targetID: UUID
+  let pointer: CGPoint
+  let scrollOrigin: CGPoint
+
+  func contains(_ point: CGPoint) -> Bool {
+    hypot(point.x - pointer.x, point.y - pointer.y) <= DragDropTuning.nestingTolerance
+  }
 }
 
 /// One authoritative drop position shared by hover presentation and commit.
@@ -202,7 +213,7 @@ final class DragSessionCoordinator: ObservableObject {
   /// while `activeTaskIDSet` stays strictly the normalized root tasks.
   private(set) var carriedDescendantIDs: Set<UUID> = []
   /// Maximum relative depth below the dragged root(s) across all descendants
-  /// (including collapsed ones), used to prevent nesting past `maxVisualDepth`.
+  /// (including collapsed ones), used to validate list reparenting.
   private(set) var draggedSubtreeDepth: Int = 0
   @Published private(set) var activeListID: String?
   @Published private(set) var activeEventPayload: String?
@@ -231,15 +242,9 @@ final class DragSessionCoordinator: ObservableObject {
   private(set) var draggedItemHeight: CGFloat?
   private(set) var draggedItemWidth: CGFloat?
   private(set) var dragSourceKind: TaskDragSourceKind = .other
-  private(set) var dragHorizontalDelta: CGFloat = 0
-  var dragStartWindowX: CGFloat?
   private(set) var dragGrabOffset: CGPoint?
   private(set) var dragSourceSize: CGSize?
   private(set) var previewGeometry: DragPreviewGeometry?
-
-  /// Last horizontal indent resolved for a given row target, used for nesting hysteresis.
-  var lastIndentTargetID: String?
-  var lastResolvedIndent: Int?
 
   let springLoader = SpringLoadedController()
 
@@ -290,13 +295,9 @@ final class DragSessionCoordinator: ObservableObject {
     sourceIdentity = sourceScope.map {
       DragSourceIdentity(presentationID: $0, taskIDs: Set(ids), sessionID: session)
     }
-    lastIndentTargetID = nil
-    lastResolvedIndent = nil
     draggedItemHeight = itemHeight
     draggedItemWidth = itemWidth
     dragSourceKind = sourceKind
-    dragHorizontalDelta = 0
-    dragStartWindowX = nil
     dragGrabOffset = nil
     dragSourceSize = nil
     previewGeometry = nil
@@ -309,7 +310,6 @@ final class DragSessionCoordinator: ObservableObject {
   /// or hid the source view.
   func applyPreviewGeometry(_ geometry: DragPreviewGeometry) {
     previewGeometry = geometry
-    dragStartWindowX = geometry.startWindowX
     dragGrabOffset = geometry.pointerOffset
     dragSourceSize = geometry.sourceSize
     if draggedItemWidth == nil, geometry.sourceSize.width > 0 {
@@ -318,7 +318,6 @@ final class DragSessionCoordinator: ObservableObject {
     if draggedItemHeight == nil, geometry.sourceSize.height > 0 {
       draggedItemHeight = geometry.sourceSize.height
     }
-    dragHorizontalDelta = 0
   }
 
   #if os(macOS)
@@ -346,8 +345,7 @@ final class DragSessionCoordinator: ObservableObject {
         snapshotSize: snapshotSize,
         imagePadding: imagePadding,
         backingScale: scale,
-        pointerOffset: pointerOffset,
-        startWindowX: point.x
+        pointerOffset: pointerOffset
       )
     }
 
@@ -361,13 +359,6 @@ final class DragSessionCoordinator: ObservableObject {
       applyPreviewGeometry(geometry)
     }
 
-    /// Updates horizontal displacement for nesting. AppKit window coordinates
-    /// always increase to the right, independent of the row's layout direction.
-    func updatePointer(windowX: CGFloat) {
-      if let start = dragStartWindowX {
-        dragHorizontalDelta = windowX - start
-      }
-    }
   #endif
 
   func beginDragging() {
@@ -539,14 +530,10 @@ final class DragSessionCoordinator: ObservableObject {
     proposalScope = nil
     sourceScope = nil
     sourceIdentity = nil
-    lastIndentTargetID = nil
-    lastResolvedIndent = nil
     phase = .idle
     draggedItemHeight = nil
     draggedItemWidth = nil
     dragSourceKind = .other
-    dragHorizontalDelta = 0
-    dragStartWindowX = nil
     dragGrabOffset = nil
     dragSourceSize = nil
     previewGeometry = nil
@@ -596,7 +583,7 @@ struct DropInsertionGapView: View {
 }
 
 /// DropDelegate wrapper that continuously reports pointer coordinates (`dropUpdated`)
-/// so views can compute spatial proposals (before/after, horizontal nesting, time slots)
+/// so views can compute spatial proposals (before/after, task destinations, time slots)
 /// rather than relying on SwiftUI's boolean `isTargeted`.
 struct SpatialStringDropDelegate: DropDelegate {
   let onEntered: (CGPoint) -> Void

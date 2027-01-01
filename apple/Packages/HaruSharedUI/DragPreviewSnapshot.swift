@@ -83,6 +83,7 @@ import SwiftUI
       /// drag preview with optional overflow footer text.
       static func composeStack(
         rows: [(cgImage: CGImage, size: CGSize)],
+        guides: [CGRect] = [],
         overflowText: String? = nil,
         overflowHeight: CGFloat = 26,
         overflowLeadingInset: CGFloat = 28,
@@ -158,6 +159,11 @@ import SwiftUI
             )
             cg.draw(row.cgImage, in: rowRect)
             cursorTop -= row.size.height
+          }
+          cg.setFillColor(NSColor.labelColor.withAlphaComponent(0.135).cgColor)
+          for guide in guides {
+            cg.fill(CGRect(x: target.minX + guide.minX, y: target.maxY - guide.maxY,
+              width: guide.width, height: guide.height))
           }
           if let overflowText {
             let footerRect = CGRect(x: target.minX, y: target.minY, width: width, height: overflowHeight)

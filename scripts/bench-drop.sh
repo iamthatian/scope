@@ -10,5 +10,6 @@ sed '/MARK: - Faithful Drag Previews/,$d' "$ui/TaskDragSupport.swift" > "$work/R
 echo '#endif' >> "$work/Resolver.swift"
 flags=(-O -D TASKS)
 if (( $# )) && ! grep -q previousProposal "$work/Resolver.swift"; then flags+=(-D BASELINE); fi
+if ! grep -q TaskHierarchyIndex "$work/Resolver.swift"; then flags+=(-D LEGACY_LIST); fi
 swiftc "${flags[@]}" "$ui/HaruHover.swift" "$work"/{Session,Resolver}.swift tests/ux/DropBench.swift -o "$work/drop"
 "$work/drop"
