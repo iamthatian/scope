@@ -7,6 +7,9 @@
     "\n%lld canceled tasks remain canceled without workflow status." : {
 
     },
+    " · +%lld more" : {
+
+    },
     "–" : {
 
     },
@@ -2381,6 +2384,9 @@
     "Automatically empty Trash" : {
 
     },
+    "Availability" : {
+
+    },
     "Available" : {
 
     },
@@ -2425,16 +2431,6 @@
     },
     "Blocked by %@" : {
 
-    },
-    "Blocked by %@ +%lld more" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Blocked by %1$@ +%2$lld more"
-          }
-        }
-      }
     },
     "Blocked by…" : {
 
@@ -3187,6 +3183,12 @@
     "Clear selection" : {
 
     },
+    "Clear Someday" : {
+
+    },
+    "Clear waiting" : {
+
+    },
     "Click a card to select, double-click to edit, or drag its top bar to move." : {
 
     },
@@ -3296,6 +3298,9 @@
 
     },
     "Complete the parent task when you finish its last subtask." : {
+
+    },
+    "Complete this task first" : {
 
     },
     "Completed" : {
@@ -3416,6 +3421,9 @@
           }
         }
       }
+    },
+    "Completed date" : {
+
     },
     "Completed tasks" : {
 
@@ -3773,6 +3781,9 @@
     "Date range" : {
 
     },
+    "Dates" : {
+
+    },
     "Day" : {
 
     },
@@ -3789,6 +3800,12 @@
 
     },
     "Default color" : {
+
+    },
+    "Deferred" : {
+
+    },
+    "Deferred until %@ is complete" : {
 
     },
     "Delete" : {
@@ -4017,6 +4034,9 @@
     "Duplicate of…" : {
 
     },
+    "Duration" : {
+
+    },
     "Each Haru library stays linked to the Apple Account it first synced with. If sync pauses after an account change, switch back to the original account and choose Sync now." : {
 
     },
@@ -4198,6 +4218,9 @@
 
     },
     "Exclude" : {
+
+    },
+    "Execution" : {
 
     },
     "Execution order" : {
@@ -4840,6 +4863,9 @@
     "Identifier" : {
 
     },
+    "Identity and hierarchy" : {
+
+    },
     "If stage is" : {
 
     },
@@ -5444,6 +5470,9 @@
 
     },
     "Modified %@" : {
+
+    },
+    "Modified date" : {
 
     },
     "Month" : {
@@ -6528,6 +6557,9 @@
 
     },
     "Order" : {
+
+    },
+    "Organization" : {
 
     },
     "Organize and link" : {
@@ -8688,6 +8720,9 @@
     "Snooze 10 min" : {
 
     },
+    "Someday" : {
+
+    },
     "Sort by" : {
 
     },
@@ -9615,6 +9650,9 @@
     "Tracked blocks (%lld)" : {
 
     },
+    "Tracked time" : {
+
+    },
     "Tracking supports fixed daily or weekly tasks without subtasks, embedded content or a repeat count." : {
 
     },
@@ -9776,6 +9814,9 @@
     "Unavailable note" : {
 
     },
+    "Unavailable task" : {
+
+    },
     "Undo" : {
 
     },
@@ -9792,6 +9833,9 @@
 
     },
     "Ungroup" : {
+
+    },
+    "Unknown label" : {
 
     },
     "Unlink" : {
