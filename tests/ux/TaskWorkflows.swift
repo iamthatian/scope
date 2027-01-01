@@ -1699,14 +1699,15 @@ import SwiftUI
           let snap = cell.layoutSnapshot()
           assertNonOverlapping(snap, context: "active w=\(width) d=\(level)")
           if width <= 480 {
-            precondition(!snap.overflowPropertyIDs.isEmpty,
-              "Omitted properties must be exposed in overflow at w=\(width) d=\(level)")
+            precondition(snap.overflowPropertyIDs.contains(.created),
+              "Suppressed creation timestamps must remain accessible at w=\(width) d=\(level)")
           }
           precondition(cell.baseHeight == 34 && !snap.parts.contains { $0.kind == "more" })
           let disclosure = snap.parts.first { $0.kind == "subtaskDisclosure" }!
           precondition(disclosure.frame.minX == snap.titleFrame!.maxX + 6)
           let created = snap.parts.first { $0.kind == "property.\(TaskLinePriority.created.rawValue)" }
           precondition(width < 520 ? created == nil : created?.frame.maxX == width - 24)
+          precondition(created?.editable != true)
           let beforeTitle = snap.titleFrame
           let beforeTrailing = snap.trailingMinX
           cell.movePointer(to: CGPoint(x: width / 2, y: 17))
@@ -1729,6 +1730,9 @@ import SwiftUI
         precondition(labels.count <= 4 && labels.isEmpty == (count == 0))
         if let first = labels.first, let last = labels.last {
           precondition(last.frame.maxX - first.frame.minX <= 240)
+          let named = labels.filter { $0.text == geomTag.name }.count
+          precondition(named <= 3 && labels.allSatisfy(\.editable))
+          if count > named { precondition(last.text == "+\(count - named)" && labels.count == named + 1) }
         }
       }
 

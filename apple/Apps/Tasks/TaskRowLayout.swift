@@ -8,6 +8,7 @@ enum TaskRowLayout {
     let minimum: CGFloat
     let importance: Int
     var continuous = false
+    var intermediate: CGFloat?
   }
 
   static func allocate(_ candidates: [Candidate], span: CGFloat, title: CGFloat,
@@ -24,7 +25,13 @@ enum TaskRowLayout {
     }
     for i in order where widths[i] > 0 {
       let extra = candidates[i].preferred - widths[i]
-      guard extra <= remaining || candidates[i].continuous else { continue }
+      if extra > remaining && !candidates[i].continuous {
+        if let step = candidates[i].intermediate, step > widths[i], step - widths[i] <= remaining {
+          remaining -= step - widths[i]
+          widths[i] = step
+        }
+        continue
+      }
       let increase = min(remaining, extra)
       widths[i] += increase
       remaining -= increase

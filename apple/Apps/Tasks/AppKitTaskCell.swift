@@ -13,6 +13,8 @@ struct TaskRowLayoutPart: Equatable {
   let kind: String
   let frame: CGRect
   let enabled: Bool
+  let text: String?
+  let editable: Bool
 }
 
 struct TaskRowLayoutSnapshot: Equatable {
@@ -86,7 +88,8 @@ struct TaskRowLayoutSnapshot: Equatable {
 
   func layoutSnapshot() -> TaskRowLayoutSnapshot {
     let mapped = parts.map { part in
-      TaskRowLayoutPart(kind: part.target.layoutKind, frame: part.frame, enabled: part.enabled)
+      TaskRowLayoutPart(kind: part.target.layoutKind, frame: part.frame, enabled: part.enabled,
+        text: part.label?.string, editable: part.interaction == .propertyEditor)
     }
     return TaskRowLayoutSnapshot(
       mode: rowMode,
@@ -461,6 +464,10 @@ struct TaskRowLayoutSnapshot: Equatable {
     let right = max(0, width - 24)
     var trailingRight = right
     let lane = w.isHistory ? CGFloat(66) : properties.contains(.created) ? style.createdLane(width: width) : 0
+    if lane == 0, !row.trashed, properties.contains(.created), let date = row.created {
+      overflowProperties.append(BoardChip(id: .created, title: TaskPropertyKey.created.title, icon: "",
+        value: date.formatted(date: .long, time: .standard)))
+    }
     if lane > 0 && !row.trashed {
       if let date = w.isHistory ? row.completed ?? row.canceled : row.created {
         let sameYear = Calendar.current.isDate(date, equalTo: .now, toGranularity: .year)
@@ -576,10 +583,33 @@ struct TaskRowLayoutSnapshot: Equatable {
     let scheduled = w.scope == .today || w.scope == .upcoming
     var candidates = [TaskRowLayout.Candidate]()
     var entries = [(BoardChip?, Part)]()
+    var compact = [Int: Part]()
     func add(_ part: Part, _ chip: BoardChip?, importance: Int, minimum: CGFloat, flexible: Bool = false) {
+      var intermediate: CGFloat?
+      if let chip, [.date, .estimate, .effort].contains(chip.id) {
+        var reduced = part
+        switch chip.id {
+        case .date:
+          if let date = row.taskDate, date.timed {
+            var times = date.start.formatted(date: .omitted, time: .shortened)
+            if let end = date.end { times += "–" + end.formatted(date: .omitted, time: .shortened) }
+            reduced.label = text(times, 11, color: chip.tint)
+          } else {
+            reduced.icon = nil
+          }
+        case .estimate, .effort:
+          reduced.icon = nil
+        default: break
+        }
+        let size = measuredWidth(icon: reduced.icon, label: reduced.label, iconGap: reduced.iconGap)
+        if size < part.frame.width {
+          intermediate = size
+          compact[entries.count] = reduced
+        }
+      }
       entries.append((chip, part))
       candidates.append(.init(preferred: part.frame.width, minimum: min(minimum, part.frame.width),
-        importance: importance, continuous: flexible))
+        importance: importance, continuous: flexible, intermediate: intermediate))
     }
     for (chip, part) in annotations {
       let critical = chip?.id == .blocked
@@ -623,7 +653,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       switch chip.id {
       case .project: add(part, chip, importance: 75, minimum: 52, flexible: true)
       case .milestone: add(part, chip, importance: 55, minimum: 42, flexible: true)
-      default: add(part, chip, importance: scheduled && chip.id == .estimate ? 70 : 40, minimum: part.frame.width)
+      default: add(part, chip, importance: scheduled && chip.id == .estimate ? 70 : 40, minimum: ceilPixel(part.label?.size().width ?? part.frame.width))
       }
     }
     if flatView && properties.contains(.parent), !row.trashed,
@@ -665,7 +695,11 @@ struct TaskRowLayoutSnapshot: Equatable {
         cursor -= 4
       } else {
         var part = original
-        if size < part.frame.width && !candidates[i].continuous { part.label = nil }
+        if size < part.frame.width {
+          if let chip { overflowProperties.append(chip) }
+          if let reduced = compact[i], size == candidates[i].intermediate { part = reduced }
+          else if !candidates[i].continuous { part.label = nil }
+        }
         part.frame = rect(cursor - size, size, part.frame.height)
         parts.append(part)
         cursor = part.frame.minX - 8
@@ -1797,6 +1831,8 @@ struct TaskRowLayoutSnapshot: Equatable {
         extras.append(BoardAction(String(localized: "Collapse all subtasks"), "chevron.up.2") {
           w.collapseSubtree(of: row.id)
         })
+      }
+      if hasKids {
         extras.append(BoardAction(String(localized: "Select subtree"), "checklist") {
           w.selectSubtree(of: [row])
         })
@@ -1857,7 +1893,11 @@ struct TaskRowLayoutSnapshot: Equatable {
       element.setAccessibilityRole(role)
       element.setAccessibilityLabel(part.name)
       if part.target == .title && !overflowProperties.isEmpty {
-        element.setAccessibilityHelp(overflowProperties.map { $0.value ?? $0.title }.joined(separator: ", "))
+        let summary = overflowProperties.map { chip in
+          if chip.id == .labels { return chip.title + " (\(slot?.tagIDs?.count ?? 0))" }
+          return [chip.title, chip.value].compactMap { $0 }.joined(separator: " ")
+        }
+        element.setAccessibilityHelp(summary.joined(separator: ", "))
       }
       if let state = part.disclosure, state.interactive, part.target == .subtaskDisclosure {
         element.setAccessibilityValue(state.expanded ? "Expanded" : "Collapsed")

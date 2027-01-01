@@ -999,13 +999,15 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
       precondition(w.paletteMode == nil && results() == nil)
       print("palette results passed")
     }
+    func titlePoint(_ table: NSTableView, row: Int) -> CGPoint {
+      let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as! AppKitTaskCell
+      let title = cell.layoutSnapshot().titleFrame!
+      return cell.convert(CGPoint(x: title.midX, y: title.midY), to: nil)
+    }
     if phases.contains("cellActions") {
       let table = scrolls(window.contentView!).compactMap { $0.documentView as? NSTableView }.first!
       let rows = w.sections.first!.rows
       let pointer = table as! any HoverTarget
-      func point(_ row: Int, _ x: CGFloat) -> CGPoint {
-        table.convert(CGPoint(x: x, y: table.rect(ofRow: row).midY), to: nil)
-      }
       func verifyNative(_ row: Int, editing: Bool) {
         let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false)!
         precondition(cell.identifier?.rawValue == "appkit-task")
@@ -1013,11 +1015,12 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
         precondition(cell.subviews.count == (editing ? 1 : 0))
         if !editing {
           let actions = cell.accessibilityChildren()?.compactMap { $0 as? NSAccessibilityElement } ?? []
-          precondition(actions.count >= 3 && actions.first?.accessibilityRole() == .button)
+          precondition(actions.count >= 3 && actions.first?.accessibilityRole() == .checkBox
+            && actions.contains { $0.accessibilityRole() == .button })
         }
       }
       measure("hover", window: window, count: 16, settle: 0.03) { i in
-        pointer.movePointer(to: point(i + 1, 95))
+        pointer.movePointer(to: titlePoint(table, row: i + 1))
       } verify: { i in
         precondition(w.editingRowID == nil)
         verifyNative(i + 1, editing: false)
@@ -1025,7 +1028,7 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
       pointer.clearHover()
       pump(0.2)
       measure("rename", window: window, count: 6, settle: 0.18) { i in
-        click(window, point(i + 2, 95))
+        click(window, titlePoint(table, row: i + 2))
       } verify: { i in
         precondition(w.editingRowID == rows[i + 1].id)
         verifyNative(i + 2, editing: true)
@@ -1054,7 +1057,7 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
       }
       capture("idle")
       let pointer = table as! any HoverTarget
-      pointer.movePointer(to: table.convert(CGPoint(x: 95, y: table.rect(ofRow: 3).midY), to: nil))
+      pointer.movePointer(to: titlePoint(table, row: 3))
       capture("hover")
       pointer.clearHover()
       clickCheckbox()
@@ -1066,7 +1069,7 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
       w.endSelection()
       pump(0.4)
       // Start on an untouched, unhighlighted row without a prior hover.
-      let point = table.convert(CGPoint(x: 95, y: table.rect(ofRow: 4).midY), to: nil)
+      let point = titlePoint(table, row: 4)
       if env["HARU_DENSE"] != "1" {
         click(window, point)
         pump(0.4)
