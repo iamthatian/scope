@@ -582,24 +582,23 @@ struct TaskRowLayoutSnapshot: Equatable {
         trailing.append((chip.id, chip, part))
       }
     }
-    // Critical annotation first: Blocked
-    if properties.contains(.blocked), !closed, w.plan.blocked.contains(row.id) {
-      let blockedTint = boardColor(HaruColors.statusBlocked)
-      let label = text(String(localized: "Blocked"), 11, color: blockedTint)
-      let image = TaskGlyphImages.blocked(size: 11.5, tint: blockedTint, dark: style.scheme)
-      let gap: CGFloat = 4
-      let width = measuredWidth(icon: image, label: label, iconGap: gap, maxWidth: 140)
-      let detail = w.blockedTooltipDetail(for: row)
-      let chip = BoardChip(id: .blocked, title: String(localized: "Blocked"), icon: "hand.raised", value: detail)
+    let availability = properties.contains(.blocked) ? w.availability(for: row) : nil
+    if let availability {
+      let tint = boardColor(availability == .blocked ? HaruColors.statusBlocked : HaruColors.statusWaiting)
+      let label = text(availability.title, 11, color: tint)
+      let image = availability == .blocked
+        ? TaskGlyphImages.blocked(size: 11.5, tint: tint, dark: style.scheme)
+        : icon(availability.symbol, 11, tint)
+      let width = measuredWidth(icon: image, label: label, iconGap: 4, maxWidth: 140)
+      let chip = BoardChip(id: .blocked, title: availability.title, icon: availability.symbol, value: availability.title)
       annotations.append((chip, Part(target: .property(.blocked), frame: rect(0, width, 20),
-        name: String(localized: "Blocked"), detail: detail, icon: image, iconGap: gap, label: label,
-        appearance: .annotation, interaction: .command,
-        hint: detail ?? String(localized: "Blocked"))))
+        name: availability.title, icon: image, iconGap: 4, label: label,
+        appearance: .annotation, interaction: .command, hint: availability.title)))
     }
     // Workflow status label annotation
     let statePresentation = w.statePresentation(for: row)
     if !row.trashed, let statusText = statePresentation.statusLabel(mode: w.statusLabelMode),
-      let stage = statePresentation.stage {
+      statusText != availability?.title, let stage = statePresentation.stage {
       let label = text(statusText, 11, color: .secondaryLabelColor)
       let width = measuredWidth(icon: nil, label: label, iconGap: 0, maxWidth: 140)
       let chip = BoardChip(id: .status, title: TaskPropertyKey.status.title, icon: stage.symbol, value: stage.name)
@@ -1505,7 +1504,9 @@ struct TaskRowLayoutSnapshot: Equatable {
     if let w = model, let row = slot {
       switch part.target {
       case .property(let key):
-        if let preview = w.propertyPreview(key, for: row) {
+        if key == .blocked {
+          tip.description = w.blockedTooltipDetail(for: row)
+        } else if let preview = w.propertyPreview(key, for: row) {
           tip = preview
         } else if key == .priority {
           tip.title = String(localized: "Change priority: \(part.detail ?? hint)")
@@ -1650,22 +1651,32 @@ struct TaskRowLayoutSnapshot: Equatable {
     case .property(.blocked):
       guard let part = parts.first(where: { $0.target == target }) else { open(modifiers); return }
       guard !w.selecting, !Privacy.shared.locked else { open(modifiers); return }
-      let blockers = (row.dependencies ?? []).compactMap { UUID(uuidString: $0) }.compactMap { w.item($0) }
-        .filter { $0.completed == nil && $0.canceled == nil && !$0.trashed }
-      if blockers.isEmpty {
-        open(modifiers)
-        return
+      guard let condition = w.availability(for: row) else { return }
+      let reason = w.plan.availabilityReasons?[row.id.uuidString]
+      var actions = [BoardAction]()
+      func link(_ id: String) {
+        guard let other = w.item(UUID(uuidString: id)) else { return }
+        actions.append(BoardAction(other.name, "arrow.right.circle") { w.jump(other) })
       }
-      var actions = blockers.map { blocker in
-        BoardAction(blocker.name, "arrow.right.circle") { [weak w] in
-          w?.jump(blocker)
-        }
+      switch condition {
+      case .blocked:
+        for id in reason?.blockers ?? [] { link(id) }
+        actions.append(BoardAction(String(localized: "Manage dependencies…"), "hand.raised") {
+          w.present(.require, [row])
+        })
+      case .deferred:
+        if let id = reason?.predecessor { link(id) }
+      case .waiting:
+        actions.append(BoardAction(String(localized: "Clear waiting"), "hourglass") {
+          w.binding(row, \.waiting).wrappedValue = nil
+        })
+      case .someday:
+        actions.append(BoardAction(String(localized: "Clear Someday"), "circle.dashed") {
+          w.binding(row, \.someday).wrappedValue = nil
+        })
       }
-      actions.append(BoardAction(String(localized: "Manage dependencies…"), "hand.raised") { [weak w] in
-        guard let w else { return }
-        w.present(.require, [row])
-      })
-      present(BoardPanel(actions: actions, width: 240, header: String(localized: "Blocked by")), target, frame(part))
+      let header = condition == .deferred ? String(localized: "Complete this task first") : condition.title
+      present(BoardPanel(actions: actions, width: 240, header: header), target, frame(part))
     case .property(let rank):
       guard let part = parts.first(where: { $0.target == target }) else { open(modifiers); return }
       guard part.enabled else { open(modifiers); return }

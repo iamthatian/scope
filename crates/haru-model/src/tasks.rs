@@ -111,6 +111,7 @@ fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Valu
     let first = sequential_heads(rows, &sequential)?;
     let dag = crate::graph::Dependencies::new(rows);
     let mut blocked = Vec::new();
+    let mut reasons = BTreeMap::new();
     let mut matrix: [Vec<&str>; 4] = Default::default();
     let mut alerts = BTreeMap::new();
     let mut reminders = BTreeMap::new();
@@ -121,12 +122,14 @@ fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Valu
         let trash = row["trashed"] == true;
         let date = schedule(row, end);
         let canceled = row["canceled"].is_number();
-        let deferred = row["collectionID"]
+        let predecessor = row["collectionID"]
             .as_str()
             .and_then(|p| first.get(&(p, row["parentID"].as_str())))
-            .is_some_and(|(_, current)| *current != id);
-        let waiting =
-            deferred || row["waiting"] == true || dag.effective(row).any(|d| !finished.contains(d));
+            .map(|(_, current)| *current)
+            .filter(|current| *current != id);
+        let blockers: Vec<_> = dag.effective(row).filter(|d| !finished.contains(d)).collect();
+        let manual = row["waiting"] == true;
+        let waiting = predecessor.is_some() || manual || !blockers.is_empty();
         if !board_only && !trash && !done && !canceled {
             matrix[crate::productivity::quadrant(row, end)].push(id);
             if row["subscribed"] != false {
@@ -154,7 +157,11 @@ fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Valu
             places.insert(id, &row["placeAlert"]);
         }
         if waiting && !trash && !done && !canceled {
+            // Keep the aggregate for saved filters and scheduling.
             blocked.push(id);
+            reasons.insert(id, json!({
+                "blockers": blockers, "manual": manual, "predecessor": predecessor
+            }));
         }
         let later = row["someday"] == true;
         if !board_only && !trash && !canceled {
@@ -401,6 +408,7 @@ fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Valu
         });
     }
     let mut result = json!({"dependencyConflicts":dag.conflicts,"requestedStages":requested,"stages":stages,"reverse":reverse,"children":context.children,"milestones":milestones,"effort":effort,"order":order,"upcoming":upcoming,"depth":depth,"progress":counts,"blocked":blocked,"matrix":matrix,"alerts":alerts,"reminders":reminders,"places":places});
+    result["availabilityReasons"] = json!(reasons);
     if !request["availability"].is_null() {
         let blocked: HashSet<_> = blocked.into_iter().collect();
         let candidates = order
@@ -413,6 +421,24 @@ fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Valu
         result["boardInsertions"] = Value::Array(insertions);
     }
     Ok(result)
+}
+
+#[test]
+fn availability_preserves_independent_reasons() {
+    let result = plan(&json!({"scope":"Waiting","dayEnd":20,"sequential":["p"],"rows":[
+        {"id":"a","collectionID":"p","position":0,"waiting":true},
+        {"id":"b","collectionID":"p","position":1},
+        {"id":"c","collectionID":"p","position":2,"waiting":true,"dependencies":["a","d"]},
+        {"id":"d","completed":1,"waiting":true},
+        {"id":"e","canceled":1,"waiting":true},
+        {"id":"f","trashed":true,"waiting":true}
+    ]})).unwrap();
+    assert_eq!(result["blocked"], json!(["a","b","c"]));
+    assert_eq!(result["availabilityReasons"], json!({
+        "a":{"blockers":[],"manual":true,"predecessor":null},
+        "b":{"blockers":[],"manual":false,"predecessor":"a"},
+        "c":{"blockers":["a"],"manual":true,"predecessor":"a"}
+    }));
 }
 
 #[test]

@@ -644,28 +644,59 @@
   }
 
   #if TASKS
-  extension TaskList {
-    /// Returns the titles of incomplete tasks currently blocking `row`.
-    func blockingTaskNames(for row: Todo) -> [String] {
-      guard let deps = row.dependencies, !deps.isEmpty else { return [] }
-      return deps.compactMap { idString in
-        guard let uuid = UUID(uuidString: idString),
-              let task = item(uuid),
-              task.completed == nil, task.canceled == nil, !task.trashed
-        else { return nil }
-        return task.name
+  enum TaskAvailability {
+    case blocked, waiting, deferred, someday
+
+    var title: String {
+      switch self {
+      case .blocked: String(localized: "Blocked")
+      case .waiting: String(localized: "Waiting")
+      case .deferred: String(localized: "Deferred")
+      case .someday: String(localized: "Someday")
       }
     }
 
-    /// Tooltip description identifying the blocking tasks rather than merely saying "Blocked".
-    func blockedTooltipDetail(for row: Todo) -> String? {
-      let names = blockingTaskNames(for: row)
-      guard !names.isEmpty else { return nil }
-      if names.count <= 3 {
-        return String(localized: "Blocked by \(names.joined(separator: ", "))")
+    var symbol: String {
+      switch self {
+      case .blocked: "hand.raised"
+      case .waiting: "hourglass"
+      case .deferred: "arrow.turn.down.right"
+      case .someday: "circle.dashed"
       }
-      let head = names.prefix(2).joined(separator: ", ")
-      return String(localized: "Blocked by \(head) +\(names.count - 2) more")
+    }
+  }
+
+  extension TaskList {
+    func availability(for row: Todo) -> TaskAvailability? {
+      guard !row.trashed, row.completed == nil, row.canceled == nil else { return nil }
+      let reason = plan.availabilityReasons?[row.id.uuidString]
+      if reason?.blockers.isEmpty == false { return .blocked }
+      if reason?.manual ?? (row.waiting == true) { return .waiting }
+      if reason?.predecessor != nil { return .deferred }
+      return row.someday == true ? .someday : nil
+    }
+
+    func blockingTaskNames(for row: Todo) -> [String] {
+      plan.availabilityReasons?[row.id.uuidString]?.blockers.map {
+        item(UUID(uuidString: $0))?.name ?? String(localized: "Unavailable task")
+      } ?? []
+    }
+
+    func blockedTooltipDetail(for row: Todo) -> String? {
+      guard availability(for: row) != nil else { return nil }
+      var details = [String]()
+      let names = blockingTaskNames(for: row)
+      if !names.isEmpty {
+        let head = names.prefix(3).joined(separator: ", ")
+        details.append(String(localized: "Blocked by \(head)") + (names.count > 3 ? " +\(names.count - 3)" : ""))
+      }
+      if row.waiting == true { details.append(TaskAvailability.waiting.title) }
+      if let id = plan.availabilityReasons?[row.id.uuidString]?.predecessor,
+        let task = item(UUID(uuidString: id)) {
+        details.append(String(localized: "Deferred until \(task.name) is complete"))
+      }
+      if row.someday == true { details.append(TaskAvailability.someday.title) }
+      return details.joined(separator: "\n")
     }
   }
   #endif

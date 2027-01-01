@@ -600,6 +600,12 @@
           )
         }
 
+        if let detail = w.blockedTooltipDetail(for: row), w.availability(for: row) != .waiting || row.someday == true || w.plan.availabilityReasons?[row.id.uuidString]?.predecessor != nil {
+          Text(verbatim: detail).font(.callout).foregroundStyle(.secondary)
+        }
+        if row.someday == true {
+          HaruButton("Clear Someday") { w.binding(row, \.someday).wrappedValue = nil }
+        }
         // Optional configured properties
         if hasOptionalProperties {
           VStack(alignment: .leading, spacing: 2) {
@@ -774,6 +780,12 @@
                   InspectorAction(title: String(localized: "Repeat"), symbol: "repeat") {
                     showAddProperty = false
                     w.repeatTask = row
+                  }
+                }
+                if row.someday != true {
+                  InspectorAction(title: String(localized: "Someday"), symbol: "circle.dashed") {
+                    w.binding(row, \.someday).wrappedValue = true
+                    showAddProperty = false
                   }
                 }
                 if row.waiting != true {

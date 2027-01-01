@@ -1743,7 +1743,7 @@ struct TaskCellState: Equatable {
   let history, editing, highlighted, folded, flatView: Bool
   let depth: Int
   var children: [Int]?
-  let blocked: Bool
+  let availability: Storage.TaskPlan.Availability?
   let stage, parent: String?
   let statusLabelMode: TaskStatusLabelMode
   let query: String
@@ -1760,7 +1760,7 @@ struct TaskCellState: Equatable {
     flatView = w.isFlatSubtaskView
     depth = w.plan.depth[key] ?? 0
     children = w.plan.children?[key]
-    blocked = w.plan.blocked.contains(row.id)
+    availability = w.plan.availabilityReasons?[key]
     stage = w.plan.stages?[key]
     parent = w.displayedParentID(of: row).flatMap { w.item(UUID(uuidString: $0))?.name }
     statusLabelMode = w.statusLabelMode

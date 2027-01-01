@@ -139,11 +139,13 @@ struct PhoneBoardCard: UIViewRepresentable {
       }
       let parent = properties.contains(.parent) ? row.parentID.flatMap { w.item(UUID(uuidString: $0))?.name } : nil
       parentName.attributedText = parent.map { labeled("arrow.turn.down.right", $0) }
-      let blocked = properties.contains(.blocked) && w.plan.blocked.contains(row.id) && !closed
+      let condition = properties.contains(.blocked) ? w.availability(for: row) : nil
       let progress = properties.contains(.subtasks) ? w.plan.children?[row.id.uuidString].map { "\($0[0])/\($0[1])" } : nil
       let line = NSMutableAttributedString()
-      let waiting = blocked ? String(localized: "Blocked") : nil
-      if let waiting {
+      let waiting = condition?.title
+      if let condition, condition != .blocked {
+        line.append(labeled(condition.symbol, condition.title))
+      } else if let waiting {
         let color = UIColor(HaruColors.statusBlocked)
         let attachment = NSTextAttachment()
         let barrier = TaskBlockedGlyph.uiImage(size: 11, color: color)
@@ -153,7 +155,7 @@ struct PhoneBoardCard: UIViewRepresentable {
         line.append(NSAttributedString(string: " " + waiting, attributes: [.font: caption, .foregroundColor: color]))
       }
       if let progress {
-        if blocked { line.append(NSAttributedString(string: "  ", attributes: [.font: caption])) }
+        if condition != nil { line.append(NSAttributedString(string: "  ", attributes: [.font: caption])) }
         line.append(labeled("checklist", progress))
       }
       status.attributedText = line

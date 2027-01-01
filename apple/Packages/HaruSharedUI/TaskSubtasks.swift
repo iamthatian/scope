@@ -575,7 +575,7 @@
     private var isCanceled: Bool { child.canceled != nil }
     private var isSelected: Bool { w.selecting && w.selection.contains(child.id) }
     private var stage: Stage { w.stage(child) }
-    private var isBlocked: Bool { w.plan.blocked.contains(child.id) }
+
 
     private var assignedTags: [CollectionRecord] {
       guard let ids = child.tagIDs, !ids.isEmpty else { return [] }
@@ -792,8 +792,8 @@
             .foregroundStyle(.tertiary)
         }
 
-        if visible.contains(.blocked), isBlocked {
-          Image(systemName: "hand.raised.fill")
+        if visible.contains(.blocked), let condition = w.availability(for: child) {
+          Image(systemName: condition.symbol)
             .font(.system(size: 10))
             .foregroundStyle(HaruColors.statusOverdue)
             .haruTooltip(w.blockedTooltipDetail(for: child) ?? String(localized: "Blocked"), placement: .top)

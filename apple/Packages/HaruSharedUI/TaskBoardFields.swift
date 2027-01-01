@@ -111,11 +111,14 @@ struct BoardChip {
     return line(task.name, "arrow.turn.down.right")
   }
   var badges: NSAttributedString? {
-    let blocked = properties.contains(.blocked) && row.completed == nil && row.canceled == nil && w.plan.blocked.contains(row.id)
+    let condition = properties.contains(.blocked) ? w.availability(for: row) : nil
+    let blocked = condition != nil
     let children = properties.contains(.subtasks) ? w.plan.children?[row.id.uuidString] : nil
     guard blocked || children != nil else { return nil }
     let result = NSMutableAttributedString()
-    if blocked {
+    if let condition, condition != .blocked {
+      result.append(line(condition.title, condition.symbol))
+    } else if blocked {
       let color = boardColor(HaruColors.statusBlocked)
       let attachment = NSTextAttachment()
       let barrier = TaskGlyphImages.blocked(size: 11, tint: color)

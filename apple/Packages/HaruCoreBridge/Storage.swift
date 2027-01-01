@@ -236,6 +236,12 @@ extension Storage {
     var matrix: [[UUID]] = []
     var alerts: [String: [Date]] = [:]
     var reminders: [String: Date] = [:]
+    struct Availability: Decodable, Equatable {
+      let blockers: [String]
+      let manual: Bool
+      let predecessor: String?
+    }
+    var availabilityReasons: [String: Availability]?
     var blocked: Set<UUID> = []
     var order: [UUID] = []
     var depth: [String: Int] = [:]

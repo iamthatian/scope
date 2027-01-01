@@ -65,13 +65,11 @@
       let properties = source.properties
       let w = source.w
       if source.inList {
-        if properties.contains(.blocked), row.completed == nil, row.canceled == nil,
-          w.plan.blocked.contains(row.id)
-        {
-          let title = String(localized: "Blocked")
+        if properties.contains(.blocked), let condition = w.availability(for: row) {
+          let title = condition.title
           items.append(
             Item(
-              key: .blocked, title: title, value: nil, text: title, icon: "lock.fill",
+              key: .blocked, title: title, value: nil, text: title, icon: condition.symbol,
               tint: HaruColors.statusWaiting, caption: true))
         }
         if properties.contains(.parent), let id = row.parentID,
