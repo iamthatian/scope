@@ -7,6 +7,7 @@ import SwiftUI
 #if HARU_BENCH
 @MainActor enum MediaLoadProbe {
   static var prepared: ((String) -> Void)?
+  static var event: ((String, String) -> Void)?
 }
 #endif
 
@@ -580,8 +581,16 @@ struct InlineAttachmentCard: View {
         }
       }
       .onHover { hovering = $0 }
-      .onDisappear { audio.pause() }
+      .onDisappear {
+        #if HARU_BENCH
+        MediaLoadProbe.event?(attachment.title, "card.disappear")
+        #endif
+        audio.pause()
+      }
       .onAppear {
+        #if HARU_BENCH
+        MediaLoadProbe.event?(attachment.title, "card.appear")
+        #endif
         selected = attachment.isSelected
         attachment.onSelectionChanged = { isSel in
           if Thread.isMainThread {
@@ -899,6 +908,9 @@ struct InlineAttachmentCard: View {
 
   private func loadMedia() async {
     unavailable = false
+    #if HARU_BENCH
+    MediaLoadProbe.event?(attachment.title, "loadMedia.\(attachment.kindRaw)")
+    #endif
     switch attachment.kindRaw {
     case "image":
       if image != nil { return }
@@ -936,10 +948,20 @@ struct InlineAttachmentCard: View {
       }
     case "audio":
       guard loadedBytes == nil else { return }
-      guard let bytes = await fetchBytes() else { unavailable = true; return }
+      guard let bytes = await fetchBytes() else {
+        unavailable = true
+        #if HARU_BENCH
+        MediaLoadProbe.event?(attachment.title, "audio.noBytes")
+        #endif
+        return
+      }
+      #if HARU_BENCH
+      MediaLoadProbe.event?(attachment.title, "audio.bytes.\(bytes.count)")
+      #endif
       loadedBytes = bytes
       unavailable = !audio.prepare(bytes)
       #if HARU_BENCH
+      MediaLoadProbe.event?(attachment.title, unavailable ? "audio.decodeFailed" : "audio.prepared")
       if !unavailable { MediaLoadProbe.prepared?(attachment.title) }
       #endif
     default:

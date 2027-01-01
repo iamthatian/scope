@@ -151,6 +151,23 @@ fn next(rule: &Value, now: f64, skip: bool) -> Result<Option<f64>> {
     let at = resolve(tz, day.and_time(anchor.time()))?;
     Ok(Some(at).filter(|t| rule["until"].as_f64().is_none_or(|end| *t < end)))
 }
+pub(crate) fn reset_document(row: &mut Value) -> Result<()> {
+    let before = field(row, "body")?;
+    let after = reset(before);
+    if after == before {
+        return Ok(());
+    }
+    if matches!(row["richVersion"].as_u64(), Some(2 | 3)) {
+        // Checked and unchecked markers occupy the same UTF-16 range.
+        let mut doc = crate::rich::Fragment::from_row(row)?;
+        doc.body = after;
+        doc.write_document(row)?;
+    } else {
+        row["body"] = after.into();
+    }
+    Ok(())
+}
+
 pub fn reset(body: &str) -> String {
     let mut fence = crate::markdown::fences(body);
     let mut result = String::new();
@@ -211,7 +228,7 @@ pub fn toggle(row: &mut Value, now: f64, skip: bool) -> Result<()> {
         row["recurrence"]["cursor"] = json!(at);
         row["recurrence"]["index"] = json!(rule["index"].as_u64().unwrap() + 1);
         if rule["reset"] == true {
-            row["body"] = json!(reset(field(row, "body")?));
+            reset_document(row)?;
         }
     } else if skip {
         row["canceled"] = json!(now)
@@ -375,7 +392,7 @@ pub fn advance_project(project: &mut Value, members: &mut [Value], now: f64) -> 
             )?;
             advance(task, date, old, target, tz)?;
             if rule["reset"] == true {
-                task["body"] = json!(reset(field(task, "body")?));
+                reset_document(task)?;
             }
             task["modified"] = json!(now);
             task["revision"] = json!(task["revision"]

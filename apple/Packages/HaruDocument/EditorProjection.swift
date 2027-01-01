@@ -12,15 +12,20 @@
   private(set) var recordID: UUID?
   var sharedLedger: EditorHistory.Ledger? { recordID == nil ? nil : session.document.history }
   private var blocks: SemanticBlocks?
+  private var committedProjection: (blocks: SemanticBlocks, document: SemanticDocumentV3)?
+  var onV3ConversionBlockCount: ((Int) -> Void)?
   private(set) var supportsEditing = true
+  private(set) var failureReason: String?
 
   func bind<Record: Entity>(to library: Library<Record>, record: UUID?) {
     guard let record else {
       supportsEditing = true
+      failureReason = nil
       if recordID != nil {
         session = EditorSession(executor: { haruCommand(input: $0) })
         recordID = nil
         blocks = nil
+        committedProjection = nil
       }
       return
     }
@@ -28,7 +33,11 @@
     guard let item = library.item(record) else { return }
     // A typed document may contain a node with no lossless native adapter.
     // It may be read and synced, but editing the flat fallback would destroy it.
-    supportsEditing = item.richVersion != .v3 || (item.richDocumentV3 != nil && item.richBlocks != nil)
+    failureReason = nil
+    supportsEditing = item.richVersion != .v3 || losslesslyProjects(item)
+    if !supportsEditing {
+      failureReason = "The V3 document does not round-trip through the native block adapter."
+    }
     do {
       try session.synchronizeRecord(id: record.uuidString, revision: Int64(item.revision), body: item.body,
         blocks: item.richBlocks, typed: item.richDocumentV3)
@@ -36,13 +45,26 @@
     } catch {
       // Keep the previously validated document intact if a remote payload is invalid.
       supportsEditing = false
+      failureReason = error.localizedDescription
       return
     }
+  }
+
+  /// A V3 payload with node data outside the native block adapter is readable,
+  /// but native editing would discard that data. Enable editing only when the
+  /// Rust conversion round-trips the committed typed document exactly.
+  private func losslesslyProjects<Record: Entity>(_ item: Record) -> Bool {
+    guard let typed = item.richDocumentV3, let blocks = item.richBlocks else { return false }
+    if let cached = committedProjection, cached.document == typed, cached.blocks == blocks { return true }
+    guard let projected = try? SemanticDocumentV3.converting(blocks), projected == typed else { return false }
+    committedProjection = (blocks, typed)
+    return true
   }
 
   func bind(to document: EditorSession.DocumentState, record: UUID) {
     guard document !== session.document else { return }
     recordID = record
+    committedProjection = nil
     session = EditorSession(document: document, executor: { haruCommand(input: $0) })
     blocks = document.sourceBlocks
     session.rebuildProjection()
@@ -355,9 +377,14 @@ extension EditorProjection {
     let embeds: [DocumentEmbed]
     let runs: [RichRun]
     let edit: EditorPositionMap?
+    /// The exact native snapshot encoded through the Rust V3 migration path.
+    /// A failed conversion remains nil so persistence can reject the edit.
+    let typed: SemanticDocumentV3?
+    let nativeBlocks: SemanticBlocks
 
     @MainActor func save<Record: Entity>(to library: Library<Record>?, record: UUID) {
-      library?.updateBodyAndEmbeds(body, embeds: embeds, for: record, runs: runs, edit: edit)
+      library?.updateBodyAndEmbeds(body, embeds: embeds, for: record, runs: runs, edit: edit,
+        typed: typed, nativeBlocks: nativeBlocks, requireTyped: true)
     }
   }
 
@@ -375,7 +402,20 @@ extension EditorProjection {
       body = HaruBlockSentinel.logicalString(of: storage)
     }
     sharedLedger?.projectedBody = body
-    let snapshot = Publication(body: body, embeds: embeds(in: storage), runs: runs(in: storage), edit: takeEdit())
+    let currentRuns = runs(in: storage)
+    let currentEmbeds = embeds(in: storage)
+    let currentEdit = takeEdit()
+    let currentBlocks = SemanticBlocks(body: body, runs: currentRuns, embeds: currentEmbeds,
+      previous: blocks, edit: currentEdit)
+    let typed = try? SemanticDocumentV3.converting(currentBlocks,
+      previous: committedProjection?.blocks, document: committedProjection?.document,
+      onConvertedBlockCount: onV3ConversionBlockCount)
+    if let typed {
+      blocks = currentBlocks
+      committedProjection = (currentBlocks, typed)
+    }
+    let snapshot = Publication(body: body, embeds: currentEmbeds, runs: currentRuns,
+      edit: currentEdit, typed: typed, nativeBlocks: currentBlocks)
     publishedBody = reusable ? body : nil
     return snapshot
   }

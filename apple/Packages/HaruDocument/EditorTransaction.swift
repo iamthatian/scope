@@ -625,14 +625,24 @@ extension EditorReplacement {
       return nil
     case .list:
       if !backwards, acceptSuggestion() { return nil }
+      // A rich list prefix is a native projection of the shared V3 document.
+      // Without its session projection we cannot commit a semantic transaction,
+      // so do not let the native prefix patch become an independent edit path.
+      guard let projection else { return nil }
       let range = text.lineRange(for: selection)
       let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
+      let localSelection = NSRange(location: selection.location - range.location, length: selection.length)
+      let mappedSelection = selection.length == 0 ? nil
+        : ListProjection.selectionAfterPrefixes(localSelection,
+          command: backwards ? "outdent" : "indent", in: part.string)
+      if selection.length > 0 && mappedSelection == nil { return nil }
       guard let mapped = ListProjection.applyPrefixes(backwards ? "outdent" : "indent", to: part,
         caret: selection.location - range.location), part.length != range.length,
-        projection?.commitListCommand(backwards ? "outdent" : "indent", in: storage, at: range.location,
-          selection: selection, projected: part) != false else { return nil }
-      return EditorReplacement(range, part, select: selection.length > 0,
-        selection: selection.length == 0 ? NSRange(location: range.location + mapped, length: 0) : nil)
+        projection.commitListCommand(backwards ? "outdent" : "indent", in: storage, at: range.location,
+          selection: selection, projected: part) else { return nil }
+      let after = mappedSelection ?? NSRange(location: mapped, length: 0)
+      return EditorReplacement(range, part,
+        selection: NSRange(location: range.location + after.location, length: after.length))
     case .code(let language):
       // Code, Mermaid and LaTeX own Tab independently of the suggestion menu.
       if !backwards, selection.length == 0 {

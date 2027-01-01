@@ -6,11 +6,7 @@ use serde_json::Value;
 // Return the smallest useful window of ranks around the insertion. Missing
 // ranks sort last, so only materialize the prefix needed to reach the anchor.
 // Keep integers exactly representable in both JSON and the schedule projection.
-fn move_ranks(
-    ranks: &[Option<u64>],
-    mut start: usize,
-    count: usize,
-) -> (usize, u64, u64, usize) {
+fn move_ranks(ranks: &[Option<u64>], mut start: usize, count: usize) -> (usize, u64, u64, usize) {
     const LIMIT: u64 = 1 << 52;
     let mut end = start + count;
     // Grouped projections and legacy ranks can have gaps, ties or inversions.
@@ -18,7 +14,9 @@ fn move_ranks(
     let mut last = None;
     let mut missing = false;
     for (i, rank) in ranks.iter().copied().enumerate() {
-        if (start..end).contains(&i) { continue; }
+        if (start..end).contains(&i) {
+            continue;
+        }
         match rank {
             Some(n) if missing || n >= LIMIT || last.is_some_and(|v| n <= v) => {
                 start = 0;
@@ -29,9 +27,15 @@ fn move_ranks(
             None => missing = true,
         }
     }
-    while start > 0 && ranks[start - 1].is_none() { start -= 1; }
+    while start > 0 && ranks[start - 1].is_none() {
+        start -= 1;
+    }
     loop {
-        let low = if start == 0 { 0 } else { ranks[start - 1].unwrap() + 1 };
+        let low = if start == 0 {
+            0
+        } else {
+            ranks[start - 1].unwrap() + 1
+        };
         let high = ranks.get(end).copied().flatten().unwrap_or(LIMIT);
         // A dense legacy list may have exactly enough slots after removal.
         // Reuse those slots instead of widening to the entire suffix.
@@ -49,12 +53,13 @@ fn move_ranks(
 // must never copy document bodies into a separate undo history.
 fn reversal(before: &Value, after: &Value) -> Result<Value> {
     let mut values = serde_json::Map::new();
-    for key in before
-        .as_object()
-        .ok_or("Missing item")?
-        .keys()
-        .chain(after.as_object().ok_or("Missing item")?.keys().filter(|k| before.get(*k).is_none()))
-    {
+    for key in before.as_object().ok_or("Missing item")?.keys().chain(
+        after
+            .as_object()
+            .ok_or("Missing item")?
+            .keys()
+            .filter(|k| before.get(*k).is_none()),
+    ) {
         if !matches!(key.as_str(), "id" | "revision" | "modified")
             && before.get(key) != after.get(key)
         {
@@ -96,6 +101,21 @@ fn completion_changed(before: &Value, next: &Value) -> bool {
         || (haru_model::workflow::unfinished(next)
             && (before["parentID"] != next["parentID"]
                 || !haru_model::workflow::unfinished(before)))
+}
+
+fn plain_v3_document(doc: &haru_model::editor_v3::DocumentV3) -> bool {
+    use haru_model::editor_v3::{Node, NodeKind};
+    fn plain_node(node: &Node) -> bool {
+        match &node.kind {
+            NodeKind::Paragraph { content } => content.marks.is_empty(),
+            NodeKind::BulletList { items }
+            | NodeKind::OrderedList { items, .. }
+            | NodeKind::Checklist { items } => items.iter().all(plain_node),
+            NodeKind::ListItem { children, .. } => children.iter().all(plain_node),
+            _ => false,
+        }
+    }
+    doc.nodes.iter().all(plain_node)
 }
 
 impl Store {
@@ -175,7 +195,14 @@ impl Store {
         let token = serde_json::to_string(&[serde_json::json!({
             "id": id, "revision": next["revision"], "base": revision, "values": {"board": inverse}
         })])?;
-        self.commit_inner(std::slice::from_ref(&next), false, files, Some(generation), None, Some(&keys))?;
+        self.commit_inner(
+            std::slice::from_ref(&next),
+            false,
+            files,
+            Some(generation),
+            None,
+            Some(&keys),
+        )?;
         // One local checkpoint advances generation exactly once. Never sample it
         // after commit: another writer could already have advanced it again.
         let next = Arc::new(next);
@@ -265,19 +292,6 @@ impl Store {
             let rows = haru_model::workflow::delete_tag(v, self.rows()?)?;
             return self.commit_checked(&rows, false, files, Some(generation));
         }
-        if v.get("richVersion") == Some(&Value::from(3)) && self.editor_v3_enabled {
-            let mut enriched = v.clone();
-            let semantic: haru_model::editor_v3::DocumentV3 =
-                serde_json::from_value(v["richDocumentV3"].clone())?;
-            enriched.as_object_mut().ok_or("Invalid entity")?.remove("richBlocks");
-            if let Some(blocks) = haru_model::editor_v3::v2::project_to_v2(
-                &semantic,
-                v["body"].as_str().ok_or("Missing body")?,
-            )? {
-                enriched["richBlocks"] = blocks;
-            }
-            return self.commit_rows(std::slice::from_ref(&enriched), false, files);
-        }
         self.commit_rows(std::slice::from_ref(v), false, files)
     }
     fn complete_steps(
@@ -363,7 +377,10 @@ impl Store {
         }
         let target = &request["targets"][0];
         let mut source = self.get(field(target, "id")?)?;
-        if source["revision"] != target["revision"] || source["trashed"] == true || source["purged"] == true {
+        if source["revision"] != target["revision"]
+            || source["trashed"] == true
+            || source["purged"] == true
+        {
             return Err("Item has changed or is unavailable".into());
         }
         let payload: Value = serde_json::from_str(field(request, "data")?)?;
@@ -371,10 +388,14 @@ impl Store {
         let mut task;
         let habit;
         if request["command"] == "trackHabit" {
-            if source.get("kind").is_some() || !source["recurrence"].is_object()
-                || !source["habitOwner"].is_null() || !source["completed"].is_null()
-                || !source["canceled"].is_null() || !source["focusStart"].is_null()
-                || payload["kind"] != "habit" || payload["revision"] != 1
+            if source.get("kind").is_some()
+                || !source["recurrence"].is_object()
+                || !source["habitOwner"].is_null()
+                || !source["completed"].is_null()
+                || !source["canceled"].is_null()
+                || !source["focusStart"].is_null()
+                || payload["kind"] != "habit"
+                || payload["revision"] != 1
                 || payload["habit"]["sourceTask"] != source["id"]
             {
                 return Err("Choose an open recurring task without an active timer".into());
@@ -407,6 +428,7 @@ impl Store {
                 .cloned()
                 .unwrap_or_default();
             haru_model::rich::set_runs(&mut task, serde_json::from_value(Value::Array(marks))?);
+            haru_model::rich::upgrade_document(&mut task)?;
             task["collectionID"] = source["habit"]["listID"].clone();
             task["tagIDs"] = source["habit"]["labels"]
                 .as_array()
@@ -421,7 +443,8 @@ impl Store {
             source["habit"]["stopped"] = true.into();
             source["habit"]["paused"] = true.into();
             source["habit"]["sourceTask"] = task["id"].clone();
-            source["revision"] = (source["revision"].as_i64().ok_or("Missing revision")? + 1).into();
+            source["revision"] =
+                (source["revision"].as_i64().ok_or("Missing revision")? + 1).into();
             habit = source;
         }
         task["modified"] = now.into();
@@ -436,7 +459,12 @@ impl Store {
             return Err("Expected Tasks".into());
         }
         let generation = self.version()?;
-        if !tasks && matches!(request["command"].as_str(), Some("trackHabit" | "resumeTask")) {
+        if !tasks
+            && matches!(
+                request["command"].as_str(),
+                Some("trackHabit" | "resumeTask")
+            )
+        {
             return self.switch_tracking(request, generation);
         }
         let detach_children = tasks && request["command"] == "trashDetachingChildren";
@@ -561,7 +589,8 @@ impl Store {
                             key == category
                         } else if matches!(key, "prepared") && category == "ready"
                             || matches!(key, "waiting" | "review") && category == "started"
-                            || matches!(key, "duplicate") && category == "canceled" {
+                            || matches!(key, "duplicate") && category == "canceled"
+                        {
                             true
                         } else if let Some(project) = row["collectionID"].as_str() {
                             self.effective_project(project, "workflow")?
@@ -576,7 +605,9 @@ impl Store {
                             false
                         };
                     if !valid {
-                        return Err(haru_model::Error::Conflict("Workflow changed. Choose a stage in this project."));
+                        return Err(haru_model::Error::Conflict(
+                            "Workflow changed. Choose a stage in this project.",
+                        ));
                     }
                 }
                 if request["command"] == "project" {
@@ -878,7 +909,13 @@ impl Store {
         };
 
         for id in &moving_ids {
-            ensure_entry(id, &by_id, &mut modified_order, &mut before_map, &mut after_map)?;
+            ensure_entry(
+                id,
+                &by_id,
+                &mut modified_order,
+                &mut before_map,
+                &mut after_map,
+            )?;
             let row = after_map.get_mut(id).ok_or("Missing item")?;
 
             // Apply project change first (converting status cleanly for destination workflow).
@@ -926,27 +963,26 @@ impl Store {
                 if !stage_val.is_null() {
                     let key = field(stage_val, "id")?;
                     let category = field(stage_val, "category")?;
-                    let valid = if matches!(
-                        key,
-                        "backlog" | "ready" | "started" | "done" | "canceled"
-                    ) {
-                        key == category
-                    } else if matches!(key, "prepared") && category == "ready"
-                        || matches!(key, "waiting" | "review") && category == "started"
-                        || matches!(key, "duplicate") && category == "canceled" {
-                        true
-                    } else if let Some(project_id) = row["collectionID"].as_str() {
-                        self.effective_project(project_id, "workflow")?
-                            .filter(|p| haru_model::workflow::has_workflow(p))
-                            .and_then(|p| p["planning"]["stages"].as_array().cloned())
-                            .is_some_and(|stages| {
-                                stages
-                                    .iter()
-                                    .any(|s| s["id"] == key && s["category"] == category)
-                            })
-                    } else {
-                        false
-                    };
+                    let valid =
+                        if matches!(key, "backlog" | "ready" | "started" | "done" | "canceled") {
+                            key == category
+                        } else if matches!(key, "prepared") && category == "ready"
+                            || matches!(key, "waiting" | "review") && category == "started"
+                            || matches!(key, "duplicate") && category == "canceled"
+                        {
+                            true
+                        } else if let Some(project_id) = row["collectionID"].as_str() {
+                            self.effective_project(project_id, "workflow")?
+                                .filter(|p| haru_model::workflow::has_workflow(p))
+                                .and_then(|p| p["planning"]["stages"].as_array().cloned())
+                                .is_some_and(|stages| {
+                                    stages
+                                        .iter()
+                                        .any(|s| s["id"] == key && s["category"] == category)
+                                })
+                        } else {
+                            false
+                        };
                     if !valid {
                         return Err(haru_model::Error::Conflict(
                             "Workflow changed. Choose a stage in this project.",
@@ -1030,13 +1066,16 @@ impl Store {
                     .and_then(|id| after_map.get(id))
                     .and_then(|r| r["parentID"].as_str())
             };
-            let project = moving_ids.first().and_then(|id| after_map.get(id))
+            let project = moving_ids
+                .first()
+                .and_then(|id| after_map.get(id))
                 .and_then(|row| row["collectionID"].as_str());
             // Board columns order cards independently of the list hierarchy.
             // Project positions belong to one collection. Manual list ranks
             // can span projects, but only among siblings.
             let in_scope = |row: &Value| {
-                row.get("kind").is_none() && row["trashed"] != true
+                row.get("kind").is_none()
+                    && row["trashed"] != true
                     && (json_key == "boardRank" || row["parentID"].as_str() == effective_parent)
                     && (json_key != "position" || row["collectionID"].as_str() == project)
             };
@@ -1057,9 +1096,7 @@ impl Store {
             } else {
                 let mut pool: Vec<(&String, u64)> = by_id
                     .iter()
-                    .filter(|(id, r)| {
-                        !moving_set.contains(*id) && in_scope(r)
-                    })
+                    .filter(|(id, r)| !moving_set.contains(*id) && in_scope(r))
                     .map(|(id, r)| (id, r[json_key].as_u64().unwrap_or(u64::MAX)))
                     .collect();
                 // Match the planner's tie-breaks before assigning ranks to
@@ -1073,7 +1110,8 @@ impl Store {
                             if json_key == "position" {
                                 std::cmp::Ordering::Equal
                             } else {
-                                (by_id[*b]["pinned"] == true).cmp(&(by_id[*a]["pinned"] == true))
+                                (by_id[*b]["pinned"] == true)
+                                    .cmp(&(by_id[*a]["pinned"] == true))
                                     .then_with(|| date(a).total_cmp(&date(b)))
                             }
                         })
@@ -1088,7 +1126,11 @@ impl Store {
 
             let insert_idx = if let Some(aid) = anchor_id {
                 if let Some(pos) = siblings.iter().position(|s| s == aid) {
-                    if after { pos + 1 } else { pos }
+                    if after {
+                        pos + 1
+                    } else {
+                        pos
+                    }
                 } else if json_key == "boardRank" {
                     siblings.len()
                 } else {
@@ -1104,7 +1146,10 @@ impl Store {
             reordered.splice(insert_idx..insert_idx, moving_ids.iter().cloned());
 
             let (start, base, step, end) = if spec.get("siblingIDs").is_some_and(Value::is_array) {
-                let ranks: Vec<_> = reordered.iter().map(|id| by_id[id][json_key].as_u64()).collect();
+                let ranks: Vec<_> = reordered
+                    .iter()
+                    .map(|id| by_id[id][json_key].as_u64())
+                    .collect();
                 move_ranks(&ranks, insert_idx, moving_ids.len())
             } else {
                 // Legacy callers without a viewport expect dense positions.
@@ -1254,10 +1299,15 @@ impl Store {
             let root_id = field(target, "id")?.to_owned();
             let root = self.get(&root_id)?;
             if root["revision"] != target["revision"] {
-                return Err(haru_model::Error::Conflict("Collection changed. Try again."));
+                return Err(haru_model::Error::Conflict(
+                    "Collection changed. Try again.",
+                ));
             }
             let habit = root["kind"] == "habit"
-                && matches!(cmd, "trashCollection" | "restoreCollection" | "purgeCollection");
+                && matches!(
+                    cmd,
+                    "trashCollection" | "restoreCollection" | "purgeCollection"
+                );
             if (!habit && root["kind"].as_str() != Some(primary)) || root["purged"] == true {
                 return Err("Collection is unavailable".into());
             }
@@ -1269,8 +1319,7 @@ impl Store {
                 changed = false;
                 for r in &all {
                     if r["kind"].as_str() == Some(primary) && r["purged"] != true {
-                        if let (Some(id), Some(parent)) =
-                            (r["id"].as_str(), r["parentID"].as_str())
+                        if let (Some(id), Some(parent)) = (r["id"].as_str(), r["parentID"].as_str())
                         {
                             if group_ids.contains(parent) && group_ids.insert(id.to_owned()) {
                                 changed = true;
@@ -1313,9 +1362,8 @@ impl Store {
                         .and_then(|s| serde_json::from_str(s).ok())
                         .unwrap_or(Value::Null);
                     let mut next_root = root.clone();
-                    next_root["parentID"] = dest
-                        .map(|d| serde_json::json!(d))
-                        .unwrap_or(Value::Null);
+                    next_root["parentID"] =
+                        dest.map(|d| serde_json::json!(d)).unwrap_or(Value::Null);
                     if let Some(pos) = opts["position"].as_u64() {
                         next_root["position"] = serde_json::json!(pos);
                     }
@@ -1368,7 +1416,8 @@ impl Store {
                         }
                     } else {
                         for r in &all {
-                            if r["purged"] == true || r["trashed"] == true || r["archived"] == true {
+                            if r["purged"] == true || r["trashed"] == true || r["archived"] == true
+                            {
                                 continue;
                             }
                             let Some(id) = r["id"].as_str() else { continue };
@@ -1534,8 +1583,7 @@ impl Store {
                         if id == root_id {
                             continue;
                         }
-                        let trashed_with_root =
-                            r["trashedWith"].as_str() == Some(root_id.as_str());
+                        let trashed_with_root = r["trashedWith"].as_str() == Some(root_id.as_str());
                         if trashed_with_root {
                             let mut next = r.clone();
                             next["trashed"] = serde_json::json!(false);
@@ -1554,7 +1602,10 @@ impl Store {
                     let mut next_root = root.clone();
                     if habit {
                         if let Some(id) = root["habit"]["sourceTask"].as_str() {
-                            if let Some(task) = all.iter().find(|r| r["id"] == id && r["habitOwner"] == root_id) {
+                            if let Some(task) = all
+                                .iter()
+                                .find(|r| r["id"] == id && r["habitOwner"] == root_id)
+                            {
                                 let mut next = task.clone();
                                 next.as_object_mut().unwrap().remove("habitOwner");
                                 organization::purge_entity(&mut next);
@@ -1563,7 +1614,9 @@ impl Store {
                         }
                         next_root["habit"] = Value::Null;
                         for record in &all {
-                            if record["kind"] == "habitDay" && record["checkIn"]["habitID"] == root_id {
+                            if record["kind"] == "habitDay"
+                                && record["checkIn"]["habitID"] == root_id
+                            {
                                 let mut tombstone = record.clone();
                                 tombstone["checkIn"] = Value::Null;
                                 tombstone["purged"] = true.into();
@@ -1622,7 +1675,9 @@ impl Store {
         for patch in patches {
             let current = self.get(haru_model::field(&patch, "id")?)?;
             if current["revision"] != patch["revision"] || current["purged"] == true {
-                return Err(haru_model::Error::Conflict("Cannot undo because an item changed."));
+                return Err(haru_model::Error::Conflict(
+                    "Cannot undo because an item changed.",
+                ));
             }
             let mut row = current.clone();
             for (key, value) in patch["values"].as_object().ok_or("Missing changes")? {
@@ -1653,7 +1708,9 @@ impl Store {
                     || (key == "attachments" && entry.contains_key("items"))
                 {
                     let slot = if key == "board" { "cards" } else { "items" };
-                    let changes = entry[slot].as_object().ok_or("Invalid collection changes")?;
+                    let changes = entry[slot]
+                        .as_object()
+                        .ok_or("Invalid collection changes")?;
                     let map = row[key].as_object_mut().ok_or("Missing collection")?;
                     for (id, item) in changes {
                         if item.is_null() {
@@ -1729,7 +1786,7 @@ impl Store {
             if rich_input {
                 for row in &mut rows {
                     if row.get("richVersion").is_none() {
-                        haru_model::rich::Fragment::from_row(row)?.write(row);
+                        haru_model::rich::Fragment::from_row(row)?.write_document(row)?;
                     }
                 }
             }
@@ -1738,11 +1795,19 @@ impl Store {
             }
             let count = groups.len();
             groups.extend(rows);
+            let ids = groups[count..]
+                .iter()
+                .map(|row| haru_model::field(row, "id").map(str::to_owned))
+                .collect::<Result<Vec<_>>>()?;
             self.commit_checked(&groups, false, &files, Some(generation))?;
-            return Ok(groups.split_off(count));
+            return ids.iter().map(|id| self.get(id)).collect();
         }
+        let ids = rows
+            .iter()
+            .map(|row| haru_model::field(row, "id").map(str::to_owned))
+            .collect::<Result<Vec<_>>>()?;
         self.commit_rows(&rows, false, &files)?;
-        Ok(rows)
+        ids.iter().map(|id| self.get(id)).collect()
     }
     pub fn create_tasks(&mut self, rows: &[Value]) -> Result<()> {
         self.create_tasks_idempotent(rows, None)?;
@@ -1810,13 +1875,7 @@ impl Store {
             }
             let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
             let digest = haru_replica::key(serde_json::to_string(&ids)?.as_bytes());
-            self.commit_receipted(
-                &batch,
-                false,
-                media,
-                Some(generation),
-                Some((id, &digest)),
-            )?;
+            self.commit_receipted(&batch, false, media, Some(generation), Some((id, &digest)))?;
             return Ok(true);
         }
         self.commit_checked(&batch, false, media, Some(generation))?;
@@ -1852,9 +1911,13 @@ impl Store {
         self.commit_receipted(rows, importing, media, expected, None)
     }
     pub(crate) fn commit_receipted(
-        &mut self, rows:&[Value], importing:bool, media:&Value, expected:Option<i64>,
-        receipt:Option<(&str,&str)>
-    )->Result<()> {
+        &mut self,
+        rows: &[Value],
+        importing: bool,
+        media: &Value,
+        expected: Option<i64>,
+        receipt: Option<(&str, &str)>,
+    ) -> Result<()> {
         self.commit_inner(rows, importing, media, expected, receipt, None)
     }
 
@@ -1867,8 +1930,13 @@ impl Store {
         receipt: Option<(&str, &str)>,
         board_keys: Option<&[String]>,
     ) -> Result<()> {
-        debug_assert!(board_keys.is_none() || (self.domain == haru_model::Domain::Notes
-            && rows.len() == 1 && expected.is_some() && !importing));
+        debug_assert!(
+            board_keys.is_none()
+                || (self.domain == haru_model::Domain::Notes
+                    && rows.len() == 1
+                    && expected.is_some()
+                    && !importing)
+        );
         let table = self.table;
         let tx = self
             .db
@@ -1884,23 +1952,83 @@ impl Store {
         let rows = if self.domain == haru_model::Domain::Tasks {
             prepared = crate::identifiers::prepare(&tx, rows, importing)?;
             prepared.as_ref()
-        } else { rows };
-        let materialized: Vec<Value> = rows.iter().map(|row| {
-            if row.get("richVersion") != Some(&Value::from(3)) {
-                return Ok(row.clone());
-            }
-            let semantic: haru_model::editor_v3::DocumentV3 =
-                serde_json::from_value(row["richDocumentV3"].clone())?;
+        } else {
+            rows
+        };
+        let mut materialized = Vec::with_capacity(rows.len());
+        for row in rows {
             let mut next = row.clone();
-            next.as_object_mut().ok_or("Invalid entity")?.remove("richBlocks");
-            if let Some(blocks) = haru_model::editor_v3::v2::project_to_v2(
-                &semantic,
-                row["body"].as_str().ok_or("Missing body")?,
-            )? {
-                next["richBlocks"] = blocks;
+            if next.get("kind").is_none() {
+                if let Some(id) = next["id"].as_str() {
+                    let prior: Option<String> = tx
+                        .query_row(&format!("SELECT data FROM {table} WHERE id=?"), [id], |r| {
+                            r.get(0)
+                        })
+                        .optional()?;
+                    if let Some(stored) = prior
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .filter(|stored| stored["richVersion"] == 3)
+                    {
+                        if next["richVersion"] != 3 {
+                            if next["richVersion"] == 2 {
+                                return Err("A V3 document cannot be overwritten by a legacy document write".into());
+                            }
+                            let plain_body_write = next.get("richVersion").is_none()
+                                && next.get("richBlocks").is_none()
+                                && next.get("richRuns").is_none();
+                            if plain_body_write && next["body"] != stored["body"] {
+                                let semantic: haru_model::editor_v3::DocumentV3 =
+                                    serde_json::from_value(stored["richDocumentV3"].clone())?;
+                                if !plain_v3_document(&semantic) {
+                                    return Err(
+                                        "Plain text cannot replace a formatted V3 document".into(),
+                                    );
+                                }
+                                let body = next["body"].as_str().ok_or("Missing body")?.to_owned();
+                                for key in ["body", "richVersion", "richBlocks", "richDocumentV3"] {
+                                    if let Some(value) = stored.get(key) {
+                                        next[key] = value.clone();
+                                    }
+                                }
+                                haru_model::rich::replace_plain_text(&mut next, &body)?;
+                            } else {
+                                let blocks_unchanged = next.get("richBlocks").is_none()
+                                    || next["richBlocks"] == stored["richBlocks"];
+                                if next["body"] != stored["body"] || !blocks_unchanged {
+                                    return Err("A V3 document cannot be overwritten by a legacy document write".into());
+                                }
+                                for key in ["body", "richVersion", "richBlocks", "richDocumentV3"] {
+                                    if let Some(value) = stored.get(key) {
+                                        next[key] = value.clone();
+                                    } else if let Some(object) = next.as_object_mut() {
+                                        object.remove(key);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if next["richVersion"] != 3 {
+                    haru_model::rich::upgrade_document(&mut next)?;
+                }
             }
-            Ok(next)
-        }).collect::<Result<_>>()?;
+            if next.get("richVersion") == Some(&Value::from(3)) {
+                let semantic: haru_model::editor_v3::DocumentV3 =
+                    serde_json::from_value(next["richDocumentV3"].clone())?;
+                haru_model::editor_v3::validate(&semantic)?;
+                next.as_object_mut()
+                    .ok_or("Invalid entity")?
+                    .remove("richBlocks");
+                if let Some(blocks) = haru_model::editor_v3::v2::project_to_v2(
+                    &semantic,
+                    next["body"].as_str().ok_or("Missing body")?,
+                )? {
+                    next["richBlocks"] = blocks;
+                }
+            }
+            materialized.push(next);
+        }
         let rows = materialized.as_slice();
         let deferred = importing || expected.is_some() && rows.iter().all(|r| r["revision"] == 1);
         if importing {
@@ -1917,12 +2045,6 @@ impl Store {
         }
         crate::media::write(&tx, self.domain, rows, media, importing)?;
         for v in rows {
-            if v.get("richVersion") == Some(&Value::from(3)) && !self.editor_v3_enabled {
-                return Err("V3 editor storage is disabled for this library".into());
-            }
-            if self.editor_v3_enabled && v.get("richVersion") == Some(&Value::from(2)) {
-                return Err("V2 editor writes are disabled after V3 cutover".into());
-            }
             let (id, rev) = validate(self.domain, v)?;
             if let Some(origin) = &self.automation {
                 origin.check(&tx, table, self.domain, v, id, rev)?;
@@ -1974,8 +2096,15 @@ impl Store {
                 check_edges(&tx, table, self.domain, row, true, &mut projects)?;
             }
         }
-        if let Some((id,digest))=receipt {
-            tx.execute("INSERT INTO capture_receipts VALUES(?,?,?)", params![id,digest,serde_json::to_string(&rows.iter().map(|row| &row["id"]).collect::<Vec<_>>())?])?;
+        if let Some((id, digest)) = receipt {
+            tx.execute(
+                "INSERT INTO capture_receipts VALUES(?,?,?)",
+                params![
+                    id,
+                    digest,
+                    serde_json::to_string(&rows.iter().map(|row| &row["id"]).collect::<Vec<_>>())?
+                ],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -1990,9 +2119,8 @@ fn check_task_hierarchy(tx: &rusqlite::Transaction, rows: &[Value]) -> Result<()
 
     let mut changes = Parents::new();
     let mut structural = false;
-    let mut previous = tx.prepare_cached(
-        "SELECT json_extract(data,'$.parentID') FROM tasks WHERE id=?",
-    )?;
+    let mut previous =
+        tx.prepare_cached("SELECT json_extract(data,'$.parentID') FROM tasks WHERE id=?")?;
     let mut waiting = tx.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM tasks WHERE json_type(data,'$.kind') IS NULL
          AND json_extract(data,'$.parentID')=?)",
@@ -2005,17 +2133,22 @@ fn check_task_hierarchy(tx: &rusqlite::Transaction, rows: &[Value]) -> Result<()
                 // Even a new root can join previously unresolved remote edges.
                 parent.is_some() || waiting.query_row([id], |r| r.get::<_, bool>(0))?
             } else {
-                let old = previous.query_row([id], |r| r.get::<_, Option<String>>(0)).optional()?;
+                let old = previous
+                    .query_row([id], |r| r.get::<_, Option<String>>(0))
+                    .optional()?;
                 old.flatten().as_deref() != parent
             };
         }
         changes.insert(id.to_owned(), parent.map(str::to_owned));
     }
-    if !structural { return Ok(()); }
+    if !structural {
+        return Ok(());
+    }
     let mut query = tx.prepare(
         "SELECT id, json_extract(data,'$.parentID') FROM tasks WHERE json_type(data,'$.kind') IS NULL",
     )?;
-    let parents = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    let parents = query
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Parents>>()?;
     validate_changes(parents, changes)
 }
@@ -2140,7 +2273,10 @@ fn check_edges(
                 return Err("Wrong parent type".into());
             }
             if domain == haru_model::Domain::Tasks && row["kind"] == "project" {
-                if target["trashed"] == true || target["purged"] == true || target["archived"] == true {
+                if target["trashed"] == true
+                    || target["purged"] == true
+                    || target["archived"] == true
+                {
                     return Err("Destination list is unavailable".into());
                 }
                 ancestor_count += 1;
@@ -2182,17 +2318,17 @@ mod task_move_tests {
     fn project_depth_checks_new_children_and_existing_subtrees() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         let tx = db.transaction().unwrap();
-        tx.execute("CREATE TABLE items(id TEXT PRIMARY KEY, data TEXT)", []).unwrap();
+        tx.execute("CREATE TABLE items(id TEXT PRIMARY KEY, data TEXT)", [])
+            .unwrap();
         let domain = haru_model::Domain::Tasks;
-        let project = |id: &str, parent: Option<&str>| {
-            json!({"kind":"project", "id":id, "revision":1, "parentID":parent})
-        };
+        let project = |id: &str, parent: Option<&str>| json!({"kind":"project", "id":id, "revision":1, "parentID":parent});
         let mut parent = None;
         let mut rows = Vec::new();
         for id in ["a", "b", "c", "d"] {
             let row = project(id, parent);
             check_edges(&tx, "items", domain, &row, false, &mut None).unwrap();
-            tx.execute("INSERT INTO items VALUES(?,?)", [id, &row.to_string()]).unwrap();
+            tx.execute("INSERT INTO items VALUES(?,?)", [id, &row.to_string()])
+                .unwrap();
             parent = Some(id);
             rows.push(row);
         }
@@ -2204,7 +2340,8 @@ mod task_move_tests {
         let fifth = project("e", Some("d"));
         assert!(check_edges(&tx, "items", domain, &fifth, false, &mut None).is_err());
         let root = project("z", None);
-        tx.execute("INSERT INTO items VALUES(?,?)", ["z", &root.to_string()]).unwrap();
+        tx.execute("INSERT INTO items VALUES(?,?)", ["z", &root.to_string()])
+            .unwrap();
         let mut moved = project("a", Some("z"));
         moved["revision"] = json!(2);
         assert!(check_edges(&tx, "items", domain, &moved, false, &mut None).is_err());
@@ -2222,7 +2359,9 @@ mod task_move_tests {
                 for (j, slot) in ranks[a..b].iter_mut().enumerate() {
                     *slot = Some(base + step * j as u64);
                 }
-                assert!(ranks.windows(2).all(|w| w[1].is_none() || w[0].is_some() && w[0] < w[1]));
+                assert!(ranks
+                    .windows(2)
+                    .all(|w| w[1].is_none() || w[0].is_some() && w[0] < w[1]));
             }
         }
         assert_eq!(move_ranks(&[None; 1000], 0, 1).3, 1);
@@ -2232,11 +2371,8 @@ mod task_move_tests {
     }
 
     fn temp_store(name: &str) -> Store {
-        let dir = std::env::temp_dir().join(format!(
-            "haru_task_move_{}_{}",
-            name,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("haru_task_move_{}_{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tasks.sqlite");
@@ -2264,17 +2400,24 @@ mod task_move_tests {
     }
 
     fn chain(depth: usize) -> Vec<Value> {
-        (0..=depth).map(|n| {
-            let mut row = json!({"id":format!("t{n}"),"title":format!("Depth {n}"),"revision":1,
+        (0..=depth)
+            .map(|n| {
+                let mut row = json!({"id":format!("t{n}"),"title":format!("Depth {n}"),"revision":1,
                 "body":"","project":"","created":100.0,"modified":100.0,"pinned":false,
                 "links":[],"trashed":false});
-            if n > 0 { row["parentID"] = format!("t{}", n - 1).into(); }
-            row
-        }).collect()
+                if n > 0 {
+                    row["parentID"] = format!("t{}", n - 1).into();
+                }
+                row
+            })
+            .collect()
     }
 
     fn depth_error<T>(result: Result<T>) {
-        assert!(matches!(result, Err(haru_model::Error::TaskDepth { limit: 6 })));
+        assert!(matches!(
+            result,
+            Err(haru_model::Error::TaskDepth { limit: 6 })
+        ));
     }
 
     #[test]
@@ -2318,11 +2461,14 @@ mod task_move_tests {
         b["revision"] = json!(2);
         b["completed"] = json!(110.0);
         store.save(&b).unwrap();
-        depth_error(store.change_selection(&json!({
-            "command":"move","now":200.0,
-            "targets":[{"id":"c","revision":1},{"id":"a","revision":1}],
-            "value":{"parent":"t5"}
-        }),true));
+        depth_error(store.change_selection(
+            &json!({
+                "command":"move","now":200.0,
+                "targets":[{"id":"c","revision":1},{"id":"a","revision":1}],
+                "value":{"parent":"t5"}
+            }),
+            true,
+        ));
         for id in ["a", "c"] {
             assert!(store.get(id).unwrap()["parentID"].is_null());
         }
@@ -2344,7 +2490,9 @@ mod task_move_tests {
         let mut second = store.get("t1").unwrap();
         second["parentID"] = Value::Null;
         second["revision"] = json!(2);
-        store.commit_rows(&[first, second], false, &Value::Null).unwrap();
+        store
+            .commit_rows(&[first, second], false, &Value::Null)
+            .unwrap();
     }
 
     #[test]
@@ -2352,10 +2500,15 @@ mod task_move_tests {
         let mut store = temp_store("depth_redo");
         store.create_tasks(&chain(5)).unwrap();
         seed_task(&mut store, "branch", "Branch", None, 0);
-        let undo = store.change_selection(&json!({
-            "command":"move","now":200.0,"targets":[{"id":"branch","revision":1}],
-            "value":{"parent":"t5"}
-        }),true).unwrap();
+        let undo = store
+            .change_selection(
+                &json!({
+                    "command":"move","now":200.0,"targets":[{"id":"branch","revision":1}],
+                    "value":{"parent":"t5"}
+                }),
+                true,
+            )
+            .unwrap();
         let (redo, _) = store.reverse_stack(&undo, 210.0, vec![]).unwrap();
         seed_task(&mut store, "child", "Child", Some("branch"), 0);
         depth_error(store.reverse_stack(&redo, 220.0, vec![]));
@@ -2369,7 +2522,13 @@ mod task_move_tests {
         seed_task(&mut store, "a", "Parent", None, 0);
         seed_task(&mut store, "b", "Child", Some("a"), 0);
         // Simulate a pre-limit or replicated relationship bypassing local writes.
-        store.db.execute("UPDATE tasks SET data=json_set(data,'$.parentID','t6') WHERE id='a'", []).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE tasks SET data=json_set(data,'$.parentID','t6') WHERE id='a'",
+                [],
+            )
+            .unwrap();
         let mut a = store.get("a").unwrap();
         a["revision"] = json!(2);
         a["parentID"] = json!("t5");
@@ -2592,7 +2751,8 @@ mod task_move_tests {
             seed_task(&mut store, id, id, None, i as u64);
         }
         let targets = |store: &Store| {
-            json!(["a", "b", "c"].map(|id| json!({"id": id, "revision": store.get(id).unwrap()["revision"]})))
+            json!(["a", "b", "c"]
+                .map(|id| json!({"id": id, "revision": store.get(id).unwrap()["revision"]})))
         };
 
         let pin = store
@@ -2601,9 +2761,13 @@ mod task_move_tests {
                 true,
             )
             .unwrap();
-        assert!(["a", "b", "c"].iter().all(|id| store.get(id).unwrap()["pinned"] == true));
+        assert!(["a", "b", "c"]
+            .iter()
+            .all(|id| store.get(id).unwrap()["pinned"] == true));
         let (_redo, _) = store.reverse_stack(&pin, 210.0, vec![]).unwrap();
-        assert!(["a", "b", "c"].iter().all(|id| store.get(id).unwrap()["pinned"] == false));
+        assert!(["a", "b", "c"]
+            .iter()
+            .all(|id| store.get(id).unwrap()["pinned"] == false));
 
         let unsubscribe = store
             .change_selection(
@@ -2611,15 +2775,21 @@ mod task_move_tests {
                 true,
             )
             .unwrap();
-        assert!(["a", "b", "c"].iter().all(|id| store.get(id).unwrap()["subscribed"] == false));
+        assert!(["a", "b", "c"]
+            .iter()
+            .all(|id| store.get(id).unwrap()["subscribed"] == false));
         store.reverse_stack(&unsubscribe, 230.0, vec![]).unwrap();
-        assert!(["a", "b", "c"].iter().all(|id| store.get(id).unwrap()["subscribed"].is_null()));
+        assert!(["a", "b", "c"]
+            .iter()
+            .all(|id| store.get(id).unwrap()["subscribed"].is_null()));
         store
             .change_selection(
                 &json!({"command": "subscribe", "now": 240.0, "targets": targets(&store)}),
                 true,
             )
             .unwrap();
-        assert!(["a", "b", "c"].iter().all(|id| store.get(id).unwrap()["subscribed"].is_null()));
+        assert!(["a", "b", "c"]
+            .iter()
+            .all(|id| store.get(id).unwrap()["subscribed"].is_null()));
     }
 }

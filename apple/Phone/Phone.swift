@@ -85,7 +85,7 @@ import UIKit
       busy = true
       defer { busy = false }
       if await cloud.syncNow() {
-        problem = nil
+        if !(await cloud.hasQuarantine) { problem = nil }
         lastSync = Date()
         #if DEBUG
           if let request = try? Storage.Request(library.kind, .libraryStatus),

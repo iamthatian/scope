@@ -1,4 +1,4 @@
-//! Markdown interchange and native projections for semantic document v2.
+//! Markdown interchange, historical decoding and V3 native projections.
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -46,6 +46,79 @@ pub mod compat;
 mod document;
 pub(crate) use document::table_cells;
 pub use document::{export_fragment, replica_runs, runs, set_runs, validate_fragment};
+
+/// Import a historical projection or plain producer input into the writable
+/// model. Never publish a partial conversion, even on malformed input.
+pub fn upgrade_document(row: &mut Value) -> Result<()> {
+    if row["richVersion"] == 3 {
+        let doc: crate::editor_v3::DocumentV3 =
+            serde_json::from_value(row["richDocumentV3"].clone())?;
+        return crate::editor_v3::validate(&doc);
+    }
+    let mut candidate = row.clone();
+    if candidate.get("richVersion").is_none() {
+        if candidate.get("richBlocks").is_some() || candidate.get("richRuns").is_some() {
+            return Err("Unversioned rich content".into());
+        }
+        set_runs(&mut candidate, Vec::new());
+    }
+    let original = runs(&candidate)?;
+    let doc = crate::editor_v3::migrate_from_v2(&candidate["richBlocks"])?;
+    let blocks = crate::editor_v3::v2::project_to_v2(&doc, crate::field(&candidate, "body")?)?
+        .ok_or("Document has no lossless native projection")?;
+    candidate["richBlocks"] = blocks;
+    candidate["richVersion"] = json!(3);
+    candidate["richDocumentV3"] = serde_json::to_value(doc)?;
+    if runs(&candidate)? != original {
+        return Err("Native projection would change historical marks or objects".into());
+    }
+    *row = candidate;
+    Ok(())
+}
+
+/// Explicit whole-body replacement for plain-text producers. Match the unchanged
+/// edges first, so inserting a line cannot steal another paragraph's identity.
+pub fn replace_plain_text(row: &mut Value, body: &str) -> Result<()> {
+    if row["body"] == body && row["richVersion"] == 3 {
+        return Ok(());
+    }
+    let mut staged = row.clone();
+    staged["body"] = json!(body);
+    if body.contains('\u{fffc}') || !crate::attachments::embeds(row).is_empty() {
+        return Err("Replacing embedded content requires a semantic document edit".into());
+    }
+    set_runs(&mut staged, vec![]);
+    if let Some(old) = row["richBlocks"].as_array() {
+        let new = staged["richBlocks"]
+            .as_array_mut()
+            .ok_or("Missing native blocks")?;
+        let same = |a: &Value, b: &Value| {
+            a["text"].as_str().map(|s| s.trim_end_matches('\n'))
+                == b["text"].as_str().map(|s| s.trim_end_matches('\n'))
+        };
+        let mut left = 0;
+        while left < old.len().min(new.len()) && same(&old[left], &new[left]) {
+            new[left]["id"] = old[left]["id"].clone();
+            left += 1;
+        }
+        let (mut a, mut b) = (old.len(), new.len());
+        while a > left && b > left && same(&old[a - 1], &new[b - 1]) {
+            a -= 1;
+            b -= 1;
+            new[b]["id"] = old[a]["id"].clone();
+        }
+        for index in left..b {
+            new[index]["id"] = if index < a {
+                old[index]["id"].clone()
+            } else {
+                json!(uuid::Uuid::new_v4().to_string())
+            };
+        }
+    }
+    upgrade_document(&mut staged)?;
+    *row = staged;
+    Ok(())
+}
 
 // Match TeX delimiters without changing byte or UTF-16 positions. The
 // Markdown parser still decides whether the pair is inside a code span.
@@ -412,6 +485,17 @@ impl Fragment {
         }
         self.push(slice, None);
     }
+    /// Materialize an edited fragment as a single validated semantic commit.
+    /// The native projection is staged locally so failures preserve the input.
+    pub fn write_document(self, row: &mut Value) -> Result<()> {
+        let mut staged = row.clone();
+        self.write(&mut staged);
+        upgrade_document(&mut staged)?;
+        *row = staged;
+        Ok(())
+    }
+
+    /// Projection-only adapter for historical imports and clipboard fixtures.
     pub fn write(self, row: &mut Value) {
         row["body"] = json!(self.body);
 
@@ -467,131 +551,127 @@ fn export_validated(row: &Value, runs: &[Run]) -> Value {
         .filter(|r| r.kind == "title")
         .map(|r| ((r.start, r.length), &r.value))
         .collect();
-    let tokens: Vec<_> = runs
-        .iter()
-        .map(|r| {
-            let token = match r.kind.as_str() {
-                "bold" => "**",
-                "italic" => "*",
-                "strike" => "~~",
-                "underline" => "++",
-                "code" => "\x60",
-                "url" | "image" | "wiki" => {
-                    let bang = if r.kind == "image" { "!" } else { "" };
-                    if r.kind == "wiki" || (r.kind == "image" && r.value.starts_with("wiki:")) {
-                        let target = if r.kind == "wiki" {
-                            &r.value
+    let tokens: Vec<_> =
+        runs.iter()
+            .map(|r| {
+                let token = match r.kind.as_str() {
+                    "bold" => "**",
+                    "italic" => "*",
+                    "strike" => "~~",
+                    "underline" => "++",
+                    "code" => "\x60",
+                    "url" | "image" | "wiki" => {
+                        let bang = if r.kind == "image" { "!" } else { "" };
+                        if r.kind == "wiki" || (r.kind == "image" && r.value.starts_with("wiki:")) {
+                            let target = if r.kind == "wiki" {
+                                &r.value
+                            } else {
+                                &r.value[5..]
+                            };
+                            return (format!("{bang}[[{target}|"), "]]".into());
+                        }
+                        let title = titles
+                            .get(&(r.start, r.length))
+                            .map(|t| format!(" \"{}\"", t.replace('"', "\\\"")))
+                            .unwrap_or_default();
+                        let dest = if r.value.contains([' ', '(', ')']) {
+                            format!("<{}>", r.value)
                         } else {
-                            &r.value[5..]
+                            r.value.clone()
                         };
-                        return (format!("{bang}[[{target}|"), "]]".into());
+                        return (format!("{bang}["), format!("]({dest}{title})"));
                     }
-                    let title = titles
-                        .get(&(r.start, r.length))
-                        .map(|t| format!(" \"{}\"", t.replace('"', "\\\"")))
-                        .unwrap_or_default();
-                    let dest = if r.value.contains([' ', '(', ')']) {
-                        format!("<{}>", r.value)
-                    } else {
-                        r.value.clone()
-                    };
-                    return (format!("{bang}["), format!("]({dest}{title})"));
-                }
-                "math" if r.value == "tex" => "",
-                "math" => {
-                    if r.value == "2" {
-                        "$$"
-                    } else {
-                        "$"
-                    }
-                }
-                "footnote" => {
-                    return (
-                        "[^".into(),
-                        if r.value == "definition" { "]:" } else { "]" }.into(),
-                    )
-                }
-                "definition" => return (": ".into(), String::new()),
-                "headingAttrs" => return (String::new(), format!(" {}", r.value)),
-                "html" if matches!(r.value.as_str(), "sup" | "sub") => {
-                    return (format!("<{}>", r.value), format!("</{}>", r.value))
-                }
-                "rule" => return ("---".into(), String::new()),
-                "tableRow" => return ("| ".into(), " |".into()),
-                "tableHeader" => {
-                    if runs
-                        .iter()
-                        .any(|p| p.kind == "payload" && p.start == r.start && p.length == r.length)
-                    {
-                        return (String::new(), String::new());
-                    }
-                    let bars = r
-                        .value
-                        .chars()
-                        .map(|v| match v {
-                            'l' => ":---",
-                            'r' => "---:",
-                            'c' => ":---:",
-                            _ => "---",
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    return ("| ".into(), format!(" |\n| {bars} |"));
-                }
-                "highlight" => {
-                    return (
-                        if r.value == "yellow" {
-                            "==".into()
+                    "math" if r.value == "tex" => "",
+                    "math" => {
+                        if r.value == "2" {
+                            "$$"
                         } else {
-                            format!("=={{{}}}", r.value)
-                        },
-                        "==".into(),
-                    )
-                }
-                "heading" => {
-                    return (
-                        format!(
-                            "{} ",
-                            "#".repeat(r.value.parse::<usize>().unwrap_or(1).clamp(1, 6))
-                        ),
-                        String::new(),
-                    )
-                }
-                "quote"
-                    if matches!(
-                        r.value.as_str(),
-                        "NOTE" | "WARNING" | "CAUTION" | "TIP" | "IMPORTANT"
-                    ) =>
-                {
-                    return (format!("> [!{}]\n> ", r.value), String::new())
-                }
-                "html" if r.value == "escape" => return ("\\".into(), String::new()),
-                "quote" => return ("> ".into(), String::new()),
-                "fence" => {
-                    let slice = &body[boundaries[&r.start]..boundaries[&(r.start + r.length)]];
-                    let mut max_ticks = 0usize;
-                    let mut cur = 0usize;
-                    for b in slice.bytes() {
-                        if b == b'`' {
-                            cur += 1;
-                            if cur > max_ticks {
-                                max_ticks = cur;
-                            }
-                        } else {
-                            cur = 0;
+                            "$"
                         }
                     }
-                    let fence = "`".repeat(max_ticks.max(2) + 1);
-                    return (
-                        format!("{fence}{}\n", r.value),
-                        format!("\n{fence}"),
-                    )
-                }
-                _ => "",
-            };
-            (token.to_owned(), token.to_owned())
-        })
-        .collect();
+                    "footnote" => {
+                        return (
+                            "[^".into(),
+                            if r.value == "definition" { "]:" } else { "]" }.into(),
+                        )
+                    }
+                    "definition" => return (": ".into(), String::new()),
+                    "headingAttrs" => return (String::new(), format!(" {}", r.value)),
+                    "html" if matches!(r.value.as_str(), "sup" | "sub") => {
+                        return (format!("<{}>", r.value), format!("</{}>", r.value))
+                    }
+                    "rule" => return ("---".into(), String::new()),
+                    "tableRow" => return ("| ".into(), " |".into()),
+                    "tableHeader" => {
+                        if runs.iter().any(|p| {
+                            p.kind == "payload" && p.start == r.start && p.length == r.length
+                        }) {
+                            return (String::new(), String::new());
+                        }
+                        let bars = r
+                            .value
+                            .chars()
+                            .map(|v| match v {
+                                'l' => ":---",
+                                'r' => "---:",
+                                'c' => ":---:",
+                                _ => "---",
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        return ("| ".into(), format!(" |\n| {bars} |"));
+                    }
+                    "highlight" => {
+                        return (
+                            if r.value == "yellow" {
+                                "==".into()
+                            } else {
+                                format!("=={{{}}}", r.value)
+                            },
+                            "==".into(),
+                        )
+                    }
+                    "heading" => {
+                        return (
+                            format!(
+                                "{} ",
+                                "#".repeat(r.value.parse::<usize>().unwrap_or(1).clamp(1, 6))
+                            ),
+                            String::new(),
+                        )
+                    }
+                    "quote"
+                        if matches!(
+                            r.value.as_str(),
+                            "NOTE" | "WARNING" | "CAUTION" | "TIP" | "IMPORTANT"
+                        ) =>
+                    {
+                        return (format!("> [!{}]\n> ", r.value), String::new())
+                    }
+                    "html" if r.value == "escape" => return ("\\".into(), String::new()),
+                    "quote" => return ("> ".into(), String::new()),
+                    "fence" => {
+                        let slice = &body[boundaries[&r.start]..boundaries[&(r.start + r.length)]];
+                        let mut max_ticks = 0usize;
+                        let mut cur = 0usize;
+                        for b in slice.bytes() {
+                            if b == b'`' {
+                                cur += 1;
+                                if cur > max_ticks {
+                                    max_ticks = cur;
+                                }
+                            } else {
+                                cur = 0;
+                            }
+                        }
+                        let fence = "`".repeat(max_ticks.max(2) + 1);
+                        return (format!("{fence}{}\n", r.value), format!("\n{fence}"));
+                    }
+                    _ => "",
+                };
+                (token.to_owned(), token.to_owned())
+            })
+            .collect();
     let mut open: Vec<usize> = vec![];
     let mut out = String::new();
     let mut idx = 0;
@@ -800,7 +880,10 @@ mod tests {
                 {"kind":"fence","start":11,"length":5,"value":"rust"}
             ]
         }));
-        assert_eq!(export(&row)["body"], "🌱\n````swift\na```\n````\n한글\n`````rust\nb````\n`````");
+        assert_eq!(
+            export(&row)["body"],
+            "🌱\n````swift\na```\n````\n한글\n`````rust\nb````\n`````"
+        );
     }
     #[test]
     fn inline_renderer_payloads_round_trip() {

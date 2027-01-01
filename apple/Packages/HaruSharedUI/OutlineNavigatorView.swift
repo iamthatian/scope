@@ -27,17 +27,24 @@ final class OutlineNavigatorModel: ObservableObject {
     private(set) var nativeBlocks: SemanticBlocks?
     private(set) var committedPayload: SemanticDocumentV3?
 
-    init(executor: @escaping EditorSession.RustExecutor = { haruCommand(input: $0) }) {
-        self.session = EditorSession(executor: executor)
+    private let executor: EditorSession.RustExecutor
+
+    init(document: EditorSession.DocumentState,
+         executor: @escaping EditorSession.RustExecutor = { haruCommand(input: $0) }) {
+        self.executor = executor
+        self.session = EditorSession(document: document, executor: executor)
     }
 
     /// Synchronizes the Rust V3 `EditorSession` from a live note's body/blocks.
     func sync(noteID: String, revision: Int64, body: String, richBlocks: SemanticBlocks?,
-              document: EditorSession.DocumentState? = nil, typed: SemanticDocumentV3? = nil) {
-        if let document, document !== session.document {
-            session = EditorSession(document: document, executor: { haruCommand(input: $0) })
+              document: EditorSession.DocumentState, typed: SemanticDocumentV3? = nil) {
+        if document !== session.document {
+            session = EditorSession(document: document, executor: executor)
         }
         lastError = nil
+        committedPayload = nil
+        nativeBlocks = nil
+        narrowedTitle = nil
         do {
             try session.synchronizeRecord(id: noteID, revision: revision, body: body,
                 blocks: richBlocks, typed: typed)
@@ -78,7 +85,7 @@ final class OutlineNavigatorModel: ObservableObject {
     }
 
     /// Executes an atomic Rust V3 outline transformation (`MoveUp`, `MoveDown`, `Promote`, `Demote`)
-    /// and returns the reprojected plain/Markdown body so the host editor can commit it.
+    /// and publishes the native projection only after Rust validates the result.
     func applyOutlineCommand(_ opName: String, headingID: String) -> String? {
         lastError = nil
         do {
@@ -87,20 +94,12 @@ final class OutlineNavigatorModel: ObservableObject {
             let draft = session.draftForNativeInput()
             try draft.install(original, revision: session.revision)
             _ = try draft.applyOutlineCommand([opName: headingID])
-            let result: String
-            let nextBlocks: SemanticBlocks?
-            if let nativeBlocks {
-                let reordered = try Self.reorder(nativeBlocks, using: draft)
-                result = reordered.blocks.map(\.text).joined()
-                nextBlocks = reordered
-            } else {
-                guard session.document.canRenderMarkdown, let text = Self.renderMarkdownBody(from: draft.documentJSON)
-                else { throw CocoaError(.coderReadCorrupt) }
-                result = text
-                nextBlocks = nil
-            }
             guard let json = draft.documentJSON else { throw CocoaError(.coderReadCorrupt) }
             let typed = try SemanticDocumentV3(validating: json)
+            guard nativeBlocks != nil else { throw CocoaError(.coderReadCorrupt) }
+            let projection = try typed.nativeProjection(using: executor)
+            let result = projection.body
+            let nextBlocks = projection.blocks
             try session.publishNativeInput(draft)
             committedPayload = typed
             session.document.recordProjection(body: result, blocks: nextBlocks)
@@ -166,64 +165,6 @@ final class OutlineNavigatorModel: ObservableObject {
         entries = result
         narrowedTitle = activeNarrowTitle
     }
-
-    /// Outline operations reorder existing blocks or change heading levels.
-    /// Refuse lossy projections when a source block cannot be accounted for.
-    private static func reorder(_ source: SemanticBlocks, using draft: EditorSession) throws -> SemanticBlocks {
-        var remaining = [String: SemanticBlocks.Block]()
-        for block in source.blocks {
-            guard remaining.updateValue(block, forKey: block.id) == nil else { throw CocoaError(.coderReadCorrupt) }
-        }
-        let levels = Dictionary(uniqueKeysWithValues: draft.outline.map { ($0.headingID, $0.level) })
-        var ordered = [SemanticBlocks.Block]()
-        for node in draft.projection.nodes {
-            guard var block = remaining.removeValue(forKey: node.nodeID) else { continue }
-            if let level = levels[node.nodeID] {
-                for i in block.marks.indices where block.marks[i].kind == "heading" {
-                    block.marks[i].value = String(level)
-                }
-            }
-            ordered.append(block)
-        }
-        guard remaining.isEmpty, !ordered.isEmpty else { throw CocoaError(.coderInvalidValue) }
-        let trailingBreak = source.blocks.last?.text.hasSuffix("\n") == true
-        for i in ordered.indices {
-            let needsBreak = i != ordered.count - 1 || trailingBreak
-            if needsBreak && !ordered[i].text.hasSuffix("\n") { ordered[i].text.append("\n") }
-            if !needsBreak && ordered[i].text.hasSuffix("\n") {
-                ordered[i].text.removeLast()
-                let count = ordered[i].text.utf16.count
-                ordered[i].marks = ordered[i].marks.compactMap { mark in
-                    var adjusted = mark
-                    adjusted.length = min(mark.length, count - mark.start)
-                    return adjusted.length > 0 ? adjusted : nil
-                }
-            }
-        }
-        return try JSONDecoder().decode(SemanticBlocks.self, from: JSONEncoder().encode(ordered))
-    }
-
-    private static func renderMarkdownBody(from documentJSON: [String: Any]?) -> String? {
-        guard let nodes = documentJSON?["nodes"] as? [[String: Any]] else { return nil }
-        var lines: [String] = []
-        lines.reserveCapacity(nodes.count)
-        for node in nodes {
-            let kind = node["kind"] as? String ?? "paragraph"
-            if kind == "heading",
-               let level = node["level"] as? Int,
-               let content = node["content"] as? [String: Any],
-               let text = content["text"] as? String {
-                let prefix = String(repeating: "#", count: max(1, min(6, level)))
-                lines.append("\(prefix) \(text)")
-            } else if let content = node["content"] as? [String: Any],
-                      let text = content["text"] as? String {
-                lines.append(text)
-            } else if let source = node["source"] as? String {
-                lines.append(source)
-            }
-        }
-        return lines.joined(separator: "\n")
-    }
 }
 
 /// Dedicated Haru Editor V3 Outline Navigator sidebar view (V3 Part VI, Sections 22–26).
@@ -241,7 +182,22 @@ struct OutlineNavigatorView: View {
     var onJumpToOffset: ((Int) -> Void)? = nil
     var onApplyBody: ((String, SemanticBlocks?, SemanticDocumentV3?) -> Void)? = nil
 
-    @StateObject private var model = OutlineNavigatorModel()
+    @StateObject private var model: OutlineNavigatorModel
+
+    init(noteID: String, revision: Int64, bodyText: String, richBlocks: SemanticBlocks?,
+         document: EditorSession.DocumentState, typed: SemanticDocumentV3?,
+         onJumpToOffset: ((Int) -> Void)? = nil,
+         onApplyBody: ((String, SemanticBlocks?, SemanticDocumentV3?) -> Void)? = nil) {
+        self.noteID = noteID
+        self.revision = revision
+        self.bodyText = bodyText
+        self.richBlocks = richBlocks
+        self.document = document
+        self.typed = typed
+        self.onJumpToOffset = onJumpToOffset
+        self.onApplyBody = onApplyBody
+        _model = StateObject(wrappedValue: OutlineNavigatorModel(document: document))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -310,15 +266,15 @@ struct OutlineNavigatorView: View {
                 .padding(.top, 4)
             }
         }
-        .onAppear {
-            model.sync(noteID: noteID, revision: revision, body: bodyText, richBlocks: richBlocks, document: document, typed: typed)
-        }
-        .onChange(of: revision) {
-            model.sync(noteID: noteID, revision: revision, body: bodyText, richBlocks: richBlocks, document: document, typed: typed)
-        }
-        .onChange(of: bodyText) {
-            model.sync(noteID: noteID, revision: revision, body: bodyText, richBlocks: richBlocks, document: document, typed: typed)
-        }
+        .onChange(of: ObjectIdentifier(document), initial: true) { synchronize() }
+        .onChange(of: noteID) { synchronize() }
+        .onChange(of: revision) { synchronize() }
+        .onChange(of: bodyText) { synchronize() }
+    }
+
+    private func synchronize() {
+        model.sync(noteID: noteID, revision: revision, body: bodyText,
+                   richBlocks: richBlocks, document: document, typed: typed)
     }
 
     private func outlineRow(_ entry: OutlineNavigatorModel.Entry) -> some View {
@@ -397,5 +353,28 @@ struct OutlineNavigatorView: View {
         case .children: return "chevron.down.circle"
         case .subtree: return "chevron.down"
         }
+    }
+}
+
+private extension SemanticDocumentV3 {
+    struct ProjectionRequest: Encodable {
+        let action = "editorV3"
+        let op = "nativeProjection"
+        let doc: SemanticDocumentV3
+    }
+
+    struct NativeProjection: Decodable {
+        let body: String
+        let blocks: SemanticBlocks
+    }
+
+    @MainActor
+    func nativeProjection(using execute: EditorSession.RustExecutor) throws -> NativeProjection {
+        let request = try JSONEncoder().encode(ProjectionRequest(doc: self))
+        let response = execute(String(decoding: request, as: UTF8.self))
+        let projection = try JSONDecoder().decode(NativeProjection.self, from: Data(response.utf8))
+        guard projection.blocks.blocks.map(\.text).joined().utf8.elementsEqual(projection.body.utf8)
+        else { throw CocoaError(.coderReadCorrupt) }
+        return projection
     }
 }

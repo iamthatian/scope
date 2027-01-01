@@ -50,6 +50,158 @@ pub fn haru_protected_command(input: String, key: Vec<u8>) -> String {
         .to_string()
 }
 
+/// Open only a caller-owned private copy, run the storage upgrade, and return
+/// aggregate validation data. Key material never leaves this process.
+#[uniffi::export]
+pub fn haru_v3_dry_run(domain: String, source_path: String, work_path: String, key: Vec<u8>) -> String {
+    let key = zeroize::Zeroizing::new(key);
+    let run = || -> Result<serde_json::Value, String> {
+        let source = std::path::Path::new(&source_path);
+        let work = std::path::Path::new(&work_path);
+        let work_parent = work
+            .parent()
+            .ok_or_else(|| "Invalid private dry-run path".to_owned())?;
+        let temp_root = std::fs::canonicalize(std::env::temp_dir())
+            .map_err(|_| "Cannot verify private temporary directory".to_owned())?;
+        let canonical_parent = std::fs::canonicalize(work_parent)
+            .map_err(|_| "Cannot verify private dry-run directory".to_owned())?;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        if !canonical_parent.starts_with(&temp_root)
+            || !work_parent
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("HaruV3DryRun-"))
+            || work_parent.metadata().is_err()
+            || source.file_name() != work.file_name()
+            || work.exists()
+        {
+            return Err("V3 dry-run accepts only a new private temporary copy".into());
+        }
+        #[cfg(unix)]
+        if work_parent
+            .metadata()
+            .map_err(|_| "Cannot inspect private dry-run directory".to_owned())?
+            .permissions()
+            .mode()
+            & 0o077
+            != 0
+        {
+            return Err("V3 dry-run directory must be private".into());
+        }
+        let domain = match domain.as_str() {
+            "Notes" => haru_model::Domain::Notes,
+            "Tasks" => haru_model::Domain::Tasks,
+            "Journal" => haru_model::Domain::Journal,
+            _ => return Err("Unknown library domain".into()),
+        };
+        let before = haru_storage::Store::inspect_encrypted_content_totals(&source_path, domain, &key)
+            .map_err(|error| error.to_string())?;
+        let expected_app_id = match domain {
+            haru_model::Domain::Tasks => 101,
+            haru_model::Domain::Notes => 102,
+            haru_model::Domain::Journal => 103,
+        };
+        if before.application_id != expected_app_id || before.integrity != "ok" {
+            return Err("Copied library identity or integrity check failed".into());
+        }
+        haru_storage::Store::copy_encrypted_snapshot(&source_path, &work_path, &key)
+            .map_err(|error| error.to_string())?;
+        let copied = haru_storage::Store::inspect_encrypted_content_totals(&work_path, domain, &key)
+            .map_err(|error| error.to_string())?;
+        if before != copied {
+            return Err("SQLCipher copy did not preserve source snapshot totals".into());
+        }
+        let store = haru_core::Store::open_encrypted(&work_path, domain, &key)
+            .map_err(|error| error.to_string())?;
+        let summary = store
+            .v3_dry_run_summary()
+            .map_err(|error| error.to_string())?;
+        drop(store);
+        let after = haru_storage::Store::inspect_encrypted_content_totals(&work_path, domain, &key)
+            .map_err(|error| error.to_string())?;
+        if before.rows != after.rows
+            || before.revision_sum != after.revision_sum
+            || before.attachment_references != after.attachment_references
+            || before.media_rows != after.media_rows
+            || before.media_bytes != after.media_bytes
+            || after.integrity != "ok"
+        {
+            return Err(format!(
+                "V3 conversion conservation failed: before_rows={} after_rows={} before_revision_sum={} after_revision_sum={} before_attachment_refs={} after_attachment_refs={} before_media_rows={} after_media_rows={} before_media_bytes={} after_media_bytes={} after_integrity={}",
+                before.rows,
+                after.rows,
+                before.revision_sum,
+                after.revision_sum,
+                before.attachment_references,
+                after.attachment_references,
+                before.media_rows,
+                after.media_rows,
+                before.media_bytes,
+                after.media_bytes,
+                after.integrity
+            ));
+        }
+        if summary.schema != 16
+            || summary.v3 != summary.documents
+            || summary.invalid != 0
+            || summary.recovery_tickets != 0
+            || summary.recovery_only
+        {
+            return Err(format!(
+                "Copied library did not pass V3 validation: schema={} rows={} documents={} typed_rows={} v3={} legacy={} invalid={} recovery_tickets={} recovery_only={} recovery_reasons={}",
+                summary.schema,
+                summary.rows,
+                summary.documents,
+                summary.typed_rows,
+                summary.v3,
+                summary.legacy,
+                summary.invalid,
+                summary.recovery_tickets,
+                summary.recovery_only,
+                summary.recovery_reasons.join(",")
+            ));
+        }
+        serde_json::to_value(serde_json::json!({
+            "schema": summary.schema,
+            "rows": summary.rows,
+            "documents": summary.documents,
+            "typed_rows": summary.typed_rows,
+            "v3": summary.v3,
+            "legacy": summary.legacy,
+            "invalid": summary.invalid,
+            "recovery_tickets": summary.recovery_tickets,
+            "recovery_only": summary.recovery_only,
+            "media_rows": summary.media_rows,
+            "media_bytes": summary.media_bytes,
+            "revision_sum": summary.revision_sum,
+            "attachment_references": summary.attachment_references,
+            "integrity": after.integrity,
+            "conservation": "passed"
+        }))
+        .map_err(|error| error.to_string())
+    };
+    match run() {
+        Ok(summary) => serde_json::json!({"summary": summary}).to_string(),
+        Err(error) => serde_json::json!({"error": error}).to_string(),
+    }
+}
+
+/// Inspect the live encrypted source through a read-only SQLCipher connection.
+#[uniffi::export]
+pub fn haru_v3_inspect(domain: String, path: String, key: Vec<u8>) -> String {
+    let key = zeroize::Zeroizing::new(key);
+    let domain = match domain.as_str() {
+        "Notes" => haru_model::Domain::Notes,
+        "Tasks" => haru_model::Domain::Tasks,
+        "Journal" => haru_model::Domain::Journal,
+        _ => return serde_json::json!({"error":"Unknown library domain"}).to_string(),
+    };
+    match haru_storage::Store::inspect_encrypted_v3_summary(&path, domain, &key) {
+        Ok(summary) => serde_json::json!({"summary": summary}).to_string(),
+        Err(error) => serde_json::json!({"error":error.to_string()}).to_string(),
+    }
+}
+
 /// Signed app host only. Resolve the database and Keychain material inside
 /// the owning sandbox. The child cannot direct a command to another domain.
 #[uniffi::export]
@@ -107,10 +259,12 @@ pub fn haru_automation(
         let reply = haru_core::execute(&mut store, &grant, &command, index.as_deref())?;
         Ok(serde_json::json!({"result":reply,"changed":command.required()!=haru_api::Access::Read}))
     };
-    perform()
-        .unwrap_or_else(command_error)
-        .to_string()
+    perform().unwrap_or_else(command_error).to_string()
 }
+
+#[cfg(test)]
+#[path = "v3_dry_run_tests.rs"]
+mod v3_dry_run_tests;
 
 #[cfg(test)]
 mod tests {
@@ -161,7 +315,7 @@ mod tests {
             };
             assert_eq!(native(json!({"action":"load"}))["rows"][0], *row);
             let mut updated = row.clone();
-            updated["body"] = json!("native edit");
+            haru_model::rich::replace_plain_text(&mut updated, "native edit").unwrap();
             updated["revision"] = json!(2);
             assert_eq!(
                 native(json!({"action":"save","data":updated.to_string()})),
@@ -462,7 +616,8 @@ pub fn haru_validate_task_draft(draft_json: String, catalog_json: String) -> Str
     let catalog: haru_model::composer::CatalogSnapshot =
         serde_json::from_str(&catalog_json).unwrap_or_default();
     let validation = haru_model::composer::validate_draft(&draft, &catalog);
-    serde_json::to_string(&validation).unwrap_or_else(|_| r#"{"valid":false,"errors":["Invalid draft"]}"#.into())
+    serde_json::to_string(&validation)
+        .unwrap_or_else(|_| r#"{"valid":false,"errors":["Invalid draft"]}"#.into())
 }
 
 include!(concat!(env!("OUT_DIR"), "/operations.rs"));

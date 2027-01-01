@@ -2,12 +2,9 @@ use haru_model::{Domain, Result};
 use rusqlite::Connection;
 use serde_json::Value;
 
-pub(crate) const SCHEMA_VERSION: i64 = 15;
+pub(crate) const SCHEMA_VERSION: i64 = 16;
 
 pub struct Store {
-    /// Explicit per-instance opt-in for semantic V3 persistence and projection.
-    /// Defaults off, even for libraries that contain V3 replication snapshots.
-    pub(crate) editor_v3_enabled: bool,
     pub(crate) recovery_only: bool,
     pub(crate) auto_complete_parent: Option<bool>,
     pub(crate) ranked: std::cell::RefCell<Option<crate::search::Ranking>>,
@@ -21,23 +18,151 @@ pub struct Store {
     pub(crate) table: &'static str,
     pub(crate) domain: Domain,
 }
-fn stored_row(data: &str, allow_v3: bool) -> Result<Value> {
+
+/// Content-free summary used by the signed app's private V3 dry-run command.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct V3DryRunSummary {
+    pub schema: i64,
+    pub rows: usize,
+    pub documents: usize,
+    pub typed_rows: usize,
+    pub v3: usize,
+    pub legacy: usize,
+    pub invalid: usize,
+    pub recovery_tickets: i64,
+    pub recovery_reasons: Vec<String>,
+    pub recovery_only: bool,
+    pub media_rows: i64,
+    pub media_bytes: i64,
+    pub revision_sum: i64,
+    pub attachment_references: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct EncryptedContentTotals {
+    pub application_id: i64,
+    pub schema: i64,
+    pub rows: i64,
+    pub revision_sum: i64,
+    pub attachment_references: i64,
+    pub media_rows: i64,
+    pub media_bytes: i64,
+    pub integrity: String,
+}
+fn stored_row(data: &str) -> Result<Value> {
     let row: Value = serde_json::from_str(data)?;
-    if row.get("richRuns").is_some()
-        || row
-            .get("richVersion")
-            .is_some_and(|v| v != 2 && !(allow_v3 && v == 3))
-    {
+    if row.get("richRuns").is_some() || row.get("richVersion").is_some_and(|v| v != 2 && v != 3) {
         return Err("Unsupported document version".into());
     }
     Ok(row)
 }
 
-fn editor_v3_storage_requested() -> bool {
-    matches!(
-        std::env::var("HARU_EDITOR_V3_STORAGE").as_deref(),
-        Ok("1" | "true" | "TRUE")
-    )
+fn logical_attachment_references(db: &rusqlite::Connection, table: &str) -> Result<i64> {
+    let mut query = db.prepare(&format!("SELECT data FROM {table}"))?;
+    let raw_rows: Vec<String> = query
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(query);
+    let mut total = 0i64;
+    for raw in raw_rows {
+        let row: Value = serde_json::from_str(&raw)?;
+        let unique = crate::media::row_references(&row)
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>();
+        total += unique.len() as i64;
+    }
+    Ok(total)
+}
+
+fn summarize_v3_db(
+    db: &rusqlite::Connection,
+    domain: Domain,
+    table: &str,
+    recovery_only: bool,
+) -> Result<V3DryRunSummary> {
+    let schema: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let mut query = db.prepare(&format!("SELECT data FROM {table} ORDER BY rowid"))?;
+    let raw_rows: Vec<String> = query
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(query);
+    let mut rows = 0usize;
+    let mut documents = 0usize;
+    let mut typed_rows = 0usize;
+    let mut v3 = 0usize;
+    let mut legacy = 0usize;
+    let mut invalid = 0usize;
+    for raw in raw_rows {
+        rows += 1;
+        let row = stored_row(&raw)?;
+        let mut valid = haru_model::validate(domain, &row).is_ok();
+        if row.get("kind").is_none() {
+            documents += 1;
+            if row["richVersion"] == 3 && row["richDocumentV3"].is_object() {
+                v3 += 1;
+                valid &= haru_model::rich::runs(&row).is_ok();
+            } else {
+                legacy += 1;
+            }
+        } else {
+            typed_rows += 1;
+        }
+        if !valid {
+            invalid += 1;
+        }
+    }
+    let recovery_tickets: i64 = if db.table_exists(None, "document_recovery")? {
+        db.query_row(
+            "SELECT count(*) FROM document_recovery WHERE resolved<>1",
+            [],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    let recovery_reasons = if db.table_exists(None, "document_recovery")? {
+        let mut query = db.prepare(
+            "SELECT coalesce(reason_code,'unknown'), count(*)
+             FROM document_recovery WHERE resolved<>1
+             GROUP BY coalesce(reason_code,'unknown') ORDER BY 1",
+        )?;
+        let reasons = query
+            .query_map([], |r| {
+                Ok(format!("{}={}", r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        reasons
+    } else {
+        Vec::new()
+    };
+    let (media_rows, media_bytes): (i64, i64) = if db.table_exists(None, "media")? {
+        db.query_row(
+            "SELECT count(*), coalesce(sum(length(payload)),0) FROM media",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+    } else {
+        (0, 0)
+    };
+    let revision_sql = format!("SELECT coalesce(sum(revision),0) FROM {table}");
+    let revision_sum: i64 = db.query_row(&revision_sql, [], |r| r.get(0))?;
+    let attachment_references = logical_attachment_references(db, table)?;
+    Ok(V3DryRunSummary {
+        schema,
+        rows,
+        documents,
+        typed_rows,
+        v3,
+        legacy,
+        invalid,
+        recovery_tickets,
+        recovery_reasons,
+        recovery_only,
+        media_rows,
+        media_bytes,
+        revision_sum,
+        attachment_references,
+    })
 }
 
 // Schema 13 is the last pre-production upgrade. Every subsequent upgrade
@@ -48,39 +173,95 @@ fn finish_upgrade(
     table: &str,
     previous: i64,
     target: i64,
+    peer: u64,
 ) -> Result<()> {
     if previous >= target {
         return Ok(());
     }
     let migrated = crate::migrations::migrate_v1_rows(tx, domain, table)?;
     if previous >= 13 {
-        crate::reconciliation::rebuild(tx, domain, table, editor_v3_storage_requested())?;
-        crate::migrations::reprocess_quarantined_packets(
-            tx,
-            domain,
-            table,
-            editor_v3_storage_requested(),
-        )?;
+        crate::migrations::migrate_v2_rows(tx, domain, table, peer)?;
+        crate::reconciliation::rebuild(tx, domain, table, peer)?;
+        crate::migrations::reprocess_quarantined_packets(tx, domain, table, peer)?;
     } else {
         if migrated > 0 {
             tx.execute_batch("DROP TABLE IF EXISTS search_text; DROP TABLE IF EXISTS search_ids;")?;
             crate::search::build(tx, table)?;
         }
         crate::search::migrate(tx)?;
+        // The row migration updates the ranked search index, which older
+        // databases do not have until search::migrate completes.
+        crate::migrations::migrate_v2_rows(tx, domain, table, peer)?;
     }
     tx.pragma_update(None, "user_version", target)?;
     Ok(())
 }
 
 impl Store {
-    /// Enables semantic V3 read, write, and replication for this Store instance.
-    /// The default remains disabled for compatibility with V2-only clients.
-    pub fn set_editor_v3_enabled(&mut self, enabled: bool) {
-        self.editor_v3_enabled = enabled;
+    pub fn copy_encrypted_snapshot(source: &str, target: &str, key: &[u8]) -> Result<()> {
+        crate::cipher::copy_encrypted_snapshot(
+            std::path::Path::new(source),
+            std::path::Path::new(target),
+            key,
+        )
     }
 
-    pub fn editor_v3_enabled(&self) -> bool {
-        self.editor_v3_enabled
+    /// Read a SQLCipher library without running upgrades or opening it writable.
+    pub fn inspect_encrypted_content_totals(
+        path: &str,
+        domain: Domain,
+        key: &[u8],
+    ) -> Result<EncryptedContentTotals> {
+        let raw_key = crate::cipher::raw_key(key)?;
+        let db = crate::cipher::keyed_readonly(std::path::Path::new(path), &raw_key)?;
+        let table = match domain {
+            Domain::Notes => "notes",
+            Domain::Tasks => "tasks",
+            Domain::Journal => "entries",
+        };
+        let application_id: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        let schema: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        let sql = format!(
+            "SELECT count(*), coalesce(sum(revision),0) FROM {table}"
+        );
+        let (rows, revision_sum): (i64, i64) =
+            db.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let attachment_references = logical_attachment_references(&db, table)?;
+        let (media_rows, media_bytes): (i64, i64) = if db.table_exists(None, "media")? {
+            db.query_row(
+                "SELECT count(*), coalesce(sum(length(payload)),0) FROM media",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        } else {
+            (0, 0)
+        };
+        Ok(EncryptedContentTotals {
+            application_id,
+            schema,
+            rows,
+            revision_sum,
+            attachment_references,
+            media_rows,
+            media_bytes,
+            integrity,
+        })
+    }
+
+    pub fn inspect_encrypted_v3_summary(
+        path: &str,
+        domain: Domain,
+        key: &[u8],
+    ) -> Result<V3DryRunSummary> {
+        let raw_key = crate::cipher::raw_key(key)?;
+        let db = crate::cipher::keyed_readonly(std::path::Path::new(path), &raw_key)?;
+        let table = match domain {
+            Domain::Notes => "notes",
+            Domain::Tasks => "tasks",
+            Domain::Journal => "entries",
+        };
+        summarize_v3_db(&db, domain, table, false)
     }
 
     pub fn set_auto_complete_parent(&mut self, enabled: Option<bool>) {
@@ -116,6 +297,11 @@ impl Store {
         let encrypted = u8::from(self.key_id.is_some());
         Ok(format!("integrity=ok rows={rows} documents={docs} outbound={outbound} inbox={inbox} bound={bound} cursor={cursor} encrypted={encrypted}"))
     }
+
+    /// Summarize a converted copy without returning document data or identifiers.
+    pub fn v3_dry_run_summary(&self) -> Result<V3DryRunSummary> {
+        summarize_v3_db(&self.db, self.domain, self.table, self.recovery_only)
+    }
     pub fn version(&self) -> Result<i64> {
         Ok(self
             .db
@@ -127,7 +313,7 @@ impl Store {
             [id],
             |r| r.get(0),
         )?;
-        stored_row(&data, self.editor_v3_enabled)
+        stored_row(&data)
     }
     pub fn open(path: &str, domain: Domain) -> Result<Self> {
         let checkpoint_ctx = (path != ":memory:").then(|| (std::path::Path::new(path), None));
@@ -168,7 +354,6 @@ impl Store {
             }
         };
         Ok(Self {
-            editor_v3_enabled: editor_v3_storage_requested(),
             recovery_only,
             auto_complete_parent: None,
             ranked: Default::default(),
@@ -246,7 +431,7 @@ impl Store {
         if domain == Domain::Tasks && version >= 2 && version < 12 {
             crate::identifiers::migrate_sequential(&tx, peer as u64)?;
         }
-        finish_upgrade(&tx, domain, table, version, SCHEMA_VERSION)?;
+        finish_upgrade(&tx, domain, table, version, SCHEMA_VERSION, peer as u64)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS automation_log(
             seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL,
@@ -301,7 +486,7 @@ impl Store {
         )?;
         let mut entries = Vec::new();
         for data in query.query_map([start - 1.0, end + 1.0], |r| r.get::<_, String>(0))? {
-            entries.push(stored_row(&data?, self.editor_v3_enabled)?);
+            entries.push(stored_row(&data?)?);
         }
         Ok(entries)
     }
@@ -314,13 +499,13 @@ impl Store {
         for s in q.query_map([], |r| r.get::<_, String>(0))? {
             let data = s?;
             if self.recovery_only {
-                if let Ok(row) = stored_row(&data, self.editor_v3_enabled) {
+                if let Ok(row) = stored_row(&data) {
                     if haru_model::validate(self.domain, &row).is_ok() {
                         rows.push(row);
                     }
                 }
             } else {
-                rows.push(stored_row(&data, self.editor_v3_enabled)?);
+                rows.push(stored_row(&data)?);
             }
         }
         Ok(rows)
@@ -346,7 +531,7 @@ impl Store {
         let mut q=tx.prepare(&format!("SELECT data FROM {} WHERE id IN (SELECT entity FROM recent_changes WHERE generation>?) ORDER BY rowid",self.table))?;
         let mut rows = vec![];
         for result in q.query_map([since], |r| r.get::<_, String>(0))? {
-            let row = stored_row(&result?, self.editor_v3_enabled)?;
+            let row = stored_row(&result?)?;
             if row.get("kind").is_some()
                 || row["purged"] == true
                 || row["collectionID"]
@@ -429,7 +614,7 @@ mod upgrade_tests {
             tx.execute_batch(
                 "UPDATE tasks SET data=json_set(data,'$.body','private draft') WHERE id='second'",
             )?;
-            finish_upgrade(&tx, Domain::Tasks, "tasks", SCHEMA_VERSION, next)?;
+            finish_upgrade(&tx, Domain::Tasks, "tasks", SCHEMA_VERSION, next, 1)?;
             assert!(tx
                 .query_row(
                     "SELECT original FROM document_recovery WHERE entity='second'",
@@ -450,7 +635,7 @@ mod upgrade_tests {
         let tx = store
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        finish_upgrade(&tx, Domain::Tasks, "tasks", SCHEMA_VERSION, next)?;
+        finish_upgrade(&tx, Domain::Tasks, "tasks", SCHEMA_VERSION, next, 1)?;
         tx.commit()?;
         assert_eq!(
             store

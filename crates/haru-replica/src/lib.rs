@@ -18,11 +18,23 @@ pub fn decode(encoded: &str) -> Result<Vec<u8>> {
 pub fn key(bytes: &[u8]) -> String {
     format!("u1-{:x}", Sha256::digest(bytes))
 }
+
+fn v3_bootstrap_peer(domain: Domain, id: &str) -> u64 {
+    let digest = Sha256::digest(format!("haru-v3-bootstrap:{}:{id}", domain.name()));
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(bytes) | (1 << 63)
+}
 pub struct Change {
     pub snapshot: Vec<u8>,
     pub payload: Vec<u8>,
 }
 pub struct Document(LoroDoc);
+
+/// Packet format 12 carries a V3 semantic tree update inside the standard
+/// domain/entity/delta envelope. Formats 1–11 remain readable for history and
+/// migration.
+const PACKET_FORMAT_V3: i64 = 12;
 
 impl Document {
     pub fn restore(snapshot: Option<&[u8]>) -> Result<Self> {
@@ -30,20 +42,7 @@ impl Document {
             Some(bytes) => LoroDoc::from_snapshot(bytes).map_err(haru_model::Error::replica)?,
             None => LoroDoc::new(),
         };
-        let mut styles = loro::StyleConfigMap::new();
-        for key in body::STYLES
-            .into_iter()
-            .chain(std::iter::once(body::EMBED))
-            .chain(inline::KEYS)
-        {
-            styles.insert(
-                key.into(),
-                loro::StyleConfig {
-                    expand: loro::ExpandType::None,
-                },
-            );
-        }
-        doc.config_text_style(styles);
+        editor_tree::configure_styles(&doc);
         Ok(Self(doc))
     }
     pub fn rich_version(&self) -> Option<i64> {
@@ -60,8 +59,12 @@ impl Document {
     }
     pub fn is_v3(&self) -> bool {
         matches!(
-            self.0.get_map("fields").get("v:richVersion")
-                .map(|v| v.get_deep_value().to_json_value()).as_ref().and_then(Value::as_str),
+            self.0
+                .get_map("fields")
+                .get("v:richVersion")
+                .map(|v| v.get_deep_value().to_json_value())
+                .as_ref()
+                .and_then(Value::as_str),
             Some("3")
         )
     }
@@ -75,9 +78,16 @@ impl Document {
         v3: &haru_model::editor_v3::DocumentV3,
         peer: u64,
     ) -> Result<Change> {
+        haru_model::editor_v3::validate(v3)?;
         self.0
             .set_peer_id(peer)
             .map_err(haru_model::Error::replica)?;
+        let already_v3 = self.is_v3();
+        let bootstrap = if already_v3 {
+            None
+        } else {
+            self.legacy_v3_bootstrap(domain, id)?
+        };
         let before = self.0.oplog_vv();
         let fields = self.0.get_map("fields");
         let old = fields.get_deep_value().to_json_value();
@@ -94,18 +104,16 @@ impl Document {
         fields
             .insert("v:richVersion", "3")
             .map_err(haru_model::Error::replica)?;
-        let tree_replica = editor_tree::EditorTreeReplica::from_loro_doc(self.0.clone());
-        tree_replica.load_v3(v3)?;
-        let payload = self
-            .0
-            .export(ExportMode::Updates {
-                from: std::borrow::Cow::Owned(before),
-            })
-            .map_err(haru_model::Error::replica)?;
-        Ok(Change {
-            snapshot: self.snapshot()?,
-            payload,
-        })
+        if let Some(bootstrap) = bootstrap {
+            let snapshot = bootstrap
+                .export(ExportMode::Snapshot)
+                .map_err(haru_model::Error::replica)?;
+            self.0
+                .import(&snapshot)
+                .map_err(haru_model::Error::replica)?;
+        }
+        editor_tree::EditorTreeReplica::from_loro_doc(self.0.clone()).load_v3(v3)?;
+        self.finish_change(domain, id, &before, false, true)
     }
     /// Projects this entity's V3 semantic document directly from `v3_doc`.
     pub fn read_v3(&self) -> Result<haru_model::editor_v3::DocumentV3> {
@@ -114,6 +122,29 @@ impl Document {
         }
         let tree_replica = editor_tree::EditorTreeReplica::from_loro_doc(self.0.clone());
         tree_replica.project_v3()
+    }
+
+    fn legacy_v3_bootstrap(&self, domain: Domain, id: &str) -> Result<Option<LoroDoc>> {
+        let fields = self.0.get_map("fields").get_deep_value().to_json_value();
+        if fields.get("id").is_none() {
+            return Ok(None);
+        }
+        if fields["id"] != id || fields["domain"] != domain.name() {
+            return Err("Mismatched document".into());
+        }
+        if self.is_v3() {
+            return Ok(None);
+        }
+        let mut legacy = self.project(domain, id, 0)?;
+        if !legacy["richBlocks"].is_array() {
+            let runs = inline::Runs::rich(&self.0.get_text("body"));
+            haru_model::rich::set_runs(&mut legacy, runs);
+        }
+        let baseline = haru_model::editor_v3::migrate_from_v2(&legacy["richBlocks"])?;
+        Ok(Some(editor_tree::EditorTreeReplica::bootstrap_v3(
+            &baseline,
+            v3_bootstrap_peer(domain, id),
+        )?))
     }
     pub fn frontier_is_empty(&self) -> bool {
         self.0.oplog_frontiers().is_empty()
@@ -128,24 +159,13 @@ impl Document {
         revision: i64,
         bytes: &[u8],
     ) -> Result<Value> {
-        self.project_at_with_v3(domain, id, revision, bytes, false)
-    }
-
-    pub fn project_at_with_v3(
-        &self,
-        domain: Domain,
-        id: &str,
-        revision: i64,
-        bytes: &[u8],
-        allow_v3: bool,
-    ) -> Result<Value> {
         let frontier = loro::Frontiers::decode(bytes).map_err(haru_model::Error::replica)?;
         Self(
             self.0
                 .fork_at(&frontier)
                 .map_err(haru_model::Error::replica)?,
         )
-        .project_with_v3(domain, id, revision, allow_v3)
+        .project(domain, id, revision)
     }
     pub fn snapshot(&self) -> Result<Vec<u8>> {
         self.0
@@ -157,19 +177,6 @@ impl Document {
         Ok(status.pending.is_none())
     }
     pub fn project(&self, domain: Domain, id: &str, revision: i64) -> Result<Value> {
-        self.project_with_v3(domain, id, revision, false)
-    }
-    /// Projects an entity row from Loro. When `allow_v3` is `false` (the default for V2
-    /// clients), any `v:richVersion == "3"` replica is rejected with
-    /// `"Unsupported document version"`. When `allow_v3` is `true`, V3 replicas project
-    /// `richVersion: 3` and `richDocumentV3` directly from `v3_doc`.
-    pub fn project_with_v3(
-        &self,
-        domain: Domain,
-        id: &str,
-        revision: i64,
-        allow_v3: bool,
-    ) -> Result<Value> {
         let map = self.0.get_map("fields").get_deep_value().to_json_value();
         if map["domain"] != domain.name() || map["id"] != id {
             return Err("Loro identity mismatch".into());
@@ -179,13 +186,13 @@ impl Document {
             None => None,
             Some(v) if v == "1" => Some(1),
             Some(v) if v == "2" => Some(2),
-            Some(v) if v == "3" && allow_v3 => Some(3),
+            Some(v) if v == "3" => Some(3),
             Some(_) => return Err("Unsupported document version".into()),
         };
-        let (body, embeds) = if rich_version.is_some() {
-            body::rich_project(&text)
-        } else {
-            body::project(&text)?
+        let (body, embeds) = match rich_version {
+            Some(3) => (String::new(), Vec::new()),
+            Some(_) => body::rich_project(&text),
+            None => body::project(&text)?,
         };
         let mut row = json!({"id":id,"revision":revision,"body":body});
 
@@ -265,10 +272,19 @@ impl Document {
             Some(3) => {
                 row["richVersion"] = json!(3);
                 let semantic = self.read_v3()?;
+                row["body"] = json!(haru_model::editor_v3::v2::projected_body(&semantic)?);
+                let projected_embeds = haru_model::editor_v3::v2::projected_embeds(&semantic)?;
+                if projected_embeds.is_empty() {
+                    row.as_object_mut()
+                        .ok_or("Invalid projection")?
+                        .remove("embeds");
+                } else {
+                    row["embeds"] = json!(projected_embeds);
+                }
                 if let Some((blocks, body)) =
                     haru_model::editor_v3::v2::project_to_v2_derived(&semantic)?
                 {
-                    row["body"] = json!(body);
+                    debug_assert_eq!(row["body"], json!(body));
                     row["richBlocks"] = blocks;
                 }
                 row["richDocumentV3"] = serde_json::to_value(semantic)?;
@@ -293,23 +309,64 @@ impl Document {
         Ok(row)
     }
     pub fn edit(&self, domain: Domain, row: &Value, peer: u64) -> Result<Change> {
-        self.0
-            .set_peer_id(peer)
-            .map_err(haru_model::Error::replica)?;
-        let before = self.0.oplog_vv();
+        if row.get("kind").is_none()
+            && (row["richVersion"] != 3 || !row["richDocumentV3"].is_object())
+        {
+            return Err("Document writes require a typed V3 payload".into());
+        }
+        self.edit_fields(domain, row, peer)
+    }
+
+    /// Historical test data only. The shipping library cannot invoke the old
+    /// body writer to create an unversioned or V2 document.
+    #[cfg(any(test, feature = "historical-fixtures"))]
+    pub fn edit_historical_fixture(
+        &self,
+        domain: Domain,
+        row: &Value,
+        peer: u64,
+    ) -> Result<Change> {
+        self.edit_fields(domain, row, peer)
+    }
+
+    fn edit_fields(&self, domain: Domain, row: &Value, peer: u64) -> Result<Change> {
         let fields = self.0.get_map("fields");
         let old = fields.get_deep_value().to_json_value();
-        let writing_v3 = row.get("richVersion") == Some(&json!(3))
-            && row.get("richDocumentV3").is_some();
+        let writing_v3 =
+            row.get("richVersion") == Some(&json!(3)) && row.get("richDocumentV3").is_some();
+        let semantic_v3 = if writing_v3 {
+            let semantic: haru_model::editor_v3::DocumentV3 =
+                serde_json::from_value(row["richDocumentV3"].clone())?;
+            haru_model::editor_v3::validate(&semantic)?;
+            haru_model::editor_v3::v2::project_to_v2(&semantic, field(row, "body")?)?;
+            Some(semantic)
+        } else {
+            None
+        };
         if writing_v3 {
-            if old.get("v:richVersion").is_some_and(|v| v != "1" && v != "2" && v != "3") {
+            if old
+                .get("v:richVersion")
+                .is_some_and(|v| v != "1" && v != "2" && v != "3")
+            {
                 return Err("Unsupported document version".into());
             }
-        } else if old.get("v:richVersion").is_some_and(|v| v != "1" && v != "2")
+        } else if old
+            .get("v:richVersion")
+            .is_some_and(|v| v != "1" && v != "2")
             || row.get("richVersion").is_some_and(|v| v != 2)
         {
             return Err("Unsupported document version".into());
         }
+        let bootstrap =
+            if writing_v3 && old.get("v:richVersion").and_then(Value::as_str) != Some("3") {
+                self.legacy_v3_bootstrap(domain, field(row, "id")?)?
+            } else {
+                None
+            };
+        self.0
+            .set_peer_id(peer)
+            .map_err(haru_model::Error::replica)?;
+        let before = self.0.oplog_vv();
         let id = field(row, "id")?;
         if old.get("id").is_none() {
             fields
@@ -475,19 +532,20 @@ impl Document {
         }
         let embeds = haru_model::attachments::embeds(row);
         if writing_v3 {
-            let v3: haru_model::editor_v3::DocumentV3 =
-                serde_json::from_value(row["richDocumentV3"].clone())?;
-            haru_model::editor_v3::validate(&v3)?;
-            let _ = haru_model::editor_v3::v2::project_to_v2(
-                &v3,
-                field(row, "body")?,
-            )?;
+            let v3 = semantic_v3.as_ref().ok_or("Missing V3 document")?;
+            let _ = haru_model::editor_v3::v2::project_to_v2(v3, field(row, "body")?)?;
             fields
                 .insert("v:richVersion", "3")
                 .map_err(haru_model::Error::replica)?;
-            body::edit(&self.0.get_text("body"), field(row, "body")?, &embeds)?;
-            let tree_replica = editor_tree::EditorTreeReplica::from_loro_doc(self.0.clone());
-            tree_replica.load_v3(&v3)?;
+            if let Some(bootstrap) = bootstrap {
+                let snapshot = bootstrap
+                    .export(ExportMode::Snapshot)
+                    .map_err(haru_model::Error::replica)?;
+                self.0
+                    .import(&snapshot)
+                    .map_err(haru_model::Error::replica)?;
+            }
+            editor_tree::EditorTreeReplica::from_loro_doc(self.0.clone()).load_v3(v3)?;
         } else if row.get("richVersion").is_some() {
             if let Some(tail) = row["richBlocks"]
                 .as_array()
@@ -510,9 +568,8 @@ impl Document {
             domain,
             id,
             &before,
-            row["richVersion"] == 2
-                || old["v:richVersion"] == "2"
-                || old["v:richVersion"] == "1",
+            row["richVersion"] == 2 || old["v:richVersion"] == "2" || old["v:richVersion"] == "1",
+            writing_v3,
         )
     }
 
@@ -528,18 +585,24 @@ impl Document {
         {
             return Err("Mismatched board document".into());
         }
-        self.0.set_peer_id(peer).map_err(haru_model::Error::replica)?;
+        self.0
+            .set_peer_id(peer)
+            .map_err(haru_model::Error::replica)?;
         let before = self.0.oplog_vv();
         for key in keys {
             let slot = format!("b:{key}");
             if let Some(card) = row["board"].get(key) {
-                fields.insert(&slot, card.to_string()).map_err(haru_model::Error::replica)?;
+                fields
+                    .insert(&slot, card.to_string())
+                    .map_err(haru_model::Error::replica)?;
             } else {
                 fields.delete(&slot).map_err(haru_model::Error::replica)?;
             }
         }
-        fields.insert("v:modified", row["modified"].to_string()).map_err(haru_model::Error::replica)?;
-        self.finish_change(Domain::Notes, id, &before, row["richVersion"] == 2)
+        fields
+            .insert("v:modified", row["modified"].to_string())
+            .map_err(haru_model::Error::replica)?;
+        self.finish_change(Domain::Notes, id, &before, false, row["richVersion"] == 3)
     }
 
     fn finish_change(
@@ -548,6 +611,7 @@ impl Document {
         id: &str,
         before: &loro::VersionVector,
         rich: bool,
+        v3: bool,
     ) -> Result<Change> {
         self.0.commit();
         let delta = self
@@ -555,7 +619,7 @@ impl Document {
             .export(ExportMode::updates(before))
             .map_err(haru_model::Error::replica)?;
         let payload = serde_json::to_vec(
-            &json!({"format":if rich {11} else {7},"domain":domain.name(),"id":id,"delta":encode(&delta)}),
+            &json!({"format":if v3 { PACKET_FORMAT_V3 } else if rich {11} else {7},"domain":domain.name(),"id":id,"delta":encode(&delta)}),
         )?;
         Ok(Change {
             snapshot: self.snapshot()?,
@@ -565,17 +629,29 @@ impl Document {
 }
 
 pub fn unpack(domain: Domain, record: &str, bytes: &[u8]) -> Result<(String, Vec<u8>)> {
+    let (id, delta, _) = unpack_with_format(domain, record, bytes)?;
+    Ok((id, delta))
+}
+
+/// Decodes a transport envelope and preserves its version for storage policy.
+/// Format 12 is the first packet format that can establish a V3 semantic tree.
+pub fn unpack_with_format(
+    domain: Domain,
+    record: &str,
+    bytes: &[u8],
+) -> Result<(String, Vec<u8>, i64)> {
     if key(bytes) != record {
         return Err("Invalid record digest".into());
     }
     let packet: Value = serde_json::from_slice(bytes)?;
     let format = packet["format"].as_i64().unwrap_or(0);
-    if !(1..=11).contains(&format) || packet["domain"] != domain.name() {
+    if !(1..=PACKET_FORMAT_V3).contains(&format) || packet["domain"] != domain.name() {
         return Err("Unexpected update format or domain".into());
     }
     Ok((
         field(&packet, "id")?.to_owned(),
         decode(field(&packet, "delta")?)?,
+        format,
     ))
 }
 
@@ -583,7 +659,7 @@ pub fn unpack(domain: Domain, record: &str, bytes: &[u8]) -> Result<(String, Vec
 mod tests {
     use super::*;
     fn save(doc: &Document, domain: Domain, body: &str, peer: u64) -> Change {
-        doc.edit(domain, &json!({"body":body,"id":"abc"}), peer)
+        doc.edit_historical_fixture(domain, &json!({"body":body,"id":"abc"}), peer)
             .unwrap()
     }
     fn merge(a: &Document, change: &Change, domain: Domain) {
@@ -592,16 +668,32 @@ mod tests {
         assert!(a.import(&delta).unwrap());
     }
     #[test]
+    fn current_document_writer_rejects_untyped_rows_before_allocating_history() {
+        let doc = Document::restore(None).unwrap();
+        for input in [
+            json!({"id":"one","body":"text"}),
+            json!({"id":"one","body":"text","richVersion":2,"richBlocks":[]}),
+            json!({"id":"one","body":"text","richVersion":3}),
+        ] {
+            assert!(doc.edit(Domain::Notes, &input, 17).is_err());
+            assert!(doc.frontier_is_empty());
+        }
+    }
+
+    #[test]
     fn v3_document_is_replicated_only_in_typed_tree_and_preserves_body() {
         use haru_model::editor_v3::{DocumentV3, Node, NodeId, NodeKind, TextContent};
         let semantic = DocumentV3::new(vec![Node {
+            native: None,
             id: NodeId::new("list"),
             kind: NodeKind::Checklist {
                 items: vec![Node {
+                    native: None,
                     id: NodeId::new("item"),
                     kind: NodeKind::ListItem {
                         checked: Some(true),
                         children: vec![Node {
+                            native: None,
                             id: NodeId::new("p"),
                             kind: NodeKind::Paragraph {
                                 content: TextContent::plain("Keep body"),
@@ -625,11 +717,98 @@ mod tests {
             fields.get("v:richDocumentV3").is_none(),
             "typed tree is the V3 authority"
         );
-        let projected = restored
-            .project_with_v3(Domain::Notes, "v3-note", 3, true)
-            .unwrap();
+        let projected = restored.project(Domain::Notes, "v3-note", 3).unwrap();
         assert_eq!(projected["body"], "☑ Keep body");
         assert_eq!(projected["richDocumentV3"], row["richDocumentV3"]);
+    }
+
+    #[test]
+    fn v3_promotion_keeps_legacy_body_read_only_and_uses_enveloped_packet() {
+        use haru_model::editor_v3::{DocumentV3, Node};
+
+        let doc = Document::restore(None).unwrap();
+        doc.edit_historical_fixture(Domain::Notes, &json!({"id":"promote","body":"old body"}), 1)
+            .unwrap();
+        let v3 = DocumentV3::new(vec![Node::paragraph("p1", "new semantic body")]);
+        let change = doc
+            .edit(
+                Domain::Notes,
+                &json!({
+                    "id":"promote", "revision":2, "body":"new semantic body", "richVersion":3,
+                    "richDocumentV3":v3,
+                }),
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(doc.0.get_text("body").to_string(), "old body");
+        assert_eq!(
+            doc.project(Domain::Notes, "promote", 3).unwrap()["body"],
+            "new semantic body"
+        );
+        let packet: Value = serde_json::from_slice(&change.payload).unwrap();
+        assert_eq!(packet["format"], PACKET_FORMAT_V3);
+        let (packet_id, packet_delta, packet_format) =
+            unpack_with_format(Domain::Notes, &key(&change.payload), &change.payload).unwrap();
+        assert_eq!(packet_id, "promote");
+        assert_eq!(packet_format, PACKET_FORMAT_V3);
+        assert!(!packet_delta.is_empty());
+        let (id, delta) = unpack(Domain::Notes, &key(&change.payload), &change.payload).unwrap();
+        assert_eq!(id, "promote");
+        let peer = Document::restore(Some(&doc.snapshot().unwrap())).unwrap();
+        let other = Document::restore(Some(&doc.snapshot().unwrap())).unwrap();
+        assert!(!peer
+            .edit(
+                Domain::Notes,
+                &json!({"id":"promote", "richVersion":2, "body":"stale overwrite"}),
+                3,
+            )
+            .is_ok());
+        assert!(other.import(&delta).unwrap());
+        assert_eq!(
+            other.project(Domain::Notes, "promote", 3).unwrap()["body"],
+            "new semantic body"
+        );
+    }
+
+    #[test]
+    fn v3_embeds_are_projected_from_typed_content_when_legacy_body_is_stale() {
+        use haru_model::editor_v3::{
+            DocumentV3, InlineMark, InlineObject, MarkKind, Node, NodeId, NodeKind, TextContent,
+        };
+
+        let doc = Document::restore(None).unwrap();
+        doc.edit_historical_fixture(Domain::Notes, &json!({"id":"media","body":"stale"}), 11)
+            .unwrap();
+        let mut content = TextContent::plain("A\u{fffc} B");
+        content.marks.push(InlineMark {
+            start: 1,
+            length: 1,
+            kind: MarkKind::Object {
+                id: "object-1".into(),
+                object: InlineObject::Media {
+                    attachment: "att-1".into(),
+                },
+            },
+        });
+        let semantic = DocumentV3::new(vec![Node {
+            native: None,
+            id: NodeId::new("p1"),
+            kind: NodeKind::Paragraph { content },
+        }]);
+        let expected_body = haru_model::editor_v3::v2::projected_body(&semantic).unwrap();
+        doc.edit(
+            Domain::Notes,
+            &json!({"id":"media", "body":expected_body, "richVersion":3, "richDocumentV3":semantic}),
+            12,
+        )
+        .unwrap();
+
+        assert_eq!(doc.0.get_text("body").to_string(), "stale");
+        let projected = doc.project(Domain::Notes, "media", 3).unwrap();
+        assert_eq!(projected["body"], "A\u{fffc} B");
+        assert_eq!(projected["embeds"], json!([{"offset":1,"id":"att-1"}]));
+        assert!(projected["richBlocks"][0]["objects"].is_array());
     }
     #[test]
     fn v1_packets_snapshots_and_history_are_supported_and_migrated() {
@@ -665,11 +844,17 @@ mod tests {
         let mut edited = projected.clone();
         edited["body"] = json!("🌱\n**literal**!");
         edited["richBlocks"][1]["text"] = json!("**literal**!");
-        let change = doc.edit(domain, &edited, 23).unwrap();
+        let change = doc.edit_historical_fixture(domain, &edited, 23).unwrap();
         let after = Document::restore(Some(&change.snapshot)).unwrap();
         assert_eq!(after.rich_version(), Some(2));
-        assert_eq!(after.project(domain, "abc", 2).unwrap()["body"], "🌱\n**literal**!");
-        assert_eq!(after.project_at(domain, "abc", 1, &frontier).unwrap()["body"], "🌱\n**literal**");
+        assert_eq!(
+            after.project(domain, "abc", 2).unwrap()["body"],
+            "🌱\n**literal**!"
+        );
+        assert_eq!(
+            after.project_at(domain, "abc", 1, &frontier).unwrap()["body"],
+            "🌱\n**literal**"
+        );
         // Unknown future versions and formats are still rejected.
         let future_payload = serde_json::to_vec(
             &json!({"format":99,"domain":"Notes","id":"abc","delta":encode(&bytes)}),
@@ -689,7 +874,7 @@ mod tests {
         row["richBlocks"][0]["id"] = json!("heading");
         row["richBlocks"][1]["objects"][0]["id"] = json!("formula");
         row["richBlocks"][2]["id"] = json!("tail");
-        let saved = doc.edit(domain, &row, 1).unwrap();
+        let saved = doc.edit_historical_fixture(domain, &row, 1).unwrap();
         let other = Document::restore(Some(&saved.snapshot)).unwrap();
         let mut restored = other.project(domain, "abc", 1).unwrap();
         assert_eq!(row["richBlocks"], restored["richBlocks"]);
@@ -697,7 +882,7 @@ mod tests {
         restored["richBlocks"][0]["text"] = json!("Changed\n");
         restored["richBlocks"][0]["marks"][0]["length"] = json!(7);
         restored["richBlocks"][1]["objects"][0]["source"] = json!("y");
-        let change = other.edit(domain, &restored, 2).unwrap();
+        let change = other.edit_historical_fixture(domain, &restored, 2).unwrap();
         merge(&doc, &change, domain);
         let merged = doc.project(domain, "abc", 2).unwrap();
         assert_eq!(restored["richBlocks"], merged["richBlocks"]);
@@ -715,7 +900,7 @@ mod tests {
                 "richRuns":[{"kind":"bold","start":0,"length":5,"value":"1"}]});
             let marks = row.as_object_mut().unwrap().remove("richRuns").unwrap();
             haru_model::rich::set_runs(&mut row, serde_json::from_value(marks).unwrap());
-            let change = a.edit(domain, &row, 1).unwrap();
+            let change = a.edit_historical_fixture(domain, &row, 1).unwrap();
             let b = Document::restore(Some(&change.snapshot)).unwrap();
             assert_eq!(
                 b.project(domain, "abc", 2).unwrap()["richBlocks"][0]["marks"],
@@ -732,11 +917,11 @@ mod tests {
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"kind":"highlight","start":6,"length":2,"value":"green"}));
-            let mark = a.edit(domain, &row, 1).unwrap();
+            let mark = a.edit_historical_fixture(domain, &row, 1).unwrap();
             row["richBlocks"][0]["marks"].as_array_mut().unwrap().pop();
             row["body"] = json!("Hello 🌱!");
             row["richBlocks"][0]["text"] = row["body"].clone();
-            let text = b.edit(domain, &row, 2).unwrap();
+            let text = b.edit_historical_fixture(domain, &row, 2).unwrap();
             merge(&a, &text, domain);
             merge(&b, &mark, domain);
             let merged = a.project(domain, "abc", 4).unwrap();
@@ -773,17 +958,17 @@ mod tests {
         let mut row = json!({"id":"task","body":"","title":"Write","trashed":false});
         let base = Document::restore(None)
             .unwrap()
-            .edit(domain, &row, 1)
+            .edit_historical_fixture(domain, &row, 1)
             .unwrap();
         let a = Document::restore(Some(&base.snapshot)).unwrap();
         let b = Document::restore(Some(&base.snapshot)).unwrap();
         let left = json!({"kind":"day","start":0.0,"zone":"UTC"});
         let right = json!({"kind":"timeRange","start":100.0,"end":3700.0,"zone":"UTC"});
         row["taskDate"] = left.clone();
-        let ca = a.edit(domain, &row, 2).unwrap();
+        let ca = a.edit_historical_fixture(domain, &row, 2).unwrap();
         row["taskDate"] = right.clone();
         row["estimate"] = json!(120);
-        let cb = b.edit(domain, &row, 3).unwrap();
+        let cb = b.edit_historical_fixture(domain, &row, 3).unwrap();
         merge(&a, &cb, domain);
         merge(&b, &ca, domain);
         let result = a.project(domain, "task", 3).unwrap();
@@ -799,7 +984,7 @@ mod tests {
             json!({"id":"t1","body":"","title":"Search","status":"started","trashed":false});
         let base = Document::restore(None)
             .unwrap()
-            .edit(domain, &base_row, 1)
+            .edit_historical_fixture(domain, &base_row, 1)
             .unwrap();
         let peer_a = Document::restore(Some(&base.snapshot)).unwrap();
         let peer_b = Document::restore(Some(&base.snapshot)).unwrap();
@@ -809,11 +994,15 @@ mod tests {
         completed_row["completed"] = json!(100.);
         completed_row["status"] = json!("done");
         completed_row["previousActiveStatus"] = json!("started");
-        let ca = peer_a.edit(domain, &completed_row, 2).unwrap();
+        let ca = peer_a
+            .edit_historical_fixture(domain, &completed_row, 2)
+            .unwrap();
 
         let mut review_row = base_row.clone();
         review_row["status"] = json!("review");
-        let cb = peer_b.edit(domain, &review_row, 3).unwrap();
+        let cb = peer_b
+            .edit_historical_fixture(domain, &review_row, 3)
+            .unwrap();
 
         merge(&peer_a, &cb, domain);
         merge(&peer_b, &ca, domain);
@@ -963,15 +1152,15 @@ fn semantic_inline_merges() {
     for d in [Domain::Tasks, Domain::Journal, Domain::Notes] {
         let base = Document::restore(None)
             .unwrap()
-            .edit(d, &json!({"id":"e","body":"## 한글 🌱\n• word"}), 1)
+            .edit_historical_fixture(d, &json!({"id":"e","body":"## 한글 🌱\n• word"}), 1)
             .unwrap();
         let a = Document::restore(Some(&base.snapshot)).unwrap();
         let b = Document::restore(Some(&base.snapshot)).unwrap();
         let ca = a
-            .edit(d, &json!({"id":"e","body":"## **한글** 🌱\n• word"}), 2)
+            .edit_historical_fixture(d, &json!({"id":"e","body":"## **한글** 🌱\n• word"}), 2)
             .unwrap();
         let cb = b
-            .edit(d, &json!({"id":"e","body":"## 한글 🌱\n• *word*"}), 3)
+            .edit_historical_fixture(d, &json!({"id":"e","body":"## 한글 🌱\n• *word*"}), 3)
             .unwrap();
         assert!(!a.0.get_text("body").to_string().contains('*'));
         for (doc, other) in [(a, cb), (b, ca)] {
@@ -989,15 +1178,15 @@ fn concurrent_highlight_and_underline() {
     let d = Domain::Notes;
     let base = Document::restore(None)
         .unwrap()
-        .edit(d, &json!({"id":"e","body":"한글 🌱"}), 1)
+        .edit_historical_fixture(d, &json!({"id":"e","body":"한글 🌱"}), 1)
         .unwrap();
     let a = Document::restore(Some(&base.snapshot)).unwrap();
     let b = Document::restore(Some(&base.snapshot)).unwrap();
     let ca = a
-        .edit(d, &json!({"id":"e","body":"==한글== 🌱"}), 2)
+        .edit_historical_fixture(d, &json!({"id":"e","body":"==한글== 🌱"}), 2)
         .unwrap();
     let cb = b
-        .edit(d, &json!({"id":"e","body":"한글 ++🌱++"}), 3)
+        .edit_historical_fixture(d, &json!({"id":"e","body":"한글 ++🌱++"}), 3)
         .unwrap();
     for (doc, other) in [(a, cb), (b, ca)] {
         doc.import(&unpack(d, &key(&other.payload), &other.payload).unwrap().1)
@@ -1027,7 +1216,7 @@ fn inline_round_trip() {
     .enumerate()
     {
         let change = doc
-            .edit(Domain::Notes, &json!({"id":"e","body":line}), i as u64 + 1)
+            .edit_historical_fixture(Domain::Notes, &json!({"id":"e","body":line}), i as u64 + 1)
             .unwrap();
         let restored = Document::restore(Some(&change.snapshot)).unwrap();
         assert_eq!(
@@ -1043,16 +1232,16 @@ fn concurrent_file_removal_and_replacement_keeps_line_break() {
         let file = format!("## End\n[사진.jpg](haru-file:u1-{})", "a".repeat(64));
         let seed = Document::restore(None)
             .unwrap()
-            .edit(domain, &json!({"id":"e","body":file}), 1)
+            .edit_historical_fixture(domain, &json!({"id":"e","body":file}), 1)
             .unwrap();
         let a = Document::restore(Some(&seed.snapshot)).unwrap();
         let b = Document::restore(Some(&seed.snapshot)).unwrap();
         assert_eq!(a.project(domain, "e", 1).unwrap()["body"], file);
         let ca = a
-            .edit(domain, &json!({"id":"e","body":"Start\n## End"}), 2)
+            .edit_historical_fixture(domain, &json!({"id":"e","body":"Start\n## End"}), 2)
             .unwrap();
         let cb = b
-            .edit(domain, &json!({"id":"e","body":"## End\n끝"}), 3)
+            .edit_historical_fixture(domain, &json!({"id":"e","body":"## End\n끝"}), 3)
             .unwrap();
         for (doc, change) in [(a, cb), (b, ca)] {
             doc.import(
@@ -1108,7 +1297,7 @@ fn repeated_partial_markdown_edits_preserve_source() {
             );
         }
         let value = tokens.concat();
-        doc.edit(Domain::Notes, &json!({"id":"x","body":value}), 1)
+        doc.edit_historical_fixture(Domain::Notes, &json!({"id":"x","body":value}), 1)
             .unwrap();
         let projected = doc.project(Domain::Notes, "x", revision).unwrap();
         assert_eq!(projected["body"], value, "edit {revision}");
@@ -1121,13 +1310,13 @@ fn board_merges_independent_moves_and_deletes() -> Result<()> {
         "a":{"x":0,"y":0,"text":"one"}, "b":{"x":9,"y":1,"text":"two"}
     }});
     let a = Document::restore(None)?;
-    let start = a.edit(Domain::Notes, &row, 1)?;
+    let start = a.edit_historical_fixture(Domain::Notes, &row, 1)?;
     let b = Document::restore(Some(&start.snapshot))?;
     let mut other = row.clone();
     row["board"]["a"]["x"] = json!(42);
     other["board"].as_object_mut().unwrap().remove("b");
-    let left = a.edit(Domain::Notes, &row, 1)?;
-    let right = b.edit(Domain::Notes, &other, 2)?;
+    let left = a.edit_historical_fixture(Domain::Notes, &row, 1)?;
+    let right = b.edit_historical_fixture(Domain::Notes, &other, 2)?;
     a.import(&right.snapshot)?;
     b.import(&left.snapshot)?;
     let merged = a.project(Domain::Notes, "n", 3)?;
@@ -1152,7 +1341,7 @@ fn attachments_and_embeds_merge_without_mark_expansion() -> Result<()> {
         "attachments": {"att-1": att_a}
     });
     let a = Document::restore(None)?;
-    let start = a.edit(Domain::Notes, &row, 1)?;
+    let start = a.edit_historical_fixture(Domain::Notes, &row, 1)?;
     let b = Document::restore(Some(&start.snapshot))?;
 
     // Peer A inserts bold text before the embed and renames att-1.
@@ -1167,8 +1356,8 @@ fn attachments_and_embeds_merge_without_mark_expansion() -> Result<()> {
     right_row["embeds"] = json!([{"offset": 3, "id": "att-1"}, {"offset": 9, "id": "att-2"}]);
     right_row["attachments"]["att-2"] = att_b.clone();
 
-    let left = a.edit(Domain::Notes, &left_row, 1)?;
-    let right = b.edit(Domain::Notes, &right_row, 2)?;
+    let left = a.edit_historical_fixture(Domain::Notes, &left_row, 1)?;
+    let right = b.edit_historical_fixture(Domain::Notes, &right_row, 2)?;
     a.import(&right.snapshot)?;
     b.import(&left.snapshot)?;
     let merged = a.project(Domain::Notes, "n", 3)?;
@@ -1185,7 +1374,7 @@ fn attachments_and_embeds_merge_without_mark_expansion() -> Result<()> {
     row = merged.clone();
     row["body"] = json!("**hi** 🌱  end\n\u{fffc}");
     row["embeds"] = json!([{"offset": 15, "id": "att-2"}]);
-    a.edit(Domain::Notes, &row, 1)?;
+    a.edit_historical_fixture(Domain::Notes, &row, 1)?;
     let after = a.project(Domain::Notes, "n", 4)?;
     assert_eq!(after["embeds"], json!([{"offset": 15, "id": "att-2"}]));
     assert!(after["attachments"].get("att-1").is_some());
@@ -1203,7 +1392,7 @@ mod properties {
         fn markdown_snapshot_roundtrip(title in "[a-z한글🌱]{1,30}", done in any::<bool>()) {
             let check=if done {"x"} else {" "};
             let body=format!("## {title}\n- [{check}] **{title}**\n[링크](haru-notes://note/a)");
-            let change=Document::restore(None).unwrap().edit(Domain::Notes,&json!({"id":"a","body":body}),1).unwrap();
+            let change=Document::restore(None).unwrap().edit_historical_fixture(Domain::Notes,&json!({"id":"a","body":body}),1).unwrap();
             let doc=Document::restore(Some(&change.snapshot)).unwrap();
             let row=doc.project(Domain::Notes,"a",1).unwrap();
             prop_assert_eq!(row["body"].as_str(),Some(body.as_str()));

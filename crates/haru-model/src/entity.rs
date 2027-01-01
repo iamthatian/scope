@@ -11,14 +11,25 @@ pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 
 pub fn validate(domain: Domain, v: &Value) -> Result<(&str, i64)> {
     let id = field(v, "id")?;
-    field(v, "body")?;
+    let body = field(v, "body")?;
     if v.get("richVersion") == Some(&Value::from(3)) {
         let doc: crate::editor_v3::DocumentV3 = serde_json::from_value(
             v.get("richDocumentV3")
                 .cloned()
                 .ok_or("Missing richDocumentV3")?,
         )?;
-        crate::editor_v3::validate(&doc)?;
+        if crate::editor_v3::v2::projected_body(&doc)? != body {
+            return Err("V3 text projection does not match the document".into());
+        }
+        let embeds = crate::editor_v3::v2::embeds_for_body(&doc, body)?;
+        if embeds.as_slice()
+            != v["embeds"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        {
+            return Err("V3 media references do not match the document".into());
+        }
     } else {
         crate::rich::runs(v)?;
     }

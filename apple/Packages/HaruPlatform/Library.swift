@@ -1619,7 +1619,7 @@ struct SearchContinuation<Record: Entity>: View {
     map[record.id] = record
     current.attachments = map
     if let caret {
-      current.initializeRichBody()
+      do { try current.initializeRichBody() } catch { self.error = error.localizedDescription; throw error }
       let ns = current.body as NSString
       let pos = max(0, min(caret, ns.length))
       let prefix = pos > 0 && ns.character(at: pos - 1) != 10 ? "\n" : ""
@@ -1633,7 +1633,7 @@ struct SearchContinuation<Record: Entity>: View {
       embeds.append(DocumentEmbed(offset: embedPos, id: record.id))
       embeds.sort { $0.offset < $1.offset }
       current.embeds = embeds
-      current.insertMediaText(insertion, at: pos)
+      do { try current.insertMediaText(insertion, at: pos) } catch { self.error = error.localizedDescription; throw error }
     }
     save(current)
     return record
@@ -1642,7 +1642,7 @@ struct SearchContinuation<Record: Entity>: View {
     guard var current = item(id), !current.trashed,
       current.attachments?[attachmentID] != nil
     else { return }
-    current.initializeRichBody()
+    do { try current.initializeRichBody() } catch { self.error = error.localizedDescription; return }
     let ns = current.body as NSString
     let pos = max(0, min(caret ?? ns.length, ns.length))
     let prefix = pos > 0 && ns.character(at: pos - 1) != 10 ? "\n" : ""
@@ -1656,14 +1656,14 @@ struct SearchContinuation<Record: Entity>: View {
     embeds.append(DocumentEmbed(offset: embedPos, id: attachmentID))
     embeds.sort { $0.offset < $1.offset }
     current.embeds = embeds
-    current.insertMediaText(insertion, at: pos)
+    do { try current.insertMediaText(insertion, at: pos) } catch { self.error = error.localizedDescription; return }
     save(current)
   }
   func removeEmbeds(for attachmentID: String, in id: UUID) {
     guard var current = item(id), !current.trashed,
       let existing = current.embeds, existing.contains(where: { $0.id == attachmentID })
     else { return }
-    current.initializeRichBody()
+    do { try current.initializeRichBody() } catch { self.error = error.localizedDescription; return }
     let part = RichDocument(body: current.body, runs: current.richRuns, embeds: []).attributed()
     for embed in (current.embeds ?? []).reversed() where embed.id == attachmentID {
       part.deleteCharacters(in: NSRange(location: embed.offset, length: 1))
@@ -1671,7 +1671,8 @@ struct SearchContinuation<Record: Entity>: View {
     var placements = current.embeds
     removePlacements(attachmentID, body: &current.body, embeds: &placements)
     current.embeds = placements
-    current.richRuns = RichDocument.runs(in: part)
+    do { try current.setSemanticRuns(RichDocument.runs(in: part)) }
+    catch { self.error = error.localizedDescription; return }
     save(current)
   }
   private func removePlacements(_ attachmentID: String, body: inout String, embeds: inout [DocumentEmbed]?) {
@@ -1747,16 +1748,34 @@ struct SearchContinuation<Record: Entity>: View {
     current.attachments = map
     save(current)
   }
-  func updateBodyAndEmbeds(_ body: String, embeds: [DocumentEmbed], for id: UUID, runs: [RichRun]? = nil, edit: EditorPositionMap? = nil) {
+  @discardableResult
+  func updateBodyAndEmbeds(_ body: String, embeds: [DocumentEmbed], for id: UUID, runs: [RichRun]? = nil,
+    edit: EditorPositionMap? = nil, typed: SemanticDocumentV3? = nil, nativeBlocks: SemanticBlocks? = nil,
+    requireTyped: Bool = false) -> Bool {
     if let sourceLibrary {
-      sourceLibrary.updateBodyAndEmbeds(body, embeds: embeds, for: id, runs: runs, edit: edit)
-      return
+      return sourceLibrary.updateBodyAndEmbeds(body, embeds: embeds, for: id, runs: runs,
+        edit: edit, typed: typed, nativeBlocks: nativeBlocks, requireTyped: requireTyped)
     }
-    guard canWrite(id), var current = item(id), !current.trashed else { return }
+    guard canWrite(id), var current = item(id), !current.trashed else { return false }
     let fallback = current
     let normalized = embeds.isEmpty ? nil : embeds
     let oldEmbedIDs = Set((current.embeds ?? []).map(\.id))
     let newEmbedIDs = Set(embeds.map(\.id))
+    let documentChanged = !Writing.sameText(current.body, body) || current.embeds != normalized || runs != current.richRuns
+    current.body = body
+    current.embeds = normalized
+    if requireTyped && (typed == nil || nativeBlocks == nil) {
+      self.error = "Document conversion failed. The edit has no validated V3 payload."
+      return false
+    }
+    if let typed, let nativeBlocks {
+      current.richBlocks = nativeBlocks
+      current.richVersion = .v3
+      current.richDocumentV3 = typed
+    } else {
+      do { try current.setSemanticRuns(runs ?? [], edit: edit) }
+      catch { self.error = "Document conversion failed. " + error.localizedDescription; return false }
+    }
     var map = current.attachments ?? [:]
     var attachmentsChanged = false
     // Merge newly staged attachments (atomic insertion) and restore any attachment
@@ -1785,16 +1804,14 @@ struct SearchContinuation<Record: Entity>: View {
       }
     }
     // Canonically equivalent strings can differ in UTF-16 length and shift later edits.
-    guard !Writing.sameText(current.body, body) || current.embeds != normalized || attachmentsChanged || runs != current.richRuns else { return }
-    current.body = body
-    current.embeds = normalized
-    current.setSemanticRuns(runs ?? [], edit: edit)
+    guard documentChanged || attachmentsChanged else { return true }
     if attachmentsChanged {
       current.attachments = map.isEmpty ? nil : map
     }
     if !scheduleDocumentSave(current, fallback: fallback) {
       save(current)
     }
+    return true
   }
   private let previewReader = PreviewReader()
   func previewBytes(_ key: String, for id: UUID) async throws -> Data {
@@ -1933,7 +1950,9 @@ struct SearchContinuation<Record: Entity>: View {
       error = "Item changed. Please try again."
       return
     }
-    let prepared = prepareSave(row, at: index)
+    let prepared: (next: Record, media: [String: Data]?, properties: Bool, updateLinks: Bool)
+    do { prepared = try prepareSave(row, at: index) }
+    catch { self.error = "Document conversion failed. " + error.localizedDescription; return }
     var next = prepared.next
     do {
       let token: String?
@@ -1991,7 +2010,9 @@ struct SearchContinuation<Record: Entity>: View {
       error = "Item changed. Please try again."
       return
     }
-    let prepared = prepareSave(row, at: index)
+    let prepared: (next: Record, media: [String: Data]?, properties: Bool, updateLinks: Bool)
+    do { prepared = try prepareSave(row, at: index) }
+    catch { self.error = "Document conversion failed. " + error.localizedDescription; return }
     var next = prepared.next
     do {
       let token: String?
@@ -2089,9 +2110,9 @@ struct SearchContinuation<Record: Entity>: View {
 
   private func prepareSave(
     _ row: Record, at index: Int?
-  ) -> (next: Record, media: [String: Data]?, properties: Bool, updateLinks: Bool) {
+  ) throws -> (next: Record, media: [String: Data]?, properties: Bool, updateLinks: Bool) {
     var next = row
-    if next.revision == 0 { next.initializeRichBody() }
+    try next.initializeRichBody()
     next.modified = Date()
     next.revision += 1
     let boardAssets = Set((next as? Note)?.board?.values.flatMap(\.assets) ?? [])
@@ -2133,7 +2154,8 @@ struct SearchContinuation<Record: Entity>: View {
       items[index].revision == row.revision
     else { return false }
     var next = row
-    if next.revision == 0 { next.initializeRichBody() }
+    do { try next.initializeRichBody() }
+    catch { self.error = "Document conversion failed. " + error.localizedDescription; return false }
     next.modified = Date()
     // Storage requires consecutive revisions. Coalesced edits all share the
     // next durable revision after the in-flight write instead of skipping
@@ -2371,7 +2393,27 @@ struct SearchContinuation<Record: Entity>: View {
       get: { (self.item(row.id) ?? row)[keyPath: key] },
       set: { value in
         guard var current = self.item(row.id) else { return }
-        current[keyPath: key] = value
+        if key == \Record.body, let body = value as? String {
+          guard let change = Writing.commandChange(from: current.body, to: body) else { return }
+          let map = EditorPositionMap(removed: change.range, insertedLength: change.replacement.utf16.count)
+          // This binding carries plain text only. Object edits must supply their
+          // identities through the attributed editor publication.
+          guard !change.replacement.contains("\u{fffc}"),
+            !(current.body as NSString).substring(with: change.range).contains("\u{fffc}"),
+            let runs = RichDocument.spliceRuns(current.richRuns ?? [], replacing: change.range,
+              newLength: map.insertedLength, with: []) else {
+            self.error = "This change requires the rich editor."
+            return
+          }
+          current.embeds = current.embeds?.map {
+            DocumentEmbed(offset: map.map($0.offset, followInsertion: true), id: $0.id)
+          }
+          current.body = body
+          do { try current.setSemanticRuns(runs, edit: map) }
+          catch { self.error = error.localizedDescription; return }
+        } else {
+          current[keyPath: key] = value
+        }
         self.save(current)
       })
   }

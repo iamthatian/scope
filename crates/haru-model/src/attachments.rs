@@ -159,7 +159,7 @@ pub(crate) fn export_markdown_with_labels(
     labels: &std::collections::BTreeMap<&str, &str>,
 ) -> String {
     let projected;
-    let row = if row["richVersion"] == 2 {
+    let row = if matches!(row["richVersion"].as_u64(), Some(2 | 3)) {
         projected = crate::rich::export(row);
         &projected
     } else {

@@ -93,7 +93,38 @@ struct ListProjection {
   /// Rust resolves list families, indentation, toggling and numbering. Apply
   /// its validated prefix patches in reverse so body marks and objects survive.
   static func applyPrefixes(_ command: String, to part: NSMutableAttributedString, caret: Int) -> Int? {
-    let text = part.string as NSString
+    guard let updates = prefixUpdates(command, in: part.string) else { return nil }
+    var result = caret
+    for (range, replacement) in updates.reversed() {
+      if range.location <= result {
+        result = max(range.location, result - range.length) + replacement.utf16.count
+      }
+      if part.attributedSubstring(from: range).string != replacement {
+        part.replaceCharacters(in: range, with: NSAttributedString(string: replacement))
+      }
+    }
+    return result
+  }
+
+  /// Keeps a nonempty native selection attached to its original content across
+  /// structural prefix edits. The semantic transaction records the same mapped
+  /// endpoints, so native and shared selections stay aligned.
+  static func selectionAfterPrefixes(_ selection: NSRange, command: String, in text: String) -> NSRange? {
+    guard selection.location >= 0, selection.length >= 0,
+      selection.location <= text.utf16.count - selection.length,
+      let updates = prefixUpdates(command, in: text) else { return nil }
+    var mapped = selection
+    var delta = 0
+    for (range, replacement) in updates {
+      let current = NSRange(location: range.location + delta, length: range.length)
+      mapped = EditorPositionMap(removed: current, insertedLength: replacement.utf16.count).map(mapped)
+      delta += replacement.utf16.count - range.length
+    }
+    return mapped
+  }
+
+  private static func prefixUpdates(_ command: String, in source: String) -> [(NSRange, String)]? {
+    let text = source as NSString
     var lines: [NSRange] = []
     var cursor = 0
     repeat {
@@ -111,16 +142,7 @@ struct ListProjection {
         let prefix = patch["text"] as? String else { return nil }
       updates.append((NSRange(location: line.location, length: count), prefix))
     }
-    var result = caret
-    for (range, replacement) in updates.reversed() {
-      if range.location <= result {
-        result = max(range.location, result - range.length) + replacement.utf16.count
-      }
-      if text.substring(with: range) != replacement {
-        part.replaceCharacters(in: range, with: NSAttributedString(string: replacement))
-      }
-    }
-    return result
+    return updates
   }
 
   /// The native adapter only projects the changed prefix. Text, marks and

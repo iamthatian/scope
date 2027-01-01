@@ -58,9 +58,12 @@ pub fn plan_list_prefixes(lines: &[String], command: &str) -> Result<Vec<ListPre
             (PrefixCommand::Ordered { .. }, ParsedListStyle::Ordered(_)) => line.is_list,
             _ => false,
         };
-        let remove_marker = matches!(command, PrefixCommand::Bullet { force: false }
-            | PrefixCommand::Checklist { force: false }
-            | PrefixCommand::Ordered { force: false }) && same_style;
+        let remove_marker = matches!(
+            command,
+            PrefixCommand::Bullet { force: false }
+                | PrefixCommand::Checklist { force: false }
+                | PrefixCommand::Ordered { force: false }
+        ) && same_style;
         let indent = match command {
             PrefixCommand::Indent => format!("{}  ", line.indent),
             PrefixCommand::Outdent => outdented(&line.indent),
@@ -96,14 +99,145 @@ pub fn plan_list_prefixes(lines: &[String], command: &str) -> Result<Vec<ListPre
     Ok(patches)
 }
 
+/// Flatten every semantic leaf, including when a native editor cannot represent
+/// its attributes. An unsupported attachment must not disable body validation
+/// for the rest of the document.
+pub fn projected_body(doc: &DocumentV3) -> Result<String> {
+    validate(doc)?;
+    fn append(nodes: &[Node], depth: usize, lines: &mut Vec<String>) {
+        for node in nodes {
+            let mut blocks = Vec::new();
+            if project_nodes(std::slice::from_ref(node), depth, &mut blocks).is_ok() {
+                lines.extend(
+                    blocks
+                        .into_iter()
+                        .map(|block| block["text"].as_str().unwrap_or_default().to_owned()),
+                );
+                continue;
+            }
+            match &node.kind {
+                NodeKind::Paragraph { content } | NodeKind::Heading { content, .. } => {
+                    lines.push(content.text.clone())
+                }
+                NodeKind::CodeBlock { source, .. } => lines.push(source.clone()),
+                NodeKind::Blockquote { children, .. }
+                | NodeKind::Callout { children, .. }
+                | NodeKind::ListItem { children, .. } => append(children, depth, lines),
+                NodeKind::OrderedList { items, .. }
+                | NodeKind::Checklist { items }
+                | NodeKind::BulletList { items } => {
+                    for (index, item) in items.iter().enumerate() {
+                        let NodeKind::ListItem { children, checked } = &item.kind else {
+                            continue;
+                        };
+                        let marker = match &node.kind {
+                            NodeKind::Checklist { .. } => if checked == &Some(true) {
+                                "☑ "
+                            } else {
+                                "☐ "
+                            }
+                            .to_owned(),
+                            NodeKind::OrderedList { start, .. } => {
+                                format!("{}. ", start.saturating_add(index as u32))
+                            }
+                            _ => "• ".to_owned(),
+                        };
+                        let first = lines.len();
+                        append(children, depth + 1, lines);
+                        if let Some(text) = lines.get_mut(first) {
+                            text.insert_str(0, &format!("{}{marker}", "  ".repeat(depth)));
+                        }
+                    }
+                }
+                NodeKind::Divider => lines.push("────────────".into()),
+                NodeKind::Custom { fallback, .. } => lines.push(fallback.clone()),
+                _ => lines.push("\u{fffc}".into()),
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    append(&doc.nodes, 0, &mut lines);
+    Ok(lines.join("\n"))
+}
+
+/// Resolve media against the same UTF-16 projection used for the body. Count
+/// non-media placeholders too, including equations and inline images.
+pub fn projected_embeds(doc: &DocumentV3) -> Result<Vec<Value>> {
+    embeds_for_body(doc, &projected_body(doc)?)
+}
+
+pub(crate) fn embeds_for_body(doc: &DocumentV3, body: &str) -> Result<Vec<Value>> {
+    fn visit<'a>(nodes: &'a [Node], order: &mut Vec<Option<&'a str>>) {
+        for node in nodes {
+            if let Some(children) = node.children() {
+                visit(children, order);
+            } else if let Some(content) = node.text_content() {
+                let media: BTreeMap<_, _> = content
+                    .marks
+                    .iter()
+                    .filter_map(|mark| {
+                        if let MarkKind::Object {
+                            object: InlineObject::Media { attachment },
+                            ..
+                        } = &mark.kind
+                        {
+                            Some((mark.start, attachment.as_str()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for (offset, unit) in content.text.encode_utf16().enumerate() {
+                    if unit == 0xfffc {
+                        order.push(media.get(&offset).copied());
+                    }
+                }
+            } else {
+                match &node.kind {
+                    NodeKind::Image { attachment, .. }
+                    | NodeKind::EntityEmbed { attachment, .. } => order.push(attachment.as_deref()),
+                    NodeKind::File { attachment, .. }
+                    | NodeKind::Video { attachment, .. }
+                    | NodeKind::Audio { attachment, .. }
+                    | NodeKind::Drawing { attachment } => order.push(Some(attachment.as_str())),
+                    NodeKind::CodeBlock { source, .. }
+                    | NodeKind::Custom {
+                        fallback: source, ..
+                    } => order.extend(source.matches('\u{fffc}').map(|_| None)),
+                    NodeKind::Divider => (),
+                    _ => order.push(None),
+                }
+            }
+        }
+    }
+    let mut order = vec![];
+    visit(&doc.nodes, &mut order);
+    let offsets: Vec<_> = body
+        .encode_utf16()
+        .enumerate()
+        .filter_map(|(i, u)| (u == 0xfffc).then_some(i))
+        .collect();
+    if offsets.len() != order.len() {
+        return Err("Object projection mismatch".into());
+    }
+    Ok(offsets
+        .into_iter()
+        .zip(order)
+        .filter_map(|(offset, id)| id.map(|id| json!({"offset":offset,"id":id})))
+        .collect())
+}
+
 /// Derives a loss-minimizing V2 block view for native compatibility consumers.
 /// V3 remains authoritative and this value is regenerated on every projection.
 pub fn project_to_v2(doc: &DocumentV3, expected_body: &str) -> Result<Option<Value>> {
     let Some((blocks, body)) = project_to_v2_derived(doc)? else {
+        if projected_body(doc)? != expected_body {
+            return Err("V3 semantic document does not match body".into());
+        }
         return Ok(None);
     };
     if body != expected_body {
-        return Err(format!("V3 native projection {:?} does not match body {:?}", body, expected_body).into());
+        return Err("V3 native projection does not match body".into());
     }
     Ok(Some(blocks))
 }
@@ -111,14 +245,59 @@ pub fn project_to_v2(doc: &DocumentV3, expected_body: &str) -> Result<Option<Val
 /// Returns the compatible blocks and their canonical concatenated body when
 /// every V3 node and mark has a lossless V2 representation.
 pub fn project_to_v2_derived(doc: &DocumentV3) -> Result<Option<(Value, String)>> {
+    validate(doc)?;
     let mut blocks = Vec::new();
     if project_nodes(&doc.nodes, 0, &mut blocks).is_err() {
         return Ok(None);
     }
+    let mut boundaries = std::collections::HashMap::new();
+    fn collect<'a>(
+        nodes: &'a [Node],
+        map: &mut std::collections::HashMap<&'a str, &'a NativeLine>,
+    ) {
+        for node in nodes {
+            if let Some(meta) = &node.native {
+                for line in &meta.lines {
+                    if !line.terminator.is_empty() {
+                        map.insert(&line.id, line);
+                    }
+                }
+            }
+            if let Some(children) = node.children() {
+                collect(children, map);
+            }
+        }
+    }
+    collect(&doc.nodes, &mut boundaries);
     let last = blocks.len().saturating_sub(1);
     for (index, block) in blocks.iter_mut().enumerate() {
         if index != last {
             if let Some(text) = block.get("text").and_then(Value::as_str).map(str::to_owned) {
+                if let Some(meta) = block["id"].as_str().and_then(|id| boundaries.get(id)) {
+                    let end = text.encode_utf16().count();
+                    let marks = block["marks"]
+                        .as_array_mut()
+                        .ok_or("Missing projected marks")?;
+                    for mark in &meta.terminator {
+                        if let Some(existing) = marks.iter_mut().find(|m| {
+                            m["kind"] == mark.kind
+                                && m["value"] == mark.value
+                                && m["start"].as_u64().unwrap_or(0)
+                                    + m["length"].as_u64().unwrap_or(0)
+                                    == end as u64
+                        }) {
+                            existing["length"] =
+                                json!(existing["length"].as_u64().unwrap_or(0) + 1);
+                        } else if !marks
+                            .iter()
+                            .any(|m| m["kind"] == mark.kind && m["start"] == end)
+                        {
+                            marks.push(
+                                json!({"kind":mark.kind,"value":mark.value,"start":end,"length":1}),
+                            );
+                        }
+                    }
+                }
                 block["text"] = json!(format!("{text}\n"));
             }
         }
@@ -133,27 +312,54 @@ fn project_nodes(nodes: &[Node], indent: usize, out: &mut Vec<Value>) -> Result<
             NodeKind::Paragraph { content } => {
                 push_text_block(&node.id, "paragraph", content, "", None, out)?;
             }
-            NodeKind::Heading { level, content, attrs } => {
-                if content.utf16_len() == 0 { return Err("Empty heading cannot be represented in V2".into()); }
+            NodeKind::Heading {
+                level,
+                content,
+                attrs,
+            } => {
+                if content.utf16_len() == 0 {
+                    return Err("Empty heading cannot be represented in V2".into());
+                }
                 let mut extra = vec![("heading", level.to_string())];
-                if let Some(attrs) = attrs { extra.push(("headingAttrs", attrs.clone())); }
+                if let Some(attrs) = attrs {
+                    extra.push(("headingAttrs", attrs.clone()));
+                }
                 push_text_block(&node.id, "heading", content, "", Some(extra), out)?;
             }
             NodeKind::BulletList { items } => project_list(items, indent, '•', 1, out)?,
-            NodeKind::OrderedList { start, items } => project_list(items, indent, '.', *start, out)?,
+            NodeKind::OrderedList { start, items } => {
+                project_list(items, indent, '.', *start, out)?
+            }
             NodeKind::Checklist { items } => project_list(items, indent, '☐', 0, out)?,
-            NodeKind::ListItem { .. } => return Err("Detached list item cannot be represented in V2".into()),
-            NodeKind::Blockquote { attribution, children } => {
+            NodeKind::ListItem { .. } => {
+                return Err("Detached list item cannot be represented in V2".into())
+            }
+            NodeKind::Blockquote {
+                attribution,
+                children,
+            } => {
                 if attribution.is_some() {
-                    return Err("V2 native projection cannot preserve blockquote attribution".into());
+                    return Err(
+                        "V2 native projection cannot preserve blockquote attribution".into(),
+                    );
                 }
                 if children.iter().any(|child| child.text_content().is_none()) {
                     return Err("Nested blockquote content has no lossless V2 projection".into());
                 }
-                for child in children {
+                for (index, child) in children.iter().enumerate() {
+                    let id = if index == 0 { &node.id } else { &child.id };
                     if let Some(content) = child.text_content() {
-                        push_text_block(&child.id, "quote", content, "", Some(vec![("quote", "1".into())]), out)?;
-                    } else { project_nodes(std::slice::from_ref(child), indent, out)?; }
+                        push_text_block(
+                            id,
+                            "quote",
+                            content,
+                            "",
+                            Some(vec![("quote", "1".into())]),
+                            out,
+                        )?;
+                    } else {
+                        project_nodes(std::slice::from_ref(child), indent, out)?;
+                    }
                 }
             }
             NodeKind::Callout { variant, children } => {
@@ -163,73 +369,302 @@ fn project_nodes(nodes: &[Node], indent: usize, out: &mut Vec<Value>) -> Result<
                 if children.iter().any(|child| child.text_content().is_none()) {
                     return Err("Nested callout content has no lossless V2 projection".into());
                 }
-                for child in children {
+                for (index, child) in children.iter().enumerate() {
+                    let id = if index == 0 { &node.id } else { &child.id };
                     if let Some(content) = child.text_content() {
-                        push_text_block(&child.id, "quote", content, "", Some(vec![("quote", variant.as_quote_value().into())]), out)?;
-                    } else { project_nodes(std::slice::from_ref(child), indent, out)?; }
+                        push_text_block(
+                            id,
+                            "quote",
+                            content,
+                            "",
+                            Some(vec![("quote", variant.as_quote_value().into())]),
+                            out,
+                        )?;
+                    } else {
+                        project_nodes(std::slice::from_ref(child), indent, out)?;
+                    }
                 }
             }
             NodeKind::CodeBlock { language, source } => {
-                if source.contains('\n') || source.is_empty() {
-                    return Err("V2 native projection cannot preserve this code block".into());
+                for (index, text) in source.split('\n').enumerate() {
+                    let meta = node.native.as_ref().and_then(|m| m.lines.get(index));
+                    let id = meta.map(|line| line.id.clone()).unwrap_or_else(|| {
+                        if index == 0 {
+                            node.id.0.clone()
+                        } else {
+                            format!("{}:line{index}", node.id.0)
+                        }
+                    });
+                    let mut marks = meta.map(|m| m.marks.clone()).unwrap_or_default();
+                    let length = text.encode_utf16().count();
+                    if length > 0 {
+                        marks.push(Run {
+                            kind: "fence".into(),
+                            start: 0,
+                            length,
+                            value: language.clone(),
+                        });
+                    } else if node.native.as_ref().is_some_and(|n| {
+                        index + 1 < n.lines.len()
+                            || meta.is_some_and(|m| m.terminator.iter().any(|r| r.kind == "fence"))
+                    }) {
+                        marks.push(Run {
+                            kind: "fence".into(),
+                            start: 0,
+                            length: 1,
+                            value: language.clone(),
+                        });
+                    } else {
+                        return Err("Empty final fenced line has no native representation".into());
+                    }
+                    out.push(json!({"id":id,"kind":"code","text":text,"marks":marks,"objects":[]}));
                 }
-                out.push(json!({"id":node.id.0,"kind":"code","text":source,"marks":[{"kind":"fence","start":0,"length":source.encode_utf16().count(),"value":language}],"objects":[]}));
             }
-            NodeKind::Divider => return Err("V2 native projection cannot preserve divider identity".into()),
+            NodeKind::Divider => {
+                let line = native_line(node)?;
+                out.push(json!({"id":node.id,"kind":"divider","text":line.prefix,"marks":line.marks,"objects":[]}));
+            }
+            NodeKind::Table {
+                columns,
+                header,
+                rows,
+            } => {
+                let line = native_line(node)?;
+                let mut widths = BTreeMap::new();
+                for (i, col) in columns.iter().enumerate() {
+                    if let Some(width) = col.width {
+                        widths.insert(i.to_string(), width);
+                    }
+                }
+                let row = |row: &TableRow| -> Result<Value> {
+                    let mut cells = vec![];
+                    for cell in &row.cells {
+                        let mut blocks = vec![];
+                        push_text_block(
+                            &cell.id,
+                            "paragraph",
+                            &cell.content,
+                            "",
+                            None,
+                            &mut blocks,
+                        )?;
+                        cells.push(json!({"text":cell.content.text,"runs":blocks[0]["marks"]}));
+                    }
+                    Ok(json!({"cells":cells}))
+                };
+                let mut table = json!({
+                    "alignments": columns.iter().map(|c| c.alignment.as_code()).collect::<Vec<_>>(),
+                    "header": row(header)?, "rows":rows.iter().map(row).collect::<Result<Vec<_>>>()?
+                });
+                if !widths.is_empty() {
+                    table["widths"] = json!(widths);
+                }
+                push_object(
+                    node,
+                    line,
+                    "table",
+                    json!({"kind":"table","table":table}),
+                    out,
+                );
+            }
+            NodeKind::Image {
+                source: Some(source),
+                attachment: None,
+                alt: None,
+                caption: None,
+            } => push_object(
+                node,
+                native_line(node)?,
+                "media",
+                json!({"kind":"image","source":source}),
+                out,
+            ),
+            NodeKind::File {
+                attachment,
+                title: None,
+            } => push_object(
+                node,
+                native_line(node)?,
+                "media",
+                json!({"kind":"media","attachment":attachment}),
+                out,
+            ),
+            NodeKind::Equation {
+                source,
+                display: true,
+            } => push_object(
+                node,
+                native_line(node)?,
+                "equation",
+                json!({"kind":"equation","source":source}),
+                out,
+            ),
+            NodeKind::Diagram { source, .. } => push_object(
+                node,
+                native_line(node)?,
+                "diagram",
+                json!({"kind":"diagram","source":source}),
+                out,
+            ),
             _ => return Err("This V3 node has no lossless V2 native projection".into()),
         }
     }
     Ok(())
 }
 
-fn project_list(items: &[Node], indent: usize, marker: char, start: u32, out: &mut Vec<Value>) -> Result<()> {
+fn native_line(node: &Node) -> Result<&NativeLine> {
+    node.native
+        .as_ref()
+        .and_then(|m| m.lines.first())
+        .ok_or_else(|| "Missing native object identity".into())
+}
+
+fn push_object(node: &Node, line: &NativeLine, kind: &str, mut obj: Value, out: &mut Vec<Value>) {
+    obj["id"] = json!(node.id);
+    obj["offset"] = json!(0);
+    out.push(
+        json!({"id":line.id,"kind":kind,"text":"\u{fffc}","marks":line.marks,"objects":[obj]}),
+    );
+}
+
+fn project_list(
+    items: &[Node],
+    indent: usize,
+    marker: char,
+    start: u32,
+    out: &mut Vec<Value>,
+) -> Result<()> {
     for (index, item) in items.iter().enumerate() {
         if let NodeKind::ListItem { checked, children } = &item.kind {
-            if children.iter().filter(|child| child.text_content().is_some()).count() != 1
+            if children
+                .iter()
+                .filter(|child| child.text_content().is_some())
+                .count()
+                != 1
                 || children.first().and_then(Node::text_content).is_none()
             {
-                return Err("V2 native projection needs one leading paragraph per list item".into());
+                return Err(
+                    "V2 native projection needs one leading paragraph per list item".into(),
+                );
             }
             for child in children {
                 match &child.kind {
                     NodeKind::Paragraph { content } => {
-                        let indentation = "  ".repeat(indent);
+                        let source = native_line(item).ok().map(|l| parse_prefix(&l.prefix));
+                        let indentation = source
+                            .as_ref()
+                            .map(|s| s.indent.clone())
+                            .unwrap_or_else(|| "  ".repeat(indent));
                         let prefix = match marker {
-                            '☐' => if checked.unwrap_or(false) { format!("{indentation}☑ ") } else { format!("{indentation}☐ ") },
-                            '.' => format!("{indentation}{}. ", start.saturating_add(index as u32)),
-                            _ => format!("{indentation}• "),
+                            '☐' => {
+                                if checked.unwrap_or(false) {
+                                    format!("{indentation}☑ ")
+                                } else {
+                                    format!("{indentation}☐ ")
+                                }
+                            }
+                            '.' => {
+                                let n = start.saturating_add(index as u32);
+                                let width = source
+                                    .as_ref()
+                                    .map(|p| p.marker.len().saturating_sub(2))
+                                    .unwrap_or(0);
+                                format!("{indentation}{n:0width$}. ")
+                            }
+                            _ => match source.as_ref().map(|s| s.marker.as_str()) {
+                                Some("- " | "* ") => {
+                                    format!("{indentation}{}", source.as_ref().unwrap().marker)
+                                }
+                                _ => format!("{indentation}• "),
+                            },
                         };
                         push_text_block(&item.id, "list", content, &prefix, None, out)?;
+                        if let Some(line) = item.native.as_ref().and_then(|m| m.lines.first()) {
+                            let marks = out.last_mut().unwrap()["marks"].as_array_mut().unwrap();
+                            for run in &line.marks {
+                                let mut prefix_mark = run.clone();
+                                prefix_mark.length = run
+                                    .length
+                                    .min(prefix.encode_utf16().count().saturating_sub(run.start));
+                                if prefix_mark.length > 0 {
+                                    if let Some(next) = marks.iter_mut().find(|m| {
+                                        m["kind"] == run.kind
+                                            && m["value"] == run.value
+                                            && m["start"] == run.start + prefix_mark.length
+                                    }) {
+                                        next["start"] = json!(run.start);
+                                        next["length"] = json!(
+                                            next["length"].as_u64().unwrap()
+                                                + prefix_mark.length as u64
+                                        );
+                                    } else {
+                                        marks.push(serde_json::to_value(prefix_mark)?);
+                                    }
+                                }
+                            }
+                        }
                     }
                     _ => project_nodes(std::slice::from_ref(child), indent + 1, out)?,
                 }
             }
-        } else { return Err("Invalid V3 list item".into()); }
+        } else {
+            return Err("Invalid V3 list item".into());
         }
+    }
     Ok(())
 }
 
-fn push_text_block(id: &NodeId, kind: &str, content: &TextContent, prefix: &str, extra: Option<Vec<(&str, String)>>, out: &mut Vec<Value>) -> Result<()> {
+fn push_text_block(
+    id: &NodeId,
+    kind: &str,
+    content: &TextContent,
+    prefix: &str,
+    extra: Option<Vec<(&str, String)>>,
+    out: &mut Vec<Value>,
+) -> Result<()> {
     if content.text.contains('\n') {
         return Err("V2 native projection requires one line per semantic text node".into());
     }
     let offset = prefix.encode_utf16().count();
-    let mut marks: Vec<Value> = content.marks.iter().filter_map(|mark| {
-        let (kind, value) = match &mark.kind {
-            MarkKind::Bold => ("bold", "1".into()), MarkKind::Italic => ("italic", "1".into()),
-            MarkKind::Underline => ("underline", "1".into()), MarkKind::Strike => ("strike", "1".into()),
-            MarkKind::Code => ("code", "1".into()), MarkKind::Highlight { color } => ("highlight", color.clone()),
-            MarkKind::TextColor { color } => ("html", format!("color:{color}")),
-            MarkKind::Link { url, title } if title.is_none() => ("url", url.clone()), MarkKind::EntityRef { target } => ("url", target.clone()),
-            MarkKind::Superscript => ("html", "sup".into()), MarkKind::Subscript => ("html", "sub".into()),
-            MarkKind::InlineMath { value } => ("math", value.clone()), MarkKind::Footnote { value } => ("footnote", value.clone()),
-            MarkKind::Wiki { target } => ("wiki", target.clone()), MarkKind::Term { value } => ("term", value.clone()),
-            MarkKind::Definition { value } => ("definition", value.clone()), MarkKind::Html { value } => ("html", value.clone()),
-            MarkKind::Image { source } => ("image", source.clone()),
-            MarkKind::Link { .. } => return None,
-        };
-        Some(json!({"kind":kind,"start":mark.start + offset,"length":mark.length,"value":value}))
-    }).collect();
+    let mut objects = Vec::new();
+    let mut marks: Vec<Value> = content
+        .marks
+        .iter()
+        .filter_map(|mark| {
+            let (kind, value) = match &mark.kind {
+                MarkKind::Bold => ("bold", "1".into()),
+                MarkKind::Italic => ("italic", "1".into()),
+                MarkKind::Underline => ("underline", "1".into()),
+                MarkKind::Strike => ("strike", "1".into()),
+                MarkKind::Code => ("code", "1".into()),
+                MarkKind::Highlight { color } => ("highlight", color.clone()),
+                MarkKind::TextColor { color } => ("html", format!("color:{color}")),
+                MarkKind::Link { url, title } if title.is_none() => ("url", url.clone()),
+                MarkKind::EntityRef { target } => ("url", target.clone()),
+                MarkKind::Superscript => ("html", "sup".into()),
+                MarkKind::Subscript => ("html", "sub".into()),
+                MarkKind::InlineMath { value } => ("math", value.clone()),
+                MarkKind::Footnote { value } => ("footnote", value.clone()),
+                MarkKind::Wiki { target } => ("wiki", target.clone()),
+                MarkKind::Term { value } => ("term", value.clone()),
+                MarkKind::Definition { value } => ("definition", value.clone()),
+                MarkKind::Html { value } => ("html", value.clone()),
+                MarkKind::Image { source } => ("image", source.clone()),
+                MarkKind::Native { name, value } => (name.as_str(), value.clone()),
+                MarkKind::Object { id, object } => {
+                    let mut obj = json!(object);
+                    obj["id"] = json!(id);
+                    obj["offset"] = json!(mark.start + offset);
+                    objects.push(obj);
+                    return None;
+                }
+                MarkKind::Link { .. } => return None,
+            };
+            Some(
+                json!({"kind":kind,"start":mark.start + offset,"length":mark.length,"value":value}),
+            )
+        })
+        .collect();
     if let Some(extra) = extra {
         for (mark_kind, value) in extra {
             if matches!(mark_kind, "heading" | "headingAttrs" | "quote") {
@@ -238,17 +673,22 @@ fn push_text_block(id: &NodeId, kind: &str, content: &TextContent, prefix: &str,
         }
     }
     if content.marks.iter().any(|mark| match &mark.kind {
-        MarkKind::TextColor { .. } | MarkKind::EntityRef { .. } | MarkKind::Image { .. } => true,
+        MarkKind::TextColor { .. } | MarkKind::EntityRef { .. } => true,
         MarkKind::Html { value } => value == "sup" || value == "sub",
         _ => false,
     }) {
         return Err("V2 native projection cannot preserve this inline mark".into());
     }
     let text = format!("{prefix}{}", content.text);
-    if content.marks.iter().any(|mark| matches!(mark.kind, MarkKind::Link { title: Some(_), .. })) {
+    if content
+        .marks
+        .iter()
+        .any(|mark| matches!(mark.kind, MarkKind::Link { title: Some(_), .. }))
+    {
         return Err("V2 native projection cannot preserve link titles".into());
     }
-    out.push(json!({"id":id.0,"kind":kind,"text":text,"marks":marks,"objects":[]}));
+    objects.sort_by_key(|obj| obj["offset"].as_u64());
+    out.push(json!({"id":id.0,"kind":kind,"text":text,"marks":marks,"objects":objects}));
     Ok(())
 }
 
@@ -257,7 +697,10 @@ fn outdented(indent: &str) -> String {
         prefix.to_owned()
     } else {
         let spaces = indent.chars().rev().take_while(|ch| *ch == ' ').count();
-        indent.chars().take(indent.chars().count().saturating_sub(spaces.min(2))).collect()
+        indent
+            .chars()
+            .take(indent.chars().count().saturating_sub(spaces.min(2)))
+            .collect()
     }
 }
 
@@ -282,16 +725,25 @@ fn parse_prefix(line: &str) -> PrefixLine {
     let indent = &content[..byte_pos];
     let rest = &content[byte_pos..];
     let (style, marker) = if let Some(after) = rest.strip_prefix("☐ ") {
-        (ParsedListStyle::Checklist(false), &rest[..rest.len() - after.len()])
+        (
+            ParsedListStyle::Checklist(false),
+            &rest[..rest.len() - after.len()],
+        )
     } else if let Some(after) = rest.strip_prefix("☑ ") {
-        (ParsedListStyle::Checklist(true), &rest[..rest.len() - after.len()])
+        (
+            ParsedListStyle::Checklist(true),
+            &rest[..rest.len() - after.len()],
+        )
     } else if let Some(after) = rest.strip_prefix("• ") {
         (ParsedListStyle::Bullet, &rest[..rest.len() - after.len()])
     } else if let Some(after) = rest.strip_prefix("- ").or_else(|| rest.strip_prefix("* ")) {
         (ParsedListStyle::Bullet, &rest[..rest.len() - after.len()])
     } else if let Some((num, after)) = rest.split_once(". ") {
         match num.parse::<u32>() {
-            Ok(n) => (ParsedListStyle::Ordered(n), &rest[..rest.len() - after.len()]),
+            Ok(n) => (
+                ParsedListStyle::Ordered(n),
+                &rest[..rest.len() - after.len()],
+            ),
             Err(_) => (ParsedListStyle::Bullet, ""),
         }
     } else {
@@ -322,7 +774,7 @@ struct V2Block {
 struct V2Object {
     id: String,
     #[serde(rename = "offset")]
-    _offset: usize,
+    offset: usize,
     kind: String,
     #[serde(default)]
     attachment: Option<String>,
@@ -358,6 +810,61 @@ struct V2TableCell {
 pub fn migrate_from_v2(rich_blocks: &Value) -> Result<DocumentV3> {
     let blocks: Vec<V2Block> = serde_json::from_value(rich_blocks.clone())
         .map_err(|e| format!("Invalid V2 richBlocks: {e}"))?;
+    let mut ids = std::collections::HashSet::new();
+    for block in &blocks {
+        if !ids.insert(&block.id) || block.id.is_empty() {
+            return Err("Duplicate or empty block identity".into());
+        }
+        check_runs(&block.text, &block.marks)?;
+        if block.kind == "list" {
+            let parsed = parse_prefix(&block.text);
+            if !parsed.is_list || parsed.indent.len() > 120 {
+                return Err("Invalid list prefix or excessive indentation".into());
+            }
+        }
+        if !matches!(
+            block.kind.as_str(),
+            "paragraph"
+                | "heading"
+                | "quote"
+                | "code"
+                | "list"
+                | "divider"
+                | "table"
+                | "media"
+                | "image"
+                | "diagram"
+                | "equation"
+        ) {
+            return Err("Unknown native block".into());
+        }
+        let mut positions = std::collections::HashSet::new();
+        for obj in &block.objects {
+            if obj.id.is_empty()
+                || !ids.insert(&obj.id)
+                || !positions.insert(obj.offset)
+                || block.text.encode_utf16().nth(obj.offset) != Some(0xfffc)
+            {
+                return Err("Invalid object identity or position".into());
+            }
+            match obj.kind.as_str() {
+                "table" if block.kind == "table" && obj.table.is_some() => (),
+                "media" if obj.attachment.as_ref().is_some_and(|id| !id.is_empty()) => (),
+                "image" | "equation" | "diagram" if obj.source.is_some() => (),
+                _ => return Err("Invalid or unsupported embedded object".into()),
+            }
+        }
+        if matches!(
+            block.kind.as_str(),
+            "media" | "image" | "equation" | "diagram" | "table"
+        ) && (block.objects.len() != 1 || strip_trailing_nl(&block.text) != "\u{fffc}")
+        {
+            return Err("Invalid standalone native object".into());
+        }
+        if !block.objects.is_empty() && matches!(block.kind.as_str(), "code" | "divider") {
+            return Err("Cannot discard objects in code or divider".into());
+        }
+    }
     let mut nodes: Vec<Node> = Vec::new();
     let mut i = 0;
 
@@ -373,6 +880,7 @@ pub fn migrate_from_v2(rich_blocks: &Value) -> Result<DocumentV3> {
                     .find(|m| m.kind == "fence")
                     .map(|m| m.value.clone())
                     .unwrap_or_default();
+                let begin = i;
                 let mut lines = Vec::new();
                 while i < blocks.len() && blocks[i].kind == "code" {
                     let cur_lang = blocks[i]
@@ -388,6 +896,22 @@ pub fn migrate_from_v2(rich_blocks: &Value) -> Result<DocumentV3> {
                     i += 1;
                 }
                 nodes.push(Node {
+                    native: Some(NativeLayout {
+                        lines: blocks[begin..i]
+                            .iter()
+                            .map(|b| NativeLine {
+                                terminator: vec![],
+                                id: b.id.clone(),
+                                prefix: String::new(),
+                                marks: b
+                                    .marks
+                                    .iter()
+                                    .filter(|r| r.kind != "fence")
+                                    .cloned()
+                                    .collect(),
+                            })
+                            .collect(),
+                    }),
                     id: NodeId::new(first_id),
                     kind: NodeKind::CodeBlock {
                         language: lang,
@@ -421,9 +945,10 @@ pub fn migrate_from_v2(rich_blocks: &Value) -> Result<DocumentV3> {
                         blocks[i].id.clone()
                     };
                     children.push(Node {
+                        native: None,
                         id: NodeId::new(child_id),
                         kind: NodeKind::Paragraph {
-                            content: convert_text(&blocks[i].text, &blocks[i].marks),
+                            content: block_text(&blocks[i], 0),
                         },
                     });
                     i += 1;
@@ -437,6 +962,7 @@ pub fn migrate_from_v2(rich_blocks: &Value) -> Result<DocumentV3> {
                     }
                 };
                 nodes.push(Node {
+                    native: None,
                     id: NodeId::new(first_id),
                     kind,
                 });
@@ -463,10 +989,11 @@ pub fn migrate_from_v2(rich_blocks: &Value) -> Result<DocumentV3> {
                     .find(|m| m.kind == "headingAttrs")
                     .map(|m| m.value.clone());
                 nodes.push(Node {
+                    native: None,
                     id: NodeId::new(&b.id),
                     kind: NodeKind::Heading {
                         level,
-                        content: convert_text(&b.text, &b.marks),
+                        content: block_text(b, 0),
                         attrs,
                     },
                 });
@@ -474,86 +1001,69 @@ pub fn migrate_from_v2(rich_blocks: &Value) -> Result<DocumentV3> {
             }
             "divider" => {
                 nodes.push(Node {
+                    native: Some(layout(b, strip_trailing_nl(&b.text))),
                     id: NodeId::new(&b.id),
                     kind: NodeKind::Divider,
                 });
                 i += 1;
             }
-            "table" => {
-                if let Some(obj) = b.objects.first() {
-                    if let Some(tbl) = &obj.table {
-                        nodes.push(convert_table(&obj.id, tbl));
-                        i += 1;
-                        continue;
+            "table" | "equation" | "diagram" | "media" | "image" => {
+                let obj = &b.objects[0];
+                let kind = match obj.kind.as_str() {
+                    "table" => {
+                        let table = obj.table.as_ref().ok_or("Missing table")?;
+                        if table
+                            .alignments
+                            .iter()
+                            .any(|a| TableAlignment::from_code(a).is_none())
+                        {
+                            return Err("Invalid table alignment".into());
+                        }
+                        for row in std::iter::once(&table.header).chain(&table.rows) {
+                            for cell in &row.cells {
+                                check_runs(&cell.text, &cell.runs)?;
+                            }
+                        }
+                        convert_table(&obj.id, table).kind
                     }
-                }
-                nodes.push(Node {
-                    id: NodeId::new(&b.id),
-                    kind: NodeKind::Paragraph {
-                        content: convert_text(&b.text, &b.marks),
+                    "equation" => NodeKind::Equation {
+                        source: obj.source.clone().ok_or("Missing equation")?,
+                        display: true,
                     },
+                    "diagram" => NodeKind::Diagram {
+                        language: b
+                            .marks
+                            .iter()
+                            .find(|r| r.kind == "fence")
+                            .map(|r| r.value.clone())
+                            .unwrap_or_else(|| "mermaid".into()),
+                        source: obj.source.clone().ok_or("Missing diagram")?,
+                    },
+                    "media" => NodeKind::File {
+                        attachment: obj.attachment.clone().ok_or("Missing media")?,
+                        title: None,
+                    },
+                    "image" => NodeKind::Image {
+                        source: obj.source.clone(),
+                        attachment: None,
+                        caption: None,
+                        alt: None,
+                    },
+                    _ => return Err("Unsupported object".into()),
+                };
+                nodes.push(Node {
+                    native: Some(layout(b, "")),
+                    id: NodeId::new(&obj.id),
+                    kind,
                 });
-                i += 1;
-            }
-            "equation" => {
-                if let Some(obj) = b.objects.first() {
-                    nodes.push(Node {
-                        id: NodeId::new(&obj.id),
-                        kind: NodeKind::Equation {
-                            source: obj.source.clone().unwrap_or_default(),
-                            display: true,
-                        },
-                    });
-                }
-                i += 1;
-            }
-            "diagram" => {
-                if let Some(obj) = b.objects.first() {
-                    let lang = b
-                        .marks
-                        .iter()
-                        .find(|m| m.kind == "fence")
-                        .map(|m| m.value.clone())
-                        .unwrap_or_else(|| "mermaid".into());
-                    nodes.push(Node {
-                        id: NodeId::new(&obj.id),
-                        kind: NodeKind::Diagram {
-                            language: lang,
-                            source: obj.source.clone().unwrap_or_default(),
-                        },
-                    });
-                }
-                i += 1;
-            }
-            "media" | "image" => {
-                if let Some(obj) = b.objects.first() {
-                    let kind = if obj.kind == "image" {
-                        NodeKind::Image {
-                            attachment: obj.attachment.clone(),
-                            source: obj.source.clone(),
-                            caption: None,
-                            alt: None,
-                        }
-                    } else {
-                        NodeKind::Image {
-                            attachment: obj.attachment.clone(),
-                            source: obj.source.clone(),
-                            caption: None,
-                            alt: None,
-                        }
-                    };
-                    nodes.push(Node {
-                        id: NodeId::new(&obj.id),
-                        kind,
-                    });
-                }
                 i += 1;
             }
             _ => {
                 nodes.push(Node {
+                    native: None,
                     id: NodeId::new(&b.id),
                     kind: NodeKind::Paragraph {
-                        content: convert_text(&b.text, &b.marks),
+                        content: block_text(b, 0),
                     },
                 });
                 i += 1;
@@ -561,17 +1071,151 @@ pub fn migrate_from_v2(rich_blocks: &Value) -> Result<DocumentV3> {
         }
     }
 
+    // Prefix glyphs and line breaks have no semantic text offsets. Keep only
+    // their attribute fragments in layout metadata, anchored to those edges.
+    let source: std::collections::HashMap<_, _> =
+        blocks.iter().map(|b| (b.id.as_str(), b)).collect();
+    fn preserve_edges(nodes: &mut [Node], source: &std::collections::HashMap<&str, &V2Block>) {
+        for node in nodes {
+            if matches!(
+                node.kind,
+                NodeKind::Paragraph { .. }
+                    | NodeKind::Heading { .. }
+                    | NodeKind::Blockquote { .. }
+                    | NodeKind::Callout { .. }
+                    | NodeKind::CodeBlock { .. }
+                    | NodeKind::ListItem { .. }
+            ) {
+                if node.native.is_none()
+                    && source.get(node.id.0.as_str()).is_some_and(|b| {
+                        b.text.ends_with('\n')
+                            && b.marks
+                                .iter()
+                                .any(|r| r.start + r.length == b.text.encode_utf16().count())
+                    })
+                {
+                    node.native = Some(NativeLayout {
+                        lines: vec![NativeLine {
+                            id: node.id.0.clone(),
+                            prefix: String::new(),
+                            marks: vec![],
+                            terminator: vec![],
+                        }],
+                    });
+                }
+                if let Some(layout) = &mut node.native {
+                    for line in &mut layout.lines {
+                        let Some(b) = source.get(line.id.as_str()) else {
+                            continue;
+                        };
+                        let end = b.text.encode_utf16().count();
+                        let prefix = line.prefix.encode_utf16().count();
+                        for mark in &b.marks {
+                            if mark.start < prefix {
+                                let mut part = mark.clone();
+                                part.length = part.length.min(prefix - part.start);
+                                line.marks.push(part);
+                            }
+                            if b.text.ends_with('\n') && mark.start + mark.length == end {
+                                let mut part = mark.clone();
+                                part.start = 0;
+                                part.length = 1;
+                                line.terminator.push(part);
+                            }
+                        }
+                        if b.kind == "code" && b.text.ends_with('\n') {
+                            line.marks.retain_mut(|r| {
+                                r.length = r.length.min((end - 1).saturating_sub(r.start));
+                                r.length > 0
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(children) = node.children_mut() {
+                preserve_edges(children, source);
+            }
+        }
+    }
+    preserve_edges(&mut nodes, &source);
     let mut doc = DocumentV3::new(nodes);
+    validate(&doc)?;
     normalize(&mut doc);
     validate(&doc)?;
     Ok(doc)
+}
+
+fn check_runs(text: &str, runs: &[Run]) -> Result<()> {
+    let bounds = super::schema::utf16_boundaries(text);
+    for run in runs {
+        let end = run.start.checked_add(run.length).ok_or("Mark overflow")?;
+        if !crate::rich::KINDS.contains(&run.kind.as_str())
+            || run.length == 0
+            || end >= bounds.len()
+            || !bounds[run.start]
+            || !bounds[end]
+        {
+            return Err("Unknown mark or invalid UTF-16 range".into());
+        }
+    }
+    Ok(())
+}
+
+fn layout(b: &V2Block, prefix: &str) -> NativeLayout {
+    NativeLayout {
+        lines: vec![NativeLine {
+            terminator: vec![],
+            id: b.id.clone(),
+            prefix: prefix.into(),
+            marks: b.marks.clone(),
+        }],
+    }
+}
+
+fn block_text(b: &V2Block, skipped: usize) -> TextContent {
+    let mut content = convert_text(&b.text, &b.marks, &b.kind);
+    if skipped > 0 {
+        content.text = content.text.chars().skip(skipped).collect();
+        content.marks.retain_mut(|m| {
+            let end = m.start + m.length;
+            m.start = m.start.saturating_sub(skipped);
+            m.length = end.saturating_sub(skipped + m.start);
+            m.length > 0
+        });
+    }
+    for obj in &b.objects {
+        let object = match obj.kind.as_str() {
+            "media" => InlineObject::Media {
+                attachment: obj.attachment.clone().unwrap(),
+            },
+            "equation" => InlineObject::Equation {
+                source: obj.source.clone().unwrap(),
+            },
+            "diagram" => InlineObject::Diagram {
+                source: obj.source.clone().unwrap(),
+            },
+            "image" => InlineObject::Image {
+                source: obj.source.clone().unwrap(),
+            },
+            _ => unreachable!("object schema checked before conversion"),
+        };
+        content.marks.push(InlineMark {
+            start: obj.offset.saturating_sub(skipped),
+            length: 1,
+            kind: MarkKind::Object {
+                id: obj.id.clone(),
+                object,
+            },
+        });
+    }
+    content
 }
 
 fn strip_trailing_nl(s: &str) -> &str {
     s.strip_suffix('\n').unwrap_or(s)
 }
 
-fn convert_text(raw: &str, runs: &[Run]) -> TextContent {
+fn convert_text(raw: &str, runs: &[Run], block_kind: &str) -> TextContent {
     let text = strip_trailing_nl(raw);
     let max_u16 = text.encode_utf16().count();
     let mut marks = Vec::new();
@@ -619,8 +1263,14 @@ fn convert_text(raw: &str, runs: &[Run]) -> TextContent {
             "image" => MarkKind::Image {
                 source: r.value.clone(),
             },
-            // Structural block-level marks are promoted into NodeKind, not inline marks.
-            _ => continue,
+            // A nested or indented structural span can coexist with a different
+            // enclosing block. Only suppress attributes promoted into this node.
+            "heading" | "headingAttrs" if block_kind == "heading" => continue,
+            "quote" if block_kind == "quote" => continue,
+            _ => MarkKind::Native {
+                name: r.kind.clone(),
+                value: r.value.clone(),
+            },
         };
         marks.push(InlineMark {
             start,
@@ -656,11 +1306,12 @@ fn convert_table(obj_id: &str, tbl: &V2Table) -> Node {
             .enumerate()
             .map(|(c, cell)| TableCell {
                 id: NodeId::new(format!("{obj_id}:r{row_idx}:c{c}")),
-                content: convert_text(&cell.text, &cell.runs),
+                content: convert_text(&cell.text, &cell.runs, "cell"),
             })
             .collect(),
     };
     Node {
+        native: None,
         id: NodeId::new(obj_id),
         kind: NodeKind::Table {
             columns,
@@ -686,6 +1337,7 @@ struct ParsedListLine<'a> {
     id: &'a str,
     indent: usize,
     style: ParsedListStyle,
+    prefix: String,
     content: TextContent,
 }
 
@@ -694,35 +1346,29 @@ fn parse_list_line<'a>(b: &'a V2Block) -> ParsedListLine<'a> {
     let prefix = parse_prefix(stripped);
     let strip_bytes = prefix.remove.len();
     let strip_u16 = stripped[..strip_bytes].encode_utf16().count();
-    let shifted_runs: Vec<Run> = b
-        .marks
-        .iter()
-        .filter_map(|r| {
-            let end = r.start + r.length;
-            if end <= strip_u16 {
-                return None;
-            }
-            let s = r.start.saturating_sub(strip_u16);
-            Some(Run {
-                kind: r.kind.clone(),
-                start: s,
-                length: end - strip_u16 - s,
-                value: r.value.clone(),
-            })
-        })
-        .collect();
     ParsedListLine {
         id: &b.id,
-        indent: prefix.indent.chars().map(|ch| if ch == '\t' { 2 } else { 1 }).sum::<usize>() / 2,
+        indent: prefix
+            .indent
+            .chars()
+            .map(|ch| if ch == '\t' { 2 } else { 1 })
+            .sum::<usize>()
+            / 2,
         style: prefix.style,
-        content: convert_text(&stripped[strip_bytes..], &shifted_runs),
+        prefix: prefix.remove,
+        content: block_text(b, strip_u16),
     }
 }
 
 fn build_nested_lists(blocks: &[V2Block]) -> Vec<Node> {
     let parsed: Vec<ParsedListLine<'_>> = blocks.iter().map(parse_list_line).collect();
     let mut cursor = 0;
-    build_list_level(&parsed, &mut cursor, parsed[0].indent)
+    let mut nodes = vec![];
+    while cursor < parsed.len() {
+        let indent = parsed[cursor].indent;
+        nodes.extend(build_list_level(&parsed, &mut cursor, indent));
+    }
+    nodes
 }
 
 fn same_list_family(a: ParsedListStyle, b: ParsedListStyle) -> bool {
@@ -734,7 +1380,11 @@ fn same_list_family(a: ParsedListStyle, b: ParsedListStyle) -> bool {
     )
 }
 
-fn build_list_level(lines: &[ParsedListLine<'_>], cursor: &mut usize, base_indent: usize) -> Vec<Node> {
+fn build_list_level(
+    lines: &[ParsedListLine<'_>],
+    cursor: &mut usize,
+    base_indent: usize,
+) -> Vec<Node> {
     let mut lists = Vec::new();
     while *cursor < lines.len() && lines[*cursor].indent >= base_indent {
         let style = lines[*cursor].style;
@@ -745,22 +1395,38 @@ fn build_list_level(lines: &[ParsedListLine<'_>], cursor: &mut usize, base_inden
             && same_list_family(lines[*cursor].style, style)
         {
             let line = &lines[*cursor];
+            if let (ParsedListStyle::Ordered(start), ParsedListStyle::Ordered(n)) =
+                (style, line.style)
+            {
+                if start.checked_add(items.len() as u32) != Some(n) {
+                    break;
+                }
+            }
             let checked = match line.style {
                 ParsedListStyle::Checklist(c) => Some(c),
                 _ => None,
             };
             let mut children = vec![Node {
+                native: None,
                 id: NodeId::new(format!("{}:p", line.id)),
                 kind: NodeKind::Paragraph {
                     content: line.content.clone(),
                 },
             }];
             *cursor += 1;
-            if *cursor < lines.len() && lines[*cursor].indent > base_indent {
+            while *cursor < lines.len() && lines[*cursor].indent > base_indent {
                 let nested_indent = lines[*cursor].indent;
                 children.extend(build_list_level(lines, cursor, nested_indent));
             }
             items.push(Node {
+                native: Some(NativeLayout {
+                    lines: vec![NativeLine {
+                        terminator: vec![],
+                        id: line.id.into(),
+                        prefix: line.prefix.clone(),
+                        marks: vec![],
+                    }],
+                }),
                 id: NodeId::new(line.id),
                 kind: NodeKind::ListItem { checked, children },
             });
@@ -771,6 +1437,7 @@ fn build_list_level(lines: &[ParsedListLine<'_>], cursor: &mut usize, base_inden
             ParsedListStyle::Checklist(_) => NodeKind::Checklist { items },
         };
         lists.push(Node {
+            native: None,
             id: NodeId::new(list_id),
             kind,
         });
@@ -786,8 +1453,20 @@ mod prefix_tests {
     fn prefixes_toggle_force_and_preserve_checkbox_state() {
         let lines = vec!["  ☑ done\n".to_owned(), "plain".to_owned()];
         let patches = plan_list_prefixes(&lines, "checklist").unwrap();
-        assert_eq!(patches[0], ListPrefixPatch { remove: 4, text: "  ".into() });
-        assert_eq!(patches[1], ListPrefixPatch { remove: 0, text: "☐ ".into() });
+        assert_eq!(
+            patches[0],
+            ListPrefixPatch {
+                remove: 4,
+                text: "  ".into()
+            }
+        );
+        assert_eq!(
+            patches[1],
+            ListPrefixPatch {
+                remove: 0,
+                text: "☐ ".into()
+            }
+        );
 
         let patches = plan_list_prefixes(&lines, "setChecklist").unwrap();
         assert_eq!(patches[0].text, "  ☑ ");
@@ -802,11 +1481,123 @@ mod prefix_tests {
     fn indent_outdent_reject_non_lists_and_keep_full_prefix_semantics() {
         let lines = vec!["  - one".to_owned(), "\t2. two\n".to_owned()];
         let patches = plan_list_prefixes(&lines, "indent").unwrap();
-        assert_eq!(patches[0], ListPrefixPatch { remove: 4, text: "    - ".into() });
-        assert_eq!(patches[1], ListPrefixPatch { remove: 4, text: "\t  2. ".into() });
+        assert_eq!(
+            patches[0],
+            ListPrefixPatch {
+                remove: 4,
+                text: "    - ".into()
+            }
+        );
+        assert_eq!(
+            patches[1],
+            ListPrefixPatch {
+                remove: 4,
+                text: "\t  2. ".into()
+            }
+        );
         let patches = plan_list_prefixes(&lines, "outdent").unwrap();
         assert_eq!(patches[0].text, "- ");
         assert_eq!(patches[1].text, "2. ");
         assert!(plan_list_prefixes(&["- one".into(), "plain".into()], "indent").is_err());
+    }
+}
+
+#[cfg(test)]
+mod cutover_tests {
+    use super::*;
+
+    #[test]
+    fn list_marks_span_marker_surrogate_pair_and_line_break() -> Result<()> {
+        let blocks = json!([
+            {"id":"a","kind":"list","text":"☐ 🌱\n","objects":[],
+             "marks":[{"kind":"bold","value":"1","start":0,"length":5},
+                      {"kind":"italic","value":"1","start":1,"length":1}]},
+            {"id":"b","kind":"paragraph","text":"next","objects":[],"marks":[]}
+        ]);
+        let mut row = json!({"richVersion":2,"richBlocks":blocks,"body":"☐ 🌱\nnext"});
+        crate::rich::upgrade_document(&mut row)?;
+        assert_eq!(row["richBlocks"], blocks);
+        let doc = migrate_from_v2(&blocks)?;
+        assert_eq!(project_to_v2_derived(&doc)?.unwrap().0, blocks);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_conversion_keeps_all_inline_objects_and_original_offsets() -> Result<()> {
+        let blocks = json!([
+            {"id":"one","kind":"paragraph","text":"🌱\u{fffc} x\u{fffc}\n",
+             "marks":[{"kind":"math","value":"tex","start":2,"length":1}],
+             "objects":[{"kind":"equation","id":"z","offset":2,"source":"x²"},
+                        {"kind":"media","id":"a","offset":5,"attachment":"voice"}]},
+            {"id":"two","kind":"list","text":"- \u{fffc}","marks":[],
+             "objects":[{"kind":"media","id":"b","offset":2,"attachment":"picture"}]}
+        ]);
+        let doc = migrate_from_v2(&blocks)?;
+        let (projected, body) = project_to_v2_derived(&doc)?.unwrap();
+        assert_eq!(projected, blocks);
+        assert_eq!(migrate_from_v2(&projected)?, doc);
+        assert_eq!(projected_body(&doc)?, body);
+        assert_eq!(
+            projected_embeds(&doc)?,
+            vec![
+                json!({"offset":5,"id":"voice"}),
+                json!({"offset":9,"id":"picture"})
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_indent_outdent_and_numbering_are_not_truncated() -> Result<()> {
+        let mut blocks = vec![];
+        let lines = [
+            "  • first\n",
+            "• parent\n",
+            "    * nested\n",
+            "  - next\n",
+            "01. item\n",
+            "17. final",
+        ];
+        for (i, text) in lines.iter().enumerate() {
+            blocks.push(
+                json!({"id":i.to_string(),"kind":"list","text":text,"marks":[],"objects":[]}),
+            );
+        }
+        let doc = migrate_from_v2(&json!(blocks))?;
+        assert_eq!(projected_body(&doc)?, lines.concat());
+        assert_eq!(project_to_v2_derived(&doc)?.unwrap().0, json!(blocks));
+        Ok(())
+    }
+
+    #[test]
+    fn object_only_leaf_cannot_hide_mismatched_text() {
+        let doc = DocumentV3::new(vec![
+            Node::paragraph("p", "before"),
+            Node {
+                native: None,
+                id: NodeId::new("eq"),
+                kind: NodeKind::Equation {
+                    source: "x".into(),
+                    display: true,
+                },
+            },
+        ]);
+        assert!(project_to_v2(&doc, "wrong\n\u{fffc}").is_err());
+        assert!(project_to_v2(&doc, "before\n\u{fffc}").unwrap().is_none());
+    }
+
+    #[test]
+    fn migration_rejects_unsupported_data_before_changing_the_row() {
+        for block in [
+            json!({"id":"p","kind":"paragraph","text":"x","marks":[{"kind":"future","value":"y","start":0,"length":1}],"objects":[]}),
+            json!({"id":"p","kind":"media","text":"\u{fffc}","marks":[],"objects":[{"kind":"future","id":"o","offset":0}]}),
+            json!({"id":"p","kind":"paragraph","text":"🌱","marks":[{"kind":"bold","value":"1","start":1,"length":1}],"objects":[]}),
+        ] {
+            assert!(migrate_from_v2(&json!([block])).is_err());
+            let mut row = json!({"body":block["text"],"richVersion":2,"richBlocks":[block]});
+            let before = row.clone();
+            assert!(crate::rich::upgrade_document(&mut row).is_err());
+            assert_eq!(row, before);
+        }
     }
 }

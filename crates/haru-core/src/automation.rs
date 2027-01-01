@@ -22,8 +22,12 @@ fn day(s: &str) -> Result<NaiveDate> {
     }
 }
 fn midnight(d: NaiveDate) -> Result<f64> {
-    Ok(haru_calendar::wall_time(&Local, d.and_time(chrono::NaiveTime::MIN), haru_calendar::Gap::WithinDay)
-        .map_err(|_| "No local midnight")? as f64)
+    Ok(haru_calendar::wall_time(
+        &Local,
+        d.and_time(chrono::NaiveTime::MIN),
+        haru_calendar::Gap::WithinDay,
+    )
+    .map_err(|_| "No local midnight")? as f64)
 }
 pub fn timestamp(s: &str) -> Result<f64> {
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
@@ -50,7 +54,9 @@ fn list(store: &Store, g: &Grant, v: &Value) -> Result<Value> {
     if d == Domain::Tasks {
         // Resolve against the complete forest, then restrict the response to
         // the grant. Never return IDs of suppressed tasks from other scopes.
-        rows = haru_model::hierarchy::project_tasks(std::borrow::Cow::Owned(rows)).0.into_owned();
+        rows = haru_model::hierarchy::project_tasks(std::borrow::Cow::Owned(rows))
+            .0
+            .into_owned();
     }
     rows.retain(|r| visible(g, r));
     let ref_day = day(v["date"].as_str().unwrap_or("today"))?;
@@ -71,12 +77,9 @@ fn list(store: &Store, g: &Grant, v: &Value) -> Result<Value> {
             r["kind"] == "project" && g.collection.as_ref().is_none_or(|s| r["id"] == s.as_str())
         }) {
             let key = field(group, "id")?;
-            let seq_proj = haru_model::organization::effective_project_in_slice(
-                &groups,
-                key,
-                "sequential",
-            )
-            .unwrap_or(group);
+            let seq_proj =
+                haru_model::organization::effective_project_in_slice(&groups, key, "sequential")
+                    .unwrap_or(group);
             if seq_proj["sequential"] == true {
                 sequential.push(key)
             }
@@ -190,7 +193,9 @@ fn edit(store: &mut Store, g: &Grant, v: &Value, now: f64) -> Result<Value> {
     let mut row = if !creating {
         let r = get(store, g, field(v, "id")?)?;
         if r["revision"] != v["revision"] {
-            return Err(haru_model::Error::Conflict("Item changed. Reload before editing."));
+            return Err(haru_model::Error::Conflict(
+                "Item changed. Reload before editing.",
+            ));
         }
         if r["trashed"] == true {
             return Err("Restore the item first".into());
@@ -252,6 +257,10 @@ fn edit(store: &mut Store, g: &Grant, v: &Value, now: f64) -> Result<Value> {
             if !haru_api::Fields::accepts(d, row["kind"].as_str(), key) {
                 return Err(format!("Unsupported field {k}").into());
             }
+            if !group && key == "body" {
+                haru_model::rich::replace_plain_text(&mut row, x.as_str().ok_or("Missing body")?)?;
+                continue;
+            }
             if x.is_null() {
                 row.as_object_mut().unwrap().remove(k);
             } else if matches!(key, "planned" | "date" | "start" | "reminder") && x.is_string() {
@@ -280,6 +289,9 @@ fn edit(store: &mut Store, g: &Grant, v: &Value, now: f64) -> Result<Value> {
             return Err("Enter content".into());
         }
         row["modified"] = json!(now);
+        if creating {
+            haru_model::rich::upgrade_document(&mut row)?;
+        }
     }
     row["revision"] = json!(row["revision"]
         .as_i64()
@@ -297,7 +309,7 @@ fn edit(store: &mut Store, g: &Grant, v: &Value, now: f64) -> Result<Value> {
             None
         }
     };
-    if d == Domain::Tasks && !group {
+    if !group {
         row = store.get(field(&row, "id")?)?;
     }
     Ok(json!({"row":row,"name":token}))
@@ -309,7 +321,8 @@ pub fn execute(
     command: &Command,
     index: Option<&str>,
 ) -> Result<Value> {
-    let _span = tracing::debug_span!(target:"haru.operations","automation",action=command.action()).entered();
+    let _span = tracing::debug_span!(target:"haru.operations","automation",action=command.action())
+        .entered();
     if command.spec().platform() {
         return Err("Requires a signed Haru macOS app".into());
     }
@@ -339,19 +352,29 @@ pub fn execute(
         |store| apply(store, grant, command, v, now),
     )?;
     // Only decorate public task results, never stored documents or backup data.
-    if grant.domain == Domain::Tasks && matches!(command,
-        Command::Get(_) | Command::List(_) | Command::Search(_) | Command::Create(_)
-        | Command::Update(_) | Command::CaptureTask(_))
+    if grant.domain == Domain::Tasks
+        && matches!(
+            command,
+            Command::Get(_)
+                | Command::List(_)
+                | Command::Search(_)
+                | Command::Create(_)
+                | Command::Update(_)
+                | Command::CaptureTask(_)
+        )
     {
         let mut prefixes = HashMap::new();
         let mut decorate = |row: &mut Value| -> Result<()> {
             let reference = &row["taskReference"];
-            if let (Some(namespace), Some(number)) =
-                (reference["namespace"].as_str(), reference["number"].as_i64())
-            {
+            if let (Some(namespace), Some(number)) = (
+                reference["namespace"].as_str(),
+                reference["number"].as_i64(),
+            ) {
                 let prefix = prefixes.entry(namespace.to_owned()).or_insert_with(|| {
                     let project = store.get(namespace).ok()?;
-                    if project["identifiersDisabled"] == true { return None; }
+                    if project["identifiersDisabled"] == true {
+                        return None;
+                    }
                     project["identifierPrefixes"][0].as_str().map(str::to_owned)
                 });
                 if let Some(prefix) = prefix {
@@ -360,8 +383,17 @@ pub fn execute(
             }
             Ok(())
         };
-        if let Some(row) = result.get_mut("row") { decorate(row)?; }
-        for row in result.get_mut("rows").and_then(Value::as_array_mut).into_iter().flatten() { decorate(row)?; }
+        if let Some(row) = result.get_mut("row") {
+            decorate(row)?;
+        }
+        for row in result
+            .get_mut("rows")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            decorate(row)?;
+        }
     }
     if command.required() > Access::Read {
         if let Some(path) = index {
@@ -376,7 +408,12 @@ fn apply(store: &mut Store, g: &Grant, command: &Command, mut v: Value, now: f64
         if let Some(id) = v["id"].as_str() {
             v["id"] = json!(store.resolve_task(id)?);
         }
-        for target in v.get_mut("targets").and_then(Value::as_array_mut).into_iter().flatten() {
+        for target in v
+            .get_mut("targets")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
             target["id"] = json!(store.resolve_task(field(target, "id")?)?);
         }
     }
@@ -494,7 +531,10 @@ fn apply(store: &mut Store, g: &Grant, command: &Command, mut v: Value, now: f64
             if !row["completed"].is_null() {
                 return Err("Already completed".into());
             }
-            let token=store.change_selection(&json!({"targets":[{"id":id,"revision":q.revision}],"now":now,"command":"toggle"}),true)?;
+            let token = store.change_selection(
+                &json!({"targets":[{"id":id,"revision":q.revision}],"now":now,"command":"toggle"}),
+                true,
+            )?;
             return Ok(json!({"name":token,"id":id}));
         }
         Command::Backup(_) => {

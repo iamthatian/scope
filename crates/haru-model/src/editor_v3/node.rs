@@ -25,19 +25,60 @@ pub enum MarkKind {
     Underline,
     Strike,
     Code,
-    Highlight { color: String },
-    TextColor { color: String },
-    Link { url: String, #[serde(default)] title: Option<String> },
-    EntityRef { target: String },
+    Highlight {
+        color: String,
+    },
+    TextColor {
+        color: String,
+    },
+    Link {
+        url: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    EntityRef {
+        target: String,
+    },
     Superscript,
     Subscript,
-    InlineMath { value: String },
-    Footnote { value: String },
-    Wiki { target: String },
-    Term { value: String },
-    Definition { value: String },
-    Html { value: String },
+    InlineMath {
+        value: String,
+    },
+    Footnote {
+        value: String,
+    },
+    Wiki {
+        target: String,
+    },
+    Term {
+        value: String,
+    },
+    Definition {
+        value: String,
+    },
+    Html {
+        value: String,
+    },
+    Image {
+        source: String,
+    },
+    Native {
+        name: String,
+        value: String,
+    },
+    Object {
+        id: String,
+        object: InlineObject,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum InlineObject {
+    Media { attachment: String },
     Image { source: String },
+    Equation { source: String },
+    Diagram { source: String },
 }
 
 /// Inline formatting mark using UTF-16 code-unit offsets (matching TextKit & Haru V2).
@@ -252,7 +293,27 @@ pub enum NodeKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeLayout {
+    /// Stable line identities and presentation details absent from semantic text.
+    pub lines: Vec<NativeLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeLine {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<crate::rich::Run>,
+    /// Marks belonging to the line break, anchored to the end across edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminator: Vec<crate::rich::Run>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeLayout>,
     pub id: NodeId,
     #[serde(flatten)]
     pub kind: NodeKind,
@@ -261,6 +322,7 @@ pub struct Node {
 impl Node {
     pub fn paragraph(id: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
+            native: None,
             id: NodeId::new(id),
             kind: NodeKind::Paragraph {
                 content: TextContent::plain(text),
@@ -270,6 +332,7 @@ impl Node {
 
     pub fn heading(id: impl Into<String>, level: u8, text: impl Into<String>) -> Self {
         Self {
+            native: None,
             id: NodeId::new(id),
             kind: NodeKind::Heading {
                 level,

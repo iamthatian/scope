@@ -49,7 +49,8 @@ fn make_v1_snapshot(
 }
 
 #[test]
-fn direct_upgrade_from_schema_13_v1_creates_encrypted_checkpoint_and_migrates_losslessly() -> Result<()> {
+fn direct_upgrade_from_schema_13_v1_creates_encrypted_checkpoint_and_migrates_losslessly(
+) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("tasks.sqlite");
     let key_bytes = [77u8; 32];
@@ -100,10 +101,17 @@ fn direct_upgrade_from_schema_13_v1_creates_encrypted_checkpoint_and_migrates_lo
         let conn = Connection::open(&path)?;
         let hex_key = format!(
             "x'{}'",
-            key_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            key_bytes
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         );
         unsafe {
-            rusqlite::ffi::sqlite3_key(conn.handle(), hex_key.as_ptr().cast(), hex_key.len() as i32);
+            rusqlite::ffi::sqlite3_key(
+                conn.handle(),
+                hex_key.as_ptr().cast(),
+                hex_key.len() as i32,
+            );
         }
         conn.execute(
             "INSERT INTO tasks(id, revision, data) VALUES(?, 3, ?)",
@@ -122,7 +130,7 @@ fn direct_upgrade_from_schema_13_v1_creates_encrypted_checkpoint_and_migrates_lo
     assert!(!upgraded.recovery_only());
     assert_eq!(upgraded.recovery_count()?, 0);
 
-    let ckpt = checkpoint_path(&path, 13, 15);
+    let ckpt = checkpoint_path(&path, 13, 16);
     assert!(ckpt.exists(), "Pre-upgrade checkpoint must exist");
 
     let task = upgraded.get(id)?;
@@ -132,7 +140,7 @@ fn direct_upgrade_from_schema_13_v1_creates_encrypted_checkpoint_and_migrates_lo
     assert_eq!(task["project"], "proj-alpha");
     assert_eq!(task["parentID"], "parent-42");
     assert_eq!(task["links"], json!(["https://haru.app"]));
-    assert_eq!(task["richVersion"], 2);
+    assert_eq!(task["richVersion"], 3);
     assert!(task.get("richRuns").is_none());
     assert_eq!(haru_model::rich::export(&task)["body"], "🌱 **Hello** 한글");
     assert_eq!(upgraded.search("한글")?, vec![id]);
@@ -145,7 +153,8 @@ fn direct_upgrade_from_schema_13_v1_creates_encrypted_checkpoint_and_migrates_lo
 }
 
 #[test]
-fn existing_schema_14_v1_recovery_ticket_and_quarantined_format10_packet_auto_recover() -> Result<()> {
+fn existing_schema_14_v1_recovery_ticket_and_quarantined_format10_packet_auto_recover() -> Result<()>
+{
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("notes.sqlite");
 
@@ -162,7 +171,11 @@ fn existing_schema_14_v1_recovery_ticket_and_quarantined_format10_packet_auto_re
         "Migrated Note",
         body,
         0..5,
-        &[("folder", json!("inbox")), ("pinned", json!(false)), ("links", json!([]))],
+        &[
+            ("folder", json!("inbox")),
+            ("pinned", json!(false)),
+            ("links", json!([])),
+        ],
     );
     let v1_original = json!({
         "id": id,
@@ -182,7 +195,10 @@ fn existing_schema_14_v1_recovery_ticket_and_quarantined_format10_packet_auto_re
     let remote = LoroDoc::from_snapshot(&snapshot).unwrap();
     remote.set_peer_id(2002).unwrap();
     let before = remote.oplog_vv();
-    remote.get_text("body").insert(body.chars().count(), "!").unwrap();
+    remote
+        .get_text("body")
+        .insert(body.chars().count(), "!")
+        .unwrap();
     remote.commit();
     let delta = remote.export(ExportMode::updates(&before)).unwrap();
     let packet_bytes = serde_json::to_vec(&json!({
@@ -213,15 +229,15 @@ fn existing_schema_14_v1_recovery_ticket_and_quarantined_format10_packet_auto_re
         conn.pragma_update(None, "user_version", 14)?;
     }
 
-    // Reopen: schema 14 -> 15 upgrade creates checkpoint, auto-resolves the V1 ticket
+    // Reopen: schema 14 -> 16 upgrade creates checkpoint, auto-resolves the V1 ticket
     // under the SAME identity, and replays the quarantined format-10 packet!
     let store = Store::open(path.to_str().unwrap(), Domain::Notes)?;
-    assert!(checkpoint_path(&path, 14, 15).exists());
+    assert!(checkpoint_path(&path, 14, 16).exists());
     assert_eq!(store.recovery_count()?, 0);
 
     let note = store.get(id)?;
     assert_eq!(note["id"], id);
-    assert_eq!(note["richVersion"], 2);
+    assert_eq!(note["richVersion"], 3);
     assert_eq!(note["body"], "Hello world!");
     assert_eq!(haru_model::rich::export(&note)["body"], "**Hello** world!");
     Ok(())
@@ -240,7 +256,11 @@ fn divergent_v1_ticket_stays_in_needs_review_and_allows_local_resolution() -> Re
         "Replica Title",
         "Replica body",
         0..7,
-        &[("folder", json!("")), ("pinned", json!(false)), ("links", json!([]))],
+        &[
+            ("folder", json!("")),
+            ("pinned", json!(false)),
+            ("links", json!([])),
+        ],
     );
     let divergent_v1 = json!({
         "id": id,
@@ -279,14 +299,17 @@ fn divergent_v1_ticket_stays_in_needs_review_and_allows_local_resolution() -> Re
     assert_eq!(row["reasonCode"], "divergentContent");
     assert_eq!(row["state"], "needsReview");
 
-    // Choosing "local" migrates the V1 local draft to V2 under the original identity!
+    // Choosing "local" migrates the V1 local draft to V3 under the original identity!
     store.recovery("local", row["ticket"].as_i64())?;
     assert_eq!(store.recovery_count()?, 0);
     let resolved = store.get(id)?;
     assert_eq!(resolved["id"], id);
     assert_eq!(resolved["title"], "Unsaved Local Title");
-    assert_eq!(resolved["richVersion"], 2);
-    assert_eq!(haru_model::rich::export(&resolved)["body"], "**Local** draft body");
+    assert_eq!(resolved["richVersion"], 3);
+    assert_eq!(
+        haru_model::rich::export(&resolved)["body"],
+        "**Local** draft body"
+    );
     Ok(())
 }
 

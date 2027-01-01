@@ -11,7 +11,7 @@ pub(crate) fn remember(tx: &Transaction, id: &str, rev: i64, frontier: &[u8]) ->
         return Ok(());
     }
     tx.execute(
-        "INSERT INTO history(entity,rev,at,frontier) VALUES(?,?,unixepoch(),?)",
+        "INSERT OR IGNORE INTO history(entity,rev,at,frontier) VALUES(?,?,unixepoch(),?)",
         params![id, rev, frontier],
     )?;
     // Retain recent typing and the last version of each of 48 active hours.
@@ -56,13 +56,8 @@ impl Store {
             return Err(haru_model::Error::Conflict("Item changed. Reopen history."));
         }
         let (snapshot,frontier):(Vec<u8>,Vec<u8>)=self.db.query_row("SELECT d.snapshot,h.frontier FROM documents d INNER JOIN history h ON d.id=h.entity WHERE h.entity=? AND h.rev=?",params![id,rev],|row|Ok((row.get(0)?,row.get(1)?)))?;
-        let past = Document::restore(Some(&snapshot))?.project_at_with_v3(
-            self.domain,
-            id,
-            rev,
-            &frontier,
-            self.editor_v3_enabled,
-        )?;
+        let past =
+            Document::restore(Some(&snapshot))?.project_at(self.domain, id, rev, &frontier)?;
         if !restore {
             let compare = |key: &str| {
                 changes(
@@ -133,6 +128,7 @@ fn rich_original_survives_pruning() {
         &mut row,
         serde_json::from_value(input["richRuns"].clone()).unwrap(),
     );
+    haru_model::rich::upgrade_document(&mut row).unwrap();
     for n in 1..=40 {
         row["revision"] = json!(original + n);
         row["modified"] = json!(n + 1);
@@ -148,5 +144,5 @@ fn rich_original_survives_pruning() {
     .unwrap();
     let restored = db.get("one").unwrap();
     assert_eq!(restored["body"], old);
-    assert!(restored.get("richVersion").is_none());
+    assert_eq!(restored["richVersion"], 3);
 }

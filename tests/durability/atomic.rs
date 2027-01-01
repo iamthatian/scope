@@ -213,7 +213,7 @@ fn extract_uses_utf16_and_rejects_stale_sources() {
     request["location"] = json!(2);
     run(&mut db, &request).unwrap();
     assert_eq!(
-        db.get("a").unwrap()["body"],
+        haru_model::rich::export(&db.get("a").unwrap())["body"],
         "🌱[한글](haru-notes://note/b)!"
     );
     assert_eq!(db.get("b").unwrap()["body"], "한글");
@@ -238,7 +238,8 @@ fn capture_and_markdown_are_scoped_and_atomic() {
         let mut row = db.get("a").unwrap();
         assert_eq!(row["body"], "hello\nthere\nhello\nthere");
         let key = haru_storage::media::file_key(domain, b"abc").unwrap();
-        row["body"] = json!(format!("[../x.png](haru-file:{key})"));
+        haru_model::rich::replace_plain_text(&mut row, &format!("[../x.png](haru-file:{key})"))
+            .unwrap();
         row["revision"] = json!(3);
         db.save_with_files(&row, &json!({key.clone():"YWJj"}))
             .unwrap();
@@ -279,7 +280,9 @@ fn backups_include_trash_and_fail_closed_on_missing_files() {
     db.save(&item).unwrap();
     let req = json!({"action":"backup"});
     let archive = run(&mut db, &req).unwrap();
-    assert_eq!(archive["rows"][0], item);
+    let mut expected = item.clone();
+    haru_model::rich::upgrade_document(&mut expected).unwrap();
+    assert_eq!(archive["rows"][0], expected);
     let key = haru_storage::media::file_key(Domain::Journal, b"missing").unwrap();
     item["body"] = json!(format!("[one](haru-file:{key})"));
     item["revision"] = json!(2);
@@ -320,7 +323,7 @@ fn organization_undo_redo_is_atomic_and_refuses_later_edits() {
     let undo_again = reverse(&run(&mut db, &redo).unwrap());
     let mut b = db.get("b").unwrap();
     b["revision"] = json!(5);
-    b["body"] = json!("New edit");
+    haru_model::rich::replace_plain_text(&mut b, "New edit").unwrap();
     db.save(&b).unwrap();
     let version = db.version().unwrap();
     assert!(run(&mut db, &undo_again).is_err());
@@ -353,7 +356,7 @@ fn overlapping_undo_redo_preserves_unrelated_edits() {
         .unwrap();
     assert_eq!(b["links"][0]["target"]["domain"], "Journal");
     assert_eq!(b["archived"], true);
-    b["body"] = json!("Newer edit");
+    haru_model::rich::replace_plain_text(&mut b, "Newer edit").unwrap();
     b["revision"] = json!(b["revision"].as_i64().unwrap() + 1);
     db.save(&b).unwrap();
     assert!(db
@@ -449,7 +452,8 @@ fn native_planner_matches_committed_changes_and_rejects_stale_versions() {
 #[test]
 fn trash_lifecycle_collections_restore_and_purge_tombstones() {
     let mut db = Store::open(":memory:", Domain::Tasks).unwrap();
-    let project = json!({"id":"group:p1","kind":"project","name":"Old website","body":"","revision":1});
+    let project =
+        json!({"id":"group:p1","kind":"project","name":"Old website","body":"","revision":1});
     let t1 = json!({"id":"t1","title":"Redesign nav","body":"details","project":"","collectionID":"group:p1","trashed":false,"modified":10,"revision":1});
     let t2 = json!({"id":"t2","title":"Standalone","body":"solo","project":"","collectionID":"group:p1","trashed":false,"modified":11,"revision":1});
     db.save(&project).unwrap();

@@ -9,13 +9,12 @@ use haru_model::{Domain, Result};
 use haru_replica::{encode, key, Document};
 use haru_storage::{checkpoint::checkpoint_path, Store};
 use loro::{ExportMode, LoroDoc};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 fn fixtures_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/compatibility/fixtures")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/compatibility/fixtures")
 }
 
 fn copy_fixture(rel: &str, dir: &Path) -> PathBuf {
@@ -327,10 +326,10 @@ fn release_gate_all_historical_fixtures_upgrade_with_zero_recovery_tickets() -> 
         let store = Store::open(copy.to_str().unwrap(), domain)?;
         assert!(!store.recovery_only(), "{file} opened read-only");
         assert_eq!(store.recovery_count()?, 0, "{file} entered manual recovery");
-        assert!(checkpoint_path(&copy, 12, 15).exists());
+        assert!(checkpoint_path(&copy, 12, 16).exists());
 
         let doc = store.get("FIXTURE-V1-12")?;
-        assert_eq!(doc["richVersion"], 2);
+        assert_eq!(doc["richVersion"], 3);
         assert!(doc.get("richRuns").is_none());
         assert_eq!(doc["modified"], 5000);
         assert_eq!(doc["revision"], 2);
@@ -365,10 +364,10 @@ fn release_gate_all_historical_fixtures_upgrade_with_zero_recovery_tickets() -> 
         let mut store = Store::open(copy.to_str().unwrap(), domain)?;
         assert!(!store.recovery_only(), "{file} opened read-only");
         assert_eq!(store.recovery_count()?, 0, "{file} entered manual recovery");
-        assert!(checkpoint_path(&copy, 13, 15).exists());
+        assert!(checkpoint_path(&copy, 13, 16).exists());
 
         let doc = store.get("FIXTURE-V1-13")?;
-        assert_eq!(doc["richVersion"], 2);
+        assert_eq!(doc["richVersion"], 3);
         assert_eq!(doc["revision"], 3);
         assert_eq!(doc["modified"], 5000);
         assert_eq!(
@@ -378,7 +377,7 @@ fn release_gate_all_historical_fixtures_upgrade_with_zero_recovery_tickets() -> 
         // Pending local updates survive the upgrade intact.
         store.sync(&json!({"action": "syncBind", "account": "acct"}))?;
         let pending = store.sync(&json!({"action": "syncPending", "account": "acct"}))?;
-        assert_eq!(pending["records"].as_array().unwrap().len(), 1);
+        assert_eq!(pending["records"].as_array().unwrap().len(), 2);
 
         // Idempotent reconciliation
         store.reconcile_documents()?;
@@ -398,7 +397,7 @@ fn release_gate_all_historical_fixtures_upgrade_with_zero_recovery_tickets() -> 
         assert!(!store.recovery_only(), "{file} opened read-only");
         assert_eq!(store.recovery_count()?, 0, "{file} entered manual recovery");
         let doc = store.get("FIXTURE-V2-14")?;
-        assert_eq!(doc["richVersion"], 2);
+        assert_eq!(doc["richVersion"], 3);
         assert_eq!(
             haru_model::rich::export(&doc)["body"],
             "**한글** 日本語 🌱\n$x^2$"
@@ -408,15 +407,15 @@ fn release_gate_all_historical_fixtures_upgrade_with_zero_recovery_tickets() -> 
 }
 
 #[test]
-fn mixed_version_mac_v2_and_offline_iphone_v1_format10_packet_merge_cleanly() -> Result<()> {
+fn legacy_v1_packet_is_quarantined_after_v3_cutover() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let copy = copy_fixture("schema-13-rich-v1/notes.sqlite", dir.path());
     let mut mac = Store::open(copy.to_str().unwrap(), Domain::Notes)?;
     assert_eq!(mac.recovery_count()?, 0);
 
-    // Mac (V2) edits the migrated note title while iPhone (V1) is offline.
+    // Mac (V3) edits the migrated note title while iPhone (V1) is offline.
     let mut edited = mac.get("FIXTURE-V1-13")?;
-    edited["title"] = json!("Updated on Mac V2");
+    edited["title"] = json!("Updated on Mac V3");
     edited["revision"] = json!(4);
     edited["modified"] = json!(5100);
     mac.save(&edited)?;
@@ -432,30 +431,54 @@ fn mixed_version_mac_v2_and_offline_iphone_v1_format10_packet_merge_cleanly() ->
         "name": pkt_json["name"],
         "payload": pkt_json["payload"],
     }))?;
-    assert_eq!(imported["changed"], true);
+    assert_eq!(imported["changed"], false);
+    assert_eq!(imported["quarantined"], true);
+    assert!(imported["reason"].as_str().unwrap().contains("V3 document"));
+    let packet_name = pkt_json["name"].as_str().unwrap();
+    let quarantined: Option<String> = Connection::open(&copy)?
+        .query_row(
+            "SELECT error FROM inbox WHERE record=?",
+            [packet_name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    assert!(quarantined.is_some());
+    let repeated = mac.sync(&json!({
+        "action":"syncImport", "account":"acct",
+        "name":pkt_json["name"], "payload":pkt_json["payload"]
+    }))?;
+    assert_eq!(repeated["quarantined"], true);
 
     let merged = mac.get("FIXTURE-V1-13")?;
-    assert_eq!(merged["title"], "Updated on Mac V2");
-    assert!(merged["body"].as_str().unwrap().ends_with("[iPhone V1]"));
-    assert_eq!(merged["richVersion"], 2);
+    assert_eq!(merged["title"], "Updated on Mac V3");
+    // The V1 packet is durably quarantined as historical compatibility data.
+    // The V3 semantic document stays authoritative after cutover.
+    assert!(!merged["body"].as_str().unwrap().ends_with("[iPhone V1]"));
+    assert_eq!(merged["richVersion"], 3);
     assert_eq!(mac.recovery_count()?, 0);
     Ok(())
 }
 
 #[test]
-fn simultaneous_v1_to_v2_migration_on_two_devices_converges() -> Result<()> {
+fn simultaneous_v1_to_v3_migration_on_two_devices_converges() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let a_path = dir.path().join("mac.sqlite");
     let b_path = dir.path().join("ipad.sqlite");
-    std::fs::copy(fixtures_root().join("schema-13-rich-v1/notes.sqlite"), &a_path)?;
-    std::fs::copy(fixtures_root().join("schema-13-rich-v1/notes.sqlite"), &b_path)?;
+    std::fs::copy(
+        fixtures_root().join("schema-13-rich-v1/notes.sqlite"),
+        &a_path,
+    )?;
+    std::fs::copy(
+        fixtures_root().join("schema-13-rich-v1/notes.sqlite"),
+        &b_path,
+    )?;
 
     let mut mac = Store::open(a_path.to_str().unwrap(), Domain::Notes)?;
     let mut ipad = Store::open(b_path.to_str().unwrap(), Domain::Notes)?;
     mac.sync(&json!({"action": "syncBind", "account": "acct"}))?;
     ipad.sync(&json!({"action": "syncBind", "account": "acct"}))?;
 
-    // Both devices independently edit after upgrading to V2.
+    // Both devices independently edit after upgrading to V3.
     let mut a_row = mac.get("FIXTURE-V1-13")?;
     a_row["title"] = json!("Mac Title");
     a_row["revision"] = json!(4);
@@ -489,8 +512,9 @@ fn simultaneous_v1_to_v2_migration_on_two_devices_converges() -> Result<()> {
     assert_eq!(final_a["title"], final_b["title"]);
     assert_eq!(final_a["body"], final_b["body"]);
     assert_eq!(final_a["pinned"], final_b["pinned"]);
-    assert_eq!(final_a["richVersion"], 2);
-    assert_eq!(final_b["richVersion"], 2);
+    assert_eq!(final_a["richVersion"], 3);
+    assert_eq!(final_b["richVersion"], 3);
+    assert_eq!(final_a["richDocumentV3"], final_b["richDocumentV3"]);
     assert_eq!(mac.recovery_count()?, 0);
     assert_eq!(ipad.recovery_count()?, 0);
     Ok(())
@@ -530,11 +554,11 @@ fn fault_isolation_keeps_healthy_records_usable_and_checkpoint_restorable() -> R
     assert!(!store.recovery_only());
     // Exactly 1 ticket for the damaged record; healthy V1 task is migrated & searchable.
     assert_eq!(store.recovery_count()?, 1);
-    assert_eq!(store.get("FIXTURE-V1-13")?["richVersion"], 2);
+    assert_eq!(store.get("FIXTURE-V1-13")?["richVersion"], 3);
     assert_eq!(store.search("한글")?, vec!["FIXTURE-V1-13"]);
 
     // Verify pre-upgrade checkpoint is intact and still at schema 13.
-    let ckpt = checkpoint_path(&copy, 13, 15);
+    let ckpt = checkpoint_path(&copy, 13, 16);
     assert!(ckpt.exists());
     let ckpt_conn = Connection::open(&ckpt)?;
     assert_eq!(

@@ -26,6 +26,10 @@ fn ack(db: &mut Store, records: &[Value]) {
     db.sync(&json!({"action":"syncAck","account":"owner","names":names}))
         .unwrap();
 }
+fn materialized(mut row: Value) -> Value {
+    haru_model::rich::upgrade_document(&mut row).unwrap();
+    row
+}
 fn row(d: Domain) -> Value {
     let mut data = json!({"id":"e","revision":1,"modified":1.0,"trashed":false,"body":"한글\n🍀\nend","links":[]});
     match d {
@@ -48,7 +52,7 @@ fn convergence() {
     for domain in [Domain::Notes, Domain::Journal, Domain::Tasks] {
         let mut a = open(":memory:", domain);
         let mut b = open(":memory:", domain);
-        let mut initial = row(domain);
+        let mut initial = materialized(row(domain));
         a.save(&initial).unwrap();
         let first = pending(&mut a);
         assert_eq!(first, pending(&mut a));
@@ -56,13 +60,13 @@ fn convergence() {
         receive(&mut b, &first[0]).unwrap();
         assert_eq!(b.get("e").unwrap(), initial);
         assert!(pending(&mut b).is_empty());
-        initial["body"] = json!("start\n한글\n🍀\nend");
+        haru_model::rich::replace_plain_text(&mut initial, "start\n한글\n🍀\nend").unwrap();
         initial["revision"] = json!(2);
         initial["trashed"] = json!(true);
         a.save(&initial).unwrap();
         ack(&mut a, &first);
         let mut remote = b.get("e").unwrap();
-        remote["body"] = json!("한글\n🍀\nend\n끝");
+        haru_model::rich::replace_plain_text(&mut remote, "한글\n🍀\nend\n끝").unwrap();
         remote["revision"] = json!(2);
         if domain == Domain::Tasks {
             remote["completed"] = json!(4);
@@ -146,7 +150,7 @@ fn migrate_and_reopen() {
     assert_eq!(pending(&mut open(p, Domain::Notes)), batch);
     let mut other = open(":memory:", Domain::Notes);
     receive(&mut other, &batch[0]).unwrap();
-    assert_eq!(other.get("e").unwrap(), value);
+    assert_eq!(other.get("e").unwrap(), materialized(value.clone()));
 }
 
 #[test]
@@ -175,7 +179,7 @@ fn paged_outbox_does_not_lose_edits_during_upload() {
         receive(&mut b, packet).unwrap();
     }
     ack(&mut a, &tail);
-    assert_eq!(b.get("e").unwrap(), note);
+    assert_eq!(b.get("e").unwrap(), materialized(note.clone()));
     assert!(pending(&mut a).is_empty() && pending(&mut b).is_empty());
 }
 
@@ -364,7 +368,7 @@ fn upgrade_v2_preserves_history_and_indexes_existing_text() {
     drop(db);
     let mut upgraded = open(p, Domain::Notes);
     assert_eq!(pending(&mut upgraded), before);
-    assert_eq!(upgraded.get("e").unwrap(), note);
+    assert_eq!(upgraded.get("e").unwrap(), materialized(note.clone()));
     assert_eq!(upgraded.search("한글").unwrap(), vec!["e"]);
     let load = haru_core::run(&mut upgraded, &json!({"action":"load"})).unwrap();
     assert_eq!(load["groups"][0]["name"], "Old project");
@@ -406,7 +410,7 @@ fn attachment_packets_are_atomic_and_domain_bound() {
                 receive(&mut b, &records[i]).unwrap();
                 receive(&mut b, &records[i]).unwrap();
             }
-            assert_eq!(b.get("e").unwrap(), entry);
+            assert_eq!(b.get("e").unwrap(), materialized(entry.clone()));
             assert_eq!(b.export_files(&[entry["body"].clone()]).unwrap(), files);
             assert!(pending(&mut b).is_empty());
         }
@@ -513,7 +517,8 @@ fn v5_upgrade_keeps_outbound_history() {
     let batch = pending(&mut db);
     drop(db);
     let conn = Connection::open(&path).unwrap();
-    conn.execute_batch("DROP TABLE search_vocab; DROP TABLE search_terms; PRAGMA user_version=5;").unwrap();
+    conn.execute_batch("DROP TABLE search_vocab; DROP TABLE search_terms; PRAGMA user_version=5;")
+        .unwrap();
     drop(conn);
     let mut upgraded = open(path.to_str().unwrap(), Domain::Tasks);
     assert_eq!(pending(&mut upgraded), batch);
@@ -523,7 +528,7 @@ fn v5_upgrade_keeps_outbound_history() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        15
+        16
     );
     drop(conn);
 }
@@ -587,7 +592,7 @@ fn private_reflection_merges_with_offline_writing() {
     a.save(&left).unwrap();
     let mut right = b.get("e").unwrap();
     right["revision"] = json!(2);
-    right["body"] = json!("Long day");
+    haru_model::rich::replace_plain_text(&mut right, "Long day").unwrap();
     right["place"] = json!("Home");
     b.save(&right).unwrap();
     let x = pending(&mut a);

@@ -10,5 +10,8 @@ serde_json.workspace = true
 sha2 = "0.10"
 base64 = "0.22"
 
+[features]
+historical-fixtures = []
+
 [dev-dependencies]
 proptest.workspace = true

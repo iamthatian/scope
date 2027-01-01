@@ -1656,19 +1656,23 @@ struct RichDocument: Equatable {
 }
 
 extension Entity {
-  mutating func initializeRichBody() {
-    guard richVersion == nil, richRuns == nil else { return }
-    let document = RichDocument(body: body, runs: nil, embeds: embeds ?? [])
-    body = document.body
-    embeds = document.embeds.isEmpty ? nil : document.embeds
-    richRuns = document.runs
+  mutating func initializeRichBody() throws {
+    if richVersion == .v3, richDocumentV3 != nil { return }
+    let document = RichDocument(body: body, runs: richRuns, embeds: embeds ?? [])
+    var candidate = self
+    candidate.body = document.body
+    candidate.embeds = document.embeds.isEmpty ? nil : document.embeds
+    try candidate.setSemanticRuns(document.runs)
+    self = candidate
   }
 
-  mutating func insertMediaText(_ text: String, at position: Int) {
+  mutating func insertMediaText(_ text: String, at position: Int) throws {
     let part = RichDocument(body: body, runs: richRuns, embeds: [], renderObjects: false).attributed()
     part.insert(NSAttributedString(string: text), at: position)
-    body = part.string
-    richRuns = RichDocument.runs(in: part)
+    var candidate = self
+    candidate.body = part.string
+    try candidate.setSemanticRuns(RichDocument.runs(in: part))
+    self = candidate
   }
 }
 

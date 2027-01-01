@@ -12,8 +12,11 @@ pub fn primary(domain: Domain) -> &'static str {
 }
 
 pub fn valid_prefix(prefix: &str) -> bool {
-    (1..=10).contains(&prefix.len()) && prefix.as_bytes()[0].is_ascii_uppercase()
-        && prefix.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    (1..=10).contains(&prefix.len())
+        && prefix.as_bytes()[0].is_ascii_uppercase()
+        && prefix
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
 pub fn check(domain: Domain, row: &Value) -> Result<()> {
@@ -22,7 +25,9 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
         if !row[key].is_null() {
             let task_list_archive =
                 key == "archived" && domain == Domain::Tasks && row["kind"] == "project";
-            if !row[key].is_boolean() || (!task_list_archive && (domain != owner || row.get("kind").is_some())) {
+            if !row[key].is_boolean()
+                || (!task_list_archive && (domain != owner || row.get("kind").is_some()))
+            {
                 return Err(format!("Invalid {key}").into());
             }
         }
@@ -30,8 +35,13 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
     let kind = row.get("kind").map(|_| field(row, "kind")).transpose()?;
     if !row["taskReference"].is_null() {
         let reference = &row["taskReference"];
-        if domain != Domain::Tasks || kind.is_some()
-            || !["group:", "legacy:"].iter().any(|p| reference["namespace"].as_str().is_some_and(|id| id.starts_with(p)))
+        if domain != Domain::Tasks
+            || kind.is_some()
+            || !["group:", "legacy:"].iter().any(|p| {
+                reference["namespace"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(p))
+            })
             || reference["number"].as_i64().is_none_or(|n| n < 1)
         {
             return Err("Invalid task reference".into());
@@ -39,18 +49,24 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
     }
     if !row["retiredTaskNumbers"].is_null()
         && (row["identifierPrefixes"].is_null()
-            || row["retiredTaskNumbers"].as_array().is_none_or(|numbers|
-                numbers.iter().any(|n| n.as_i64().is_none_or(|n| n < 1))))
+            || row["retiredTaskNumbers"]
+                .as_array()
+                .is_none_or(|numbers| numbers.iter().any(|n| n.as_i64().is_none_or(|n| n < 1))))
     {
         return Err("Invalid retired task numbers".into());
     }
-    if !row["identifierPrefixes"].is_null() || !row["identifiersDisabled"].is_null()
+    if !row["identifierPrefixes"].is_null()
+        || !row["identifiersDisabled"].is_null()
         || !row["showIdentifiers"].is_null()
     {
-        if domain != Domain::Tasks || kind != Some("project")
-            || row["identifierPrefixes"].as_array().is_none_or(|names| names.is_empty()
-                || names.iter().any(|n| !n.as_str().is_some_and(valid_prefix)))
-            || ["identifiersDisabled", "showIdentifiers"].iter().any(|k| !row[*k].is_null() && !row[*k].is_boolean())
+        if domain != Domain::Tasks
+            || kind != Some("project")
+            || row["identifierPrefixes"].as_array().is_none_or(|names| {
+                names.is_empty() || names.iter().any(|n| !n.as_str().is_some_and(valid_prefix))
+            })
+            || ["identifiersDisabled", "showIdentifiers"]
+                .iter()
+                .any(|k| !row[*k].is_null() && !row[*k].is_boolean())
         {
             return Err("Use 1–10 uppercase letters or digits, starting with a letter".into());
         }
@@ -96,7 +112,9 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
         }
     }
     if let Some(k) = kind {
-        if !row["trashed"].is_null() && (!row["trashed"].is_boolean() || (k != primary(domain) && k != "habit")) {
+        if !row["trashed"].is_null()
+            && (!row["trashed"].is_boolean() || (k != primary(domain) && k != "habit"))
+        {
             return Err("Invalid collection trash state".into());
         }
     }
@@ -148,7 +166,9 @@ pub fn check(domain: Domain, row: &Value) -> Result<()> {
             "milestone" => kind.is_none() && row[key].is_boolean(),
             "section" | "status" => kind.is_none() && row[key].is_string(),
             "effort" => kind.is_none() && row[key].as_u64().is_some_and(|v| (1..=13).contains(&v)),
-            "position" => (kind.is_none() || kind == Some("project")) && row[key].as_u64().is_some(),
+            "position" => {
+                (kind.is_none() || kind == Some("project")) && row[key].as_u64().is_some()
+            }
             _ => kind.is_none() && row[key].as_u64().is_some(),
         };
         if domain != Domain::Tasks || !ok {
@@ -325,9 +345,13 @@ pub fn catalog(domain: Domain, input: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
     for mut r in input {
         if r["purged"] == true {
             if let (Some(namespace), Some(number)) = (
-                r["taskReference"]["namespace"].as_str(), r["taskReference"]["number"].as_i64()
+                r["taskReference"]["namespace"].as_str(),
+                r["taskReference"]["number"].as_i64(),
             ) {
-                retired.entry(namespace.to_owned()).or_default().insert(number);
+                retired
+                    .entry(namespace.to_owned())
+                    .or_default()
+                    .insert(number);
             }
             continue;
         }
@@ -350,8 +374,17 @@ pub fn catalog(domain: Domain, input: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
         rows.push(r);
     }
     for (namespace, mut numbers) in retired {
-        if let Some(group) = groups.get_mut(&namespace).filter(|g| g["identifierPrefixes"].is_array()) {
-            numbers.extend(group["retiredTaskNumbers"].as_array().into_iter().flatten().filter_map(Value::as_i64));
+        if let Some(group) = groups
+            .get_mut(&namespace)
+            .filter(|g| g["identifierPrefixes"].is_array())
+        {
+            numbers.extend(
+                group["retiredTaskNumbers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_i64),
+            );
             group["retiredTaskNumbers"] = json!(numbers);
         }
     }
@@ -414,6 +447,14 @@ pub fn purge_entity(row: &mut Value) {
     row["deletedAt"] = Value::Null;
     row["trashedWith"] = Value::Null;
     row["body"] = json!("");
+    if row.get("richVersion").is_some() {
+        let id = format!("empty:{}", row["id"].as_str().unwrap_or_default());
+        row["richDocumentV3"] = json!(crate::editor_v3::DocumentV3::new(vec![
+            crate::editor_v3::Node::paragraph(&id, "")
+        ]));
+        row["richVersion"] = json!(3);
+        row["richBlocks"] = json!([{"id":id,"kind":"paragraph","marks":[],"objects":[],"text":""}]);
+    }
     if row.get("title").is_some() {
         row["title"] = json!("");
     }

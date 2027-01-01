@@ -198,7 +198,7 @@
         }
       #endif
       let bridge = DomainTransport(domain: domain, account: owner)
-      let cursor = try bridge.bind()
+      let cursor = try bridge.bind().state
       let before = try bridge.pending()
       if phase == "upload" {
         try check(before.count >= 2 && cursor == nil, "Migration lost outbox")
@@ -304,7 +304,7 @@
           row = updated
         }
         row.body += "\nFrom B"
-        if let runs = row.richRuns { row.setSemanticRuns(runs) }
+        if let runs = row.richRuns { try row.setSemanticRuns(runs) }
         library.save(row)
         try check(try library.error == nil && !bridge.pending().isEmpty, "B write failed")
         await engine.syncNow()
@@ -324,7 +324,7 @@
         }
       }
       try check(try bridge.pending().isEmpty, "Outbox did not drain")
-      try check(try bridge.bind() != nil, "Cursor missing")
+      try check(try bridge.bind().state != nil, "Cursor missing")
       if phase == "receive" {
         try check(Library<T>().items.first?.body.hasSuffix("\nFrom B") == true, "Edit not durable")
       }

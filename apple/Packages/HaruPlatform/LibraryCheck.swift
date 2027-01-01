@@ -2,11 +2,35 @@
   import SwiftUI
   import LocalAuthentication
   import os
+  import Darwin
 
   // Xcode's dogfood scheme runs the signed app in its own sandbox to prepare
   // the library before the GUI opens. No content or account identifiers in logs.
   @main enum SignedHaru {
     @MainActor static func main() {
+      if CommandLine.arguments.dropFirst().first == "--dry-run-v3" {
+        do {
+          let dryRun = try dryRunCurrentLibrary()
+          print("PASS V3 copy dry-run", Product.kind.rawValue, dryRun.summary)
+        } catch {
+          fputs("V3 migration failed: \(error.localizedDescription)\n", stderr)
+          exit(1)
+        }
+        return
+      }
+      if CommandLine.arguments.dropFirst().first == "--inspect-v3" {
+        do {
+          let protection = try requiredProtection()
+          let source = try liveDatabaseURL()
+          let reply = haruV3Inspect(
+            domain: Product.kind.rawValue, path: source.path, key: protection.databaseKey)
+          print("V3 source inspection", Product.kind.rawValue, try aggregateLine(reply))
+        } catch {
+          fputs("V3 inspection failed: \(error.localizedDescription)\n", stderr)
+          exit(1)
+        }
+        return
+      }
       if CommandLine.arguments.dropFirst().first == "--verify-keychain" {
         do {
           try LibraryProtection.verifyKeychain(Product.kind)
@@ -50,6 +74,83 @@
         print("Library check failed:", error.localizedDescription)
         exit(1)
       }
+    }
+
+    private struct DryRunResult {
+      let summary: String
+    }
+
+    private static func liveDatabaseURL() throws -> URL {
+      let directory = try Storage.directory(Product.kind.rawValue)
+      return directory.appending(path: Product.kind.rawValue.lowercased() + ".sqlite")
+    }
+
+    private static func requiredProtection() throws -> LibraryProtection {
+      guard let protection = try LibraryProtection.current(Product.kind) else {
+        throw CocoaError(.fileReadNoPermission)
+      }
+      return protection
+    }
+
+    private static func validatedSummary(_ reply: String) throws -> String {
+      guard let data = reply.data(using: .utf8),
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+      else { throw CocoaError(.fileReadCorruptFile) }
+      if let error = object["error"] as? String {
+        throw NSError(domain: "HaruV3", code: 1, userInfo: [NSLocalizedDescriptionKey: error])
+      }
+      guard let summary = object["summary"] as? [String: Any],
+        let schema = summary["schema"] as? Int,
+        let rows = summary["rows"] as? Int,
+        let documents = summary["documents"] as? Int,
+        let typedRows = summary["typed_rows"] as? Int,
+        let v3 = summary["v3"] as? Int,
+        let legacy = summary["legacy"] as? Int,
+        let mediaRows = summary["media_rows"] as? Int,
+        let mediaBytes = summary["media_bytes"] as? Int,
+        let references = summary["attachment_references"] as? Int,
+        let revisions = summary["revision_sum"] as? Int
+      else { throw CocoaError(.fileReadCorruptFile) }
+      guard schema == 16, documents == v3, legacy == 0 else {
+        throw CocoaError(.fileReadCorruptFile)
+      }
+      return
+        "schema=\(schema) rows=\(rows) documents=\(documents) typed_rows=\(typedRows) v3=\(v3) legacy=\(legacy) revision_sum=\(revisions) attachment_refs=\(references) media_rows=\(mediaRows) media_bytes=\(mediaBytes) conservation=passed"
+    }
+
+    private static func aggregateLine(_ reply: String) throws -> String {
+      guard let data = reply.data(using: .utf8),
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+      else { throw CocoaError(.fileReadCorruptFile) }
+      if let error = object["error"] as? String {
+        throw NSError(domain: "HaruV3", code: 1, userInfo: [NSLocalizedDescriptionKey: error])
+      }
+      guard let summary = object["summary"] as? [String: Any] else {
+        throw CocoaError(.fileReadCorruptFile)
+      }
+      let keys = [
+        "schema", "rows", "documents", "typed_rows", "v3", "legacy", "invalid",
+        "recovery_tickets", "recovery_reasons", "recovery_only", "revision_sum",
+        "attachment_references", "media_rows", "media_bytes",
+      ]
+      return keys.compactMap { key in
+        summary[key].map { "\(key)=\($0)" }
+      }.joined(separator: " ")
+    }
+
+    private static func dryRunCurrentLibrary() throws -> DryRunResult {
+      let source = try liveDatabaseURL()
+      let protection = try requiredProtection()
+      let root = FileManager.default.temporaryDirectory
+        .appending(path: "HaruV3DryRun-" + UUID().uuidString)
+      try FileManager.default.createDirectory(
+        at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      defer { try? FileManager.default.removeItem(at: root) }
+      let work = root.appending(path: source.lastPathComponent)
+      let reply = haruV3DryRun(
+        domain: Product.kind.rawValue, sourcePath: source.path, workPath: work.path,
+        key: protection.databaseKey)
+      return DryRunResult(summary: try validatedSummary(reply))
     }
   }
 

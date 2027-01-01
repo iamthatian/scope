@@ -35,6 +35,7 @@ md5 = "0.7"
 search-bench = ["dep:tempfile"]
 
 [dev-dependencies]
+haru-replica = { workspace = true, features = ["historical-fixtures"] }
 loro = "1.21.3"
 proptest.workspace = true
 tempfile.workspace = true

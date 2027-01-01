@@ -13,12 +13,16 @@ final class EditorSession {
 
     /// One committed snapshot may be presented by several independent views.
     final class DocumentState {
-        @MainActor lazy var history = EditorHistory.Ledger()
+        var replica = NativeEditorReplica()
+        var replicaNeedsInput = true
+        let localID = UUID()
+        @MainActor lazy var history = EditorHistory.Ledger(replica: replica)
         fileprivate var revision: UInt64 = 0
         fileprivate var documentJSON: [String: Any]?
         fileprivate var outline: [HeadingOutlineItem] = []
         fileprivate var sourceID: String?
         fileprivate var sourceRevision: Int64?
+        fileprivate var installedSourceRevision: UInt64?
         fileprivate var sourceBody: String?
         fileprivate var sourceTyped: SemanticDocumentV3?
         fileprivate(set) var sourceBlocks: SemanticBlocks?
@@ -78,7 +82,10 @@ final class EditorSession {
     /// Native input can contain uncommitted characters. Validate those in isolation
     /// so a failed structural command never publishes its intermediate V2 snapshot.
     func draftForNativeInput() -> EditorSession {
-        EditorSession(extensions: extensions, executor: executor)
+        let draft = EditorSession(extensions: extensions, executor: executor)
+        draft.document.replica = document.replica
+        draft.document.sourceID = document.sourceID
+        return draft
     }
 
     func publishNativeInput(_ draft: EditorSession) throws {
@@ -86,6 +93,7 @@ final class EditorSession {
               draft.projectedRevision == draft.revision, let result = draft.selection,
               let doc = draft.documentJSON else { throw CocoaError(.coderInvalidValue) }
         document.documentJSON = doc
+        document.replicaNeedsInput = draft.document.replicaNeedsInput
         document.revision = draft.revision
         document.outline = draft.outline
         markerLengths = draft.markerLengths
@@ -137,11 +145,20 @@ final class EditorSession {
                 if projectedRevision != revision { rebuildProjection() }
                 return
             }
-            if document.sourceBody == body && document.sourceBlocks == blocks && document.sourceTyped == typed {
+            if document.sourceBody?.utf8.elementsEqual(body.utf8) == true && document.sourceBlocks == blocks && document.sourceTyped == typed {
                 document.sourceRevision = incoming
                 if projectedRevision != revision { rebuildProjection() }
                 return
             }
+        }
+        guard revision < UInt64.max else { throw CocoaError(.coderInvalidValue) }
+        let nextRevision = max(documentJSON == nil ? 0 : revision + 1, UInt64(clamping: incoming))
+        if sameRecord, let typed, try updateParagraph(typed, revision: nextRevision) {
+            document.sourceRevision = incoming
+            document.installedSourceRevision = nextRevision
+            document.sourceTyped = typed
+            document.recordProjection(body: body, blocks: blocks)
+            return
         }
         let next: [String: Any]
         if let typed {
@@ -152,12 +169,42 @@ final class EditorSession {
             else { throw CocoaError(.coderReadCorrupt) }
             next = migrated
         }
-        guard revision < UInt64.max else { throw CocoaError(.coderInvalidValue) }
-        try install(next, revision: max(documentJSON == nil ? 0 : revision + 1, UInt64(clamping: incoming)))
+        try install(next, revision: nextRevision)
+        document.installedSourceRevision = nextRevision
         document.sourceID = id
         document.sourceRevision = incoming
         document.sourceTyped = typed
         document.recordProjection(body: body, blocks: blocks)
+    }
+
+    /// A paragraph edit leaves the outline and sibling identities intact.
+    /// Convert only that node and move the following UTF-16 positions.
+    private func updateParagraph(_ next: SemanticDocumentV3, revision nextRevision: UInt64) throws -> Bool {
+        guard document.installedSourceRevision == revision, projectedRevision == revision,
+              let previous = document.sourceTyped, previous.nodes.count == next.nodes.count,
+              var nodes = documentJSON?["nodes"] as? [[String: Any]], nodes.count == next.nodes.count
+        else { return false }
+        var changed: Int?
+        for index in next.nodes.indices where previous.nodes[index] != next.nodes[index] {
+            guard changed == nil else { return false }
+            changed = index
+        }
+        guard let index = changed, case .string(let id) = next.nodes[index]["id"],
+              previous.nodes[index]["id"] == .string(id),
+              previous.nodes[index]["kind"] == .string("paragraph"),
+              next.nodes[index]["kind"] == .string("paragraph"),
+              let projected = projection.node(forID: id), projected.isVisible,
+              let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(next.nodes[index])) as? [String: Any]
+        else { return false }
+        let length = Self.ownTextLength(of: raw, typeName: "paragraph")
+        guard projection.applyTextDelta(nodeID: id, deltaUTF16: length - projected.textLength) else { return false }
+        nodes[index] = raw
+        document.documentJSON?["nodes"] = nodes
+        document.replicaNeedsInput = true
+        document.revision = nextRevision
+        projectedRevision = nextRevision
+        selection = nil
+        return true
     }
 
     /// Converts live `SemanticBlocks` (or plain Markdown text) into V2 block JSON for Rust `migrateV2`.
@@ -219,6 +266,7 @@ final class EditorSession {
     func install(_ doc: [String: Any], revision: UInt64 = 0) throws {
         let index = try callRust(op: "outline", payload: ["doc": doc])
         document.documentJSON = doc
+        document.replicaNeedsInput = true
         document.revision = revision
         document.outline = Self.parseOutline(index["outline"])
         selection = nil
@@ -356,14 +404,20 @@ final class EditorSession {
         // Omit the override when Rust should map the live selection through the steps.
         if let selectionAfter { tx["selection_after"] = selectionAfter }
         if let historyGroup { tx["history_group"] = historyGroup }
-        let res = try callRust(op: "dispatch", payload: ["doc": doc, "tx": tx, "revision": base])
+        let res = try document.replica.dispatch(
+            documentID: document.sourceID.flatMap(UUID.init(uuidString:)) ?? document.localID,
+            source: doc, transaction: tx, needsInput: document.replicaNeedsInput)
         guard revision == base,
               let nextDoc = res["doc"] as? [String: Any],
               let nextRevision = res["revision"] as? NSNumber, nextRevision.uint64Value == base + 1,
               let result = res["selection"] as? [String: Any], result["kind"] is String else {
             throw CocoaError(.coderReadCorrupt)
         }
-        try install(nextDoc, revision: base + 1)
+        document.documentJSON = nextDoc
+        document.revision = base + 1
+        document.outline = Self.parseOutline(res["outline"])
+        document.replicaNeedsInput = false
+        rebuildProjection()
         selection = result
         return res
     }
@@ -443,7 +497,7 @@ final class EditorSession {
     ) throws -> [String] {
         guard let doc = documentJSON, !query.isEmpty else { return [] }
         let res = try callRust(
-            op: "replaceAll",
+            op: "planReplaceAll",
             payload: [
                 "doc": doc,
                 "query": query,
@@ -452,10 +506,11 @@ final class EditorSession {
                 "wholeWord": wholeWord,
             ]
         )
-        if let nextDoc = res["doc"] as? [String: Any] {
-            try install(nextDoc, revision: revision + 1)
+        guard let steps = res["steps"] as? [[String: Any]], !steps.isEmpty else {
+            throw CocoaError(.coderReadCorrupt)
         }
-        return res["changedNodes"] as? [String] ?? []
+        let result = try dispatchStructural(steps: steps)
+        return result["changedNodes"] as? [String] ?? []
     }
 
     /// Rebuilds `ProjectionIndex` from the current `documentJSON` and `visibility`

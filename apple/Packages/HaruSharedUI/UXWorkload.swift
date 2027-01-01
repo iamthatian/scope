@@ -78,7 +78,10 @@
       measure("Edit + durable save", 1000 / 60) { _ in
         var row = w.item(id)!
         row.body += "가"
-        if let runs = row.richRuns { row.setSemanticRuns(runs) }
+        if let runs = row.richRuns {
+          do { try row.setSemanticRuns(runs) }
+          catch { preconditionFailure("V3 document conversion failed: \(error)") }
+        }
         w.save(row)
         precondition(!w.hasDrafts && w.error == nil)
       }

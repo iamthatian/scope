@@ -58,7 +58,9 @@ impl Store {
                             tx.execute("UPDATE capture_drafts SET queue=?,revision=revision+1,preview=?,data=? WHERE id=? AND revision=?",params![queue,preview,data,id,rev])?
                         };
                         if count != 1 {
-                            return Err(haru_model::Error::Conflict("Draft changed elsewhere. Reopen it before saving."));
+                            return Err(haru_model::Error::Conflict(
+                                "Draft changed elsewhere. Reopen it before saving.",
+                            ));
                         }
                         json!({"version":rev+1})
                     }
@@ -138,7 +140,15 @@ impl Store {
                 0,
             )
             .ok_or("Invalid capture time")?;
-            let plan = haru_input::task(first, zone, v["locale"].as_str(), &items, &groups, None, instant)?;
+            let plan = haru_input::task(
+                first,
+                zone,
+                v["locale"].as_str(),
+                &items,
+                &groups,
+                None,
+                instant,
+            )?;
             if field(&plan, "title")?.is_empty() {
                 return Err("Add a task title or keep the original text".into());
             }
@@ -189,7 +199,10 @@ impl Store {
                 .collect();
             let mut payload = v.clone();
             payload["data"] = json!(serde_json::to_string(&sources)?);
-            let (rows, _) = crate::portable::capture(self.domain, None, &payload)?;
+            let (mut rows, _) = crate::portable::capture(self.domain, None, &payload)?;
+            for row in &mut rows {
+                haru_model::rich::upgrade_document(row)?;
+            }
             self.commit_receipted(&rows, false, &Value::Null, None, Some((id, &digest)))?;
             return Ok(json!({"rows":rows,"changed":true}));
         }
@@ -249,6 +262,9 @@ impl Store {
                 let date = haru_model::task_date::read(&rows[0])?;
                 haru_model::task_date::set(&mut rows[0], date)?;
             }
+        }
+        for row in &mut rows {
+            haru_model::rich::upgrade_document(row)?;
         }
         self.commit_receipted(&rows, false, &files, None, Some((id, &digest)))?;
         Ok(json!({"rows":rows,"changed":true}))

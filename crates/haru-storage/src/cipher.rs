@@ -38,6 +38,74 @@ pub(crate) fn keyed(path: &Path, key: &str) -> Result<Connection> {
     db.execute_batch("PRAGMA temp_store=MEMORY;")?;
     Ok(db)
 }
+
+pub(crate) fn keyed_readonly(path: &Path, key: &str) -> Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    // SAFETY: sqlite3_key copies the supplied buffer during this call.
+    let status =
+        unsafe { rusqlite::ffi::sqlite3_key(db.handle(), key.as_ptr().cast(), key.len() as i32) };
+    if status != rusqlite::ffi::SQLITE_OK {
+        return Err("Failed to install library key".into());
+    }
+    db.query_row("PRAGMA cipher_version", [], |r| r.get::<_, String>(0))?;
+    db.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        .map_err(|_| "Unable to unlock library. Check the recovery key.")?;
+    Ok(db)
+}
+
+pub(crate) fn copy_encrypted_snapshot(source: &Path, target: &Path, key: &[u8]) -> Result<()> {
+    if target.exists() {
+        return Err("Refusing to overwrite a dry-run snapshot".into());
+    }
+    let raw = raw_key(key)?;
+    // SQLCipher requires a writable primary connection when exporting into an
+    // attached encrypted destination. This path issues no write to the source.
+    let source_db = keyed(source, &raw)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(target)?;
+    let result = (|| -> Result<()> {
+        // The read transaction pins one consistent SQLite snapshot, including
+        // committed WAL frames, while sqlcipher_export writes the same-key copy.
+        source_db.execute_batch("BEGIN DEFERRED;")?;
+        source_db.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))?;
+        let app_id: i64 = source_db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        let version: i64 = source_db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        source_db.execute(
+            "ATTACH DATABASE ?1 AS v3_dry_run KEY ?2",
+            params![target.to_str().ok_or("Invalid snapshot path")?, &*raw],
+        )?;
+        source_db.query_row("SELECT sqlcipher_export('v3_dry_run')", [], |_| Ok(()))?;
+        source_db.execute_batch(&format!(
+            "PRAGMA v3_dry_run.application_id={app_id}; PRAGMA v3_dry_run.user_version={version};"
+        ))?;
+        source_db.execute_batch("COMMIT; DETACH DATABASE v3_dry_run;")?;
+        let check = keyed_readonly(target, &raw)?;
+        let integrity: String = check.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        let copied_app_id: i64 = check.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        let copied_version: i64 = check.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if integrity != "ok" || copied_app_id != app_id || copied_version != version {
+            return Err("SQLCipher snapshot verification failed".into());
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(target);
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut sidecar = target.as_os_str().to_owned();
+            sidecar.push(suffix);
+            let _ = fs::remove_file(Path::new(&sidecar));
+        }
+    }
+    result
+}
 fn migrate(path: &Path, key: &str, domain: Option<Domain>) -> Result<()> {
     let db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
@@ -166,7 +234,8 @@ impl Store {
                 keyed(file, &key)?
             }
         };
-        let mut store = Self::from_connection_with_checkpoint(db, domain, Some((file, Some(&key))))?;
+        let mut store =
+            Self::from_connection_with_checkpoint(db, domain, Some((file, Some(&key))))?;
         store.key_id = Some(haru_replica::key(bytes));
         Ok(store)
     }
@@ -330,7 +399,7 @@ mod recovery_tests {
                 .execute_batch(&format!("PRAGMA max_page_count={pages}"))?;
             let mut edit = before.clone();
             edit["revision"] = json!(2);
-            edit["body"] = json!("overflow ".repeat(1100));
+            haru_model::rich::replace_plain_text(&mut edit, &"overflow ".repeat(1100))?;
             let err = db.save(&edit).unwrap_err();
             assert!(err.to_string().contains("full"), "{err}");
             drop(db);

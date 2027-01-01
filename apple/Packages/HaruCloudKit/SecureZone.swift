@@ -70,10 +70,24 @@ struct SecureZone: Sendable {
     let clear = try session.keys.crypt(false, packet: wire, session: session)
     return .init(name: wire.name, payload: clear)
   }
+  // Upgrade before pinning the digest for a multi-packet import. The server
+  // record change tag also fences writers still holding the previous policy.
+  private func writableSnapshot(_ snapshot: Snapshot) async throws -> Snapshot {
+    guard snapshot.session.manifest.policy.format != SecurityManifest.FormatPolicy() else {
+      return snapshot
+    }
+    let bytes = try snapshot.session.upgradeDocumentFormat(owner: local.authority())
+    snapshot.record["payload"] = bytes as NSData
+    let saved = try await commit([snapshot.record])
+    guard let record = saved.first else { throw CocoaError(.fileWriteUnknown) }
+    return try read(record, write: true)
+  }
   func upload(_ value: Storage.Packet) async throws {
     for attempt in 0...3 {
-      let snapshot = try await load()
-      do { return try await put(value, snapshot: snapshot) } catch let error as CKError
+      do {
+        let snapshot = try await writableSnapshot(load())
+        return try await put(value, snapshot: snapshot)
+      } catch let error as CKError
         where attempt < 3
         && [.serverRecordChanged, .batchRequestFailed, .partialFailure].contains(error.code)
       {
@@ -82,6 +96,9 @@ struct SecureZone: Sendable {
     }
   }
   func put(_ packet: Storage.Packet, snapshot: Snapshot, replacing: CKRecord? = nil) async throws {
+    guard snapshot.session.manifest.policy.format == SecurityManifest.FormatPolicy() else {
+      throw LibraryProtection.Failure("Upgrade the library document format before publishing changes.")
+    }
     let id = DomainTransport.id(packet.name)
     guard
       packet.name == "u1-"
@@ -200,13 +217,14 @@ extension SecureZone {
   func importLegacy(removeVerified: Bool = false) async throws {
     guard DomainTransport.secure else { throw CocoaError(.fileReadNoPermission) }
     let zone = CKRecordZone.ID(zoneName: "HaruData", ownerName: CKCurrentUserDefaultName)
-    let initial = try await load()
-    guard initial.session.manifest.policy.phase < 2 else {
+    let loaded = try await load()
+    guard loaded.session.manifest.policy.phase < 2 else {
       throw LibraryProtection.Failure("The legacy import window has closed.")
     }
-    guard !removeVerified || initial.session.canManage else {
+    guard !removeVerified || loaded.session.canManage else {
       throw CocoaError(.fileWriteNoPermission)
     }
+    let initial = try await writableSnapshot(loaded)
     try await scan(zone: zone, job: "legacy", session: initial.session, resume: !removeVerified) {
       record in
       guard record.recordType == DomainTransport.recordType, record.recordID.zoneID == zone else {
@@ -230,7 +248,8 @@ extension SecureZone {
       }
       guard name == "u1-" + Data(SHA256.hash(data: bytes)).hex
       else { throw CocoaError(.fileReadCorruptFile) }
-      if try transport.receive(packet) { notify_post(local.domain.scheme + ".changed") }
+      let imported = try transport.receive(packet)
+      if imported.changed { notify_post(local.domain.scheme + ".changed") }
       let target = DomainTransport.id(name)
       do {
         guard try self.packet(await db.record(for: target), session: current.session) == packet

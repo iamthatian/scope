@@ -182,7 +182,7 @@ proptest::proptest! {
         let mut row = db.get("one").unwrap();
         let revision = row["revision"].as_i64().unwrap();
         row["revision"] = json!(revision + 1);
-        row["body"] = json!("new content");
+        haru_model::rich::replace_plain_text(&mut row, "new content").unwrap();
         row["modified"] = json!(2);
         row["pinned"] = json!(true);
         db.save(&row).unwrap();

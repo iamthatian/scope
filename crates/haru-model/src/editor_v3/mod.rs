@@ -14,8 +14,8 @@ pub mod v2;
 
 pub use command::{execute_command, query_command, CommandState, EditorCommand};
 pub use node::{
-    CalloutVariant, DocumentV3, InlineMark, MarkKind, Node, NodeId, NodeKind, TableAlignment,
-    TableCell, TableColumn, TableRow, TextContent,
+    CalloutVariant, DocumentV3, InlineMark, InlineObject, MarkKind, NativeLayout, NativeLine, Node,
+    NodeId, NodeKind, TableAlignment, TableCell, TableColumn, TableRow, TextContent,
 };
 pub use outline::{
     apply_outline_command, OutlineCommand, OutlineIndex, OutlineSection, SectionDestination,
@@ -161,9 +161,11 @@ mod tests {
     #[test]
     fn checking_bullet_item_is_rejected_atomically() {
         let bullet = Node {
+            native: None,
             id: NodeId::new("list"),
             kind: NodeKind::BulletList {
                 items: vec![Node {
+                    native: None,
                     id: NodeId::new("item"),
                     kind: NodeKind::ListItem {
                         checked: None,
@@ -317,6 +319,7 @@ mod tests {
         let doc = DocumentV3::new(vec![
             Node::paragraph("p1", "🌱 hi"),
             Node {
+                native: None,
                 id: NodeId::new("img1"),
                 kind: NodeKind::Image {
                     attachment: Some("att-1".into()),
@@ -373,10 +376,12 @@ mod tests {
     fn normalization_is_deterministic_and_idempotent() {
         let mut doc = DocumentV3::new(vec![
             Node {
+                native: None,
                 id: NodeId::new("bad-list"),
                 kind: NodeKind::BulletList { items: vec![] },
             },
             Node {
+                native: None,
                 id: NodeId::new("c1"),
                 kind: NodeKind::Callout {
                     variant: CalloutVariant::Tip,
@@ -384,6 +389,7 @@ mod tests {
                 },
             },
             Node {
+                native: None,
                 id: NodeId::new("p1"),
                 kind: NodeKind::Paragraph {
                     content: TextContent {
@@ -583,6 +589,7 @@ mod tests {
         let doc = DocumentV3::new(vec![
             Node::paragraph("p1", "Alpha Beta"),
             Node {
+                native: None,
                 id: NodeId::new("img1"),
                 kind: NodeKind::Image {
                     attachment: Some("att-42".into()),
@@ -679,6 +686,7 @@ mod tests {
         let mut engine = EditorEngine::new(DocumentV3::new(vec![
             Node::paragraph("p1", "Haru prose"),
             Node {
+                native: None,
                 id: NodeId::new("code1"),
                 kind: NodeKind::CodeBlock {
                     language: "rust".into(),
@@ -686,6 +694,7 @@ mod tests {
                 },
             },
             Node {
+                native: None,
                 id: NodeId::new("eq1"),
                 kind: NodeKind::Equation {
                     source: "haru^2".into(),
@@ -693,6 +702,7 @@ mod tests {
                 },
             },
             Node {
+                native: None,
                 id: NodeId::new("tbl1"),
                 kind: NodeKind::Table {
                     columns: vec![TableColumn {
@@ -759,6 +769,7 @@ mod tests {
         assert!(is_handle_eligible(&heading, true, false));
 
         let list_item = Node {
+            native: None,
             id: NodeId::new("li"),
             kind: NodeKind::ListItem {
                 checked: None,
@@ -770,6 +781,7 @@ mod tests {
             MoveUnit::Subtree
         );
         let callout = Node {
+            native: None,
             id: NodeId::new("co"),
             kind: NodeKind::Callout {
                 variant: CalloutVariant::Note,
@@ -781,6 +793,7 @@ mod tests {
             MoveUnit::Subtree
         );
         let code = Node {
+            native: None,
             id: NodeId::new("cb"),
             kind: NodeKind::CodeBlock {
                 language: "rust".into(),
@@ -793,6 +806,7 @@ mod tests {
             "Empty structured blocks stay movable"
         );
         let table = Node {
+            native: None,
             id: NodeId::new("tb"),
             kind: NodeKind::Table {
                 columns: vec![TableColumn {

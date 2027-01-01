@@ -156,6 +156,7 @@ struct EditorBenchmark {
     let view: ListTextView
     let contentHeight: CGFloat
     var verifySaved: (() -> Bool)? = nil
+    var diagnostics: (() -> String)? = nil
 
     @MainActor func resize(to width: CGFloat, includingWindow: Bool = false) {
       let size = NSSize(width: width, height: EditorBenchmark.viewportHeight)
@@ -2132,7 +2133,7 @@ struct EditorBenchmark {
       rootView: TaskDetails(
         w: library, row: initialRow,
         text: library.binding(initialRow, \.body),
-        query: ""))
+        query: "", focusTitle: {}))
     hosting.frame = NSRect(x: 0, y: 0, width: width, height: viewportHeight)
     window.contentView = hosting
     window.makeKeyAndOrderFront(nil)
@@ -2248,7 +2249,8 @@ struct EditorBenchmark {
       }
       library.flushDocumentWrites()
       let persisted = library.item(seeded.id)?.attachments?[card.embedID]
-      let savedURL = persisted.flatMap { try? library.file($0.key, for: seeded.id) }.flatMap(WebBookmark.read)?.url
+      let savedData: Data? = persisted.flatMap { try? library.file($0.key, for: seeded.id) }
+      let savedURL: URL? = savedData.flatMap { WebBookmark.read($0)?.url }
       assertions.append(["name": "bookmark.stability", "pass": (immediate?.height ?? 0) > 0 && jumps == 0 && savedURL == url && card.bookmark?.url == url,
         "jumps": jumps, "localCaretHeight": immediate?.height ?? 0, "insertMs": elapsed, "loaded": card.bookmark != nil, "saved": savedURL == url])
       card.restoreLink?(url, link.title)
@@ -2463,7 +2465,7 @@ struct EditorBenchmark {
         rootView: TaskDetails(
           w: reopened, row: durable,
           text: reopened.binding(durable, \.body),
-          query: ""))
+          query: "", focusTitle: {}))
       host2.frame = NSRect(x: 0, y: 0, width: width, height: viewportHeight)
       win2.contentView = host2
       win2.makeKeyAndOrderFront(nil)
@@ -2710,7 +2712,7 @@ struct EditorBenchmark {
           TaskDetails(
             w: caretLib, row: row,
             text: caretLib.binding(row, \.body),
-            query: "")
+            query: "", focusTitle: {})
         })
       host.frame = NSRect(x: 0, y: 0, width: width, height: viewportHeight)
       win.contentView = host
@@ -3069,7 +3071,7 @@ struct EditorBenchmark {
     var row = Todo(title: "Editor scroll audit")
     row.body = doc.body
     row.embeds = doc.embeds
-    row.richRuns = doc.runs
+    try! row.setSemanticRuns(doc.runs ?? [])
     library.save(row)
     if CommandLine.arguments.contains("--large-library") {
       // Keep background tasks in memory. Only the edited task is persisted.
@@ -3123,6 +3125,10 @@ struct EditorBenchmark {
       return library.lastWriteFailure == nil && !library.hasDrafts
         && saved.body.utf8.elementsEqual(HaruBlockSentinel.logicalString(of: view.textStorage!).utf8)
         && saved.richRuns == current.richRuns && saved.embeds == current.embeds && saved.attachments == current.attachments
+    }, diagnostics: {
+      "editable=\(view.isEditable) projectionFailure=\(view.projection.failureReason ?? "none") " +
+        "sessionRevision=\(view.projection.session.revision) projectedRevision=\(String(describing: view.projection.session.projectedRevision)) " +
+        "libraryError=\(library.error ?? "none") writeFailure=\(library.lastWriteFailure?.underlyingError ?? "none")"
     })
   }
 
@@ -3486,6 +3492,8 @@ struct EditorBenchmark {
     let storage = view.textStorage!
     let end = NSRange(location: NSNotFound, length: 0)
     var samples = [String: [Double]](), failures = [String]()
+    var diagnosticAtFirstFailure: String?
+    var preparationEvents = [String: [String]]()
     var movements = [[String: Any]]()
     var maxInnerOffset: CGFloat = 0
     func select(_ i: Int, _ n: Int = 0) { view.setSelectedRange(NSRange(location: i, length: n)) }
@@ -3546,17 +3554,29 @@ struct EditorBenchmark {
     for (name, bytes) in media {
       let n = view.currentEmbeds().count
       var ready: Double?
+      var loadEvents = [String]()
       let start = nowNanos()
       MediaLoadProbe.prepared = { title in
         if title == name && ready == nil { ready = ms(nowNanos() - start) }
+      }
+      MediaLoadProbe.event = { title, event in
+        loadEvents.append("\(title):\(event)")
       }
       measure("attach." + name, wait: 0.01) { view.attach?(bytes, name) }
       let timeout = Date().addingTimeInterval(3)
       while ready == nil && Date() < timeout { pump(0.01) }
       MediaLoadProbe.prepared = nil
+      MediaLoadProbe.event = nil
       if let ready { samples["prepare." + name] = [ready] }
-      else { failures.append("prepare." + name) }
-      if view.currentEmbeds().count != n + 1 { failures.append(name) }
+      else {
+        failures.append("prepare." + name)
+        preparationEvents[name] = loadEvents
+        if diagnosticAtFirstFailure == nil { diagnosticAtFirstFailure = host.diagnostics?() }
+      }
+      if view.currentEmbeds().count != n + 1 {
+        failures.append(name)
+        if diagnosticAtFirstFailure == nil { diagnosticAtFirstFailure = host.diagnostics?() }
+      }
       if name == "test.mp4" {
         let attachment = HaruEmbedAttachment(embedID: UUID().uuidString, title: name, kindRaw: "video")
         var reads = 0
@@ -3620,7 +3640,16 @@ struct EditorBenchmark {
       failures.append("text or image position")
     }
     for char in "/call" { measure("slash.query", track: true) { type(String(char)) } }
+    var slashEvents = [[String: Any]]()
+    let trigger = view.selectedRange()
+    view.caretJumpObserver = { event in
+      slashEvents.append(["kind": event.kind.rawValue, "phase": event.phase,
+        "before": event.beforeSelection.location, "after": event.afterSelection.location,
+        "fromY": event.beforeCaretRect.minY, "toY": event.afterCaretRect.minY])
+    }
     measure("slash.accept", track: true) { view.insertTab(nil) }
+    view.caretJumpObserver = nil
+    let completionCaret = view.selectedRange()
     if view.selectedRange().location < anchor || view.selectedRange().location > storage.length ||
       text.substring(with: NSRange(location: anchor, length: view.selectedRange().location - anchor)).contains("/call") {
       failures.append("completion")
@@ -3659,9 +3688,13 @@ struct EditorBenchmark {
     var results = [String: Any]()
     for (key, times) in samples {
       results[key] = ["samples": times.count, "p50Ms": percentile(times, 0.5),
-        "p95Ms": percentile(times, 0.95), "maxMs": times.max() ?? 0] as [String: Any]
+        "p95Ms": percentile(times, 0.95), "p99Ms": percentile(times, 0.99), "maxMs": times.max() ?? 0] as [String: Any]
     }
-    return ["operations": results, "maxInnerOffset": maxInnerOffset, "movements": movements, "failures": failures, "pass": failures.isEmpty]
+    return ["operations": results, "maxInnerOffset": maxInnerOffset, "movements": movements,
+      "preparationEvents": preparationEvents, "slashEvents": slashEvents,
+      "slashBefore": trigger.location, "slashAfter": completionCaret.location,
+      "failures": failures, "diagnostic": diagnosticAtFirstFailure ?? host.diagnostics?() ?? "unavailable",
+      "pass": failures.isEmpty]
   }
 
   // Inspect both sides of the run-loop boundary. A delayed caret reveal

@@ -221,6 +221,16 @@ fn project(row: &Value, anchors: bool) -> Result<Vec<Run>> {
     if row.get("richVersion").is_none() && row.get("richBlocks").is_none() {
         return Ok(vec![]);
     }
+    if row["richVersion"] == 3 {
+        let doc: crate::editor_v3::DocumentV3 =
+            serde_json::from_value(row["richDocumentV3"].clone())?;
+        crate::editor_v3::validate(&doc)?;
+        let mut native = json!({"body":row["body"], "embeds":row["embeds"], "richVersion":2});
+        native["richBlocks"] =
+            crate::editor_v3::v2::project_to_v2(&doc, crate::field(row, "body")?)?
+                .ok_or("Unsupported native document projection")?;
+        return project(&native, anchors);
+    }
     if row["richVersion"] != 2 {
         return Err("Unsupported rich document version".into());
     }

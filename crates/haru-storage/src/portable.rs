@@ -76,7 +76,7 @@ pub fn capture(
             {
                 return Err(haru_model::Error::Conflict("Destination changed"));
             }
-            if rich_input || current["richVersion"] == 2 {
+            if rich_input || matches!(current["richVersion"].as_u64(), Some(2 | 3)) {
                 use haru_model::rich::Fragment;
                 let mut prior = Fragment::from_row(&current)?;
                 let mut added = Fragment::from_row(&json!({"body":text}))?;
@@ -87,7 +87,7 @@ pub fn capture(
                     prior.push("\n", None);
                 }
                 prior.append(&added);
-                prior.write(&mut current);
+                prior.write_document(&mut current)?;
             } else {
                 let old = field(&current, "body")?;
                 let (old, text) = if v["prepend"] == true {
@@ -164,7 +164,7 @@ pub fn capture(
             if row.get("_import").is_some() {
                 row["_import"]["richInput"] = json!(true);
             } else {
-                haru_model::rich::Fragment::from_row(&row)?.write(&mut row);
+                haru_model::rich::Fragment::from_row(&row)?.write_document(&mut row)?;
             }
         }
         rows.push(row)
@@ -262,7 +262,7 @@ fn rich_capture_and_append() {
             .unwrap();
         let row = &rows[0];
         assert_eq!(row["body"], "Hello 🌱");
-        assert_eq!(row["richVersion"], 2);
+        assert_eq!(row["richVersion"], 3);
         let more = json!([{"id":"two","title":"","body":"=={blue}OK==","richInput":true}]);
         db.capture(&json!({"now":2,"id":"one","revision":row["revision"],"data":more.to_string(),"prepend":true})).unwrap();
         let result = db.get("one").unwrap();

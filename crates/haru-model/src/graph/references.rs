@@ -139,17 +139,20 @@ pub fn references(row: &Value) -> Vec<Reference> {
             context: Some(preview(&excerpt, 140)),
         });
     };
-    if row["richVersion"] == 2 {
+    if matches!(row["richVersion"].as_u64(), Some(2 | 3)) {
         let mut base = 0;
         for block in row["richBlocks"].as_array().into_iter().flatten() {
-            if !body.is_char_boundary(base) { break; }
+            if !body.is_char_boundary(base) {
+                break;
+            }
             for cell in crate::rich::table_cells(block) {
                 for mark in cell["runs"].as_array().into_iter().flatten() {
                     if matches!(mark["kind"].as_str(), Some("url" | "image" | "wiki")) {
                         add(mark["value"].as_str().unwrap_or_default(), base);
                     }
                 }
-                for (_, target) in haru_api::links::bare(cell["text"].as_str().unwrap_or_default()) {
+                for (_, target) in haru_api::links::bare(cell["text"].as_str().unwrap_or_default())
+                {
                     add(target, base);
                 }
             }
@@ -157,7 +160,7 @@ pub fn references(row: &Value) -> Vec<Reference> {
         }
         let runs = crate::rich::runs(row).unwrap_or_default();
         for mark in &runs {
-            if matches!(mark.kind.as_str(), "url"|"image"|"wiki") {
+            if matches!(mark.kind.as_str(), "url" | "image" | "wiki") {
                 if let Some(at) = haru_text::byte_at_utf16(body, mark.start) {
                     add(&mark.value, at);
                 }
@@ -166,8 +169,10 @@ pub fn references(row: &Value) -> Vec<Reference> {
         for (at, target) in haru_api::links::bare(body) {
             let pos = body[..at].encode_utf16().count();
             if !runs.iter().any(|r| {
-                matches!(r.kind.as_str(), "url" | "image" | "wiki" | "math" | "code" | "fence")
-                    && pos >= r.start
+                matches!(
+                    r.kind.as_str(),
+                    "url" | "image" | "wiki" | "math" | "code" | "fence"
+                ) && pos >= r.start
                     && pos < r.start + r.length
             }) {
                 add(target, at);

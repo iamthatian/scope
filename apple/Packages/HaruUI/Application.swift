@@ -64,7 +64,7 @@ import SwiftUI
       defer { syncStatus.busy = false }
       if await cloud.syncNow() {
         syncStatus.lastSync = Date()
-        syncStatus.problem = nil
+        if !(await cloud.hasQuarantine) { syncStatus.problem = nil }
       }
       if await cloud.isBound { UserDefaults.standard.set(true, forKey: "HaruCloudSync") }
     }

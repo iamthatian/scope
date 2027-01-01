@@ -82,21 +82,21 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
             allows_inline_marks: true,
             isolating: false,
         },
-        NodeKind::BulletList { .. }
-        | NodeKind::OrderedList { .. }
-        | NodeKind::Checklist { .. } => NodeSpec {
-            editing_role: EditingRole::TextFlow,
-            capabilities: PresentationCapabilities {
-                contextual_controls: false,
-                source_editor: false,
-                resizable: false,
-                move_unit: MoveUnit::Subtree,
-                repositionable: true,
-                collapsible: false,
-            },
-            allows_inline_marks: false,
-            isolating: false,
-        },
+        NodeKind::BulletList { .. } | NodeKind::OrderedList { .. } | NodeKind::Checklist { .. } => {
+            NodeSpec {
+                editing_role: EditingRole::TextFlow,
+                capabilities: PresentationCapabilities {
+                    contextual_controls: false,
+                    source_editor: false,
+                    resizable: false,
+                    move_unit: MoveUnit::Subtree,
+                    repositionable: true,
+                    collapsible: false,
+                },
+                allows_inline_marks: false,
+                isolating: false,
+            }
+        }
         NodeKind::Blockquote { .. } | NodeKind::Callout { .. } => NodeSpec {
             editing_role: EditingRole::EditableContainer,
             capabilities: PresentationCapabilities {
@@ -175,22 +175,24 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
             allows_inline_marks: false,
             isolating: true,
         },
-        NodeKind::Audio { .. } | NodeKind::File { .. } | NodeKind::Bookmark { .. }
-        | NodeKind::EntityEmbed { .. } | NodeKind::Drawing { .. } | NodeKind::Custom { .. } => {
-            NodeSpec {
-                editing_role: EditingRole::InteractiveObject,
-                capabilities: PresentationCapabilities {
-                    contextual_controls: true,
-                    source_editor: false,
-                    resizable: false,
-                    move_unit: MoveUnit::Node,
-                    repositionable: true,
-                    collapsible: false,
-                },
-                allows_inline_marks: false,
-                isolating: true,
-            }
-        }
+        NodeKind::Audio { .. }
+        | NodeKind::File { .. }
+        | NodeKind::Bookmark { .. }
+        | NodeKind::EntityEmbed { .. }
+        | NodeKind::Drawing { .. }
+        | NodeKind::Custom { .. } => NodeSpec {
+            editing_role: EditingRole::InteractiveObject,
+            capabilities: PresentationCapabilities {
+                contextual_controls: true,
+                source_editor: false,
+                resizable: false,
+                move_unit: MoveUnit::Node,
+                repositionable: true,
+                collapsible: false,
+            },
+            allows_inline_marks: false,
+            isolating: true,
+        },
         NodeKind::Equation { .. } => NodeSpec {
             editing_role: EditingRole::AtomicObject,
             capabilities: PresentationCapabilities {
@@ -253,6 +255,8 @@ pub fn utf16_boundaries(text: &str) -> Vec<bool> {
 
 pub fn validate_text_content(content: &TextContent) -> Result<()> {
     let bounds = utf16_boundaries(&content.text);
+    let mut object_positions = HashSet::new();
+    let mut units = None;
     for mark in &content.marks {
         let end = mark
             .start
@@ -260,6 +264,24 @@ pub fn validate_text_content(content: &TextContent) -> Result<()> {
             .ok_or("InlineMark range overflow")?;
         if mark.length == 0 || end >= bounds.len() || !bounds[mark.start] || !bounds[end] {
             return Err("Invalid inline mark UTF-16 boundary".into());
+        }
+        match &mark.kind {
+            MarkKind::Object { id, object } => {
+                let text =
+                    units.get_or_insert_with(|| content.text.encode_utf16().collect::<Vec<_>>());
+                if id.is_empty()
+                    || mark.length != 1
+                    || text[mark.start] != 0xfffc
+                    || !object_positions.insert(mark.start)
+                    || matches!(object, InlineObject::Media { attachment } if attachment.is_empty())
+                {
+                    return Err("Invalid inline object position or attachment".into());
+                }
+            }
+            MarkKind::Native { name, .. } if !crate::rich::KINDS.contains(&name.as_str()) => {
+                return Err("Unsupported native mark".into())
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -276,7 +298,7 @@ pub fn validate(doc: &DocumentV3) -> Result<()> {
     }
     let mut ids = HashSet::new();
     for node in &doc.nodes {
-        validate_node(node, ParentContext::Document, &mut ids)?;
+        validate_node(node, ParentContext::Document, &mut ids, 0)?;
     }
     Ok(())
 }
@@ -289,7 +311,46 @@ enum ParentContext {
     Container,
 }
 
-fn validate_node(node: &Node, parent: ParentContext, ids: &mut HashSet<NodeId>) -> Result<()> {
+fn validate_node(
+    node: &Node,
+    parent: ParentContext,
+    ids: &mut HashSet<NodeId>,
+    depth: usize,
+) -> Result<()> {
+    if depth >= 64 {
+        return Err("Excessive editor document nesting".into());
+    }
+    if let Some(content) = node.text_content() {
+        for mark in &content.marks {
+            if let MarkKind::Object { id, .. } = &mark.kind {
+                if !ids.insert(NodeId::new(id)) {
+                    return Err("Duplicate inline object id".into());
+                }
+            }
+        }
+    }
+    if let Some(native) = &node.native {
+        if native.lines.is_empty() {
+            return Err("Empty native layout".into());
+        }
+        for line in &native.lines {
+            if line.id.is_empty()
+                || (line.id != node.id.0 && !ids.insert(NodeId::new(&line.id)))
+                || line.prefix.contains('\n')
+                || line
+                    .terminator
+                    .iter()
+                    .any(|r| r.start != 0 || r.length != 1)
+                || line
+                    .marks
+                    .iter()
+                    .chain(&line.terminator)
+                    .any(|r| !crate::rich::KINDS.contains(&r.kind.as_str()))
+            {
+                return Err("Invalid native line metadata".into());
+            }
+        }
+    }
     if node.id.is_empty() || !ids.insert(node.id.clone()) {
         return Err("Duplicate or empty NodeId".into());
     }
@@ -302,7 +363,7 @@ fn validate_node(node: &Node, parent: ParentContext, ids: &mut HashSet<NodeId>) 
                 return Err("ListItem must contain at least one child node".into());
             }
             for child in children {
-                validate_node(child, ParentContext::ListItem, ids)?;
+                validate_node(child, ParentContext::ListItem, ids, depth + 1)?;
             }
         }
         NodeKind::BulletList { items }
@@ -318,7 +379,12 @@ fn validate_node(node: &Node, parent: ParentContext, ids: &mut HashSet<NodeId>) 
                 if !matches!(item.kind, NodeKind::ListItem { .. }) {
                     return Err("List container children must be ListItem nodes".into());
                 }
-                validate_node(item, ParentContext::List, ids)?;
+                if let NodeKind::ListItem { checked, .. } = &item.kind {
+                    if checked.is_some() != matches!(node.kind, NodeKind::Checklist { .. }) {
+                        return Err("Only checklist items must carry checked state".into());
+                    }
+                }
+                validate_node(item, ParentContext::List, ids, depth + 1)?;
             }
         }
         NodeKind::Paragraph { content } => {
@@ -344,7 +410,7 @@ fn validate_node(node: &Node, parent: ParentContext, ids: &mut HashSet<NodeId>) 
                 return Err("Container must contain at least one child node".into());
             }
             for child in children {
-                validate_node(child, ParentContext::Container, ids)?;
+                validate_node(child, ParentContext::Container, ids, depth + 1)?;
             }
         }
         NodeKind::Table {
@@ -382,6 +448,14 @@ fn validate_node(node: &Node, parent: ParentContext, ids: &mut HashSet<NodeId>) 
                     validate_text_content(&cell.content)?;
                 }
             }
+        }
+        NodeKind::File { attachment, .. }
+        | NodeKind::Video { attachment, .. }
+        | NodeKind::Audio { attachment, .. }
+        | NodeKind::Drawing { attachment }
+            if attachment.is_empty() =>
+        {
+            return Err("Missing attachment identity".into())
         }
         NodeKind::CodeBlock { .. }
         | NodeKind::Divider
@@ -437,10 +511,8 @@ fn normalize_list(nodes: &mut Vec<Node>) {
                     if let NodeKind::ListItem { children, .. } = &mut item.kind {
                         normalize_list(children);
                         if children.is_empty() {
-                            children.push(Node::paragraph(
-                                format!("{}:empty", item.id.as_str()),
-                                "",
-                            ));
+                            children
+                                .push(Node::paragraph(format!("{}:empty", item.id.as_str()), ""));
                         }
                     }
                 }
@@ -500,13 +572,16 @@ fn normalize_text_content(content: &mut TextContent) {
     let bounds = utf16_boundaries(&content.text);
     content.marks.retain(|m| {
         m.length > 0
-            && m.start.checked_add(m.length).is_some_and(|end| {
-                end < bounds.len() && bounds[m.start] && bounds[end]
-            })
+            && m.start
+                .checked_add(m.length)
+                .is_some_and(|end| end < bounds.len() && bounds[m.start] && bounds[end])
     });
-    content
-        .marks
-        .sort_by(|a, b| a.kind.cmp(&b.kind).then(a.start.cmp(&b.start)).then(a.length.cmp(&b.length)));
+    content.marks.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then(a.start.cmp(&b.start))
+            .then(a.length.cmp(&b.length))
+    });
     // Coalesce adjacent or overlapping identical marks.
     let mut merged: Vec<InlineMark> = Vec::with_capacity(content.marks.len());
     for mark in content.marks.drain(..) {

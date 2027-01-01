@@ -131,7 +131,8 @@ pub fn validate(project: &Value) -> Result<()> {
             let cat = field(s, "category")?;
             let key = field(s, "id")?;
             if key.is_empty()
-                || (matches!(key, "backlog" | "ready" | "started" | "done" | "canceled") && key != cat)
+                || (matches!(key, "backlog" | "ready" | "started" | "done" | "canceled")
+                    && key != cat)
             {
                 return Err("Invalid workflow stage".into());
             }
@@ -627,7 +628,10 @@ pub fn cascade(
             let Some(cid) = row["collectionID"].as_str() else {
                 continue;
             };
-            let Some(p) = all.iter().find(|p| p["id"] == cid && p["kind"] == "project") else {
+            let Some(p) = all
+                .iter()
+                .find(|p| p["id"] == cid && p["kind"] == "project")
+            else {
                 continue;
             };
             let rules_p =
@@ -749,14 +753,14 @@ pub fn restructure(
                 ] {
                     copy[key] = Value::Null;
                 }
-                copy["body"] = json!(crate::recurrence::reset(field(item, "body")?));
+                crate::recurrence::reset_document(&mut copy)?;
                 rows.push(copy);
             }
         }
         "checklist" => {
             let mut parent = root.clone();
             let mut body = String::new();
-            let rich = (root["richVersion"] == 2)
+            let rich = (matches!(root["richVersion"].as_u64(), Some(2 | 3)))
                 .then(|| crate::rich::Fragment::from_row(root))
                 .transpose()?;
             let mut remaining = crate::rich::Fragment::default();
@@ -800,7 +804,7 @@ pub fn restructure(
                 return Err("No unchecked checklist items found.".into());
             }
             if rich.is_some() {
-                remaining.write(&mut parent);
+                remaining.write_document(&mut parent)?;
             } else {
                 parent["body"] = json!(body);
             }
@@ -828,7 +832,9 @@ pub fn restructure(
                 return Err(crate::Error::Conflict("Original changed. Choose it again."));
             }
             let mut original = target.clone();
-            if target["richVersion"] == 2 || root["richVersion"] == 2 {
+            if matches!(target["richVersion"].as_u64(), Some(2 | 3))
+                || matches!(root["richVersion"].as_u64(), Some(2 | 3))
+            {
                 let mut combined = crate::rich::Fragment::from_row(target)?;
                 combined.push("\n\n", None);
                 combined.push(field(root, "title")?, Some(("heading", "3")));
@@ -843,7 +849,7 @@ pub fn restructure(
                     }
                 }
                 combined.append(&source);
-                combined.write(&mut original);
+                combined.write_document(&mut original)?;
             } else {
                 original["body"] = json!(format!(
                     "{}\n\n### {}\n{}",
@@ -1139,7 +1145,10 @@ mod tests {
         assert!(effective_stages(&all, Some("group:plain")).is_none());
         assert!(effective_stages(&all, Some("group:disabled")).is_none());
         assert_eq!(effective_stages(&all, Some("group:dev")).unwrap().len(), 5);
-        assert_eq!(effective_stages(&all, Some("group:tasks")).unwrap().len(), 5);
+        assert_eq!(
+            effective_stages(&all, Some("group:tasks")).unwrap().len(),
+            5
+        );
 
         let dev_stages = effective_stages(&all, Some("group:dev")).unwrap();
 

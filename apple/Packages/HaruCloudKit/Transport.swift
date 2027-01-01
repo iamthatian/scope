@@ -3,6 +3,14 @@ import Foundation
 
 /// CloudKit only sees an opaque, content-addressed Rust payload.
 struct DomainTransport: Sendable {
+  struct ImportResult: Sendable {
+    let changed: Bool
+    let quarantineReason: String?
+  }
+  struct BindResult: Sendable {
+    let state: Data?
+    let quarantineReason: String?
+  }
   let domain: Kind
   let account: String
   #if HARU_LIVE_TEST
@@ -21,14 +29,22 @@ struct DomainTransport: Sendable {
   private func send(_ operation: HaruOperation) throws -> Storage.Reply<String> {
     try Storage.perform(Storage.Request(domain, operation), as: String.self)
   }
-  func bind() throws -> Data? { try send(.syncBind(account: account)).state }
+  func bind() throws -> BindResult {
+    let reply = try send(.syncBind(account: account))
+    return BindResult(
+      state: reply.state,
+      quarantineReason: reply.quarantined == true ? reply.reason : nil)
+  }
   func persist(_ state: Data) throws {
     _ = try send(.syncState(account: account, state: state.base64EncodedString()))
   }
   func pending() throws -> [Storage.Packet] { try send(.syncPending(account: account)).records ?? [] }
   func acknowledge(_ names: [String]) throws { _ = try send(.syncAck(account: account, names: names)) }
-  func receive(_ packet: Storage.Packet) throws -> Bool {
-    try send(.syncImport(account: account, name: packet.name, payload: packet.payload.base64EncodedString())).changed == true
+  func receive(_ packet: Storage.Packet) throws -> ImportResult {
+    let reply = try send(.syncImport(account: account, name: packet.name, payload: packet.payload.base64EncodedString()))
+    return ImportResult(
+      changed: reply.changed == true,
+      quarantineReason: reply.quarantined == true ? reply.reason : nil)
   }
   static func id(_ name: String) -> CKRecord.ID { .init(recordName: name, zoneID: zone) }
   func record(_ packet: Storage.Packet) throws -> CKRecord {

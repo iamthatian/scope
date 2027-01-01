@@ -4,7 +4,7 @@ import Foundation
 /// introduced by later clients. Preserve those attributes when round-tripping.
 struct SemanticDocumentV3: Codable, Equatable, Sendable {
   enum Value: Codable, Equatable, Sendable {
-    case null, bool(Bool), integer(Int64), number(Double), string(String)
+    case null, bool(Bool), integer(Int64), unsigned(UInt64), number(Double), string(String)
     case array([Value]), object([String: Value])
 
     init(from decoder: Decoder) throws {
@@ -12,6 +12,7 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
       if c.decodeNil() { self = .null }
       else if let b = try? c.decode(Bool.self) { self = .bool(b) }
       else if let n = try? c.decode(Int64.self) { self = .integer(n) }
+      else if let n = try? c.decode(UInt64.self) { self = .unsigned(n) }
       else if let n = try? c.decode(Double.self) { self = .number(n) }
       else if let s = try? c.decode(String.self) { self = .string(s) }
       else if let a = try? c.decode([Value].self) { self = .array(a) }
@@ -24,6 +25,7 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
       case .null: try c.encodeNil()
       case .bool(let b): try c.encode(b)
       case .integer(let n): try c.encode(n)
+      case .unsigned(let n): try c.encode(n)
       case .number(let n): try c.encode(n)
       case .string(let s): try c.encode(s)
       case .array(let a): try c.encode(a)
@@ -33,7 +35,7 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
   }
 
   let version: Int
-  let nodes: [[String: Value]]
+  private(set) var nodes: [[String: Value]]
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -43,6 +45,157 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
       guard case .string(let id) = $0["id"], case .string(let kind) = $0["kind"] else { return false }
       return !id.isEmpty && !kind.isEmpty
     }) else { throw CocoaError(.coderReadCorrupt) }
+  }
+
+  private struct NativeInput: Encodable {
+    let action = "editorV3"
+    let op = "migrateV2"
+    let blocks: [SemanticBlocks.Block]
+  }
+
+  private struct NativeResult: Decodable {
+    let doc: SemanticDocumentV3?
+    let error: String?
+  }
+
+  // Independent text leaves preserve the grouping of their neighbours.
+  // Grouped nodes and objects are converted as bounded native block slices.
+  static func converting(_ projection: SemanticBlocks, previous: SemanticBlocks? = nil,
+    document: Self? = nil, onConvertedBlockCount: ((Int) -> Void)? = nil) throws -> Self {
+    if let previous, let document {
+      let old = previous.blocks, new = projection.blocks
+      func same(_ a: SemanticBlocks.Block, _ b: SemanticBlocks.Block) -> Bool {
+        a == b && a.text.utf8.elementsEqual(b.text.utf8)
+      }
+      var start = 0, oldEnd = old.count, newEnd = new.count
+      while start < min(oldEnd, newEnd), same(old[start], new[start]) { start += 1 }
+      if start == oldEnd && start == newEnd { return document }
+      while start < min(oldEnd, newEnd), same(old[oldEnd - 1], new[newEnd - 1]) {
+        oldEnd -= 1
+        newEnd -= 1
+      }
+      // Include one surviving anchor on pure insertion/deletion. This also
+      // covers Return at the end of a paragraph, where only a blank line is new.
+      if oldEnd == start || newEnd == start {
+        if start > 0 { start -= 1 }
+        else if oldEnd < old.count && newEnd < new.count { oldEnd += 1; newEnd += 1 }
+      }
+      // Rust normalizes contiguous list, quote and code blocks into semantic
+      // containers. Expand both old and new deltas to whole normalization runs
+      // so the bounded conversion cannot join a changed fragment to a sibling
+      // outside the replacement range.
+      repeat {
+        let prior = (start, oldEnd, newEnd)
+        let oldBounds = groupedBounds(old, start..<oldEnd)
+        let newBounds = groupedBounds(new, start..<newEnd)
+        start = min(oldBounds.lowerBound, newBounds.lowerBound)
+        let delta = new.count - old.count
+        oldEnd = min(old.count, max(oldEnd, max(oldBounds.upperBound, newBounds.upperBound - delta)))
+        newEnd = min(new.count, max(newEnd, max(newBounds.upperBound, oldBounds.upperBound + delta)))
+        if prior == (start, oldEnd, newEnd) { break }
+      } while true
+      let before = old[start..<oldEnd], after = new[start..<newEnd]
+      if !before.isEmpty, !after.isEmpty,
+        let nodeRange = topLevelNodeRange(for: before, in: document),
+        !overlapsUnaffectedBlocks(nodeRange, old: old, changed: start..<oldEnd, document: document) {
+        let delta = try convertBlocks(Array(after), onConvertedBlockCount: onConvertedBlockCount)
+        if coversAllSourceBlocks(after, in: delta) {
+          var updated = document
+          updated.nodes.replaceSubrange(nodeRange, with: delta.nodes)
+          return updated
+        }
+      }
+    }
+    return try convertBlocks(projection.blocks, onConvertedBlockCount: onConvertedBlockCount)
+  }
+
+  private static let groupedKinds: Set<SemanticBlocks.Kind> = [.list, .quote, .code]
+
+  private static func groupedBounds(_ blocks: [SemanticBlocks.Block], _ range: Range<Int>) -> Range<Int> {
+    var lower = range.lowerBound, upper = range.upperBound
+    guard lower < upper else { return range }
+    var index = 0
+    while index < blocks.count {
+      let kind = blocks[index].kind
+      guard groupedKinds.contains(kind) else { index += 1; continue }
+      let runStart = index
+      repeat { index += 1 } while index < blocks.count && blocks[index].kind == kind
+      if runStart < upper && index > lower {
+        lower = min(lower, runStart)
+        upper = max(upper, index)
+      }
+    }
+    return lower..<upper
+  }
+
+  private static func sourceIDs(in value: Value, into result: inout Set<String>) {
+    switch value {
+    case .array(let values):
+      for value in values { sourceIDs(in: value, into: &result) }
+    case .object(let object):
+      if case .string(let id) = object["id"] { result.insert(id) }
+      for value in object.values { sourceIDs(in: value, into: &result) }
+    default:
+      break
+    }
+  }
+
+  private static func sourceIDs(for block: SemanticBlocks.Block) -> Set<String> {
+    Set([block.id] + block.objects.map(\.id))
+  }
+
+  private static func rootSourceIDs(in document: Self) -> [Set<String>] {
+    document.nodes.map { node in
+      var ids = Set<String>()
+      sourceIDs(in: .object(node), into: &ids)
+      return ids
+    }
+  }
+
+  private static func topLevelNodeRange(for blocks: ArraySlice<SemanticBlocks.Block>, in document: Self) -> Range<Int>? {
+    guard !blocks.isEmpty else { return nil }
+    let roots = rootSourceIDs(in: document)
+    var affected = Set<Int>()
+    for block in blocks {
+      let ids = sourceIDs(for: block)
+      let matches = roots.indices.filter { !roots[$0].isDisjoint(with: ids) }
+      guard !matches.isEmpty else { return nil }
+      affected.formUnion(matches)
+    }
+    guard let lower = affected.min(), let last = affected.max(),
+      affected.count == last - lower + 1 else { return nil }
+    return lower..<(last + 1)
+  }
+
+  private static func overlapsUnaffectedBlocks(_ nodeRange: Range<Int>, old: [SemanticBlocks.Block],
+    changed: Range<Int>, document: Self) -> Bool {
+    let roots = rootSourceIDs(in: document)
+    for index in old.indices where !changed.contains(index) {
+      let ids = sourceIDs(for: old[index])
+      if nodeRange.contains(where: { !roots[$0].isDisjoint(with: ids) }) { return true }
+    }
+    return false
+  }
+
+  private static func coversAllSourceBlocks(_ blocks: ArraySlice<SemanticBlocks.Block>, in document: Self) -> Bool {
+    let roots = rootSourceIDs(in: document)
+    return blocks.allSatisfy { block in
+      let ids = sourceIDs(for: block)
+      return roots.contains { !$0.isDisjoint(with: ids) }
+    }
+  }
+
+  private static func convertBlocks(_ blocks: [SemanticBlocks.Block],
+    onConvertedBlockCount: ((Int) -> Void)? = nil) throws -> Self {
+    onConvertedBlockCount?(blocks.count)
+    let data = try JSONEncoder().encode(NativeInput(blocks: blocks))
+    let response = haruCommand(input: String(decoding: data, as: UTF8.self))
+    let result = try JSONDecoder().decode(NativeResult.self, from: Data(response.utf8))
+    guard let doc = result.doc else {
+      throw NSError(domain: "HaruDocument.EditorSession", code: 3,
+        userInfo: [NSLocalizedDescriptionKey: result.error ?? "Invalid native document"])
+    }
+    return doc
   }
 
   init(validating document: [String: Any]) throws {

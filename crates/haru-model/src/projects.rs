@@ -11,7 +11,9 @@ pub fn template(
 ) -> Result<Vec<Value>> {
     let now = v["now"].as_f64().ok_or("Missing time")?;
     if source["revision"] != v["revision"] {
-        return Err(crate::Error::Conflict("Source changed. Reopen and try again."));
+        return Err(crate::Error::Conflict(
+            "Source changed. Reopen and try again.",
+        ));
     }
     let saving = v["command"] == "saveTemplate";
     let (root, items) = if saving {
@@ -104,7 +106,12 @@ pub fn operation(mut group: Value, items: Vec<Value>, v: &Value) -> Result<Vec<V
             if name.is_empty() {
                 return Err("Name the new project".into());
             }
-            for key in ["identifierPrefixes", "identifiersDisabled", "showIdentifiers", "retiredTaskNumbers"] {
+            for key in [
+                "identifierPrefixes",
+                "identifiersDisabled",
+                "showIdentifiers",
+                "retiredTaskNumbers",
+            ] {
                 group.as_object_mut().unwrap().remove(key);
             }
             group["id"] = json!(field(v, "destination")?);
@@ -173,13 +180,15 @@ pub fn operation(mut group: Value, items: Vec<Value>, v: &Value) -> Result<Vec<V
                         }
                     });
                 }
-                copy["body"] = json!(crate::recurrence::reset(field(&task, "body")?));
+                crate::recurrence::reset_document(&mut copy)?;
                 for key in [
                     "taskDate",
                     "planned",
                     "date",
                     "start",
-                    "reminder", "alertMinutes", "snoozedUntil",
+                    "reminder",
+                    "alertMinutes",
+                    "snoozedUntil",
                     "recurrence",
                     "status",
                 ] {

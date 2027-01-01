@@ -55,7 +55,10 @@ pub fn edit_board(
     }
     if !edit.remove.is_empty() {
         for (key, card) in board.iter_mut() {
-            if card["target"].as_str().is_some_and(|id| edit.remove.contains(id)) {
+            if card["target"]
+                .as_str()
+                .is_some_and(|id| edit.remove.contains(id))
+            {
                 prior.entry(key.clone()).or_insert_with(|| card.clone());
                 card.as_object_mut().ok_or("Invalid card")?.remove("target");
             }
@@ -128,12 +131,16 @@ pub fn validate(row: &Value) -> Result<()> {
                     return Err("Invalid whiteboard stroke".into());
                 }
             }
-            if (!card["scale"].is_null() || !card["rotation"].is_null() || !card["groupID"].is_null())
+            if (!card["scale"].is_null()
+                || !card["rotation"].is_null()
+                || !card["groupID"].is_null())
                 && ((!card["groupID"].is_null() && !card["groupID"].is_string())
                     || (!card["scale"].is_null() && !card["scale"].is_number())
                     || (!card["rotation"].is_null() && !card["rotation"].is_number())
                     || !crate::canvas::valid_placement(
-                        card["groupID"].as_str(), card["scale"].as_f64(), card["rotation"].as_f64(),
+                        card["groupID"].as_str(),
+                        card["scale"].as_f64(),
+                        card["rotation"].as_f64(),
                     ))
             {
                 return Err("Invalid board transform".into());
@@ -326,7 +333,7 @@ pub fn extract(mut row: Value, v: &Value) -> Result<[Value; 2]> {
         note["tagIDs"] = row["tagIDs"].clone();
     }
     let label = title.replace(['[', ']'], " ");
-    if row["richVersion"] == 2 {
+    if matches!(row["richVersion"].as_u64(), Some(2 | 3)) {
         use crate::rich::Fragment;
         let doc = Fragment::from_row(&row)?;
         let mut selected = Fragment::default();
@@ -336,12 +343,12 @@ pub fn extract(mut row: Value, v: &Value) -> Result<[Value; 2]> {
                 note["attachments"][id] = file.clone();
             }
         }
-        selected.write(&mut note);
+        selected.write_document(&mut note)?;
         let mut rest = Fragment::default();
         rest.extend(&doc, 0, start, &body[..a]);
         rest.push(&label, Some(("url", &crate::Domain::Notes.link(dest))));
         rest.extend(&doc, end, usize::MAX, &body[b..]);
-        rest.write(&mut row);
+        rest.write_document(&mut row)?;
     } else {
         row["body"] = json!(format!(
             "{}[{label}]({}){}",

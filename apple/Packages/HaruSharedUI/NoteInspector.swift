@@ -40,7 +40,6 @@
     let row: Note
     var onClose: (() -> Void)? = nil
     var onJumpToOffset: ((Int) -> Void)? = nil
-    var onApplyBody: ((String) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @GraphState private var graph = false
     @GraphState private var editingAliases = false
@@ -50,14 +49,12 @@
       w: Notebook,
       row: Note,
       onClose: (() -> Void)? = nil,
-      onJumpToOffset: ((Int) -> Void)? = nil,
-      onApplyBody: ((String) -> Void)? = nil
+      onJumpToOffset: ((Int) -> Void)? = nil
     ) {
       self.w = w
       self.row = row
       self.onClose = onClose
       self.onJumpToOffset = onJumpToOffset
-      self.onApplyBody = onApplyBody
       _draft = StateObject(wrappedValue: MetadataDraft(row))
     }
 
@@ -300,8 +297,7 @@
 
     @ViewBuilder
     private var outlineTab: some View {
-      if HaruEditorV3Flags.outlineV3Enabled {
-        OutlineNavigatorView(
+      OutlineNavigatorView(
           noteID: row.id.uuidString,
           revision: Int64(row.revision),
           bodyText: row.body,
@@ -320,59 +316,25 @@
             }
           },
           onApplyBody: { updatedBody, blocks, payload in
-            if let onApplyBody {
-              onApplyBody(updatedBody)
-            } else {
-              var copy = row
-              copy.body = updatedBody
-              if let blocks {
-                var start = 0
-                copy.embeds = blocks.blocks.flatMap { block -> [DocumentEmbed] in
-                  defer { start += block.text.utf16.count }
-                  return block.objects.compactMap { object in
-                    object.attachment.map { DocumentEmbed(offset: start + object.offset, id: $0) }
-                  }
-                }
-                copy.richBlocks = blocks
-                if let payload, row.richVersion == .v3 || HaruEditorV3Flags.storageV3Enabled {
-                  copy.richVersion = .v3
-                  copy.richDocumentV3 = payload
-                } else {
-                  copy.setSemanticRuns(blocks.runs)
-                }
-              }
-              w.save(copy)
+            guard let payload, let blocks else {
+              w.error = "The outline edit could not be converted to a V3 document."
+              return
             }
+            var copy = row
+            copy.body = updatedBody
+            var start = 0
+            copy.embeds = blocks.blocks.flatMap { block -> [DocumentEmbed] in
+              defer { start += block.text.utf16.count }
+              return block.objects.compactMap { object in
+                object.attachment.map { DocumentEmbed(offset: start + object.offset, id: $0) }
+              }
+            }
+            copy.richBlocks = blocks
+            copy.richVersion = .v3
+            copy.richDocumentV3 = payload
+            w.save(copy)
           }
         )
-      } else {
-        VStack(alignment: .leading, spacing: 6) {
-          if headings.isEmpty {
-            Text("Add Markdown headings (#, ##, ###) to build a document outline.")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-              .padding(.vertical, 8)
-          } else {
-            ForEach(headings) { item in
-              HStack(spacing: 6) {
-                Text(item.title)
-                  .font(
-                    item.level == 1
-                      ? .callout.weight(.semibold)
-                      : item.level == 2 ? .callout : .caption
-                  )
-                  .foregroundStyle(item.level <= 2 ? .primary : .secondary)
-                  .lineLimit(2)
-                Spacer()
-              }
-              .padding(.leading, CGFloat(max(0, item.level - 1)) * 12)
-              .padding(.vertical, 4)
-              .padding(.horizontal, 8)
-              .background(HaruColors.primaryTone(opacity: 0.03), in: .rect(cornerRadius: 6))
-            }
-          }
-        }
-      }
     }
 
     private var graphTab: some View {

@@ -885,8 +885,8 @@
         }
         // File insertions append to the draft. Build the block index after all
         // placements are final, keeping the draft's existing mark offsets.
-        if let runs = draft.media?.runs { task.richRuns = runs }
-        else { task.initializeRichBody() }
+        if let runs = draft.media?.runs { try task.setSemanticRuns(runs) }
+        else { try task.initializeRichBody() }
         rowsToCreate[0] = task
         let token = try TaskAccess.create(rowsToCreate, requestID: draft.operationID.uuidString, media: media)
         w.remember(token, action: "capture")

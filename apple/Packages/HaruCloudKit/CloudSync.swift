@@ -15,6 +15,7 @@ actor CloudSync: CKSyncEngineDelegate {
   private static let cursorPrefix = Data("HARU-CURSOR-3".utf8)
   private var keyRetry: Task<Void, Never>?
   private var keyAttempts = 0
+  private var quarantineProblem: String?
   var waitingForKey: Bool { keyAttempts > 0 && !stopped }
   private var starting = false
   private var stopped = false
@@ -25,6 +26,7 @@ actor CloudSync: CKSyncEngineDelegate {
   }
 
   var isBound: Bool { engine != nil && !stopped }
+  var hasQuarantine: Bool { quarantineProblem != nil }
 
   func start() async {
     guard !starting, !stopped, engine == nil else { return }
@@ -37,7 +39,11 @@ actor CloudSync: CKSyncEngineDelegate {
       guard try await cloud.accountStatus() == .available else { throw CKError(.notAuthenticated) }
       let owner = try await cloud.userRecordID().recordName
       let bridge = DomainTransport(domain: domain, account: owner)
-      var encoded = try bridge.bind()
+      var binding = try bridge.bind()
+      quarantineProblem = binding.quarantineReason.map {
+        "An incoming change was kept for recovery. " + $0
+      }
+      var encoded = binding.state
       guard let key = try LibraryProtection.current(domain) else {
         throw CocoaError(.fileReadNoPermission)
       }
@@ -45,8 +51,13 @@ actor CloudSync: CKSyncEngineDelegate {
       let first = try await zone.load(create: true, write: false)
       if DomainTransport.secure && first.session.manifest.policy.phase == 0
         && first.session.manifest.policy.epoch == 1 && first.session.manifest.policy.writer == 3
+        && (first.session.canManage || first.session.manifest.policy.format == SecurityManifest.FormatPolicy())
       {
         try await zone.importLegacy()
+        binding = try bridge.bind()
+        if let reason = binding.quarantineReason {
+          quarantineProblem = "An incoming change was kept for recovery. " + reason
+        }
       }
       secure = zone
       encoded = encoded.flatMap {
@@ -71,7 +82,7 @@ actor CloudSync: CKSyncEngineDelegate {
       let active = CKSyncEngine(configuration)
       engine = active
       try await flush()
-      if !waitingForKey { await presentation.report(nil) }
+      if !waitingForKey { await presentation.report(quarantineProblem) }
     } catch {
       if let pending = error as? LibraryProtection.PendingSyncKey {
         await pauseForKey(pending)
@@ -122,7 +133,7 @@ actor CloudSync: CKSyncEngineDelegate {
       guard self.engine === engine else { return false }
       try await engine.fetchChanges(.init(scope: .zoneIDs([DomainTransport.zone])))
       guard self.engine === engine else { return false }
-      await presentation.report(nil)
+      await presentation.report(quarantineProblem)
       return true
     } catch {
       guard self.engine === engine else { return false }
@@ -216,20 +227,27 @@ actor CloudSync: CKSyncEngineDelegate {
         let snapshot = try await secure.load(write: false)
         guard !stopped, engine === syncEngine else { return }
         var changed = false
+        var quarantined = false
         for modification in changes.modifications
         where modification.record.recordID.zoneID == DomainTransport.zone {
           if modification.record.recordID == secure.controlID { continue }
           let packet = try secure.packet(modification.record, session: snapshot.session)
-          if try transport.receive(packet) { changed = true }
+          let result = try transport.receive(packet)
+          changed = changed || result.changed
+          if let reason = result.quarantineReason {
+            quarantined = true
+            if quarantineProblem == nil {
+              quarantineProblem = "An incoming change was kept for recovery. " + reason
+            }
+          }
         }
         if changed { await presentation.changed() }
+        if quarantined { await presentation.report(quarantineProblem) }
       case .didFetchChanges:
         if waitingForKey {
           keyAttempts = 0
-          await presentation.report(nil)
-        } else {
-          await presentation.finishFetch()
         }
+        await presentation.report(quarantineProblem)
       case .fetchedDatabaseChanges(let changes):
         if changes.deletions.contains(where: { $0.zoneID == DomainTransport.zone }) {
           await halt("The iCloud zone was removed. Local data is intact. Sync paused.")

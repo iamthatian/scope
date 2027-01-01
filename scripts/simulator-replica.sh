@@ -30,11 +30,12 @@ print(max(items,key=lambda r:tuple(map(int,r["version"].split("."))))["identifie
   xcrun simctl bootstatus "$device" -b
 fi
 PLATFORM_NAME=iphonesimulator ./scripts/ios-rust.sh
-common=(-D HARU_CIPHER_TEST -whole-module-optimization -num-threads 4 -module-cache-path build/modules
+common=(-D HARU_CIPHER_TEST -D TASKS -whole-module-optimization -num-threads 4 -module-cache-path build/modules
   -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings
   -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift
-  apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit}/*.swift tests/replication/Devices.swift)
-swiftc "${common[@]}" -sdk "$(xcrun --sdk macosx --show-sdk-path)" target/release/libharu_ffi.a -lsqlite3 -o "$root/mac"
+  apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit,HaruDocument,HaruSharedUI}/*.swift
+  apple/Apps/Tasks/Model.swift tests/replication/Devices.swift)
+swiftc "${common[@]}" apple/Packages/HaruEditor/*.swift -sdk "$(xcrun --sdk macosx --show-sdk-path)" target/release/libharu_ffi.a -lsqlite3 -o "$root/mac"
 swiftc "${common[@]}" -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target arm64-apple-ios17.0-simulator target/aarch64-apple-ios-sim/release/libharu_ffi.a -lsqlite3 -o "$root/phone"
 echo "PASS Mac and iOS replica harness linked"
 [[ "${1:-}" != --build-only ]] || exit 0

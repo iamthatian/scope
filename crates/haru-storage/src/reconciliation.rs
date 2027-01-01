@@ -72,13 +72,9 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::migrations::migrate_v1_rows(&tx, self.domain, self.table)?;
-        let count = rebuild(&tx, self.domain, self.table, self.editor_v3_enabled)?;
-        crate::migrations::reprocess_quarantined_packets(
-            &tx,
-            self.domain,
-            self.table,
-            self.editor_v3_enabled,
-        )?;
+        crate::migrations::migrate_v2_rows(&tx, self.domain, self.table, self.peer)?;
+        let count = rebuild(&tx, self.domain, self.table, self.peer)?;
+        crate::migrations::reprocess_quarantined_packets(&tx, self.domain, self.table, self.peer)?;
         tx.commit()?;
         self.ranked.get_mut().take();
         Ok(count)
@@ -173,19 +169,12 @@ fn project(
     id: &str,
     rev: i64,
     snapshot: Option<&[u8]>,
-    allow_v3: bool,
 ) -> std::result::Result<Value, (RecoveryReason, &'static str)> {
     let bytes = snapshot.ok_or((RecoveryReason::InvalidReplica, "Missing history"))?;
     let doc = Document::restore(Some(bytes))
         .map_err(|_| (RecoveryReason::InvalidReplica, "Unreadable history"))?;
-    if doc.rich_version().is_some_and(|v| v > 2) && !allow_v3 {
-        return Err((
-            RecoveryReason::RequiresNewerClient,
-            "Requires newer version of Haru",
-        ));
-    }
     let head = doc
-        .project_with_v3(domain, id, rev, allow_v3)
+        .project(domain, id, rev)
         .map_err(|_| (RecoveryReason::InvalidReplica, "Unreadable document"))?;
     haru_model::validate(domain, &head)
         .map_err(|_| (RecoveryReason::InvalidReplica, "Invalid history projection"))?;
@@ -212,11 +201,12 @@ fn invalidate(tx: &Transaction) -> Result<()> {
 // Re-check isolated snapshots on explicit retry or a subsequent format
 // upgrade. Auto-resolve tickets when the preserved local record (including
 // migrated V1 content) is semantically equivalent to the verified replica head.
-fn retry_isolated(tx: &Transaction, domain: Domain, table: &str, allow_v3: bool) -> Result<bool> {
+fn retry_isolated(tx: &Transaction, domain: Domain, table: &str, peer: u64) -> Result<bool> {
     let mut query = tx.prepare(
         "SELECT r.ticket,r.entity,r.revision,r.pending_revision,r.original,r.readable,d.snapshot
         FROM document_recovery r JOIN documents d ON d.id=r.entity
-        WHERE r.resolved=0 AND r.original IS NOT NULL",
+        WHERE r.resolved=0 AND r.original IS NOT NULL
+          AND COALESCE(r.reason_code,'') <> 'unsupportedLegacyFormat'",
     )?;
     let candidates: Vec<(i64, String, i64, Option<i64>, String, bool, Vec<u8>)> = query
         .query_map([], |r| {
@@ -235,7 +225,7 @@ fn retry_isolated(tx: &Transaction, domain: Domain, table: &str, allow_v3: bool)
 
     let mut changed = false;
     for (ticket, id, rev, pending_rev, original, was_readable, snapshot) in candidates {
-        let Ok(head) = project(domain, &id, rev, Some(&snapshot), allow_v3) else {
+        let Ok(head) = project(domain, &id, rev, Some(&snapshot)) else {
             continue;
         };
         let normalized = normalize_original(domain, &original);
@@ -260,7 +250,7 @@ fn retry_isolated(tx: &Transaction, domain: Domain, table: &str, allow_v3: bool)
                 "UPDATE document_recovery SET readable=1, resolved=1, state=? WHERE ticket=?",
                 params![RecoveryState::Resolved.as_str(), ticket],
             )?;
-            let _ = crate::replication::apply_with_v3(tx, domain, table, &id, allow_v3);
+            let _ = crate::replication::apply_inbound(tx, domain, table, &id, peer);
             changed = true;
         } else if !was_readable {
             tx.execute(
@@ -287,12 +277,7 @@ fn retry_isolated(tx: &Transaction, domain: Domain, table: &str, allow_v3: bool)
     Ok(changed)
 }
 
-pub(super) fn rebuild(
-    tx: &Transaction,
-    domain: Domain,
-    table: &str,
-    allow_v3: bool,
-) -> Result<usize> {
+pub(super) fn rebuild(tx: &Transaction, domain: Domain, table: &str, peer: u64) -> Result<usize> {
     // Enumerate IDs first. Repairing a row while scanning its table can
     // otherwise skip a neighbor or encounter the same row twice.
     let ids = tx
@@ -302,7 +287,7 @@ pub(super) fn rebuild(
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut read = tx.prepare(&format!("SELECT revision,data FROM {table} WHERE id=?"))?;
-    let mut changed = retry_isolated(tx, domain, table, allow_v3)?;
+    let mut changed = retry_isolated(tx, domain, table, peer)?;
     let mut count = 0;
     for id in ids {
         if paused(tx, &id)? {
@@ -320,7 +305,7 @@ pub(super) fn rebuild(
         let row = stored
             .as_ref()
             .and_then(|s| serde_json::from_str::<Value>(&s.1).ok());
-        let head = project(domain, &id, rev, snapshot.as_deref(), allow_v3);
+        let head = project(domain, &id, rev, snapshot.as_deref());
         let (reason_code, state, reason) = match (&row, &head) {
             (_, Err((code, reason))) => (
                 *code,
@@ -375,6 +360,11 @@ pub(super) fn rebuild(
                 {
                     recovered["completed"] = Value::Null;
                     haru_model::workflow::restore_active_status(&mut recovered);
+                }
+            }
+            if recovered.get("kind").is_none() && recovered["richVersion"] != 3 {
+                if haru_model::rich::upgrade_document(&mut recovered).is_ok() {
+                    crate::replication::local(tx, domain, peer, &id, &recovered)?;
                 }
             }
             tx.execute(
@@ -521,6 +511,7 @@ impl Store {
             "body",
             "richVersion",
             "richBlocks",
+            "richDocumentV3",
             "attachments",
             "embeds",
             "board",
@@ -528,6 +519,9 @@ impl Store {
             if let Some(value) = source.get(key) {
                 copy[key] = value.clone();
             }
+        }
+        if copy.get("kind").is_none() && copy["richVersion"] != 3 {
+            haru_model::rich::upgrade_document(&mut copy)?;
         }
         haru_model::validate(self.domain, &copy)?;
         tx.execute(
@@ -565,14 +559,7 @@ impl Store {
             tx.query_row("SELECT snapshot FROM documents WHERE id=?", [&id], |r| {
                 r.get(0)
             })?;
-        let head = project(
-            self.domain,
-            &id,
-            rev,
-            Some(&snapshot),
-            self.editor_v3_enabled,
-        )
-        .map_err(|(_, e)| e)?;
+        let head = project(self.domain, &id, rev, Some(&snapshot)).map_err(|(_, e)| e)?;
         compare(&row, &head)?;
         tx.execute(
             "UPDATE document_recovery SET resolved=1, state=? WHERE ticket=?",
@@ -605,6 +592,9 @@ impl Store {
                     row.as_object_mut().unwrap().remove(key);
                 }
             }
+            if row["richVersion"] != 3 {
+                haru_model::rich::upgrade_document(&mut row)?;
+            }
             let next = rev.checked_add(1).ok_or("Invalid revision")?;
             row["revision"] = json!(next);
             haru_model::validate(self.domain, &row)?;
@@ -619,13 +609,7 @@ impl Store {
             )?;
             search::update(&tx, &row)?;
         }
-        crate::replication::apply_with_v3(
-            &tx,
-            self.domain,
-            self.table,
-            &id,
-            self.editor_v3_enabled,
-        )?;
+        crate::replication::apply_inbound(&tx, self.domain, self.table, &id, self.peer)?;
         invalidate(&tx)?;
         tx.commit()?;
         Ok(())
@@ -644,7 +628,7 @@ mod tests {
             {"id":"rich","title":"Title","body":"**hello** 🌱\n$x$\n"}
         ]).to_string()}))?;
         let mut row = store.get("rich")?;
-        rich::Fragment::from_row(&row)?.write(&mut row);
+        rich::Fragment::from_row(&row)?.write_document(&mut row)?;
         row["revision"] = json!(2);
         row["modified"] = json!(2);
         store.save(&row)?;
@@ -683,22 +667,9 @@ mod tests {
         store.db.execute_batch("UPDATE tasks SET data=json_set(data,'$.completed',null,'$.status','open') WHERE id='rich'")?;
         store.reconcile_documents()?;
         let original = store.get("rich")?;
-        for (path, value) in [
-            ("/richBlocks/0/marks/0/value", "different"),
-            ("/richBlocks/1/objects/0/id", "replacement"),
-            ("/richBlocks/1/objects/0/source", "y"),
-            ("/richBlocks/2/id", "tail"),
-        ] {
-            let mut changed = original.clone();
-            *changed.pointer_mut(path).unwrap() = json!(value);
-            assert!(compare(&changed, &original).is_err(), "{path}");
-        }
-        let mut split = original.clone();
-        split["richBlocks"][0]["marks"] = json!([
-            {"kind":"bold","start":0,"length":2,"value":"1"},
-            {"kind":"bold","start":2,"length":3,"value":"1"}
-        ]);
-        compare(&split, &original)?;
+        let mut changed = original.clone();
+        changed["richDocumentV3"]["nodes"][0]["id"] = json!("different-node-id");
+        assert!(compare(&changed, &original).is_err());
         let mut media = json!({"body":"\u{fffc}","embeds":[{"offset":0,"id":"one"}]});
         let head = media.clone();
         media["embeds"][0]["id"] = json!("two");
@@ -713,7 +684,7 @@ mod tests {
             {"id":"late","title":"A","body":"first"}
         ]).to_string()}))?;
         let mut row = source.get("late")?;
-        row["body"] = json!("first update");
+        rich::replace_plain_text(&mut row, "first update")?;
         row["revision"] = json!(2);
         source.save(&row)?;
         let bind = json!({"action":"syncBind","account":"a"});
@@ -771,7 +742,7 @@ mod tests {
         )?;
         let other = Document::restore(Some(&snapshot))?;
         let mut remote = store.get("broken")?;
-        remote["body"] = json!("late remote update");
+        rich::replace_plain_text(&mut remote, "late remote update")?;
         let change = other.edit(Domain::Notes, &remote, 42)?;
         store.db.execute_batch(
             "PRAGMA user_version=13;
@@ -903,6 +874,7 @@ mod tests {
     fn isolated_copy_has_a_new_identity_and_does_not_release_the_old_outbox() -> Result<()> {
         for domain in [Domain::Tasks, Domain::Notes, Domain::Journal] {
             let mut store = sample(domain)?;
+            let source_document = store.get("rich")?["richDocumentV3"].clone();
             store
                 .db
                 .execute_batch("UPDATE documents SET snapshot=x'00' WHERE id='rich'")?;
@@ -914,7 +886,7 @@ mod tests {
             let rows = store.rows()?;
             assert_eq!(rows.len(), 2);
             assert_ne!(rows[1]["id"], "rich");
-            assert_eq!(rows[1]["richBlocks"][1]["objects"][0]["source"], "x");
+            assert_eq!(rows[1]["richDocumentV3"], source_document);
             store.sync(&json!({"action":"syncBind","account":"a"}))?;
             let pending = store.sync(&json!({"action":"syncPending","account":"a"}))?;
             assert_eq!(pending["records"].as_array().unwrap().len(), 2);

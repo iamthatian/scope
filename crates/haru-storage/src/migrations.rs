@@ -1,7 +1,7 @@
 //! Explicit versioned data migrations executed before reconciliation.
 //! Historical format upgrades happen here instead of falling into manual recovery.
 use haru_model::{rich::compat, Domain, Result};
-use rusqlite::{params, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::Value;
 
 /// Migrates any materialized V1 rich-document rows (`richVersion == 1` or `richRuns`)
@@ -47,13 +47,109 @@ pub(crate) fn migrate_v1_rows(tx: &Transaction, domain: Domain, table: &str) -> 
     Ok(migrated_count)
 }
 
+/// Promotes losslessly representable materialized V2 documents during the
+/// schema cutover. Unsupported rows remain unchanged as historical V2 content.
+pub(crate) fn migrate_v2_rows(
+    tx: &Transaction,
+    domain: Domain,
+    table: &str,
+    peer: u64,
+) -> Result<usize> {
+    if !tx.table_exists(None, table)? || !tx.table_exists(None, "documents")? {
+        return Ok(0);
+    }
+    let mut query = tx.prepare(&format!(
+        "SELECT id, revision, data FROM {table}
+         WHERE (json_extract(data, '$.richVersion') = 2
+                OR (json_extract(data, '$.richVersion') IS NULL
+                    AND json_type(data, '$.richBlocks') IS NULL
+                    AND json_type(data, '$.richRuns') IS NULL))
+           AND json_type(data, '$.kind') IS NULL"
+    ))?;
+    let candidates: Vec<(String, i64, String)> = query
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(query);
+
+    let mut migrated = 0;
+    for (id, revision, raw) in candidates {
+        if crate::reconciliation::paused(tx, &id)? {
+            continue;
+        }
+        let mut row = serde_json::from_str::<Value>(&raw).ok();
+        let upgraded = row.as_mut().is_some_and(|row| {
+            row["id"] == id
+                && row["revision"] == revision
+                && haru_model::rich::upgrade_document(row).is_ok()
+                && haru_model::validate(domain, row).is_ok()
+        });
+        if !upgraded {
+            let snapshot: Option<Vec<u8>> = tx
+                .query_row("SELECT snapshot FROM documents WHERE id=?", [&id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let pending_revision: Option<i64> = tx
+                .query_row("SELECT revision FROM pending WHERE id=?", [&id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let local_valid = serde_json::from_str::<Value>(&raw).is_ok_and(|row| {
+                row["id"] == id
+                    && row["revision"] == revision
+                    && haru_model::validate(domain, &row).is_ok()
+            });
+            let replica_valid = snapshot
+                .as_deref()
+                .is_some_and(|bytes| haru_replica::Document::restore(Some(bytes)).is_ok());
+            let readable = local_valid && replica_valid;
+            tx.execute(
+                "INSERT INTO document_recovery(entity,revision,original,snapshot,reason,readable,pending_revision,resolved,reason_code,state)
+                 VALUES(?,?,?,?,?,?,?,0,?,?)",
+                params![
+                    id,
+                    revision,
+                    raw,
+                    snapshot,
+                    "This historical document cannot be promoted without changing its content.",
+                    readable,
+                    pending_revision,
+                    if readable { "unsupportedLegacyFormat" } else { "invalidLocalRecord" },
+                    if readable { "awaitingUpgrade" } else { "needsReview" },
+                ],
+            )?;
+            continue;
+        }
+        let row = row.expect("validated migration row");
+        let snapshot: Option<Vec<u8>> = tx
+            .query_row("SELECT snapshot FROM documents WHERE id=?", [&id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if snapshot
+            .as_deref()
+            .is_some_and(|bytes| haru_replica::Document::restore(Some(bytes)).is_err())
+        {
+            continue;
+        }
+        crate::replication::local(tx, domain, peer, &id, &row)?;
+        tx.execute(
+            &format!("UPDATE {table} SET data=? WHERE id=? AND revision=?"),
+            params![row.to_string(), id, revision],
+        )?;
+        crate::search::update(tx, &row)?;
+        migrated += 1;
+    }
+    Ok(migrated)
+}
+
 /// Reprocesses previously quarantined inbound packets in `inbox` (`error IS NOT NULL`)
 /// after compatibility decoders (such as format-10 V1 packets) become available.
 pub(crate) fn reprocess_quarantined_packets(
     tx: &Transaction,
     domain: Domain,
     table: &str,
-    allow_v3: bool,
+    peer: u64,
 ) -> Result<usize> {
     if !tx.table_exists(None, "inbox")? {
         return Ok(0);
@@ -85,7 +181,7 @@ pub(crate) fn reprocess_quarantined_packets(
             continue;
         }
         tx.execute_batch("SAVEPOINT reprocess_packet")?;
-        match crate::replication::apply_with_v3(tx, domain, table, &id, allow_v3) {
+        match crate::replication::apply_inbound(tx, domain, table, &id, peer) {
             Ok(changed) => {
                 tx.execute_batch("RELEASE reprocess_packet")?;
                 if changed {

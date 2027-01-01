@@ -1607,9 +1607,9 @@ extension Formatting {
       } else if action.marker.hasPrefix("> ") {
         part.addAttribute(RichRun.key("quote"), value: action.marker == "> " ? "1" : "NOTE", range: all)
       } else if let command = ListProjection.styleCommand(for: action.marker) {
-        guard ListProjection.applyPrefixes(command, to: part, caret: 0) != nil,
-          projection?.commitListCommand(command, in: storage, at: range.location, selection: selection,
-            projected: part) != false else { return nil }
+        guard let projection, ListProjection.applyPrefixes(command, to: part, caret: 0) != nil,
+          projection.commitListCommand(command, in: storage, at: range.location, selection: selection,
+            projected: part) else { return nil }
       }
     } else {
       let name = action.command == "highlight" ? "highlight" :
@@ -1920,9 +1920,10 @@ extension Formatting {
       attrs[RichRun.key("quote")] = action.marker == "> " ? "1" : "NOTE"
       postTypingAttributes = attrs
     } else if let command = ListProjection.styleCommand(for: action.marker, force: true) {
-      guard let mapped = ListProjection.applyPrefixes(command, to: part, caret: relTrigger.location),
-        projection?.commitListCommand(command, in: storage, at: lineRange.location, selection: triggerRange,
-          removing: triggerRange, projected: part) != false
+      guard let projection,
+        let mapped = ListProjection.applyPrefixes(command, to: part, caret: relTrigger.location),
+        projection.commitListCommand(command, in: storage, at: lineRange.location, selection: triggerRange,
+          removing: triggerRange, projected: part)
       else { return nil }
       targetCaretOffset = lineRange.location + mapped
     }

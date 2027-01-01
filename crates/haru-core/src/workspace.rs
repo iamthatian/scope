@@ -2,8 +2,13 @@ use haru_api::Command;
 use haru_model::{field, permitted, Domain, Result};
 use haru_storage::Store;
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::HashMap, sync::{Arc, Mutex, OnceLock}};
-type NativeEditorSessions = HashMap<String, Arc<Mutex<haru_replica::editor_session::EditorSession>>>;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+};
+type NativeEditorSessions =
+    HashMap<String, Arc<Mutex<haru_replica::editor_session::EditorSession>>>;
 static NATIVE_EDITOR_SESSIONS: OnceLock<Mutex<NativeEditorSessions>> = OnceLock::new();
 fn native_editor_sessions() -> &'static Mutex<NativeEditorSessions> {
     NATIVE_EDITOR_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -64,7 +69,9 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
             let graph = haru_model::graph::snapshot(store.domain(), &store.rows()?, q, incoming)?;
             Ok(json!({"rows":[graph],"version":version}))
         }
-        Command::LocalSchedule(q) => store.local_schedule(q.version, &serde_json::from_str(&q.data)?),
+        Command::LocalSchedule(q) => {
+            store.local_schedule(q.version, &serde_json::from_str(&q.data)?)
+        }
         Command::CalendarLinks(_) => store.calendar_links(v),
         Command::LibraryStatus(_) => Ok(json!({"dataStatus":store.library_status()?})),
         Command::Recognized(_) => Ok(json!({"name":store.recognized(field(v,"name")?)?})),
@@ -81,13 +88,17 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
                 return Err("Automatic backup paused during document recovery.".into());
             }
             let (items, groups) = haru_model::organization::catalog(store.domain(), store.rows()?);
-            let bodies = items.iter().chain(&groups)
+            let bodies = items
+                .iter()
+                .chain(&groups)
                 .flat_map(haru_storage::media::row_references)
                 .map(|id| json!(format!("](haru-file:{id})")))
                 .collect::<Vec<_>>();
             let media = store.export_files(&bodies)?;
             if store.version()? != version {
-                return Err(haru_model::Error::Conflict("Library changed during backup. Try again."));
+                return Err(haru_model::Error::Conflict(
+                    "Library changed during backup. Try again.",
+                ));
             }
             Ok(json!({"rows":items,"groups":groups,"media":media}))
         }
@@ -117,7 +128,9 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
         Command::ExportFiles(_) => Ok(
             json!({"media":store.export_files(v["bodies"].as_array().ok_or("Missing bodies")?)?}),
         ),
-        Command::Filter(_) if v["filter"].get("pageSize").is_some() => store.search_page(&v["filter"]),
+        Command::Filter(_) if v["filter"].get("pageSize").is_some() => {
+            store.search_page(&v["filter"])
+        }
         Command::Filter(_) => Ok(json!({"rows":store.filtered(&v["filter"])?})),
         Command::Search(_) => Ok(json!({"rows":store.search(field(v,"data")?)?})),
         Command::Load(_) | Command::LoadChanges(_) | Command::Previews(_) => {
@@ -126,7 +139,7 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
             }
             if !store.recovery_only() {
                 if let Command::LoadChanges(q) = command {
-                    if let Ok(Some(rows)) = store.changed_items(q.version,version) {
+                    if let Ok(Some(rows)) = store.changed_items(q.version, version) {
                         return Ok(json!({"rows":rows,"version":version,"changed":true}));
                     }
                 }
@@ -135,7 +148,9 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
             // Retry the full load once after preserving the affected records.
             let (catalog, version) = match store.rows() {
                 Ok(rows) => (rows, version),
-                Err(haru_model::Error::Json(_) | haru_model::Error::Invalid(_)) if !store.recovery_only() => {
+                Err(haru_model::Error::Json(_) | haru_model::Error::Invalid(_))
+                    if !store.recovery_only() =>
+                {
                     store.reconcile_documents()?;
                     (store.rows()?, store.version()?)
                 }
@@ -180,8 +195,14 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
         }
         Command::JournalReview(_) if store.domain() == Domain::Journal => {
             let edges = v["boundaries"].as_array().ok_or("Missing date range")?;
-            let start = edges.first().and_then(Value::as_f64).ok_or("Missing date range")?;
-            let end = edges.last().and_then(Value::as_f64).ok_or("Missing date range")?;
+            let start = edges
+                .first()
+                .and_then(Value::as_f64)
+                .ok_or("Missing date range")?;
+            let end = edges
+                .last()
+                .and_then(Value::as_f64)
+                .ok_or("Missing date range")?;
             let entries = store.journal_candidates(start, end)?;
             Ok(json!({"rows":[haru_model::journal::review(&entries, v)?]}))
         }
@@ -257,18 +278,27 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
             Ok(json!({"name":token}))
         }
         Command::ImportTickTick(q) => {
-            let count=store.import_ticktick(&q.body,&q.parse_zone,v["now"].as_f64().ok_or("Missing time")?)?;
+            let count = store.import_ticktick(
+                &q.body,
+                &q.parse_zone,
+                v["now"].as_f64().ok_or("Missing time")?,
+            )?;
             refresh(store);
             Ok(json!({"changed":true,"name":count.to_string()}))
         }
         Command::CreateTasks(q) => {
             // Legacy clients send a bare array. The envelope commits media in the same receipt.
             let payload: Value = serde_json::from_str(field(v, "data")?)?;
-            let rows = payload.as_array().or_else(|| payload["tasks"].as_array())
+            let rows = payload
+                .as_array()
+                .or_else(|| payload["tasks"].as_array())
                 .ok_or("Missing tasks")?;
             let mut inverse = creation_patches(rows);
             let created = store.create_tasks_with_media(
-                rows, q.requestID.as_deref(), &mut inverse, &payload["media"],
+                rows,
+                q.requestID.as_deref(),
+                &mut inverse,
+                &payload["media"],
             )?;
             let token = serde_json::to_string(&inverse)?;
             if created
@@ -329,8 +359,12 @@ pub(crate) fn dispatch(store: &mut Store, command: &Command, v: &Value) -> Resul
             if let Some(path) = index {
                 let _ = store.index(path, Some(&row));
             }
-            if store.domain() == Domain::Tasks && (token.is_some() ||
-                (row.get("kind").is_none() && row["taskReference"].is_null() && row["collectionID"].is_string())) {
+            if store.domain() == Domain::Tasks
+                && (token.is_some()
+                    || (row.get("kind").is_none()
+                        && row["taskReference"].is_null()
+                        && row["collectionID"].is_string()))
+            {
                 return Ok(json!({"name":token,"rows":[store.get(field(&row,"id")?)?]}));
             }
             Ok(json!({"name": token}))
@@ -356,15 +390,16 @@ pub fn request(input: &str) -> Result<Value> {
     request_with_key(input, None)
 }
 pub fn request_with_key(input: &str, key: Option<&[u8]>) -> Result<Value> {
-    request_value(haru_api::decode_json(input)?,key)
+    request_value(haru_api::decode_json(input)?, key)
 }
-pub fn request_value(v:Value,key:Option<&[u8]>)->Result<Value> {
+pub fn request_value(v: Value, key: Option<&[u8]>) -> Result<Value> {
     if v.get("action").and_then(Value::as_str) == Some("editorV3") {
         return dispatch_editor_v3(&v);
     }
     let command = decode_native(&v)?;
     // Only fixed schema identifiers are allowed in diagnostics.
-    let _span = tracing::debug_span!(target:"haru.operations","request", action=command.action()).entered();
+    let _span =
+        tracing::debug_span!(target:"haru.operations","request", action=command.action()).entered();
     if let Some(reply) = pure(&command, &v) {
         return reply;
     }
@@ -409,9 +444,17 @@ pub fn request_value(v:Value,key:Option<&[u8]>)->Result<Value> {
     })
 }
 
-fn checked_dispatch(store: &mut Store, key: Option<&[u8]>, domain: Domain, command: &Command, v: &Value) -> Result<Value> {
+fn checked_dispatch(
+    store: &mut Store,
+    key: Option<&[u8]>,
+    domain: Domain,
+    command: &Command,
+    v: &Value,
+) -> Result<Value> {
     if !store.accepts_key(key) {
-        return Err(haru_model::Error::Conflict("Library protection changed. Quit all Haru apps and reopen."));
+        return Err(haru_model::Error::Conflict(
+            "Library protection changed. Quit all Haru apps and reopen.",
+        ));
     }
     if store.domain() != domain {
         return Err(haru_model::Error::Denied("Wrong database owner"));
@@ -439,13 +482,21 @@ pub(crate) fn pure(command: &Command, v: &Value) -> Option<Result<Value>> {
         Command::PasteHtml(q) => haru_model::clipboard::markdown(&q.body).map(Value::String),
         Command::EditText(_) => editor::command(v),
         Command::Decorations(q) => Ok(editor::decorations(&q.body)),
-        Command::Input(q) => Domain::parse(field(v,"domain").unwrap_or(""))
-            .and_then(|domain|haru_input::analyze(domain,q,chrono::Utc::now())),
-        Command::CapturePlan(q) => crate::capture::plan(&q.body, q.zone.as_deref().unwrap_or("UTC"), q.locale.as_deref()),
+        Command::Input(q) => Domain::parse(field(v, "domain").unwrap_or(""))
+            .and_then(|domain| haru_input::analyze(domain, q, chrono::Utc::now())),
+        Command::CapturePlan(q) => crate::capture::plan(
+            &q.body,
+            q.zone.as_deref().unwrap_or("UTC"),
+            q.locale.as_deref(),
+        ),
         Command::SpokenTasks(q) => Ok(json!(haru_model::productivity::extract(&q.body))),
-        Command::FocusPhases(q) => haru_model::productivity::phases(q.start,q.minutes.into()).map(Value::Array),
-        Command::Tracking(q) => haru_model::productivity::tracking(v["rows"].as_array()?.as_slice(),&q.today),
-        Command::TickTick(q) => haru_model::ticktick::parse(&q.body,&q.zone),
+        Command::FocusPhases(q) => {
+            haru_model::productivity::phases(q.start, q.minutes.into()).map(Value::Array)
+        }
+        Command::Tracking(q) => {
+            haru_model::productivity::tracking(v["rows"].as_array()?.as_slice(), &q.today)
+        }
+        Command::TickTick(q) => haru_model::ticktick::parse(&q.body, &q.zone),
         Command::CaptureTitles(q) => Ok(json!(tasks::capture_titles(&q.body))),
         Command::Outline(q) => Ok(writing::outline(&q.body)),
         Command::Schedule(_) => tasks::plan(v),
@@ -458,68 +509,140 @@ pub(crate) fn pure(command: &Command, v: &Value) -> Option<Result<Value>> {
 
 fn dispatch_editor_v3(v: &Value) -> Result<Value> {
     use haru_model::editor_v3::{
-        apply_outline_command, migrate_from_v2, normalize, replace_all, search, validate,
-        DocumentV3, EditorEngine, OutlineCommand, OutlineIndex, SearchOptions, Transaction,
+        migrate_from_v2, normalize, search, validate, DocumentV3, EditorEngine, OutlineIndex,
+        SearchOptions, Transaction,
     };
     let op = field(v, "op")?;
     match op {
         "listPrefixes" => {
             let lines: Vec<String> = serde_json::from_value(v["lines"].clone())?;
-            let patches = haru_model::editor_v3::v2::plan_list_prefixes(&lines, field(v, "command")?)?;
-            Ok(json!({"patches": patches.into_iter().map(|p| json!({"remove":p.remove,"text":p.text})).collect::<Vec<_>>()}))
+            let patches =
+                haru_model::editor_v3::v2::plan_list_prefixes(&lines, field(v, "command")?)?;
+            Ok(
+                json!({"patches": patches.into_iter().map(|p| json!({"remove":p.remove,"text":p.text})).collect::<Vec<_>>()}),
+            )
         }
         "sessionOpen" => {
             let session_id = field(v, "sessionId")?.to_owned();
-            if session_id.is_empty() { return Err("Empty editor session id".into()); }
+            if session_id.is_empty() {
+                return Err("Empty editor session id".into());
+            }
             let document_id = v["documentId"].as_str().unwrap_or(&session_id).to_owned();
             let peer_id = v["peerId"].as_u64().unwrap_or(1);
             let doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
-            let mut session = haru_replica::editor_session::EditorSession::with_document(document_id, peer_id, &doc)?;
-            if let Some(revision) = v["revision"].as_u64() { session.initialize_revision(revision)?; }
+            let mut session = haru_replica::editor_session::EditorSession::with_document(
+                document_id,
+                peer_id,
+                &doc,
+            )?;
+            session.use_native_history();
+            if let Some(revision) = v["revision"].as_u64() {
+                session.initialize_revision(revision)?;
+            }
             let mut state = editor_history_state(&session);
             state["doc"] = serde_json::to_value(session.project()?)?;
-            let mut sessions = native_editor_sessions().lock().map_err(|_| "Editor session registry unavailable")?;
-            if sessions.contains_key(&session_id) { return Err("Editor session already exists".into()); }
+            let mut sessions = native_editor_sessions()
+                .lock()
+                .map_err(|_| "Editor session registry unavailable")?;
+            if sessions.contains_key(&session_id) {
+                return Err("Editor session already exists".into());
+            }
             sessions.insert(session_id, Arc::new(Mutex::new(session)));
             Ok(state)
         }
+        "sessionDispatch" => {
+            let session = native_editor_sessions()
+                .lock()
+                .map_err(|_| "Editor session registry unavailable")?
+                .get(field(v, "sessionId")?)
+                .cloned()
+                .ok_or("Unknown editor session")?;
+            let mut session = session.lock().map_err(|_| "Editor session unavailable")?;
+            let tx: Transaction = serde_json::from_value(v["tx"].clone())?;
+            let input = v
+                .get("input")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?;
+            let expected = v["expectedRevision"]
+                .as_u64()
+                .ok_or("Missing expectedRevision")?;
+            let (doc, result) = session.dispatch_native(expected, input, tx)?;
+            Ok(
+                json!({"sessionRevision":session.revision(), "revision":result.revision,
+                "selection":result.selection,"changedNodes":result.changed_nodes,
+                "removedNodes":result.removed_nodes,"outline":OutlineIndex::derive(&doc),"doc":doc}),
+            )
+        }
         "sessionClose" => {
-            let removed = native_editor_sessions().lock().map_err(|_| "Editor session registry unavailable")?
-                .remove(field(v, "sessionId")?).is_some();
+            let removed = native_editor_sessions()
+                .lock()
+                .map_err(|_| "Editor session registry unavailable")?
+                .remove(field(v, "sessionId")?)
+                .is_some();
             Ok(json!({"closed":removed}))
         }
-        "historyRecord" | "historyUndo" | "historyRedo" | "historyDrop" | "historyClear" | "historyClose" => {
-            let session = native_editor_sessions().lock().map_err(|_| "Editor session registry unavailable")?
-                .get(field(v, "sessionId")?).cloned().ok_or("Unknown editor session")?;
+        "historyRecord" | "historyUndo" | "historyRedo" | "historyDrop" | "historyClear"
+        | "historyClose" => {
+            let session = native_editor_sessions()
+                .lock()
+                .map_err(|_| "Editor session registry unavailable")?
+                .get(field(v, "sessionId")?)
+                .cloned()
+                .ok_or("Unknown editor session")?;
             let mut session = session.lock().map_err(|_| "Editor session unavailable")?;
             let mut moved: Option<String> = None;
             match op {
                 "historyRecord" => {
                     let expected = v["baseRevision"].as_u64().ok_or("Missing baseRevision")?;
-                    if session.revision() != expected || expected == u64::MAX { return Err("Stale editor revision".into()); }
-                    session.history_record(field(v, "txId")?.to_owned(), v["merge"].as_bool().unwrap_or(false))?;
+                    if session.revision() != expected || expected == u64::MAX {
+                        return Err("Stale editor revision".into());
+                    }
+                    session.history_record(
+                        field(v, "txId")?.to_owned(),
+                        v["merge"].as_bool().unwrap_or(false),
+                    )?;
                     session.advance_external_revision(expected)?;
                 }
                 "historyUndo" => {
-                    let expected = v["expectedRevision"].as_u64().ok_or("Missing expectedRevision")?;
-                    if session.revision() != expected || expected == u64::MAX { return Err("Stale editor revision".into()); }
+                    let expected = v["expectedRevision"]
+                        .as_u64()
+                        .ok_or("Missing expectedRevision")?;
+                    if session.revision() != expected || expected == u64::MAX {
+                        return Err("Stale editor revision".into());
+                    }
                     moved = Some(session.history_undo(field(v, "txId")?)?);
                     session.advance_external_revision(expected)?;
                 }
                 "historyRedo" => {
-                    let expected = v["expectedRevision"].as_u64().ok_or("Missing expectedRevision")?;
-                    if session.revision() != expected || expected == u64::MAX { return Err("Stale editor revision".into()); }
+                    let expected = v["expectedRevision"]
+                        .as_u64()
+                        .ok_or("Missing expectedRevision")?;
+                    if session.revision() != expected || expected == u64::MAX {
+                        return Err("Stale editor revision".into());
+                    }
                     moved = Some(session.history_redo(field(v, "txId")?)?);
                     session.advance_external_revision(expected)?;
                 }
-                "historyDrop" => { let ids: Vec<String> = serde_json::from_value(v["ids"].clone())?; session.history_drop(&ids); }
+                "historyDrop" => {
+                    let ids: Vec<String> = serde_json::from_value(v["ids"].clone())?;
+                    session.history_drop(&ids);
+                }
                 "historyClear" => session.history_clear(),
                 "historyClose" => session.close_history(),
                 _ => unreachable!(),
             }
             let mut state = editor_history_state(&session);
-            if let Some(tx_id) = moved { state["txId"] = tx_id.into(); }
+            if let Some(tx_id) = moved {
+                state["txId"] = tx_id.into();
+            }
             Ok(state)
+        }
+        "nativeProjection" => {
+            let doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
+            let (blocks, body) = haru_model::editor_v3::v2::project_to_v2_derived(&doc)?
+                .ok_or("Cannot project this document without losing content")?;
+            Ok(json!({ "blocks": blocks, "body": body }))
         }
         "migrateV2" => {
             let doc = migrate_from_v2(&v["blocks"])?;
@@ -541,29 +664,6 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
             let index = OutlineIndex::derive(&doc);
             Ok(json!({ "outline": index }))
         }
-        "outlineCommand" => {
-            let mut doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
-            let cmd: OutlineCommand = serde_json::from_value(v["command"].clone())?;
-            apply_outline_command(&mut doc, cmd)?;
-            let index = OutlineIndex::derive(&doc);
-            Ok(json!({ "doc": doc, "outline": index }))
-        }
-        "dispatch" => {
-            let doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
-            let tx: Transaction = serde_json::from_value(v["tx"].clone())?;
-            let mut engine = EditorEngine::new(doc)?;
-            if let Some(rev) = v["revision"].as_u64() {
-                engine.revision = rev;
-            }
-            let res = engine.dispatch(tx)?;
-            Ok(json!({
-                "doc": engine.doc,
-                "revision": res.revision,
-                "selection": res.selection,
-                "changedNodes": res.changed_nodes,
-                "removedNodes": res.removed_nodes,
-            }))
-        }
         "search" => {
             let doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
             let query = field(v, "query")?;
@@ -575,7 +675,7 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
             let matches = search(&engine, query, opts);
             Ok(json!({ "matches": matches }))
         }
-        "replaceAll" => {
+        "planReplaceAll" => {
             let doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
             let query = field(v, "query")?;
             let replacement = field(v, "replacement")?;
@@ -583,14 +683,14 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
                 case_sensitive: v["caseSensitive"].as_bool().unwrap_or(false),
                 whole_word: v["wholeWord"].as_bool().unwrap_or(false),
             };
-            let mut engine = EditorEngine::new(doc)?;
-            let rev = engine.revision;
-            let res = replace_all(&mut engine, query, replacement, opts, rev)?;
-            Ok(json!({
-                "doc": engine.doc,
-                "revision": res.revision,
-                "changedNodes": res.changed_nodes,
-            }))
+            let engine = EditorEngine::new(doc)?;
+            let steps = haru_model::editor_v3::search::replacement_steps(
+                &engine,
+                query,
+                replacement,
+                opts,
+            )?;
+            Ok(json!({"steps":steps}))
         }
         _ => Err("Unknown editorV3 operation".into()),
     }
@@ -605,6 +705,40 @@ fn editor_history_state(session: &haru_replica::editor_session::EditorSession) -
 mod editor_session_dispatch_tests {
     use super::*;
     #[test]
+    fn native_semantic_command_and_history_share_revision_and_reject_replay() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let source =
+            haru_model::editor_v3::DocumentV3::new(vec![haru_model::editor_v3::Node::paragraph(
+                "p", "🌱",
+            )]);
+        dispatch_editor_v3(&json!({"op":"sessionOpen", "sessionId":id, "doc":source})).unwrap();
+        let request = json!({"op":"sessionDispatch","expectedRevision":0,"sessionId":id,
+            "tx":{"base_revision":0,"origin":"command","steps":[
+                {"step":"replaceText","node_id":"p","start":2,"removed_len":0,"text":"!"}],
+                "selection_before":haru_model::editor_v3::Selection::caret("p",2)}});
+        let mut invalid = request.clone();
+        invalid["tx"]["steps"][0]["start"] = json!(1);
+        assert!(dispatch_editor_v3(&invalid).is_err());
+        let result = dispatch_editor_v3(&request).unwrap();
+        assert_eq!(result["doc"]["nodes"][0]["content"]["text"], "🌱!");
+        assert_eq!(result["sessionRevision"], 1);
+        assert!(dispatch_editor_v3(&request).is_err());
+        let mut stale = request.clone();
+        stale["expectedRevision"] = json!(1);
+        assert!(dispatch_editor_v3(&stale).is_err());
+        stale["tx"]["base_revision"] = json!(1);
+        stale["tx"]["selection_after"] = json!(haru_model::editor_v3::Selection::caret("p", 1));
+        assert!(dispatch_editor_v3(&stale).is_err());
+        let recorded = dispatch_editor_v3(&json!({"op":"historyRecord","sessionId":id,
+            "baseRevision":1,"txId":"native-1"}))
+        .unwrap();
+        assert_eq!(recorded["undo"], json!(["native-1"]));
+        assert_eq!(recorded["revision"], 2);
+        dispatch_editor_v3(&json!({"op":"sessionClose","sessionId":id})).unwrap();
+        assert!(dispatch_editor_v3(&request).is_err());
+    }
+
+    #[test]
     fn history_dispatch_rejects_stale_revisions_without_mutation() {
         let session_id = format!("history-dispatch-test-{}", uuid::Uuid::new_v4());
         let document = json!({"version":3,"nodes":[{"id":"p1","kind":"paragraph","content":{"text":"Hello","marks":[]}}]});
@@ -614,18 +748,32 @@ mod editor_session_dispatch_tests {
         let recorded = dispatch_editor_v3(&json!({"op":"historyRecord","sessionId":session_id,"baseRevision":9,"txId":"tx-1","merge":false})).unwrap();
         assert_eq!(recorded["revision"], 10);
         assert_eq!(recorded["undo"], json!(["tx-1"]));
-        assert!(dispatch_editor_v3(&json!({"op":"historyUndo","sessionId":session_id,"expectedRevision":9,"txId":"tx-1"})).is_err());
-        let still_recorded = dispatch_editor_v3(&json!({"op":"historyClose","sessionId":session_id})).unwrap();
+        assert!(dispatch_editor_v3(
+            &json!({"op":"historyUndo","sessionId":session_id,"expectedRevision":9,"txId":"tx-1"})
+        )
+        .is_err());
+        let still_recorded =
+            dispatch_editor_v3(&json!({"op":"historyClose","sessionId":session_id})).unwrap();
         assert_eq!(still_recorded["undo"], json!(["tx-1"]));
         assert_eq!(still_recorded["revision"], 10);
-        let undone = dispatch_editor_v3(&json!({"op":"historyUndo","sessionId":session_id,"expectedRevision":10,"txId":"tx-1"})).unwrap();
+        let undone = dispatch_editor_v3(
+            &json!({"op":"historyUndo","sessionId":session_id,"expectedRevision":10,"txId":"tx-1"}),
+        )
+        .unwrap();
         assert_eq!(undone["txId"], "tx-1");
         assert_eq!(undone["undo"], json!([]));
         assert_eq!(undone["redo"], json!(["tx-1"]));
-        let redone = dispatch_editor_v3(&json!({"op":"historyRedo","sessionId":session_id,"expectedRevision":11,"txId":"tx-1"})).unwrap();
+        let redone = dispatch_editor_v3(
+            &json!({"op":"historyRedo","sessionId":session_id,"expectedRevision":11,"txId":"tx-1"}),
+        )
+        .unwrap();
         assert_eq!(redone["revision"], 12);
         assert_eq!(redone["undo"], json!(["tx-1"]));
         assert_eq!(redone["redo"], json!([]));
-        assert_eq!(dispatch_editor_v3(&json!({"op":"sessionClose","sessionId":session_id})).unwrap()["closed"], true);
+        assert_eq!(
+            dispatch_editor_v3(&json!({"op":"sessionClose","sessionId":session_id})).unwrap()
+                ["closed"],
+            true
+        );
     }
 }

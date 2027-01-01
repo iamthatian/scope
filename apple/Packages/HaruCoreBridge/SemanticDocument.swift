@@ -6,42 +6,33 @@ enum SemanticVersion: Int, Codable {
 }
 
 extension Entity {
-  var richRuns: [RichRun]? {
-    get { richBlocks?.runs }
-    set {
-      if let newValue { setSemanticRuns(newValue) }
-      else if richVersion == .v3 || richDocumentV3 != nil { setSemanticRuns([]) }
-      else { richBlocks = nil; richVersion = nil }
-    }
-  }
+  /// Native run data is a projection of the typed document and can only be
+  /// changed through `setSemanticRuns`, which validates the V3 conversion.
+  var richRuns: [RichRun]? { richBlocks?.runs }
 
-  mutating func setSemanticRuns(_ runs: [RichRun], edit: EditorPositionMap? = nil) {
+  mutating func setSemanticRuns(_ runs: [RichRun], edit: EditorPositionMap? = nil) throws {
     let previous = richBlocks
     let projected = SemanticBlocks(body: body, runs: runs, embeds: embeds ?? [], previous: previous, edit: edit)
-    let requiresV3 = richVersion == .v3 || richDocumentV3 != nil || HaruEditorV3Flags.storageV3Enabled
-    richBlocks = projected
-    guard requiresV3 else {
-      richVersion = .v2
-      return
+    if richVersion == .v3 {
+      guard let previous, let current = richDocumentV3 else { throw CocoaError(.fileWriteNoPermission) }
+      if previous == projected && zip(previous.blocks, projected.blocks).allSatisfy({
+        $0.text.utf8.elementsEqual($1.text.utf8)
+      }) { return }
+      guard try SemanticDocumentV3.converting(previous) == current else {
+        throw CocoaError(.fileWriteNoPermission)
+      }
     }
-    if richVersion == .v3, richDocumentV3 != nil, projected == previous { return }
-    // An incomplete typed envelope is rejected by the store. Never fall back
-    // to a legacy write or reuse stale payload bytes after a conversion error.
+    let typed = try SemanticDocumentV3.converting(projected)
+    // Commit all three fields only after the authoritative conversion succeeds.
+    richBlocks = projected
     richVersion = .v3
-    richDocumentV3 = nil
-    guard let encoded = try? JSONEncoder().encode(projected),
-      let blocks = try? JSONSerialization.jsonObject(with: encoded) as? [[String: Any]],
-      let payload = try? EditorSession(executor: { haruCommand(input: $0) }).callRust(
-        op: "migrateV2", payload: ["blocks": blocks]),
-      let doc = payload["doc"] as? [String: Any],
-      let typed = try? SemanticDocumentV3(validating: doc) else { return }
     richDocumentV3 = typed
   }
 }
 
 /// The flat run array and UTF-16 index are derived native caches, never encoded.
 struct SemanticBlocks: Codable, Equatable, Sendable {
-  enum Kind: String, Codable, Sendable {
+  enum Kind: String, Codable, Hashable, Sendable {
     case paragraph, heading, quote, list, code, divider, table, equation, diagram, media, image
   }
 

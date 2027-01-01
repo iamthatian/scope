@@ -90,6 +90,8 @@ enum Storage {
     var name: String?
     var payload: Data?
     var records: [Packet]?
+    var quarantined: Bool?
+    var reason: String?
     var state: Data?
     var changed: Bool?
     var rows: [T]?

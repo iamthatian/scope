@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+uuid.workspace = true
 iana-time-zone = "0.1"
 latex2mathml = "0.2.3"
 serde.workspace = true

@@ -30,13 +30,30 @@ import Foundation
       let data = try library.file(String(target.dropFirst("haru-file:".count)), for: row.id)
       precondition(data == asset)
     }
+    func splitAttachment(_ body: String) -> (String, String) {
+      guard let range = body.range(of: "\n[사진.jpg](") else {
+        fatalError("Missing attachment reference in \(body.debugDescription)")
+      }
+      return (String(body[..<range.lowerBound]), String(body[range.lowerBound...]))
+    }
+    func bodyWithoutAttachment(_ body: String) -> String {
+      guard let range = body.range(of: #"\[사진.jpg\]\(haru-file:[^)]+\)"#, options: .regularExpression) else {
+        fatalError("Missing attachment reference in \(body.debugDescription)")
+      }
+      return body.replacingCharacters(in: range, with: "")
+    }
     switch phase {
     case "seed":
       let note = Note(title: "Launch", body: base)
       notes.save(note)
       try TaskAccess.derive("Ship", from: note.ref)
       tasks.reload()
-      tasks.binding(tasks.items[0], \.body).wrappedValue = base
+      var task = tasks.items[0]
+      task.body = notes.items[0].body
+      try task.setSemanticRuns(notes.items[0].richRuns ?? [])
+      tasks.save(task)
+      precondition(tasks.error == nil)
+      tasks.reload()
       journal.save(Entry(date: Date(), body: base))
       try attach(notes)
       try attach(tasks)
@@ -45,32 +62,40 @@ import Foundation
       try checkAsset(notes)
       try checkAsset(tasks)
       try checkAsset(journal)
-      let text =
-        side == "A"
-        ? "Start\n" + base.replacingOccurrences(of: "2. last", with: "2. inserted\n3. last")
-        : base.replacingOccurrences(of: "[ ]", with: "[x]") + "\n끝"
       func edit<T: Entity>(_ library: Library<T>) {
         let row = library.items[0]
-        let fileLine = String(row.body.dropFirst(base.count))
+        let (content, fileLine) = splitAttachment(row.body)
+        let text =
+          side == "A"
+          ? "Start\n" + content.replacingOccurrences(of: "2. last", with: "2. inserted\n3. last")
+          : content.replacingOccurrences(of: "☐ test", with: "☑ test") + "\n끝"
         library.binding(row, \.body).wrappedValue = text + fileLine
       }
       edit(notes)
       edit(tasks)
       edit(journal)
+      for body in [notes.items[0].body, tasks.items[0].body, journal.items[0].body] {
+        let content = bodyWithoutAttachment(body)
+        if side == "A" {
+          precondition(content.hasPrefix("Start\n") && content.contains("2. inserted\n3. last"))
+        } else {
+          precondition(content.contains("☑ test") && content.contains("\n끝"))
+        }
+      }
+      try checkAsset(notes)
+      try checkAsset(tasks)
+      try checkAsset(journal)
       if side == "A" {
         notes.binding(notes.items[0], \.folder).wrappedValue = "Design"
         tasks.binding(tasks.items[0], \.project).wrappedValue = "Haru"
         journal.binding(journal.items[0], \.trashed).wrappedValue = true
       } else {
         notes.binding(notes.items[0], \.pinned).wrappedValue = true
+        tasks.flushDocumentWrites()
         let preview = try TaskAccess.previews(for: notes.items[0].ref).rows![0]
         try TaskAccess.toggle(preview, from: notes.items[0].ref, day: nil)
       }
     case "verify":
-      let text =
-        "Start\n"
-        + base.replacingOccurrences(of: "2. last", with: "2. inserted\n3. last")
-        .replacingOccurrences(of: "[ ]", with: "[x]") + "\n끝"
       precondition(notes.items.count == 1 && journal.items.count == 1 && tasks.items.count == 1)
       let note = notes.items[0]
       let task = tasks.items[0]
@@ -78,14 +103,17 @@ import Foundation
       try checkAsset(notes)
       try checkAsset(tasks)
       try checkAsset(journal)
-      func expected(_ body: String) -> String {
-        let link = Writing.spans(body).compactMap(\.target).first!
-        return text + "\n[사진.jpg](" + link + ")"
-      }
-      precondition(note.body == expected(note.body) && note.pinned && note.folder == "Design")
+      let mergedContent = bodyWithoutAttachment(note.body)
+      precondition(mergedContent.hasPrefix("Start\n"))
+      precondition(mergedContent.contains("2. inserted\n3. last"))
+      precondition(mergedContent.contains("☑ test"))
+      precondition(mergedContent.hasSuffix("End\n\n끝"))
+      precondition(bodyWithoutAttachment(task.body) == mergedContent)
+      precondition(bodyWithoutAttachment(entry.body) == mergedContent)
+      precondition(note.pinned && note.folder == "Design")
       precondition(
-        task.body == expected(task.body) && task.completed != nil && task.project == "Haru")
-      precondition(entry.body == expected(entry.body) && entry.trashed)
+        task.completed != nil && task.project == "Haru")
+      precondition(entry.trashed)
       precondition(task.links[0].target == note.ref)
       let day = try TaskAccess.previews(for: entry.ref, day: entry.date)
       precondition(day.rows?.first?.id == task.id)
@@ -94,7 +122,7 @@ import Foundation
     precondition(notes.error == nil && tasks.error == nil && journal.error == nil)
     for domain in Kind.allCases {
       let transport = DomainTransport(domain: domain, account: "fixture")
-      let state = try transport.bind()
+      let state = try transport.bind().state
       let cursor = Data(("cursor-" + domain.rawValue).utf8)
       let out = exchange.appending(path: side + domain.rawValue + ".json")
       let incoming = exchange.appending(path: (side == "A" ? "B" : "A") + domain.rawValue + ".json")
@@ -137,7 +165,7 @@ import Foundation
           let packet = try transport.decode(record)
           _ = try transport.receive(packet)
           let duplicate = try transport.receive(packet)
-          precondition(!duplicate)
+          precondition(!duplicate.changed && duplicate.quarantineReason == nil)
         }
         try transport.persist(cursor)
       case "verify":

@@ -10,5 +10,7 @@ for side in A B; do
 done
 for side in A B; do
   run_peer "$side" receive
+done
+for side in A B; do
   run_peer "$side" verify
 done

@@ -123,7 +123,7 @@ import SwiftUI
                 let t = CACurrentMediaTime()
                 var changed = false
                 for packet in batch {
-                  if try! bridge.receive(packet) { changed = true }
+                  if try! bridge.receive(packet).changed { changed = true }
                 }
                 precondition(changed)
                 let committed = CACurrentMediaTime()

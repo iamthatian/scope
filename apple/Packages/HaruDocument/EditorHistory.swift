@@ -341,9 +341,9 @@ struct EditorHistoryPolicy: Equatable, Sendable {
 
 /// Rust owns ordering and branch invalidation. Only the platform can retain
 /// attributed fragments and live attachment references, indexed by event ID.
-private final class ReplicaHistory {
+final class NativeEditorReplica {
   let id = UUID().uuidString
-  private let bridge = EditorSession(executor: { haruCommand(input: $0) })
+  private lazy var bridge = EditorSession(executor: { haruCommand(input: $0) })
   private var revision: UInt64?
 
   func openIfNeeded(documentID: UUID, document: [String: Any]?) throws {
@@ -364,6 +364,22 @@ private final class ReplicaHistory {
     ])
     guard let value = response["revision"] as? NSNumber else { throw CocoaError(.coderReadCorrupt) }
     revision = value.uint64Value
+  }
+
+  func dispatch(documentID: UUID, source: [String: Any], transaction: [String: Any],
+                needsInput: Bool) throws -> [String: Any] {
+    let wasOpen = revision != nil
+    try openIfNeeded(documentID: documentID, document: source)
+    guard let revision, revision < UInt64.max else { throw CocoaError(.coderInvalidValue) }
+    var payload: [String: Any] = [
+      "sessionId": id, "expectedRevision": revision, "tx": transaction
+    ]
+    if wasOpen && needsInput { payload["input"] = source }
+    let response = try bridge.callRust(op: "sessionDispatch", payload: payload)
+    guard let next = response["sessionRevision"] as? NSNumber, next.uint64Value == revision + 1
+    else { throw CocoaError(.coderReadCorrupt) }
+    self.revision = next.uint64Value
+    return response
   }
 
   func request(_ operation: String, _ fields: [String: Any] = [:]) throws -> ([UUID], [UUID]) {
@@ -395,7 +411,8 @@ private final class ReplicaHistory {
   /// One Rust session per live document. Responders and composition remain
   /// view-local, and mounting another responder cannot reset the ledger.
   final class Ledger {
-    fileprivate var replica = ReplicaHistory()
+    fileprivate let replica: NativeEditorReplica
+    init(replica: NativeEditorReplica = NativeEditorReplica()) { self.replica = replica }
     fileprivate var payloads: [UUID: HistoryEvent] = [:]
     fileprivate var order: ([UUID], [UUID]) = ([], [])
     fileprivate var replaying = false
@@ -651,7 +668,7 @@ private final class ReplicaHistory {
   }
 
   func clear() {
-    ledger.replica = ReplicaHistory()
+    if !order.0.isEmpty || !order.1.isEmpty { guard commit("historyClear", [:]) else { return } }
     ledger.failure = nil
     ledger.endpoints.removeAllObjects()
     ledger.projectedBody = nil

@@ -2,13 +2,11 @@
 
 ## Rich documents
 
-Tasks, Notes and Journal share semantic document v2. A record has `richVersion: 2` and a nonempty `richBlocks` array. Each block has a stable ID, kind, text, local marks and ordered objects. Each line owns its terminating LF. An empty document and a trailing newline both end in an empty paragraph. Concatenating block text gives the exact `body` used for search. The `embeds` index must agree with the attachment references at object positions.
+Tasks, Notes and Journal write semantic document V3. The typed `richDocumentV3` tree carries stable node identities, inline marks, objects and table structure. The native block array, plain body, embed offsets and search fields are derived. A single line owns its terminating LF in the flat projection. A trailing newline yields a final empty paragraph.
 
-Marks and object positions use UTF-16 offsets within their block. Different mark kinds may overlap. Ranges cannot split surrogate pairs, overlap their own kind, or extend beyond the block. Each embedded object has a distinct occurrence ID. Media objects reference attachments, equations and diagrams retain source, and tables contain aligned rows of cells with local text and marks and optional column widths.
+Marks and objects use UTF-16 offsets. Ranges cannot split a surrogate pair. Inline media uses a separate occurrence identity for each placeholder. Equations and diagrams retain their source. Table cells have local text and marks. Repeated projection must keep the original IDs, including in multiline code.
 
-Apple clients use one contiguous TextKit projection and a block start index. A single edit replaces only the affected blocks. Compound edits rebuild the projection. Native clipboard fragments use v2 blocks. The Markdown parser returns temporary `richRuns` for interchange. Storage and replication reject v1 documents, including history and format 10 packets. Semantic edits persist v2 anchors in Loro and emit format 11. Unversioned plain input remains available for Markdown import.
-
-Loro format 11 uses nonexpanding identity and style spans on the shared text. An empty final paragraph has no character to anchor to, so its ID lives in the replica fields. The replica reconstructs the block array after merging. Markdown export projects local marks and serializes typed tables at the boundary.
+Native clipboard fragments still use block-local runs. Markdown import produces temporary runs. Historical data is validated before promotion. New semantic replica updates use format 12 and the existing domain, entity and update envelope. Older formats remain decodable for recovery. A legacy writer cannot replace an upgraded semantic tree.
 
 Run `cargo test -p haru-storage --test rich_documents` for encrypted reopen, rollback and recovery. With `HARU_EDITOR_FIXTURES` pointing to the directory containing CommonMark’s 652-example `spec.json`, append `-- --include-ignored` to check range validity and replica persistence across the corpus.
 

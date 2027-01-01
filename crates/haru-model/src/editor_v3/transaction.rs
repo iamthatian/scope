@@ -362,7 +362,6 @@ pub struct EditorEngine {
     pub doc: DocumentV3,
     pub revision: u64,
     pub selection: Selection,
-    next_id_seq: u64,
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
 }
@@ -376,16 +375,13 @@ impl EditorEngine {
             doc,
             revision: 0,
             selection: Selection::caret(first_id.0, 0),
-            next_id_seq: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         })
     }
 
     pub fn allocate_id(&mut self, prefix: &str) -> NodeId {
-        let id = format!("{prefix}-{}", self.next_id_seq);
-        self.next_id_seq += 1;
-        NodeId::new(id)
+        NodeId::new(format!("{prefix}-{}", uuid::Uuid::new_v4()))
     }
 
     pub fn can_undo(&self) -> bool {
@@ -857,12 +853,14 @@ fn apply_step(
                 return Err("WrapInList target must be a paragraph".into());
             };
             let paragraph = Node {
+                native: None,
                 id: content_id.clone(),
                 kind: NodeKind::Paragraph {
                     content: content.clone(),
                 },
             };
             let item = Node {
+                native: None,
                 id: item_id.clone(),
                 kind: NodeKind::ListItem {
                     checked: if *list_kind == ListKind::Checklist {
@@ -882,6 +880,7 @@ fn apply_step(
                 ListKind::Checklist => NodeKind::Checklist { items: vec![item] },
             };
             doc.nodes[index] = Node {
+                native: None,
                 id: list_id.clone(),
                 kind,
             };
@@ -978,6 +977,7 @@ fn apply_step(
             items.insert(
                 index + 1,
                 Node {
+                    native: None,
                     id: new_item_id.clone(),
                     kind: NodeKind::ListItem {
                         checked,
@@ -1052,6 +1052,7 @@ fn apply_step(
                     }
                     content.marks = left_marks;
                     let new_node = Node {
+                        native: None,
                         id: new_node_id.clone(),
                         kind: NodeKind::Paragraph {
                             content: TextContent {
@@ -1227,8 +1228,14 @@ fn apply_step(
             first,
             count,
         } => {
-            let source = super::v2::migrate_from_v2(blocks)?;
-            if source != *doc {
+            // Validate the compatibility projection without re-migrating the
+            // full document. This remains an exact stale-source check.
+            let projected = super::v2::project_to_v2_derived(doc)?;
+            let source_matches = projected
+                .as_ref()
+                .is_some_and(|(projected_blocks, _)| projected_blocks == blocks)
+                || super::v2::migrate_from_v2(blocks).is_ok_and(|source| source == *doc);
+            if !source_matches {
                 return Err("List command source is stale or does not match the V3 document".into());
             }
             let mut patched_blocks = blocks.clone();
@@ -1315,7 +1322,10 @@ fn apply_step(
                     }
                 }
             }
-            let next = super::v2::migrate_from_v2(&patched_blocks)?;
+            let next = match bounded_list_reconcile(doc, blocks, &patched_blocks, *first, end) {
+                Some(next) => next,
+                None => super::v2::migrate_from_v2(&patched_blocks)?,
+            };
             let existing = collect_ids(&doc.nodes);
             let resulting = collect_ids(&next.nodes);
             removed.extend(existing.difference(&resulting).cloned());
@@ -1323,6 +1333,89 @@ fn apply_step(
         }
     }
     Ok(())
+}
+
+/// Re-migrate only the complete normalization group touched by a list command.
+/// Returns `None` when source-to-node mapping is ambiguous, allowing the caller
+/// to retain the conservative full-document migration path.
+fn bounded_list_reconcile(
+    doc: &DocumentV3,
+    source: &Value,
+    patched: &Value,
+    first: usize,
+    end: usize,
+) -> Option<DocumentV3> {
+    let source = source.as_array()?;
+    let patched = patched.as_array()?;
+    if source.len() != patched.len() || first >= end || end > source.len() {
+        return None;
+    }
+    let mut lower = first;
+    let mut upper = end;
+    // Include complete old and new grouped runs. List commands can turn a
+    // paragraph into a list or split a list, so both projections participate.
+    loop {
+        let before = (lower, upper);
+        while lower > 0 && grouped_block_kind(&source[lower - 1], &patched[lower - 1]) {
+            lower -= 1;
+        }
+        while upper < source.len() && grouped_block_kind(&source[upper], &patched[upper]) {
+            upper += 1;
+        }
+        if before == (lower, upper) {
+            break;
+        }
+    }
+    let first_id = source[lower].get("id")?.as_str()?;
+    let last_id = source[upper - 1].get("id")?.as_str()?;
+    let start_node = top_level_node_for_source_id(&doc.nodes, first_id)?;
+    let end_node = top_level_node_for_source_id(&doc.nodes, last_id)?;
+    if start_node > end_node {
+        return None;
+    }
+    // Every source block in the expanded range must map into the same ordered
+    // top-level span. This rejects nested-only and otherwise ambiguous ranges.
+    for block in &source[lower..upper] {
+        let id = block.get("id")?.as_str()?;
+        let index = top_level_node_for_source_id(&doc.nodes, id)?;
+        if index < start_node || index > end_node {
+            return None;
+        }
+    }
+    let converted =
+        super::v2::migrate_from_v2(&Value::Array(patched[lower..upper].to_vec())).ok()?;
+    let mut result = doc.clone();
+    result.nodes.splice(start_node..=end_node, converted.nodes);
+    Some(result)
+}
+
+fn grouped_block_kind(source: &Value, patched: &Value) -> bool {
+    [source, patched].into_iter().any(|block| {
+        matches!(
+            block.get("kind").and_then(Value::as_str),
+            Some("list" | "quote" | "code")
+        )
+    })
+}
+
+fn top_level_node_for_source_id(nodes: &[Node], source_id: &str) -> Option<usize> {
+    fn contains(nodes: &[Node], id: &str) -> bool {
+        nodes.iter().any(|node| {
+            node.id.as_str() == id
+                || node
+                    .children()
+                    .is_some_and(|children| contains(children, id))
+        })
+    }
+    let mut found = None;
+    for (index, node) in nodes.iter().enumerate() {
+        if contains(std::slice::from_ref(node), source_id) {
+            if found.replace(index).is_some() {
+                return None;
+            }
+        }
+    }
+    found
 }
 
 fn has_list_prefix(prefix: &str) -> bool {
@@ -1447,9 +1540,12 @@ mod list_reconcile_tests {
         let paragraph = &items[0].children().unwrap()[0];
         assert_eq!(paragraph.id.as_str(), "p1:p");
         assert_eq!(node_text(paragraph), Some("Alpha"));
-        assert!(paragraph.text_content().unwrap().marks.iter().any(|mark| {
-            mark.kind == MarkKind::Bold && mark.start == 0 && mark.length == 5
-        }));
+        assert!(paragraph
+            .text_content()
+            .unwrap()
+            .marks
+            .iter()
+            .any(|mark| { mark.kind == MarkKind::Bold && mark.start == 0 && mark.length == 5 }));
     }
 
     #[test]
@@ -1502,7 +1598,144 @@ mod list_reconcile_tests {
         let blocks = json!([{"id":"p1","kind":"paragraph","text":"Alpha","marks":[],"objects":[]}]);
         let doc = super::super::v2::migrate_from_v2(&blocks).unwrap();
         let mut engine = EditorEngine::new(doc.clone()).unwrap();
-        let stale = json!([{"id":"p1","kind":"paragraph","text":"Changed","marks":[],"objects":[]}]);
+        let stale =
+            json!([{"id":"p1","kind":"paragraph","text":"Changed","marks":[],"objects":[]}]);
+        assert!(apply_list_command(
+            &mut engine,
+            stale,
+            "bullet",
+            0,
+            1,
+            Selection::caret("p1:p", 0),
+        )
+        .is_err());
+        assert_eq!(engine.doc, doc);
+        assert_eq!(engine.revision, 0);
+    }
+
+    #[test]
+    fn bounded_list_reconcile_expands_merged_and_split_runs() {
+        let blocks = json!([
+            {"id":"before","kind":"paragraph","text":"Before","marks":[],"objects":[]},
+            {"id":"one","kind":"list","text":"• One","marks":[],"objects":[]},
+            {"id":"two","kind":"paragraph","text":"Two","marks":[],"objects":[]},
+            {"id":"after","kind":"paragraph","text":"After","marks":[],"objects":[]}
+        ]);
+        let doc = super::super::v2::migrate_from_v2(&blocks).unwrap();
+        let patched_merge = json!([
+            {"id":"before","kind":"paragraph","text":"Before","marks":[],"objects":[]},
+            {"id":"one","kind":"list","text":"• One","marks":[],"objects":[]},
+            {"id":"two","kind":"list","text":"• Two","marks":[],"objects":[]},
+            {"id":"after","kind":"paragraph","text":"After","marks":[],"objects":[]}
+        ]);
+        let bounded_merge = bounded_list_reconcile(&doc, &blocks, &patched_merge, 2, 3).unwrap();
+        assert_eq!(
+            bounded_merge,
+            super::super::v2::migrate_from_v2(&patched_merge).unwrap()
+        );
+        let mut engine = EditorEngine::new(doc).unwrap();
+        apply_list_command(
+            &mut engine,
+            blocks.clone(),
+            "bullet",
+            2,
+            1,
+            Selection::caret("two:p", 0),
+        )
+        .unwrap();
+        let merged = engine.doc.clone();
+        let list = merged
+            .nodes
+            .iter()
+            .find(|node| matches!(node.kind, NodeKind::BulletList { .. }))
+            .unwrap();
+        let NodeKind::BulletList { items } = &list.kind else {
+            unreachable!()
+        };
+        assert_eq!(items.len(), 2);
+        assert!(merged.nodes.iter().any(|node| node.id.as_str() == "before"));
+        assert!(merged.nodes.iter().any(|node| node.id.as_str() == "after"));
+
+        let merged_blocks = super::super::v2::project_to_v2_derived(&merged)
+            .unwrap()
+            .unwrap()
+            .0;
+        let mut patched_split = merged_blocks.clone();
+        patched_split[2]["kind"] = json!("paragraph");
+        patched_split[2]["text"] = json!("Two");
+        let bounded_split =
+            bounded_list_reconcile(&merged, &merged_blocks, &patched_split, 2, 3).unwrap();
+        assert_eq!(
+            bounded_split,
+            super::super::v2::migrate_from_v2(&patched_split).unwrap()
+        );
+        apply_list_command(
+            &mut engine,
+            merged_blocks,
+            "bullet",
+            2,
+            1,
+            Selection::caret("two:p", 0),
+        )
+        .unwrap();
+        assert!(engine
+            .doc
+            .nodes
+            .iter()
+            .any(|node| node.id.as_str() == "before"));
+        assert!(engine
+            .doc
+            .nodes
+            .iter()
+            .any(|node| node.id.as_str() == "after"));
+        assert!(engine
+            .doc
+            .nodes
+            .iter()
+            .any(|node| node.id.as_str() == "two"));
+    }
+
+    #[test]
+    fn canonical_native_projection_uses_bounded_list_reconcile() {
+        let seed = json!([
+            {"id":"before","kind":"paragraph","text":"Before\n","marks":[],"objects":[]},
+            {"id":"one","kind":"list","text":"• One\n","marks":[],"objects":[]},
+            {"id":"two","kind":"paragraph","text":"Two\n","marks":[],"objects":[]},
+            {"id":"after","kind":"paragraph","text":"After","marks":[],"objects":[]}
+        ]);
+        let doc = super::super::v2::migrate_from_v2(&seed).unwrap();
+        let (source, _) = super::super::v2::project_to_v2_derived(&doc).unwrap().unwrap();
+        let mut patched = source.clone();
+        let values = patched.as_array_mut().unwrap();
+        values[2]["kind"] = json!("list");
+        values[2]["text"] = json!("• Two\n");
+        let bounded = bounded_list_reconcile(&doc, &source, &patched, 2, 3).unwrap();
+        assert_eq!(bounded, super::super::v2::migrate_from_v2(&patched).unwrap());
+        let mut engine = EditorEngine::new(doc).unwrap();
+        apply_list_command(
+            &mut engine,
+            source,
+            "bullet",
+            2,
+            1,
+            Selection::caret("two:p", 0),
+        )
+        .unwrap();
+        assert_eq!(engine.doc, bounded);
+    }
+
+    #[test]
+    fn list_command_rejects_stale_source_outside_target_range() {
+        let blocks = json!([
+            {"id":"p1","kind":"paragraph","text":"Alpha","marks":[],"objects":[]},
+            {"id":"p2","kind":"paragraph","text":"Beta","marks":[],"objects":[]}
+        ]);
+        let doc = super::super::v2::migrate_from_v2(&blocks).unwrap();
+        let mut engine = EditorEngine::new(doc.clone()).unwrap();
+        let stale = json!([
+            {"id":"p1","kind":"paragraph","text":"Alpha","marks":[],"objects":[]},
+            {"id":"p2","kind":"paragraph","text":"Changed outside selection","marks":[],"objects":[]}
+        ]);
         assert!(apply_list_command(
             &mut engine,
             stale,

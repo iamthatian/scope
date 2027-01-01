@@ -26,14 +26,14 @@ struct EpochKeys: Codable, Sendable {
 
 struct SecurityManifest: Codable, Sendable {
   struct FormatPolicy: Codable, Equatable, Sendable {
-    var formatEpoch: UInt32 = 2
-    var minReader: UInt32 = 1
-    var minWriter: UInt32 = 2
+    var formatEpoch: UInt32 = 3
+    var minReader: UInt32 = 3
+    var minWriter: UInt32 = 3
 
-    static let currentReaderCapability: UInt32 = 2
-    static let currentWriterCapability: UInt32 = 2
+    static let currentReaderCapability: UInt32 = 3
+    static let currentWriterCapability: UInt32 = 3
 
-    var canReadLocally: Bool { minReader <= Self.currentReaderCapability }
+    var canReadLocally: Bool { formatEpoch <= Self.currentReaderCapability && minReader <= Self.currentReaderCapability }
     var canWriteLocally: Bool { minWriter <= Self.currentWriterCapability }
   }
   struct Policy: Codable, Equatable, Sendable {
@@ -108,7 +108,7 @@ struct SecuritySession: Sendable {
     let library = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
     let keys = EpochKeys(keys: [1: SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }])
     let manifest = SecurityManifest(
-      policy: .init(), library: library, owner: owner,
+      policy: .init(format: .init()), library: library, owner: owner,
       account: account, domain: local.domain, initial: nil, recovery: Data(), recipients: [])
     return try encode(manifest, keys: keys, owner: local, devices: [])
   }
@@ -123,8 +123,6 @@ struct SecuritySession: Sendable {
     }
     let encoder = JSONEncoder()
     let bytes = try encoder.encode(keys)
-    let bootstrap = try owner.bootstrap()
-    let id = Data(SHA256.hash(data: bootstrap))
     m.initial = m.policy.epoch == 1 ? bytes : nil
     m.recovery = try owner.envelope(
       true, bytes, purpose: "keyring", name: "owner",
@@ -142,6 +140,14 @@ struct SecuritySession: Sendable {
           .init(device: device, encapsulation: sender.encapsulatedKey, wrapped: wrapped))
       }
     }
+    return try signManifest(m, owner: owner)
+  }
+  private static func signManifest(_ m: SecurityManifest, owner: LibraryProtection) throws -> Data {
+    let encoder = JSONEncoder()
+    let signer = try signing(owner)
+    guard signer.publicKey.rawRepresentation == m.owner else { throw CocoaError(.fileWriteNoPermission) }
+    let bootstrap = try owner.bootstrap()
+    let id = Data(SHA256.hash(data: bootstrap))
     let body = try encoder.encode(m)
     let signed = try encoder.encode(
       SecurityManifest.Signed(body: body, signature: signer.signature(for: body)))
@@ -206,6 +212,19 @@ struct SecuritySession: Sendable {
       local: local, manifest: m, keys: keys, canManage: owner,
       pin: .init(owner: m.owner, library: m.library, policy: m.policy, digest: digest))
   }
+  /// Change only the signed document format. Retain the key generation,
+  /// recipients, recovery data and phase exactly as enrolled.
+  func upgradeDocumentFormat(owner: LibraryProtection) throws -> Data {
+    guard canManage, manifest.policy.generation < UInt64.max else {
+      throw LibraryProtection.Failure("The library owner must upgrade Haru before this device can sync changes. Local edits are preserved.")
+    }
+    var next = manifest
+    next.policy.generation += 1
+    next.policy.format = .init()
+    try next.validate(pin, digest: pin.digest, write: true)
+    return try Self.signManifest(next, owner: owner)
+  }
+
   func change(
     owner: LibraryProtection, devices: [Data], rotate: Bool, phase: Int? = nil,
     retire: Bool = false

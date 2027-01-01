@@ -56,15 +56,6 @@ import UIKit
 @MainActor private func checkNativeV3Persistence() {
   let root = ProcessInfo.processInfo.environment["HARU_TEST_DIR"] ?? NSTemporaryDirectory()
   let path = URL(fileURLWithPath: root).appendingPathComponent("native-v3-\(UUID().uuidString).sqlite").path
-  let previousStorage = getenv("HARU_EDITOR_V3_STORAGE").map { String(cString: $0) }
-  setenv("HARU_EDITOR_V3_STORAGE", "1", 1)
-  HaruEditorV3Flags.setStorageV3EnabledForTesting(true)
-  defer {
-    HaruEditorV3Flags.setStorageV3EnabledForTesting(nil)
-    if let previousStorage { setenv("HARU_EDITOR_V3_STORAGE", previousStorage, 1) }
-    else { unsetenv("HARU_EDITOR_V3_STORAGE") }
-  }
-
   let editor = ListTextView(usingTextLayoutManager: true)
   editor.isRichText = true
   editor.loadRich("", runs: [], embeds: [])
@@ -76,7 +67,7 @@ import UIKit
   let snapshot = editor.projection.publication(in: editor.textStorage!)
   var note = Note(title: "Native V3 checklist", body: snapshot.body)
   note.revision = 1
-  note.setSemanticRuns(snapshot.runs)
+  try! note.setSemanticRuns(snapshot.runs)
   precondition(note.richVersion == .v3 && note.richDocumentV3 != nil)
   let payload = String(data: try! JSONEncoder().encode(note), encoding: .utf8)!
   let context = HaruContext(domain: "Notes", path: path, index: nil, now: Date().timeIntervalSince1970)
@@ -237,13 +228,18 @@ import UIKit
   precondition(afterRelocateIDs.first == "h-one")
 
   // 6. Live OutlineNavigatorModel (EditorSession + VisibilityState + Rust outline commands)
-  let nav = OutlineNavigatorModel()
-  nav.sync(
-    noteID: "note-outline-1",
-    revision: 1,
-    body: "# Architecture\n## Model\nModel body\n## Rendering\n### TextKit\nTextKit body",
-    richBlocks: nil
-  )
+  let outlineDocument = EditorSession.DocumentState()
+  let nav = OutlineNavigatorModel(document: outlineDocument)
+  let outlineBody = "Architecture\nModel\nModel body\nRendering\nTextKit\nTextKit body"
+  let headingRuns = ["Architecture", "Model", "Rendering", "TextKit"].enumerated().map { index, title in
+    let range = (outlineBody as NSString).range(of: title)
+    return RichRun(kind: "heading", start: range.location, length: range.length,
+      value: ["1", "2", "2", "3"][index])
+  }
+  let outlineBlocks = SemanticBlocks(body: outlineBody, runs: headingRuns,
+    embeds: [], previous: nil, edit: nil)
+  nav.sync(noteID: "note-outline-1", revision: 1, body: outlineBody,
+    richBlocks: outlineBlocks, document: outlineDocument, typed: try! SemanticDocumentV3.converting(outlineBlocks))
   precondition(nav.entries.count == 4)
   precondition(nav.entries[0].title == "Architecture" && nav.entries[0].level == 1)
   nav.cycleVisibility(headingID: nav.entries[0].id)
@@ -255,7 +251,9 @@ import UIKit
   nav.widen()
   precondition(nav.narrowedTitle == nil)
   let promoted = nav.applyOutlineCommand("Promote", headingID: nav.entries[2].id)
-  precondition(promoted != nil && promoted!.contains("# Rendering") && promoted!.contains("## TextKit"))
+  precondition(promoted == outlineBody && nav.entries[2].level == 1 && nav.entries[3].level == 2)
+  precondition(nav.committedPayload != nil && nav.nativeBlocks?.runs.filter { $0.kind == "heading" }
+    .map(\.value) == ["1", "2", "1", "2"])
 
   let richBody = "One\n☑ Keep\n  • Nested\nTwo\nTail"
   let secondHeading = (richBody as NSString).range(of: "Two")
@@ -264,14 +262,16 @@ import UIKit
     RichRun(kind: "heading", start: secondHeading.location, length: 3, value: "1"),
     RichRun(kind: "bold", start: 6, length: 4, value: "1")
   ], embeds: [], previous: nil, edit: nil)
-  nav.sync(noteID: "rich", revision: 2, body: richBody, richBlocks: blocks)
+  let richDocument = EditorSession.DocumentState()
+  nav.sync(noteID: "rich", revision: 2, body: richBody, richBlocks: blocks, document: richDocument)
+  precondition(nav.session.document === richDocument)
   precondition(nav.entries.count == 2 && nav.entries[1].utf16Offset == secondHeading.location)
   let moved = nav.applyOutlineCommand("MoveUp", headingID: nav.entries[1].id)
   precondition(moved == "Two\nTail\nOne\n☑ Keep\n  • Nested", "Outline move lost list content: \(String(describing: moved))")
   precondition(nav.nativeBlocks?.blocks.map(\.id) == [3, 4, 0, 1, 2].map { blocks.blocks[$0].id })
   precondition(nav.nativeBlocks?.runs.contains { $0.kind == "bold" && $0.start == 15 } == true)
 
-  let peerOutline = OutlineNavigatorModel()
+  let peerOutline = OutlineNavigatorModel(document: richDocument)
   let revisionAfterMove = nav.session.revision
   peerOutline.sync(noteID: "rich", revision: 2, body: richBody, richBlocks: blocks,
     document: nav.session.document)
@@ -281,39 +281,205 @@ import UIKit
   precondition(nav.session.document === peerOutline.session.document)
   precondition(nav.session !== peerOutline.session)
 
-  // 7. V3 Storage Feature Flag gating `SemanticVersion` (.v2 default, .v3 when enabled)
-  precondition(!HaruEditorV3Flags.storageV3Enabled)
-  HaruEditorV3Flags.setStorageV3EnabledForTesting(true)
-  precondition(HaruEditorV3Flags.storageV3Enabled)
-  var sampleNote = Note(title: "V3 Flag Test", body: "Hello")
-  sampleNote.setSemanticRuns([])
+  // Entity writes always produce a validated V3 payload and preserve it across coding.
+  var sampleNote = Note(title: "V3 Entity Test", body: "Hello")
+  try! sampleNote.setSemanticRuns([])
   precondition(sampleNote.richVersion == .v3 && sampleNote.richDocumentV3 != nil)
   let reopened = try! JSONDecoder().decode(Note.self, from: JSONEncoder().encode(sampleNote))
   precondition(reopened.richDocumentV3 == sampleNote.richDocumentV3)
+  let maxUnsignedMetadata = Data(#"{"version":3,"nodes":[{"id":"p","kind":"paragraph","native":{"counter":18446744073709551615}}]}"#.utf8)
+  let metadata = try! JSONDecoder().decode(SemanticDocumentV3.self, from: maxUnsignedMetadata)
+  let metadataRoundTrip = String(data: try! JSONEncoder().encode(metadata), encoding: .utf8)!
+  precondition(metadataRoundTrip.contains("18446744073709551615"), "V3 metadata UInt64 changed during Codable round-trip")
+  let originalText = "Before\nA🌱lpha\nAfter"
+  let originalBlocks = SemanticBlocks(body: originalText, runs: [], embeds: [], previous: nil, edit: nil)
+  let originalV3 = try! SemanticDocumentV3.converting(originalBlocks)
+  let nsOriginal = originalText as NSString
+  let replaced = nsOriginal.range(of: "🌱")
+  let updatedText = nsOriginal.replacingCharacters(in: replaced, with: "e\u{301}")
+  let unicodeEdit = EditorPositionMap(removed: replaced, insertedLength: "e\u{301}".utf16.count)
+  let updatedBlocks = SemanticBlocks(body: updatedText, runs: [], embeds: [], previous: originalBlocks, edit: unicodeEdit)
+  let incrementalV3 = try! SemanticDocumentV3.converting(updatedBlocks,
+    previous: originalBlocks, document: originalV3)
+  let fullV3 = try! SemanticDocumentV3.converting(updatedBlocks)
+  let originalNodes = try! originalV3.dictionary()["nodes"] as! [[String: Any]]
+  let incrementalNodes = try! incrementalV3.dictionary()["nodes"] as! [[String: Any]]
+  func paragraphText(_ node: [String: Any]) -> String {
+    let content = node["content"] as! [String: Any]
+    return content["text"] as! String
+  }
+  precondition(incrementalV3 == fullV3, "Incremental UTF-16 conversion differs from full conversion")
+  precondition(originalNodes[0]["id"] as? String == incrementalNodes[0]["id"] as? String
+    && originalNodes[2]["id"] as? String == incrementalNodes[2]["id"] as? String,
+    "Incremental conversion changed sibling node IDs")
+  precondition(paragraphText(originalNodes[1]) == "A🌱lpha"
+    && paragraphText(incrementalNodes[1]) == "Ae\u{301}lpha",
+    "Incremental conversion lost old/new Unicode text")
+  let splitText = (updatedText as NSString).replacingCharacters(in: NSRange(location: 7, length: 0), with: "\n")
+  let splitBlocks = SemanticBlocks(body: splitText, runs: [], embeds: [], previous: updatedBlocks,
+    edit: EditorPositionMap(removed: NSRange(location: 7, length: 0), insertedLength: 1))
+  let splitV3 = try! SemanticDocumentV3.converting(splitBlocks, previous: updatedBlocks, document: incrementalV3)
+  precondition(splitV3 == (try! SemanticDocumentV3.converting(splitBlocks)))
+  let joinedV3 = try! SemanticDocumentV3.converting(updatedBlocks, previous: splitBlocks, document: splitV3)
+  precondition(joinedV3 == fullV3)
+
+  // Grouped native blocks are normalized only as their affected group. The
+  // surrounding semantic roots and the complete result must match a full
+  // conversion for list, quote and code edits.
+  let groupedText = "Before\n• one\n• two\n• three\nBetween\nQuote one\nQuote two\nAfter quote\nCode one\nCode two\nCode three\nAfter\n"
+  let groupedNS = groupedText as NSString
+  var groupedRuns = [RichRun]()
+  for needle in ["Quote one", "Quote two"] {
+    let range = groupedNS.range(of: needle)
+    groupedRuns.append(RichRun(kind: "quote", start: range.location,
+      length: needle.utf16.count, value: "1"))
+  }
+  for needle in ["Code one", "Code two", "Code three"] {
+    let range = groupedNS.range(of: needle)
+    groupedRuns.append(RichRun(kind: "fence", start: range.location,
+      length: needle.utf16.count, value: "swift"))
+  }
+  let groupedBlocks = SemanticBlocks(body: groupedText, runs: groupedRuns, embeds: [], previous: nil, edit: nil)
+  let groupedV3 = try! SemanticDocumentV3.converting(groupedBlocks)
+  let groupedSource = groupedText as NSString
+  let groupedCases: [(String, Int)] = [("two", 3), ("Quote two", 2), ("Code two", 3)]
+  for (needle, expectedBlockCount) in groupedCases {
+    let target = groupedSource.range(of: needle)
+    precondition(target.location != NSNotFound)
+    let changedText = groupedSource.replacingCharacters(in: target, with: String(repeating: "X", count: target.length))
+    let changedMap = EditorPositionMap(removed: target, insertedLength: target.length)
+    let changedBlocks = SemanticBlocks(body: changedText, runs: groupedRuns, embeds: [],
+      previous: groupedBlocks, edit: changedMap)
+    var convertedCounts = [Int]()
+    let changedDocument = try! SemanticDocumentV3.converting(changedBlocks,
+      previous: groupedBlocks, document: groupedV3,
+      onConvertedBlockCount: { convertedCounts.append($0) })
+    let fullDocument = try! SemanticDocumentV3.converting(changedBlocks)
+    precondition(changedDocument == fullDocument,
+      "Incremental grouped conversion differed from full conversion for \(needle)")
+    precondition(convertedCounts == [expectedBlockCount],
+      "Expected bounded \(needle) conversion of \(expectedBlockCount) blocks, got \(convertedCounts)")
+    let oldNodes = try! groupedV3.dictionary()["nodes"] as! [[String: Any]]
+    let newNodes = try! changedDocument.dictionary()["nodes"] as! [[String: Any]]
+    precondition(oldNodes.first?["id"] as? String == newNodes.first?["id"] as? String
+      && oldNodes.last?["id"] as? String == newNodes.last?["id"] as? String,
+      "Grouped edit changed an unrelated sibling identity")
+  }
+  let listLine = groupedSource.range(of: "two\n")
+  let splitAt = listLine.location + listLine.length - 1
+  let splitMap = EditorPositionMap(removed: NSRange(location: splitAt, length: 0), insertedLength: 1)
+  let splitListText = groupedSource.replacingCharacters(in: splitMap.removed, with: "\n")
+  func mapRuns(_ runs: [RichRun], through map: EditorPositionMap) -> [RichRun] {
+    runs.map { run in
+      var mapped = run
+      let range = map.map(run.range)
+      mapped.start = range.location
+      mapped.length = range.length
+      return mapped
+    }
+  }
+  let splitListBlocks = SemanticBlocks(body: splitListText, runs: mapRuns(groupedRuns, through: splitMap), embeds: [],
+    previous: groupedBlocks,
+    edit: splitMap)
+  let splitListV3 = try! SemanticDocumentV3.converting(splitListBlocks,
+    previous: groupedBlocks, document: groupedV3)
+  precondition(splitListV3 == (try! SemanticDocumentV3.converting(splitListBlocks)),
+    "List split changed grouped semantic conversion")
+  let joinMap = EditorPositionMap(removed: NSRange(location: splitAt, length: 1), insertedLength: 0)
+  let joinedListText = (splitListText as NSString).replacingCharacters(in: joinMap.removed, with: "")
+  let joinedListBlocks = SemanticBlocks(body: joinedListText,
+    runs: mapRuns(mapRuns(groupedRuns, through: splitMap), through: joinMap), embeds: [],
+    previous: splitListBlocks,
+    edit: joinMap)
+  let joinedListV3 = try! SemanticDocumentV3.converting(joinedListBlocks,
+    previous: splitListBlocks, document: splitListV3)
+  precondition(joinedListV3 == (try! SemanticDocumentV3.converting(joinedListBlocks)),
+    "List join changed grouped semantic conversion")
+
+  let mediaText = "Before\n\u{fffc}\nAfter\n"
+  let mediaBlocks = SemanticBlocks(body: mediaText, runs: [],
+    embeds: [DocumentEmbed(offset: 7, id: "media-before")], previous: nil, edit: nil)
+  let mediaV3 = try! SemanticDocumentV3.converting(mediaBlocks)
+  let updatedMediaBlocks = SemanticBlocks(body: mediaText, runs: [],
+    embeds: [DocumentEmbed(offset: 7, id: "media-after")], previous: mediaBlocks, edit: nil)
+  var mediaCounts = [Int]()
+  let updatedMediaV3 = try! SemanticDocumentV3.converting(updatedMediaBlocks,
+    previous: mediaBlocks, document: mediaV3, onConvertedBlockCount: { mediaCounts.append($0) })
+  precondition(updatedMediaV3 == (try! SemanticDocumentV3.converting(updatedMediaBlocks))
+    && mediaCounts == [1], "Media object update did not use one bounded block conversion")
+
+  let oldTable = HaruTableBlock(alignments: [.left],
+    header: HaruTableRow(strings: ["Name"]), rows: [HaruTableRow(strings: ["Old"])])
+  let newTable = HaruTableBlock(alignments: [.left],
+    header: HaruTableRow(strings: ["Name"]), rows: [HaruTableRow(strings: ["New"])])
+  let tableText = "Before\n\u{fffc}\nAfter\n"
+  func tablePayload(_ table: HaruTableBlock) -> String {
+    String(data: try! JSONEncoder().encode(table), encoding: .utf8)!
+  }
+  let tableRuns = [RichRun(kind: "payload", start: 7, length: 1, value: tablePayload(oldTable))]
+  let tableBlocks = SemanticBlocks(body: tableText, runs: tableRuns, embeds: [], previous: nil, edit: nil)
+  let tableV3 = try! SemanticDocumentV3.converting(tableBlocks)
+  let updatedTableBlocks = SemanticBlocks(body: tableText,
+    runs: [RichRun(kind: "payload", start: 7, length: 1, value: tablePayload(newTable))],
+    embeds: [], previous: tableBlocks, edit: nil)
+  var tableCounts = [Int]()
+  let updatedTableV3 = try! SemanticDocumentV3.converting(updatedTableBlocks,
+    previous: tableBlocks, document: tableV3, onConvertedBlockCount: { tableCounts.append($0) })
+  precondition(updatedTableV3 == (try! SemanticDocumentV3.converting(updatedTableBlocks))
+    && tableCounts == [1], "Table object update did not use one bounded block conversion")
+
+  let tableStorage = NSTextStorage(attributedString: NSAttributedString(string: tableText))
+  let tableSlot = NSRange(location: 7, length: 1)
+  tableStorage.addAttribute(RichRun.key("payload"), value: tablePayload(oldTable), range: tableSlot)
+  let tableProjection = EditorProjection()
+  var publicationCounts = [Int]()
+  tableProjection.onV3ConversionBlockCount = { publicationCounts.append($0) }
+  let initialTablePublication = tableProjection.publication(in: tableStorage)
+  precondition(initialTablePublication.typed == (try! SemanticDocumentV3.converting(initialTablePublication.nativeBlocks)))
+  publicationCounts.removeAll()
+  tableStorage.addAttribute(RichRun.key("payload"), value: tablePayload(newTable), range: tableSlot)
+  tableProjection.invalidate()
+  let updatedTablePublication = tableProjection.publication(in: tableStorage)
+  precondition(updatedTablePublication.typed == (try! SemanticDocumentV3.converting(updatedTablePublication.nativeBlocks))
+    && publicationCounts == [1],
+    "EditorProjection publication converted the whole document for a table-object change")
+  let tableSession = EditorSession(executor: { haruCommand(input: $0) })
+  try! tableSession.synchronizeRecord(id: "table-projection", revision: 1, body: tableText,
+    blocks: initialTablePublication.nativeBlocks, typed: initialTablePublication.typed)
+  try! tableSession.synchronizeRecord(id: "table-projection", revision: 2, body: tableText,
+    blocks: updatedTablePublication.nativeBlocks, typed: updatedTablePublication.typed)
+  let expectedTableData = try! JSONSerialization.data(withJSONObject: updatedTablePublication.typed!.dictionary(),
+    options: [.sortedKeys])
+  let actualTableData = try! JSONSerialization.data(withJSONObject: tableSession.documentJSON!,
+    options: [.sortedKeys])
+  precondition(actualTableData == expectedTableData,
+    "EditorSession did not adopt the bounded table projection publication")
+
   let second = EditorSession(document: session.document, executor: { haruCommand(input: $0) })
   second.rebuildProjection()
-  try! second.adoptSelection(anchor: 0, head: 1)
-  let firstBefore = session.selection
   try! session.adoptSelection(anchor: nativeOff, head: nativeOff)
-  precondition(firstBefore == nil && second.selection?["kind"] as? String == "text")
+  let firstBefore = session.selection as NSDictionary?
+  try! second.adoptSelection(anchor: 0, head: 1)
+  precondition(firstBefore == (session.selection as NSDictionary?)
+    && second.selection?["kind"] as? String == "text"
+    && (second.selection?["head"] as? [String: Any])?["offset"] as? Int == 1)
   let edit: [String: Any] = ["step": "replaceText", "node_id": "p-body",
     "start": 0, "removed_len": 0, "text": "x"]
   try! session.dispatchStructural(steps: [edit], origin: "nativeTyping")
   precondition(second.revision == session.revision && second.projectedRevision != session.revision)
   precondition((try? second.dispatchStructural(steps: [edit])) == nil)
   precondition((session.selection?["head"] as? [String: Any])?["offset"] as? Int == 6)
-  HaruEditorV3Flags.setStorageV3EnabledForTesting(false)
-  sampleNote.setSemanticRuns([])
+  try! sampleNote.setSemanticRuns([])
   precondition(sampleNote.richVersion == .v3 && sampleNote.richDocumentV3 == reopened.richDocumentV3)
   sampleNote.body = "Edited"
-  sampleNote.setSemanticRuns([])
+  try! sampleNote.setSemanticRuns([])
   precondition(sampleNote.richVersion == .v3 && sampleNote.richDocumentV3 != reopened.richDocumentV3)
   var legacy = Note(title: "Legacy", body: "Hello")
-  legacy.setSemanticRuns([])
-  precondition(legacy.richVersion == .v2 && legacy.richDocumentV3 == nil)
-  HaruEditorV3Flags.setStorageV3EnabledForTesting(nil)
+  legacy.richVersion = .v2
+  try! legacy.setSemanticRuns([])
+  precondition(legacy.richVersion == .v3 && legacy.richDocumentV3 != nil)
 
-  print("PASS Editor V3 UniFFI session, ProjectionIndex, VisibilityState, CompositionCoordinator, ExtensionRegistry, OutlineNavigator & V3 Storage Flag")
+  print("PASS Editor V3 session, typed entity persistence, ProjectionIndex, VisibilityState, CompositionCoordinator, ExtensionRegistry & OutlineNavigator")
 }
 
 #if os(macOS)
@@ -415,6 +581,28 @@ import UIKit
     precondition(styled.attribute(RichRun.key("bold"), at: 4, effectiveRange: nil) as? String == "1")
     precondition(ListProjection.applyPrefixes("outdent", to: styled, caret: 4) == 2)
     precondition(styled.string == "☑ 🌱\n• Next")
+    precondition(ListProjection.selectionAfterPrefixes(NSRange(location: 2, length: 14),
+      command: "indent", in: "• Parent\n• Child") == NSRange(location: 4, length: 16),
+      "Prefix planning must map both selection endpoints through multi-line indentation")
+    precondition(ListProjection.selectionAfterPrefixes(NSRange(location: 4, length: 16),
+      command: "outdent", in: "  • Parent\n  • Child") == NSRange(location: 2, length: 14),
+      "Prefix planning must map both selection endpoints through multi-line outdent")
+    let detachedList = NSAttributedString(string: "• Item")
+    precondition(EditorKeyboard.tab(in: detachedList,
+      selection: NSRange(location: detachedList.length, length: 0), backwards: false,
+      projection: nil, acceptSuggestion: { false }) == nil,
+      "A list Tab must not mutate a rich projection without its V3 session")
+    let detachedParagraph = NSAttributedString(string: "Item")
+    let checklistAction = WritingAction.lists[0]
+    precondition(Formatting.styled(detachedParagraph,
+      selection: NSRange(location: 0, length: detachedParagraph.length),
+      action: checklistAction, projection: nil) == nil,
+      "A toolbar list command must not publish a native-only prefix patch")
+    let slashQuery = NSAttributedString(string: "/check")
+    precondition(Formatting.slashStyle(checklistAction, in: slashQuery,
+      trigger: NSRange(location: 0, length: slashQuery.length),
+      base: NSFont.systemFont(ofSize: 15), projection: nil) == nil,
+      "A slash list command must not publish a native-only prefix patch")
     let history = EditorHistory()
     editor.loadRich("• Parent\n• Child", runs: [], embeds: [])
     editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
@@ -423,6 +611,15 @@ import UIKit
     precondition(editor.string == "• Parent\n  • Child" && editor.projection.session.revision == beforeIndent + 1)
     editor.insertBacktab(nil)
     precondition(editor.string == "• Parent\n• Child")
+    editor.setSelectedRange(NSRange(location: 2, length: 14))
+    editor.insertTab(nil)
+    precondition(editor.string == "  • Parent\n  • Child")
+    precondition(editor.selectedRange() == NSRange(location: 4, length: 16),
+      "Indent must preserve the selected content endpoints after list-prefix patches")
+    editor.insertBacktab(nil)
+    precondition(editor.string == "• Parent\n• Child")
+    precondition(editor.selectedRange() == NSRange(location: 2, length: 14),
+      "Outdent must restore the selected content endpoints")
     editor.loadRich("alpha", runs: [], embeds: [])
     editor.setSelectedRange(NSRange(location: 5, length: 0))
     editor.prefixLine("☐ ")
@@ -505,9 +702,7 @@ import UIKit
       precondition(editor.selectedRange() == previous, "Shift-Left selected a partial marker")
       let snapshot = editor.projection.publication(in: storage)
       var note = Note(title: "Native list", body: snapshot.body)
-      HaruEditorV3Flags.setStorageV3EnabledForTesting(true)
-      note.setSemanticRuns(snapshot.runs)
-      HaruEditorV3Flags.setStorageV3EnabledForTesting(nil)
+      try! note.setSemanticRuns(snapshot.runs)
       let restored = try! JSONDecoder().decode(Note.self, from: JSONEncoder().encode(note))
       let restoredNodes = try! restored.richDocumentV3!.dictionary()["nodes"] as! [[String: Any]]
       let expectedKind = marker == "• " ? "bulletList" : (marker == "1. " ? "orderedList" : "checklist")
@@ -829,11 +1024,20 @@ import UIKit
       editor.setSelectedRange(NSRange(location: emptyLine, length: 0))
       precondition(editor.contextualGutterMode == .insert,
         "An empty paragraph caret must show the native plus control")
+      // The native gutter is a real VoiceOver button. Its spoken name must
+      // track the current action as the same control changes between move and insert.
+      let gutter = editor.subviews.compactMap { $0 as? EditorGutterView }.first
+      precondition(gutter?.isAccessibilityElement() == true
+        && gutter?.accessibilityRole() == .button
+        && gutter?.accessibilityLabel() == "Insert block",
+        "Insertion gutter must be exposed as an 'Insert block' accessibility button")
       precondition(editor.contextualMoveHandleFrame!.maxX < editor.textContainerOrigin.x,
         "The insertion control must remain outside the TextKit content lane")
       let insertionX = editor.contextualMoveHandleFrame!.midX
       editor.updateMoveHandle(at: point(onLineAt: alphaRange.location)!)
       precondition(editor.contextualGutterMode == .move && editor.contextualMoveHandleFrame?.midX == insertionX)
+      precondition(gutter?.accessibilityLabel() == "Move block",
+        "The gutter accessibility label must follow its move action")
       editor.updateMoveHandle(at: NSPoint(x: -50, y: -50))
       precondition(editor.contextualGutterMode == .insert)
       let modal = NSView()

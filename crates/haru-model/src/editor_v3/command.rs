@@ -88,7 +88,8 @@ pub fn query_command(engine: &EditorEngine, cmd: &EditorCommand) -> CommandState
             let can = (1..=6).contains(lvl);
             if let Selection::Text { head, .. } = &engine.selection {
                 if let Some(node) = engine.doc.find_node(&head.node_id) {
-                    let active = matches!(node.kind, NodeKind::Heading { level, .. } if level == *lvl);
+                    let active =
+                        matches!(node.kind, NodeKind::Heading { level, .. } if level == *lvl);
                     return CommandState {
                         can_execute: can && node.text_content().is_some(),
                         active,
@@ -146,8 +147,8 @@ pub fn query_command(engine: &EditorEngine, cmd: &EditorCommand) -> CommandState
         }
         EditorCommand::OutlineDemote(id) => {
             let idx = OutlineIndex::derive(&engine.doc);
-            let can = idx.prev_sibling(id).is_some()
-                && idx.section(id).is_some_and(|s| s.level < 6);
+            let can =
+                idx.prev_sibling(id).is_some() && idx.section(id).is_some_and(|s| s.level < 6);
             CommandState {
                 can_execute: can,
                 active: false,
@@ -162,10 +163,7 @@ pub fn query_command(engine: &EditorEngine, cmd: &EditorCommand) -> CommandState
     }
 }
 
-pub fn execute_command(
-    engine: &mut EditorEngine,
-    cmd: EditorCommand,
-) -> Result<TransactionResult> {
+pub fn execute_command(engine: &mut EditorEngine, cmd: EditorCommand) -> Result<TransactionResult> {
     let state = query_command(engine, &cmd);
     if !state.can_execute {
         return Err("Command cannot execute in current selection context".into());
@@ -243,6 +241,7 @@ pub fn execute_command(
                 parent_id: None,
                 index: idx,
                 node: Node {
+                    native: None,
                     id: c_id,
                     kind: NodeKind::Callout {
                         variant,
@@ -258,6 +257,7 @@ pub fn execute_command(
                 parent_id: None,
                 index: idx,
                 node: Node {
+                    native: None,
                     id,
                     kind: NodeKind::CodeBlock {
                         language,
@@ -273,6 +273,7 @@ pub fn execute_command(
                 parent_id: None,
                 index: idx,
                 node: Node {
+                    native: None,
                     id,
                     kind: NodeKind::Divider,
                 },
@@ -285,6 +286,7 @@ pub fn execute_command(
                 parent_id: None,
                 index: idx,
                 node: Node {
+                    native: None,
                     id,
                     kind: NodeKind::Equation {
                         source,
@@ -300,6 +302,7 @@ pub fn execute_command(
                 parent_id: None,
                 index: idx,
                 node: Node {
+                    native: None,
                     id,
                     kind: NodeKind::Diagram { language, source },
                 },

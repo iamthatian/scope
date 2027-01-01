@@ -49,7 +49,13 @@ pub fn search(engine: &EditorEngine, query: &str, opts: SearchOptions) -> Vec<Se
         return Vec::new();
     }
     let mut matches = Vec::new();
-    walk_nodes(&engine.doc.nodes, query, opts, engine.revision, &mut matches);
+    walk_nodes(
+        &engine.doc.nodes,
+        query,
+        opts,
+        engine.revision,
+        &mut matches,
+    );
     matches
 }
 
@@ -63,16 +69,48 @@ fn walk_nodes(
     for node in nodes {
         match &node.kind {
             NodeKind::Paragraph { content } | NodeKind::Heading { content, .. } => {
-                find_in_str(&content.text, query, opts, &node.id, SearchField::Text, revision, out);
+                find_in_str(
+                    &content.text,
+                    query,
+                    opts,
+                    &node.id,
+                    SearchField::Text,
+                    revision,
+                    out,
+                );
             }
             NodeKind::CodeBlock { source, .. } => {
-                find_in_str(source, query, opts, &node.id, SearchField::CodeSource, revision, out);
+                find_in_str(
+                    source,
+                    query,
+                    opts,
+                    &node.id,
+                    SearchField::CodeSource,
+                    revision,
+                    out,
+                );
             }
             NodeKind::Equation { source, .. } => {
-                find_in_str(source, query, opts, &node.id, SearchField::EquationSource, revision, out);
+                find_in_str(
+                    source,
+                    query,
+                    opts,
+                    &node.id,
+                    SearchField::EquationSource,
+                    revision,
+                    out,
+                );
             }
             NodeKind::Diagram { source, .. } => {
-                find_in_str(source, query, opts, &node.id, SearchField::DiagramSource, revision, out);
+                find_in_str(
+                    source,
+                    query,
+                    opts,
+                    &node.id,
+                    SearchField::DiagramSource,
+                    revision,
+                    out,
+                );
             }
             NodeKind::Table { header, rows, .. } => {
                 for (r_idx, row) in std::iter::once(header).chain(rows.iter()).enumerate() {
@@ -95,15 +133,39 @@ fn walk_nodes(
             }
             NodeKind::Image { caption, alt, .. } => {
                 if let Some(c) = caption {
-                    find_in_str(c, query, opts, &node.id, SearchField::Caption, revision, out);
+                    find_in_str(
+                        c,
+                        query,
+                        opts,
+                        &node.id,
+                        SearchField::Caption,
+                        revision,
+                        out,
+                    );
                 }
                 if let Some(a) = alt {
-                    find_in_str(a, query, opts, &node.id, SearchField::AltText, revision, out);
+                    find_in_str(
+                        a,
+                        query,
+                        opts,
+                        &node.id,
+                        SearchField::AltText,
+                        revision,
+                        out,
+                    );
                 }
             }
             NodeKind::Video { caption, .. } | NodeKind::Audio { caption, .. } => {
                 if let Some(c) = caption {
-                    find_in_str(c, query, opts, &node.id, SearchField::Caption, revision, out);
+                    find_in_str(
+                        c,
+                        query,
+                        opts,
+                        &node.id,
+                        SearchField::Caption,
+                        revision,
+                        out,
+                    );
                 }
             }
             NodeKind::File { title, .. } | NodeKind::Bookmark { title, .. } => {
@@ -183,6 +245,26 @@ pub fn replace_all(
     if engine.revision != expected_revision {
         return Err("Document revision changed before Replace All".into());
     }
+    let steps = replacement_steps(engine, query, replacement, opts)?;
+    let tx = Transaction {
+        base_revision: expected_revision,
+        steps,
+        selection_before: engine.selection.clone(),
+        selection_after: None,
+        origin: TransactionOrigin::Command,
+        history_group: None,
+    };
+    engine.dispatch(tx)
+}
+
+/// Plan without publishing. Native sessions supply the current selection and
+/// revision when they commit these steps through the ordinary command path.
+pub fn replacement_steps(
+    engine: &EditorEngine,
+    query: &str,
+    replacement: &str,
+    opts: SearchOptions,
+) -> Result<Vec<Step>> {
     let matches = search(engine, query, opts);
     if matches.is_empty() {
         return Err("No matches to replace".into());
@@ -217,13 +299,5 @@ pub fn replace_all(
             _ => {}
         }
     }
-    let tx = Transaction {
-        base_revision: expected_revision,
-        steps,
-        selection_before: engine.selection.clone(),
-        selection_after: None,
-        origin: TransactionOrigin::Command,
-        history_group: None,
-    };
-    engine.dispatch(tx)
+    Ok(steps)
 }

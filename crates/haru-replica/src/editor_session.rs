@@ -354,6 +354,7 @@ impl EditLocation {
 pub struct EditorSession {
     document_id: String,
     revision: u64,
+    native_document_revision: Option<u64>,
     /// Stable opaque IDs for platform-native history payloads. Production
     /// clients use this ledger as the ordering authority while keeping the
     /// native payload bytes in their local cache.
@@ -411,6 +412,7 @@ impl EditorSession {
         Self {
             document_id,
             revision: 0,
+            native_document_revision: None,
             history_ids: Vec::new(),
             redo_history_ids: Vec::new(),
             replica,
@@ -436,6 +438,67 @@ impl EditorSession {
 
     pub fn document_id(&self) -> &str {
         &self.document_id
+    }
+
+    /// Native text services keep attributed undo payloads. Their transaction IDs
+    /// already live in this session, so don't record a second Loro undo stack.
+    pub fn use_native_history(&mut self) {
+        self.undo
+            .add_exclude_origin_prefix(crate::editor_tree::EDITOR_ORIGIN);
+    }
+
+    fn prepare_transaction(
+        source: DocumentV3,
+        tx: haru_model::editor_v3::Transaction,
+    ) -> Result<(
+        haru_model::editor_v3::EditorEngine,
+        haru_model::editor_v3::TransactionResult,
+    )> {
+        haru_model::editor_v3::validate(&source)?;
+        tx.selection_before.validate(&source)?;
+        let requested = tx.selection_after.clone();
+        let mut engine = haru_model::editor_v3::EditorEngine::new(source)?;
+        engine.revision = tx.base_revision;
+        let result = engine.dispatch(tx)?;
+        if requested.is_some_and(|selection| selection != result.selection) {
+            return Err("Invalid native selection after transaction".into());
+        }
+        Ok((engine, result))
+    }
+
+    /// Validate a native input snapshot and command as one change. A pending
+    /// composition is never published as a separate intermediate revision.
+    pub fn dispatch_native(
+        &mut self,
+        expected: u64,
+        input: Option<DocumentV3>,
+        tx: haru_model::editor_v3::Transaction,
+    ) -> Result<(DocumentV3, haru_model::editor_v3::TransactionResult)> {
+        if expected != self.revision || expected == u64::MAX || tx.base_revision == u64::MAX {
+            return Err("Stale native editor transaction".into());
+        }
+        if input.is_none()
+            && self
+                .native_document_revision
+                .is_some_and(|rev| rev != tx.base_revision)
+        {
+            return Err("Stale native document revision".into());
+        }
+        let previous = self.project()?;
+        let source = input.unwrap_or_else(|| previous.clone());
+        let (engine, result) = Self::prepare_transaction(source, tx)?;
+        if let Err(error) = self.replica.load_v3(&engine.doc).and_then(|_| {
+            if self.project()? != engine.doc {
+                return Err("Replica projection mismatch".into());
+            }
+            Ok(())
+        }) {
+            self.replica.load_v3(&previous)?;
+            return Err(error);
+        }
+        self.revision += 1;
+        self.native_document_revision = Some(result.revision);
+        Ok((engine.doc, result))
     }
 
     pub fn revision(&self) -> u64 {
@@ -550,9 +613,7 @@ impl EditorSession {
                 self.revision, tx.base_revision
             )));
         }
-        let mut engine = haru_model::editor_v3::EditorEngine::new(self.project()?)?;
-        engine.revision = self.revision;
-        let result = engine.dispatch(tx.clone())?;
+        let (engine, result) = Self::prepare_transaction(self.project()?, tx.clone())?;
         let (before, after) = match (&tx.selection_before, &result.selection) {
             (
                 haru_model::editor_v3::Selection::Text { anchor, head },

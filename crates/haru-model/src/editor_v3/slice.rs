@@ -36,6 +36,7 @@ impl DocumentSlice {
                             let sliced = slice_text_content(content, lo, hi);
                             (
                                 vec![Node {
+                                    native: None,
                                     id: node.id.clone(),
                                     kind: NodeKind::Paragraph { content: sliced },
                                 }],
@@ -64,6 +65,7 @@ impl DocumentSlice {
                                 if let Some(c) = n.text_content() {
                                     let len = c.utf16_len();
                                     out.push(Node {
+                                        native: None,
                                         id: n.id.clone(),
                                         kind: NodeKind::Paragraph {
                                             content: slice_text_content(c, lo_off, len),
@@ -74,6 +76,7 @@ impl DocumentSlice {
                             } else if idx == hi_i - lo_i {
                                 if let Some(c) = n.text_content() {
                                     out.push(Node {
+                                        native: None,
                                         id: n.id.clone(),
                                         kind: NodeKind::Paragraph {
                                             content: slice_text_content(c, 0, hi_off),
@@ -113,10 +116,8 @@ impl DocumentSlice {
 
         // Single open inline paragraph slice into a text caret: merge directly into target text node!
         if self.nodes.len() == 1 && self.open_start > 0 && self.open_end > 0 {
-            if let (
-                Selection::Text { anchor, head },
-                NodeKind::Paragraph { content },
-            ) = (&sel_before, &self.nodes[0].kind)
+            if let (Selection::Text { anchor, head }, NodeKind::Paragraph { content }) =
+                (&sel_before, &self.nodes[0].kind)
             {
                 if anchor.node_id == head.node_id {
                     let lo = anchor.offset.min(head.offset);
@@ -133,7 +134,7 @@ impl DocumentSlice {
                             mark: InlineMark {
                                 start: lo + m.start,
                                 length: m.length,
-                                kind: m.kind.clone(),
+                                kind: pasted_mark(&m.kind, engine),
                             },
                         });
                     }
@@ -193,10 +194,34 @@ impl DocumentSlice {
     }
 }
 
+fn pasted_mark(kind: &MarkKind, engine: &mut EditorEngine) -> MarkKind {
+    match kind {
+        MarkKind::Object { object, .. } => MarkKind::Object {
+            id: engine.allocate_id("object").0,
+            object: object.clone(),
+        },
+        _ => kind.clone(),
+    }
+}
+
 fn rekey_node(node: &Node, engine: &mut EditorEngine) -> Node {
     let mut cloned = node.clone();
     cloned.id = engine.allocate_id("paste");
+    if let Some(native) = &mut cloned.native {
+        for line in &mut native.lines {
+            line.id = if line.id == node.id.0 {
+                cloned.id.0.clone()
+            } else {
+                engine.allocate_id("line").0
+            };
+        }
+    }
     match &mut cloned.kind {
+        NodeKind::Paragraph { content } | NodeKind::Heading { content, .. } => {
+            for mark in &mut content.marks {
+                mark.kind = pasted_mark(&mark.kind, engine);
+            }
+        }
         NodeKind::BulletList { items }
         | NodeKind::OrderedList { items, .. }
         | NodeKind::Checklist { items } => {
@@ -267,6 +292,19 @@ fn slice_text_content(content: &TextContent, lo: usize, hi: usize) -> TextConten
 
 fn collect_attachments(nodes: &[Node], out: &mut Vec<String>) {
     for n in nodes {
+        if let Some(content) = n.text_content() {
+            for mark in &content.marks {
+                if let MarkKind::Object {
+                    object: InlineObject::Media { attachment },
+                    ..
+                } = &mark.kind
+                {
+                    if !out.contains(attachment) {
+                        out.push(attachment.clone());
+                    }
+                }
+            }
+        }
         match &n.kind {
             NodeKind::Image {
                 attachment: Some(a),

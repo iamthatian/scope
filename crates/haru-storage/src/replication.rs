@@ -14,8 +14,21 @@ pub(crate) fn migrate(tx: &Transaction, domain: Domain, table: &str, peer: u64) 
       CREATE TABLE transport(singleton INTEGER PRIMARY KEY CHECK(singleton=1),account TEXT,state TEXT,generation INTEGER NOT NULL);
       INSERT INTO transport VALUES(1,NULL,NULL,0);")?;
     let mut stmt = tx.prepare(&format!("SELECT data FROM {table}"))?;
-    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-        let value: Value = serde_json::from_str(&row?)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for row in rows {
+        let mut value: Value = serde_json::from_str(&row)?;
+        // Before schema 2 there is no existing replica or outbound frontier.
+        // Seed the first packet directly with the same document as SQLite.
+        if value.get("kind").is_none() && value.get("richVersion").is_none() {
+            haru_model::rich::upgrade_document(&mut value)?;
+            tx.execute(
+                &format!("UPDATE {table} SET data=? WHERE id=?"),
+                params![value.to_string(), value["id"].as_str()],
+            )?;
+        }
         let (id, revision) = validate(domain, &value)?;
         local(tx, domain, peer, id, &value)?;
         tx.execute(
@@ -81,6 +94,18 @@ pub(crate) fn local_change(
                 "INSERT OR IGNORE INTO rich_original VALUES(?,?)",
                 params![id, value["revision"].as_i64().unwrap() - 1],
             )?;
+        } else if value["richVersion"] == 3 && doc.is_v3() {
+            let has_origin: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rich_original WHERE entity=?)",
+                [id],
+                |r| r.get(0),
+            )?;
+            if !has_origin {
+                tx.execute(
+                    "INSERT INTO rich_original VALUES(?,?)",
+                    params![id, value["revision"].as_i64().unwrap() - 1],
+                )?;
+            }
         }
         crate::history::remember(
             tx,
@@ -105,16 +130,26 @@ pub(crate) fn local_change(
 
 // Deltas whose predecessors haven't arrived stay in the durable inbox. Only
 // checkpoint a fully integrated history, so restarting cannot lose dependencies.
-pub(crate) fn apply_with_v3(
+pub(crate) fn apply_inbound(
     tx: &Transaction,
     domain: Domain,
     table: &str,
     id: &str,
-    allow_v3: bool,
+    peer: u64,
 ) -> Result<bool> {
     let doc = restore(tx, id)?;
     let was_rich = doc.is_rich();
     let was_v3 = doc.is_v3();
+    let materialized_v3: bool = tx
+        .query_row(
+            &format!(
+                "SELECT COALESCE(json_extract(data,'$.richVersion')=3,0) FROM {table} WHERE id=?"
+            ),
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
     let previous = doc.frontier();
     let mut stmt = tx.prepare(
         "SELECT record,payload FROM inbox WHERE entity=? AND error IS NULL ORDER BY rowid",
@@ -125,12 +160,32 @@ pub(crate) fn apply_with_v3(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut applied = false;
+    let mut v3_latched = was_v3 || materialized_v3;
     loop {
         let mut delayed = vec![];
         let mut progress = false;
         for (record, bytes) in waiting {
-            let (_, delta) = unpack(domain, &record, &bytes)?;
+            let (_, delta, format) = haru_replica::unpack_with_format(domain, &record, &bytes)?;
+            if v3_latched && (10..12).contains(&format) {
+                tx.execute(
+                    "UPDATE inbox SET error=? WHERE record=?",
+                    params![
+                        "A V3 document cannot accept legacy rich replica writes",
+                        record
+                    ],
+                )?;
+                continue;
+            }
             if doc.import(&delta)? {
+                if format == 12 {
+                    if !doc.is_v3() {
+                        return Err("V3 packet did not establish a V3 document".into());
+                    }
+                    v3_latched = true;
+                }
+                if materialized_v3 && !doc.is_v3() {
+                    return Err("A V3 document cannot accept legacy replica writes".into());
+                }
                 tx.execute("INSERT OR IGNORE INTO received VALUES(?)", [&record])?;
                 tx.execute("DELETE FROM inbox WHERE record=?", [record])?;
                 progress = true;
@@ -165,7 +220,12 @@ pub(crate) fn apply_with_v3(
         } else {
             None
         };
-        let row = doc.project_with_v3(domain, id, rev + 1, allow_v3)?;
+        let mut row = doc.project(domain, id, rev + 1)?;
+        let mut promoted = None;
+        if row.get("kind").is_none() && row["richVersion"] != 3 {
+            haru_model::rich::upgrade_document(&mut row)?;
+            promoted = Some(doc.edit(domain, &row, peer)?);
+        }
         validate(domain, &row)?;
         if row.get("kind").is_none() {
             if rev > 0 && !was_rich && row["richVersion"] == 2 {
@@ -178,7 +238,19 @@ pub(crate) fn apply_with_v3(
         }
         tx.execute(&format!("INSERT INTO {table} VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET revision=?2,data=?3"),params![id,rev+1,row.to_string()])?;
         crate::search::update(tx, &row)?;
-        checkpoint(tx, id, &doc.snapshot()?)?;
+        let snapshot = promoted
+            .as_ref()
+            .map(|change| change.snapshot.as_slice())
+            .map_or_else(|| doc.snapshot(), |snapshot| Ok(snapshot.to_vec()))?;
+        checkpoint(tx, id, &snapshot)?;
+        if let Some(change) = promoted {
+            let record = key(&change.payload);
+            tx.execute(
+                "INSERT OR IGNORE INTO outbound VALUES(?,?,?)",
+                params![record, id, change.payload],
+            )?;
+            tx.execute("INSERT OR IGNORE INTO received VALUES(?)", [record])?;
+        }
         if domain == Domain::Tasks && row.get("kind").is_none() {
             reconcile_rollup(tx, id)?;
             if let Some(parent) = prior_parent.filter(|p| row["parentID"] != *p) {
@@ -264,11 +336,23 @@ impl Store {
             return Err("Sync paused: this library belongs to another account".into());
         }
         let mut changed = None;
+        let mut quarantined = None;
         let result = match action {
             "syncBind" => {
                 let state: Option<String> =
                     tx.query_row("SELECT state FROM transport", [], |r| r.get(0))?;
-                json!({"state":state})
+                let quarantined: Option<String> = tx
+                    .query_row(
+                        "SELECT error FROM inbox WHERE error IS NOT NULL ORDER BY rowid LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(reason) = quarantined {
+                    json!({"state":state,"quarantined":true,"reason":reason})
+                } else {
+                    json!({"state":state})
+                }
             }
             "syncPending" => {
                 let mut stmt =
@@ -335,16 +419,17 @@ impl Store {
                             params![id, name],
                         )?;
                         if !crate::reconciliation::paused(&tx, &id)?
-                            && apply_with_v3(
-                                &tx,
-                                self.domain,
-                                self.table,
-                                &id,
-                                self.editor_v3_enabled,
-                            )?
+                            && apply_inbound(&tx, self.domain, self.table, &id, self.peer)?
                         {
                             changed = Some(id)
                         }
+                        quarantined = tx
+                            .query_row(
+                                "SELECT error FROM inbox WHERE record=? AND error IS NOT NULL",
+                                [name],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?;
                         Ok(())
                     })();
                     if let Err(error) = merge {
@@ -358,7 +443,11 @@ impl Store {
                     }
                     tx.execute_batch("RELEASE merge_packet")?;
                 }
-                json!({"changed":changed.is_some()})
+                if let Some(reason) = quarantined {
+                    json!({"changed":changed.is_some(),"quarantined":true,"reason":reason})
+                } else {
+                    json!({"changed":changed.is_some()})
+                }
             }
             _ => return Err("Unknown sync operation".into()),
         };
@@ -369,5 +458,77 @@ impl Store {
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use haru_model::editor_v3::{DocumentV3, Node};
+    use serde_json::json;
+
+    #[test]
+    fn mixed_v3_then_legacy_rich_batch_is_quarantinable_without_partial_commit() -> Result<()> {
+        let mut store = Store::open(":memory:", Domain::Notes)?;
+        let mut v3row = json!({"id":"mixed","revision":1,"title":"Mixed","folder":"",
+            "pinned":false,"trashed":false,"links":[],"body":"v3","richVersion":3,
+            "richDocumentV3":serde_json::to_value(DocumentV3::new(vec![Node::paragraph("p3","v3")]))?});
+        let v3 = Document::restore(None)?.edit(Domain::Notes, &v3row, 801)?;
+        let mut v2row = json!({"id":"mixed","revision":1,"title":"Mixed","folder":"",
+            "pinned":false,"trashed":false,"links":[],"body":"v2","richVersion":2,
+            "richBlocks":[{"id":"p2","kind":"paragraph","text":"v2","marks":[],"objects":[]}]});
+        let v2 = Document::restore(None)?.edit_historical_fixture(Domain::Notes, &v2row, 802)?;
+        v3row["revision"] = json!(1);
+        v2row["revision"] = json!(1);
+        for change in [&v3, &v2] {
+            let record = key(&change.payload);
+            store.db.execute(
+                "INSERT INTO inbox(record,payload,entity,error) VALUES(?,?,?,NULL)",
+                params![record, change.payload, "mixed"],
+            )?;
+        }
+        let tx = store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        assert!(apply_inbound(&tx, Domain::Notes, "notes", "mixed", 803)?);
+        tx.commit()?;
+        let docs: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM documents", [], |r| r.get(0))?;
+        let rows: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))?;
+        let quarantined: i64 = store.db.query_row(
+            "SELECT count(*) FROM inbox WHERE entity='mixed' AND error IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!((docs, rows, quarantined), (1, 1, 1));
+        assert_eq!(store.get("mixed")?["richVersion"], 3);
+        Ok(())
+    }
+
+    #[test]
+    fn sync_bind_reports_durable_quarantine_without_consuming_packet() -> Result<()> {
+        let mut store = Store::open(":memory:", Domain::Notes)?;
+        let payload = b"retained inbound packet";
+        store.db.execute(
+            "INSERT INTO inbox(record,payload,error) VALUES('u1-retained',?,'legacy rich edit rejected')",
+            [payload],
+        )?;
+
+        let reply = store.sync(&json!({"action":"syncBind","account":"account-a"}))?;
+        assert_eq!(reply["quarantined"], true);
+        assert_eq!(reply["reason"], "legacy rich edit rejected");
+        let retained: Vec<u8> = store.db.query_row(
+            "SELECT payload FROM inbox WHERE record='u1-retained' AND error IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(retained, payload);
+
+        let other_account = store.sync(&json!({"action":"syncBind","account":"account-b"}));
+        assert!(other_account.is_err());
+        Ok(())
     }
 }

@@ -2181,7 +2181,16 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     wireMedia(attachment)
     applyReplacement(patch)
     sanitizeTypingAttributes()
-    scrollRangeToVisible(selectedRange())
+    // Settle the inserted fragment, then reveal its attachment sentinel through
+    // the outer-scroll policy. Passing a nonempty range would use NSTextView's
+    // nested-scroll behavior and can move the wrong clip view.
+    if let layout = textLayoutManager, let content = layout.textContentManager,
+      let start = content.location(content.documentRange.location, offsetBy: patch.inserted.location),
+      let end = content.location(content.documentRange.location, offsetBy: NSMaxRange(patch.inserted)),
+      let inserted = NSTextRange(location: start, end: end) {
+      layout.ensureLayout(for: inserted)
+    }
+    scrollRangeToVisible(NSRange(location: patch.inserted.location, length: 0))
     window?.makeFirstResponder(self)
   }
 
@@ -2723,11 +2732,21 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         refreshFormatting(dirty)
         // TextKit can estimate the preceding fragment without its paragraph
         // spacing when asked only for a collapsed selection at the end of a list.
-        // Settle the two adjacent fragments before exposing the new selection.
+        // Include the first composed character after this paragraph so a
+        // neighboring attachment fragment settles before exposing the caret.
         if let layout = textLayoutManager, let manager = layout.textContentManager {
           let preceding = storage.mutableString.lineRange(for: NSRange(location: max(0, dirty.location - 1), length: 0))
+          let dirtyEnd = NSMaxRange(dirty)
+          let settledEnd: Int
+          if dirtyEnd < storage.length {
+            let adjacent = (storage.mutableString as NSString)
+              .rangeOfComposedCharacterSequence(at: dirtyEnd)
+            settledEnd = NSMaxRange(adjacent)
+          } else {
+            settledEnd = dirtyEnd
+          }
           if let start = manager.location(manager.documentRange.location, offsetBy: preceding.location),
-            let end = manager.location(manager.documentRange.location, offsetBy: NSMaxRange(dirty)),
+            let end = manager.location(manager.documentRange.location, offsetBy: settledEnd),
             let affected = NSTextRange(location: start, end: end) {
             layout.ensureLayout(for: affected)
           }
