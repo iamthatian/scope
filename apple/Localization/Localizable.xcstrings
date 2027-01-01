@@ -7,9 +7,6 @@
     "\n%lld canceled tasks remain canceled without workflow status." : {
 
     },
-    " · +%lld more" : {
-
-    },
     "–" : {
 
     },
@@ -2370,9 +2367,6 @@
 
     },
     "Auto-complete parent" : {
-
-    },
-    "Automatic" : {
 
     },
     "Automatic local backups" : {
@@ -5364,10 +5358,10 @@
     "Manage focus session" : {
 
     },
-    "Manage Labels…" : {
+    "Manage labels…" : {
 
     },
-    "Manage labels…" : {
+    "Manage Labels…" : {
 
     },
     "Manage Projects…" : {
