@@ -116,7 +116,6 @@ private final class BoardMenuItem: NSButton {
   private let showsSelection: Bool
   private let showsSubmenuArrow: Bool
   private var tracking: NSTrackingArea?
-  private var inside = false
 
   init(_ title: String, symbol: String? = nil, symbolTint: NSColor? = nil,
     selected: Bool = false, glyph: TaskPriorityGlyph? = nil,
@@ -154,14 +153,10 @@ private final class BoardMenuItem: NSButton {
     addTrackingArea(region)
   }
   override func mouseEntered(with event: NSEvent) {
-    inside = true
     onHover?()
-    needsDisplay = true
   }
-  override func mouseExited(with event: NSEvent) { inside = false; needsDisplay = true }
   override func draw(_ dirtyRect: NSRect) {
-    let highlighted = inside || keyboardHighlighted || window?.firstResponder === self
-    layer?.backgroundColor = highlighted ? NSColor(HaruColors.surfaceHover).cgColor : nil
+    layer?.backgroundColor = keyboardHighlighted ? NSColor(HaruColors.surfaceHover).cgColor : nil
     let enabled = isEnabled
     let inset = HaruMetrics.Menu.rowInset
     let side = HaruMetrics.Menu.iconSize

@@ -645,8 +645,13 @@ private final class BoardDocument: NSView {
       let chips = row.trashed ? [] : source.chips(showEmpty: expanded)
       let card = BoardFace(row: row, slot: row, paneID: ObjectIdentifier(model.w), showMenu: { [weak self] point in
         guard let self else { return }
-        self.present(BoardPanel(actions: model.actions(row), width: 246),
-          rect: CGRect(origin: point, size: CGSize(width: 1, height: 1)), key: nil)
+        guard let face = self.face, !Privacy.shared.locked else { return }
+        self.closePanel()
+        let menu = TaskMenuItem.menu(model.actions(row)) { [weak self] key in
+          self?.present(BoardCommands(w: model.w, row: row).editor(key),
+            rect: CGRect(origin: point, size: CGSize(width: 1, height: 1)), key: key)
+        }
+        menu.popUp(positioning: nil, at: point, in: face)
       }, chips: chips, created: model.properties.contains(.created) ? row.created : nil,
         expandable: false, expanded: false, editing: editKey,
         toggle: { model.w.toggle(row) }, open: { model.open(row) }, expand: expand, edit: { [weak self] key, rect in

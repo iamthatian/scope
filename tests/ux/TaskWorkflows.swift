@@ -1928,7 +1928,12 @@ import SwiftUI
     precondition(w.inlineSubtaskParentID == nil && !w.inlineSubtaskComposer.isPresented)
     precondition(!w.createQuickSubtasks(titles: ["Too deep"], parent: deepest))
     let actions = BoardCommands(w: w, row: deepest).menu(up: nil, down: nil)
-    let childAction = actions.flatMap(\.children).first { $0.title == "Sub-issue…" }
+    let childAction = actions.first { $0.title == "Add subtask" }
+    let menu = TaskMenuItem.menu(actions) { _ in preconditionFailure("Unexpected editor") }
+    precondition(menu.items.filter { $0.title == String(localized: "Complete") }.count == 1)
+    precondition(menu.item(withTitle: "Properties")?.submenu?.item(withTitle: "Duration…") != nil)
+    precondition(menu.item(withTitle: "Edit labels…")?.submenu == nil)
+    precondition(menu.item(withTitle: "Move to…")?.submenu == nil)
     precondition(childAction?.enabled == false && childAction?.disabledReason == TaskList.taskDepthHint)
     let blocked = Todo(title: "Rejected child", parentID: deepest.id.uuidString, revision: 1)
     let legacy = try! Storage.schedule(depthRows + [blocked], scope: "All", until: Date())

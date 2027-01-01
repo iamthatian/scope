@@ -1770,11 +1770,9 @@ struct TaskRowLayoutSnapshot: Equatable {
 
   private func showMenu(at point: CGPoint) {
     guard let w = model, let row = slot else { return }
-    let hit = target(at: point)
-    if let hit, hit == .property(.priority), let rect = frame(for: .property(.priority)) {
-      present(BoardCommands(w: w, row: row).editor(.priority), hit, rect)
-      return
-    }
+    guard style.interactive, !Privacy.shared.locked else { return }
+    clearHover()
+    dismissPanel()
     let targets = w.selecting && selected ? w.selectedTasks() : [row]
     let selection = BoardAction(selected ? "Deselect" : "Select", "checkmark.square") {
       w.toggleSelection(row.id, in: w.visible)
@@ -1787,7 +1785,7 @@ struct TaskRowLayoutSnapshot: Equatable {
         enabled: w.canAddSubtask(to: row.id)) { w.beginInlineSubtask(for: row) }
       if !add.enabled { add.disabledReason = TaskList.taskDepthHint }
       var extras = [add]
-      if hasKids {
+      if hasKids && !flatView {
         let collapsed = w.effectiveFolded.contains(row.id)
         extras.append(BoardAction(
           collapsed ? String(localized: "Expand subtasks") : String(localized: "Collapse subtasks"),
@@ -1803,10 +1801,14 @@ struct TaskRowLayoutSnapshot: Equatable {
           w.selectSubtree(of: [row])
         })
       }
-      actions.insert(contentsOf: extras, at: 0)
+      actions.insert(contentsOf: extras, at: 1)
     }
-    present(BoardPanel(actions: actions, width: row.trashed ? 200 : 260), .background,
-      CGRect(origin: point, size: CGSize(width: 1, height: 1)))
+    let menu = TaskMenuItem.menu(actions) { [weak self] key in
+      guard let self, self.task == row.id else { return }
+      let commands = BoardCommands(w: w, row: row, targets: targets)
+      self.present(commands.editor(key), .background, CGRect(origin: point, size: CGSize(width: 1, height: 1)))
+    }
+    menu.popUp(positioning: nil, at: point, in: self)
   }
 
   private func present(_ next: BoardPanel, _ target: Target, _ rect: CGRect) {
