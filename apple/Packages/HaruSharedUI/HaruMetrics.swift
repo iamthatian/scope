@@ -2,6 +2,19 @@ import SwiftUI
 
 /// Platform-appropriate sizing, spacing, and corner-radius tokens for Haru controls.
 enum HaruMetrics {
+  enum AccessorySidebar {
+    static let horizontalPadding: CGFloat = 16
+    static let contentTopPadding: CGFloat = 12
+    static let switcherInset: CGFloat = 3
+    static let segmentWidth: CGFloat = 38
+    static let segmentHeight: CGFloat = 24
+    static let headerHeight: CGFloat = 28
+    static let controlSize: CGFloat = 24
+    static let sectionSpacing: CGFloat = 12
+    static let rowSpacing: CGFloat = 4
+    static let allDayLimit: CGFloat = 108
+  }
+
   enum Display {
     static let rowSpacing: CGFloat = 3
     static let sectionSpacing: CGFloat = 16
@@ -228,3 +241,17 @@ enum HaruMotion {
     reduceMotion ? .easeInOut(duration: 0.12) : .snappy(duration: 0.18)
   }
 }
+
+#if HARU_BENCH
+  @MainActor enum SidebarLayoutProbe {
+    static var frames = [String: CGRect]()
+  }
+
+  extension View {
+    func sidebarFrame(_ key: String) -> some View {
+      onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+        SidebarLayoutProbe.frames[key] = $0
+      }
+    }
+  }
+#endif

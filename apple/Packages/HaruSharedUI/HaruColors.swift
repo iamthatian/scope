@@ -190,6 +190,9 @@ enum HaruColors {
     #endif
   }
 
+  /// Raised selection on a lightly tinted segmented track.
+  static var segmentSelection: Color { dynamicHex(light: 0xFFFFFF, dark: 0x505155) }
+
   /// Subtle filled input background (search, quick capture, popovers, compact editors).
   static var surfaceInput: Color {
     dynamic(

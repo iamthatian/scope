@@ -118,6 +118,7 @@ enum SidebarPage: Int, CaseIterable {
 
 struct TaskAccessorySidebar: View {
   @ObservedObject var w: TaskList
+  private typealias Metrics = HaruMetrics.AccessorySidebar
   @ObservedObject var state: ContextualSidebarState
   @StateObject private var presentations = HaruPresentationCoordinator()
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -135,7 +136,7 @@ struct TaskAccessorySidebar: View {
           Button { settle(item) } label: {
             Image(systemName: item.icon).font(.system(size: 14, weight: .medium))
               .foregroundStyle(item == page ? Color.primary : Color.secondary)
-              .frame(width: 42, height: 26).contentShape(Rectangle())
+              .frame(width: Metrics.segmentWidth, height: Metrics.segmentHeight).contentShape(Rectangle())
           }
           .buttonStyle(.plain).accessibilityLabel(item.title).haruTooltip(item.title)
           .accessibilityAddTraits(item == page ? .isSelected : [])
@@ -145,13 +146,16 @@ struct TaskAccessorySidebar: View {
       .background {
         GeometryReader { area in
           let width = area.size.width / 3
-          Capsule().fill(Color(nsColor: .controlBackgroundColor))
+          Capsule().fill(HaruColors.segmentSelection)
             .shadow(color: .black.opacity(0.12), radius: 1, y: 0.5)
             .frame(width: width).offset(x: sign * index * width)
         }
       }
-      .padding(2)
-      .background(.primary.opacity(0.075), in: Capsule())
+      .padding(Metrics.switcherInset)
+      .background(HaruColors.primaryTone(opacity: 0.075), in: Capsule())
+      #if HARU_BENCH
+      .sidebarFrame("switcher")
+      #endif
       .accessibilityElement(children: .contain)
       .frame(height: WindowChrome.barHeight)
       GeometryReader { area in
@@ -197,9 +201,10 @@ struct TaskAccessorySidebar: View {
   @ViewBuilder private func content(_ page: SidebarPage, _ session: SidebarSession) -> some View {
     switch page {
     case .properties:
-      VStack(spacing: 4) {
+      VStack(spacing: Metrics.rowSpacing) {
         if let id = state.project, w.catalog.activeGroup(id) != nil, !w.restrictedSidebar {
           Button("Follow selection") { state.project = nil }.buttonStyle(.link).font(.callout)
+            .padding(.top, Metrics.contentTopPadding)
           TaskDetailsSidebarContent(projectID: id, w: w)
         } else {
           TaskDetailsSidebarContent(w: w).disabled(w.restrictedSidebar)

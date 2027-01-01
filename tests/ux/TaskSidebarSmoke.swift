@@ -64,6 +64,63 @@ import SwiftUI
 
 // Compile with the Tasks HARU_BENCH sources and run with an isolated test library.
 @main @MainActor struct TaskSidebarSmoke {
+  static func checkLayout(_ window: NSWindow, model: AppModel, panel: TaskSidebarHost) {
+    let calendar = model.accessory.session(in: model).calendar
+    let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date())!
+    model.create("Second all-day task")
+    model.selected = nil
+    model.highlighted = nil
+    let rows = Array(model.visible.prefix(2))
+    precondition(rows.count == 2)
+    let dates = Dictionary(uniqueKeysWithValues: rows.map { ($0.id.uuidString, TaskDate(tomorrow)) })
+    precondition(model.change(rows, "schedule", .taskDates(dates)))
+    func settle() {
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+      window.contentView?.layoutSubtreeIfNeeded()
+    }
+    func frame(_ key: String) -> CGRect {
+      guard let frame = SidebarLayoutProbe.frames[key] else { fatalError("Missing layout for \(key)") }
+      return frame
+    }
+    let limits = HaruMetrics.inspectorLimits
+    for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+      window.appearance = NSAppearance(named: appearance)
+      for width in [limits.lowerBound, HaruMetrics.inspectorWidth, limits.upperBound] {
+        UserDefaults.standard.set(width, forKey: "TaskAccessoryWidth")
+        calendar.date = tomorrow
+        for page in SidebarPage.allCases {
+          model.accessory.select(page, in: model)
+          settle()
+          let track = frame("switcher")
+          let header = frame(String(describing: page))
+          let bounds = panel.convert(panel.bounds, to: window.contentView!)
+          precondition(panel.bounds.width == width)
+          precondition(track.size == CGSize(width: 120, height: 30) && abs(track.midX - bounds.midX) < 1)
+          precondition(track.midY == 22 && header.minX == bounds.minX + 16 && header.width == width - 32)
+          precondition(header.minY == 56 && header.height == 28)
+        }
+        let today = frame("today")
+        precondition(today.height == 24 && today.midY == frame("schedule").midY)
+        precondition(frame("allDay").height == 60, "Unexpected all-day height \(frame("allDay"))")
+        calendar.date = Date()
+        settle()
+        precondition(frame("today") == today, "Disabling Today moved date navigation")
+      }
+    }
+    model.create("Third all-day task")
+    model.create("Fourth all-day task")
+    model.selected = nil
+    model.highlighted = nil
+    let extra = model.items.filter { dates[$0.id.uuidString] == nil }
+    precondition(extra.count == 2)
+    let more = Dictionary(uniqueKeysWithValues: extra.map { ($0.id.uuidString, TaskDate(tomorrow)) })
+    precondition(model.change(extra, "schedule", .taskDates(more)))
+    calendar.date = tomorrow
+    settle()
+    precondition(frame("allDay").height == 108, "Long all-day list should scroll")
+    print("PASS sidebar spacing and calendar layout in Aqua and Dark Aqua")
+  }
+
   static func main() {
     precondition(ProcessInfo.processInfo.environment["HARU_TEST_DIR"]?.hasPrefix("/tmp/haru-interactions.") == true)
     NSApplication.shared.setActivationPolicy(.accessory)
@@ -87,6 +144,7 @@ import SwiftUI
     precondition(position.offset.y == 8 * CalendarPanel.hourHeight - 8)
     position.offset.y = 0
     precondition(inbox.schedulePosition(on: tomorrow).offset.y == 0)
+    position.offset.y = 8 * CalendarPanel.hourHeight - 8
     model.rightSidebarVisible = true
     let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1440, height: 800),
       styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
@@ -171,6 +229,7 @@ import SwiftUI
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
       precondition(list.frame.maxX == sidebarRect.minX, "Paging changed list geometry")
     }
+    checkLayout(window, model: model, panel: panel)
     precondition(model.openBeside(.collection(.all)))
     model.secondPane?.layout = .list
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.6))

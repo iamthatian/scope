@@ -53,7 +53,7 @@ struct TaskSidebarTasks: View {
   var body: some View {
     let input = Input(library: w.libraryRevision, catalog: w.catalogRevision,
       source: session.source, search: session.search, criteria: session.criteria)
-    VStack(spacing: 8) {
+    VStack(spacing: HaruMetrics.AccessorySidebar.sectionSpacing) {
       HStack(spacing: 6) {
         if searching || !session.search.isEmpty {
           HaruSearchField(text: $session.search, placeholder: "Search tasks", variant: .inline,
@@ -71,7 +71,10 @@ struct TaskSidebarTasks: View {
         options
       }
       .labelStyle(.iconOnly).font(.system(size: 14, weight: .medium))
-      .buttonStyle(.plain).frame(height: 28)
+      .buttonStyle(.plain).frame(height: HaruMetrics.AccessorySidebar.headerHeight)
+      #if HARU_BENCH
+      .sidebarFrame("tasks")
+      #endif
       if !query.selection.isEmpty {
         HStack {
           Text("\(query.selection.count) selected")
@@ -81,7 +84,9 @@ struct TaskSidebarTasks: View {
       }
       collection
     }
-    .font(.callout).padding(.horizontal, 16).padding(.top, 12)
+    .font(.callout)
+    .padding(.horizontal, HaruMetrics.AccessorySidebar.horizontalPadding)
+    .padding(.top, HaruMetrics.AccessorySidebar.contentTopPadding)
     .onChange(of: input, initial: true) { old, new in
       if old.source != new.source || old.criteria != new.criteria || old.search != new.search {
         w.cancelConfigurationDrag()

@@ -115,7 +115,21 @@
       static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.w === rhs.w && lhs.row == rhs.row
       }
-      var body: some View { TaskPropertiesInspector(w: w, row: row) }
+      var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+          VStack(alignment: .leading, spacing: 4) {
+            if let identifier = w.catalog.identifier(for: row) {
+              Text(identifier).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Text(row.name).font(.headline).lineLimit(2).haruTooltip(row.name)
+              .accessibilityAddTraits(.isHeader)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, HaruMetrics.AccessorySidebar.horizontalPadding)
+          .padding(.top, HaruMetrics.AccessorySidebar.contentTopPadding)
+          TaskPropertiesInspector(w: w, row: row)
+        }.frame(maxHeight: .infinity, alignment: .top)
+      }
     }
   #endif
 
@@ -191,13 +205,19 @@
     private var minimalEmptyState: some View {
       VStack(alignment: .leading, spacing: 6) {
         Text("Properties").font(.headline)
+          .frame(maxWidth: .infinity, minHeight: HaruMetrics.AccessorySidebar.headerHeight, alignment: .leading)
+          #if HARU_BENCH
+          .sidebarFrame("properties")
+          #endif
         Text("Select a task to view its properties.")
           .font(.callout)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(16)
+      .padding(.horizontal, HaruMetrics.AccessorySidebar.horizontalPadding)
+      .padding(.top, HaruMetrics.AccessorySidebar.contentTopPadding)
+      .padding(.bottom, 16)
     }
 
     private func minimalSelectionState(count: Int) -> some View {
@@ -214,7 +234,9 @@
           .padding(.top, 2)
       }
       .frame(maxWidth: .infinity)
-      .padding(20)
+      .padding(.horizontal, HaruMetrics.AccessorySidebar.horizontalPadding)
+      .padding(.top, HaruMetrics.AccessorySidebar.contentTopPadding)
+      .padding(.bottom, 20)
     }
   }
 
@@ -1608,7 +1630,9 @@
           TaskCreatedDate(date: project.created)
 
         }
-        .padding(16)
+        .padding(.horizontal, HaruMetrics.AccessorySidebar.horizontalPadding)
+        .padding(.top, HaruMetrics.AccessorySidebar.contentTopPadding)
+        .padding(.bottom, 16)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
       }
       .environment(\.nativeInspectorControls, true)

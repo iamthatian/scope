@@ -58,6 +58,7 @@
   }
 
   private struct CalendarPanelContent: View {
+    private typealias Metrics = HaruMetrics.AccessorySidebar
     @ObservedObject var w: TaskList
     @ObservedObject var calendar: AppleCalendar
     @Environment(\.taskInspectorInset) private var inspectorInset
@@ -65,6 +66,7 @@
     let accessory: Bool
     let tasks: [Todo]
     let index: CalendarDayIndex
+    @CalendarPanelState private var allDayHeight: CGFloat = 28
     @CalendarPanelState private var wide = false
     @CalendarPanelState private var taskBlocksOnly = false
     @CalendarPanelState private var showingDatePicker = false
@@ -308,7 +310,17 @@
     }
 
     private var dateButton: some View {
-      NativeChoice(label: "Jump to date", title: headerDateLabel, action: { showingDatePicker.toggle() })
+      Group {
+        if accessory {
+          Button { showingDatePicker.toggle() } label: {
+            Text(headerDateLabel).font(.callout.weight(.semibold)).lineLimit(1)
+              .minimumScaleFactor(0.85).frame(height: Metrics.controlSize)
+              .contentShape(Rectangle())
+          }.buttonStyle(.plain)
+        } else {
+          NativeChoice(label: "Jump to date", title: headerDateLabel, action: { showingDatePicker.toggle() })
+        }
+      }
       .haruTooltip(String(localized: "Jump to date"))
       .haruAnchoredPopover(id: "calendar-panel-date", isPresented: $showingDatePicker, edge: .bottom) {
         HaruDatePickerContent(
@@ -350,8 +362,34 @@
       }
     }
 
+    private func accessoryArrow(_ offset: Int, label: LocalizedStringResource, symbol: String) -> some View {
+      Button { shift(offset) } label: {
+        Image(systemName: symbol).font(.system(size: 12, weight: .medium))
+          .frame(width: Metrics.controlSize, height: Metrics.controlSize)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(String(localized: label))
+      .haruTooltip(String(localized: label))
+    }
+
     @ViewBuilder private var todayButton: some View {
-      if !isViewingToday {
+      if accessory {
+        let current = Calendar.current.isDateInToday(calendar.date)
+        Button {
+          withAnimation(reduceMotion ? nil : .snappy(duration: 0.16)) { calendar.date = Date() }
+        } label: {
+          Text("Today").font(.system(size: 12, weight: .medium)).lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(height: Metrics.controlSize)
+            .background(HaruColors.primaryTone(opacity: current ? 0.04 : 0.07), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain).fixedSize().disabled(current)
+        #if HARU_BENCH
+        .sidebarFrame("today")
+        #endif
+      } else if !isViewingToday {
         NativeChoice(label: "Today", title: "Today", action: {
           withAnimation(.snappy(duration: 0.16)) { calendar.date = Date() }
         }).background(Kind.tasks.tint.opacity(0.11), in: Capsule())
@@ -402,7 +440,7 @@
     }
 
     var body: some View {
-      VStack(alignment: .leading, spacing: 10) {
+      VStack(alignment: .leading, spacing: accessory ? Metrics.sectionSpacing : 10) {
         if !embedded {
           HStack {
             Text("Calendar").font(.title3.bold())
@@ -411,12 +449,18 @@
         }
 
         if accessory {
-          HStack(spacing: 4) {
+          HStack(spacing: Metrics.rowSpacing) {
             dateButton
             Spacer(minLength: 0)
             todayButton
-            dateArrows
-          }.frame(height: 28)
+            HStack(spacing: 0) {
+              accessoryArrow(-1, label: "Previous", symbol: "chevron.backward")
+              accessoryArrow(1, label: "Next", symbol: "chevron.forward")
+            }
+          }.frame(height: Metrics.headerHeight)
+          #if HARU_BENCH
+          .sidebarFrame("schedule")
+          #endif
           weekStrip
         } else {
         calendarControls
@@ -452,10 +496,10 @@
           calendarViewport
         }
       }
-      .padding(.leading, accessory ? 16 : 12)
-      .padding(.trailing, accessory ? 16 : (embedded ? 0 : 12))
+      .padding(.leading, accessory ? Metrics.horizontalPadding : 12)
+      .padding(.trailing, accessory ? Metrics.horizontalPadding : (embedded ? 0 : 12))
       .onGeometryChange(for: Bool.self) { $0.size.width - inspectorInset >= 540 } action: { wide = $0 }
-      .padding(.top, accessory ? 12 : (embedded ? 8 : 12))
+      .padding(.top, accessory ? Metrics.contentTopPadding : (embedded ? 8 : 12))
       .padding(.bottom, 8)
       // Week cells own their hover state. Matrix and list proposals must
       // not rebuild the calendar while a task crosses between views.
@@ -556,14 +600,17 @@
         ForEach(0..<7, id: \.self) { index in
           let day = cal.date(byAdding: .day, value: index, to: first) ?? first
           let selected = cal.isDate(day, inSameDayAs: calendar.date)
+          let today = cal.isDateInToday(day)
           Button { calendar.date = day } label: {
-            VStack(spacing: 4) {
+            VStack(spacing: Metrics.rowSpacing) {
               Text(day, format: .dateTime.weekday(.narrow)).font(.caption).foregroundStyle(.secondary)
               Text(day, format: .dateTime.day()).font(.callout.monospacedDigit())
                 .frame(width: 25, height: 25)
                 .background(Kind.tasks.tint.opacity(selected ? 0.16 : 0), in: Circle())
+                .overlay { if today { Circle().strokeBorder(Kind.tasks.tint, lineWidth: 1.5) } }
             }.frame(maxWidth: .infinity)
           }.buttonStyle(.plain).accessibilityLabel(day.formatted(date: .complete, time: .omitted))
+            .accessibilityValue(today ? Text("Today") : Text(""))
             .accessibilityAddTraits(selected ? .isSelected : [])
         }
       }
@@ -1309,17 +1356,19 @@
         )
       }
 
-      return VStack(alignment: .leading, spacing: 6) {
+      return VStack(alignment: .leading, spacing: accessory ? Metrics.rowSpacing : 6) {
         if accessory {
           HStack {
             Text("All-day").font(.callout).foregroundStyle(.secondary)
-              .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+              .frame(maxWidth: .infinity, minHeight: Metrics.controlSize, alignment: .leading)
               .background(Kind.tasks.tint.opacity(targetedDay == day ? 0.12 : 0))
               .contentShape(Rectangle())
               .calendarStringDrop { values, _ in scheduleDroppedTasks(values, on: day) }
                 isTargeted: { targetedDay = $0 ? day : nil }
             Button { w.openCalendarComposer(date: day) } label: {
               Label("Add task on this day", systemImage: "plus")
+                .frame(width: Metrics.controlSize, height: Metrics.controlSize)
+                .contentShape(Rectangle())
             }.labelStyle(.iconOnly).buttonStyle(.plain).haruTooltip("Add task on this day")
           }
         }
@@ -1346,7 +1395,7 @@
               }
             }
           }
-          .padding(.bottom, 4)
+          .padding(.bottom, accessory ? 0 : 4)
         }
 
         hourlyContent {
@@ -1401,7 +1450,9 @@
               let blockHeight = max(22, CGFloat(displayMinutes) / 60.0 * hourHeight)
 
               ZStack(alignment: .bottom) {
-                let stamp = "\(displayedStart.formatted(date: .omitted, time: .shortened)) · \(displayMinutes)m"
+                let stamp = accessory
+                  ? accessoryTimeRange(displayedStart, minutes: displayMinutes)
+                  : "\(displayedStart.formatted(date: .omitted, time: .shortened)) · \(displayMinutes)m"
                 ScheduleDrawing.event(event.title, detail: stamp, tint: accent, outlined: !accessory)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityElement(children: .ignore)
@@ -1422,7 +1473,7 @@
                   preview: { size in
                     CalendarTimeBlockPreview(
                       title: event.title,
-                      timeMinutes: "\(event.start.formatted(date: .omitted, time: .shortened)) · \(displayMinutes)m",
+                      timeMinutes: accessory ? stamp : "\(event.start.formatted(date: .omitted, time: .shortened)) · \(displayMinutes)m",
                       accent: accent,
                       measured: size)
                   }
@@ -1530,16 +1581,30 @@
             )
           )
         }
+        .padding(.top, accessory ? Metrics.sectionSpacing - Metrics.rowSpacing : 0)
       }
+    }
+
+    private func accessoryTimeRange(_ start: Date, minutes: Int) -> String {
+      let format = Date.VerbatimFormatStyle(
+        format: "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)",
+        timeZone: .current, calendar: .current)
+      let end = start.addingTimeInterval(Double(minutes) * 60)
+      return "\(start.formatted(format))–\(end.formatted(format))"
     }
 
     @ViewBuilder private func allDayContent<Rows: View>(@ViewBuilder rows: () -> Rows) -> some View {
       if accessory {
-        let content = VStack(alignment: .leading, spacing: 4, content: rows)
-        ViewThatFits(in: .vertical) {
-          content.fixedSize(horizontal: false, vertical: true)
-          ScrollView { content }
-        }.frame(maxHeight: 108)
+        let content = VStack(alignment: .leading, spacing: Metrics.rowSpacing, content: rows)
+        ScrollView {
+          content
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { allDayHeight = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: min(Metrics.allDayLimit, allDayHeight))
+        #if HARU_BENCH
+        .sidebarFrame("allDay")
+        #endif
       } else {
         LazyVStack(alignment: .leading, spacing: 4, content: rows)
       }
