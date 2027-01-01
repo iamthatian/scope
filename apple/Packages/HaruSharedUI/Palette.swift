@@ -40,6 +40,7 @@ struct PaletteItem: Identifiable {
   var subtitle: String? = nil
   var detail: String? = nil
   var icon: String? = nil
+  var taskPriorityGlyph: TaskPriorityGlyph? = nil
   var shortcut: String? = nil
   var isDestructive: Bool = false
   var kind: PaletteItemKind = .action

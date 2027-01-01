@@ -420,7 +420,7 @@ struct PhoneHome: View {
     ToolbarItemGroup(placement: .topBarLeading) {
 
       #if TASKS
-        if !w.isHistory && !w.isHabitScope && w.scope != .trash {
+        if !w.showingOverview && !w.isHistory && !w.isHabitScope && w.scope != .trash {
           TaskFilterButton(w: w, showFilterPopover: $showingFilters)
           TaskDisplayButton(w: w)
         }

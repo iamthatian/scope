@@ -59,41 +59,35 @@
       }
     #endif
 
-    /// Normalized path in a 14×14 optical box. The caller scales it into the
-    /// destination rectangle so all four states share one footprint.
+    /// Return the stroke outline so SwiftUI and native fill-based renderers
+    /// share the same 12 pt artwork, even inside a larger menu icon column.
     func path(in rect: CGRect) -> Path {
-      let box: CGFloat = 14
-      let scale = min(rect.width, rect.height) / box
-      let dx = rect.minX + (rect.width - box * scale) / 2
-      let dy = rect.minY + (rect.height - box * scale) / 2
+      let scale = min(1, min(rect.width, rect.height) / 12)
+      guard scale > 0 else { return Path() }
       func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-        CGPoint(x: dx + x * scale, y: dy + y * scale)
-      }
-      func shape(_ path: inout Path) {
-        switch self {
-        case .high:
-          path.move(to: point(7, 2.2))
-          path.addLine(to: point(12.2, 11))
-          path.addLine(to: point(1.8, 11))
-          path.closeSubpath()
-        case .low:
-          path.move(to: point(1.8, 3))
-          path.addLine(to: point(12.2, 3))
-          path.addLine(to: point(7, 11.8))
-          path.closeSubpath()
-        case .medium:
-          path.addRoundedRect(in: CGRect(origin: point(2, 6), size: CGSize(width: 10 * scale, height: 2 * scale)),
-            cornerSize: CGSize(width: scale, height: scale))
-        case .none:
-          path.addRoundedRect(in: CGRect(origin: point(1.8, 6), size: CGSize(width: 4.4 * scale, height: 2 * scale)),
-            cornerSize: CGSize(width: scale, height: scale))
-          path.addRoundedRect(in: CGRect(origin: point(7.8, 6), size: CGSize(width: 4.4 * scale, height: 2 * scale)),
-            cornerSize: CGSize(width: scale, height: scale))
-        }
+        CGPoint(x: rect.midX + x * scale, y: rect.midY + y * scale)
       }
       var path = Path()
-      shape(&path)
-      return path
+      func chevron(tip: CGFloat, ends: CGFloat) {
+        path.move(to: point(-4, ends))
+        path.addLine(to: point(0, tip))
+        path.addLine(to: point(4, ends))
+      }
+      switch self {
+      case .high:
+        chevron(tip: -4, ends: -0.5)
+        chevron(tip: 0.5, ends: 4)
+      case .medium:
+        chevron(tip: -2, ends: 2)
+      case .low:
+        chevron(tip: 2, ends: -2)
+      case .none:
+        path.move(to: point(-3.75, 0))
+        path.addLine(to: point(-1.5, 0))
+        path.move(to: point(1.5, 0))
+        path.addLine(to: point(3.75, 0))
+      }
+      return path.strokedPath(StrokeStyle(lineWidth: 1.5 * scale, lineCap: .round, lineJoin: .round))
     }
   }
 

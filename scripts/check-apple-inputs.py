@@ -8,7 +8,10 @@ from pathlib import Path
 APPLE = Path(__file__).resolve().parents[1] / "apple"
 # LibraryActions also supplies the system File menu. The writing editor
 # reads AppKit's text services as data for the Haru action list.
-SYSTEM_MENUS = {"Packages/HaruSharedUI/LibrarySettings.swift": "struct LibraryActions"}
+SYSTEM_MENUS = {
+    "Packages/HaruSharedUI/LibrarySettings.swift": "struct LibraryActions",
+    "Apps/Tasks/TaskUtilities.swift": "struct TaskWorkspaceCommands",  # macOS View menu
+}
 PRIMITIVES = {
     # Shared button menus and submenus. Feature code still goes through NativeChoice.
     **{api: "Packages/HaruSharedUI/NativeChoice.swift" for api in (

@@ -200,6 +200,25 @@
       }
     }
   }
+
+  private struct PriorityActions: View {
+    let w: TaskList
+    let rows: [Todo]
+    let clearTitle: LocalizedStringResource
+
+    var body: some View {
+      ForEach([TaskPriorityGlyph.high, .medium, .low], id: \.self) { glyph in
+        Button { w.change(rows, "priority", .number(glyph.rawValue)) } label: {
+          Label { Text(glyph.title) } icon: { TaskPriorityGlyphView(glyph: glyph) }
+        }
+      }
+      Divider()
+      Button { w.change(rows, "priority") } label: {
+        Label { Text(clearTitle) } icon: { TaskPriorityGlyphView(glyph: .none) }
+      }
+    }
+  }
+
   struct BatchBar: View {
     @ObservedObject var w: TaskList
     var embeddedInDock: Bool = false
@@ -284,11 +303,7 @@
         .fixedSize()
         .haruTooltip(String(localized: "Move selected tasks to a project"))
         HaruActionPopover {
-          HaruButton("High") { w.change(rows, "priority", .number(3)) }
-          HaruButton("Medium") { w.change(rows, "priority", .number(2)) }
-          HaruButton("Low") { w.change(rows, "priority", .number(1)) }
-          Divider()
-          HaruButton("No priority") { w.change(rows, "priority") }
+          PriorityActions(w: w, rows: rows, clearTitle: "No priority")
         } label: {
           FloatingActionButtonLabel(title: "Priority", systemImage: "flag")
         }
@@ -388,6 +403,8 @@
         }
         Divider()
         HaruButton("Add subtask…", systemImage: "checklist") { w.present(.child, [row]) }
+          .disabled(!w.canAddSubtask(to: row.id))
+          .haruTooltip(TaskList.taskDepthHint, when: !w.canAddSubtask(to: row.id))
         HaruButton("Link dependency…", systemImage: "arrow.triangle.branch") { w.present(.require, [row]) }
         HaruActionGroup("Convert to", systemImage: "arrow.triangle.swap") {
           HaruButton("Convert checklist to subtasks…", systemImage: "list.bullet.indent") {
@@ -457,6 +474,12 @@
     }
 
     var body: some View {
+      #if os(macOS)
+      if w.canOpenBeside {
+        HaruButton("Project properties", systemImage: "info.circle") { w.inspectProject(group.id) }
+        HaruButton("Open beside", systemImage: "rectangle.split.2x1") { w.openBeside(.collection(.all, group: group.id)) }
+      }
+      #endif
       if let onRename {
         HaruButton("Rename", systemImage: "pencil") {
           onRename(group)
@@ -612,11 +635,7 @@
           }
         }
         HaruActionGroup("Priority", systemImage: "flag") {
-          HaruButton("High") { w.change(targets, "priority", .number(3)) }
-          HaruButton("Medium") { w.change(targets, "priority", .number(2)) }
-          HaruButton("Low") { w.change(targets, "priority", .number(1)) }
-          Divider()
-          HaruButton("None") { w.change(targets, "priority") }
+          PriorityActions(w: w, rows: targets, clearTitle: "None")
         }
         HaruActionGroup("Due date", systemImage: "calendar") {
           HaruButton("Today", systemImage: "sun.max") { w.change(targets, "schedule", .date(Date())) }
@@ -706,6 +725,8 @@
             HaruButton("Sub-issue…", systemImage: "list.bullet.indent") {
               w.present(.child, [row])
             }
+            .disabled(!w.canAddSubtask(to: row.id))
+            .haruTooltip(TaskList.taskDepthHint, when: !w.canAddSubtask(to: row.id))
             HaruButton("Parent issue…", systemImage: "arrow.up.to.line") {
               w.present(.createParent, [row])
             }

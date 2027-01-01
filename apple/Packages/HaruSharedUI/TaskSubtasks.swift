@@ -169,7 +169,7 @@
     private var childrenByParent: [String: [Todo]] {
       var grouped: [String: [Todo]] = [:]
       for item in w.items where !item.trashed {
-        if let pid = item.parentID {
+        if let pid = w.displayedParentID(of: item) {
           grouped[pid, default: []].append(item)
         }
       }
@@ -370,7 +370,7 @@
           )
 
           // Lightweight default inline creation mode
-          if quickAddActive && !expandedComposerActive && !row.trashed {
+          if quickAddActive && !expandedComposerActive && !row.trashed && w.canAddSubtask(to: activeQuickAddParent.id) {
             VStack(alignment: .leading, spacing: 6) {
               if let nestedParentID = quickAddTargetParentID, nestedParentID != row.id,
                 let nestedParent = w.item(nestedParentID)
@@ -436,7 +436,7 @@
             .padding(.top, 2)
           }
 
-          if !row.trashed && !quickAddActive && !expandedComposerActive {
+          if !row.trashed && !quickAddActive && !expandedComposerActive && w.canAddSubtask(to: row.id) {
             Button {
               startQuickAdd(for: row.id)
             } label: {
@@ -494,6 +494,7 @@
     }
 
     private func startQuickAdd(for parentID: UUID) {
+      guard w.canAddSubtask(to: parentID) else { return }
       quickAddTargetParentID = parentID
       quickAddActive = true
       pendingMultilineTitles = []
@@ -501,6 +502,7 @@
     }
 
     private func commitQuickAdd(keepOpen: Bool, overrides: TaskCreationContext? = nil) {
+      guard w.canAddSubtask(to: activeQuickAddParent.id) else { return }
       let trimmed = quickAddText.trimmingCharacters(in: .whitespacesAndNewlines)
       if trimmed.isEmpty {
         if !keepOpen { cancelQuickAdd() }
@@ -762,7 +764,10 @@
           w.toggleSelection(child.id, in: visibleTasks)
         }
         if !child.trashed {
+          let allowed = w.canAddSubtask(to: child.id)
           HaruButton("Add subtask", systemImage: "plus") { onAddNestedSubtask() }
+            .disabled(!allowed)
+            .haruTooltip(TaskList.taskDepthHint, when: !allowed)
           Divider()
           HaruButton("Move to…", systemImage: "folder") { w.present(.move, [child]) }
           HaruButton("View connections", systemImage: "arrow.triangle.branch") {

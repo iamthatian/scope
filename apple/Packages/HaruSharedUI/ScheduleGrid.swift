@@ -140,6 +140,9 @@ struct ScheduleGrid: View {
           guard old > 0 else { return }
           scrollTo(horizontal * new / old, live.y, rect, proxy)
         }
+        .onChange(of: axis.date(rect.midX)) {
+          if let positionKey { w.timelinePositions[positionKey] = (axis.date(rect.midX), collapsed) }
+        }
         .onChange(of: horizontal) {
           if abs(horizontal) > radius * 0.8 && drag == nil && magnification == 1 {
             let center = rect.midX / unit
@@ -194,9 +197,13 @@ struct ScheduleGrid: View {
         })
       if unscheduled > 0 {
         Button {
-          w.arrangingTasks = true
           #if os(macOS)
-          w.rightSidebarVisible = true
+          let session = w.accessory.session(in: w)
+          session.filterUnset("date")
+          w.accessory.select(.tasks, in: w)
+          w.accessoryVisible = true
+          #else
+          w.arrangingTasks = true
           #endif
         } label: {
           HStack(spacing: 4) {

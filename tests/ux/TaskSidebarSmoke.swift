@@ -18,7 +18,9 @@ import SwiftUI
       return view.subviews.flatMap(hosts)
     }
     let all = hosts(window.contentView!).sorted { $0.frame.width < $1.frame.width }
-    precondition(all.count == 2, "Expected two sliding panels")
+    // Full task detail replaces the collection inspector, keeping navigation.
+    precondition(all.count == (detail ? 1 : 2), "Unexpected sidebar count")
+    precondition(model.showsTaskDetail == detail)
     let link = window.displayLink(target: self, selector: #selector(tick))
     let rate = Float(hz)
     link.preferredFrameRateRange = CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
@@ -34,7 +36,7 @@ import SwiftUI
         if left { UserDefaults.standard.set(show, forKey: "TaskSidebarVisible") }
         else { model.rightSidebarVisible = show }
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.42))
-        let distance = panel.frame.width + (left ? 0 : 28)
+        let distance = panel.frame.width
         let moving = samples.filter { abs($0.1) > 0.1 && abs($0.1) < distance - 0.1 }
         let gaps = zip(samples, samples.dropFirst()).map { ($1.0 - $0.0) * 1000 }.sorted()
         precondition(!gaps.isEmpty, "No display callbacks")
@@ -83,6 +85,19 @@ import SwiftUI
     defer { window.orderOut(nil) }
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
     let bar = desktop.subviews.compactMap { $0 as? TaskToolbar }.first!
+    let canvas = desktop.subviews.compactMap { $0 as? TaskListTable }.first!
+    let frame = canvas.frame
+    let viewport = canvas.tableViewForTesting!.visibleRect
+    precondition(frame.minY == TaskHeaderMetrics.navigation + TaskHeaderMetrics.strip)
+    precondition(canvas.tableViewForTesting!.enclosingScrollView?.frame.minY == 0)
+    for label in ["Filter", "Display", "Display"] {
+      let button = bar.subviews.compactMap { $0 as? BoardButton }.first { $0.accessibilityLabel() == label }!
+      button.click()
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+      precondition(canvas.frame == frame && canvas.tableViewForTesting!.visibleRect == viewport)
+    }
+    bar.dismissConfiguration()
+    print("PASS collection header and stable filter/display viewport")
     let title = bar.subviews.first { $0.accessibilityLabel() == Scope.inbox.label }!
     for show in [true, false] {
       UserDefaults.standard.set(show, forKey: "TaskSidebarVisible")
@@ -121,6 +136,9 @@ import SwiftUI
         if detail { precondition(editor(in: desktop)?.selectedRange() == selection) }
       }
     }
+    model.selected = nil
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
+    frames.exercise(window, model: model, detail: false, hz: 60)
     for _ in 0..<4 {
       model.rightSidebarVisible.toggle()
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.045))
@@ -130,6 +148,29 @@ import SwiftUI
     precondition(model.rightSidebarVisible && panel.shown == true && !panel.host.isHidden, "Inspector disappeared")
     let finalX = panel.host.layer?.presentation()?.transform.m41 ?? 0
     precondition(abs(finalX) < 0.1, "Inspector stopped offscreen at \(finalX)")
+    let sidebarRect = panel.convert(panel.bounds, to: desktop)
+    precondition(abs(sidebarRect.maxX - desktop.bounds.maxX) < 1 && sidebarRect.minY == 0)
+    let list = desktop.subviews.compactMap { $0 as? TaskListTable }.first!
+    precondition(abs(sidebarRect.minX - list.frame.maxX) < 1, "Single allocation for native list and sidebar")
+    for page in SidebarPage.allCases {
+      model.accessory.select(page, in: model)
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
+      precondition(list.frame.maxX == sidebarRect.minX, "Paging changed list geometry")
+    }
+    precondition(model.openBeside(.collection(.all)))
+    model.secondPane?.layout = .list
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.6))
+    let panes = desktop.subviews.compactMap { $0 as? TaskListTable }.sorted { $0.frame.minX < $1.frame.minX }
+    precondition(panes.count == 2 && panes[0].frame.maxX <= panes[1].frame.minX, "Native panes overlap")
+    precondition(abs(panes[0].frame.width - panes[1].frame.width) < 3, "Initial split is not balanced")
+    for (index, pane) in panes.enumerated() {
+      desktop.activatePane(at: pane.convert(CGPoint(x: 40, y: 80), to: nil))
+      precondition(model.secondaryActive == (index == 1))
+    }
+    model.closePane(model.secondPane!)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+    precondition(model.accessoryVisible && model.accessory.page(in: model) == .schedule)
+    print("PASS native pane geometry, focus and page restoration")
     print("PASS sidebar motion, title clearance, hit testing, text selection and rapid reversals")
   }
 }

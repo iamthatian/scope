@@ -164,6 +164,9 @@
     "%lld check-ins" : {
 
     },
+    "%lld conditions · Match all" : {
+
+    },
     "%lld day streak · %lld days total" : {
       "localizations" : {
         "en" : {
@@ -1659,9 +1662,6 @@
     "Add dependency…" : {
 
     },
-    "Add description" : {
-
-    },
     "Add details…" : {
 
     },
@@ -3097,13 +3097,13 @@
     "Choose fixed days before switching to a recurring task." : {
 
     },
-    "Choose grouping and visible properties" : {
-
-    },
     "Choose Haru JSON…" : {
 
     },
     "Choose labels…" : {
+
+    },
+    "Choose layout and display options" : {
 
     },
     "Choose map app" : {
@@ -3650,6 +3650,9 @@
     "Could not save habit." : {
 
     },
+    "Could not save the default presentation." : {
+
+    },
     "Count from completion" : {
 
     },
@@ -3840,6 +3843,9 @@
     "Delete view" : {
 
     },
+    "Delete view and discard its changes?" : {
+
+    },
     "Delete…" : {
 
     },
@@ -3928,9 +3934,6 @@
 
     },
     "Display" : {
-
-    },
-    "Display · %@" : {
 
     },
     "Display only the circular glyph" : {
@@ -5194,9 +5197,6 @@
     "Layout" : {
 
     },
-    "Layout: %@" : {
-
-    },
     "Leaf" : {
 
     },
@@ -5694,7 +5694,7 @@
         }
       }
     },
-    "New view…" : {
+    "New view" : {
 
     },
     "Next" : {
@@ -6069,9 +6069,6 @@
 
     },
     "Open connection graph" : {
-
-    },
-    "Open description" : {
 
     },
     "Open details" : {
@@ -7407,6 +7404,9 @@
     "Replace" : {
 
     },
+    "Replace incoming version" : {
+
+    },
     "Replace today's count or minutes with a measured total. Zero clears today." : {
 
     },
@@ -7516,6 +7516,9 @@
 
     },
     "Reveal %@" : {
+
+    },
+    "Revert" : {
 
     },
     "Revert changes" : {
@@ -7704,6 +7707,9 @@
 
     },
     "Save as view…" : {
+
+    },
+    "Save as…" : {
 
     },
     "Save changes" : {
@@ -7895,9 +7901,6 @@
 
     },
     "Scheduled tasks" : {
-
-    },
-    "Scope" : {
 
     },
     "Search" : {
@@ -8905,9 +8908,6 @@
     "Suggestions" : {
 
     },
-    "Switch or manage saved views" : {
-
-    },
     "Switch to compact agenda" : {
 
     },
@@ -9111,6 +9111,12 @@
         }
       }
     },
+    "Tasks can be nested up to %lld levels deep." : {
+
+    },
+    "Tasks can be nested up to %u levels deep." : {
+
+    },
     "Tasks completed over the last eight weeks" : {
 
     },
@@ -9235,9 +9241,6 @@
         }
       }
     },
-    "This list only" : {
-
-    },
     "This list will be moved to Trash." : {
 
     },
@@ -9257,6 +9260,9 @@
 
     },
     "This text is searchable on this device wherever the attachment appears." : {
+
+    },
+    "This view changed on another device" : {
 
     },
     "This will permanently remove %lld %@ from Trash. This cannot be undone." : {
@@ -9797,6 +9803,9 @@
     "Unsubscribe from task reminders" : {
 
     },
+    "Untitled" : {
+
+    },
     "Upcoming" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -9916,9 +9925,6 @@
         }
       }
     },
-    "Update %@" : {
-
-    },
     "Update calendar event" : {
 
     },
@@ -9946,10 +9952,7 @@
     "Use as Default for Notes" : {
 
     },
-    "Use as Default for Projects" : {
-
-    },
-    "Use as Default for Task Views" : {
+    "Use as default for similar views" : {
 
     },
     "Use Current Location" : {
@@ -9962,6 +9965,9 @@
 
     },
     "Use Full Width" : {
+
+    },
+    "Use incoming version" : {
 
     },
     "Use page title" : {
@@ -9997,9 +10003,6 @@
     "Version history" : {
 
     },
-    "View actions" : {
-
-    },
     "View connections" : {
 
     },
@@ -10007,9 +10010,6 @@
 
     },
     "Viewing restored local backup" : {
-
-    },
-    "Views in %@" : {
 
     },
     "Visible title and text are identical." : {

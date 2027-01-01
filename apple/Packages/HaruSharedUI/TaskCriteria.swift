@@ -144,7 +144,7 @@
             let prioOptions: [HaruSelectionOption<String>] = [
               .init(id: "3", title: "High", taskPriorityGlyph: .high, color: HaruColors.priorityHigh),
               .init(id: "2", title: "Medium", taskPriorityGlyph: .medium, color: HaruColors.priorityMedium),
-              .init(id: "1", title: "Low", taskPriorityGlyph: .low, color: HaruColors.textPrimary),
+              .init(id: "1", title: "Low", taskPriorityGlyph: .low, color: HaruColors.priorityLow),
             ]
             HaruSelect(
               label: "Priority",

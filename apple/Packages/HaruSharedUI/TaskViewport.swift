@@ -27,6 +27,12 @@ struct TaskViewport<Content: View> {
 
 #if os(macOS)
 import AppKit
+@MainActor final class TaskViewportPosition {
+  var offset = CGPoint.zero
+}
+extension EnvironmentValues {
+  @Entry var taskViewportPosition: TaskViewportPosition? = nil
+}
 extension CALayer {
   static func sidebarTranslation(from start: CGFloat, to end: CGFloat) -> CABasicAnimation {
     let slide = CABasicAnimation(keyPath: "transform.translation.x")
@@ -50,6 +56,7 @@ private final class FlippedDocument: NSView {
 extension TaskViewport: NSViewControllerRepresentable {
   func makeNSViewController(context: Context) -> TaskViewportController { TaskViewportController() }
   func updateNSViewController(_ controller: TaskViewportController, context: Context) {
+    controller.position = context.environment.taskViewportPosition
     controller.update(content(), environment: context.environment, timeline: timeline)
     if let documentOrigin {
       controller.moveDocument(to: documentOrigin, reduceMotion: context.environment.accessibilityReduceMotion)
@@ -74,6 +81,11 @@ final class TaskViewportController: TaskViewportBase {
   private var height: CGFloat = 1
   private var pending: CGPoint?
   private var initialOffset: CGPoint?
+  #if os(macOS)
+  weak var position: TaskViewportPosition? {
+    didSet { if oldValue !== position { initialOffset = position?.offset } }
+  }
+  #endif
 
   #if os(macOS)
   private lazy var pinch = NSMagnificationGestureRecognizer(target: self, action: #selector(scaleTimeline))
@@ -168,7 +180,7 @@ final class TaskViewportController: TaskViewportBase {
   func update(_ content: some View, environment: EnvironmentValues, timeline extent: TimelineExtent?) {
     _ = view
     let wasTimeline = timeline != nil
-    if timeline == nil { initialOffset = extent?.slice.origin }
+    if timeline == nil, let extent { initialOffset = extent.slice.origin }
     timeline = extent
     if extent?.zoom != nil {
       if pinch.view == nil { scroll.addGestureRecognizer(pinch) }
@@ -224,6 +236,9 @@ final class TaskViewportController: TaskViewportBase {
   // Clip-view notifications also fire during layout. Coalesce those before
   // writing the live offset back to the schedule.
   private func report(_ point: CGPoint) {
+    #if os(macOS)
+    if initialOffset == nil { position?.offset = point }
+    #endif
     guard timeline != nil else { return }
     let queued = pending != nil
     pending = point

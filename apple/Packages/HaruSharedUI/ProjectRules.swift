@@ -101,9 +101,9 @@ import SwiftUI
             HaruPropertyRow(label: "Min priority", labelWidth: 112) {
               let minPriorityOptions: [HaruSelectionOption<Int>] = [
                 .init(id: 0, title: "Any"),
-                .init(id: 1, title: "Low"),
-                .init(id: 2, title: "Medium"),
-                .init(id: 3, title: "High"),
+                .init(id: 1, title: "Low", taskPriorityGlyph: .low),
+                .init(id: 2, title: "Medium", taskPriorityGlyph: .medium),
+                .init(id: 3, title: "High", taskPriorityGlyph: .high),
               ]
               HaruSelect(
                 label: "Minimum priority",
@@ -176,10 +176,10 @@ import SwiftUI
               if action.kind == "priority" {
                 HaruPropertyRow(label: "Priority", labelWidth: 112) {
                   let prioOptions: [HaruSelectionOption<Int>] = [
-                    .init(id: 0, title: "None"),
-                    .init(id: 1, title: "Low"),
-                    .init(id: 2, title: "Medium"),
-                    .init(id: 3, title: "High"),
+                    .init(id: 0, title: "None", taskPriorityGlyph: TaskPriorityGlyph.none),
+                    .init(id: 1, title: "Low", taskPriorityGlyph: .low),
+                    .init(id: 2, title: "Medium", taskPriorityGlyph: .medium),
+                    .init(id: 3, title: "High", taskPriorityGlyph: .high),
                   ]
                   HaruSelect(
                     label: "Priority",

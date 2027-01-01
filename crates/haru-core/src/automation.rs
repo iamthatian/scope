@@ -47,6 +47,11 @@ fn get(store: &Store, g: &Grant, id: &str) -> Result<Value> {
 fn list(store: &Store, g: &Grant, v: &Value) -> Result<Value> {
     let d = g.domain;
     let (mut rows, groups) = organization::catalog(d, store.rows()?);
+    if d == Domain::Tasks {
+        // Resolve against the complete forest, then restrict the response to
+        // the grant. Never return IDs of suppressed tasks from other scopes.
+        rows = haru_model::hierarchy::project_tasks(std::borrow::Cow::Owned(rows)).0.into_owned();
+    }
     rows.retain(|r| visible(g, r));
     let ref_day = day(v["date"].as_str().unwrap_or("today"))?;
     let start = midnight(ref_day)?;

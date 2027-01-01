@@ -31,6 +31,26 @@ enum Scope: String, CaseIterable {
 }
 @MainActor final class TaskList: Library<Todo> {
   #if os(macOS)
+    let accessory = ContextualSidebarState()
+    let workspaceCalendar = AppleCalendar()
+    var canOpenBeside: Bool { sourceLibrary == nil && secondPane == nil }
+    var sidebarContext: String { graphFocus == nil ? viewPlaceKey : foldKey + ".graph" }
+    var restrictedSidebar: Bool { isHistory || scope == .trash }
+    @Published private var restrictedVisible = false
+    var accessoryVisible: Bool {
+      get { canOpenBeside && !showsTaskDetail && (restrictedSidebar ? restrictedVisible : rightSidebarVisible) }
+      set {
+        guard canOpenBeside && !showsTaskDetail else { return }
+        cancelConfigurationDrag()
+        if restrictedSidebar { restrictedVisible = newValue } else { rightSidebarVisible = newValue }
+      }
+    }
+    func inspectProject(_ id: String) {
+      guard canOpenBeside else { return }
+      accessory.select(.properties, in: self)
+      accessory.project = id
+      accessoryVisible = true
+    }
     weak var desktop: TaskWindowContent?
     var taskWindow: TaskWindowContent? { desktop ?? (sourceLibrary as? TaskList)?.desktop }
   #endif
@@ -509,6 +529,7 @@ enum Scope: String, CaseIterable {
   /// Applies a saved filter in place within the current destination, intersecting
   /// Q_effective = Q_destination ∧ Q_filter without changing destination or layout.
   func applySavedFilter(_ criteria: SearchFilter) {
+    guard !showingOverview else { return }
     var next = normalizedCriteria(criteria)
     next.sort = filter.sort
     next.grouping = filter.grouping
@@ -521,6 +542,7 @@ enum Scope: String, CaseIterable {
 
   /// Clears active filter predicates while preserving Display sort and grouping.
   func clearFilterCriteria() {
+    guard !showingOverview else { return }
     if namedView != nil {
       browse(.all, criteria: SearchFilter())
       return
@@ -531,8 +553,33 @@ enum Scope: String, CaseIterable {
     filter = next
   }
 
+  var hasProjectOverview: Bool {
+    canUseViews && currentProject.map(ProjectPortfolio.isProject) == true
+  }
+
+  // The task session stays installed behind the project surface. Its saved layout,
+  // criteria, and dirty state are independent of this navigation choice.
+  var showingOverview: Bool { displayState.overview && hasProjectOverview }
+
+  func openProjectOverview() {
+    guard hasProjectOverview, !showingOverview else { return }
+    closeViewSearch()
+    checkpoint()
+    leavingRoute()
+    cancelConfigurationDrag()
+    endSelection()
+    selected = nil
+    graphFocus = nil
+    graphSelection = []
+    arrangingTasks = false
+    displayState.overview = true
+    #if os(macOS)
+      taskWindow?.refresh(self)
+    #endif
+  }
+
   var canUseViews: Bool {
-    namedView == nil && !isHistory && scope != .habits && scope != .trash && paneLayout != .projects && attentionDrilldown == nil
+    namedView == nil && !isHistory && scope != .habits && scope != .trash && displayState.pane != .projects && attentionDrilldown == nil
   }
 
   var viewDestination: String { group.isEmpty ? scope.label : catalog.label(group) }
@@ -574,19 +621,20 @@ enum Scope: String, CaseIterable {
     if identity != activeView { return session.modified }
     return session.baseline.map { !currentConfiguration.matches($0) } ?? false
   }
-  var canSaveView: Bool { canUseViews && (viewModified || temporaryViews.contains(activeView)) }
+  var canSaveView: Bool { canUseViews && !showingOverview && (viewModified || temporaryViews.contains(activeView)) }
   var viewConflict: Bool {
     guard let record = selectedView, let baseline = sessions[key(activeView)]?.baseline else { return false }
     return !baseline.matches(configuration(record))
   }
 
-  private func cancelConfigurationDrag() {
+  func cancelConfigurationDrag() {
     let drag = DragSessionCoordinator.shared
     if !drag.activeTaskIDs.isEmpty { drag.cancelDrag() }
   }
   override func criteriaWillChange() { cancelConfigurationDrag() }
   override var routesOwnCriteria: Bool { true }
   override func leavingRoute() {
+    guard !showingOverview else { return }
     rememberPlace(viewPlaceKey)
     folds[foldKey] = (folded, foldedSections)
     guard canUseViews else { return }
@@ -607,6 +655,7 @@ enum Scope: String, CaseIterable {
       }
       sessions[target] = ViewSession(baseline: baseline, working: initial ?? baseline)
     }
+    if let initial, sessions[target]?.modified == false { sessions[target]?.working = initial }
     guard let working = sessions[target]?.working else { return }
     activeView = identity
     activeViews[viewKey] = identity
@@ -624,10 +673,14 @@ enum Scope: String, CaseIterable {
   }
 
   func activateView(_ identity: ViewIdentity) {
-    guard canUseViews, identity != activeView else { return }
+    guard canUseViews, showingOverview || identity != activeView else { return }
+    closeViewSearch()
     checkpoint()
     leavingRoute()
-    restoreDestination { install(identity) }
+    restoreDestination {
+      displayState.overview = false
+      install(identity)
+    }
     #if os(iOS)
       restorePlace(viewPlaceKey, rows: [])
     #else
@@ -652,6 +705,7 @@ enum Scope: String, CaseIterable {
   }
 
   func revertView() {
+    guard !showingOverview else { return }
     let target = key(activeView)
     guard var session = sessions[target], let baseline = session.baseline else { return }
     let saved = selectedView.map(configuration) ?? baseline
@@ -668,8 +722,11 @@ enum Scope: String, CaseIterable {
   }
 
   func saveDefaultView() {
-    guard canUseViews, activeView == .defaultView, !hasActiveFilter else { return }
-    views.write(presentation, to: viewKey)
+    guard canUseViews, !showingOverview, activeView == .defaultView, !hasActiveFilter else { return }
+    guard views.write(presentation, to: viewKey) else {
+      error = String(localized: "Could not save the default presentation.")
+      return
+    }
     sessions[key(activeView)] = ViewSession(baseline: currentConfiguration, working: currentConfiguration)
     objectWillChange.send()
   }
@@ -679,16 +736,16 @@ enum Scope: String, CaseIterable {
     guard reconciledCatalog != catalogRevision else { return }
     reconciledCatalog = catalogRevision
     if canUseViews { sessions[key(activeView)]?.working = currentConfiguration }
-    let records = catalog.groups(.search)
+    let records = Dictionary(catalog.groups(.search).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     for (target, session) in sessions {
       guard case .saved(let id) = target.identity else { continue }
       let visible = canUseViews && target == key(activeView)
-      if let record = records.first(where: { $0.id == id && destinationKey($0) == target.destination && $0.filter != nil }) {
+      if let record = records[id], destinationKey(record) == target.destination, record.filter != nil {
         let incoming = configuration(record)
         guard session.baseline?.matches(incoming) != true,
           !session.modified || session.working.matches(incoming) else { continue }
         sessions[target] = ViewSession(baseline: incoming, working: incoming)
-        if visible { applyConfiguration(incoming) }
+        if visible && !session.working.matches(incoming) { applyConfiguration(incoming) }
       } else {
         sessions[target] = nil
         var replacement = ViewIdentity.defaultView
@@ -726,7 +783,7 @@ enum Scope: String, CaseIterable {
         overwrite || !viewConflict else { return false }
     }
     let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard canUseViews, !name.isEmpty else { return false }
+    guard canUseViews, !showingOverview, !name.isEmpty else { return false }
     var record = updating ?? CollectionRecord(kind: .search, name: name)
     record.viewScope = viewKey
     record.viewPresentation = presentation
@@ -891,6 +948,7 @@ enum Scope: String, CaseIterable {
   }
 
   func replaceCondition(_ key: String, with values: [TaskRule] = []) {
+    guard !showingOverview else { return }
     var next = filter
     switch key {
     case "text": next.text = ""
@@ -1110,6 +1168,7 @@ enum Scope: String, CaseIterable {
   // A layout choice should update readers of the layout (including the
   // toolbar and split-pane restoration), not every observed task row.
   @Observable fileprivate final class Display {
+    var overview = false
     var layout = TaskLayout.list
     // List, Board and Matrix share one pane. Keep the rest of the window
     // independent of which member of that pane is currently visible.
@@ -1129,7 +1188,7 @@ enum Scope: String, CaseIterable {
       #endif
     }
   }
-  var paneLayout: TaskLayout { displayState.pane }
+  var paneLayout: TaskLayout { showingOverview ? .overview : displayState.pane }
   private var presentation: ListPresentation {
     get {
       var value = displayState.preferences
@@ -1193,9 +1252,10 @@ enum Scope: String, CaseIterable {
   }
 
   var layout: TaskLayout {
-    get { displayedLayout }
+    get { showingOverview ? .overview : displayedLayout }
     set {
-      guard supported(newValue) else { return }
+      if newValue == .overview { openProjectOverview(); return }
+      guard !showingOverview, supported(newValue) else { return }
       guard displayedLayout != newValue || displayState.savedLayout != newValue.rawValue
         || graphFocus != nil || arrangingTasks else { return }
       let timelineChanged = (displayedLayout == .timeline) != (newValue == .timeline)
@@ -1212,14 +1272,21 @@ enum Scope: String, CaseIterable {
   }
 
   private func supported(_ value: TaskLayout) -> Bool {
-    !isHistory && scope != .habits && scope != .trash && value != .projects
-      && (value != .overview || currentProject != nil)
+    #if os(iOS)
+      if value == .calendar { return false }
+    #endif
+    return !isHistory && scope != .habits && scope != .trash && value != .projects
+      && value != .overview
       && (value != .timeline || supportsTimeline)
+  }
+
+  private var persistsDisplayImmediately: Bool {
+    activeView == .defaultView && (namedView != nil || isHistory || scope == .trash || isHabitScope)
   }
 
   private func update<Value>(_ field: WritableKeyPath<ListPresentation, Value>, _ value: Value, afterUpdate: Bool = false) {
     presentation[keyPath: field] = value
-    if namedView != nil || isHistory || scope == .trash || isHabitScope { views.write(presentation, to: viewKey, afterUpdate: afterUpdate) }
+    if persistsDisplayImmediately { views.write(presentation, to: viewKey, afterUpdate: afterUpdate) }
   }
 
   func clearDisplayOrder() {
@@ -1296,7 +1363,7 @@ enum Scope: String, CaseIterable {
     value.listProperties = Set(keys.map(\.rawValue))
     value.statusLabelMode = mode
     presentation = value
-    if namedView != nil || isHistory || scope == .trash || isHabitScope { views.write(value, to: viewKey) }
+    if persistsDisplayImmediately { views.write(value, to: viewKey) }
   }
   /// True when list properties have not been explicitly customized by the user,
   /// allowing compact subtask metadata suppression without overriding deliberate settings.
@@ -1376,8 +1443,10 @@ enum Scope: String, CaseIterable {
   }
 
   func openCalendar() {
-    browse(.all, named: "calendar")
-    displayedLayout = .calendar
+    if !canUseViews { browse(.all) }
+    if showingOverview { activateView(activeView) }
+    selected = nil
+    layout = .calendar
   }
 
   func displaySearchResults() {
@@ -1391,6 +1460,7 @@ enum Scope: String, CaseIterable {
   func useViewAsDefault() { views.write(presentation, to: defaultKey) }
 
   func resetView() {
+    guard !showingOverview else { return }
     checkpoint()
     if activeView != .defaultView { revertView(); return }
     views.reset(viewKey)
@@ -1403,6 +1473,8 @@ enum Scope: String, CaseIterable {
     graphSelection = []
     let inherited: ListPresentation = views.read(defaultKey) ?? ListPresentation()
     presentation = working ?? views.read(viewKey) ?? inherited
+    // Old records can still name Overview. Use a List for their task pill
+    // while preserving the original value until an explicit layout edit.
     let requested = TaskLayout(rawValue: presentation.layout) ?? .list
     displayedLayout = supported(requested) ? requested : .list
     arrangingTasks = false
@@ -1716,7 +1788,12 @@ enum Scope: String, CaseIterable {
   }
 
   func openDetailsSidebar() {
+    #if os(macOS)
+    accessory.select(.properties, in: self)
+    accessoryVisible = true
+    #else
     rightSidebarVisible = true
+    #endif
   }
 
   override func endSelection() {
@@ -1894,7 +1971,12 @@ enum Scope: String, CaseIterable {
     if action == "reschedule" { scheduleID = id }
     notificationTarget = id
   }
-  private(set) var plan = Storage.TaskPlan() { didSet { invalidateRows() } }
+  private(set) var plan = Storage.TaskPlan() {
+    didSet {
+      if oldValue.projectionRoots != plan.projectionRoots { hierarchyCache = nil }
+      invalidateRows()
+    }
+  }
   private var sectionCache: (calendar: Calendar, day: Date, sections: [TaskSection])?
   private(set) var rowsRevision: UInt64 = 0
   private var hierarchyCache: (revision: UInt64, children: [String: [Todo]])?
@@ -2131,23 +2213,134 @@ enum Scope: String, CaseIterable {
     return activePane === self
   }
 
-  #if HARU_BENCH
-  // Exercise shared-library projections without exposing workspace split commands.
-  func toggleSplit() {
-    if secondPane != nil {
-      secondaryActive = false
-      paneUpdates = nil
-      secondPane = nil
-    } else {
-      let pane = TaskList(paneOf: self)
-      secondPane = pane
-      paneUpdates = pane.objectWillChange.sink { [weak self] _ in
-        guard let self, self.secondaryActive else { return }
-        self.objectWillChange.send()
-      }
+  @Published var splitRatio: Double = 0.5
+
+  enum Beside {
+    case collection(Scope, group: String = "")
+    case view(ViewIdentity)
+    case overview
+    case task(UUID)
+    case portfolio
+  }
+
+  @discardableResult func openBeside(_ destination: Beside) -> Bool {
+    guard sourceLibrary == nil, secondPane == nil else { return false }
+    cancelConfigurationDrag()
+    let pane = TaskList(paneOf: self)
+    pane.selected = nil
+    pane.highlighted = nil
+    switch destination {
+    case let .collection(scope, group):
+      guard group.isEmpty || catalog.activeGroup(group) != nil else { return false }
+      pane.browse(scope, group: group)
+    case .view(let identity):
+      guard canUseViews else { return false }
+      pane.activateView(identity)
+      guard pane.activeView == identity else { return false }
+    case .overview:
+      guard hasProjectOverview else { return false }
+      pane.openProjectOverview()
+    case .task(let id):
+      guard item(id)?.trashed == false else { return false }
+      pane.selected = id
+    case .portfolio: pane.openPortfolio()
+    }
+    splitRatio = 0.5
+    attach(pane, active: true)
+    return true
+  }
+
+  private func attach(_ pane: TaskList, active: Bool) {
+    secondPane = pane
+    secondaryActive = active
+    paneUpdates = pane.objectWillChange.sink { [weak self] _ in
+      self?.objectWillChange.send()
     }
   }
 
+  func closePane(_ closing: TaskList) {
+    guard let other = secondPane, closing === self || closing === other else { return }
+    cancelConfigurationDrag()
+    paneUpdates = nil
+    if closing === self {
+      let state = other.paneRestoration
+      endSelection()
+      restorePane(state)
+      restoreDestination {
+        sessions = other.sessions
+        activeViews = other.activeViews
+        temporaryOrder = other.temporaryOrder
+        activeView = other.activeView
+        filter = other.filter
+        presentation = other.presentation
+        displayedLayout = other.displayedLayout
+        folded = other.folded
+        foldedSections = other.foldedSections
+        graphSelection = other.graphSelection
+        highlighted = other.highlighted
+        selecting = other.selecting
+        selection = other.selection
+      }
+      #if os(macOS)
+      workspaceCalendar.date = other.workspaceCalendar.date
+      workspaceCalendar.span = other.workspaceCalendar.span
+      #endif
+    }
+    secondaryActive = false
+    secondPane = nil
+  }
+
+  #if HARU_BENCH
+  func toggleSplit() {
+    if let secondPane { closePane(secondPane) }
+    else { attach(TaskList(paneOf: self), active: false) }
+  }
+  #endif
+
+  struct SplitState: Codable, Equatable {
+    let left, right: PaneRestoration
+    let rightActive: Bool
+    let ratio: Double
+  }
+  var splitState: SplitState? {
+    secondPane.map { SplitState(left: paneRestoration, right: $0.paneRestoration,
+      rightActive: secondaryActive, ratio: splitRatio) }
+  }
+  func restoreSplit(_ state: SplitState) {
+    func valid(_ pane: PaneRestoration) -> Bool {
+      Scope(rawValue: pane.scope) != nil &&
+        (pane.group.isEmpty || catalog.activeGroup(pane.group) != nil) &&
+        [pane.selected, pane.root].compactMap { $0 }.allSatisfy { item($0)?.trashed == false } &&
+        (pane.habitID.map { id in catalog.groups(.habit).contains { $0.id == id } } ?? true)
+    }
+    guard secondPane == nil else { return }
+    guard valid(state.left) else {
+      if valid(state.right) { restorePane(state.right) }
+      return
+    }
+    restorePane(state.left)
+    guard valid(state.right) else { return }
+    let pane = TaskList(paneOf: self)
+    pane.sessions.removeAll()
+    pane.restorePane(state.right)
+    splitRatio = min(0.8, max(0.2, state.ratio))
+    attach(pane, active: state.rightActive)
+  }
+
+  #if os(macOS)
+  // A read-only projection shares the library and schedule cache without
+  // taking the live split pane's mutation notification slot.
+  init(projectionOf source: TaskList) {
+    super.init(sharing: source, registerPane: false)
+  }
+  func configureProjection(scope: Scope, group: String, criteria: SearchFilter, search: String) {
+    restoreDestination {
+      self.scope = scope
+      self.group = group
+      filter = criteria
+      viewSearchQuery = search
+    }
+  }
   #endif
 
   struct LegacySplit: Codable {
@@ -2172,13 +2365,17 @@ enum Scope: String, CaseIterable {
     let named: String?
     let portfolio: Bool
     var habitID: String?
+    var projectOverview: Bool?
+    var temporaryID: UUID?
   }
 
   var paneRestoration: PaneRestoration {
-    let temporary = temporaryViews.contains(activeView)
+    let temporary: UUID?
+    if case .temporary(let id) = activeView { temporary = id } else { temporary = nil }
     return PaneRestoration(scope: scope.rawValue, group: group, selected: selected, root: graphFocus,
-      view: selectedViewID, display: temporary ? defaultConfiguration.display : presentation,
-      filter: temporary ? SearchFilter() : filter, named: namedView, portfolio: layout == .projects, habitID: selectedHabit?.id)
+      view: selectedViewID, display: presentation,
+      filter: filter, named: namedView, portfolio: layout == .projects, habitID: selectedHabit?.id,
+      projectOverview: showingOverview, temporaryID: temporary)
   }
 
   func restorePane(_ state: PaneRestoration) {
@@ -2186,21 +2383,34 @@ enum Scope: String, CaseIterable {
       state.group.isEmpty || catalog.activeGroup(state.group) != nil else { return }
     leavingRoute()
     restoreDestination {
+      displayState.overview = false
       selectedHabitID = state.habitID
       self.scope = scope
       group = state.group
-      namedView = state.named
+      namedView = state.named == "calendar" ? nil : state.named
       displayedLayout = .list
       if canUseViews && !state.portfolio {
-        install(state.view.map(ViewIdentity.saved) ?? .defaultView,
-          initial: Configuration(criteria: normalizedCriteria(state.filter), display: state.display))
+        let config = Configuration(criteria: normalizedCriteria(state.filter), display: state.display)
+        if let id = state.temporaryID {
+          let target = key(.temporary(id))
+          sessions[target] = ViewSession(baseline: nil, working: config)
+          if !temporaryOrder.contains(target) { temporaryOrder.append(target) }
+          install(.temporary(id))
+        } else {
+          install(state.view.map(ViewIdentity.saved) ?? .defaultView, initial: config)
+        }
       } else {
         activeView = .defaultView
         filter = state.filter
         restorePresentation(state.display)
       }
+      displayState.overview = hasProjectOverview &&
+        (state.projectOverview ?? (state.display.layout == TaskLayout.overview.rawValue))
       if state.portfolio { displayedLayout = .projects }
-      else if state.named == "calendar" { displayedLayout = .calendar }
+      else if state.named == "calendar" {
+        displayedLayout = .calendar
+        displayState.savedLayout = TaskLayout.calendar.rawValue
+      }
       graphFocus = state.root.flatMap { item($0)?.trashed == false ? $0 : nil }
       graphSelection = Set([graphFocus].compactMap { $0 })
       selected = state.selected.flatMap { item($0)?.trashed == false ? $0 : nil }
@@ -2209,14 +2419,14 @@ enum Scope: String, CaseIterable {
 
   private init(paneOf source: TaskList) {
     super.init(sharing: source)
-    rightSidebarVisible = UserDefaults.standard.object(forKey: "TaskSplitInspectorVisible") as? Bool
-      ?? source.rightSidebarVisible
+
     restoreDestination {
       scope = source.scope
       group = source.group
       namedView = source.namedView
       filter = source.filter
       presentation = source.presentation
+      displayState.overview = source.showingOverview
       displayedLayout = source.displayedLayout
       sessions = source.sessions
       activeViews = source.activeViews
@@ -2267,7 +2477,7 @@ enum Scope: String, CaseIterable {
   }
 
   func beginInlineSubtask(for parent: Todo) {
-    guard !parent.trashed, canCapture else { return }
+    guard !parent.trashed, canCapture, canAddSubtask(to: parent.id) else { return }
     if selected == parent.id {
       openInlineSubtaskComposer(for: parent, surface: .detail)
       return
@@ -2281,7 +2491,7 @@ enum Scope: String, CaseIterable {
   @discardableResult
   func commitInlineSubtask(_ title: String, under parent: Todo) -> Bool {
     let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard canCapture, !trimmed.isEmpty else { return false }
+    guard canCapture, !trimmed.isEmpty, canAddSubtask(to: parent.id) else { return false }
     let ctx = TaskCreationContext(
       origin: .subtask,
       projectId: parent.collectionID,
@@ -2312,7 +2522,7 @@ enum Scope: String, CaseIterable {
     }
     var children = [String: [Todo]]()
     for row in items where !row.trashed {
-      if let parent = row.parentID {
+      if let parent = displayedParentID(of: row) {
         children[parent, default: []].append(row)
       }
     }
@@ -2822,7 +3032,12 @@ enum Scope: String, CaseIterable {
       selected = target
       return true
 
-    case .submitInSplit: return false
+    case .submitInSplit:
+      let rows = viewSearchNavigableRows
+      guard let id = rows.first(where: { $0.id == highlighted })?.id ?? rows.first?.id,
+        openBeside(.task(id)) else { return false }
+      closeViewSearch()
+      return true
 
     case .dismiss:
       closeViewSearch()
@@ -2941,6 +3156,7 @@ enum Scope: String, CaseIterable {
        filter, graphFocus, graphSelection, canUseViews] in
       guard let self else { return }
       self.restoreDestination {
+        self.displayState.overview = false
         self.selectedHabitID = selectedHabitID
         self.scope = scope
         self.group = group
@@ -2948,6 +3164,7 @@ enum Scope: String, CaseIterable {
         self.displayedLayout = .list
         if canUseViews {
           self.install(activeView)
+          self.displayState.overview = layout == .overview && self.hasProjectOverview
         } else {
           self.activeView = .defaultView
           self.filter = filter
@@ -2978,6 +3195,7 @@ enum Scope: String, CaseIterable {
   }
 
   override func clearViewFilters() {
+    guard !showingOverview else { return }
     if hasActiveFilter || namedView != nil { clearFilterCriteria() }
     else { clearDisplayOrder() }
   }
@@ -2997,6 +3215,7 @@ enum Scope: String, CaseIterable {
     endSelection()
     recentlyCompleted.removeAll()
     restoreDestination {
+      displayState.overview = false
       attentionDrilldown = nil
       editingRowID = nil
       inlineSubtaskParentID = nil
@@ -3007,7 +3226,11 @@ enum Scope: String, CaseIterable {
       displayedLayout = .list
       if !group.isEmpty { expandAncestors(of: group) }
       if canUseViews {
+        let firstVisit = activeViews[viewKey] == nil
         install(criteria == nil ? activeViews[viewKey] ?? .defaultView : .defaultView)
+        if firstVisit && criteria == nil && presentation.layout == TaskLayout.overview.rawValue && hasProjectOverview {
+          displayState.overview = true
+        }
         if let criteria { applySavedFilter(criteria) }
       } else {
         activeView = .defaultView
@@ -3136,6 +3359,7 @@ enum Scope: String, CaseIterable {
     do {
       switch kind {
       case .subtask:
+        guard canAddSubtask(to: row.id) else { return false }
         let child = Todo(
           title: title, parentID: row.id.uuidString, revision: 1,
           collectionID: row.collectionID, tagIDs: row.tagIDs)

@@ -827,7 +827,7 @@ import Observation
       var next: [Item] = []
       var nextOffsets: [Int] = []
       let depthMap = value.w.plan.depth
-      let inlineParent = value.inlineSubtaskParentID
+      let inlineParent = value.inlineSubtaskParentID.flatMap { value.w.canAddSubtask(to: $0) ? $0 : nil }
       for (index, section) in value.sections.enumerated() {
         let group = section.id
         if section.label != nil || section.day != nil {
@@ -1748,7 +1748,6 @@ struct TaskCellState: Equatable {
   let statusLabelMode: TaskStatusLabelMode
   let query: String
   let titleOnly: Bool
-  let excerpt: String?
 
   @MainActor init(_ w: TaskList, _ row: Todo) {
     let key = row.id.uuidString
@@ -1763,11 +1762,10 @@ struct TaskCellState: Equatable {
     children = w.plan.children?[key]
     blocked = w.plan.blocked.contains(row.id)
     stage = w.plan.stages?[key]
-    parent = row.parentID.flatMap { w.item(UUID(uuidString: $0))?.name }
+    parent = w.displayedParentID(of: row).flatMap { w.item(UUID(uuidString: $0))?.name }
     statusLabelMode = w.statusLabelMode
     query = w.query
     titleOnly = w.filter.titleOnly
-    excerpt = w.searchPassage(row.id)?.0
   }
 }
 

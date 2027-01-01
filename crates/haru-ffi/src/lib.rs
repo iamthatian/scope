@@ -21,9 +21,23 @@ pub fn haru_import_limits() -> HaruImportLimits {
 }
 
 #[uniffi::export]
+pub fn haru_max_task_depth() -> u32 {
+    haru_model::MAX_TASK_DEPTH as u32
+}
+
+fn command_error(error: haru_api::Error) -> serde_json::Value {
+    let mut response = serde_json::json!({"error": error.to_string()});
+    if let haru_api::Error::TaskDepth { limit } = error {
+        response["code"] = "task_depth".into();
+        response["limit"] = limit.into();
+    }
+    response
+}
+
+#[uniffi::export]
 pub fn haru_command(input: String) -> String {
     haru_core::request(&input)
-        .unwrap_or_else(|error| serde_json::json!({"error":error.to_string()}))
+        .unwrap_or_else(command_error)
         .to_string()
 }
 
@@ -32,7 +46,7 @@ pub fn haru_command(input: String) -> String {
 pub fn haru_protected_command(input: String, key: Vec<u8>) -> String {
     let key = zeroize::Zeroizing::new(key);
     haru_core::request_with_key(&input, Some(&key))
-        .unwrap_or_else(|error| serde_json::json!({"error":error.to_string()}))
+        .unwrap_or_else(command_error)
         .to_string()
 }
 
@@ -94,7 +108,7 @@ pub fn haru_automation(
         Ok(serde_json::json!({"result":reply,"changed":command.required()!=haru_api::Access::Read}))
     };
     perform()
-        .unwrap_or_else(|error| serde_json::json!({"error":error.to_string()}))
+        .unwrap_or_else(command_error)
         .to_string()
 }
 
@@ -468,6 +482,8 @@ pub enum HaruFailure {
     #[error("{message}")]
     Invalid { message: String },
     #[error("{message}")]
+    TaskDepth { message: String, limit: u32 },
+    #[error("{message}")]
     Conflict { message: String },
     #[error("{message}")]
     Denied { message: String },
@@ -479,6 +495,10 @@ impl From<haru_api::Error> for HaruFailure {
         use haru_api::Error;
         let message = error.to_string();
         match error {
+            Error::TaskDepth { limit } => Self::TaskDepth {
+                message,
+                limit: limit as u32,
+            },
             Error::Conflict(_) => Self::Conflict { message },
             Error::Denied(_) => Self::Denied { message },
             Error::Database(_) | Error::Io(_) | Error::Replica(_) => Self::Storage { message },

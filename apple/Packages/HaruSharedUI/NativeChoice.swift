@@ -201,7 +201,9 @@ extension NativeChoice: UIViewRepresentable {
   }
 
   private func image(_ symbol: String?, _ priority: TaskPriorityGlyph?, _ tint: Color?) -> UIImage? {
-    if let priority { return priority.image() }
+    if let priority {
+      return priority.image().withTintColor(UIColor(priority.color), renderingMode: .alwaysOriginal)
+    }
     guard let symbol, let image = UIImage(systemName: symbol) else { return nil }
     if let tint { return image.withTintColor(UIColor(tint), renderingMode: .alwaysOriginal) }
     return image

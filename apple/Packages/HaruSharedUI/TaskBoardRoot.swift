@@ -41,7 +41,7 @@ struct BoardStyle: Equatable {
     let lanes: String
     let properties: Set<TaskPropertyKey>
     let hidden: Set<String>
-    let sidebar, capture, searching, filtering: Bool
+    let capture, searching, filtering: Bool
     let error: String?
     let style: BoardStyle
 
@@ -50,7 +50,6 @@ struct BoardStyle: Equatable {
       lanes = w.boardLanes
       properties = w.boardProperties
       hidden = w.hiddenBoardColumnIDs
-      sidebar = w.rightSidebarVisible
       capture = w.canCapture
       searching = w.searchLoading
       filtering = w.hasActiveFilter
@@ -158,7 +157,7 @@ struct BoardStyle: Equatable {
       selected = visible.first { projection.cards[$0.id] != nil }?.id
     }
     let model = BoardStrip(ids: visible.map(\.id), hasHidden: !concealed.isEmpty, width: width,
-      trailing: w.rightSidebarVisible ? max(style.inspectorInset, 278) : 0, selection: selected,
+      trailing: style.inspectorInset, selection: selected,
       save: { [weak self] id in
         guard let self else { return }
         self.selected = id

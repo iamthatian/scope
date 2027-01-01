@@ -43,14 +43,15 @@
     @ObservedObject var w: TaskList
     @ObservedObject var calendar: AppleCalendar
     var embedded = false
+    var accessory = false
     var body: some View {
-      let tasks = embedded || w.hasActiveFilter ? w.matchingRows : w.items
-      let ids = embedded || w.hasActiveFilter ? Set(tasks.map(\.id)) : nil
+      let tasks = accessory ? w.items.filter { !$0.trashed && $0.canceled == nil && $0.completed == nil } : (embedded || w.hasActiveFilter ? w.matchingRows : w.items)
+      let ids = !accessory && (embedded || w.hasActiveFilter) ? Set(tasks.map(\.id)) : nil
       let events = calendar.events.filter { event in
         guard let ids, let task = event.task else { return true }
         return ids.contains(task)
       }
-      CalendarPanelContent(w: w, calendar: calendar, embedded: embedded, tasks: tasks,
+      CalendarPanelContent(w: w, calendar: calendar, embedded: embedded, accessory: accessory, tasks: tasks,
         index: CalendarDayIndex(tasks: tasks, events: events, days: calendar.days, year: calendar.span == .year))
     }
   }
@@ -60,6 +61,7 @@
     @ObservedObject var calendar: AppleCalendar
     @Environment(\.taskInspectorInset) private var inspectorInset
     let embedded: Bool
+    let accessory: Bool
     let tasks: [Todo]
     let index: CalendarDayIndex
     @CalendarPanelState private var wide = false
@@ -76,7 +78,7 @@
     @CalendarPanelState private var liveResizeMinutes: [String: Int] = [:]
     private var dragCoordinator: DragSessionCoordinator { .shared }
     private var dragScope: DropPresentationID {
-      DropPresentationID(paneID: ObjectIdentifier(w), surface: "calendar")
+      DropPresentationID(paneID: ObjectIdentifier(w), surface: accessory ? "sidebar-schedule" : "calendar")
     }
     @CalendarPanelState private var timePreview: DropProposal = .none
     @CalendarPanelState private var taskResize: (id: UUID, date: TaskDate)?
@@ -407,9 +409,20 @@
           }
         }
 
+        if accessory {
+          HStack(spacing: 4) {
+            dateButton
+            Spacer(minLength: 0)
+            todayButton
+            dateArrows
+          }.padding(.trailing, 12)
+          weekStrip.padding(.trailing, 12)
+        } else {
         calendarControls
           .padding(.trailing, embedded ? 12 : 0)
           .anchorPreference(key: TaskControlsBottom.self, value: .bottom) { $0 }
+
+        }
 
         // Only surface warnings when something requires attention
         if let error = calendar.error {
@@ -433,7 +446,7 @@
 
         TaskViewport {
           VStack(alignment: .leading, spacing: 12) {
-            if !pendingReviews.isEmpty {
+            if !accessory && !pendingReviews.isEmpty {
               CalendarChanges(w: w, calendar: calendar)
             }
 
@@ -475,10 +488,12 @@
               yearOverviewGrid
             }
 
+            #if os(iOS)
             // Collapsible Unscheduled tasks section with count (also a drop target to unschedule)
             let unscheduled = unscheduledTasks
             Divider().opacity(0.4)
             unscheduledSection(unscheduled)
+            #endif
           }
           .padding(.bottom, 12)
           .padding(.trailing, inspectorInset + (embedded ? 12 : 0))
@@ -505,19 +520,34 @@
         if case .timeBlockPreview = next { timePreview = next }
         else { timePreview = .none }
       }
-      .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
-        calendar.refresh()
-      }
-      .onAppear {
-        if !calendar.connected { try? calendar.connectAuthorized() }
-        if !initialized && !calendar.connected { calendar.span = .day }
-        initialized = true
-      }
+      .onAppear { try? calendar.connectAuthorized() }
+      .onDisappear { calendar.suspend() }
       .onChange(of: w.items) { if calendar.connected { calendar.reviewLinks() } }
       .onChange(of: phase) { if phase == .active { calendar.refresh() } }
       .sheet(item: $calendar.draft) { draft in BlockEditor(calendar: calendar, draft: draft).haruTooltipHost() }
     }
 
+    private var weekStrip: some View {
+      let cal = Calendar.current
+      let first = cal.dateInterval(of: .weekOfYear, for: calendar.date)?.start ?? calendar.date
+      return HStack(spacing: 0) {
+        ForEach(0..<7, id: \.self) { index in
+          let day = cal.date(byAdding: .day, value: index, to: first) ?? first
+          let selected = cal.isDate(day, inSameDayAs: calendar.date)
+          Button { calendar.date = day } label: {
+            VStack(spacing: 4) {
+              Text(day, format: .dateTime.weekday(.narrow)).font(.caption).foregroundStyle(.secondary)
+              Text(day, format: .dateTime.day()).font(.callout.monospacedDigit())
+                .frame(width: 25, height: 25)
+                .background(Kind.tasks.tint.opacity(selected ? 0.16 : 0), in: Circle())
+            }.frame(maxWidth: .infinity)
+          }.buttonStyle(.plain).accessibilityLabel(day.formatted(date: .complete, time: .omitted))
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+      }
+    }
+
+    #if os(iOS)
     private func unscheduledSection(_ tasks: [Todo]) -> some View {
       VStack(alignment: .leading, spacing: 6) {
         NativeChoice(label: "Unscheduled tasks", title: "Unscheduled tasks · \(tasks.count)",
@@ -536,7 +566,7 @@
               .padding(.vertical, 2)
           } else {
             VStack(alignment: .leading, spacing: 0) {
-              ForEach(tasks.prefix(16)) { row in
+              ForEach(tasks) { row in
                 SourceSizedDragSource(
                   payload: { row.referenceText },
                   onBegin: { size in
@@ -582,6 +612,7 @@
       }
     }
 
+    #endif
     private var yearOverviewGrid: some View {
       let cal = Calendar.current
       return TaskCalendarGrid(dates: calendar.months, columns: 3, columnSpacing: 6, rowSpacing: 8) { monthStart in
@@ -1040,7 +1071,7 @@
               .foregroundStyle(isToday ? Kind.tasks.tint : .secondary)
             }
             Spacer()
-            if calendar.span == .day {
+            if calendar.span == .day && !accessory {
               NativeChoice(label: timelineMode ? "Compact agenda view" : "Hourly timeline view",
                 title: "", symbol: timelineMode ? "list.bullet" : "clock",
                 tint: timelineMode ? Kind.tasks.tint : .secondary, action: {
@@ -1056,7 +1087,7 @@
           }
         }
 
-        if calendar.span == .day && timelineMode {
+        if calendar.span == .day && (accessory || timelineMode) {
           HabitRows(w: w, rows: habits.filter { $0.plannedTime == nil }, agenda: true)
           dayTimelineView(day, events: events, tasks: tasks, habits: habits.filter { $0.plannedTime != nil })
         } else {
@@ -1257,6 +1288,14 @@
       }
 
       return VStack(alignment: .leading, spacing: 6) {
+        if accessory {
+          Text("All-day").font(.caption).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+            .background(Kind.tasks.tint.opacity(targetedDay == day ? 0.12 : 0))
+            .contentShape(Rectangle())
+            .calendarStringDrop { values, _ in scheduleDroppedTasks(values, on: day) }
+              isTargeted: { targetedDay = $0 ? day : nil }
+        }
         if !allDayEvents.isEmpty || !tasks.isEmpty {
           LazyVStack(alignment: .leading, spacing: 4) {
             ForEach(allDayEvents) { event in

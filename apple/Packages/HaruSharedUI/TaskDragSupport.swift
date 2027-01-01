@@ -201,10 +201,14 @@
 
   // A filtered root can still have a parent in storage.
   func taskChildDepth(_ parent: UUID, all: [UUID: Todo]) -> Int? {
+    taskChildDepth(parent) { all[$0] }
+  }
+
+  private func taskChildDepth(_ parent: UUID, lookup: (UUID) -> Todo?) -> Int? {
     var seen = Set<UUID>()
     var current: UUID? = parent
     while let id = current {
-      guard seen.insert(id).inserted, let row = all[id], !row.trashed else { return nil }
+      guard seen.insert(id).inserted, let row = lookup(id), !row.trashed else { return nil }
       current = row.parentID.flatMap(UUID.init(uuidString:))
     }
     return seen.count
@@ -254,7 +258,7 @@
 
   enum TaskListDropResolver {
     // Preserve the list's existing move limit independently of the drawing clamp.
-    static let maximumMoveDepth = 6
+    static let maximumMoveDepth = Int(haruMaxTaskDepth())
 
     static func resolve(
       draggedIDs: Set<UUID>,
@@ -506,6 +510,21 @@
   // MARK: - Atomic TaskList Move Entry Point
 
   extension TaskList {
+    // Only rendering follows replica cuts. Mutations must consider the stored ancestry,
+    // even when an overflow branch appears at the top of the list.
+    func displayedParentID(of task: Todo) -> String? {
+      plan.projectionRoots?.contains(task.id) == true ? nil : task.parentID
+    }
+
+    static var taskDepthHint: String {
+      String(localized: "Tasks can be nested up to \(TaskListDropResolver.maximumMoveDepth) levels deep.")
+    }
+
+    func canAddSubtask(to parent: UUID, additionalDepth: Int = 0) -> Bool {
+      guard let depth = taskChildDepth(parent, lookup: { item($0) }) else { return false }
+      return depth + additionalDepth <= TaskListDropResolver.maximumMoveDepth
+    }
+
     var tasksByID: [UUID: Todo] {
       let drag = DragSessionCoordinator.shared
       guard drag.isDragging else { return Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) }) }
@@ -707,6 +726,19 @@
         }
       }
 
+      // A flat destination section need not carry a list ID. Resolve the
+      // collection only for incoming rows, leaving local sublist reorders alone.
+      if let section, section.listID == nil, case .unchanged = spec.project {
+        if !group.isEmpty, catalog.activeGroup(group) != nil,
+          tasks.contains(where: { !activeListIDs.contains($0.collectionID ?? "") }) {
+          spec.project = .set(group)
+          destinationLabel = catalog.label(group)
+        } else if group.isEmpty, scope == .inbox, tasks.contains(where: { $0.collectionID != nil }) {
+          spec.project = .clear
+          destinationLabel = Scope.inbox.label
+        }
+      }
+
       if let parentOverride = parentID {
         if let pid = parentOverride {
           spec.parent = .set(pid)
@@ -809,9 +841,9 @@
       else { return false }
       var spec = TaskMoveSpec()
       if let grandParent = parentRow.parentID {
-        guard let id = UUID(uuidString: grandParent), let depth = taskChildDepth(id, all: tasksByID),
-          depth + taskSubtreeDepth(normalized, all: tasksByID) <= TaskListDropResolver.maximumMoveDepth
-        else { return false }
+        // A corrective outdent can still leave legacy descendants above the limit.
+        // Storage validates the final forest, including mixed selections.
+        guard UUID(uuidString: grandParent) != nil else { return false }
         spec.parent = .set(grandParent)
       } else {
         spec.parent = .clear

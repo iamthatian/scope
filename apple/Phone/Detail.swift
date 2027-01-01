@@ -69,16 +69,12 @@ struct PhoneDetail: View {
                 .onAppear {
                   w.prepareTitleEditing()
                   TaskSearchWarmup.start()
-                  titleCompletion.configure(library: w, excludingTaskID: row.id, enableDuplicates: false) { action in
-                    Todo.prepareCompletionAction(action, to: row.id, in: w)
-                  }
+                  titleCompletion.configureTitle(for: row.id, in: w)
                   titleCompletion.prepare()
                 }
                 .onChange(of: row.id) { oldID, newID in
                   titleDraft.flush(for: oldID, in: w)
-                  titleCompletion.configure(library: w, excludingTaskID: newID, enableDuplicates: false) { action in
-                    Todo.prepareCompletionAction(action, to: newID, in: w)
-                  }
+                  titleCompletion.configureTitle(for: newID, in: w)
                 }
                 .onDisappear { titleDraft.flush(for: row.id, in: w) }
             #else

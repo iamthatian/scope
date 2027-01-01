@@ -65,6 +65,8 @@ private struct Samples: View {
     for name in ["Focus", "Today", "Studio", "Waiting", "Errands", "Weekend", "Personal", "Ideas", "Backlog", "Later"] {
       guard w.saveView(named: name) else { status = w.error ?? "Could not create views"; return }
     }
+    // Keep the drag targets visible after seeding selects the last of ten views.
+    w.selectView(nil)
     order = w.savedViews.map(\.id)
     reset()
   }

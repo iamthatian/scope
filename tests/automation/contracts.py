@@ -278,6 +278,15 @@ def exercise(root, protocol, catalog, signed_specs=None):
         assert quick["changed"] and not run("quickAdd", **add)["changed"]
         if app == "tasks":
             assert quick["rows"][0]["priority"] == 3
+            # Exercise the same boundary through real CLI and MCP requests.
+            parent = quick["rows"][0]["id"]
+            for depth in range(1, 7):
+                parent = run("create", title=f"Depth {depth}", fields={"parentID": parent})["row"]["id"]
+            run("create", title="Too deep", fields={"parentID": parent}, fail=True)
+            other_task = run("create", title="Independent task")["row"]
+            run("update", id=other_task["id"], revision=other_task["revision"],
+                fields={"parentID": parent}, fail=True)
+            assert not run("get", id=other_task["id"])["row"].get("parentID")
         archive = run("backup")
         assert archive["items"] and archive["media"][file] == blob
         run(

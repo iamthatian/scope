@@ -62,6 +62,20 @@ import SwiftUI
     precondition(failed == nil)
     print("PASS thumbnail downsampling and missing media during metadata edits")
 
+    // Reopen in the same main-actor turn, before the first completion can
+    // enqueue the newer snapshot. Both edits must reach storage in order.
+    fresh.updateBodyAndEmbeds("First edit", embeds: [], for: page.id)
+    let composed = "하루 👩🏽‍💻 שלום"
+    fresh.updateBodyAndEmbeds(composed, embeds: [], for: page.id)
+    precondition(fresh.hasPendingDocumentWrites)
+    let reader = Diary()
+    precondition(reader.item(page.id)?.body == composed && !fresh.hasPendingDocumentWrites)
+    precondition(reader.item(page.id)?.revision == fresh.item(page.id)?.revision)
+    fresh.updateBodyAndEmbeds("Next edit", embeds: [], for: page.id)
+    reader.reload()
+    precondition(reader.item(page.id)?.body == "Next edit" && !fresh.hasPendingDocumentWrites)
+    print("PASS immediate reopen and reload after coalesced document writes")
+
     fresh.injectNextDocumentWriteFailure = "SQLITE_BUSY: Journal draft fixture"
     fresh.updateBodyAndEmbeds("Recovered draft", embeds: [], for: page.id)
     fresh.flushDocumentWrites()

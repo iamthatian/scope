@@ -129,7 +129,6 @@ struct SearchActions<Record: Entity>: View {
   struct TaskFilterPopover: View {
     @ObservedObject var w: TaskList
     var onDismiss: (() -> Void)? = nil
-    @SwiftUI.State private var naming = false
     @SwiftUI.State private var category: String?
     @SwiftUI.State private var search = ""
     @Environment(\.dismiss) private var dismiss
@@ -210,14 +209,6 @@ struct SearchActions<Record: Entity>: View {
     }
 
     var body: some View {
-      if naming {
-        ViewNameForm(w: w) { naming = false }
-      } else {
-        filters
-      }
-    }
-
-    private var filters: some View {
       let options = (category.map(values) ?? categories).filter {
         search.isEmpty || $0.title.localizedStandardContains(search)
       }
@@ -254,7 +245,8 @@ struct SearchActions<Record: Entity>: View {
         }
         let results = options.map { option in
           PickerResults.Result(id: option.id, title: option.title, detail: nil,
-            icon: isSelected(option, conditions) ? "checkmark" : category == nil ? "chevron.right" : nil)
+            icon: isSelected(option, conditions) ? "checkmark" : category == nil ? "chevron.right" : nil,
+            taskPriorityGlyph: category == "priority" ? TaskPriorityGlyph(priority: Int(option.rule?.value ?? "")) : nil)
         }
         PickerResults(results: results, placeholder: category == nil ? "Add filter" : "Search values",
           empty: "No results", query: $search, escape: back, compact: true,
@@ -267,8 +259,8 @@ struct SearchActions<Record: Entity>: View {
           HStack {
             Button("Advanced…", action: advanced)
             Spacer()
-            if w.canSaveView {
-              Button(w.selectedView == nil ? "Save view…" : "Save as new view…") { naming = true }
+            if conditions.count > 1 {
+              Text("\(conditions.count) conditions · Match all").foregroundStyle(.secondary)
             }
           }.padding(.horizontal, HaruMetrics.Menu.rowInset).frame(height: HaruMetrics.Menu.rowHeight)
         }
@@ -331,7 +323,10 @@ struct SearchActions<Record: Entity>: View {
     @SwiftUI.State private var session = SavedMove()
 
     var body: some View {
-      rows(session)
+      Group {
+        if order.isEmpty { rows(session) }
+        else { CalendarDragSurface { rows(session) } }
+      }
         .onChange(of: order) { session.end() }
         .onDisappear { session.end() }
     }
@@ -343,6 +338,13 @@ struct SearchActions<Record: Entity>: View {
   }
 
   struct TaskViewStrip: View {
+    private enum Tab: Hashable {
+      case overview
+      case tasks(TaskList.ViewIdentity)
+    }
+
+    private var selectedTab: Tab { w.showingOverview ? .overview : .tasks(w.activeView) }
+
     @ObservedObject var w: TaskList
     @SwiftUI.State private var naming = false
     @SwiftUI.State private var editing: CollectionRecord?
@@ -354,60 +356,54 @@ struct SearchActions<Record: Entity>: View {
       let order = records.map(\.id)
       HStack(spacing: 6) {
         SavedViewSurface(order: order) { reorder in
-          CalendarDragSurface {
-            ScrollViewReader { proxy in
-              ScrollView(.horizontal) {
-                HStack(spacing: 4) {
-                  pill(.defaultView, String(localized: "Default"))
-                    .contextMenu {
-                      if w.activeView == .defaultView {
-                        Button("Save as new view…") { naming = true }
-                        Button("Use as default for similar views") { w.useViewAsDefault() }
-                        Button("Reset to default") { w.resetView() }
-                      }
-                    }
-                  ForEach(records) { record in
-                    pill(.saved(record.id), record.name)
-                      .contextMenu { actions(record) }
-                      .savedViewReorder(record.id, name: record.name, session: reorder, order: order) {
-                        w.moveView($0, to: record.id)
-                      }
-                  }
-                  ForEach(w.temporaryViews, id: \.self) { identity in
-                    pill(identity, String(localized: "Untitled"), temporary: true)
-                  }
-                  Button(action: w.createTemporaryView) {
-                    Image(systemName: "plus").frame(width: 26, height: 26).contentShape(Rectangle())
-                  }.accessibilityLabel("New view").haruTooltip("New view")
+          ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+              HStack(spacing: 4) {
+                if w.hasProjectOverview {
+                  pill(.overview, String(localized: "Overview"))
+                    .haruContextMenu { beside(.overview) }
                 }
+                pill(.tasks(.defaultView), w.hasProjectOverview ? String(localized: "Tasks") : String(localized: "Default"))
+                  .contextMenu {
+                    beside(.view(.defaultView))
+                    if selectedTab == .tasks(.defaultView) {
+                      Button("Save as new view…") { naming = true }
+                      Button("Use as default for similar views") { w.useViewAsDefault() }
+                      Button("Reset to default") { w.resetView() }
+                    }
+                  }
+                ForEach(records) { record in
+                  pill(.tasks(.saved(record.id)), record.name)
+                    .haruContextMenu { beside(.view(.saved(record.id))); actions(record) }
+                    .savedViewReorder(record.id, name: record.name, session: reorder, order: order) {
+                      w.moveView($0, to: record.id)
+                    }
+                }
+                ForEach(w.temporaryViews, id: \.self) { identity in
+                  pill(.tasks(identity), String(localized: "Untitled"), temporary: true)
+                    .haruContextMenu { beside(.view(identity)) }
+                }
+                Button(action: w.createTemporaryView) {
+                  Image(systemName: "plus").frame(width: 26, height: 26).contentShape(Rectangle())
+                }.accessibilityLabel("New view").haruTooltip("New view")
               }
-              .scrollIndicators(.hidden)
-              .buttonStyle(.plain)
-              .font(HaruTypography.compactControl)
-              .lineLimit(1)
-              .onChange(of: w.activeView, initial: true) { _, id in proxy.scrollTo(id) }
-              .onChange(of: w.canSaveView) { proxy.scrollTo(w.activeView) }
             }
+            .scrollIndicators(.hidden)
+            .buttonStyle(.plain)
+            .font(HaruTypography.compactControl)
+            .lineLimit(1)
+            .onChange(of: selectedTab, initial: true) { _, id in proxy.scrollTo(id) }
+            .onChange(of: w.canSaveView) { proxy.scrollTo(selectedTab) }
+            .onChange(of: order) { proxy.scrollTo(selectedTab) }
           }
         }
-        if case .temporary = w.activeView {
-          Button("Discard", action: w.discardTemporaryView)
-          Button("Save view…") { naming = true }
-        } else if w.viewModified || w.viewConflict {
-          Button("Revert", action: w.revertView)
-          Button("Save") {
-            if let record = w.selectedView {
-              if w.viewConflict { conflict = record }
-              else { w.saveView(named: record.name, updating: record) }
-            } else if w.hasActiveFilter { naming = true }
-            else { w.saveDefaultView() }
-          }
-        }
+        if !w.showingOverview { configurationActions }
       }
       .font(HaruTypography.compactControl)
       .buttonStyle(.plain)
       .lineLimit(1)
       .frame(height: TaskHeaderMetrics.strip)
+      .onChange(of: selectedTab) { naming = false; conflict = nil }
       .haruAnchoredPopover(id: "tasks-view-name", isPresented: $naming) {
         ViewNameForm(w: w, editing: editing) { naming = false }
       }
@@ -427,14 +423,39 @@ struct SearchActions<Record: Entity>: View {
         }
     }
 
+    @ViewBuilder private var configurationActions: some View {
+      if case .temporary = w.activeView {
+        Button("Discard", action: w.discardTemporaryView)
+        Button("Save view…") { naming = true }
+      } else if w.viewModified || w.viewConflict {
+        Button("Revert", action: w.revertView)
+        Button(w.activeView == .defaultView && w.hasActiveFilter ? "Save as…" : "Save") {
+          if let record = w.selectedView {
+            if w.viewConflict { conflict = record }
+            else { w.saveView(named: record.name, updating: record) }
+          } else if w.hasActiveFilter { naming = true }
+          else { w.saveDefaultView() }
+        }
+      }
+    }
+
     private func present(_ record: Binding<CollectionRecord?>) -> Binding<Bool> {
       Binding(get: { record.wrappedValue != nil }, set: { if !$0 { record.wrappedValue = nil } })
     }
 
-    private func pill(_ identity: TaskList.ViewIdentity, _ name: String, temporary: Bool = false) -> some View {
-      let selected = identity == w.activeView
-      let modified = w.modified(identity)
-      return Button { w.activateView(identity) } label: {
+    private func pill(_ tab: Tab, _ name: String, temporary: Bool = false) -> some View {
+      let selected = tab == selectedTab
+      let modified: Bool
+      switch tab {
+      case .overview: modified = false
+      case .tasks(let identity): modified = w.modified(identity)
+      }
+      return Button {
+        switch tab {
+        case .overview: w.openProjectOverview()
+        case .tasks(let identity): w.activateView(identity)
+        }
+      } label: {
         HStack(spacing: 5) {
           Text(verbatim: name).italic(temporary)
           if modified { Circle().frame(width: 5, height: 5) }
@@ -445,13 +466,19 @@ struct SearchActions<Record: Entity>: View {
       }
       .accessibilityAddTraits(selected ? .isSelected : [])
       .accessibilityValue(modified ? Text("Unsaved changes") : Text(""))
-      .id(identity)
+      .id(tab)
+    }
+
+    @ViewBuilder private func beside(_ destination: TaskList.Beside) -> some View {
+      #if os(macOS)
+      if w.canOpenBeside { Button("Open beside") { w.openBeside(destination) } }
+      #endif
     }
 
     @ViewBuilder private func actions(_ record: CollectionRecord) -> some View {
       Button("Rename…") { editing = record; naming = true }
       Button("Duplicate") { w.duplicateView(record) }
-      if w.selectedViewID == record.id {
+      if selectedTab == .tasks(.saved(record.id)) {
         Button("Save as new view…") { naming = true }
         if w.viewModified { Button("Revert changes", action: w.revertView) }
       }

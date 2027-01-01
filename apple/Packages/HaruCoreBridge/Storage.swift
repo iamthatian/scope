@@ -113,6 +113,10 @@ enum Storage {
       data = try haruExecute(operation: request.operation, context: context, key: key)
     } catch let failure as HaruFailure {
       switch failure {
+      case .TaskDepth(_, let limit):
+        throw NSError(domain: "Haru", code: 2, userInfo: [
+          NSLocalizedDescriptionKey: String(localized: "Tasks can be nested up to \(limit) levels deep."),
+          NSUnderlyingErrorKey: failure])
       case .Invalid(let message), .Conflict(let message), .Denied(let message), .Storage(let message):
         throw NSError(domain: "Haru", code: 1, userInfo: [NSLocalizedDescriptionKey: message,
           NSUnderlyingErrorKey: failure])
@@ -213,6 +217,7 @@ extension Storage {
     let requestedStages: Set<String>?
     let order: [UUID]
     let depth: [String: Int]
+    let projectionRoots: Set<UUID>?
   }
 
   struct TaskPlan: Decodable {
@@ -234,6 +239,7 @@ extension Storage {
     var blocked: Set<UUID> = []
     var order: [UUID] = []
     var depth: [String: Int] = [:]
+    var projectionRoots: Set<UUID>?
     var progress: [String: [Int]] = [:]
   }
   fileprivate struct Timing: Encodable {
@@ -310,7 +316,8 @@ extension Storage {
       data: String(decoding: data, as: UTF8.self)))
     if boardOnly {
       guard let result = try perform(request, as: BoardOrder.self).rows?.first else { return nil }
-      return TaskPlan(requestedStages: result.requestedStages, order: result.order, depth: result.depth)
+      return TaskPlan(requestedStages: result.requestedStages, order: result.order, depth: result.depth,
+        projectionRoots: result.projectionRoots)
     }
     return try perform(request, as: TaskPlan.self).rows?.first
   }

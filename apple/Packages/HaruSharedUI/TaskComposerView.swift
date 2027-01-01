@@ -598,6 +598,11 @@
 
     // MARK: - Subtasks Section (Expanded from + Menu)
 
+    private var canAddDraftChild: Bool {
+      guard let parent = coordinator.effectiveParentID.flatMap(UUID.init(uuidString:)) else { return true }
+      return w.canAddSubtask(to: parent, additionalDepth: 1)
+    }
+
     private var subtasksSection: some View {
       VStack(alignment: .leading, spacing: 5) {
         ForEach(Array(coordinator.draft.subtasks.enumerated()), id: \.offset) { idx, title in
@@ -621,21 +626,23 @@
             .accessibilityLabel("Remove subtask \(title)")
           }
         }
-        HStack(spacing: 6) {
-          Image(systemName: "plus")
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-          TextField("Add subtask…", text: $coordinator.pendingSubtaskText)
-            .textFieldStyle(.plain)
-            .font(.system(size: 13))
-            .focused($subtaskFocused)
-            .onSubmit {
-              let trimmed = coordinator.pendingSubtaskText.trimmingCharacters(
-                in: .whitespacesAndNewlines)
-              guard !trimmed.isEmpty else { return }
-              coordinator.draft.subtasks.append(trimmed)
-              coordinator.pendingSubtaskText = ""
-            }
+        if canAddDraftChild {
+          HStack(spacing: 6) {
+            Image(systemName: "plus")
+              .font(.system(size: 11))
+              .foregroundStyle(.secondary)
+            TextField("Add subtask…", text: $coordinator.pendingSubtaskText)
+              .textFieldStyle(.plain)
+              .font(.system(size: 13))
+              .focused($subtaskFocused)
+              .onSubmit {
+                let trimmed = coordinator.pendingSubtaskText.trimmingCharacters(
+                  in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                coordinator.draft.subtasks.append(trimmed)
+                coordinator.pendingSubtaskText = ""
+              }
+          }
         }
       }
       .padding(.top, 2)
@@ -987,7 +994,7 @@
             showParentPopover = true
           }
         }
-        if !showSubtasks {
+        if !showSubtasks && canAddDraftChild {
           HaruButton("Subtasks", systemImage: "checklist") {
             showSubtasks = true
             DispatchQueue.main.async { subtaskFocused = true }
@@ -1483,7 +1490,7 @@
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var active: Bool {
-      coordinator.isActive(for: parentID, surface: surface)
+      coordinator.isActive(for: parentID, surface: surface) && w.canAddSubtask(to: parentID)
     }
 
     var body: some View {

@@ -1,16 +1,88 @@
-//! Deterministic bounded-depth list hierarchy projection and validation.
+//! Deterministic bounded-depth list and task hierarchy projection and validation.
 //!
 //! Because Haru stores one Loro document per entity, concurrent offline moves
 //! across replicas can produce cycles, missing/archived/trashed parents, or
-//! chains deeper than `MAX_LIST_DEPTH`. This module resolves all such states
+//! chains deeper than the list or task limit. This module resolves all such states
 //! deterministically from stable replicated fields without emitting CRDT repair
 //! writes.
 
-use crate::Result;
+use crate::{Result, MAX_TASK_DEPTH};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub const MAX_LIST_DEPTH: usize = 4;
+
+/// Project the complete task forest before filtering. A cycle loses the edge
+/// from its smallest ID. The first task beyond the limit becomes a new root,
+/// retaining its own children. The underlying replica is never rewritten.
+/// Return only the IDs whose parent links were cut for native view models.
+pub fn project_tasks(mut rows: Cow<'_, [Value]>) -> (Cow<'_, [Value]>, BTreeSet<String>) {
+    let mut roots = BTreeSet::new();
+    if !rows.iter().any(|r| r["parentID"].is_string()) {
+        return (rows, roots);
+    }
+    let mut parents = HashMap::new();
+    for row in rows.iter() {
+        if row.get("kind").is_none() && !row["habitOwner"].is_string() && row["purged"] != true {
+            if let Some(id) = row["id"].as_str() {
+                parents.insert(id, row["parentID"].as_str());
+            }
+        }
+    }
+    // A late-arriving parent is absent for this projection. Resolve in linear
+    // time without recursion, even for arbitrarily long legacy chains.
+    let mut depths = HashMap::new();
+    let mut path: Vec<&str> = Vec::new();
+    let mut offsets = HashMap::new();
+    for &start in parents.keys() {
+        if depths.contains_key(start) {
+            continue;
+        }
+        let mut cursor = Some(start);
+        while let Some(id) = cursor {
+            let Some(&parent) = parents.get(id) else { break };
+            if depths.contains_key(id) {
+                break;
+            }
+            if let Some(offset) = offsets.insert(id, path.len()) {
+                // Start at the deterministic cut and follow child edges back
+                // around the cycle. Resolve any incoming tail afterwards.
+                let cycle = &mut path[offset..];
+                let index = cycle
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, id)| **id)
+                    .unwrap()
+                    .0;
+                roots.insert(cycle[index].to_owned());
+                cycle.rotate_left(index + 1);
+                break;
+            }
+            path.push(id);
+            cursor = parent;
+        }
+        while let Some(id) = path.pop() {
+            offsets.remove(id);
+            let mut depth = parents[id]
+                .and_then(|parent| depths.get(parent))
+                .map_or(0, |d| d + 1);
+            if depth > MAX_TASK_DEPTH {
+                roots.insert(id.to_owned());
+                depth = 0;
+            }
+            depths.insert(id, depth);
+        }
+    }
+    if !roots.is_empty() {
+        for row in rows.to_mut() {
+            if row["id"].as_str().is_some_and(|id| roots.contains(id)) {
+                row["parentID"] = Value::Null;
+            }
+        }
+    }
+    (rows, roots)
+}
 
 #[derive(Clone, Debug)]
 struct NodeMeta {

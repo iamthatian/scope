@@ -10,6 +10,10 @@ actor DropWriter {
   func perform<T>(_ work: @Sendable () throws -> T) rethrows -> T { try work() }
 }
 
+// A second library can open before the first library’s optimistic edit reaches
+// storage. Track only active writers, without extending their lifetime.
+@MainActor private let documentWriters = NSHashTable<AnyObject>.weakObjects()
+
 // Value snapshot for one durable document write. Persisted off the main
 // executor while the in-memory model reflects the optimistic revision.
 private struct LibraryDocumentJob<Record: Entity>: @unchecked Sendable {
@@ -103,11 +107,11 @@ struct SearchContinuation<Record: Entity>: View {
     return try? JSONDecoder().decode(Value.self, from: data)
   }
 
-  func write<Value: Codable>(_ value: Value, to key: String, afterUpdate: Bool = false) {
-    guard let defaults, let data = try? JSONEncoder().encode(value) else { return }
+  @discardableResult func write<Value: Codable>(_ value: Value, to key: String, afterUpdate: Bool = false) -> Bool {
+    guard let defaults, let data = try? JSONEncoder().encode(value) else { return false }
     let name = prefix + key
     if afterUpdate {
-      guard Self.pending.updateValue(data, forKey: name) == nil else { return }
+      guard Self.pending.updateValue(data, forKey: name) == nil else { return true }
       DispatchQueue.main.async {
         guard let latest = Self.pending.removeValue(forKey: name) else { return }
         defaults.set(latest, forKey: name)
@@ -116,6 +120,7 @@ struct SearchContinuation<Record: Entity>: View {
       Self.pending[name] = nil
       defaults.set(data, forKey: name)
     }
+    return true
   }
 
   func reset(_ key: String) {
@@ -1807,12 +1812,12 @@ struct SearchContinuation<Record: Entity>: View {
     reload()
   }
 
-  init(sharing source: Library<Record>) {
+  init(sharing source: Library<Record>, registerPane: Bool = true) {
     titleUpdates = source.titleUpdates
     views = ViewPreferencesStore(domain: Record.domain.rawValue + ".secondary")
     feedback = source.feedback
     sourceLibrary = source
-    source.secondaryLibrary = self
+    if registerPane { source.secondaryLibrary = self }
     ready = source.ready
   }
   var hasPendingDocumentWrites: Bool {
@@ -1829,7 +1834,11 @@ struct SearchContinuation<Record: Entity>: View {
 
   func reload() {
     if let sourceLibrary { return sourceLibrary.reload() }
-    flushDocumentWrites()
+    // Drain coalesced edits as well as the in-flight write before reading.
+    // Take a snapshot because draining removes writers from the table.
+    for case let writer as Library<Record> in documentWriters.allObjects {
+      writer.flushDocumentWrites()
+    }
     do {
       let operation: HaruOperation
       if let version = incrementalVersion { operation = .loadChanges(version: Int64(version)) }
@@ -2173,6 +2182,7 @@ struct SearchContinuation<Record: Entity>: View {
   }
 
   private func enqueueDocumentJob(_ job: LibraryDocumentJob<Record>) {
+    if activeDocumentJobs.isEmpty { documentWriters.add(self) }
     activeDocumentJobs[job.id] = job.revision
     activeDocumentRows[job.id] = job.row
     let outcomes = documentOutcomes
@@ -2324,6 +2334,7 @@ struct SearchContinuation<Record: Entity>: View {
       }
     }
     if !hasPendingDocumentWrites {
+      documentWriters.remove(self)
       documentWritesDidDrain()
     }
   }

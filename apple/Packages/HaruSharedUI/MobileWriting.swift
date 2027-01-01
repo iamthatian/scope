@@ -1785,6 +1785,9 @@
       (view as? BodyTextView)?.attachImage = nil
     }
     func updateUIView(_ view: UITextView, context: Context) {
+      let direction: UISemanticContentAttribute = context.environment.layoutDirection == .rightToLeft
+        ? .forceRightToLeft : .forceLeftToRight
+      if view.semanticContentAttribute != direction { view.semanticContentAttribute = direction }
       session.suggestions.configure(library, id: record)
       session.binding = $text
       session.onSave = { [weak library, record] in $0.save(to: library, record: record) }

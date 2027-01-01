@@ -60,7 +60,14 @@
       .buttonStyle(.plain)
       .haruTooltip(command: .display)
       .haruAnchoredPopover(id: "tasks-display", isPresented: $showing) {
-        TaskDisplayPopover(w: w)
+        #if os(iOS)
+          ViewThatFits(in: .vertical) {
+            TaskDisplayPopover(w: w).fixedSize(horizontal: false, vertical: true)
+            ScrollView { TaskDisplayPopover(w: w) }
+          }
+        #else
+          TaskDisplayPopover(w: w)
+        #endif
       }
     }
   }
@@ -74,9 +81,6 @@
         layouts.insert(.calendar, at: 2)
       #endif
       if !w.supportsTimeline { layouts.removeAll { $0 == .timeline } }
-      if w.currentProject != nil {
-        layouts.append(.overview)
-      }
       return layouts.map { layout in
         HaruSelectionOption(
           id: layout,

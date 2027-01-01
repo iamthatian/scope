@@ -121,6 +121,7 @@
 
   /// Contextual Details sidebar content derived from the single authoritative `w.contextualSelection`.
   struct TaskDetailsSidebarContent: View {
+    var projectID: String? = nil
     @ObservedObject var w: TaskList
 
     #if os(macOS)
@@ -142,7 +143,7 @@
     #endif
 
     var body: some View {
-      let selection = w.contextualSelection
+      let selection = projectID.map(TaskList.ContextualSelection.project) ?? w.contextualSelection
       #if os(macOS)
         let id = editorID(selection)
         let active = id.map { selection == .task($0) } ?? false
@@ -154,6 +155,7 @@
         }
         .haruDomainTheme(.tasks)
         .environment(\.haruPresentationCoordinator, presentations)
+        .onDisappear { presentations.closeAll() }
       #else
         details(selection)
           .haruDomainTheme(.tasks)
@@ -188,7 +190,7 @@
 
     private var minimalEmptyState: some View {
       VStack(spacing: 8) {
-        Image(systemName: "slider.horizontal.3")
+        Image(systemName: "info.circle")
           .font(.system(size: 22, weight: .light))
           .foregroundStyle(.tertiary)
         Text("No task selected")
@@ -781,7 +783,7 @@
 
                 InspectorAction(title: String(localized: "Related to"), symbol: "link") { pendingRelationshipTool = .related }
 
-                if row.parentID == nil {
+                if w.displayedParentID(of: row) == nil {
                   InspectorAction(title: String(localized: "Parent task"), symbol: "arrow.up.to.line") { pendingRelationshipTool = .parent }
                 }
 
@@ -1009,7 +1011,7 @@
       }
       let crossDomainLinks = row.links.filter { $0.target.domain != .tasks }
 
-      let hasAnyRelationship = row.parentID != nil
+      let hasAnyRelationship = w.displayedParentID(of: row) != nil
         || !blockedByIDs.isEmpty
         || !blocksIDs.isEmpty
         || !relatedTasks.isEmpty
@@ -1021,7 +1023,7 @@
 
       if hasAnyRelationship {
         VStack(alignment: .leading, spacing: 6) {
-          if let parentID = row.parentID {
+          if let parentID = w.displayedParentID(of: row) {
             relationshipPropertyBlock(
               label: "Parent task",
               icon: "arrow.up.to.line",
@@ -1436,7 +1438,7 @@
                     .init(id: 3, title: "High", taskPriorityGlyph: .high, color: HaruColors.priorityHigh),
                     .init(id: 2, title: "Medium", taskPriorityGlyph: .medium, color: HaruColors.priorityMedium),
                     .init(id: 1, title: "Low", taskPriorityGlyph: .low, color: HaruColors.priorityLow),
-                    .init(id: 0, title: "Clear priority"),
+                    .init(id: 0, title: "Clear priority", taskPriorityGlyph: TaskPriorityGlyph.none),
                   ]
                   HaruSelect(
                     label: "Priority",

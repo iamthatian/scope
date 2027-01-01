@@ -82,6 +82,7 @@
           ? selectedTasks()
           : [item(selected ?? highlighted)].compactMap { $0 })
       guard rows.allSatisfy({ !$0.trashed }) || tool == .shortcuts else { return }
+      if tool == .child, let parent = rows.first, !canAddSubtask(to: parent.id) { return }
       if tool == .graph { showGraph(rows.first?.id); return }
       let request = TaskPanel(tool: tool, rows: rows)
       if [.require, .blocks, .related, .parent].contains(tool), !rows.isEmpty {
@@ -230,7 +231,9 @@
             .release, .shortcuts,
           ]
           : TaskTool.allCases.filter { $0 != .commands }
-      return tools.filter { matches($0.rawValue) }
+      return tools.filter { tool in
+        matches(tool.rawValue) && (tool != .child || one.map { w.canAddSubtask(to: $0.id) } == true)
+      }
     }
     var search: Bool {
       [
@@ -465,9 +468,13 @@
         )
       case .priority:
         ForEach(0...3, id: \.self) { i in
-          HaruButton(verbatim: ["None", "Low", "Medium", "High"][i]) {
+          let glyph = TaskPriorityGlyph(priority: i)
+          Button {
             change("priority", i == 0 ? nil : .number(i))
-          }.id(i).listRowBackground(mark(cursor == i))
+          } label: {
+            Label { Text(glyph.title) } icon: { TaskPriorityGlyphView(glyph: glyph) }
+          }
+          .id(i).listRowBackground(mark(cursor == i))
         }
       case .status:
         ForEach(Array(stages.enumerated()), id: \.element.id) { i, s in

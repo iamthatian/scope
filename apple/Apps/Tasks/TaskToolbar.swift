@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum ProjectRequest {
-  case appearance, child, move, delete, description
+  case appearance, child, move, delete
   static let notification = Notification.Name("HaruTasksProjectRequest")
 }
 
@@ -143,7 +143,7 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     let tip: HaruTooltipContent? = switch id {
     case "details": .command(.toggleInspector, titleOverride: label)
     case "filter": .init(title: String(localized: "Filter tasks"), shortcut: .init("F"), commandID: .filter)
-    case "display": .command(.display, titleOverride: String(localized: "Choose grouping and visible properties"))
+    case "display": .command(.display, titleOverride: String(localized: "Choose layout and display options"))
     case "focus": .init(title: owner.hasActiveFocus ? "Manage focus session" : "Start a focus session")
     default: title == label ? nil : .init(title: label)
     }
@@ -168,9 +168,12 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     usedSeparators = 0
     var right = bounds.width - 14
     func take(_ width: CGFloat) -> CGFloat { right -= width + 2; return right + 2 }
-    button("details", w.rightSidebarVisible ? "Hide details" : "Show details", "sidebar.right", "", take(26), 26,
-      active: w.rightSidebarVisible) { bar, _ in bar.w.rightSidebarVisible.toggle() }
-    if w.secondPane == nil {
+    if owner.secondPane != nil {
+      button("closePane", "Close pane", "xmark", "", take(26), 26) { bar, _ in bar.owner.closePane(bar.w) }
+    } else {
+      button("details", w.accessoryVisible ? "Hide contextual sidebar" : "Show contextual sidebar", "sidebar.right", "", take(26), 26,
+      active: w.accessoryVisible) { bar, _ in bar.w.accessoryVisible.toggle() }
+
       let width: CGFloat = owner.hasActiveFocus ? 84 : 28
       button("focus", "Focus", owner.focusPausedAt == nil ? "timer" : "pause.circle",
         focusTime(), take(width), width, active: owner.hasActiveFocus) { bar, b in bar.focus(b) }
@@ -377,7 +380,10 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
         x += progressWidth + 6
       }
     }
-    for (id, b) in buttons where !used.contains(id) { b.isHidden = true }
+    for (id, b) in buttons where !used.contains(id) {
+      if configurationAnchor === b { dismissConfiguration() }
+      b.isHidden = true
+    }
     for (id, b) in headerButtons where !usedHeaders.contains(id) { b.isHidden = true }
     if usedSeparators < separators.count {
       for i in usedSeparators..<separators.count { separators[i].isHidden = true }
@@ -387,7 +393,7 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
   func handleKey(_ event: NSEvent) -> Bool {
     let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
     let key = event.charactersIgnoringModifiers?.lowercased()
-    if key == "i" && flags == [.command, .control] { w.rightSidebarVisible.toggle(); return true }
+    if key == "i" && flags == [.command, .control] { w.accessoryVisible.toggle(); return true }
     guard key == "f", !w.isHistory, flags.isEmpty || flags == .shift, let b = buttons["filter"] else { return false }
     w.pendingChord = nil
     if flags == .shift { w.clearFilterCriteria() } else { filters(b) }
@@ -459,10 +465,13 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
       BoardAction("Move to…", "arrow.right.circle") { [weak self] in self?.request(.move) },
       BoardAction("List settings", "gearshape") { [w] in w.listSettingsTarget = list },
       BoardAction("Move to Trash", "trash") { [weak self] in self?.request(.delete) },
-      BoardAction("Open overview", "doc.text") { [w] in w.layout = .overview }
     ]
-    if (list.planning?.summary ?? "").isEmpty {
-      actions.append(BoardAction("Add description", "text.alignleft") { [weak self] in self?.request(.description) })
+    if w.canOpenBeside {
+      actions.insert(BoardAction("Open beside", "rectangle.split.2x1") { [w] in w.openBeside(.collection(.all, group: list.id)) }, at: 0)
+      actions.insert(BoardAction("Project properties", "info.circle") { [w] in w.inspectProject(list.id) }, at: 0)
+    }
+    if w.hasProjectOverview {
+      actions.append(BoardAction("Open overview", "doc.text") { [w] in w.openProjectOverview() })
     }
     menu(actions, b)
   }

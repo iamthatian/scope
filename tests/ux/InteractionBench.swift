@@ -420,6 +420,24 @@ import SwiftUI
           }
           pump(0.25)
           func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+          func pressPopoverControl(_ label: String) {
+            func press(_ element: any NSAccessibilityProtocol) -> Bool {
+              if element.accessibilityLabel() == label || element.accessibilityTitle() == label,
+                 element.accessibilityPerformPress() { return true }
+              for case let child as any NSAccessibilityProtocol in element.accessibilityChildren() ?? [] {
+                if press(child) { return true }
+              }
+              return false
+            }
+            let deadline = Date().addingTimeInterval(1)
+            repeat {
+              pump(0.03)
+              for panel in NSApp.windows where panel.isVisible && panel !== window {
+                if let root = panel.contentView, press(root) { return }
+              }
+            } while Date() < deadline
+            fatalError("Missing popover control " + label)
+          }
           if check == "surfaces" || check == "surfaceActions" {
             let desktop = window.contentView as! TaskWindowContent
             let toolbar = desktop.subviews.compactMap { $0 as? TaskToolbar }.first!
@@ -428,20 +446,12 @@ import SwiftUI
                 .first { !$0.isHidden && $0.accessibilityLabel() == name }!
             }
             if check == "surfaceActions" {
-              func controls() -> [NSButton] {
-                NSApp.windows.filter { $0.isVisible && $0 !== window }
-                  .compactMap(\.contentView).flatMap(views).compactMap { $0 as? NSButton }
-              }
               for mode in [TaskLayout.list, .matrix, .board, .matrix, .list, .board] {
                 window.makeKeyAndOrderFront(nil)
                 pump(0.15)
-                visibleButton("Layout").performClick(nil)
-                let deadline = Date().addingTimeInterval(1)
-                while controls().isEmpty && Date() < deadline { pump(0.02) }
-                guard let option = controls().first(where: { $0.title == mode.rawValue }) else {
-                  fatalError("Missing layout choice " + mode.rawValue)
-                }
-                option.performClick(nil)
+                visibleButton("Display").performClick(nil)
+                pressPopoverControl("Layout")
+                pressPopoverControl(mode.rawValue)
                 pump(0.4)
                 precondition(w.layout == mode)
                 verifySurface(mode)
@@ -451,16 +461,11 @@ import SwiftUI
               pump(0.2)
               window.makeKeyAndOrderFront(nil)
               visibleButton("Display").performClick(nil)
-              let deadline = Date().addingTimeInterval(1)
-              while controls().isEmpty && Date() < deadline { pump(0.02) }
-              guard let property = controls().first(where: { $0.title == TaskPropertyKey.priority.title }) else {
-                fatalError("Missing List properties")
-              }
               let original = w.listProperties
-              property.performClick(nil)
+              pressPopoverControl(TaskPropertyKey.priority.title)
               pump(0.15)
               precondition(w.listProperties == original.subtracting([.priority]))
-              property.performClick(nil)
+              pressPopoverControl(TaskPropertyKey.priority.title)
               pump(0.15)
               precondition(w.listProperties == original)
               print("PASS List display settings and property round-trip")
@@ -472,10 +477,10 @@ import SwiftUI
               pump(0.1)
               print("checking layout", mode); fflush(stdout)
               verifySurface(mode)
-              let button = visibleButton("Layout")
+              let button = visibleButton("Display")
               let point = button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
               precondition(desktop.hitTest(point) === button)
-              precondition(button.title.contains(mode.rawValue))
+              precondition(w.layout == mode)
             }
             let matrix = desktop.subviews.compactMap { $0 as? PriorityMatrix }.first!
             let document = matrix.documentView!
@@ -538,11 +543,10 @@ import SwiftUI
             w.layout = .board
             pump(0.3)
             precondition(boards().count == 1)
-            w.taskWindow?.toggleSettings(w, at: CGRect(x: 500, y: 15, width: 32, height: 24))
-            pump(0.3)
-            precondition(NSApp.windows.contains { win in
-              win.isVisible && win.contentView.map { views($0).contains { $0 is BoardSettings } } == true
-            })
+            let toolbar = desktop.subviews.compactMap { $0 as? TaskToolbar }.first!
+            let display = toolbar.subviews.compactMap { $0 as? BoardButton }.first { $0.accessibilityLabel() == "Display" }!
+            display.performClick(nil)
+            pressPopoverControl("Columns")
             w.layout = .list
             pump(0.3)
             precondition(boards().isEmpty)

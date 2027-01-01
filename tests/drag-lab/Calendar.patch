@@ -31,7 +31,7 @@
          // Other panes still need the payload for hover and release. Only
          // the source pane should collapse rows before a destination is hit.
          liftedIDs = dragCoordinator.suppressedSourceTaskIDs(in: dragScope)
-@@ -505,12 +507,21 @@
+@@ -505,6 +507,15 @@
          if case .timeBlockPreview = next { timePreview = next }
          else { timePreview = .none }
        }
@@ -44,15 +44,8 @@
 +      .onReceive(dragCoordinator.$activeTaskIDs) { ids in
 +        if !LabMode.native && calendar.span == .day && timelineMode && timedTaskIDs != ids { timedTaskIDs = ids }
 +      }
-       .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
-         calendar.refresh()
-       }
-       .onAppear {
-         if !calendar.connected { try? calendar.connectAuthorized() }
--        if !initialized && !calendar.connected { calendar.span = .day }
-+        
-         initialized = true
-       }
+       .onAppear { try? calendar.connectAuthorized() }
+       .onDisappear { calendar.suspend() }
        .onChange(of: w.items) { if calendar.connected { calendar.reviewLinks() } }
 @@ -535,8 +546,16 @@
                .padding(.horizontal, 4)
@@ -67,7 +60,7 @@
 +                  height: dragCoordinator.draggedItemHeight ?? 28
 +                )
 +              }
-               ForEach(tasks.prefix(16)) { row in
+               ForEach(tasks) { row in
 +                let suppressed = !LabMode.native && dragCoordinator.isSourceSuppressed(row.id, in: dragScope)
                  SourceSizedDragSource(
                    payload: { row.referenceText },

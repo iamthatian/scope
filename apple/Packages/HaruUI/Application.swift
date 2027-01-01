@@ -345,6 +345,11 @@ struct Application: App {
             }
           }
         }
+        #if TASKS
+          CommandGroup(after: .sidebar) {
+            if !privacy.locked { TaskWorkspaceCommands(w: delegate.workspace) }
+          }
+        #endif
         #if NOTES
           CommandGroup(after: .sidebar) {
             NoteViewCommands(w: delegate.workspace)
@@ -392,7 +397,7 @@ struct Application: App {
                 .disabled(!commandWorkspace.taskNavigation.canGoPrevious)
               Button("Toggle selected task") {
                 guard !commandWorkspace.composer.isPresented,
-                  delegate.workspace.paletteMode == nil
+                  commandWorkspace.paletteMode == nil
                 else { return }
                 guard !commandWorkspace.viewSearchActive else { return }
                 if let row = commandWorkspace.item(commandWorkspace.selected ?? commandWorkspace.highlighted) {
@@ -498,6 +503,13 @@ private struct TaskChrome: View {
 
 struct Root: View {
   @ObservedObject var w: AppModel
+  private var paletteWorkspace: AppModel {
+    #if TASKS
+    w.activePane
+    #else
+    w
+    #endif
+  }
   var body: some View {
     Product(w: w)
       .modifier(LibraryPlaces(w: w))
@@ -551,15 +563,15 @@ struct Root: View {
       .onReceive(Timer.publish(every: 10, on: .main, in: .common).autoconnect()) { _ in w.refresh()
       }
       #if TASKS
-        .taskComposerHost(w)
+        .taskComposerHost(w.activePane)
       #endif
       .paletteHost(
-        mode: $w.paletteMode,
+        mode: Binding(get: { paletteWorkspace.paletteMode }, set: { paletteWorkspace.paletteMode = $0 }),
         commandProvider: {
           #if NOTES
             NotesCommandProvider(w: w)
           #elseif TASKS
-            TasksCommandProvider(w: w)
+            TasksCommandProvider(w: w.activePane)
           #else
             JournalCommandProvider(w: w)
           #endif
@@ -568,7 +580,7 @@ struct Root: View {
           #if NOTES
             NotesSearchProvider(w: w)
           #elseif TASKS
-            TasksSearchProvider(w: w)
+            TasksSearchProvider(w: w.activePane)
           #else
             JournalSearchProvider(w: w)
           #endif

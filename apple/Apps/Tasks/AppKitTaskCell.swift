@@ -65,8 +65,6 @@ struct TaskRowLayoutSnapshot: Equatable {
   private var panelTarget: Target?
   private var timer: Timer?
   private var lastBackingSize: CGSize = .zero
-  private var excerpt: NSAttributedString?
-  private var excerptFrame = CGRect.zero
   private var contentHeight: CGFloat = 34
   var baseHeight: CGFloat { contentHeight }
   private let tipID = UUID()
@@ -182,7 +180,7 @@ struct TaskRowLayoutSnapshot: Equatable {
   }
   // One workspace owns the bounded cache. Never retain actions or task models.
   @MainActor final class Artwork {
-    // Only chip strings recur frequently. Keep title and excerpt measurements
+    // Only chip strings recur frequently. Keep title measurements
     // local to their row so visiting a large library cannot grow this cache.
     fileprivate var widths = [String: CGFloat]()
     fileprivate var symbols = [Symbol: NSImage]()
@@ -566,7 +564,7 @@ struct TaskRowLayoutSnapshot: Equatable {
         hint: chip.title)
     }
     let parentTask = compactSubtasks && depth > 0
-      ? row.parentID.flatMap(UUID.init(uuidString:)).flatMap { w.item($0) }
+      ? w.displayedParentID(of: row).flatMap(UUID.init(uuidString:)).flatMap { w.item($0) }
       : nil
     let chips = fields.chips(showEmpty: false)
     let populated = Set(chips.map(\.id))
@@ -611,7 +609,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     // Secondary inline annotations: labels/tags
     annotations.append(contentsOf: tagAnnotations)
     if flatView && !editing && !row.trashed,
-      let pid = row.parentID, let parent = w.item(UUID(uuidString: pid)) {
+      let pid = w.displayedParentID(of: row), let parent = w.item(UUID(uuidString: pid)) {
       let label = text("↳ " + parent.name, 11.5, color: .tertiaryLabelColor)
       let length = measuredWidth(icon: nil, label: label, iconGap: 0, maxWidth: 140)
       parentPart = Part(target: .parentContext, frame: rect(0, length, 18),
@@ -741,24 +739,9 @@ struct TaskRowLayoutSnapshot: Equatable {
       for i in parts.indices { parts[i].frame.origin.x = width - parts[i].frame.maxX }
     }
     parts.sort { style.rtl ? $0.frame.minX > $1.frame.minX : $0.frame.minX < $1.frame.minX }
-    excerpt = nil
-    if let (value, match) = w.searchPassage(row.id) {
-      let label = NSMutableAttributedString(attributedString: text(value, 12))
-      label.addAttributes([.font: NSFont.boldSystemFont(ofSize: 13), .foregroundColor: NSColor.labelColor], range: match)
-      excerpt = label
-    } else if !w.filter.titleOnly, !w.query.isEmpty, let match = Writing.occurrence(w.query, in: row.body) {
-      excerpt = text(row.body.passage(around: match), 12)
-    }
+    // Task descriptions remain searchable, while rows show only the task
+    // title and properties.
     contentHeight = TaskRowMetrics.rowHeight
-    if let excerpt {
-      let excerptX = TaskRowMetrics.titleX(depth: depth, showsPriority: leading.showsPriority)
-      let available = max(1, width - excerptX - 24)
-      let size = excerpt.boundingRect(with: CGSize(width: available, height: 100),
-        options: [.usesLineFragmentOrigin, .usesFontLeading])
-      let height = min(32, ceilPixel(size.height))
-      excerptFrame = CGRect(x: style.rtl ? 24 : excerptX, y: 33, width: available, height: height)
-      contentHeight += height + 4
-    }
     updateLeading()
     window?.invalidateCursorRects(for: self)
     needsLayout = true
@@ -1267,7 +1250,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     lastBackingSize = bounds.size
     controlsSeparated = canSeparateControls && (!hovered || layer?.superlayer != nil)
     var paintedWidth: CGFloat?
-    if controlsSeparated, !selected, state?.highlighted != true, excerpt == nil,
+    if controlsSeparated, !selected, state?.highlighted != true,
       !style.rtl, bounds.minX == 0 {
       // Compute maximum maxX across all non-control parts rather than relying on
       // array order, so trailing metadata and annotations are never clipped.
@@ -1353,12 +1336,6 @@ struct TaskRowLayoutSnapshot: Equatable {
       } else {
         drawContent(part, in: r, context: context)
       }
-      context.restoreGState()
-    }
-    if let excerpt {
-      context.saveGState()
-      context.setAlpha(opacity)
-      excerpt.draw(with: excerptFrame, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
       context.restoreGState()
     }
   }
@@ -1539,13 +1516,13 @@ struct TaskRowLayoutSnapshot: Equatable {
       case .subtaskDisclosure:
         tip.description = part.detail
         let parentID = row.id.uuidString
-        let children = w.items.lazy.filter { $0.parentID == parentID && !$0.trashed }
+        let children = w.items.lazy.filter { w.displayedParentID(of: $0) == parentID && !$0.trashed }
         tip.details = children.prefix(3).map { child in
           let stage = w.stage(child)
           return .init(label: stage.name, value: child.name, systemImage: stage.symbol)
         }
       case .parentContext:
-        if let id = row.parentID, let parent = w.item(UUID(uuidString: id)) {
+        if let id = w.displayedParentID(of: row), let parent = w.item(UUID(uuidString: id)) {
           tip.description = [w.stage(parent).name, w.propertyRecord(parent.collectionID)?.name]
             .compactMap { $0 }.joined(separator: " · ")
         }
@@ -1842,9 +1819,10 @@ struct TaskRowLayoutSnapshot: Equatable {
       rename: { [weak self] in self?.rename() }, selection: selection)
     if !row.trashed && targets.count == 1 {
       let hasKids = w.hasChildren(row.id)
-      var extras = [BoardAction(String(localized: "Add subtask"), "plus.circle") {
-        w.beginInlineSubtask(for: row)
-      }]
+      var add = BoardAction(String(localized: "Add subtask"), "plus.circle",
+        enabled: w.canAddSubtask(to: row.id)) { w.beginInlineSubtask(for: row) }
+      if !add.enabled { add.disabledReason = TaskList.taskDepthHint }
+      var extras = [add]
       if hasKids {
         let collapsed = w.effectiveFolded.contains(row.id)
         extras.append(BoardAction(
@@ -1934,14 +1912,6 @@ struct TaskRowLayoutSnapshot: Equatable {
           self.showMenu(at: CGPoint(x: center.midX, y: center.midY))
         }
       }
-      elements.append(element)
-    }
-    if let excerpt {
-      let element = CellAction()
-      element.setAccessibilityParent(self)
-      element.setAccessibilityRole(.staticText)
-      element.setAccessibilityLabel(excerpt.string)
-      element.setAccessibilityFrameInParentSpace(excerptFrame)
       elements.append(element)
     }
     if let field { return (elements as [Any]) + [field] }

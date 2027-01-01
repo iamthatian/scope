@@ -526,6 +526,15 @@ struct TaskCompletionCandidate: Identifiable, Equatable {
     presenter.prepare()
   }
 
+  // The detail view owns this controller. Keep its stored callback independent
+  // of the view and its state objects, including the controller itself.
+  func configureTitle(for id: UUID, in library: TaskList) {
+    configure(library: library, excludingTaskID: id) { [weak library] action in
+      guard let library else { return nil }
+      return Todo.prepareCompletionAction(action, to: id, in: library)
+    }
+  }
+
   func configure(
     library: TaskList,
     excludingTaskID: UUID? = nil,

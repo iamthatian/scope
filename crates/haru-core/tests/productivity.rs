@@ -185,6 +185,67 @@ fn manual_and_automatic_completion_are_separate_and_reversible() {
 }
 
 #[test]
+fn concurrent_task_depth_overflow_is_projected_without_repair_writes() {
+    let mut a = replica(Domain::Tasks);
+    let mut b = replica(Domain::Tasks);
+    a.create_tasks(&[
+        step("a", None), step("b", Some("a")), step("c", Some("b")),
+        step("d", Some("c")), step("e", Some("d")), step("f", Some("e")),
+        step("moving", Some("b")),
+    ]).unwrap();
+    sync(&mut a, &mut b);
+
+    // Each replica makes a legal change in isolation. Combined, the new
+    // child's raw depth is seven and its own child's raw depth is eight.
+    let mut moving = a.get("moving").unwrap();
+    moving["parentID"] = json!("f");
+    moving["revision"] = json!(2);
+    a.save(&moving).unwrap();
+    b.create_tasks(&[step("child", Some("moving")), step("leaf", Some("child"))]).unwrap();
+    sync(&mut a, &mut b);
+    sync(&mut b, &mut a);
+    let query = json!({"scope":"All", "dayEnd":10});
+    for db in [&mut a, &mut b] {
+        let version = db.version().unwrap();
+        let result = db.local_schedule(version, &query).unwrap();
+        let plan = &result["rows"][0];
+        assert_eq!(plan["projectionRoots"], json!(["child"]));
+        assert_eq!(plan["order"].as_array().unwrap().len(), 9);
+        assert_eq!(plan["depth"]["moving"], 6);
+        assert_eq!(plan["depth"]["leaf"], 1);
+        assert_eq!(db.get("child").unwrap()["parentID"], "moving");
+        assert_eq!(db.version().unwrap(), version);
+        let grant = haru_api::Grant {
+            domain: Domain::Tasks,
+            access: haru_api::Access::Write,
+            collection: None,
+            actor: "projection-test".into(),
+        };
+        let list = haru_api::Command::parse("list", json!({})).unwrap();
+        let public = haru_core::execute(db, &grant, &list, None).unwrap();
+        let child = public["rows"].as_array().unwrap().iter()
+            .find(|row| row["id"] == "child").unwrap();
+        assert!(child["parentID"].is_null());
+        assert_eq!(db.get("child").unwrap()["parentID"], "moving");
+    }
+
+    // Correct the raw relationship locally, then watch the cut disappear
+    // from both projections without losing the descendant.
+    let mut child = b.get("child").unwrap();
+    child["parentID"] = json!("e");
+    child["revision"] = json!(child["revision"].as_u64().unwrap() + 1);
+    b.save(&child).unwrap();
+    sync(&mut b, &mut a);
+    for db in [&mut a, &mut b] {
+        let result = db.local_schedule(db.version().unwrap(), &query).unwrap();
+        let plan = &result["rows"][0];
+        assert!(plan["projectionRoots"].is_null());
+        assert_eq!(plan["depth"]["child"], 5);
+        assert_eq!(plan["depth"]["leaf"], 6);
+    }
+}
+
+#[test]
 fn concurrent_child_prevents_stale_rollup_on_both_replicas() {
     let mut a = replica(Domain::Tasks);
     let mut b = replica(Domain::Tasks);

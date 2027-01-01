@@ -456,6 +456,7 @@
     func openInlineSubtask(
       for parent: Todo, surface: InlineSurface = .detail, initialTitle: String? = nil, in w: TaskList
     ) {
+      guard w.canAddSubtask(to: parent.id) else { return }
       if isPresented && inlineParentID == parent.id && inlineSurface == surface {
         if let initialTitle, !initialTitle.isEmpty, draft.title.isEmpty {
           draft.title = initialTitle
@@ -812,6 +813,11 @@
         return false
       }
 
+      if let parent = effectiveParentID.flatMap(UUID.init(uuidString:)),
+        !w.canAddSubtask(to: parent, additionalDepth: draft.subtasks.isEmpty ? 0 : 1) {
+        validationError = TaskList.taskDepthHint
+        return false
+      }
       submitting = true
       defer { submitting = false }
 
@@ -1128,6 +1134,7 @@
       for parent: Todo, surface: TaskComposerCoordinator.InlineSurface = .detail,
       initialTitle: String? = nil
     ) {
+      guard canAddSubtask(to: parent.id) else { return }
       endSelection()
       if composer.isPresented { composer.dismiss() }
       inlineSubtaskComposer.openInlineSubtask(
@@ -1139,7 +1146,7 @@
       let titles = rawTitles
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
-      guard !titles.isEmpty, !parent.trashed else { return false }
+      guard !titles.isEmpty, !parent.trashed, canAddSubtask(to: parent.id) else { return false }
       guard !hasDrafts else {
         error = "Save your drafts before changing tasks."
         return false
@@ -1199,6 +1206,7 @@
     }
 
     func openSubtaskComposer(for parent: Todo) {
+      guard canAddSubtask(to: parent.id) else { return }
       if selected == parent.id {
         openInlineSubtaskComposer(for: parent, surface: .detail)
         return

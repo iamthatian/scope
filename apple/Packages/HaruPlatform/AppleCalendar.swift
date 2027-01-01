@@ -2,6 +2,23 @@
   import SwiftUI
   import EventKit
 
+  // Presentations own their dates and results. EventKit authorization and
+  // change observation belong to one process-wide connection.
+  @MainActor private final class CalendarConnection {
+    static let shared = CalendarConnection()
+    var store: EKEventStore?
+    var generation = 0
+    let presentations = NSHashTable<AppleCalendar>.weakObjects()
+    private var observer: NSObjectProtocol?
+    private init() {
+      observer = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: .main) {
+        _ in MainActor.assumeIsolated {
+          for calendar in CalendarConnection.shared.presentations.allObjects { calendar.refresh() }
+        }
+      }
+    }
+  }
+
   @MainActor final class AppleCalendar: ObservableObject {
     enum Span: String, CaseIterable {
       case day = "Day"
@@ -35,8 +52,21 @@
     #if TASKS
       @Published var reviews = [Review]()
     #endif
-    private var generation = 0
-    private var store: EKEventStore?
+    private let connection = CalendarConnection.shared
+    private var store: EKEventStore? { connection.store }
+    func suspend() {
+      connection.presentations.remove(self)
+      clearConnection()
+    }
+    private func activate(_ source: EKEventStore) {
+      connection.store = source
+      connection.presentations.add(self)
+      for calendar in connection.presentations.allObjects {
+        calendar.connected = true
+        calendar.error = nil
+        calendar.refresh()
+      }
+    }
     @Published var visible = false
     @Published var connected = false
     @Published var date = Date() { didSet { refresh() } }
@@ -70,30 +100,34 @@
       guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
         throw CocoaError(.fileReadNoPermission)
       }
-      store = EKEventStore()
-      connected = true
-      refresh()
+      connection.presentations.add(self)
+      if store != nil {
+        connected = true
+        refresh()
+      } else { activate(EKEventStore()) }
     }
     var defaultDestination: String? { store?.defaultCalendarForNewEvents?.calendarIdentifier }
     func connect() async {
-      generation += 1
-      let request = generation
+      connection.generation += 1
+      let request = connection.generation
       let source = store ?? EKEventStore()
       do {
         let granted = try await source.requestFullAccessToEvents()
-        guard generation == request else { return }
+        guard connection.generation == request else { return }
         guard granted else {
           error = "Allow full calendar access in Privacy & Security to show events."
           return
         }
-        store = source
-        connected = true
-        error = nil
-        refresh()
+        activate(source)
       } catch { self.error = error.localizedDescription }
     }
     func disconnect() {
-      generation += 1
+      connection.generation += 1
+      connection.store = nil
+      for calendar in connection.presentations.allObjects { calendar.clearConnection() }
+      clearConnection()
+    }
+    private func clearConnection() {
       connected = false
       #if TASKS
         reviews = []
@@ -101,7 +135,6 @@
       events = []
       calendars = []
       draft = nil
-      store = nil
       error = nil
     }
     func refresh() {
@@ -256,7 +289,7 @@
     // objects must never be transferred between stores or actor executors.
     private func commitCalendarDrop(_ preview: Appointment,
       write: @escaping @Sendable (EKEventStore) throws -> Void) {
-      let current = generation
+      let current = connection.generation
       events.removeAll { $0.identifier == preview.identifier }
       events.append(preview)
       events.sort { $0.start < $1.start }
@@ -268,10 +301,10 @@
             }
             try write(EKEventStore())
           }
-          guard current == generation else { return }
+          guard current == connection.generation else { return }
           error = nil
         } catch {
-          guard current == generation else { return }
+          guard current == connection.generation else { return }
           self.error = error.localizedDescription
         }
         refresh()

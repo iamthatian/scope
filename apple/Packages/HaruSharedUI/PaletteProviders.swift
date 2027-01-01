@@ -733,18 +733,13 @@ private func openAppSettings(_ library: AppModel) {
               isContextual: true,
               action: .drillIn(
                 .list(title: "Set priority…", placeholder: "Choose priority…") { [w] priQuery in
-                  let levels: [(String, Int?, String)] = [
-                    ("High", 3, "flag.fill"),
-                    ("Medium", 2, "flag"),
-                    ("Low", 1, "flag"),
-                    ("None", nil, "minus.circle"),
-                  ]
-                  let items = levels.compactMap { title, level, icon -> PaletteItem? in
+                  let levels: [(String, Int?)] = [("High", 3), ("Medium", 2), ("Low", 1), ("None", nil)]
+                  let items = levels.compactMap { title, level -> PaletteItem? in
                     guard paletteMatches(priQuery, title) else { return nil }
                     return PaletteItem(
                       id: "tasks.priority.\(title)",
                       title: title,
-                      icon: icon,
+                      taskPriorityGlyph: TaskPriorityGlyph(priority: level),
                       kind: .item,
                       action: .execute {
                         _ = w.change(rows, "priority", level.map { .number($0) })
@@ -862,7 +857,7 @@ private func openAppSettings(_ library: AppModel) {
         }
 
         if let one, rows.count == 1 {
-          if paletteMatches(query, "Add subtask", "Subtask") {
+          if w.canAddSubtask(to: one.id), paletteMatches(query, "Add subtask", "Subtask") {
             actions.append(
               PaletteItem(
                 id: "tasks.subtask",
@@ -971,7 +966,7 @@ private func openAppSettings(_ library: AppModel) {
         ("Switch to Matrix view", .matrix, "square.grid.2x2"),
       ]
       for (title, layout, icon) in layouts
-      where !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      where !w.showingOverview && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         && paletteMatches(query, title)
       {
         navigation.append(
@@ -1012,7 +1007,7 @@ private func openAppSettings(_ library: AppModel) {
               id: "tasks.filter.apply.\(saved.id)",
               title: title,
               subtitle: summary.isEmpty ? nil : summary,
-              detail: w.selectedViewID == saved.id ? "Active" : nil,
+              detail: !w.showingOverview && w.selectedViewID == saved.id ? "Active" : nil,
               icon: "line.3.horizontal.decrease.circle",
               kind: .action,
               keywords: [saved.name, "Filter", "Saved filter"],
@@ -1042,7 +1037,7 @@ private func openAppSettings(_ library: AppModel) {
         )
       }
 
-      if w.hasActiveFilter && paletteMatches(query, "Clear filters", "Reset filters", "Filter") {
+      if !w.showingOverview && w.hasActiveFilter && paletteMatches(query, "Clear filters", "Reset filters", "Filter") {
         filterCommands.append(
           PaletteItem(
             id: "tasks.filter.clear",

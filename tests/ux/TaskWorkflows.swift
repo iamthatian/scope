@@ -234,6 +234,9 @@ import SwiftUI
     w.openSavedView(scoped)
     check(w.group == p.id && w.visible.map(\.id) == [root.id], "Palette restores list and predicates")
     check(w.deleteView(scoped), "Remove a saved list view")
+    // Saving a copy preserves the default tab's working filters.
+    check(w.activeView == .defaultView && w.visible.map(\.id) == [root.id], "Deletion restores the working default")
+    w.clearFilterCriteria()
     check(w.group == p.id && w.visible.count == 3 && w.savedViews.isEmpty, "Deletion keeps the list and tasks")
     w.applySavedFilter(scoped.filter!)
     let layoutRevision = w.rowsRevision
@@ -372,7 +375,57 @@ import SwiftUI
     let legacySplit = TaskList.LegacySplit(left: left, right: right, rightActive: true)
     navigation.restoreLegacySplit(try JSONEncoder().encode(legacySplit))
     check(navigation.selected == root.id && navigation.secondPane == nil, "Restore only active destination")
-    check(!navigation.handleViewSearchCommand(.submitInSplit) && navigation.secondPane == nil, "No split search")
+    check(!navigation.accessoryVisible, "Integrated task hides the accessory")
+    navigation.openViewSearch(initialQuery: root.name)
+    navigation.highlighted = root.id
+    check(navigation.handleViewSearchCommand(.submitInSplit) && navigation.secondPane?.selected == root.id,
+      "Search opens the requested detail beside the current view")
+    if let other = navigation.secondPane {
+      check(other.ownsKeyboard && !navigation.ownsKeyboard, "Secondary pane receives keyboard focus")
+      check(!other.openBeside(.collection(.today)) && !navigation.openBeside(.collection(.all)), "No nested splits")
+      other.browse(.today)
+      other.layout = .list
+      check(navigation.group == p.id && navigation.selected == root.id, "Independent pane navigation")
+      navigation.splitRatio = 0.42
+      let split = try JSONDecoder().decode(TaskList.SplitState.self, from: JSONEncoder().encode(navigation.splitState!))
+      navigation.closePane(other)
+      check(navigation.ownsKeyboard && navigation.secondPane == nil, "Closing right restores focus")
+      let restored = TaskList()
+      restored.restoreSplit(split)
+      check(restored.activePane.scope == .today && restored.splitRatio == 0.42, "Restore split ratio and focus")
+      restored.closePane(restored)
+      check(restored.scope == .today && restored.secondPane == nil, "Closing left promotes the right view")
+    }
+    do {
+      let model = TaskList()
+      model.browse(.today)
+      model.layout = .list
+      check(SidebarPage.allCases == [.properties, .tasks, .schedule], "Stable accessory order")
+      check(model.accessory.page(in: model) == .schedule, "Today defaults to scheduling")
+      model.browse(group: p.id)
+      model.layout = .calendar
+      let baseline = model.paneRestoration
+      check(model.accessory.page(in: model) == .tasks, "Calendar defaults to Tasks")
+      let session = model.accessory.session(in: model)
+      session.anchor(model)
+      let mainDate = model.workspaceCalendar.date
+      session.calendar.date = mainDate.addingTimeInterval(86400)
+      check(model.workspaceCalendar.date == mainDate, "Schedule date is independent")
+      let projection = TaskList(projectionOf: model)
+      projection.configureProjection(scope: .all, group: "", criteria: SearchFilter(), search: root.name)
+      check(projection.matchingRows.contains { $0.id == root.id }, "Independent search projection")
+      check(model.paneRestoration == baseline && model.secondaryLibrary == nil, "Accessory leaves view and split slot alone")
+      model.accessory.select(.schedule, in: model)
+      model.highlighted = root.id
+      check(model.accessory.page(in: model) == .schedule, "Selection preserves explicit page")
+      model.inspectProject(p.id)
+      check(model.accessory.project == p.id && model.highlighted == root.id, "Explicit project preserves task highlight")
+      model.rightSidebarVisible = preference
+      model.browse(.trash)
+      check(!model.accessoryVisible, "Trash starts with inspector closed")
+      model.openCalendar()
+      check(model.namedView == nil && model.layout == .calendar && model.canUseViews, "Calendar uses ordinary views")
+    }
     let rows = navigation.visible
     if let first = rows.first, let last = rows.last {
       navigation.selected = first.id
@@ -546,7 +599,7 @@ import SwiftUI
             try await render(canvas, width: width, height: 360, name: "schedule-\(zoom.rawValue)-\(Int(width))-\(dark)", dark: dark)
           }
         }
-        try await render(ScheduleArrangement(w: fresh), width: 300, height: 500, name: "schedule-arrange-\(dark)", dark: dark)
+        try await render(TaskSidebarTasks(w: fresh, session: fresh.accessory.session(in: fresh)), width: 300, height: 500, name: "schedule-arrange-\(dark)", dark: dark)
         try await render(ScheduleGrid(w: fresh, marks: [], unscheduled: 3, open: { _ in }),
           width: 620, height: 340, name: "schedule-empty-\(dark)", dark: dark)
       }
@@ -1436,6 +1489,21 @@ import SwiftUI
     // 2. Shared priority, lifecycle, disclosure and Date presentation
     precondition(TaskPriorityGlyph(priority: nil) == .none && TaskPriorityGlyph(priority: 3) == .high,
       "Existing numeric priority maps onto shared glyph states")
+    let priorityBox = CGRect(x: 0, y: 0, width: 12, height: 12)
+    let menuBox = priorityBox.insetBy(dx: -2, dy: -2)
+    for glyph in TaskPriorityGlyph.allCases {
+      let ink = glyph.path(in: priorityBox).cgPath
+      let bounds = ink.boundingBoxOfPath
+      precondition(priorityBox.contains(bounds) && abs(bounds.midX - 6) < 0.01 && abs(bounds.midY - 6) < 0.01)
+      precondition(ink == glyph.path(in: menuBox).cgPath, "Menu padding must not enlarge the priority glyph")
+      func marked(_ x: CGFloat, _ y: CGFloat) -> Bool { ink.contains(CGPoint(x: x, y: y)) }
+      switch glyph {
+      case .high: precondition(marked(6, 2) && marked(6, 6.5) && !marked(6, 4))
+      case .medium: precondition(marked(6, 4) && !marked(6, 8) && !marked(6, 6))
+      case .low: precondition(marked(6, 8) && !marked(6, 4) && !marked(6, 6))
+      case .none: precondition(marked(3, 6) && !marked(6, 6) && marked(9, 6))
+      }
+    }
     let readyStage = Stage.standard.first { $0.id == "ready" }!
     let customReady = Stage(id: "proof", name: "Proofreading", category: "ready")
     precondition(
@@ -1761,6 +1829,42 @@ import SwiftUI
     precondition(w.item(batchParent.id)?.trashed == false
       && w.item(batchChild.id)?.parentID == batchParent.id.uuidString,
       "One undo restores parent and detached child")
+
+    // Structural depth is independent of the active detail and visible rows.
+    precondition(TaskListDropResolver.maximumMoveDepth == 6)
+    var depthRows = [Todo(title: "Depth root", revision: 1)]
+    for level in 1...6 {
+      depthRows.append(Todo(title: "Depth \(level)", parentID: depthRows.last!.id.uuidString, revision: 1))
+    }
+    _ = try! TaskAccess.create(depthRows)
+    w.reload()
+    let deepest = depthRows[6]
+    w.setFold(depthRows[0].id, collapsed: true)
+    w.selected = deepest.id
+    precondition(w.canAddSubtask(to: depthRows[5].id))
+    precondition(!w.canAddSubtask(to: depthRows[5].id, additionalDepth: 1))
+    precondition(!w.canAddSubtask(to: deepest.id))
+    w.beginInlineSubtask(for: deepest)
+    precondition(w.inlineSubtaskParentID == nil && !w.inlineSubtaskComposer.isPresented)
+    precondition(!w.createQuickSubtasks(titles: ["Too deep"], parent: deepest))
+    let actions = BoardCommands(w: w, row: deepest).menu(up: nil, down: nil)
+    let childAction = actions.flatMap(\.children).first { $0.title == "Sub-issue…" }
+    precondition(childAction?.enabled == false && childAction?.disabledReason == TaskList.taskDepthHint)
+    let blocked = Todo(title: "Rejected child", parentID: deepest.id.uuidString, revision: 1)
+    let legacy = try! Storage.schedule(depthRows + [blocked], scope: "All", until: Date())
+    precondition(legacy.projectionRoots == [blocked.id] && legacy.depth[blocked.id.uuidString] == 0)
+    precondition(blocked.parentID == deepest.id.uuidString)
+    do {
+      _ = try TaskAccess.create([blocked])
+      preconditionFailure("Direct storage creation bypassed the depth limit")
+    } catch {
+      guard let failure = (error as NSError).userInfo[NSUnderlyingErrorKey] as? HaruFailure,
+        case .TaskDepth(_, 6) = failure else { fatalError("Unexpected error \(error)") }
+    }
+    w.reload()
+    precondition(w.item(blocked.id) == nil)
+    w.selected = nil
+    w.setFold(depthRows[0].id, collapsed: false)
 
     print("PASS subtask hierarchy metrics, disclosure, selection, keyboard, flat views, inline creation, and drop alignment")
   }

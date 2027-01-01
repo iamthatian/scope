@@ -216,6 +216,7 @@ struct PickerResults: View {
     let title: String
     let detail: String?
     var icon: String? = nil
+    var taskPriorityGlyph: TaskPriorityGlyph? = nil
   }
   let results: [Result]
   let placeholder: String
@@ -229,7 +230,8 @@ struct PickerResults: View {
 
   var body: some View {
     let items = results.map { row in
-      PaletteItem(id: row.id, title: row.title, subtitle: compact ? nil : row.detail, detail: compact ? row.detail : nil, icon: row.icon, action: .execute { choose(row.id) })
+      PaletteItem(id: row.id, title: row.title, subtitle: compact ? nil : row.detail, detail: compact ? row.detail : nil,
+        icon: row.icon, taskPriorityGlyph: row.taskPriorityGlyph, action: .execute { choose(row.id) })
     }
     let sections = [PaletteSection(id: "matches", title: "", items: items)]
     var current: PaletteSelectionState {

@@ -46,6 +46,9 @@ calendar = replace(calendar, "    func moveEvent(identifier:", "    func adopt("
 (out / "AppleCalendar.swift").write_text(calendar)
 
 panel = (ui / "CalendarPanel.swift").read_text()
+# Retain the historical phone tray in disposable comparisons only.
+panel = panel.replace("#if os(iOS)\n            // Collapsible Unscheduled", "#if true\n            // Collapsible Unscheduled")
+panel = panel.replace("#if os(iOS)\n    private func unscheduledSection", "#if true\n    private func unscheduledSection")
 if str(platform) == "check":
     panel = panel.replace("unscheduledExpanded = false", "unscheduledExpanded = true")
     panel = panel.replace("timelineMode = false", "timelineMode = LabMode.hourly")

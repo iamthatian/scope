@@ -7,6 +7,7 @@ struct DesktopWorkspace<Sidebar: View, Content: View>: NSViewControllerRepresent
   let width: Binding<Double>
   let limits: ClosedRange<CGFloat>
   var animateDivider = true
+  var proportional = false
   @ViewBuilder var sidebar: () -> Sidebar
   @ViewBuilder var content: () -> Content
 
@@ -15,6 +16,7 @@ struct DesktopWorkspace<Sidebar: View, Content: View>: NSViewControllerRepresent
   }
 
   func updateNSViewController(_ controller: DesktopSplitController, context: Context) {
+    if proportional { controller.constrain(width: width, limits: limits) }
     controller.update(visible: visible, reduceMotion: !animateDivider || context.environment.accessibilityReduceMotion,
       sidebar: AnyView(sidebar().environment(\.self, context.environment)),
       content: AnyView(content().environment(\.self, context.environment)))
@@ -31,7 +33,7 @@ struct DesktopWorkspace<Sidebar: View, Content: View>: NSViewControllerRepresent
 final class DesktopSplitController: NSSplitViewController {
   private let navigation = NSHostingController(rootView: AnyView(EmptyView()))
   private let document = NSHostingController(rootView: AnyView(EmptyView()))
-  private let width: Binding<Double>
+  private var width: Binding<Double>
   private var lastVisibility: Bool?
   private var preferredWidth: NSLayoutConstraint!
 
@@ -58,6 +60,13 @@ final class DesktopSplitController: NSSplitViewController {
   }
 
   required init?(coder: NSCoder) { fatalError("Programmatic workspace") }
+
+  func constrain(width: Binding<Double>, limits: ClosedRange<CGFloat>) {
+    self.width = width
+    splitViewItems[0].maximumThickness = limits.upperBound
+    splitViewItems[1].minimumThickness = limits.lowerBound
+    if NSApp.currentEvent?.type != .leftMouseDragged { preferredWidth.constant = width.wrappedValue }
+  }
 
   func update(visible: Bool, reduceMotion: Bool = false, sidebar: AnyView, content: AnyView) {
     document.rootView = content

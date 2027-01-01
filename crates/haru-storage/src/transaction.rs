@@ -1882,6 +1882,9 @@ impl Store {
                 return Err("Restore into a local library before enabling sync".into());
             }
         }
+        if self.domain == haru_model::Domain::Tasks {
+            check_task_hierarchy(&tx, rows)?;
+        }
         crate::media::write(&tx, self.domain, rows, media, importing)?;
         for v in rows {
             let (id, rev) = validate(self.domain, v)?;
@@ -1941,6 +1944,44 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+// The task table also stores lists, tags and other groups. Read only the raw
+// task edges under the same IMMEDIATE lock as revision checks and replication.
+// Skip a forest walk for ordinary field edits and independent root inserts.
+fn check_task_hierarchy(tx: &rusqlite::Transaction, rows: &[Value]) -> Result<()> {
+    use haru_model::task_hierarchy::{validate_changes, Parents};
+
+    let mut changes = Parents::new();
+    let mut structural = false;
+    let mut previous = tx.prepare_cached(
+        "SELECT json_extract(data,'$.parentID') FROM tasks WHERE id=?",
+    )?;
+    let mut waiting = tx.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM tasks WHERE json_type(data,'$.kind') IS NULL
+         AND json_extract(data,'$.parentID')=?)",
+    )?;
+    for row in rows.iter().filter(|row| row.get("kind").is_none()) {
+        let id = haru_model::field(row, "id")?;
+        let parent = row["parentID"].as_str();
+        if !structural {
+            structural = if row["revision"] == 1 {
+                // Even a new root can join previously unresolved remote edges.
+                parent.is_some() || waiting.query_row([id], |r| r.get::<_, bool>(0))?
+            } else {
+                let old = previous.query_row([id], |r| r.get::<_, Option<String>>(0)).optional()?;
+                old.flatten().as_deref() != parent
+            };
+        }
+        changes.insert(id.to_owned(), parent.map(str::to_owned));
+    }
+    if !structural { return Ok(()); }
+    let mut query = tx.prepare(
+        "SELECT id, json_extract(data,'$.parentID') FROM tasks WHERE json_type(data,'$.kind') IS NULL",
+    )?;
+    let parents = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Parents>>()?;
+    validate_changes(parents, changes)
 }
 
 // Validate changed edges under the same lock as the revision check. Remote
@@ -2047,7 +2088,10 @@ fn check_edges(
             );
         }
     }
-    if row["parentID"] != old["parentID"] {
+    // Task parent edges are validated as one proposed forest, never against
+    // a partial batch (which may even contain a transient cycle).
+    let task = domain == haru_model::Domain::Tasks && row.get("kind").is_none();
+    if !task && row["parentID"] != old["parentID"] {
         let mut seen = std::collections::HashSet::from([id.to_owned()]);
         let mut current = row.clone();
         let mut ancestor_count = 0usize;
@@ -2181,6 +2225,125 @@ mod task_move_tests {
             row["parentID"] = json!(pid);
         }
         store.save(&row).unwrap();
+    }
+
+    fn chain(depth: usize) -> Vec<Value> {
+        (0..=depth).map(|n| {
+            let mut row = json!({"id":format!("t{n}"),"title":format!("Depth {n}"),"revision":1,
+                "body":"","project":"","created":100.0,"modified":100.0,"pinned":false,
+                "links":[],"trashed":false});
+            if n > 0 { row["parentID"] = format!("t{}", n - 1).into(); }
+            row
+        }).collect()
+    }
+
+    fn depth_error<T>(result: Result<T>) {
+        assert!(matches!(result, Err(haru_model::Error::TaskDepth { limit: 6 })));
+    }
+
+    #[test]
+    fn task_depth_batch_archive_and_generic_updates_are_atomic() {
+        let mut store = temp_store("depth_batch");
+        let mut batch = chain(7);
+        batch.reverse();
+        let generation = store.version().unwrap();
+        depth_error(store.create_tasks(&batch));
+        depth_error(store.import_archive(&json!({
+            "domain":store.domain.name(),"format":1,"groups":[],"items":batch,
+        })));
+        assert_eq!(store.version().unwrap(), generation);
+        assert!(store.rows().unwrap().is_empty());
+
+        // Child-first batches through depth six are legal.
+        store.create_tasks(&batch[1..]).unwrap();
+        depth_error(store.save(&batch[0]));
+        seed_task(&mut store, "loose", "Loose", None, 0);
+        let mut loose = store.get("loose").unwrap();
+        loose["parentID"] = json!("t6");
+        loose["revision"] = json!(2);
+        let mut root = store.get("t0").unwrap();
+        root["revision"] = json!(2);
+        root["title"] = json!("Also roll back");
+        let generation = store.version().unwrap();
+        depth_error(store.commit_rows(&[root, loose], false, &Value::Null));
+        assert_eq!(store.version().unwrap(), generation);
+        assert_eq!(store.get("t0").unwrap()["revision"], 1);
+        assert!(store.get("loose").unwrap()["parentID"].is_null());
+    }
+
+    #[test]
+    fn task_depth_validates_final_edges_and_hidden_descendants() {
+        let mut store = temp_store("depth_move");
+        store.create_tasks(&chain(5)).unwrap();
+        seed_task(&mut store, "a", "Parent", None, 0);
+        seed_task(&mut store, "b", "Hidden", Some("a"), 0);
+        seed_task(&mut store, "c", "Other root", None, 1);
+        let mut b = store.get("b").unwrap();
+        b["revision"] = json!(2);
+        b["completed"] = json!(110.0);
+        store.save(&b).unwrap();
+        depth_error(store.change_selection(&json!({
+            "command":"move","now":200.0,
+            "targets":[{"id":"c","revision":1},{"id":"a","revision":1}],
+            "value":{"parent":"t5"}
+        }),true));
+        for id in ["a", "c"] {
+            assert!(store.get(id).unwrap()["parentID"].is_null());
+        }
+
+        // The first edit would make b depth seven, but the second detaches it.
+        let mut a = store.get("a").unwrap();
+        a["revision"] = json!(2);
+        a["parentID"] = json!("t5");
+        b["revision"] = json!(3);
+        b["parentID"] = Value::Null;
+        store.commit_rows(&[a, b], false, &Value::Null).unwrap();
+
+        // Reverse a parent-child relationship in one transaction. A temporary
+        // cycle is not a real cycle in the final forest.
+        let mut first = store.get("t0").unwrap();
+        first["parentID"] = json!("t1");
+        first["revision"] = json!(2);
+        assert!(store.save(&first).is_err());
+        let mut second = store.get("t1").unwrap();
+        second["parentID"] = Value::Null;
+        second["revision"] = json!(2);
+        store.commit_rows(&[first, second], false, &Value::Null).unwrap();
+    }
+
+    #[test]
+    fn task_depth_revalidates_redo_after_descendants_change() {
+        let mut store = temp_store("depth_redo");
+        store.create_tasks(&chain(5)).unwrap();
+        seed_task(&mut store, "branch", "Branch", None, 0);
+        let undo = store.change_selection(&json!({
+            "command":"move","now":200.0,"targets":[{"id":"branch","revision":1}],
+            "value":{"parent":"t5"}
+        }),true).unwrap();
+        let (redo, _) = store.reverse_stack(&undo, 210.0, vec![]).unwrap();
+        seed_task(&mut store, "child", "Child", Some("branch"), 0);
+        depth_error(store.reverse_stack(&redo, 220.0, vec![]));
+        assert!(store.get("branch").unwrap()["parentID"].is_null());
+    }
+
+    #[test]
+    fn task_depth_allows_incremental_repair_of_legacy_rows() {
+        let mut store = temp_store("depth_legacy");
+        store.create_tasks(&chain(6)).unwrap();
+        seed_task(&mut store, "a", "Parent", None, 0);
+        seed_task(&mut store, "b", "Child", Some("a"), 0);
+        // Simulate a pre-limit or replicated relationship bypassing local writes.
+        store.db.execute("UPDATE tasks SET data=json_set(data,'$.parentID','t6') WHERE id='a'", []).unwrap();
+        let mut a = store.get("a").unwrap();
+        a["revision"] = json!(2);
+        a["parentID"] = json!("t5");
+        store.save(&a).unwrap(); // deepest descendant moves from eight to seven
+        a["revision"] = json!(3);
+        a["parentID"] = json!("t6");
+        depth_error(store.save(&a));
+        a["parentID"] = json!("t4");
+        store.save(&a).unwrap();
+        assert_eq!(store.get("b").unwrap()["parentID"], "a");
     }
 
     #[test]

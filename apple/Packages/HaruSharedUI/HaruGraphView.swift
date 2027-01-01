@@ -45,6 +45,7 @@ private struct GraphMenu: Identifiable {
   let id = UUID()
   let key: String
   let point: CGPoint
+  var dropped = [UUID]()
   var connecting = false
   var target: String?
   var input = false
@@ -123,6 +124,15 @@ struct HaruGraphView: View {
               GraphCanvas(
                 scene: scene, tint: w.kind.tint, minimap: minimap, action: handle,
                 selectionChanged: updateSelection)
+                #if TASKS && os(macOS)
+                .haruStringDrop { values, point in
+                  guard let key = scene.hit(point), let target = task(key) else { return false }
+                  let rows = w.droppedTasks(from: values)
+                  guard !rows.isEmpty, !rows.contains(where: { $0.id == target.id }) else { return false }
+                  menu = GraphMenu(key: key, point: point, dropped: rows.map(\.id), connecting: true)
+                  return true
+                }
+                #endif
             } else if graph != nil {
               VStack(spacing: 10) {
                 Text("No visible connections").foregroundStyle(.secondary)
@@ -567,7 +577,26 @@ struct HaruGraphView: View {
     }
     #if TASKS
       if let row = task(key) {
-        if !item.connecting {
+        if !item.dropped.isEmpty {
+          func relate(_ tool: TaskTool) {
+            menu = nil
+            let sources = item.dropped.compactMap { w.item($0) }
+            guard sources.count == item.dropped.count, let target = task(key) else {
+              message = "Choose available tasks."
+              return
+            }
+            if !w.connectTasks(sources, to: target, tool: tool) { message = w.error }
+          }
+          if item.dropped.count == 1 { add("Blocks") { relate(.blocks) } }
+          add("Blocked by") { relate(.require) }
+          add("Related to") { relate(.related) }
+          add("Set as parent") { relate(.parent) }
+        } else if !item.connecting {
+          #if os(macOS)
+          if w.canOpenBeside {
+            add("Open beside") { menu = nil; w.openBeside(.task(row.id)) }
+          }
+          #endif
           add("Add connection…") {
             menu = nil
             w.present(layered ? .require : .related, [row])

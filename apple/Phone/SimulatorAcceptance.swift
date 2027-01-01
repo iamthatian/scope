@@ -44,6 +44,16 @@
       if !condition { throw Failure(message: message) }
     }
     #if !TASKS
+      // Rich imports keep destinations in attributed runs. Export those runs
+      // before parsing Markdown links, then verify bytes in the reopened store.
+      static func importedMarkdown(_ row: some Entity) throws -> String {
+        guard let runs = row.richRuns else { return row.body }
+        guard let output = EditorFragmentExport(text: row.body, runs: runs, placements: []).output else {
+          throw Failure(message: "Invalid imported rich text")
+        }
+        return output.markdown
+      }
+
       static func checkMedia(_ w: AppModel) throws -> String {
         let root = URL.documentsDirectory.appending(path: "ImportFixtures")
         let manifest = root.appending(path: "expected.json")
@@ -58,7 +68,7 @@
             let reopened = AppModel()
             var hashes: [String] = []
             for row in reopened.items where !before.contains(row.id) {
-              for key in Writing.spans(row.body).compactMap(\.fileKey) {
+              for key in Writing.spans(try importedMarkdown(row)).compactMap(\.fileKey) {
                 let bytes = try reopened.file(key, for: row.id)
                 hashes.append(SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
               }
@@ -121,13 +131,17 @@
           _ = try w.captureText(TextCapture.migration(folder, kind: .notes))
           let loaded = AppModel()
           guard let linked = loaded.items.first(where: { $0.title == "Linked" }),
-            let source = loaded.items.first(where: { $0.title == "Source" }),
-            let key = Writing.spans(linked.body).compactMap(\.fileKey).first
+            let source = loaded.items.first(where: { $0.title == "Source" })
           else {
             throw Failure(message: "Notes folder or attachment")
           }
+          let spans = Writing.spans(try importedMarkdown(linked))
+          guard let key = spans.compactMap(\.fileKey).first else {
+            throw Failure(message: "Missing imported note attachment")
+          }
+          let target = Kind.notes.entityURL(source.id, canonical: true).absoluteString
           try require(
-            linked.collectionID != nil && linked.body.contains(source.id.uuidString)
+            linked.collectionID != nil && spans.contains(where: { $0.target == target })
               && source.body.contains("Apple 🌱"), "Nested note links")
           try require(try loaded.file(key, for: linked.id) == bytes, "Obsidian image bytes")
           return verified + "PASS local ENEX, Obsidian and Apple Notes fixtures and rich clipboard"
@@ -150,7 +164,7 @@
           try "<p>Apple day</p><img src='Photo.jpg'>".write(
             to: folder.appending(path: "2026-12-25 Friday.html"), atomically: true, encoding: .utf8)
           let imported = try w.captureText(TextCapture.migration(folder, kind: .journal))
-          guard let key = Writing.spans(imported.body).compactMap(\.fileKey).first else {
+          guard let key = Writing.spans(try importedMarkdown(imported)).compactMap(\.fileKey).first else {
             throw Failure(message: "Apple Journal media")
           }
           try require(try AppModel().file(key, for: imported.id) == bytes, "Journal media bytes")

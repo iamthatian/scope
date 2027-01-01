@@ -18,6 +18,8 @@ pub enum Error {
     Missing(String),
     #[error("{0}")]
     Invalid(String),
+    #[error("Tasks can be nested up to six levels deep.")]
+    TaskDepth { limit: usize },
     #[error("{0}")]
     Conflict(&'static str),
     #[error("{0}")]

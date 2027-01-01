@@ -587,6 +587,8 @@ final class HaruBoardPopup: NSView {
         self?.setHighlight(index, scroll: false)
       }
       button.isEnabled = item.enabled
+      button.toolTip = item.disabledReason
+      button.setAccessibilityHelp(item.disabledReason)
       button.frame = CGRect(x: 0, y: CGFloat(index) * pitch, width: document.frame.width, height: rowHeight)
       document.addSubview(button)
       itemButtons.append(button)

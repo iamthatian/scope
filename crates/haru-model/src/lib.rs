@@ -29,6 +29,7 @@ pub mod projects;
 pub mod recurrence;
 pub mod review;
 pub mod tasks;
+pub mod task_hierarchy;
 pub mod task_date;
 pub mod productivity;
 pub mod ticktick;
@@ -36,3 +37,6 @@ pub mod writing;
 mod habits;
 
 pub mod rich;
+
+/// Maximum number of parent-child edges from a task root.
+pub const MAX_TASK_DEPTH: usize = 6;

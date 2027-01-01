@@ -266,6 +266,12 @@ struct DragLayer: View {
   @Published private(set) var source: String?
   @Published private(set) var target: String?
   private var positions = [String: Int]()
+  var widths: [String: CGFloat] = [:]
+
+  func displacement(_ id: String) -> CGFloat {
+    guard let source, let width = widths[source] else { return 0 }
+    return CGFloat(shift(id)) * (width + 4)
+  }
 
   func begin(_ id: String, order: [String]) {
     Regions.shared.savedMove?.end()
@@ -317,9 +323,8 @@ struct SavedRow: ViewModifier {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   func body(content: Content) -> some View {
     content.opacity(move.source == id || landing.ids.contains(id) ? 0 : 1)
-      .visualEffect { [shift = move.shift(id)] effect, geometry in
-        effect.offset(x: CGFloat(shift) * (geometry.size.width + 4))
-      }
+      .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { move.widths[id] = $0 }
+      .offset(x: move.displacement(id))
       .animation(reduceMotion || move.source == nil ? nil : DragDropTuning.displacementSpring, value: move.target)
       .background { if move.target == id { CalendarSlot() } }
   }

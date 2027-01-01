@@ -46,6 +46,16 @@ import AppKit
   func target(_ i: Int, commit: Bool = false) -> Bool {
     regions.track(CGPoint(x: days[i].midX, y: days[i].midY), in: grid, commit: commit)
   }
+  start(.other, "sidebar-tasks")
+  let sidebar = DropPresentationID(paneID: ObjectIdentifier(w), surface: "sidebar-tasks")
+  let schedule = DropPresentationID(paneID: ObjectIdentifier(w), surface: "sidebar-schedule")
+  precondition(drag.suppressedSourceTaskIDs(in: sidebar) == Set(rows.map(\.id)))
+  precondition(drag.suppressedSourceTaskIDs(in: schedule).isEmpty)
+  precondition(target(6, commit: true))
+  try await waitFor { scheduled(dates[6]) }
+  w.reverseChange()
+  try await waitFor { scheduled(nil) }
+  print("PASS sidebar multi-task scheduling, source isolation and undo")
   start(.listRow, "list")
   precondition(target(7))
   try await Task.sleep(for: .milliseconds(300))

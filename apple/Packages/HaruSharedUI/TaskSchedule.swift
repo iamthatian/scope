@@ -122,6 +122,7 @@ struct TaskCompletionButton: View {
   }
 }
 
+#if os(iOS)
 struct ScheduleArrangement: View {
   @ObservedObject var w: TaskList
   @SwiftUI.State private var search = ""
@@ -133,14 +134,8 @@ struct ScheduleArrangement: View {
       HStack {
         Text("Unscheduled").font(.headline)
         Spacer()
-        #if os(macOS)
-        Button("Details") { w.arrangingTasks = false }
-        #endif
         HaruButton("Close", systemImage: "xmark") {
           w.arrangingTasks = false
-          #if os(macOS)
-          w.rightSidebarVisible = false
-          #endif
         }.labelStyle(.iconOnly)
       }.buttonStyle(.plain)
       HaruSearchField(text: $search, placeholder: "Search tasks")
@@ -182,4 +177,5 @@ struct ScheduleArrangement: View {
     }.padding(14).font(.callout)
   }
 }
+#endif
 #endif

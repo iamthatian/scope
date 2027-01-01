@@ -168,7 +168,6 @@ final class TaskWindowContent: NSView {
       w?.selected = row.id
     }
     if next != pane.mode {
-      pane.toolbar?.dismissConfiguration()
       if let old = pane.current {
         (old as? BoardRoot)?.update(open: open, active: false, style: BoardStyle())
         (old as? TaskListTable)?.deactivate()
@@ -182,6 +181,7 @@ final class TaskWindowContent: NSView {
       pane.current?.setAccessibilityChildren(nil)
     }
     guard let next, [.list, .matrix, .board].contains(next) else {
+      pane.toolbar?.dismissConfiguration()
       pane.toolbar?.isHidden = true
       return
     }
@@ -196,13 +196,12 @@ final class TaskWindowContent: NSView {
       toolbar.frame = CGRect(x: pane.rect.minX, y: 0, width: pane.rect.width, height: TaskHeaderMetrics.navigation)
       toolbar.update()
     } else { pane.toolbar?.dismissConfiguration(); pane.toolbar?.isHidden = true }
-    let inset = w.rightSidebarVisible && pane.rect.width >= 570 ? min(300, max(254, pane.rect.width - 365)) + 24 : 0
     let style = BoardStyle(
       displayScale: window?.backingScaleFactor ?? 2,
       dark: effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua,
       rtl: userInterfaceLayoutDirection == .rightToLeft,
       accessibilityReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-      inspectorInset: inset, paper: paper, cardSurface: cardSurface)
+      inspectorInset: 0, paper: paper, cardSurface: cardSurface)
     var area = pane.rect
     if next != .list {
       area = area.insetBy(dx: 20, dy: 0)
@@ -229,26 +228,43 @@ final class TaskWindowContent: NSView {
 
   override func hitTest(_ point: NSPoint) -> NSView? {
     let local = convert(point, from: superview)
-    guard workspace.paletteMode == nil, !workspace.composer.isPresented,
+    guard workspace.activePane.paletteMode == nil, !workspace.activePane.composer.isPresented,
       !Privacy.shared.locked else { return super.hitTest(point) }
     for pane in panes.values {
       guard let w = pane.model, !w.composer.isPresented else { continue }
       if let toolbar = pane.toolbar, !toolbar.isHidden, toolbar.frame.contains(local),
         let hit = toolbar.hitTest(local) { return hit }
       guard let surface = pane.current, surface.frame.contains(local) else { continue }
-      if w.rightSidebarVisible && local.x >= pane.rect.maxX - min(300, max(254, pane.rect.width - 365)) - 16 {
-        return super.hitTest(point)
-      }
       if w.selecting && local.y >= pane.rect.maxY - 68 { return super.hitTest(point) }
       if let hit = surface.hitTest(local) { return hit }
     }
     return super.hitTest(point)
   }
 
+  // SwiftUI-only surfaces (including task documents) have no native table
+  // in the pane dictionary. Track their actual hosting rectangles too.
+  weak var leftHost: NSView?
+  weak var rightHost: NSView?
   func activatePane(at point: CGPoint) {
-    guard let other = workspace.secondPane else { return }
+    guard let other = workspace.secondPane, workspace.activePane.paletteMode == nil,
+      !workspace.activePane.composer.isPresented else { return }
+    for host in [leftHost, rightHost].compactMap({ $0 }) where host.window === window {
+      if host.bounds.contains(host.convert(point, from: nil)) {
+        let secondary = host === rightHost
+        if workspace.secondaryActive != secondary { workspace.secondaryActive = secondary }
+        return
+      }
+    }
     let local = convert(point, from: nil)
-    for pane in panes.values where pane.current?.frame.contains(local) == true || pane.toolbar?.frame.contains(local) == true {
+    for pane in panes.values {
+      guard let toolbar = pane.toolbar, !toolbar.isHidden else { continue }
+      var header = toolbar.frame
+      if pane.model?.canUseViews == true { header.size.height += TaskHeaderMetrics.strip }
+      guard header.contains(local) else { continue }
+      workspace.secondaryActive = pane.model === other
+      return
+    }
+    for pane in panes.values where pane.current?.frame.contains(local) == true {
       let secondary = pane.model === other
       if workspace.secondaryActive != secondary { workspace.secondaryActive = secondary }
       return
@@ -268,6 +284,18 @@ final class TaskWindowContent: NSView {
   }
 
 
+}
+
+struct TaskPaneBounds: NSViewRepresentable {
+  let model: TaskList
+  final class Marker: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+  func makeNSView(context: Context) -> Marker { Marker() }
+  func updateNSView(_ view: Marker, context: Context) {
+    if model.sourceLibrary == nil { model.taskWindow?.leftHost = view }
+    else { model.taskWindow?.rightHost = view }
+  }
 }
 
 private final class TaskWindow: HaruPointerWindow {

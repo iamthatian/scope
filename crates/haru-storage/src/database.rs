@@ -196,6 +196,9 @@ impl Store {
             crate::replication::migrate(&tx, domain, table, peer as u64)?;
         }
         if domain == Domain::Tasks {
+            tx.execute_batch("CREATE INDEX IF NOT EXISTS task_parents
+                ON tasks(json_extract(data,'$.parentID'), id)
+                WHERE json_type(data,'$.kind') IS NULL")?;
             tx.execute_batch("CREATE INDEX IF NOT EXISTS task_reference_numbers
                 ON tasks(json_extract(data,'$.taskReference.namespace'), json_extract(data,'$.taskReference.number'))
                 WHERE json_extract(data,'$.taskReference.namespace') IS NOT NULL")?;

@@ -171,6 +171,70 @@ import AppKit
       precondition(local.layout == .board)
       local.discardTemporaryView()
       precondition(local.layout == .list && !local.hasActiveFilter)
+
+      let tabs = TaskList()
+      let ordinary = CollectionRecord(kind: .project, name: "List")
+      var project = CollectionRecord(kind: .project, name: "Project")
+      project.planning = ProjectPlan(status: "Active")
+      precondition(tabs.saveGroup(ordinary) && tabs.saveGroup(project))
+      for scope in [Scope.inbox, .today, .upcoming, .all] {
+        tabs.browse(scope)
+        precondition(tabs.canUseViews && !tabs.hasProjectOverview)
+      }
+      tabs.browse(group: ordinary.id)
+      tabs.openProjectOverview()
+      precondition(tabs.canUseViews && !tabs.showingOverview)
+      tabs.browse(group: project.id)
+      precondition(tabs.hasProjectOverview && !tabs.showingOverview)
+      tabs.layout = .board
+      tabs.openProjectOverview()
+      precondition(tabs.layout == .overview && tabs.paneLayout == .overview)
+      tabs.layout = .matrix
+      tabs.applySavedFilter(SearchFilter(text: "ignored"))
+      precondition(tabs.showingOverview && !tabs.canSaveView && !tabs.saveView(named: "Ignored"))
+      tabs.activateView(.defaultView)
+      precondition(tabs.layout == .board && !tabs.hasActiveFilter && tabs.viewModified)
+      precondition(tabs.saveView(named: "High priority"))
+      let savedTab = tabs.activeView
+      tabs.filter.starred = true
+      tabs.layout = .matrix
+      await withCheckedContinuation { continuation in
+        DispatchQueue.main.async { continuation.resume() }
+      }
+      tabs.layout = .overview
+      tabs.travel(back: true, in: tabs.visible)
+      precondition(tabs.activeView == savedTab && tabs.filter.starred && tabs.layout == .matrix)
+      tabs.travel(back: false, in: tabs.visible)
+      precondition(tabs.showingOverview)
+      let restoredPane = TaskList()
+      restoredPane.restorePane(tabs.paneRestoration)
+      precondition(restoredPane.showingOverview)
+      tabs.createTemporaryView()
+      let draft = tabs.activeView
+      tabs.filter.text = "draft"
+      tabs.openProjectOverview()
+      tabs.activateView(savedTab)
+      precondition(tabs.filter.starred && tabs.layout == .matrix && tabs.viewModified)
+      tabs.openProjectOverview()
+      tabs.activateView(draft)
+      precondition(tabs.filter.text == "draft" && !tabs.showingOverview)
+
+      var old = CollectionRecord(kind: .search, filter: SearchFilter(), name: "Legacy overview")
+      old.viewScope = tabs.viewKey
+      old.viewPresentation = TaskViewPresentation(layout: TaskLayout.overview.rawValue)
+      precondition(tabs.saveGroup(old))
+      tabs.openSavedView(old)
+      precondition(tabs.layout == .list && tabs.selectedViewID == old.id)
+      restoredPane.reload()
+      var oldPane = tabs.paneRestoration
+      restoredPane.restorePane(oldPane)
+      precondition(!restoredPane.showingOverview && restoredPane.selectedViewID == old.id)
+      oldPane.projectOverview = nil
+      restoredPane.restorePane(oldPane)
+      precondition(restoredPane.showingOverview)
+      tabs.openProjectOverview()
+      tabs.activateView(.saved(old.id))
+      precondition(tabs.selectedView?.viewPresentation?.layout == TaskLayout.overview.rawValue)
     #elseif NOTES
       w.browse(group: "research")
       w.sort = "title"

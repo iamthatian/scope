@@ -7,6 +7,7 @@ import AppKit
   let symbolTint: NSColor?
   let selected: Bool
   var enabled: Bool
+  var disabledReason: String?
   let children: [BoardAction]
   let glyph: TaskPriorityGlyph?
   let run: () -> Void
@@ -141,7 +142,12 @@ import AppKit
     let calendar = Calendar.current
     let tomorrow = calendar.date(byAdding: .day, value: 1, to: .now)
     func tool(_ label: String, _ key: TaskTool, _ symbol: String? = nil) -> BoardAction {
-      Action(label, symbol) { w.present(key, rows) }
+      var action = Action(label, symbol) { w.present(key, rows) }
+      if key == .child && !w.canAddSubtask(to: row.id) {
+        action.enabled = false
+        action.disabledReason = TaskList.taskDepthHint
+      }
+      return action
     }
     func dates(_ command: String) -> [BoardAction] {
       var choices = [Action("Today", "sun.max") { w.change(rows, command, .date(.now)) }]
@@ -213,6 +219,9 @@ import AppKit
       if single { w.duplicate(row) } else { w.duplicateSelected(rows) }
     })
     if single {
+      if w.canOpenBeside {
+        commands.append(Action("Open beside", "rectangle.split.2x1") { w.openBeside(.task(row.id)) })
+      }
       var open = [Action("Open") { w.selected = row.id }, tool("Quick preview", .preview),
         tool("Connections", .graph), tool("Activity", .history)] + links
       if let ref = GitHubReference(row.githubURL ?? "") {

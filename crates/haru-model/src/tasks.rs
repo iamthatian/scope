@@ -63,6 +63,15 @@ pub fn plan_rows(request: &Value, rows: &[Value], compact: bool) -> Result<Value
         let active: Vec<_> = rows.iter().filter(|r| !r["habitOwner"].is_string()).cloned().collect();
         return plan_rows(request, &active, compact);
     }
+    let (projected, roots) = crate::hierarchy::project_tasks(std::borrow::Cow::Borrowed(rows));
+    let mut plan = plan_projected(request, &projected, compact)?;
+    if !roots.is_empty() {
+        plan["projectionRoots"] = json!(roots);
+    }
+    Ok(plan)
+}
+
+fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Value> {
     let end = request["dayEnd"]
         .as_f64()
         .ok_or("Missing calendar boundary")?;
@@ -260,34 +269,8 @@ pub fn plan_rows(request: &Value, rows: &[Value], compact: bool) -> Result<Value
     }
     let mut by_parent = BTreeMap::<Option<&str>, Vec<&str>>::new();
     if visible.values().any(|(row, _)| row["parentID"].is_string()) {
-        let mut parents = BTreeMap::new();
         for (&id, (row, _)) in &visible {
             let parent = row["parentID"].as_str().filter(|p| visible.contains_key(p));
-            parents.insert(id, parent);
-        }
-        // Concurrent, individually legal moves may form a cycle. Resolve only in
-        // the view, retaining the original operations for subsequent edits.
-        let mut visited = HashSet::new();
-        for &id in visible.keys() {
-            let mut path = Vec::new();
-            let mut offsets = BTreeMap::new();
-            let mut cur = Some(id);
-            while let Some(at) = cur {
-                if let Some(&offset) = offsets.get(at) {
-                    if let Some(&root) = path[offset..].iter().min() {
-                        parents.insert(root, None);
-                    }
-                    break;
-                }
-                if !visited.insert(at) {
-                    break;
-                }
-                offsets.insert(at, path.len());
-                path.push(at);
-                cur = parents[at];
-            }
-        }
-        for (id, parent) in parents {
             by_parent.entry(parent).or_default().push(id)
         }
     } else {
@@ -455,6 +438,52 @@ fn upcoming_uses_the_same_day_for_filtering_and_grouping() {
     ]}))
     .unwrap();
     assert_eq!(list["upcoming"], json!({"a":18.0,"b":16.0}));
+}
+
+#[test]
+fn projection_resolves_the_complete_forest_before_filtering() {
+    let mut rows: Vec<_> = (0..16)
+        .map(|i| json!({"id":format!("n{i}"), "parentID":format!("n{}", i - 1)}))
+        .collect();
+    rows[0]["parentID"] = Value::Null;
+    rows[2]["completed"] = json!(5);
+    rows[10]["trashed"] = json!(true);
+    let mut request = json!({"scope":"All","dayEnd":10});
+    let plan = plan_rows(&request, &rows, false).unwrap();
+    assert_eq!(plan["projectionRoots"], json!(["n14", "n7"]));
+    assert_eq!(plan["depth"]["n7"], 0);
+    assert_eq!(plan["depth"]["n8"], 1);
+    assert_eq!(plan["depth"]["n14"], 0);
+    assert!(plan["children"]["n6"].is_null());
+    assert_eq!(plan["children"]["n7"], json!([0, 1]));
+    assert_eq!(rows[7]["parentID"], "n6");
+    rows.reverse();
+    request["boardOnly"] = json!(true);
+    let board = plan_rows(&request, &rows, true).unwrap();
+    assert_eq!(board["projectionRoots"], plan["projectionRoots"]);
+    assert_eq!(board["order"], plan["order"]);
+    request["includeClosed"] = json!(true);
+    let full = plan_rows(&request, &rows, false).unwrap();
+    assert_eq!(full["depth"]["n6"], 6);
+    assert_eq!(full["projectionRoots"], plan["projectionRoots"]);
+}
+
+#[test]
+fn projection_resolves_cycles_before_depth_independent_of_arrival_order() {
+    let mut rows: Vec<_> = (0..9)
+        .map(|i| json!({"id":format!("n{i}"), "parentID":format!("n{}", (i + 8) % 9)}))
+        .collect();
+    rows.push(json!({"id":"branch","parentID":"n6"}));
+    rows.push(json!({"id":"leaf","parentID":"branch"}));
+    let request = json!({"scope":"All","dayEnd":10});
+    for _ in 0..rows.len() {
+        let plan = plan_rows(&request, &rows, false).unwrap();
+        assert_eq!(plan["projectionRoots"], json!(["branch", "n0", "n7"]));
+        assert_eq!(plan["order"].as_array().unwrap().len(), rows.len());
+        assert_eq!(plan["depth"]["n8"], 1);
+        assert_eq!(plan["depth"]["leaf"], 1);
+        rows.rotate_left(1);
+    }
 }
 
 #[test]

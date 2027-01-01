@@ -119,6 +119,13 @@ final class PaletteResultCell: NSView {
     var start: CGFloat = compact ? HaruMetrics.Menu.rowInset : 18
     var end = bounds.width - start
     let danger = NSColor(HaruColors.destructive)
+    if let glyph = item.taskPriorityGlyph {
+      let side: CGFloat = compact ? HaruMetrics.Menu.iconSize : 18
+      TaskGlyphImages.priority(glyph, size: side).draw(
+        in: rect(start, (sub ? 17 : area.midY) - side / 2, side, side),
+        from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+      start += compact ? HaruMetrics.Menu.iconColumn : 28
+    }
     if let symbol = item.icon {
       let trailing = compact && (symbol == "checkmark" || symbol == "chevron.right")
       let tint: NSColor = trailing && symbol == "checkmark" ? NSColor(HaruColors.accent) : item.isDestructive ? danger : (highlighted ? .labelColor : .secondaryLabelColor)
@@ -227,9 +234,15 @@ final class PaletteResultCell: UITableViewCell {
     row.alignment = subtitle.isHidden ? .center : .top
     detail.text = item.detail
     detail.isHidden = item.detail?.isEmpty != false
-    symbol.image = item.icon.flatMap { UIImage(systemName: $0, withConfiguration: UIImage.SymbolConfiguration(pointSize: 16)) }
-    symbol.tintColor = item.isDestructive ? UIColor(HaruColors.destructive) : .secondaryLabel
-    symbol.isHidden = item.icon == nil
+    if let glyph = item.taskPriorityGlyph {
+      symbol.image = glyph.image()
+      symbol.tintColor = UIColor(glyph.color)
+    } else {
+      symbol.image = item.icon.flatMap { UIImage(systemName: $0, withConfiguration: UIImage.SymbolConfiguration(pointSize: 16)) }
+      symbol.tintColor = item.isDestructive ? UIColor(HaruColors.destructive) : .secondaryLabel
+    }
+    accessoryType = item.taskPriorityGlyph != nil && item.icon == "checkmark" ? .checkmark : .none
+    symbol.isHidden = symbol.image == nil
     accessibilityLabel = [item.title, item.subtitle, item.detail].compactMap { $0 }.joined(separator: ", ")
   }
   override func prepareForReuse() {

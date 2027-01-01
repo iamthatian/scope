@@ -481,9 +481,11 @@ struct WritingView: NSViewRepresentable {
       commands.extraCommands = []
       if let onDraw { commands.extraCommands.append(("draw", "Draw", onDraw)) }
       if let record {
-        commands.extraCommands.append(("subtask", "Add subtask", { [weak library] in
-          if let row = library?.item(record) { library?.openInlineSubtaskComposer(for: row) }
-        }))
+        if library.canAddSubtask(to: record) {
+          commands.extraCommands.append(("subtask", "Add subtask", { [weak library] in
+            if let row = library?.item(record) { library?.openInlineSubtaskComposer(for: row) }
+          }))
+        }
         commands.extraCommands.append(("labels", "Choose labels…", { [weak library] in
           if let row = library?.item(record) { library?.present(.tag, [row]) }
         }))

@@ -16,7 +16,7 @@ extension TaskList {
       facts.append(.init(label: String(localized: "Target"), value: target.formatted(date: .long, time: .omitted),
         systemImage: "calendar"))
     }
-    return .init(title: list.name, description: plan?.summary, details: facts)
+    return .init(title: list.name, details: facts)
   }
 }
 
@@ -128,6 +128,14 @@ struct ProjectPortfolio: View {
         Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
       }.contentShape(Rectangle())
     }.buttonStyle(.plain).haruTooltip(w.listPreview(project))
+    #if os(macOS)
+    .haruContextMenu(enabled: w.canOpenBeside) {
+      if w.canOpenBeside {
+        Button("Project properties") { w.inspectProject(project.id) }
+        Button("Open beside") { w.openBeside(.collection(.all, group: project.id)) }
+      }
+    }
+    #endif
   }
 
   private func controls(_ project: CollectionRecord) -> some View {
