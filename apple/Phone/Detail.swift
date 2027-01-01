@@ -169,6 +169,12 @@ struct PhoneDetail: View {
           }
         }
         #if TASKS
+          if w.hasActiveFocus {
+            ToolbarItem(placement: .topBarTrailing) {
+              Button { w.requestFocus() } label: { FocusLabel(w: w) }
+                .accessibilityLabel("Manage focus session")
+            }
+          }
           if row.trashed {
             ToolbarItem(placement: .topBarTrailing) {
               TaskMetadataFooter(w: w, row: row)

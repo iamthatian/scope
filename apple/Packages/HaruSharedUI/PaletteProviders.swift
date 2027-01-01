@@ -627,17 +627,18 @@ private func openAppSettings(_ library: AppModel) {
         )
       }
 
-      let hasActiveFocus = w.activeFocusTask != nil
+      let hasActiveFocus = w.focusOwner.hasActiveFocus
       let focusTitle = hasActiveFocus ? "Open focus session" : "Start focus"
-      if paletteMatches(query, focusTitle, "Start focus", "Focus", "Stop focus", "Timer") {
+      if w.canOpenFocus && paletteMatches(query, focusTitle, "Focus", "Timer", "Pomodoro", "Countdown", "Stopwatch") {
         actions.append(
           PaletteItem(
             id: "tasks.focus",
             title: focusTitle,
             icon: "timer",
             kind: .action,
-            keywords: ["Focus", "Timer"],
-            action: .execute { [w] in w.show(.focus) }
+            keywords: ["Focus", "Timer", "Pomodoro", "Countdown", "Stopwatch"],
+            isContextual: true,
+            action: .execute { [w] in w.requestFocus() }
           )
         )
       }

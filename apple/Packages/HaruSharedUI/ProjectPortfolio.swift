@@ -61,7 +61,6 @@ struct ProjectPortfolio: View {
         }
       }
       .padding(.trailing, inspectorInset > 0 ? 20 : 0)
-      .anchorPreference(key: TaskControlsBottom.self, value: .bottom) { $0 }
       if filtered.isEmpty {
         ContentUnavailableView(activeOnly ? "No active projects" : "No projects yet",
           systemImage: "square.stack.3d.up",

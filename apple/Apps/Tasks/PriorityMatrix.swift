@@ -456,6 +456,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
 
   private func makeRow(_ task: Todo, _ index: Int, width: CGFloat, inset: CGFloat) -> NSView {
     let row = MatrixRow()
+    row.focusTaskID = task.id
     let x: CGFloat = inset + (compact ? 23 : 26)
     let label = MatrixLabel()
     label.action = { [weak self] in self?.open(task) }
@@ -570,12 +571,16 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     let moves = headings.indices.filter { $0 != index }.map { i in
       BoardAction(headings[i], "arrow.right") { [weak self] in self?.move([task], to: i) }
     }
-    panel = BoardPanel(actions: [
+    var actions = [
       BoardAction(task.pinned ? "Unpin" : "Pin", task.pinned ? "pin.slash" : "pin") { [weak w] in w?.togglePinned([task]) },
       BoardAction("Due today", "calendar") { [weak w] in w?.change([task], "deadline", .date(.now)) },
       BoardAction("Clear deadline", "calendar.badge.minus") { [weak w] in w?.change([task], "deadline") },
       BoardAction("Move to", "arrow.right.circle", children: moves)
-    ], width: 230)
+    ]
+    if w.canRequestFocus(for: task.id) {
+      actions.insert(BoardAction("Start focus", "play.fill") { [weak w] in w?.requestFocus(for: task.id) }, at: 0)
+    }
+    panel = BoardPanel(actions: actions, width: 230)
     panel?.show(from: anchor, rect: anchor.bounds)
   }
   private func dragRows(_ task: Todo) -> [Todo] {
@@ -601,7 +606,8 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     return true
   }
 
-  private final class MatrixRow: NSView, HoverTarget {
+  private final class MatrixRow: NSView, HoverTarget, TaskFocusAnchor {
+    var focusTaskID: UUID?
     override var isFlipped: Bool { true }
     private var hovered = false
     private let tipID = UUID()

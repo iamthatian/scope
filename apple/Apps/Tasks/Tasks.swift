@@ -41,7 +41,7 @@ struct Product: View {
   private var isSecondary: Bool { w.sourceLibrary != nil }
   @Environment(\.layoutDirection) private var layoutDirection
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @AppStorage("TaskAccessoryWidth") private var accessoryWidth = 288.0
+  @AppStorage("TaskAccessoryWidth") private var accessoryWidth = HaruMetrics.inspectorWidth
   @AppStorage("TaskSplit.v3") private var savedWorkspace: Data?
   @SwiftUI.State private var resizeOrigin: CGFloat?
   // Consume the previously active destination once, then discard the legacy layout.
@@ -138,9 +138,10 @@ struct Product: View {
     var body: some View {
       GeometryReader { area in
         pane(showNavigation: showNavigation, headerPadding: headerPadding,
-          availableMainAndRight: area.size.width, contentInset: 0)
+          paneWidth: area.size.width)
       }
       .background(TaskPaneBounds(model: w))
+      .overlay(alignment: .bottom) { CollectionFocusAction(w: w) }
       .overlayPreferenceValue(TrashSelectionBarKey.self) { trashBar in
         SelectionDock(w: w, trashBar: trashBar)
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
@@ -163,8 +164,8 @@ struct Product: View {
       TaskUtilities(w: w, owner: owner)
     }
 
-    @ViewBuilder private func pane(showNavigation: Bool, headerPadding: CGFloat, availableMainAndRight: CGFloat, contentInset: CGFloat) -> some View {
-      let habitDays = availableMainAndRight - contentInset < 440 ? 1 : availableMainAndRight - contentInset < 680 ? 3 : 7
+    @ViewBuilder private func pane(showNavigation: Bool, headerPadding: CGFloat, paneWidth: CGFloat) -> some View {
+      let habitDays = paneWidth < 440 ? 1 : paneWidth < 680 ? 3 : 7
       if let habit = w.selectedHabit {
         VStack(spacing: 0) {
           WindowChrome.EdgeRow(
@@ -185,13 +186,13 @@ struct Product: View {
               }
             })
             .padding(.leading, headerPadding)
-          HabitDetail(w: w, record: habit).id(habit.id).contentMargins(.trailing, contentInset, for: .scrollContent)
+          HabitDetail(w: w, record: habit).id(habit.id)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Paper())
         .taskWorkingSurface(inset: showNavigation || w.accessoryVisible)
       } else if w.showsTaskDetail, let activeTask = w.item(w.selected) {
-        TaskDetailView(w: w, row: activeTask, headerPadding: headerPadding, paneWidth: availableMainAndRight)
+        TaskDetailView(w: w, row: activeTask, headerPadding: headerPadding, paneWidth: paneWidth)
         .id(activeTask.id)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Paper())
@@ -315,7 +316,7 @@ struct Product: View {
                   focusNonce: w.viewSearchFocusNonce,
                   placeholder: "Find in view…",
                   tint: Kind.tasks.tint,
-                  width: min(204, max(140, availableMainAndRight * 0.34)),
+                  width: min(204, max(140, paneWidth * 0.34)),
                   onCommand: { action in w.handleViewSearchCommand(action) },
                   onClose: { w.closeViewSearch() }
                 )
@@ -328,11 +329,10 @@ struct Product: View {
 
           if w.canUseViews && w.graphFocus == nil {
             TaskViewStrip(w: w).padding(.horizontal, 16)
-              .anchorPreference(key: TaskControlsBottom.self, value: .bottom) { $0 }
           }
           Group {
           if w.scope == .trash && w.group.isEmpty && w.graphFocus == nil {
-            HaruTrashView(library: w, usesWindowDock: true, contentInset: contentInset)
+            HaruTrashView(library: w, usesWindowDock: true, contentInset: 0)
           } else {
           // Content Area — layout adapts per view without moving the chrome above.
           Group {
@@ -341,25 +341,22 @@ struct Product: View {
                 .id(root.id)
             } else if w.scope == .habits {
               HabitTracker(w: w, anchor: $habitAnchor, count: habitDays)
-                .contentMargins(.trailing, contentInset, for: .scrollContent)
             } else if w.scope == .habitHistory {
               HabitHistory(w: w)
-                .contentMargins(.trailing, contentInset, for: .scrollContent)
             } else if w.scope == .sessionHistory {
               SessionHistory(w: w)
-                .contentMargins(.trailing, contentInset, for: .scrollContent)
             } else if w.paneLayout == .calendar {
               CalendarPanel(w: w, calendar: w.workspaceCalendar, embedded: true)
             } else if w.paneLayout == .projects {
               ProjectPortfolio(w: w)
                 .padding(.leading, 20)
-                .padding(.trailing, contentInset > 0 ? 0 : 20)
+                .padding(.trailing, 20)
                 .padding(.bottom, 16)
             } else if w.paneLayout == .overview, let project = w.currentProject, w.scope != .trash {
               ProjectOverviewCanvas(w: w, project: project)
                 .id(project.id)
                 .contentMargins(.leading, 20, for: .scrollContent)
-                .contentMargins(.trailing, contentInset + 20, for: .scrollContent)
+                .contentMargins(.trailing, 20, for: .scrollContent)
                 .padding(.bottom, 16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else if let mode = w.paneLayout.reviewMode, w.scope != .trash && !w.isHistory {
@@ -386,7 +383,6 @@ struct Product: View {
           }
           }
           }
-          .environment(\.taskInspectorInset, contentInset)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(
@@ -437,7 +433,8 @@ struct Product: View {
         }
     } else {
       let visible = w.accessoryVisible
-      let extent = min(max(256, accessoryWidth), max(256, min(380, width - 365)))
+      let limits = HaruMetrics.inspectorLimits
+      let extent = max(limits.lowerBound, min(limits.upperBound, accessoryWidth, width - 365))
       let sign: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
       HStack(spacing: 0) {
         surface(w, navigation: showNavigation, padding: headerPadding)
@@ -447,7 +444,7 @@ struct Product: View {
             TaskAccessorySidebar(w: w, state: w.accessory)
               .id(w.sidebarContext)
               .overlay(alignment: .leading) {
-                HaruColors.divider.frame(width: 1)
+                HaruColors.divider.opacity(0.55).frame(width: 1)
                   .frame(width: 7, alignment: .leading).contentShape(Rectangle())
                   .onHover { over in if over { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
                   .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
@@ -455,7 +452,7 @@ struct Product: View {
                       guard !DragSessionCoordinator.shared.isDragging else { return }
                       let start = resizeOrigin ?? extent
                       resizeOrigin = start
-                      accessoryWidth = min(380, max(256, start - sign * value.translation.width))
+                      accessoryWidth = min(limits.upperBound, max(limits.lowerBound, start - sign * value.translation.width))
                     }
                     .onEnded { _ in resizeOrigin = nil })
               }
@@ -506,12 +503,12 @@ struct Product: View {
       .background {
         Group {
           if !isSecondary {
-          HaruButton("Open Calendar") {
-            owner.activePane.openCalendar()
-          }
-          .keyboardShortcut("c", modifiers: [.command, .control])
-          HaruButton("Open Focus") { w.focusPresented.toggle() }
-          .keyboardShortcut("f", modifiers: [.command, .control])
+            HaruButton("Open Calendar") {
+              owner.activePane.openCalendar()
+            }
+            .keyboardShortcut("c", modifiers: [.command, .control])
+            TaskFocusCommand(w: owner)
+              .keyboardShortcut("f", modifiers: [.command, .control])
           }
         }
         .opacity(0)
@@ -1176,7 +1173,6 @@ private struct TaskPropertyColumn: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       TaskPropertiesContent(w: w, row: row)
-      FocusControl(w: w, target: row.id)
       TaskMetadataFooter(w: w, row: row)
         .padding(.top, HaruMetrics.TaskDetail.metadataSpacing - 8)
     }
@@ -1220,6 +1216,9 @@ struct TaskDetailView: View {
   private var taskActions: some View {
     HaruActionList(close: { showingActions = false }) {
       if !readOnly {
+        if w.canRequestFocus(for: row.id) {
+          HaruButton("Start focus", systemImage: "play.fill") { w.requestFocus(for: row.id) }
+        }
         HaruButton("Edit task title", systemImage: "pencil") {
           titleEditing.isEditing = true
           titleFocusRequest += 1
@@ -1404,6 +1403,7 @@ struct TaskDetailView: View {
         },
         trailing: {
           HStack(spacing: 2) {
+            if w.sourceLibrary == nil && w.hasActiveFocus { FocusControl(w: w) }
             if !w.canOpenBeside {
               Button { (w.sourceLibrary as? TaskList ?? w).closePane(w) } label: {
                 Label("Close pane", systemImage: "xmark").labelStyle(.iconOnly)
@@ -1416,11 +1416,8 @@ struct TaskDetailView: View {
                   ScrollView { TaskPropertyColumn(w: w, row: row).padding(14) }
                     .frame(width: HaruMetrics.TaskDetail.columnWidth + 28, height: 410)
                 }
-                .haruAnchoredPopover(id: "compact-focus-\(row.id)", isPresented: Binding(
-                  get: { !showingDetails && w.focusPresented },
-                  set: { w.focusPresented = $0 }
-                )) {
-                  TaskFocusView(w: w, target: row.id).frame(width: 320, height: 410)
+                .onChange(of: w.requestedFocusTask, initial: true) {
+                  if w.requestedFocusTask == row.id { showingDetails = true }
                 }
             }
             let navigation = w.taskNavigation
@@ -1509,7 +1506,7 @@ struct TaskDetailView: View {
     .background(
       TaskWindowKeyMonitor(
         canClose: {
-          w.ownsKeyboard && !titleEditing.isEditing && !showingActions && !showingDetails && !w.focusPresented
+          w.ownsKeyboard && !titleEditing.isEditing && !showingActions && !showingDetails && w.focusRequest == nil
             && !exportingMarkdown
             && !exportingPDF
             && w.scheduleID == nil

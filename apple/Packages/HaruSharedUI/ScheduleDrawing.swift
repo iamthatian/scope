@@ -46,7 +46,7 @@ extension ScheduleDrawing {
     }
   }
 
-  static func event(_ title: String, detail: String, tint: Color, preview: Bool = false) -> Self {
+  static func event(_ title: String, detail: String, tint: Color, preview: Bool = false, outlined: Bool = true) -> Self {
     Self { context, size, rtl in
       let color = ChartColor(tint)
       let box = CGRect(origin: .zero, size: size).insetBy(dx: 0.6, dy: 0.6)
@@ -56,7 +56,7 @@ extension ScheduleDrawing {
       context.setLineWidth(preview ? 1.2 : 0.8)
       if preview { context.setLineDash(phase: 0, lengths: [4, 2]) }
       context.addPath(CGPath(roundedRect: box, cornerWidth: 6, cornerHeight: 6, transform: nil))
-      context.drawPath(using: .fillStroke)
+      context.drawPath(using: outlined ? .fillStroke : .fill)
       context.setFillColor(color.cgColor)
       context.fill(CGRect(x: rtl ? size.width - 9 : 6, y: 4, width: 3, height: size.height - 8))
       let style = NSMutableParagraphStyle()

@@ -70,12 +70,10 @@ struct ScheduleGrid: View {
             #if os(macOS)
             .padding(.trailing, openProject == nil || paneInset > 0 ? 20 : 0)
             #endif
-            .anchorPreference(key: TaskControlsBottom.self, value: .bottom) { openProject == nil ? nil : $0 }
           Divider().padding(.trailing, inspectorInset)
           ScheduleAxisView(axis: axis, left: left, zoom: level, weekends: false, header: true)
             .frame(height: 42).padding(.trailing, inspectorInset)
           Divider().padding(.trailing, inspectorInset)
-            .anchorPreference(key: TaskControlsBottom.self, value: .bottom) { openProject == nil ? $0 : nil }
           ZStack(alignment: .topLeading) {
             ScheduleAxisView(axis: axis, left: left, zoom: level, weekends: w.timelineWeekends)
               .frame(width: size.width)

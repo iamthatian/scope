@@ -408,6 +408,7 @@ import SwiftUI
       check(model.accessory.page(in: model) == .tasks, "Calendar defaults to Tasks")
       let session = model.accessory.session(in: model)
       session.anchor(model)
+      check(session.unscheduled && session.source == "list." + p.id, "Calendar starts with unscheduled project work")
       let mainDate = model.workspaceCalendar.date
       session.calendar.date = mainDate.addingTimeInterval(86400)
       check(model.workspaceCalendar.date == mainDate, "Schedule date is independent")
@@ -421,6 +422,27 @@ import SwiftUI
       model.inspectProject(p.id)
       check(model.accessory.project == p.id && model.highlighted == root.id, "Explicit project preserves task highlight")
       model.rightSidebarVisible = preference
+      model.layout = .matrix
+      let matrix = model.accessory.session(in: model)
+      check(matrix.criteria.rule?.children?.first?.field == "priority", "Matrix starts with unprioritized work")
+      model.layout = .calendar
+      check(model.accessory.session(in: model) === session, "Reentering Calendar restores its sidebar session")
+      model.createTemporaryView()
+      model.filter.starred = true
+      let draft = model.activeView
+      check(model.openBeside(.view(draft)), "Open temporary tab beside itself")
+      model.secondPane?.filter.starred = false
+      check(model.filter.starred && model.secondPane?.filter.starred == false, "Split draft filters are independent")
+      let restored = TaskList()
+      restored.restoreSplit(model.splitState!)
+      check(restored.activeView == draft && restored.filter.starred && restored.secondPane?.filter.starred == false,
+        "Restored temporary tabs retain independent filters")
+      model.closePane(model.secondPane!)
+      let invalid = TaskList.PaneRestoration(scope: Scope.all.rawValue, group: "", selected: UUID(),
+        root: nil, view: nil, display: TaskViewPresentation(), filter: SearchFilter(), named: nil, portfolio: false)
+      let fallback = TaskList()
+      fallback.restoreSplit(.init(left: invalid, right: baseline, rightActive: false, ratio: 0.5))
+      check(fallback.secondPane == nil && fallback.group == p.id, "A missing detail restores the surviving pane")
       model.browse(.trash)
       check(!model.accessoryVisible, "Trash starts with inspector closed")
       model.openCalendar()
@@ -1877,9 +1899,24 @@ import SwiftUI
     w.selected = nil
     w.highlighted = nil
 
+    let toolbar = TaskToolbar(w: w, owner: w)
+    toolbar.frame = CGRect(x: 0, y: 0, width: 1024, height: 44)
+    func hasSessionControl() -> Bool {
+      toolbar.update()
+      return toolbar.subviews.contains { !$0.isHidden && $0.accessibilityLabel() == "Manage focus session" }
+    }
+    precondition(!hasSessionControl(), "Idle toolbar has no timer")
+
+    func focusCommand() -> PaletteItem? {
+      TasksCommandProvider(w: w).sections(for: "focus").flatMap(\.items).first { $0.id == "tasks.focus" }
+    }
+
     // 1. No selection -> .none, no prospective focus target
     precondition(w.contextualSelection == .none, "No selection yields .none")
     precondition(w.prospectiveFocusTarget == nil, "No selection yields nil focus target")
+
+    w.requestFocus()
+    precondition(!w.canOpenFocus && w.focusRequest == nil && focusCommand() == nil)
 
     // 2. Project context without task selection -> .project, no implicit focus target
     let project = w.catalog.groups(.project).first!
@@ -1899,10 +1936,12 @@ import SwiftUI
     precondition(w.contextualSelection == .task(taskA.id), "Highlighted task yields .task(A)")
     precondition(w.prospectiveFocusTarget == taskA.id, "Idle focus target becomes A")
 
+    precondition(focusCommand()?.title == "Start focus")
+
     // Switching selection does not switch Focus popover
-    w.focusPresented = true
+    w.requestFocus()
     w.highlighted = taskB.id
-    precondition(w.focusPresented, "Selection change preserves Focus popover")
+    precondition(w.focusRequest == .startFromCollection(taskID: taskA.id), "Selection change preserves requested target")
     precondition(w.prospectiveFocusTarget == taskB.id, "Idle focus target becomes B")
 
     // Opened task takes precedence over stale list highlight
@@ -1911,10 +1950,16 @@ import SwiftUI
     precondition(w.contextualSelection == .task(taskB.id), "Opened task overrides stale highlight")
     precondition(w.prospectiveFocusTarget == taskB.id, "Opened task is prospective focus target")
 
+    w.requestFocus()
+    precondition(w.focusRequest == .start(taskID: taskB.id))
+    w.focusBinding(.startFromCollection(taskID: taskA.id)).wrappedValue = false
+    precondition(w.focusRequest == .start(taskID: taskB.id), "Old anchor cannot dismiss a newer request")
     w.selected = taskA.id
     precondition(!w.startFocus(mode: .pomodoro, minutes: 25, target: UUID()), "Reject missing target")
     precondition(w.startFocus(mode: .pomodoro, minutes: 25, target: taskB.id), "Explicit target overrides selection")
     precondition(w.activeFocusTask?.id == taskB.id, "Active focus associated with B")
+
+    precondition(hasSessionControl(), "Started task exposes the session controller")
 
     // Open task C -> session remains associated with B
     w.selected = taskC.id
@@ -1923,18 +1968,20 @@ import SwiftUI
 
     // Switch to Calendar and close sidebar -> session continues
     w.layout = .calendar
-    w.focusPresented = false
+    w.focusRequest = nil
     w.rightSidebarVisible = false
     precondition(w.activeFocusTask?.id == taskB.id, "Closing sidebar does not interrupt focus")
 
     // Reopen Focus -> existing session restored
-    w.focusPresented = true
+    w.requestFocus()
+    precondition(w.focusRequest == .manageActiveSession)
     w.rightSidebarVisible = true
     precondition(w.activeFocusTask?.id == taskB.id, "Reopening Focus restores B session")
 
     // Finish session -> recorded against B, not C
     w.finishFocus()
     precondition(w.activeFocusTask == nil, "Focus stopped")
+    precondition(!hasSessionControl(), "Finished session removes the controller")
     precondition(w.item(taskB.id)?.sessions?.count == 1, "Session recorded against B")
     precondition(w.item(taskC.id)?.sessions == nil, "No session recorded against C")
 
@@ -1949,10 +1996,18 @@ import SwiftUI
     )
     precondition(w.prospectiveFocusTarget == nil, "Multiple selection has no implicit focus target")
 
+    w.focusRequest = nil
+    w.requestFocus()
+    precondition(!w.canOpenFocus && w.focusRequest == nil && focusCommand() == nil)
+
     // 5. Independent focus session when no single task is targeted
     let historyBefore = w.standaloneFocusHistory.count
     precondition(w.startFocus(mode: .countdown, minutes: 15), "Start independent focus")
     precondition(w.standaloneFocus != nil && w.activeFocusTask == nil, "Independent focus active")
+    precondition(hasSessionControl(), "Standalone sessions retain a controller")
+    w.requestFocus()
+    precondition(w.canOpenFocus && w.focusRequest == .manageActiveSession)
+    precondition(focusCommand()?.title == "Open focus session")
     let originalEnd = w.standaloneFocus!.endDate!
     let pause = Date()
     w.toggleFocusPause(at: pause)
@@ -1971,7 +2026,7 @@ import SwiftUI
       w.standaloneFocusHistory.count >= historyBefore,
       "Independent focus history preserved"
     )
-    w.focusPresented = false
+    w.focusRequest = nil
     w.browse(.inbox)
     w.openComposer()
     let bytes = Data("draft attachment".utf8)

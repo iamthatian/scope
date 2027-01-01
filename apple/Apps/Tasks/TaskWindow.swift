@@ -4,6 +4,10 @@ import Combine
 import Observation
 import SwiftUI
 
+@MainActor protocol TaskFocusAnchor: NSView {
+  var focusTaskID: UUID? { get }
+}
+
 /// AppKit owns the toolbar and all three task surfaces in each pane.
 final class TaskWindowContent: NSView {
   private let workspace: TaskList
@@ -269,6 +273,23 @@ final class TaskWindowContent: NSView {
       if workspace.secondaryActive != secondary { workspace.secondaryActive = secondary }
       return
     }
+  }
+
+  // Resolve once when opening the command. Offscreen and SwiftUI-only tasks use the pane fallback.
+  func focusAnchor(for id: UUID, in w: TaskList) -> CGPoint? {
+    guard let pane = panes[ObjectIdentifier(w)], let surface = pane.current else { return nil }
+    func find(in view: NSView) -> CGPoint? {
+      guard !view.isHidden, !view.visibleRect.isEmpty else { return nil }
+      if let anchor = view as? TaskFocusAnchor, anchor.focusTaskID == id {
+        let rect = convert(view.visibleRect, from: view)
+        return CGPoint(x: rect.maxX - pane.rect.minX - 18, y: rect.midY - pane.rect.minY)
+      }
+      for child in view.subviews {
+        if let point = find(in: child) { return point }
+      }
+      return nil
+    }
+    return find(in: surface)
   }
 
   func handleKey(_ event: NSEvent) -> Bool {

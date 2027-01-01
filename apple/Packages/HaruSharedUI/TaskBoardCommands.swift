@@ -160,6 +160,9 @@ import AppKit
       return choices
     }
     var commands = [BoardAction]()
+    if single && w.canRequestFocus(for: row.id) {
+      commands.append(Action("Start focus", "play.fill") { w.requestFocus(for: row.id) })
+    }
     if single && row.recurrence != nil && !closed { commands.append(Action("Track as habit", "repeat.circle") { w.trackHabit(row) }) }
     if single { commands.append(tool("Add connection…", .related, "link")) }
     if rows.contains(where: { w.hasWorkflow(for: $0) }) {

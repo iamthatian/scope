@@ -2,6 +2,11 @@ import SwiftUI
 
 /// Platform-appropriate sizing, spacing, and corner-radius tokens for Haru controls.
 enum HaruMetrics {
+  enum Display {
+    static let rowSpacing: CGFloat = 3
+    static let sectionSpacing: CGFloat = 16
+  }
+
   /// Shared geometry for transient selection menus and dropdowns.
   /// Keep picker implementations on these tokens so menu density stays coherent.
   enum Menu {
@@ -52,7 +57,8 @@ enum HaruMetrics {
   }
   static let windowHeader: CGFloat = 44
   static let navigationWidth = 224.0
-  static let inspectorWidth = 256.0
+  static let inspectorWidth = 288.0
+  static let inspectorLimits = 256.0...380.0
   static let calendarWidth = 464.0
   static let documentWidth: CGFloat = 680
 

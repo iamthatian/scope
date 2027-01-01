@@ -114,7 +114,8 @@ import AppKit
     }
   }
 
-  final class Face: NSView, HoverTarget {
+  final class Face: NSView, HoverTarget, TaskFocusAnchor {
+    private(set) var focusTaskID: UUID?
     var tooltip: Bool { true }
     var onHoverChanged: ((Bool) -> Void)?
     private var cardHovered = false
@@ -337,6 +338,7 @@ import AppKit
     private func roundUp(_ n: CGFloat) -> CGFloat { ceil(n * scale) / scale }
 
     func configure(_ face: BoardFace, environment: BoardStyle, fields: BoardFields) {
+      focusTaskID = face.slot.id
       showMenu = environment.isEnabled ? face.showMenu : nil
       scale = environment.displayScale
       var next = 0

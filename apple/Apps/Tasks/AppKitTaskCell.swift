@@ -35,7 +35,7 @@ struct TaskRowLayoutSnapshot: Equatable {
 
 // The cell never swaps its view hierarchy on pointer entry. Each part has
 // one frame shared by drawing, mouse tracking, keyboard navigation and AX.
-@MainActor final class AppKitTaskCell: NSTableCellView, NSTextFieldDelegate, NSPopoverDelegate {
+@MainActor final class AppKitTaskCell: NSTableCellView, TaskFocusAnchor, NSTextFieldDelegate, NSPopoverDelegate {
   override var isFlipped: Bool { true }
   var renameStarted: ((UUID) -> Void)?
   var subtreeDragProvider: ((_ cell: AppKitTaskCell, _ roots: [Todo]) -> SubtreeDragBundle?)?
@@ -45,6 +45,7 @@ struct TaskRowLayoutSnapshot: Equatable {
   private var flatView = false
   var task: UUID? { slot?.id }
   private weak var model: TaskList?
+  var focusTaskID: UUID? { slot?.id }
   private var slot: Todo?
   private var section: TaskSection?
   private var properties = Set<TaskPropertyKey>()
@@ -502,7 +503,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       suffix[suffix.count - 1].hint = String(localized: "Restore")
     } else {
       if let start = row.focusStart {
-        let seconds = Int(abs(start.timeIntervalSinceNow))
+        let seconds = max(0, Int((row.focusPausedAt ?? Date()).timeIntervalSince(start)))
         let value = seconds >= 3600 ? String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
           : String(format: "%d:%02d", seconds / 60, seconds % 60)
         suffixPart(.focus, value, icon("timer", 10, boardColor(Kind.tasks.tint)),
@@ -1621,6 +1622,7 @@ struct TaskRowLayoutSnapshot: Equatable {
         guard !w.selecting, !Privacy.shared.locked, let rect = frame(for: .complete) else { return }
         present(BoardCommands(w: w, row: row).editor(.status), .complete, rect)
       }
+    case .focus: w.requestFocus()
     case .restore: w.trash(row)
     case .subtaskDisclosure:
       guard let part = parts.first(where: { $0.target == .subtaskDisclosure }),

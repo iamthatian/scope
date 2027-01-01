@@ -1,7 +1,6 @@
 --- CalendarPanel.swift
 +++ CalendarPanel.swift
-@@ -67,12 +67,12 @@
-     @CalendarPanelState private var initialized = false
+@@ -68,11 +68,11 @@
      @CalendarPanelState private var showingDatePicker = false
      @CalendarPanelState private var showingFilterPopover = false
 -    @CalendarPanelState private var unscheduledExpanded = false
@@ -44,9 +43,9 @@
 +      .onReceive(dragCoordinator.$activeTaskIDs) { ids in
 +        if !LabMode.native && calendar.span == .day && timelineMode && timedTaskIDs != ids { timedTaskIDs = ids }
 +      }
-       .onAppear { try? calendar.connectAuthorized() }
-       .onDisappear { calendar.suspend() }
-       .onChange(of: w.items) { if calendar.connected { calendar.reviewLinks() } }
+       .onAppear {
+         #if os(macOS)
+         if !accessory, let raw: String = w.views.read("calendar.span"), let span = AppleCalendar.Span(rawValue: raw) {
 @@ -535,8 +546,16 @@
                .padding(.horizontal, 4)
                .padding(.vertical, 2)

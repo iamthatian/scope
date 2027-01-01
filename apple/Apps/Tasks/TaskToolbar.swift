@@ -59,6 +59,12 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     super.viewWillMove(toWindow: next)
   }
 
+  override func viewDidHide() {
+    super.viewDidHide()
+    clock?.invalidate()
+    clock = nil
+  }
+
   private var used = Set<String>()
   private var usedHeaders = Set<String>()
   private var usedSeparators = 0
@@ -144,7 +150,7 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     case "details": .command(.toggleInspector, titleOverride: label)
     case "filter": .init(title: String(localized: "Filter tasks"), shortcut: .init("F"), commandID: .filter)
     case "display": .command(.display, titleOverride: String(localized: "Choose layout and display options"))
-    case "focus": .init(title: owner.hasActiveFocus ? "Manage focus session" : "Start a focus session")
+    case "focus": .init(title: "Manage focus session")
     default: title == label ? nil : .init(title: label)
     }
     if b.haruTip != tip { b.haruTip = tip }
@@ -155,11 +161,15 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
       b.image = image.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
       b.imagePosition = image == nil ? .noImage : title.isEmpty ? .imageOnly : .imageLeading
     }
+    styleButton(b, active: active, pill: pill)
+    return b
+  }
+
+  private func styleButton(_ b: BoardButton, active: Bool, pill: Bool) {
     let color = active ? boardColor(Kind.tasks.tint) : NSColor.secondaryLabelColor
     if b.contentTintColor != color { b.contentTintColor = color }
     let fill = pill && active ? color.withAlphaComponent(0.12).cgColor : nil
     if b.layer?.backgroundColor != fill { b.layer?.backgroundColor = fill }
-    return b
   }
 
   func update() {
@@ -173,19 +183,24 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     } else {
       button("details", w.accessoryVisible ? "Hide contextual sidebar" : "Show contextual sidebar", "sidebar.right", "", take(26), 26,
       active: w.accessoryVisible) { bar, _ in bar.w.accessoryVisible.toggle() }
-
-      let width: CGFloat = owner.hasActiveFocus ? 84 : 28
-      button("focus", "Focus", owner.focusPausedAt == nil ? "timer" : "pause.circle",
-        focusTime(), take(width), width, active: owner.hasActiveFocus) { bar, b in bar.focus(b) }
-      if owner.hasActiveFocus && clock == nil {
+    }
+    if w === owner && owner.hasActiveFocus {
+      let b = button("focus", "Manage focus session", owner.focusPausedAt == nil ? "timer" : "pause.circle",
+        focusTime(), take(84), 84, active: true) { bar, _ in bar.owner.requestFocus() }
+      if clock == nil {
         clock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
           MainActor.assumeIsolated {
             guard let self else { timer.invalidate(); return }
             self.buttons["focus"]?.title = self.focusTime()
           }
         }
-      } else if !owner.hasActiveFocus { clock?.invalidate(); clock = nil }
-      if owner.focusPresented && popup == nil, let b = buttons["focus"] { focus(b) }
+      }
+      if owner.focusRequest == .manageActiveSession && configurationAnchor !== b {
+        showPopover(TaskFocusView(w: owner).frame(width: 320, height: 410), from: b)
+      }
+    } else {
+      clock?.invalidate()
+      clock = nil
     }
     if w.viewSearchActive {
       let field = viewSearchField ?? HaruAppKitCollectionSearchField()
@@ -239,7 +254,8 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
         }
       }
     } else if !hideSecondaryTools {
-      button("display", "Display", "slider.horizontal.3", "", take(34), 34, pill: true) { bar, b in
+      button("display", "Display", "slider.horizontal.3", "", take(34), 34,
+        active: displayPresented, pill: true) { bar, b in
         bar.showPopover(TaskDisplayPopover(w: bar.w), from: b)
       }
       let filters = w.filterConditions
@@ -406,9 +422,18 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     panel?.show(from: b, rect: b.bounds)
   }
   private weak var configurationAnchor: NSView?
+  private var displayPresented: Bool {
+    configurationAnchor != nil && configurationAnchor === buttons["display"] && popup?.isShown == true
+  }
+
+  private func refreshDisplayButton() {
+    if let button = buttons["display"] {
+      styleButton(button, active: displayPresented, pill: true)
+    }
+  }
+
   func dismissConfiguration() {
     if configurationAnchor != nil { popup?.close() }
-    configurationAnchor = nil
   }
   private func showPopover<V: View>(_ content: V, from b: NSView) {
     let toggleOff = configurationAnchor === b && popup?.isShown == true
@@ -430,25 +455,16 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     pop.delegate = self
     pop.contentSize = controller.view.fittingSize
     pop.show(relativeTo: b.bounds, of: b, preferredEdge: .maxY)
-  }
-  private func show(_ view: NSView, from b: NSView) {
-    popup?.close()
-    let controller = NSViewController()
-    let surface = boardPopoverSurface(view)
-    controller.view = surface
-    let pop = NSPopover()
-    popup = pop
-    pop.contentViewController = controller
-    pop.behavior = .transient
-    pop.delegate = self
-    pop.contentSize = surface.frame.size
-    pop.show(relativeTo: b.bounds, of: b, preferredEdge: .maxY)
+    refreshDisplayButton()
   }
   func popoverDidClose(_ notification: Notification) {
     if notification.object as? NSPopover === popup {
+      if let anchor = configurationAnchor, anchor === buttons["focus"], owner.focusRequest == .manageActiveSession {
+        owner.focusRequest = nil
+      }
       configurationAnchor = nil
       popup = nil
-      if owner.focusPresented { owner.focusPresented = false }
+      refreshDisplayButton()
     }
   }
   private func request(_ request: ProjectRequest) {
@@ -500,11 +516,6 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     let end = phases.first { $0.end > now }?.end ?? phases.last?.end
     let seconds = max(0, Int(end?.timeIntervalSince(now).rounded(.up) ?? now.timeIntervalSince(start)))
     return String(format: "%02d:%02d", seconds / 60, seconds % 60)
-  }
-  private func focus(_ b: NSView) {
-    let view = FocusPanel(owner)
-    show(view, from: b)
-    owner.focusPresented = true
   }
 }
 
@@ -780,120 +791,5 @@ final class ListSettings: NSView {
   @objc private func property(_ sender: NSButton) {
     let key = TaskPropertyKey.displayKeys[sender.tag]
     if sender.state == .on { w.listProperties.insert(key) } else { w.listProperties.remove(key) }
-  }
-}
-
-private final class FocusPanel: NSView {
-  private let w: TaskList
-  private let mode = HaruBoardPopup(frame: .zero)
-  private let minutes = NSTextField()
-  private let display = NSTextField(labelWithString: "")
-  private var timer: Timer?
-  private var history: BoardPanel?
-  override var isFlipped: Bool { true }
-  init(_ w: TaskList) {
-    self.w = w
-    super.init(frame: CGRect(x: 0, y: 0, width: 320, height: 410))
-    mode.options = TaskList.FocusTimerMode.allCases.map(\.title)
-    let defaults = UserDefaults.standard
-    mode.selection = TaskList.FocusTimerMode.allCases.firstIndex { $0.rawValue == defaults.string(forKey: "taskFocusMode") } ?? 0
-    mode.frame = CGRect(x: 60, y: 25, width: 200, height: 26)
-    mode.tip = "Timer mode"
-    mode.onChange = { [weak self] _ in self?.modeChanged() }
-    minutes.integerValue = max(1, defaults.object(forKey: "taskFocusLength") as? Int ?? 25)
-    suggestCountdown()
-    minutes.frame = CGRect(x: 130, y: 170, width: 60, height: 25)
-    minutes.setAccessibilityLabel("Minutes")
-    minutes.target = self
-    minutes.action = #selector(tick)
-    display.frame = CGRect(x: 10, y: 76, width: 300, height: 65)
-    display.font = .monospacedDigitSystemFont(ofSize: 46, weight: .light)
-    display.alignment = .center
-    rebuild()
-    w.refreshNotificationAuthorization()
-  }
-  required init?(coder: NSCoder) { fatalError() }
-  private var selected: TaskList.FocusTimerMode {
-    let modes = TaskList.FocusTimerMode.allCases
-    return modes[max(0, min(modes.count - 1, mode.selection))]
-  }
-  private func rebuild() {
-    subviews = [display]
-    func button(_ name: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ run: @escaping () -> Void) {
-      let b = BoardButton(name, click: run)
-      b.frame = CGRect(x: x, y: y, width: width, height: 30)
-      b.alignment = .center
-      addSubview(b)
-    }
-    if !w.hasActiveFocus {
-      addSubview(mode)
-      if selected != .stopwatch {
-        addSubview(minutes)
-        for (i, n) in [15, 25, 45, 60].enumerated() {
-          button("\(n)m", CGFloat(i * 65 + 30), 205, 64) { [weak self] in self?.minutes.integerValue = n; self?.tick() }
-        }
-      }
-      let label = NSTextField(labelWithString: w.prospectiveFocusTarget.flatMap { w.item($0) }?.name ?? w.prospectiveHabit?.name ?? "")
-      label.frame = CGRect(x: 15, y: 252, width: 290, height: 22)
-      label.alignment = .center
-      addSubview(label)
-      button("Start", 50, 290, 220) { [weak self] in
-        guard let self else { return }
-        let n = min(120, max(1, self.minutes.integerValue))
-        UserDefaults.standard.set(n, forKey: "taskFocusLength")
-        UserDefaults.standard.set(self.selected.rawValue, forKey: "taskFocusMode")
-        if self.w.startFocus(mode: self.selected, minutes: n) { self.rebuild() }
-      }
-    } else {
-      if let task = w.activeFocusTask {
-        button(task.name, 10, 28, 300) { [weak w] in w?.selected = task.id }
-      } else if let id = w.standaloneFocus?.habitID, let habit = w.catalog.activeGroup(id) {
-        button(habit.name, 10, 28, 300) { [weak w] in w?.activePane.openHabit(habit) }
-      }
-      button(w.focusPausedAt == nil ? "Pause" : "Resume", 50, 200, 220) { [weak self] in
-        self?.w.toggleFocusPause(); self?.rebuild()
-      }
-      button("Finish session", 50, 250, 220) { [weak self] in self?.w.finishFocus(); self?.rebuild() }
-    }
-    button("History", 50, 350, 220) { [weak self] in self?.showHistory() }
-    tick()
-  }
-  private func showHistory() {
-    var entries = [(Date, String)]()
-    for task in w.items where !task.trashed {
-      for session in task.sessions ?? [] { entries.append((session.end, task.name)) }
-    }
-    for session in w.standaloneFocusHistory { entries.append((session.end, "Focus")) }
-    let actions = entries.sorted { $0.0 > $1.0 }.map { BoardAction($0.1 + " · " + $0.0.formatted()) }
-    history = BoardPanel(actions: actions, width: 310)
-    history?.show(from: self, rect: bounds)
-  }
-  override func viewDidMoveToWindow() {
-    timer?.invalidate()
-    if window != nil {
-      timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
-        MainActor.assumeIsolated { if let self { self.tick() } else { timer.invalidate() } }
-      }
-    }
-  }
-  private func suggestCountdown() {
-    if selected == .countdown, let id = w.prospectiveFocusTarget, let suggestion = w.item(id)?.suggestedCountdown {
-      minutes.integerValue = suggestion
-    }
-  }
-  @objc private func modeChanged() {
-    suggestCountdown()
-    UserDefaults.standard.set(selected.rawValue, forKey: "taskFocusMode")
-    rebuild()
-  }
-  @objc private func tick() {
-    let task = w.activeFocusTask
-    let now = w.focusPausedAt ?? Date()
-    let phases = task.flatMap { try? FocusPhase.plan($0) } ?? w.standaloneFocus?.phases ?? []
-    let end = phases.first { $0.end > now }?.end ?? phases.last?.end
-    let start = task?.focusStart ?? w.standaloneFocus?.start
-    let idle = selected == .stopwatch ? 0 : min(120, max(1, minutes.integerValue)) * 60
-    let seconds = start.map { max(0, Int(end?.timeIntervalSince(now).rounded(.up) ?? now.timeIntervalSince($0))) } ?? idle
-    display.stringValue = String(format: "%02d:%02d", seconds / 60, seconds % 60)
   }
 }

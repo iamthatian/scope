@@ -52,7 +52,6 @@ panel = panel.replace("#if os(iOS)\n    private func unscheduledSection", "#if t
 if str(platform) == "check":
     panel = panel.replace("unscheduledExpanded = false", "unscheduledExpanded = true")
     panel = panel.replace("timelineMode = false", "timelineMode = LabMode.hourly")
-    panel = panel.replace("if !initialized && !calendar.connected { calendar.span = .day }", "")
 (out / "CalendarPanel.swift").write_text(panel)
 if str(platform) != "check":
     subprocess.run(["patch", "-s", "-F", "0", str(out / "CalendarPanel.swift")],

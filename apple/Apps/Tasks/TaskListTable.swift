@@ -1932,6 +1932,22 @@ private final class HabitTableCell: NSView {
   }
 }
 
+extension TaskSection {
+  static func heading(_ name: String, count: Int) -> NSMutableAttributedString {
+    let text = NSMutableAttributedString()
+    text.append(NSAttributedString(string: name, attributes: [
+      .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+      .foregroundColor: NSColor.labelColor.withAlphaComponent(0.86),
+    ]))
+    text.append(NSAttributedString(string: "  \(count)", attributes: [
+      .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular),
+      .foregroundColor: NSColor.tertiaryLabelColor,
+    ]))
+
+    return text
+  }
+}
+
 private final class DisclosureHeaderView: NSView {
   override var isFlipped: Bool { true }
   private let arrowLayer = CALayer()
@@ -2229,15 +2245,7 @@ private final class ListAccessory: NSView {
     } else {
       nil
     }
-    let text = NSMutableAttributedString()
-    text.append(NSAttributedString(string: name, attributes: [
-      .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-      .foregroundColor: NSColor.labelColor.withAlphaComponent(0.86),
-    ]))
-    text.append(NSAttributedString(string: "  \(group.rows.count)", attributes: [
-      .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular),
-      .foregroundColor: NSColor.tertiaryLabelColor,
-    ]))
+    let text = TaskSection.heading(name, count: group.rows.count)
 
     if let day = group.day, w.scope == .upcoming {
       let work = TaskWorkload(group.rows, day: day)

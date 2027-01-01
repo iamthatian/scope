@@ -3,7 +3,10 @@ import SwiftUI
 struct TaskSidebarTasks: View {
   @ObservedObject var w: TaskList
   @ObservedObject var session: SidebarSession
-  @StateObject private var query: TaskList
+  @ObservedObject private var query: TaskList
+  @SwiftUI.State private var searching = false
+  @SwiftUI.State private var hovered: UUID?
+  @FocusState private var focused: UUID?
   @SwiftUI.State private var showingOptions = false
   @SwiftUI.State private var targeted = false
   @SwiftUI.State private var suppressed = Set<UUID>()
@@ -12,7 +15,7 @@ struct TaskSidebarTasks: View {
   init(w: TaskList, session: SidebarSession) {
     self.w = w
     self.session = session
-    _query = StateObject(wrappedValue: TaskList(projectionOf: w))
+    query = session.query(for: w)
   }
 
   private var dragScope: DropPresentationID {
@@ -44,36 +47,45 @@ struct TaskSidebarTasks: View {
     filter.sort = input.criteria.sort ?? saved?.viewPresentation?.sort ?? filter.sort
     filter.grouping = input.criteria.grouping ?? saved?.viewPresentation?.grouping ?? filter.grouping
     query.configureProjection(scope: scope, group: group, criteria: filter, search: input.search)
-    if !session.selection.isEmpty { session.selection.formIntersection(query.visible.map(\.id)) }
+    if query.selecting { query.reconcileSelection(visibleIDs: Set(query.visible.map(\.id))) }
   }
 
   var body: some View {
     let input = Input(library: w.libraryRevision, catalog: w.catalogRevision,
       source: session.source, search: session.search, criteria: session.criteria)
     VStack(spacing: 8) {
-      HStack {
-        sourceMenu
-        Spacer(minLength: 0)
+      HStack(spacing: 6) {
+        if searching || !session.search.isEmpty {
+          HaruSearchField(text: $session.search, placeholder: "Search tasks", variant: .inline,
+            autoFocus: true, onEscape: closeSearch)
+          Button(action: closeSearch) {
+            Label("Close search", systemImage: "xmark")
+          }
+        } else {
+          sourceMenu.padding(.leading, -7)
+          Spacer(minLength: 0)
+          Button { searching = true } label: {
+            Label("Search tasks", systemImage: "magnifyingglass")
+          }.haruTooltip("Search tasks")
+        }
         options
-        Button { w.openComposer(query.currentCreationContext()) } label: {
-          Label("Add task", systemImage: "plus")
-        }.labelStyle(.iconOnly).haruTooltip("Add task")
-      }.buttonStyle(.plain)
-      HaruSearchField(text: $session.search, placeholder: "Search tasks")
-      if !session.selection.isEmpty {
+      }
+      .labelStyle(.iconOnly).font(.system(size: 14, weight: .medium))
+      .buttonStyle(.plain).frame(height: 28)
+      if !query.selection.isEmpty {
         HStack {
-          Text("\(session.selection.count) selected")
+          Text("\(query.selection.count) selected")
           Spacer()
-          Button("Clear") { session.selection.removeAll() }
+          Button("Clear") { query.endSelection() }
         }.font(.caption)
       }
       collection
     }
-    .font(.callout).padding(.horizontal, 12)
+    .font(.callout).padding(.horizontal, 16).padding(.top, 12)
     .onChange(of: input, initial: true) { old, new in
       if old.source != new.source || old.criteria != new.criteria || old.search != new.search {
         w.cancelConfigurationDrag()
-        session.selection.removeAll()
+        query.endSelection()
         session.position.scrollTo(edge: .top)
       }
       reload(new)
@@ -83,6 +95,11 @@ struct TaskSidebarTasks: View {
     }
   }
 
+  private func closeSearch() {
+    session.search = ""
+    searching = false
+  }
+
   private var sourceMenu: some View {
     let scopes: [Scope] = [.inbox, .today, .upcoming, .all]
     let choices = scopes.map { HaruSelectionOption(id: "scope." + $0.rawValue, title: $0.label) }
@@ -90,7 +107,7 @@ struct TaskSidebarTasks: View {
       + w.catalog.groups(.search).filter { $0.filter != nil && w.destinationTitle($0) != nil }
         .map { HaruSelectionOption(id: "saved." + $0.id, title: $0.name) }
     return HaruSelect(label: "Source", selection: session.source, options: choices,
-      variant: .subtle, scale: .compact, searchable: true, popoverID: "sidebar-source") { source in
+      variant: .inline, scale: .compact, searchable: true, popoverID: "sidebar-source", chevron: .down) { source in
         session.source = source
         session.criteria = SearchFilter()
       }
@@ -114,23 +131,33 @@ struct TaskSidebarTasks: View {
   }
 
   private var collection: some View {
-    let selected = session.selection.isEmpty ? [] : query.visible.filter { session.selection.contains($0.id) }
+    let selected = query.selection.isEmpty ? [] : query.visible.filter { query.selection.contains($0.id) }
     return ScrollView {
-      LazyVStack(alignment: .leading, spacing: 3) {
+      LazyVStack(alignment: .leading, spacing: 0) {
         if targeted || !pending.isEmpty {
           CalendarSlot().frame(height: DragSessionCoordinator.shared.draggedItemHeight ?? 30)
             .padding(.horizontal, 6)
         }
+        if query.sections.allSatisfy({ $0.rows.isEmpty }) && !targeted {
+          Text("No tasks").foregroundStyle(.secondary).padding(.vertical, 6)
+        }
         ForEach(query.sections) { section in
-          if let label = section.label ?? section.day?.formatted(date: .abbreviated, time: .omitted) { Text(label).font(.caption.bold()).foregroundStyle(.secondary) }
+          if let label = section.label ?? section.day?.formatted(.dateTime.weekday(.wide).month().day()) {
+            Text(AttributedString(TaskSection.heading(label, count: section.rows.count)))
+              .lineLimit(1).frame(height: 30).accessibilityAddTraits(.isHeader)
+          }
           ForEach(section.rows) { row in
             taskRow(row, selected: selected)
           }
         }
+        Button { w.openComposer(query.currentCreationContext()) } label: {
+          Label("Add task", systemImage: "plus")
+            .frame(maxWidth: .infinity, minHeight: TaskRowMetrics.rowHeight, alignment: .leading)
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).foregroundStyle(.secondary)
       }.scrollTargetLayout()
     }
     .scrollPosition($session.position)
-    .overlay { if query.sections.allSatisfy({ $0.rows.isEmpty }) && !targeted { Text("No tasks").foregroundStyle(.secondary) } }
     .contentShape(Rectangle())
     .calendarStringDrop { values, _ in
       targeted = false
@@ -165,22 +192,39 @@ struct TaskSidebarTasks: View {
   }
 
   private func taskRow(_ row: Todo, selected: [Todo]) -> some View {
-    let chosen = session.selection.contains(row.id)
+    let chosen = query.selection.contains(row.id)
     let rows = chosen ? selected : [row]
-    return HStack(spacing: 7) {
-      TaskCompletionButton(w: w, row: row)
-      Button {
-        if NSEvent.modifierFlags.contains(.command) { session.selection.formSymmetricDifference([row.id]) }
-        else { w.endSelection(); w.selected = row.id }
-      } label: {
-        Text(row.name).lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+    let showSelection = chosen || hovered == row.id || focused == row.id
+    return HStack(spacing: 0) {
+      Button { query.toggleSelection(row.id, in: query.visible) } label: {
+        Image(systemName: chosen ? "checkmark.square.fill" : "square")
+          .font(.system(size: TaskRowMetrics.selectionGlyph))
+          .foregroundStyle(chosen ? Kind.tasks.tint : Color.secondary)
+          .opacity(showSelection ? 1 : 0)
+          .frame(width: TaskRowMetrics.selectionLane, height: 24).contentShape(Rectangle())
       }
-      if let estimate = row.estimate { Text("\(estimate)m").font(.caption).foregroundStyle(.secondary) }
-      Button { session.selection.formSymmetricDifference([row.id]) } label: {
-        Image(systemName: chosen ? "checkmark.square.fill" : "square").foregroundStyle(.secondary)
-      }.accessibilityLabel("Select task")
+      .focused($focused, equals: row.id)
+      .accessibilityLabel(chosen ? "Deselect" : "Select")
+      TaskCompletionButton(w: w, row: row, size: TaskRowMetrics.completionGlyph)
+      Button {
+        if query.selecting || !NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
+          query.toggleSelection(row.id, in: query.visible)
+        } else { w.endSelection(); w.selected = row.id }
+      } label: {
+        HStack {
+          Text(row.name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+          if let estimate = row.estimate {
+            Text("\(estimate)m").font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+          }
+        }.padding(.horizontal, TaskRowMetrics.titleSpacing)
+          .frame(height: TaskRowMetrics.rowHeight).contentShape(Rectangle())
+      }.haruTooltip(row.name)
     }
-    .buttonStyle(.plain).padding(5)
+    .buttonStyle(.plain)
+    .contentShape(Rectangle())
+    .onHover { over in
+      if over { hovered = row.id } else if hovered == row.id { hovered = nil }
+    }
     .background(Kind.tasks.tint.opacity(chosen ? 0.12 : 0), in: .rect(cornerRadius: 6))
     .sourceDragSource(payload: { rows.map(\.referenceText).joined(separator: "\n") },
       onBegin: { size in

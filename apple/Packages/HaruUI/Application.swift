@@ -1,5 +1,24 @@
 import SwiftUI
 
+#if TASKS
+  private struct FocusMenuScene: Scene {
+    @ObservedObject var w: TaskList
+    let appearance: String
+
+    var body: some Scene {
+      MenuBarExtra(isInserted: .constant(w.hasActiveFocus)) {
+        PrivacyGate {
+          TaskFocusView(w: w).frame(width: 320, height: 410)
+            .haruDomainTheme(.tasks).haruTheme(appearance).haruTooltipHost()
+        }
+      } label: {
+        FocusLabel(w: w)
+      }
+      .menuBarExtraStyle(.window)
+    }
+  }
+#endif
+
 @MainActor final class Delegate: NSObject, NSApplicationDelegate {
   let syncStatus = DesktopSyncStatus()
   @MainActor let workspace = AppModel()
@@ -225,7 +244,7 @@ import SwiftUI
   }
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     #if TASKS
-      !workspace.hasActiveFocus && !UserDefaults.standard.bool(forKey: "ShowFocusMenu")
+      !workspace.hasActiveFocus
     #else
       true
     #endif
@@ -247,9 +266,6 @@ import SwiftUI
 struct Application: App {
   @AppStorage("HaruAppearance") private var appearance = "system"
   @AppStorage("HaruCloudSync") private var cloudEnabled = false
-  #if TASKS
-    @AppStorage("ShowFocusMenu") private var showFocusMenu = false
-  #endif
   @AppStorage("ShowCaptureMenu") private var showCaptureMenu = false
   @AppStorage("GlobalCapture") private var globalCapture = false
   @ObservedObject private var privacy = Privacy.shared
@@ -307,7 +323,7 @@ struct Application: App {
               Button("History", systemImage: "checkmark.circle") { delegate.workspace.activePane.browse(.done) }
               Button("Trash", systemImage: "trash") { delegate.workspace.activePane.browse(.trash) }
               Divider()
-              Button("Focus…", systemImage: "timer") { delegate.workspace.show(.focus) }
+              TaskFocusCommand(w: delegate.workspace)
               Button("Review…", systemImage: "chart.bar") { delegate.workspace.show(.review) }
               Divider()
               Button("Manage Projects…", systemImage: "folder") { delegate.workspace.managing = .project }
@@ -324,9 +340,6 @@ struct Application: App {
               Button("New Entry Today") { delegate.workspace.create(today: true) }
               Button("Trash", systemImage: "trash") { delegate.workspace.browse(.trash) }
               if privacy.enabled { Button("Lock Journal", systemImage: "lock") { privacy.lock() } }
-            #endif
-            #if TASKS
-              Toggle("Focus in menu bar", isOn: $showFocusMenu)
             #endif
             Toggle("Quick Capture in menu bar",isOn:$showCaptureMenu)
             Toggle(
@@ -438,15 +451,7 @@ struct Application: App {
         }
       }
     #if TASKS
-      MenuBarExtra(isInserted: $showFocusMenu) {
-        PrivacyGate {
-          TaskFocusView(w: delegate.workspace).frame(width: 320, height: 410)
-            .haruDomainTheme(.tasks).haruTheme(appearance).haruTooltipHost()
-        }
-      } label: {
-        FocusLabel(w: delegate.workspace)
-      }
-      .menuBarExtraStyle(.window)
+      FocusMenuScene(w: delegate.workspace, appearance: appearance)
     #endif
     MenuBarExtra("Haru " + Product.kind.rawValue, systemImage:Product.kind == .tasks ? "checkmark.circle" : Product.kind == .journal ? "book.closed" : "square.and.pencil", isInserted:$showCaptureMenu) {
       CaptureMenuActions(showCaptureMenu: $showCaptureMenu) { delegate.presentCapture() }

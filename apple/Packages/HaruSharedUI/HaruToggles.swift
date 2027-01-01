@@ -90,6 +90,7 @@ struct HaruSegmentedControl<Option: Hashable>: View {
   @Binding var selection: Option
   var scale: HaruControlScale = .compact
   var expand: Bool = false
+  var iconOnly = false
 
   @SwiftUI.State private var hovered: Option?
   @Namespace private var activeIndicator
@@ -114,12 +115,14 @@ struct HaruSegmentedControl<Option: Hashable>: View {
                 .foregroundStyle(active ? accent : HaruColors.textSecondary)
                 .accessibilityHidden(true)
             }
-            Text(segment.title)
-              .font(active ? scale.mediumFont : scale.font)
-              .foregroundStyle(active ? HaruColors.textPrimary : HaruColors.textSecondary)
-              .lineLimit(1)
+            if !iconOnly || segment.systemImage == nil {
+              Text(segment.title)
+                .font(active ? scale.mediumFont : scale.font)
+                .foregroundStyle(active ? HaruColors.textPrimary : HaruColors.textSecondary)
+                .lineLimit(1)
+            }
           }
-          .padding(.horizontal, 10)
+          .padding(.horizontal, iconOnly ? 4 : 10)
           .frame(maxWidth: expand ? .infinity : nil, minHeight: max(24, scale.minHeight - 4))
           .background {
             if active {
@@ -146,6 +149,7 @@ struct HaruSegmentedControl<Option: Hashable>: View {
           .contentShape(RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(segment.title)
         .haruTooltip(segment.help ?? segment.title)
         .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
         #if os(macOS)

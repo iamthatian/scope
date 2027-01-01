@@ -47,13 +47,15 @@ import SwiftUI
           "first ms", Int(delay), "p95 gap", gaps[gaps.count * 95 / 100], "max", gaps.last!,
           "late", gaps.filter { $0 > 1500 / Double(hz) }.count)
         fflush(stdout)
-        precondition(panel.shown == show && panel.host.isHidden != show)
+        guard panel.shown == show && panel.host.isHidden != show else {
+          fatalError("Expected shown=\(show), got \(String(describing: panel.shown)), hidden=\(panel.host.isHidden)")
+        }
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
           let positions = moving.map { abs($0.1) }
-          precondition(Set(positions).count >= hz / 10, "Too few intermediate positions")
-          precondition(zip(positions, positions.dropFirst()).allSatisfy {
+          guard Set(positions).count >= hz / 10 else { fatalError("Too few intermediate positions \(positions)") }
+          guard zip(positions, positions.dropFirst()).allSatisfy({
             show ? $1 <= $0 + 1 : $1 >= $0 - 1
-          }, "Panel reversed direction")
+          }) else { fatalError("Panel reversed direction \(positions)") }
         }
       }
     }
@@ -73,6 +75,18 @@ import SwiftUI
     model.create("Consolidated planning and interaction design")
     model.layout = .list
     model.selected = nil
+    model.highlighted = nil
+    precondition(model.accessory.page(in: model) == .tasks)
+    model.highlighted = model.visible.first!.id
+    precondition(model.accessory.page(in: model) == .tasks, "Highlight changed Inbox page")
+    model.highlighted = nil
+    let inbox = model.accessory.session(in: model)
+    precondition(inbox.source == "scope.Today")
+    let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date())!
+    let position = inbox.schedulePosition(on: tomorrow)
+    precondition(position.offset.y == 8 * CalendarPanel.hourHeight - 8)
+    position.offset.y = 0
+    precondition(inbox.schedulePosition(on: tomorrow).offset.y == 0)
     model.rightSidebarVisible = true
     let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1440, height: 800),
       styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)

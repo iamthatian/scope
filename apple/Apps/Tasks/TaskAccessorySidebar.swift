@@ -11,6 +11,7 @@ enum SidebarPage: Int, CaseIterable {
   @Published var project: String?
   private let store = ViewPreferencesStore(domain: "tasks.sidebar")
   @Published private var preferences = [String: Int]()
+  private var inboxDefault: SidebarPage?
   private var sessions = [String: SidebarSession]()
   func session(in w: TaskList) -> SidebarSession {
     if let session = sessions[w.sidebarContext] { return session }
@@ -24,6 +25,12 @@ enum SidebarPage: Int, CaseIterable {
     if w.graphFocus != nil { return .properties }
     if w.layout == .calendar || w.layout == .timeline { return .tasks }
     if w.layout == .list && [.today, .upcoming].contains(w.scope) { return .schedule }
+    if w.layout == .list && w.scope == .inbox && w.group.isEmpty {
+      if let inboxDefault { return inboxDefault }
+      let initial: SidebarPage = w.contextualSelection == .none ? .tasks : .properties
+      inboxDefault = initial
+      return initial
+    }
     return .properties
   }
   func select(_ page: SidebarPage, in w: TaskList) {
@@ -34,11 +41,31 @@ enum SidebarPage: Int, CaseIterable {
 }
 
 @MainActor final class SidebarSession: ObservableObject {
+  private struct Configuration: Codable {
+    var source: String
+    var criteria: SearchFilter
+  }
+  private let store = ViewPreferencesStore(domain: "tasks.sidebar.query")
+  private let context: String
+  private var configured = false
+  private func save() {
+    guard configured else { return }
+    store.write(Configuration(source: source, criteria: criteria), to: context, afterUpdate: true)
+  }
   let calendar = AppleCalendar()
   let propertiesPosition = TaskViewportPosition()
-  let schedulePosition = TaskViewportPosition()
-  @Published var source: String
-  @Published var criteria = SearchFilter()
+  private var schedulePositions = [Date: TaskViewportPosition]()
+  func schedulePosition(on date: Date) -> TaskViewportPosition {
+    let day = Calendar.current.startOfDay(for: date)
+    if let position = schedulePositions[day] { return position }
+    let position = TaskViewportPosition()
+    let hour = Calendar.current.isDateInToday(day) ? Calendar.current.component(.hour, from: .now) : 8
+    position.offset.y = CGFloat(min(22, max(8, hour - 1))) * CalendarPanel.hourHeight - 8
+    schedulePositions[day] = position
+    return position
+  }
+  @Published var source: String { didSet { save() } }
+  @Published var criteria = SearchFilter() { didSet { save() } }
   func filterUnset(_ field: String) {
     criteria.rule = TaskRule(op: "all", children: [TaskRule(field: field, op: "empty")])
   }
@@ -48,13 +75,29 @@ enum SidebarPage: Int, CaseIterable {
     return leaf.field == "date" && leaf.op == "empty" && !leaf.exclude && leaf.children == nil
   }
   @Published var search = ""
-  @Published var selection = Set<UUID>()
+  private var projection: TaskList?
+  func query(for w: TaskList) -> TaskList {
+    if let projection { return projection }
+    let query = TaskList(projectionOf: w)
+    projection = query
+    return query
+  }
   @Published var position = ScrollPosition(idType: UUID.self)
   var anchored = false
   init(_ w: TaskList) {
+    context = w.sidebarContext
+    defer { configured = true }
+    if let saved: Configuration = store.read(context) {
+      source = saved.source
+      criteria = saved.criteria
+      return
+    }
     source = w.scope == .today ? "scope.Inbox" : "scope.All"
     if !w.group.isEmpty { source = "list." + w.group }
     switch w.layout {
+    case .list:
+      source = w.scope == .inbox && w.group.isEmpty ? "scope.Today" : "scope.Inbox"
+      if w.scope == .upcoming { filterUnset("date") }
     case .matrix: filterUnset("priority")
     case .board, .timeline, .calendar:
       source = w.group.isEmpty ? "scope.All" : "list." + w.group
@@ -90,9 +133,9 @@ struct TaskAccessorySidebar: View {
       HStack(spacing: 0) {
         ForEach(SidebarPage.allCases, id: \.self) { item in
           Button { settle(item) } label: {
-            Image(systemName: item.icon).font(.system(size: 15))
-              .foregroundStyle(item == page ? Kind.tasks.tint : .secondary)
-              .frame(maxWidth: .infinity).frame(height: 32).contentShape(Rectangle())
+            Image(systemName: item.icon).font(.system(size: 14, weight: .medium))
+              .foregroundStyle(item == page ? Color.primary : Color.secondary)
+              .frame(width: 42, height: 26).contentShape(Rectangle())
           }
           .buttonStyle(.plain).accessibilityLabel(item.title).haruTooltip(item.title)
           .accessibilityAddTraits(item == page ? .isSelected : [])
@@ -102,11 +145,15 @@ struct TaskAccessorySidebar: View {
       .background {
         GeometryReader { area in
           let width = area.size.width / 3
-          RoundedRectangle(cornerRadius: 7).fill(Kind.tasks.tint.opacity(0.1))
+          Capsule().fill(Color(nsColor: .controlBackgroundColor))
+            .shadow(color: .black.opacity(0.12), radius: 1, y: 0.5)
             .frame(width: width).offset(x: sign * index * width)
         }
       }
-      .padding(.horizontal, 12).frame(height: WindowChrome.barHeight)
+      .padding(2)
+      .background(.primary.opacity(0.075), in: Capsule())
+      .accessibilityElement(children: .contain)
+      .frame(height: WindowChrome.barHeight)
       GeometryReader { area in
         HStack(spacing: 0) {
           ForEach(SidebarPage.allCases, id: \.self) { item in
@@ -160,10 +207,20 @@ struct TaskAccessorySidebar: View {
       }.environment(\.taskViewportPosition, session.propertiesPosition)
     case .tasks: TaskSidebarTasks(w: w, session: session)
     case .schedule:
-      CalendarPanel(w: w, calendar: session.calendar, embedded: true, accessory: true)
-        .environment(\.taskViewportPosition, session.schedulePosition)
+      SidebarSchedule(w: w, session: session, calendar: session.calendar)
         .onAppear { session.anchor(w) }
     }
+  }
+}
+
+private struct SidebarSchedule: View {
+  @ObservedObject var w: TaskList
+  let session: SidebarSession
+  @ObservedObject var calendar: AppleCalendar
+
+  var body: some View {
+    CalendarPanel(w: w, calendar: calendar, embedded: true, accessory: true)
+      .environment(\.taskViewportPosition, session.schedulePosition(on: calendar.date))
   }
 }
 

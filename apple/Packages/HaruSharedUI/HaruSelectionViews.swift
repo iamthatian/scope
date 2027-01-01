@@ -9,6 +9,16 @@ extension HaruSelectionOption {
 
 // MARK: - HaruSelectionTrigger
 
+enum HaruSelectionTooltip {
+  case labelAndValue
+  case whenTruncated
+}
+
+enum HaruSelectionChevron: String {
+  case upDown = "chevron.up.chevron.down"
+  case down = "chevron.down"
+}
+
 /// Trigger label for single-select, multi-select, date, and reference pickers.
 /// Transparent at rest in `.inline` mode; semantic icon provides context while value text remains neutral.
 struct HaruSelectionTrigger: View {
@@ -24,6 +34,8 @@ struct HaruSelectionTrigger: View {
   var isActive: Bool = false
   var showChevron: Bool = true
   var expand: Bool = false
+  var tooltipPolicy: HaruSelectionTooltip = .labelAndValue
+  var chevron: HaruSelectionChevron = .upDown
 
   @SwiftUI.State private var isHovered = false
   @Environment(\.haruAccent) private var accent
@@ -44,18 +56,21 @@ struct HaruSelectionTrigger: View {
           .accessibilityHidden(true)
       }
 
-      Text(valueTitle)
-        .font(scale.font)
-        .foregroundStyle(isPlaceholder ? HaruColors.textTertiary : HaruColors.textPrimary)
-        .lineLimit(1)
-        .truncationMode(.tail)
+      Group {
+        if tooltipPolicy == .whenTruncated {
+          HaruTruncatedText(valueTitle, font: scale.font)
+        } else {
+          Text(valueTitle).font(scale.font).lineLimit(1).truncationMode(.tail)
+        }
+      }
+      .foregroundStyle(isPlaceholder ? HaruColors.textTertiary : HaruColors.textPrimary)
 
       if expand {
         Spacer(minLength: 4)
       }
 
       if showChevron {
-        Image(systemName: "chevron.up.chevron.down")
+        Image(systemName: chevron.rawValue)
           .font(.system(size: HaruMetrics.smallIconSize - 1, weight: .medium))
           .foregroundStyle(HaruColors.textTertiary)
           .opacity(variant == .inline && !isHovered && !isActive ? 0.55 : 1.0)
@@ -346,6 +361,8 @@ struct HaruSelect<ID: Hashable>: View {
   var popoverID: String? = nil
   var popoverWidth: CGFloat? = nil
   var expand: Bool = false
+  var tooltipPolicy: HaruSelectionTooltip = .labelAndValue
+  var chevron: HaruSelectionChevron = .upDown
   var allowNesting: Bool = false
   let onSelect: (ID) -> Void
 
@@ -376,11 +393,13 @@ struct HaruSelect<ID: Hashable>: View {
         variant: variant,
         scale: scale,
         isActive: isPresented,
-        expand: expand
+        expand: expand,
+        tooltipPolicy: tooltipPolicy,
+        chevron: chevron
       )
     }
     .buttonStyle(.plain)
-    .haruTooltip(label, description: selectedOption?.title)
+    .haruTooltip(label, description: selectedOption?.title, when: tooltipPolicy == .labelAndValue)
     .haruAnchoredPopover(
       id: popoverID ?? fallbackID,
       isPresented: $isPresented,

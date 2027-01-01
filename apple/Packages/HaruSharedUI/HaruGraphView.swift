@@ -112,9 +112,6 @@ struct HaruGraphView: View {
     VStack(spacing: 0) {
       if !privacy.locked {
         controls.padding(.horizontal, 12).padding(.vertical, 6)
-          #if TASKS
-          .anchorPreference(key: TaskControlsBottom.self, value: .bottom) { $0 }
-          #endif
         if let message {
           Text(message).font(.caption).foregroundStyle(.secondary).padding(6)
         }

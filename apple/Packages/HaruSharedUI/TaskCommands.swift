@@ -188,7 +188,7 @@
       switch tool {
       case .commands:
         if rows.isEmpty {
-          for view in ReviewView.allCases where matches(view.rawValue) {
+          for view in ReviewView.allCases where view != .focus && matches(view.rawValue) {
             result.append(
               Choice(view.rawValue, "View") {
                 dismiss()

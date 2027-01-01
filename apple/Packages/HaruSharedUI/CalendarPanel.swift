@@ -40,6 +40,7 @@
   }
 
   struct CalendarPanel: View {
+    static let hourHeight: CGFloat = 52
     @ObservedObject var w: TaskList
     @ObservedObject var calendar: AppleCalendar
     var embedded = false
@@ -66,7 +67,6 @@
     let index: CalendarDayIndex
     @CalendarPanelState private var wide = false
     @CalendarPanelState private var taskBlocksOnly = false
-    @CalendarPanelState private var initialized = false
     @CalendarPanelState private var showingDatePicker = false
     @CalendarPanelState private var showingFilterPopover = false
     @CalendarPanelState private var unscheduledExpanded = false
@@ -108,6 +108,7 @@
     }
 
     private var headerDateLabel: String {
+      if accessory { return calendar.date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()) }
       switch calendar.span {
       case .day:
         return calendar.date.formatted(.dateTime.month(.wide).day())
@@ -415,12 +416,11 @@
             Spacer(minLength: 0)
             todayButton
             dateArrows
-          }.padding(.trailing, 12)
-          weekStrip.padding(.trailing, 12)
+          }.frame(height: 28)
+          weekStrip
         } else {
         calendarControls
           .padding(.trailing, embedded ? 12 : 0)
-          .anchorPreference(key: TaskControlsBottom.self, value: .bottom) { $0 }
 
         }
 
@@ -444,66 +444,18 @@
 
         if !embedded { contextualScheduleStrip }
 
-        TaskViewport {
-          VStack(alignment: .leading, spacing: 12) {
-            if !accessory && !pendingReviews.isEmpty {
-              CalendarChanges(w: w, calendar: calendar)
-            }
-
-            switch calendar.span {
-            case .day:
-              dayView(Calendar.current.startOfDay(for: calendar.date), showDayHeading: true)
-            case .week:
-              #if os(macOS)
-                if wide {
-                  weekRanges
-                  expandedSidebarWeekGrid
-                } else {
-                  ForEach(calendar.days, id: \.self) { day in
-                    dayView(day, showDayHeading: true)
-                  }
-                }
-              #else
-                ForEach(calendar.days, id: \.self) { day in
-                  dayView(day, showDayHeading: true)
-                }
-              #endif
-            case .month:
-              #if os(macOS)
-                if wide {
-                  expandedSidebarMonthGrid
-                  Divider().opacity(0.4)
-                  dayView(Calendar.current.startOfDay(for: calendar.date), showDayHeading: true)
-                } else {
-                  calendarGrid
-                  Divider().opacity(0.4)
-                  dayView(Calendar.current.startOfDay(for: calendar.date), showDayHeading: true)
-                }
-              #else
-                calendarGrid
-                Divider().opacity(0.4)
-                dayView(Calendar.current.startOfDay(for: calendar.date), showDayHeading: true)
-              #endif
-            case .year:
-              yearOverviewGrid
-            }
-
-            #if os(iOS)
-            // Collapsible Unscheduled tasks section with count (also a drop target to unschedule)
-            let unscheduled = unscheduledTasks
-            Divider().opacity(0.4)
-            unscheduledSection(unscheduled)
-            #endif
-          }
-          .padding(.bottom, 12)
-          .padding(.trailing, inspectorInset + (embedded ? 12 : 0))
+        if accessory {
+          let day = Calendar.current.startOfDay(for: calendar.date)
+          dayTimelineView(day, events: dayEvents(on: day), tasks: planned(day),
+            habits: w.habitRows(on: day, agenda: true))
+        } else {
+          calendarViewport
         }
-        .calendarDragSurface()
       }
-      .padding(.leading, 12)
-      .padding(.trailing, embedded ? 0 : 12)
+      .padding(.leading, accessory ? 16 : 12)
+      .padding(.trailing, accessory ? 16 : (embedded ? 0 : 12))
       .onGeometryChange(for: Bool.self) { $0.size.width - inspectorInset >= 540 } action: { wide = $0 }
-      .padding(.top, embedded ? 8 : 12)
+      .padding(.top, accessory ? 12 : (embedded ? 8 : 12))
       .padding(.bottom, 8)
       // Week cells own their hover state. Matrix and list proposals must
       // not rebuild the calendar while a task crosses between views.
@@ -520,11 +472,81 @@
         if case .timeBlockPreview = next { timePreview = next }
         else { timePreview = .none }
       }
-      .onAppear { try? calendar.connectAuthorized() }
+      .onAppear {
+        #if os(macOS)
+        if !accessory, let raw: String = w.views.read("calendar.span"), let span = AppleCalendar.Span(rawValue: raw) {
+          calendar.span = span
+        }
+        #endif
+        try? calendar.connectAuthorized()
+      }
+      .onChange(of: calendar.span) {
+        #if os(macOS)
+        if !accessory { w.views.write(calendar.span.rawValue, to: "calendar.span", afterUpdate: true) }
+        #endif
+      }
       .onDisappear { calendar.suspend() }
       .onChange(of: w.items) { if calendar.connected { calendar.reviewLinks() } }
       .onChange(of: phase) { if phase == .active { calendar.refresh() } }
       .sheet(item: $calendar.draft) { draft in BlockEditor(calendar: calendar, draft: draft).haruTooltipHost() }
+    }
+
+    private var calendarViewport: some View {
+      TaskViewport {
+        VStack(alignment: .leading, spacing: 12) {
+          if !pendingReviews.isEmpty {
+            CalendarChanges(w: w, calendar: calendar)
+          }
+
+          switch calendar.span {
+          case .day:
+            dayView(Calendar.current.startOfDay(for: calendar.date), showDayHeading: true)
+          case .week:
+            #if os(macOS)
+              if wide {
+                weekRanges
+                expandedSidebarWeekGrid
+              } else {
+                ForEach(calendar.days, id: \.self) { day in
+                  dayView(day, showDayHeading: true)
+                }
+              }
+            #else
+              ForEach(calendar.days, id: \.self) { day in
+                dayView(day, showDayHeading: true)
+              }
+            #endif
+          case .month:
+            #if os(macOS)
+              if wide {
+                expandedSidebarMonthGrid
+                Divider().opacity(0.4)
+                dayView(Calendar.current.startOfDay(for: calendar.date), showDayHeading: true)
+              } else {
+                calendarGrid
+                Divider().opacity(0.4)
+                dayView(Calendar.current.startOfDay(for: calendar.date), showDayHeading: true)
+              }
+            #else
+              calendarGrid
+              Divider().opacity(0.4)
+              dayView(Calendar.current.startOfDay(for: calendar.date), showDayHeading: true)
+            #endif
+          case .year:
+            yearOverviewGrid
+          }
+
+          #if os(iOS)
+          // Collapsible Unscheduled tasks section with count (also a drop target to unschedule)
+          let unscheduled = unscheduledTasks
+          Divider().opacity(0.4)
+          unscheduledSection(unscheduled)
+          #endif
+        }
+        .padding(.bottom, 12)
+        .padding(.trailing, inspectorInset + (embedded ? 12 : 0))
+      }
+      .calendarDragSurface()
     }
 
     private var weekStrip: some View {
@@ -1071,7 +1093,7 @@
               .foregroundStyle(isToday ? Kind.tasks.tint : .secondary)
             }
             Spacer()
-            if calendar.span == .day && !accessory {
+            if calendar.span == .day {
               NativeChoice(label: timelineMode ? "Compact agenda view" : "Hourly timeline view",
                 title: "", symbol: timelineMode ? "list.bullet" : "clock",
                 tint: timelineMode ? Kind.tasks.tint : .secondary, action: {
@@ -1087,7 +1109,7 @@
           }
         }
 
-        if calendar.span == .day && (accessory || timelineMode) {
+        if calendar.span == .day && timelineMode {
           HabitRows(w: w, rows: habits.filter { $0.plannedTime == nil }, agenda: true)
           dayTimelineView(day, events: events, tasks: tasks, habits: habits.filter { $0.plannedTime != nil })
         } else {
@@ -1220,7 +1242,7 @@
     ) -> some View {
       let cal = Calendar.current
       let startHour = 0, endHour = 24
-      let hourHeight: CGFloat = 52
+      let hourHeight = CalendarPanel.hourHeight
       let totalHours = endHour - startHour
       let gridHeight = CGFloat(totalHours) * hourHeight
       let selectedID = selectedTask?.id
@@ -1289,15 +1311,22 @@
 
       return VStack(alignment: .leading, spacing: 6) {
         if accessory {
-          Text("All-day").font(.caption).foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-            .background(Kind.tasks.tint.opacity(targetedDay == day ? 0.12 : 0))
-            .contentShape(Rectangle())
-            .calendarStringDrop { values, _ in scheduleDroppedTasks(values, on: day) }
-              isTargeted: { targetedDay = $0 ? day : nil }
+          HStack {
+            Text("All-day").font(.callout).foregroundStyle(.secondary)
+              .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+              .background(Kind.tasks.tint.opacity(targetedDay == day ? 0.12 : 0))
+              .contentShape(Rectangle())
+              .calendarStringDrop { values, _ in scheduleDroppedTasks(values, on: day) }
+                isTargeted: { targetedDay = $0 ? day : nil }
+            Button { w.openCalendarComposer(date: day) } label: {
+              Label("Add task on this day", systemImage: "plus")
+            }.labelStyle(.iconOnly).buttonStyle(.plain).haruTooltip("Add task on this day")
+          }
         }
-        if !allDayEvents.isEmpty || !tasks.isEmpty {
-          LazyVStack(alignment: .leading, spacing: 4) {
+        let due = tasks.filter { $0.taskDate?.timed != true }
+        if !allDayEvents.isEmpty || !due.isEmpty || (accessory && habits.contains { $0.plannedTime == nil }) {
+          allDayContent {
+            if accessory { HabitRows(w: w, rows: habits.filter { $0.plannedTime == nil }, agenda: true) }
             ForEach(allDayEvents) { event in
               let accent = eventColor(event)
               Text(event.title)
@@ -1307,8 +1336,10 @@
                 .padding(.vertical, 3)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(accent.opacity(0.14), in: .rect(cornerRadius: 5))
+                .overlay(alignment: .leading) {
+                  if accessory { Capsule().fill(accent).frame(width: 3).padding(.vertical, 3) }
+                }
             }
-            let due = tasks.filter { $0.taskDate?.timed != true }
             if !due.isEmpty {
               DueRows(tasks: due) { task in
                 AnyView(dayTaskRow(task, on: day, selectedID: selectedID, dueOnly: true))
@@ -1318,180 +1349,208 @@
           .padding(.bottom, 4)
         }
 
-        HourColumns(history: hourColumns) {
-          ScheduleDrawing.hours(startHour..<endHour, pitch: hourHeight)
-            .frame(maxWidth: .infinity).frame(height: gridHeight).allowsHitTesting(false)
+        hourlyContent {
+          HourColumns(history: hourColumns) {
+            ScheduleDrawing.hours(startHour..<endHour, pitch: hourHeight)
+              .frame(maxWidth: .infinity).frame(height: gridHeight).allowsHitTesting(false)
 
-          // Existing timed events
-          ForEach(timed + incoming) { task in
-            let projectedDate = datesByID[task.id]
-            if let date = projectedDate ?? (taskResize?.id == task.id ? taskResize?.date : task.taskDate) {
-              let top = yForDate(max(date.start, dayStart))
-              let height = taskHeight(date.start, date.due)
-              dayTaskRow(task, on: day, selectedID: selectedID)
-                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
-                .background(Kind.tasks.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
-                .overlay(alignment: .leading) {
-                  if date.kind == .instant { Circle().fill(Kind.tasks.tint).frame(width: 6, height: 6) }
-                }
-                .overlay(alignment: .top) {
-                  if date.kind == .timeRange && date.start >= dayStart {
-                    resizeHandle(task, leading: true, hourHeight: hourHeight)
+            // Existing timed events
+            ForEach(timed + incoming) { task in
+              let projectedDate = datesByID[task.id]
+              if let date = projectedDate ?? (taskResize?.id == task.id ? taskResize?.date : task.taskDate) {
+                let top = yForDate(max(date.start, dayStart))
+                let height = taskHeight(date.start, date.due)
+                dayTaskRow(task, on: day, selectedID: selectedID)
+                  .frame(maxWidth: .infinity, minHeight: height, maxHeight: height, alignment: .topLeading)
+                  .padding(.leading, accessory ? 8 : 0)
+                  .background(Kind.tasks.tint.opacity(accessory && date.kind == .instant ? 0 : 0.12), in: RoundedRectangle(cornerRadius: 5))
+                  .overlay(alignment: .leading) {
+                    if date.kind == .instant {
+                      Circle().fill(Kind.tasks.tint).frame(width: 6, height: 6)
+                    } else if accessory {
+                      Capsule().fill(Kind.tasks.tint).frame(width: 3).padding(.vertical, 4)
+                    }
                   }
-                }
-                .overlay(alignment: .bottom) {
-                  if date.kind == .timeRange && date.due <= dayEnd {
-                    resizeHandle(task, leading: false, hourHeight: hourHeight)
+                  .overlay(alignment: .top) {
+                    if date.kind == .timeRange && date.start >= dayStart {
+                      resizeHandle(task, leading: true, hourHeight: hourHeight)
+                    }
                   }
-                }
-                .overlay(alignment: .trailing) {
-                  if projectedDate != nil {
-                    Text(date.start, style: .time).font(.caption.monospacedDigit()).padding(.trailing, 40)
+                  .overlay(alignment: .bottom) {
+                    if date.kind == .timeRange && date.due <= dayEnd {
+                      resizeHandle(task, leading: false, hourHeight: hourHeight)
+                    }
                   }
-                }
-                .background { if projectedDate != nil { Landing() } }
-                .hourPosition(top, height, key: 0, id: "task:" + task.id.uuidString,
-                  hidden: liftedIDs.contains(task.id) && snapStart == nil)
-            }
-          }
-          ForEach(timedEvents) { event in
-            let accent = eventColor(event)
-            let proposed = movingEvent == event.identifier ? snapStart : nil
-            let displayedStart = proposed ?? event.start
-            let topY = max(0, yForDate(displayedStart))
-            let baseMinutes = max(15, Int(event.end.timeIntervalSince(event.start) / 60))
-            let displayMinutes = liveResizeMinutes[event.id] ?? baseMinutes
-            let blockHeight = max(22, CGFloat(displayMinutes) / 60.0 * hourHeight)
-
-            ZStack(alignment: .bottom) {
-              let stamp = "\(displayedStart.formatted(date: .omitted, time: .shortened)) · \(displayMinutes)m"
-              ScheduleDrawing.event(event.title, detail: stamp, tint: accent)
-              .frame(maxWidth: .infinity, maxHeight: .infinity)
-              .accessibilityElement(children: .ignore)
-              .accessibilityLabel(event.title)
-              .accessibilityValue(stamp)
-              .contentShape(Rectangle())
-              .sourceDragSource(
-                payload: { eventDragPayload(event) },
-                onBegin: { _ in
-                  dragCoordinator.beginEventDrag(payload: event.identifier,
-                    durationMinutes: displayMinutes, sourceScope: dragScope)
-                },
-                onEnd: { ok in
-                  if dragCoordinator.activeEventPayload == event.identifier {
-                    dragCoordinator.endDrag(committed: ok)
+                  .overlay(alignment: .trailing) {
+                    if projectedDate != nil {
+                      Text(date.start, style: .time).font(.caption.monospacedDigit()).padding(.trailing, 40)
+                    }
                   }
-                },
-                preview: { size in
-                  CalendarTimeBlockPreview(
-                    title: event.title,
-                    timeMinutes: "\(event.start.formatted(date: .omitted, time: .shortened)) · \(displayMinutes)m",
-                    accent: accent,
-                    measured: size)
-                }
-              )
-
-              // Direct-manipulation bottom edge resize handle for Haru task blocks
-              if let taskID = event.task, let task = w.item(taskID) {
-                ScheduleTracking(mode: .vertical) { value, ended in
-                  let delta = Int((value.dy / hourHeight) * 60)
-                  let snap = DragDropTuning.calendarSnapMinutes
-                  let minutes = max(15, ((baseMinutes + delta) / snap) * snap)
-                  liveResizeMinutes[event.id] = ended ? nil : minutes
-                  if ended, !value.cancelled, minutes != baseMinutes {
-                    calendar.resize(event, task: task, minutes: minutes)
-                  }
-                }
-                .frame(height: 8)
+                  .background { if projectedDate != nil { Landing() } }
+                  .hourPosition(top, height, key: 0, id: "task:" + task.id.uuidString,
+                    hidden: liftedIDs.contains(task.id) && snapStart == nil)
               }
             }
-            .frame(height: blockHeight)
-            .background { if proposed != nil { Landing() } }
-            .hourPosition(topY, blockHeight, key: 1, id: "event:" + event.identifier)
-          }
+            ForEach(timedEvents) { event in
+              let accent = eventColor(event)
+              let proposed = movingEvent == event.identifier ? snapStart : nil
+              let displayedStart = proposed ?? event.start
+              let topY = max(0, yForDate(displayedStart))
+              let baseMinutes = max(15, Int(event.end.timeIntervalSince(event.start) / 60))
+              let displayMinutes = liveResizeMinutes[event.id] ?? baseMinutes
+              let blockHeight = max(22, CGFloat(displayMinutes) / 60.0 * hourHeight)
 
-          ForEach(habits) { habit in
-            if let originalTime = habit.plannedTime {
-              // String record IDs need not parse as UUIDs. Two missing UUIDs never identify a drag.
-              let habitPayload = "haru-habit|" + habit.record.id + "|" + HabitGoal.dayKey(day)
-              let proposed = movingHabit != nil && dragCoordinator.localPayload == habitPayload ? snapStart : nil
-              let time = proposed ?? originalTime
-              let durationMinutes = max(15, habit.record.habit?.duration ?? 30)
-              let height = max(30, CGFloat(durationMinutes) * hourHeight / 60)
-              TimedHabitLine(w: w, progress: habit, time: time)
-                .frame(height: height)
-              .background(Kind.tasks.tint.opacity(0.12), in: .rect(cornerRadius: 6))
-              .sourceDragSource(
-                payload: { habitPayload },
-                onBegin: { _ in
-                  dragCoordinator.beginHabitDrag(
-                    id: UUID(uuidString: habit.record.id) ?? UUID(),
-                    durationMinutes: durationMinutes,
-                    sourceScope: dragScope
-                  )
-                },
-                onEnd: { dragCoordinator.endDrag(committed: $0) },
-                preview: { size in
-                  CalendarTimeBlockPreview(
-                    title: habit.record.name,
-                    timeMinutes: "\(time.formatted(date: .omitted, time: .shortened)) · \(durationMinutes)m",
-                    accent: Kind.tasks.tint,
-                    measured: size)
+              ZStack(alignment: .bottom) {
+                let stamp = "\(displayedStart.formatted(date: .omitted, time: .shortened)) · \(displayMinutes)m"
+                ScheduleDrawing.event(event.title, detail: stamp, tint: accent, outlined: !accessory)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(event.title)
+                .accessibilityValue(stamp)
+                .contentShape(Rectangle())
+                .sourceDragSource(
+                  payload: { eventDragPayload(event) },
+                  onBegin: { _ in
+                    dragCoordinator.beginEventDrag(payload: event.identifier,
+                      durationMinutes: displayMinutes, sourceScope: dragScope)
+                  },
+                  onEnd: { ok in
+                    if dragCoordinator.activeEventPayload == event.identifier {
+                      dragCoordinator.endDrag(committed: ok)
+                    }
+                  },
+                  preview: { size in
+                    CalendarTimeBlockPreview(
+                      title: event.title,
+                      timeMinutes: "\(event.start.formatted(date: .omitted, time: .shortened)) · \(displayMinutes)m",
+                      accent: accent,
+                      measured: size)
+                  }
+                )
+
+                // Direct-manipulation bottom edge resize handle for Haru task blocks
+                if let taskID = event.task, let task = w.item(taskID) {
+                  ScheduleTracking(mode: .vertical) { value, ended in
+                    let delta = Int((value.dy / hourHeight) * 60)
+                    let snap = DragDropTuning.calendarSnapMinutes
+                    let minutes = max(15, ((baseMinutes + delta) / snap) * snap)
+                    liveResizeMinutes[event.id] = ended ? nil : minutes
+                    if ended, !value.cancelled, minutes != baseMinutes {
+                      calendar.resize(event, task: task, minutes: minutes)
+                    }
+                  }
+                  .frame(height: 8)
                 }
-              )
+              }
+              .frame(height: blockHeight)
               .background { if proposed != nil { Landing() } }
-              .hourPosition(max(0, yForDate(time)), height, key: 2, id: habitPayload)
+              .hourPosition(topY, blockHeight, key: 1, id: "event:" + event.identifier)
             }
-          }
 
-        }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: snapStart)
-        .frame(height: gridHeight)
-        .contentShape(Rectangle())
-        .calendarHourlyDrop(
-          of: [.plainText, .utf8PlainText, .text, .url],
-          delegate: SpatialStringDropDelegate(
-            onEntered: updatePreview,
-            onUpdated: { loc in
-              updatePreview(loc)
-              return .move
-            },
-            onExited: {
-              dragCoordinator.clearProposalIfMatching(from: dragScope) { proposal in
-                if case .timeBlockPreview(let d, _, _, _) = proposal {
-                  return cal.isDate(d, inSameDayAs: day)
-                }
-                return false
+            ForEach(habits) { habit in
+              if let originalTime = habit.plannedTime {
+                // String record IDs need not parse as UUIDs. Two missing UUIDs never identify a drag.
+                let habitPayload = "haru-habit|" + habit.record.id + "|" + HabitGoal.dayKey(day)
+                let proposed = movingHabit != nil && dragCoordinator.localPayload == habitPayload ? snapStart : nil
+                let time = proposed ?? originalTime
+                let durationMinutes = max(15, habit.record.habit?.duration ?? 30)
+                let height = max(30, CGFloat(durationMinutes) * hourHeight / 60)
+                TimedHabitLine(w: w, progress: habit, time: time)
+                  .frame(height: height)
+                .background(Kind.tasks.tint.opacity(0.12), in: .rect(cornerRadius: 6))
+                .sourceDragSource(
+                  payload: { habitPayload },
+                  onBegin: { _ in
+                    dragCoordinator.beginHabitDrag(
+                      id: UUID(uuidString: habit.record.id) ?? UUID(),
+                      durationMinutes: durationMinutes,
+                      sourceScope: dragScope
+                    )
+                  },
+                  onEnd: { dragCoordinator.endDrag(committed: $0) },
+                  preview: { size in
+                    CalendarTimeBlockPreview(
+                      title: habit.record.name,
+                      timeMinutes: "\(time.formatted(date: .omitted, time: .shortened)) · \(durationMinutes)m",
+                      accent: Kind.tasks.tint,
+                      measured: size)
+                  }
+                )
+                .background { if proposed != nil { Landing() } }
+                .hourPosition(max(0, yForDate(time)), height, key: 2, id: habitPayload)
               }
-            },
-            onPerform: { values, loc in
-              let start = dateForY(loc.y)
-              let local = dragCoordinator.localPayload != nil
-              if local { dragCoordinator.beginSettlement() }
-              let ok: Bool
-              if let result = w.dropHabit(values, on: start, timed: true) {
-                ok = result
-              } else if let eventID = dragCoordinator.activeEventPayload {
-                ok = calendar.moveEvent(identifier: eventID, to: start)
-              } else {
-                let dropped = w.droppedTasks(from: values, expandSelection: dragCoordinator.localPayload != nil)
-                if dropped.isEmpty {
-                  ok = false
-                } else {
-                  let dates = TaskDate.hourlyDrops(dropped, at: start)
-                  var changes = [String: TaskDate]()
-                  for (task, date) in zip(dropped, dates) { changes[task.id.uuidString] = date }
-                  ok = w.change(dropped, "schedule", .taskDates(changes), fromDrop: true)
-                }
-              }
-              dragCoordinator.clearProposalIfMatching(from: dragScope) { _ in true }
-              timePreview = .none
-              timedTaskIDs = []
-              if !local { dragCoordinator.endDrag(committed: ok) }
-              return ok
             }
+
+          }
+          .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: snapStart)
+          .frame(height: gridHeight)
+          .contentShape(Rectangle())
+          .calendarHourlyDrop(
+            of: [.plainText, .utf8PlainText, .text, .url],
+            delegate: SpatialStringDropDelegate(
+              onEntered: updatePreview,
+              onUpdated: { loc in
+                updatePreview(loc)
+                return .move
+              },
+              onExited: {
+                dragCoordinator.clearProposalIfMatching(from: dragScope) { proposal in
+                  if case .timeBlockPreview(let d, _, _, _) = proposal {
+                    return cal.isDate(d, inSameDayAs: day)
+                  }
+                  return false
+                }
+              },
+              onPerform: { values, loc in
+                let start = dateForY(loc.y)
+                let local = dragCoordinator.localPayload != nil
+                if local { dragCoordinator.beginSettlement() }
+                let ok: Bool
+                if let result = w.dropHabit(values, on: start, timed: true) {
+                  ok = result
+                } else if let eventID = dragCoordinator.activeEventPayload {
+                  ok = calendar.moveEvent(identifier: eventID, to: start)
+                } else {
+                  let dropped = w.droppedTasks(from: values, expandSelection: dragCoordinator.localPayload != nil)
+                  if dropped.isEmpty {
+                    ok = false
+                  } else {
+                    let dates = TaskDate.hourlyDrops(dropped, at: start)
+                    var changes = [String: TaskDate]()
+                    for (task, date) in zip(dropped, dates) { changes[task.id.uuidString] = date }
+                    ok = w.change(dropped, "schedule", .taskDates(changes), fromDrop: true)
+                  }
+                }
+                dragCoordinator.clearProposalIfMatching(from: dragScope) { _ in true }
+                timePreview = .none
+                timedTaskIDs = []
+                if !local { dragCoordinator.endDrag(committed: ok) }
+                return ok
+              }
+            )
           )
-        )
+        }
+      }
+    }
+
+    @ViewBuilder private func allDayContent<Rows: View>(@ViewBuilder rows: () -> Rows) -> some View {
+      if accessory {
+        let content = VStack(alignment: .leading, spacing: 4, content: rows)
+        ViewThatFits(in: .vertical) {
+          content.fixedSize(horizontal: false, vertical: true)
+          ScrollView { content }
+        }.frame(maxHeight: 108)
+      } else {
+        LazyVStack(alignment: .leading, spacing: 4, content: rows)
+      }
+    }
+
+    @ViewBuilder private func hourlyContent<Grid: View>(@ViewBuilder grid: () -> Grid) -> some View {
+      if accessory {
+        let content = grid()
+        TaskViewport { content.padding(.bottom, 12) }.calendarDragSurface()
+      } else {
+        grid()
       }
     }
 
@@ -1508,7 +1567,7 @@
         if isCurrentTask {
           RoundedRectangle(cornerRadius: 6)
             .fill(Kind.tasks.tint.opacity(0.11))
-            .stroke(Kind.tasks.tint.opacity(0.45), lineWidth: 1)
+            .stroke(Kind.tasks.tint.opacity(accessory ? 0 : 0.45), lineWidth: 1)
         }
       }
       .contentShape(Rectangle())

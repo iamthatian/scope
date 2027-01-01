@@ -81,6 +81,9 @@ final class TaskSidebarHost: NSView, HoverBarrier {
       ? (visible ? offset : 0) : (layer.presentation()?.transform.m41 ?? 0)
     host.isHidden = false
     let slide = CALayer.sidebarTranslation(from: start, to: visible ? 0 : offset)
+    // Use the same time base for the first sample and the committed animation.
+    // A deferred transaction can otherwise shift the start after motion begins.
+    slide.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil)
     // Hold the closing position until AppKit releases the hosted controls.
     slide.fillMode = .forwards
     slide.isRemovedOnCompletion = visible

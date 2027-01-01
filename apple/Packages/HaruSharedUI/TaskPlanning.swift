@@ -384,17 +384,10 @@
         HaruButton("Reopen", systemImage: "arrow.uturn.backward") { w.change([row], "restore") }
       } else if row.completed == nil {
         Divider()
-        if row.focusStart != nil {
-          HaruButton("Stop focus timer", systemImage: "stop.circle") { w.change([row], "stop") }
-        } else {
-          HaruButton("Start focus timer", systemImage: "timer") { w.change([row], "focus") }
-          HaruActionGroup("Start Pomodoro", systemImage: "clock.badge.checkmark") {
-            ForEach([15, 25, 50], id: \.self) { minutes in
-              HaruButton("\(minutes) min × 4") {
-                if w.change([row], "focus", .number(minutes)) { w.show(.focus) }
-              }
-            }
-          }
+        if w.canRequestFocus(for: row.id) {
+          HaruButton("Start focus", systemImage: "play.fill") { w.requestFocus(for: row.id) }
+        } else if w.focusOwner.activeFocusTask?.id == row.id {
+          HaruButton("Manage focus session", systemImage: "timer") { w.requestFocus() }
         }
         Divider()
         HaruButton("Repeat…", systemImage: "repeat") { w.repeatTask = row }
@@ -613,6 +606,9 @@
         HaruButton("Restore", systemImage: "arrow.uturn.backward") { w.trash(row) }
       } else {
         if isSingle {
+          if w.canRequestFocus(for: row.id) {
+            HaruButton("Start focus", systemImage: "play.fill") { w.requestFocus(for: row.id) }
+          }
           if row.recurrence != nil && !isClosed {
             HaruButton("Track as habit", systemImage: "repeat.circle") { w.trackHabit(row) }
           }

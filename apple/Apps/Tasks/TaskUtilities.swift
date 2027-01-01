@@ -7,11 +7,11 @@ struct TaskUtilities: View {
 
   var body: some View {
     HStack(spacing: 2) {
+      if owner === w && owner.hasActiveFocus { FocusControl(w: owner) }
       if owner.secondPane != nil {
         Button { owner.closePane(w) } label: { Image(systemName: "xmark").frame(width: 26, height: 26) }
           .buttonStyle(.plain).accessibilityLabel("Close pane").haruTooltip("Close pane")
       } else {
-        FocusControl(w: owner)
         Button { w.accessoryVisible.toggle() } label: {
           ZStack(alignment: .trailing) {
             RoundedRectangle(cornerRadius: 2).stroke(lineWidth: 1.2).frame(width: 16, height: 12)

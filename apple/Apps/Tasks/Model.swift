@@ -1428,7 +1428,58 @@ enum Scope: String, CaseIterable {
     get { displayState.preferences.timelineCompleted ?? false }
     set { update(\.timelineCompleted, newValue); recordsChanged() }
   }
-  @Published var focusPresented = false
+  enum FocusPresentationRequest: Equatable {
+    case start(taskID: UUID)
+    case startFromCollection(taskID: UUID)
+    case manageActiveSession
+  }
+  @Published var focusRequest: FocusPresentationRequest?
+
+  var focusOwner: TaskList { sourceLibrary as? TaskList ?? self }
+
+  func focusBinding(_ request: FocusPresentationRequest) -> Binding<Bool> {
+    Binding(get: { self.focusRequest == request }, set: { presented in
+      if !presented && self.focusRequest == request { self.focusRequest = nil }
+    })
+  }
+
+  var requestedFocusTask: UUID? {
+    switch focusRequest {
+    case .start(let id), .startFromCollection(let id): id
+    default: nil
+    }
+  }
+
+  func canRequestFocus(for id: UUID) -> Bool {
+    guard !focusOwner.hasActiveFocus, let task = item(id), !task.trashed,
+      task.completed == nil, task.canceled == nil, !isReadOnly(id) else { return false }
+    if case .tasks = contextualSelection { return false }
+    return true
+  }
+
+  var canOpenFocus: Bool {
+    let owner = focusOwner
+    return owner.hasActiveFocus || owner.prospectiveFocusTarget.map { owner.activePane.canRequestFocus(for: $0) } == true
+  }
+
+  func requestFocus(for taskID: UUID? = nil, fromDuration: Bool = false) {
+    let owner = focusOwner
+    let pane = taskID == nil ? owner.activePane : self
+    let presenter: TaskList
+    let request: FocusPresentationRequest
+    if owner.hasActiveFocus {
+      presenter = owner
+      request = .manageActiveSession
+    } else {
+      guard let id = taskID ?? owner.prospectiveFocusTarget, pane.canRequestFocus(for: id) else { return }
+      presenter = pane
+      request = fromDuration || pane.showsTaskDetail ? .start(taskID: id) : .startFromCollection(taskID: id)
+    }
+    presenter.focusRequest = request
+    #if os(iOS)
+      presenter.review = .focus
+    #endif
+  }
   @Published var rightSidebarVisible: Bool = UserDefaults.standard.object(
     forKey: "TaskRightSidebarVisible") as? Bool ?? false {
     didSet {
@@ -1815,12 +1866,7 @@ enum Scope: String, CaseIterable {
     case .timeline: if supportsTimeline { layout = .timeline }
     case .matrix: layout = .matrix
     case .dependencies: layout = .graph
-    case .focus:
-      #if os(macOS)
-        focusPresented = true
-      #else
-        review = mode
-      #endif
+    case .focus: requestFocus()
     case .review:
       #if os(macOS)
         rightSidebarVisible = true

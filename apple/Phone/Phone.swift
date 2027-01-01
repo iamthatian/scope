@@ -443,42 +443,11 @@ struct PhoneHome: View {
           .fontWeight(.semibold)
       }
       #if TASKS
+        if w.hasActiveFocus {
+          Button { w.requestFocus() } label: { FocusLabel(w: w) }
+            .accessibilityLabel("Manage focus session")
+        }
         if !w.selecting {
-          Button {
-            w.show(.focus)
-          } label: {
-            if let active = w.activeFocusTask, let start = active.focusStart {
-              let phases = (try? FocusPhase.plan(active)) ?? []
-              TimelineView(.periodic(from: .now, by: 1)) { clock in
-                HStack(spacing: 4) {
-                  Circle().fill(Kind.tasks.tint).frame(width: 6, height: 6)
-                  if let phase = phases.first(where: { $0.end > clock.date }) {
-                    Text(phase.end, style: .timer).font(.caption.weight(.semibold).monospacedDigit())
-                  } else {
-                    Text(start, style: .timer).font(.caption.weight(.semibold).monospacedDigit())
-                  }
-                }
-                .foregroundStyle(Kind.tasks.tint)
-              }
-            } else if let session = w.standaloneFocus {
-              TimelineView(.periodic(from: .now, by: 1)) { clock in
-                HStack(spacing: 4) {
-                  Circle().fill(Kind.tasks.tint).frame(width: 6, height: 6)
-                  if let end = session.endDate, end > clock.date {
-                    Text(end, style: .timer).font(.caption.weight(.semibold).monospacedDigit())
-                  } else {
-                    Text(session.start, style: .timer).font(.caption.weight(.semibold).monospacedDigit())
-                  }
-                }
-                .foregroundStyle(Kind.tasks.tint)
-              }
-            } else {
-              Image(systemName: "timer")
-            }
-          }
-          .haruTooltip(String(localized: "Focus"))
-          .accessibilityLabel("Focus")
-
           Button {
             w.show(.review)
           } label: {
@@ -794,7 +763,6 @@ struct PhoneHome: View {
   private var extraTabOptions: [HaruSelectionOption<String>] {
     var options = [HaruSelectionOption(id: "", title: "None")]
     #if TASKS
-      options.append(.init(id: "Focus", title: "Focus"))
       options.append(.init(id: "Matrix", title: "Matrix"))
     #elseif NOTES
       options.append(.init(id: "Pinned", title: "Pinned"))
@@ -811,9 +779,7 @@ struct PhoneHome: View {
 
   @ViewBuilder private var extraTab: some View {
     #if TASKS
-      if favorite == "Focus" {
-        NavigationStack { FocusSessions(w: w).navigationTitle("Focus") }
-      } else if favorite == "Matrix" {
+      if favorite == "Matrix" {
         NavigationStack {
           PriorityMatrix(
             w: w,
@@ -930,7 +896,7 @@ struct PhoneHome: View {
       })
       pages.append(.init(.directory, String(localized: "Journals"), "books.vertical") { directory })
     #endif
-    if !favorite.isEmpty && (favoriteGroup != nil || ["Matrix", "Focus", "Pinned", "Favorites"].contains(favorite)) {
+    if !favorite.isEmpty && (favoriteGroup != nil || ["Matrix", "Pinned", "Favorites"].contains(favorite)) {
       pages.append(.init(.shortcut, extraLabel, "star") { extraTab })
     }
     return pages
@@ -1065,6 +1031,7 @@ struct PhoneHome: View {
         return w.handleKey(key)
       }
       .taskPanels(w)
+      .onAppear { if favorite == "Focus" { favorite = "" } }
       .sheet(item: $w.review) { mode in TaskReview(w: w, mode: mode).haruTooltipHost() }
     #endif
     .transaction { if reduceMotion { $0.disablesAnimations = true } }

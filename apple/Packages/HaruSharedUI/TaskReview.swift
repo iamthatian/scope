@@ -7,13 +7,6 @@
     @Entry var taskInspectorInset: CGFloat = 0
   }
 
-  struct TaskControlsBottom: PreferenceKey {
-    static var defaultValue: Anchor<CGPoint>? { nil }
-    static func reduce(value: inout Anchor<CGPoint>?, nextValue: () -> Anchor<CGPoint>?) {
-      value = nextValue() ?? value
-    }
-  }
-
   enum TaskLayout: String, CaseIterable {
     case list = "List"
     case calendar = "Calendar"
@@ -72,30 +65,49 @@
     }
   }
 
+  struct TaskDisplaySelect<ID: Hashable>: View {
+    let label: LocalizedStringResource
+    let selection: ID
+    let options: [HaruSelectionOption<ID>]
+    let popoverID: String
+    let onSelect: (ID) -> Void
+
+    var body: some View {
+      HStack(spacing: 0) {
+        Text(label)
+          .font(HaruTypography.compactControl)
+          .foregroundStyle(HaruColors.textPrimary)
+          .accessibilityHidden(true)
+        Spacer(minLength: 8)
+        HaruSelect(
+          label: String(localized: label), selection: selection, options: options,
+          variant: .inline, scale: .compact, popoverID: popoverID,
+          tooltipPolicy: .whenTruncated, chevron: .down, allowNesting: true,
+          onSelect: onSelect
+        )
+      }
+    }
+  }
+
   struct TaskDisplayPopover: View {
     @ObservedObject var w: TaskList
 
-    private var layoutOptions: [HaruSelectionOption<TaskLayout>] {
+    private var layoutOptions: [HaruSegmentedControl<TaskLayout>.Segment] {
       var layouts: [TaskLayout] = [.list, .board, .timeline, .matrix, .graph]
       #if os(macOS)
         layouts.insert(.calendar, at: 2)
       #endif
       if !w.supportsTimeline { layouts.removeAll { $0 == .timeline } }
       return layouts.map { layout in
-        HaruSelectionOption(
-          id: layout,
-          title: layout.rawValue,
-          systemImage: layout.icon
-        )
+        .init(layout, title: layout.rawValue, systemImage: layout.icon)
       }
     }
 
     var body: some View {
-      VStack(alignment: .leading, spacing: 16) {
-        HaruSelect(label: "Layout", selection: w.layout, options: layoutOptions,
-          variant: .subtle, scale: .compact, popoverID: "tasks-layout", expand: true,
-          allowNesting: true) { w.layout = $0 }
-          .frame(height: 32)
+      VStack(alignment: .leading, spacing: HaruMetrics.Display.sectionSpacing) {
+        HaruSegmentedControl(segments: layoutOptions, selection: $w.layout, expand: true, iconOnly: true)
+          .accessibilityElement(children: .contain)
+          .accessibilityLabel("Layout")
         switch w.layout {
         case .list: TaskListDisplay(w: w)
         case .board: TaskBoardDisplay(w: w)

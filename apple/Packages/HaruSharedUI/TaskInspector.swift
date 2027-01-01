@@ -189,20 +189,15 @@
     }
 
     private var minimalEmptyState: some View {
-      VStack(spacing: 8) {
-        Image(systemName: "info.circle")
-          .font(.system(size: 22, weight: .light))
-          .foregroundStyle(.tertiary)
-        Text("No task selected")
-          .font(.callout.weight(.medium))
+      VStack(alignment: .leading, spacing: 6) {
+        Text("Properties").font(.headline)
+        Text("Select a task to view its properties.")
+          .font(.callout)
           .foregroundStyle(.secondary)
-        Text("Select a task to inspect its properties.")
-          .font(.caption)
-          .foregroundStyle(.tertiary)
-          .multilineTextAlignment(.center)
+          .fixedSize(horizontal: false, vertical: true)
       }
-      .frame(maxWidth: .infinity)
-      .padding(20)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(16)
     }
 
     private func minimalSelectionState(count: Int) -> some View {
@@ -265,8 +260,7 @@
           TaskPropertiesContent(w: w, row: row)
           TaskMetadataFooter(w: w, row: row).padding(.top, 12)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(16)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
       }
       .frame(maxHeight: contentHeight, alignment: .top)
@@ -508,6 +502,28 @@
               onClear: { w.binding(row, \.estimate).wrappedValue = nil },
               onCommit: { w.binding(row, \.estimate).wrappedValue = $0 }
             )
+            TaskFocusStart(w: w, row: row)
+          }
+          if let sessions = row.sessions, !sessions.isEmpty {
+            let seconds = sessions.reduce(0.0) { $0 + max(0, $1.end.timeIntervalSince($1.start)) }
+            DisclosureGroup {
+              ForEach(Array(sessions.reversed().enumerated()), id: \.offset) { _, session in
+                HStack {
+                  Text(session.start, format: .dateTime.month().day().hour().minute())
+                  Spacer()
+                  Text(Duration.seconds(max(0, session.end.timeIntervalSince(session.start)))
+                    .formatted(.time(pattern: .hourMinuteSecond)))
+                }
+              }
+            } label: {
+              if seconds < 60 {
+                Text("\(Int(seconds))s tracked")
+              } else {
+                Text("\(formatTaskDuration(Int(seconds / 60))) tracked")
+              }
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
           }
           if row.legacySchedule?.needsReview == true {
             Label("Review migrated dates", systemImage: "exclamationmark.triangle")
@@ -1592,8 +1608,7 @@
           TaskCreatedDate(date: project.created)
 
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(16)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
       }
       .environment(\.nativeInspectorControls, true)
@@ -1614,10 +1629,45 @@
     }
   }
 
-  /// Contextual Focus view shared across macOS Focus sidebar and iOS Focus sheet/tab.
-  /// Automatically inherits the selected/opened task without any task selector dropdown,
-  /// supports independent sessions when nothing or multiple tasks are selected,
-  /// and locks the task association when a session starts.
+  private struct TaskFocusStart: View {
+    @ObservedObject var w: TaskList
+    let row: Todo
+    #if os(iOS)
+      @InspectorState private var showingSetup = false
+    #endif
+
+    var body: some View {
+      if w.focusOwner.activeFocusTask?.id == row.id {
+        Label(w.focusOwner.focusPausedAt == nil ? "Focusing" : "Paused",
+              systemImage: w.focusOwner.focusPausedAt == nil ? "timer" : "pause.circle")
+          .font(.caption)
+          .foregroundStyle(Kind.tasks.tint)
+      } else if w.canRequestFocus(for: row.id) {
+        Button {
+          #if os(macOS)
+            w.requestFocus(for: row.id, fromDuration: true)
+          #else
+            showingSetup = true
+          #endif
+        } label: {
+          Image(systemName: "play.fill").frame(minWidth: 26, minHeight: 26).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Start focus")
+        .haruTooltip(String(localized: "Start focus"))
+        #if os(macOS)
+          .haruRowPopover(requested: w.focusBinding(.start(taskID: row.id)), allowNesting: true) { _ in
+            TaskFocusView(w: w, target: row.id).frame(width: 320, height: 410)
+          }
+        #else
+          .haruAnchoredPopover(id: "task-focus-\(row.id)", isPresented: $showingSetup, allowNesting: true) {
+            TaskFocusView(w: w, target: row.id).frame(idealWidth: 320, idealHeight: 410)
+          }
+        #endif
+      }
+    }
+  }
+
   struct TaskFocusView: View {
     @ObservedObject var w: TaskList
     var target: UUID? = nil
@@ -1631,13 +1681,12 @@
     }
 
     private var canStart: Bool {
-      guard let target else { return true }
-      guard let task = w.item(target) else { return false }
-      return !task.trashed && task.completed == nil && task.canceled == nil && !w.isReadOnly(target)
+      guard let target else { return false }
+      return w.canRequestFocus(for: target)
     }
 
     private var prospectiveTask: Todo? {
-      (target ?? w.prospectiveFocusTarget).flatMap { w.item($0) }
+      target.flatMap { w.item($0) }
     }
 
     private struct HistoryEntry: Identifiable {
@@ -1649,7 +1698,7 @@
 
     private var recentSessions: [HistoryEntry] {
       let taskEntries = w.items
-        .filter { !$0.trashed }
+        .filter { !$0.trashed && (target == nil || $0.id == target) }
         .flatMap { task in
           (task.sessions ?? []).enumerated().map { index, session in
             HistoryEntry(
@@ -1668,7 +1717,7 @@
           end: record.end
         )
       }
-      return (taskEntries + standaloneEntries).sorted { $0.end > $1.end }
+      return (target == nil ? taskEntries + standaloneEntries : taskEntries).sorted { $0.end > $1.end }
     }
 
     private var idleTimerText: String {
@@ -1683,7 +1732,7 @@
             activeTaskSessionView(active: active, start: start)
           } else if let standalone = w.standaloneFocus {
             activeStandaloneSessionView(session: standalone)
-          } else {
+          } else if target != nil {
             idleSessionView
           }
 
@@ -1757,7 +1806,7 @@
           }
           .buttonStyle(.plain)
           .haruTooltip(String(localized: "Adjust focus duration"))
-          .haruAnchoredPopover(id: "task-focus-duration", isPresented: $editingDuration, edge: .bottom) {
+          .haruAnchoredPopover(id: "task-focus-duration", isPresented: $editingDuration, edge: .bottom, allowNesting: true) {
             VStack(alignment: .leading, spacing: 10) {
               HaruNumberField(
                 title: "Focus duration", value: Double(length), range: 1...120,
@@ -1782,7 +1831,7 @@
           }
         }
 
-        if let name = prospectiveTask?.name ?? w.prospectiveHabit?.name {
+        if let name = prospectiveTask?.name {
           Text(name)
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -1790,7 +1839,11 @@
         }
 
         Button {
-          _ = w.startFocus(mode: mode, minutes: length, target: target)
+          guard let target, canStart else { return }
+          if w.focusOwner.startFocus(mode: mode, minutes: length, target: target) {
+            w.focusRequest = nil
+            if w.review == .focus { w.review = nil }
+          }
         } label: {
           Text("Start focus")
             .frame(maxWidth: .infinity)
