@@ -96,8 +96,7 @@ struct PhoneDetail: View {
         Divider()
         #if TASKS
           TaskSubtasksSection(w: w, row: row) { open($0.id) }
-          Divider()
-          TaskActivitySection(w: w, row: row)
+          TaskCommentsSection(w: w, row: row)
         #else
           DisclosureGroup("Organize and link") {
             VStack(alignment: .leading, spacing: 16) {
@@ -174,7 +173,11 @@ struct PhoneDetail: View {
           }
         }
         #if TASKS
-          if !row.trashed {
+          if row.trashed {
+            ToolbarItem(placement: .topBarTrailing) {
+              TaskMetadataFooter(w: w, row: row)
+            }
+          } else {
             ToolbarItem(placement: .topBarTrailing) {
               HaruButton("Properties", systemImage: "slider.horizontal.3") {
                 showingProperties = true
@@ -200,8 +203,8 @@ struct PhoneDetail: View {
             PhoneNavigation(w: w, open: open)
             #if TASKS
               HaruButton(row.completed == nil ? "Complete" : "Reopen") { w.toggle(row) }
-                .keyboardShortcut(.return, modifiers: .command).disabled(row.trashed)
-              TaskOptions(w: w, row: row)
+                .keyboardShortcut(.return, modifiers: .command).disabled(row.trashed || w.isReadOnly(row.id))
+              TaskOptions(w: w, row: row).disabled(row.trashed || w.isReadOnly(row.id))
               HaruButton("Copy link", systemImage: "link") { w.copyLinks([row]) }
               TaskIdentifierActions(w: w, row: row)
               if row.revision > 0 && !row.trashed {
@@ -210,7 +213,7 @@ struct PhoneDetail: View {
                   closeDetail()
                 }
               }
-              HaruButton("Duplicate") { w.duplicate(row) }
+              HaruButton("Duplicate") { w.duplicate(row) }.disabled(row.trashed || w.isReadOnly(row.id))
             #endif
             if row.revision > 0 {
               HaruButton(

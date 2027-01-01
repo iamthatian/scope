@@ -3,15 +3,22 @@ import SwiftUI
 struct FocusControl: View {
   @ObservedObject var w: TaskList
 
+  var target: UUID? = nil
+
   var body: some View {
     Button { w.focusPresented.toggle() } label: {
-      FocusLabel(w: w).padding(.horizontal, 6).frame(height: 26).contentShape(Rectangle())
+      HStack(spacing: 6) {
+        FocusLabel(w: w)
+        if target != nil && !w.hasActiveFocus {
+          Text("Start focus").font(.callout).foregroundStyle(.secondary)
+        }
+      }.padding(.horizontal, 6).frame(height: 26).contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Focus")
     .haruTooltip("Focus")
     .haruAnchoredPopover(id: "task-focus-panel", isPresented: $w.focusPresented) {
-      TaskFocusView(w: w).frame(width: 320, height: 410)
+      TaskFocusView(w: w, target: target).frame(width: 320, height: 410)
     }
   }
 }

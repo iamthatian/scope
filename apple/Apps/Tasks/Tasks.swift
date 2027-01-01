@@ -33,37 +33,6 @@ extension Scope {
   var icon: String { navigationAppearance.symbol }
   var color: Color { navigationAppearance.color }
 }
-private struct SidebarResizeHandle: View {
-  @Binding var width: Double
-  let minWidth: CGFloat
-  let maxWidth: CGFloat
-  @SwiftUI.State private var dragStartWidth: CGFloat?
-  @SwiftUI.State private var hovering = false
-
-  var body: some View {
-    Rectangle()
-      .fill(hovering || dragStartWidth != nil ? Kind.tasks.tint.opacity(0.4) : HaruColors.divider)
-      .frame(width: hovering || dragStartWidth != nil ? 2 : 1)
-      .frame(width: 5)
-      .frame(maxHeight: .infinity)
-      .contentShape(Rectangle())
-      .onHover { inside in
-        hovering = inside
-        if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-      }
-      .gesture(
-        DragGesture(minimumDistance: 1, coordinateSpace: .global)
-          .onChanged { value in
-            if dragStartWidth == nil { dragStartWidth = CGFloat(width) }
-            let start = dragStartWidth ?? CGFloat(width)
-            width = Double(min(maxWidth, max(minWidth, start + value.translation.width)))
-          }
-          .onEnded { _ in dragStartWidth = nil }
-      )
-      .padding(.horizontal, -2)
-  }
-}
-
 struct Product: View {
   static let kind = Kind.tasks
   static let width: CGFloat = 1020
@@ -73,20 +42,8 @@ struct Product: View {
   @Environment(\.layoutDirection) private var layoutDirection
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @StateObject private var calendar = AppleCalendar()
-  // Tasks has one main Window. Keep its local layout even when macOS
-  // discards scene restoration data on quit.
+  // Consume the previously active destination once, then discard the legacy layout.
   @AppStorage("TaskSplit.v2") private var savedSplit: Data?
-  @AppStorage("TaskSplitFraction") private var splitFraction = 0.5
-  private struct SplitState: Codable, Equatable {
-    let left: TaskList.PaneRestoration
-    let right: TaskList.PaneRestoration
-    let rightActive: Bool
-  }
-  private var splitState: SplitState? {
-    guard let second = w.secondPane else { return nil }
-    return SplitState(left: w.paneRestoration, right: second.paneRestoration, rightActive: w.secondaryActive)
-  }
-  @SwiftUI.State private var resumedSplit = false
   @SwiftUI.State private var paneID = UUID()
   @AppStorage("TaskSidebarVisible") private var sidebar = true
   @AppStorage("TaskSidebarWidth") private var sidebarWidth: Double = HaruMetrics.navigationWidth
@@ -189,21 +146,12 @@ struct Product: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(Paper())
       .taskWorkingSurface(inset: showNavigation || w.rightSidebarVisible)
-    } else if let activeTask = w.item(w.selected), !w.selecting {
-      TaskDetailView(
-        w: w,
-        row: activeTask,
-        headerPadding: headerPadding,
-        paneWidth: availableMainAndRight,
-        contentInset: contentInset,
-        headerUtilities: {
-          headerUtilities
-        }
-      )
+    } else if w.showsTaskDetail, let activeTask = w.item(w.selected) {
+      TaskDetailView(w: w, row: activeTask, headerPadding: headerPadding, paneWidth: availableMainAndRight)
       .id(activeTask.id)
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(Paper())
-      .taskWorkingSurface(inset: showNavigation || w.rightSidebarVisible)
+      .taskWorkingSurface(inset: showNavigation)
     } else {
       VStack(alignment: .leading, spacing: 0) {
         if w.paneLayout == .list && w.graphFocus == nil && !w.isHabitScope && w.scope != .trash {
@@ -471,77 +419,55 @@ struct Product: View {
     let inspectorWidth = min(300, max(254, mainWidth - 365))
     let floating = mainWidth < 570
     let direction: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
-    let inset = w.rightSidebarVisible && !floating ? inspectorWidth + 24 : 0
+    let inset = !w.showsTaskDetail && w.rightSidebarVisible && !floating ? inspectorWidth + 24 : 0
     return pane(showNavigation: showNavigation, headerPadding: headerPadding,
            availableMainAndRight: mainWidth, contentInset: inset)
         .frame(width: mainWidth)
         .overlayPreferenceValue(TaskControlsBottom.self) { bottom in
-          GeometryReader { pane in
-            let top = bottom.map { pane[$0].y } ?? WindowChrome.barHeight
-            TaskSidebarSlide(visible: w.rightSidebarVisible, offset: direction * (inspectorWidth + 28)) {
-              Group {
-                if w.arrangingTasks && w.paneLayout == .timeline {
-                  ScheduleArrangement(w: w)
-                } else {
-                  TaskDetailsSidebarContent(w: w)
+          if !w.showsTaskDetail {
+            GeometryReader { pane in
+              let top = bottom.map { pane[$0].y } ?? WindowChrome.barHeight
+              TaskSidebarSlide(visible: w.rightSidebarVisible, offset: direction * (inspectorWidth + 28)) {
+                Group {
+                  if w.arrangingTasks && w.paneLayout == .timeline {
+                    ScheduleArrangement(w: w)
+                  } else {
+                    TaskDetailsSidebarContent(w: w)
+                  }
                 }
+                .frame(width: inspectorWidth)
+                .background(HaruColors.surfaceBase)
+                .background(.background)
+                .overlay(HaruColors.primaryTone(opacity: 0.035).allowsHitTesting(false))
+                .clipShape(.rect(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(HaruColors.borderSubtle).allowsHitTesting(false))
+                .shadow(color: .black.opacity(floating ? 0.18 : 0.06), radius: 9, y: 3)
+                .frame(maxHeight: .infinity, alignment: .top)
               }
               .frame(width: inspectorWidth)
-              .background(HaruColors.surfaceBase)
-              .background(.background)
-              .overlay(HaruColors.primaryTone(opacity: 0.035).allowsHitTesting(false))
-              .clipShape(.rect(cornerRadius: 12))
-              .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(HaruColors.borderSubtle).allowsHitTesting(false))
-              .shadow(color: .black.opacity(floating ? 0.18 : 0.06), radius: 9, y: 3)
-              .frame(maxHeight: .infinity, alignment: .top)
+              .padding(.top, top + 4).padding(.bottom, 16).padding(.trailing, 16)
+              .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+              .allowsHitTesting(w.rightSidebarVisible)
             }
-            .frame(width: inspectorWidth)
-            .padding(.top, top + 4).padding(.bottom, 16).padding(.trailing, 16)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-            .allowsHitTesting(w.rightSidebarVisible)
           }
         }
     .clipped()
-    .simultaneousGesture(TapGesture().onEnded {
-      if owner.secondPane != nil && owner.secondaryActive != isSecondary { owner.secondaryActive = isSecondary }
-    })
   }
 
   var body: some View {
     GeometryReader { geometry in
       let navWidth = min(290, max(210, sidebarWidth))
-      let needsRoom = w.secondPane == nil && w.rightSidebarVisible && geometry.size.width < navWidth + 660
+      let needsRoom = !w.showsTaskDetail && w.rightSidebarVisible && geometry.size.width < navWidth + 660
       let showNavigation = !isSecondary && sidebar && !needsRoom
-      let header = TaskHeaderLayout(windowWidth: geometry.size.width, split: w.secondPane != nil)
+      let header = TaskHeaderLayout(windowWidth: geometry.size.width)
       // Keep AppKit's divider and saved width, but commit the document size only once.
       DesktopWorkspace(visible: showNavigation, width: $sidebarWidth, limits: 210...290, animateDivider: false) {
         Paper()
       } content: {
         GeometryReader { area in
           let workspaceWidth = max(1, area.size.width)
-          let usable = max(1, workspaceWidth - 1)
-          let minimum = min(480, usable / 2)
-          let leftWidth = min(usable - minimum, max(minimum, splitFraction * usable))
-          HStack(spacing: 0) {
-            workspace(width: w.secondPane == nil ? workspaceWidth : leftWidth,
-                      showNavigation: showNavigation || isSecondary,
-                      headerPadding: isSecondary ? 0 : header.padding(at: geometry.size.width - workspaceWidth))
-            if let second = w.secondPane {
-              SidebarResizeHandle(
-                width: Binding(get: { leftWidth }, set: { splitFraction = $0 / usable }),
-                minWidth: minimum, maxWidth: usable - minimum
-              )
-              .background(HaruColors.borderSubtle)
-              .zIndex(1)
-              .accessibilityLabel("Resize panes")
-              .accessibilityAdjustableAction { direction in
-                splitFraction = min(usable - minimum, max(minimum, leftWidth + (direction == .increment ? 24 : -24))) / usable
-              }
-              AnyView(Product(w: second))
-                .taskComposerHost(second)
-                .frame(width: usable - leftWidth)
-            }
-          }
+          workspace(width: workspaceWidth, showNavigation: showNavigation,
+                    headerPadding: header.padding(at: geometry.size.width - workspaceWidth))
         }
         .overlayPreferenceValue(TrashSelectionBarKey.self) { trashBar in
           SelectionDock(w: w, trashBar: trashBar)
@@ -586,22 +512,13 @@ struct Product: View {
       }
     }
     .ignoresSafeArea(.container, edges: .top)
-    .frame(minWidth: isSecondary ? 0 : (w.secondPane == nil ? 710 : 960))
+    .frame(minWidth: 710)
     .onAppear {
       TaskSearchWarmup.start()
-      guard !isSecondary, !resumedSplit else { return }
-      resumedSplit = true
-      if w.secondPane == nil, let savedSplit,
-        let state = try? JSONDecoder().decode(SplitState.self, from: savedSplit) {
-        w.restorePane(state.left)
-        w.toggleSplit()
-        w.secondPane?.restorePane(state.right)
-        w.secondaryActive = state.rightActive
+      if let savedSplit {
+        w.restoreLegacySplit(savedSplit)
+        self.savedSplit = nil
       }
-    }
-    .onChange(of: splitState) {
-      guard !isSecondary, resumedSplit else { return }
-      savedSplit = splitState.flatMap { try? JSONEncoder().encode($0) }
     }
     .sheet(item: $w.repeatTask) {
       RepeatEditor(w: w, task: $0).haruTooltipHost()
@@ -1062,7 +979,7 @@ final class TaskBreadcrumbTitleControl: NSControl {
   }
   override var intrinsicContentSize: NSSize {
     let idWidth = identifierWidth
-    return NSSize(width: idWidth + (idWidth > 0 ? 7 : 0) + titleNaturalWidth + 12, height: 26)
+    return NSSize(width: idWidth + (idWidth > 0 ? 7 : 0) + titleNaturalWidth + 27, height: 26)
   }
 
   func configure(title: String, identifier: String?) {
@@ -1070,7 +987,7 @@ final class TaskBreadcrumbTitleControl: NSControl {
     titleText = title
     identifierText = identifier
     let label = [identifier, title].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
-    setAccessibilityLabel(label)
+    setAccessibilityLabel(String(localized: "Task actions for \(label)"))
     needsDisplay = true
     guard pendingIntrinsicInvalidation == nil else { return }
     // Keep the commit callback inside the frame budget; the header resizes on
@@ -1100,6 +1017,11 @@ final class TaskBreadcrumbTitleControl: NSControl {
     hovering = false
     needsDisplay = true
   }
+  override func accessibilityPerformPress() -> Bool {
+    onClick?()
+    return true
+  }
+
   override func mouseDown(with event: NSEvent) {
     onClick?()
   }
@@ -1109,7 +1031,16 @@ final class TaskBreadcrumbTitleControl: NSControl {
       NSColor.labelColor.withAlphaComponent(0.06).setFill()
       NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
     }
-    let content = bounds.insetBy(dx: 6, dy: 0)
+    var content = bounds.insetBy(dx: 6, dy: 0)
+    let caret = NSBezierPath()
+    caret.move(to: NSPoint(x: content.maxX - 9, y: bounds.midY - 2))
+    caret.line(to: NSPoint(x: content.maxX - 5, y: bounds.midY + 2))
+    caret.line(to: NSPoint(x: content.maxX - 1, y: bounds.midY - 2))
+    caret.lineWidth = 1.5
+    caret.lineCapStyle = .round
+    NSColor.secondaryLabelColor.setStroke()
+    caret.stroke()
+    content.size.width -= 15
     guard content.width > 0 else { return }
     let paragraph = NSMutableParagraphStyle()
     paragraph.lineBreakMode = .byTruncatingTail
@@ -1229,14 +1160,33 @@ private struct TaskLiveBreadcrumbTitleButton: View {
 }
 #endif
 
-struct TaskDetailView<HeaderUtilities: View>: View {
+private struct TaskPropertyColumn: View {
+  @ObservedObject var w: TaskList
+  let row: Todo
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      TaskPropertiesContent(w: w, row: row)
+      FocusControl(w: w, target: row.id)
+      TaskMetadataFooter(w: w, row: row)
+        .padding(.top, HaruMetrics.TaskDetail.metadataSpacing - 8)
+    }
+    .frame(width: HaruMetrics.TaskDetail.columnWidth, alignment: .leading)
+    .haruDomainTheme(.tasks)
+    .haruPresentationScope()
+  }
+}
+
+struct TaskDetailView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject var w: AppModel
   let row: Row
   let headerPadding: CGFloat
   let paneWidth: CGFloat
-  let contentInset: CGFloat
-  @ViewBuilder let headerUtilities: () -> HeaderUtilities
+  @SwiftUI.State private var showingActions = false
+  @SwiftUI.State private var showingDetails = false
+  private var compact: Bool { paneWidth < HaruMetrics.TaskDetail.compactThreshold }
+  private var readOnly: Bool { row.trashed || w.isReadOnly(row.id) }
   @SwiftUI.State private var titleEditing = TaskTitleEditingState()
   @SwiftUI.State private var titleFocusRequest = 0
   @SwiftUI.State private var titleDraft = TaskTitleDraft()
@@ -1258,262 +1208,271 @@ struct TaskDetailView<HeaderUtilities: View>: View {
       set: { titleEditing.isEditing = $0 })
   }
 
-  var body: some View {
-    let isCompleted = row.completed != nil
+  private var taskActions: some View {
+    HaruActionList(close: { showingActions = false }) {
+      if !readOnly {
+        HaruButton("Edit task title", systemImage: "pencil") {
+          titleEditing.isEditing = true
+          titleFocusRequest += 1
+        }
+      }
+      HaruButton("Copy link", systemImage: "link") {
+        w.copyLinks([row])
+      }
+      TaskIdentifierActions(w: w, row: row)
+      HaruButton("View connections", systemImage: "arrow.triangle.branch") {
+        w.showGraph(row.id)
+      }
+      .disabled(row.revision == 0)
+      if !row.trashed {
+        HaruButton("Version history", systemImage: "clock.arrow.circlepath") {
+          showingVersionHistory = true
+        }
+        HaruActionGroup("Export", systemImage: "square.and.arrow.up") {
+          HaruButton("Export Markdown…", systemImage: "doc.text") {
+            do {
+              markdownDocument = try w.markdown([row])
+              exportingMarkdown = true
+            } catch { w.error = error.localizedDescription }
+          }
+          HaruButton("Export PDF…", systemImage: "doc.richtext") {
+            do {
+              pdfDocument = try PrintDocument(PrintDocument.pages(for: [row]))
+              exportingPDF = true
+            } catch { w.error = error.localizedDescription }
+          }
+        }
+      }
+      if !readOnly {
+        HaruButton(
+          row.pinned ? "Unpin" : "Pin",
+          systemImage: row.pinned ? "pin.slash" : "pin"
+        ) {
+          w.binding(row, \.pinned).wrappedValue.toggle()
+        }
+        HaruActionGroup("Relationships", systemImage: "link") {
+          HaruButton("Blocked by…", systemImage: "hand.raised") { w.present(.require, [row]) }
+          HaruButton("Blocks…", systemImage: "exclamationmark.octagon") { w.present(.blocks, [row]) }
+          HaruButton("Related to…", systemImage: "link") { w.present(.related, [row]) }
+          HaruButton("Parent task…", systemImage: "arrow.up.to.line") { w.present(.parent, [row]) }
+        }
+        HaruButton("Duplicate", systemImage: "plus.square.on.square") {
+          w.duplicate(row)
+        }
+        Divider()
+        HaruButton("Move to…", systemImage: "folder") {
+          w.present(.move, [row])
+        }
+        if row.canceled == nil && row.completed == nil {
+          HaruActionGroup("Convert to", systemImage: "arrow.triangle.swap") {
+            HaruButton("Convert checklist to subtasks…", systemImage: "list.bullet.indent") {
+              w.present(.checklist, [row])
+            }
+            HaruButton("Convert to project…", systemImage: "folder.badge.plus") {
+              w.present(.promote, [row])
+            }
+            HaruButton("Merge into another task…", systemImage: "arrow.triangle.merge") {
+              w.present(.merge, [row])
+            }
+          }
+        }
+        HaruButton("Save as template", systemImage: "doc.on.doc") {
+          w.template(row.id.uuidString, revision: row.revision, saving: true)
+        }
+        Divider()
+        if row.canceled != nil {
+          HaruButton("Reopen", systemImage: "arrow.uturn.backward") {
+            w.change([row], "restore")
+          }
+        } else if row.completed == nil {
+          HaruButton("Cancel task", systemImage: "xmark.circle") {
+            w.change([row], "cancel")
+          }
+        }
+        if row.recurrence != nil && row.completed == nil && row.canceled == nil {
+          HaruButton("Track as habit", systemImage: "repeat.circle") { w.trackHabit(row) }
+        }
+        HaruButton("Move to Trash", systemImage: "trash", role: .destructive) { w.trash(row) }
+      }
+    }
+  }
 
+  private var document: some View {
+    let isCompleted = row.completed != nil
+    let sectionSpacing = HaruMetrics.sectionGap
+    return VStack(alignment: .leading, spacing: sectionSpacing) {
+      if row.trashed {
+        HStack(spacing: 10) {
+          Image(systemName: "trash").foregroundStyle(.secondary)
+          Text("This task is in Trash.").foregroundStyle(.secondary)
+          Spacer()
+          HaruButton("Restore") { w.trash(row) }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .font(.callout)
+        .padding(12)
+        .background(Paper(sidebar: true), in: .rect(cornerRadius: 10))
+        .overlay(
+          RoundedRectangle(cornerRadius: 10).stroke(HaruColors.primaryTone(opacity: 0.08), lineWidth: 1))
+      }
+      DocumentRecoveryNotice(library: w, id: row.id)
+
+      // Title & completion control
+      let titleFontSize = HaruMetrics.documentTitle
+      let capHalf = NSFont.systemFont(ofSize: titleFontSize, weight: .semibold).capHeight / 2
+      HStack(alignment: .firstTextBaseline, spacing: 12) {
+        if !row.trashed {
+          TaskStateControl(w: w, row: row, size: 21, hitTarget: 24)
+            .disabled(readOnly)
+            .alignmentGuide(.firstTextBaseline) { d in
+              d[VerticalAlignment.center] + capHalf
+            }
+        }
+
+        VStack(alignment: .leading, spacing: sectionSpacing) {
+          VStack(alignment: .leading, spacing: 6) {
+            TaskTitleField(text: titleDraft.binding(for: row, in: w), editing: titleEditingBinding,
+              size: titleFontSize, completed: isCompleted || row.canceled != nil,
+              completion: titleCompletion, focusRequest: titleFocusRequest,
+              onEditingEnded: { titleDraft.flush(for: row.id, in: w) })
+              .disabled(readOnly)
+              .onAppear {
+                w.prepareTitleEditing()
+                TaskSearchWarmup.start()
+                titleCompletion.configure(library: w, excludingTaskID: row.id, enableDuplicates: false) { action in
+                  Todo.prepareCompletionAction(action, to: row.id, in: w)
+                }
+                titleCompletion.prepare()
+              }
+              .onChange(of: row.id) { _, newID in
+                titleCompletion.configure(library: w, excludingTaskID: newID, enableDuplicates: false) { action in
+                  Todo.prepareCompletionAction(action, to: newID, in: w)
+                }
+              }
+            if row.canceled != nil && !row.trashed {
+              HStack(spacing: 8) {
+                Text("Canceled").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                HaruButton("Restore") { w.change([row], "restore") }.disabled(readOnly)
+                  .buttonStyle(.bordered).controlSize(.mini)
+              }
+            }
+          }
+
+          // Description & inline attachments
+          TaskDetails(
+            w: w, row: row, text: w.binding(row, \.body), query: w.query,
+            findSession: findSession
+          )
+          .textFieldStyle(.plain)
+          .disabled(readOnly)
+
+          TaskSubtasksSection(w: w, row: row) { target in
+            w.highlighted = nil
+            w.selected = target.id
+          }
+          .disabled(readOnly)
+
+          TaskCommentsSection(w: w, row: row)
+        }
+      }
+    }
+    .frame(maxWidth: HaruMetrics.documentWidth, alignment: .leading)
+  }
+
+  var body: some View {
     VStack(spacing: 0) {
       // Edge-anchored window chrome only — no toolbar background or divider.
       WindowChrome.EdgeRow(
         leadingCollapsed: false,
         center: {
           TaskBreadcrumb(w: w, ancestors: Array(w.ownership(of: row).dropLast())) {
-            TaskLiveBreadcrumbTitleButton(w: w, row: row) {
-              titleEditing.isEditing = true
-              titleFocusRequest += 1
-            }
-            .haruTooltip("Edit task title")
-            .contextMenu {
-              HaruButton("Edit task title", systemImage: "pencil") {
-                titleEditing.isEditing = true
-                titleFocusRequest += 1
+            TaskLiveBreadcrumbTitleButton(w: w, row: row) { showingActions.toggle() }
+              .haruTooltip("Task actions")
+              .haruAnchoredPopover(id: "task-actions-\(row.id)", isPresented: $showingActions) {
+                taskActions
               }
-              TaskIdentifierActions(w: w, row: row)
-              HaruButton("Copy link", systemImage: "link") {
-                w.copyLinks([row])
-              }
-            }
           }
         },
         trailing: {
-            HStack(spacing: 2) {
-              let rows = w.visible
-              if rows.count > 1, let index = rows.firstIndex(where: { $0.id == row.id }) {
-                ChromeIconButton(
-                  systemImage: "chevron.up",
-                  label: "Previous task",
-                  shortcut: .init(parsing: "⌥⌘↑"),
-                  disabled: index <= 0,
-                  fontSize: 11.5,
-                  weight: .semibold
-                ) {
-                  w.navigate(-1)
+          HStack(spacing: 2) {
+            if compact {
+              Button("Details") { showingDetails.toggle() }
+                .buttonStyle(.plain)
+                .haruAnchoredPopover(id: "task-details-\(row.id)", isPresented: $showingDetails) {
+                  ScrollView { TaskPropertyColumn(w: w, row: row).padding(14) }
+                    .frame(width: HaruMetrics.TaskDetail.columnWidth + 28, height: 410)
                 }
-
-                ChromeIconButton(
-                  systemImage: "chevron.down",
-                  label: "Next task",
-                  shortcut: .init(parsing: "⌥⌘↓"),
-                  disabled: index >= rows.count - 1,
-                  fontSize: 11.5,
-                  weight: .semibold
-                ) {
-                  w.navigate(1)
+                .haruAnchoredPopover(id: "compact-focus-\(row.id)", isPresented: Binding(
+                  get: { !showingDetails && w.focusPresented },
+                  set: { w.focusPresented = $0 }
+                )) {
+                  TaskFocusView(w: w, target: row.id).frame(width: 320, height: 410)
                 }
-              }
-
-              if !row.trashed && row.pinned {
-                ChromeIconButton(
-                  systemImage: "pin.fill",
-                  label: "Pinned — click to unpin",
-                  helpText: String(localized: "Unpin"),
-                  shortcut: .init(parsing: "⌥F"),
-                  active: true,
-                  tint: Kind.journal.tint,
-                  fontSize: 12
-                ) {
-                  w.binding(row, \.pinned).wrappedValue = false
-                }
-              }
-
-              if !row.trashed {
-                HaruActionPopover {
-                  HaruButton(
-                    row.pinned ? "Unpin" : "Pin",
-                    systemImage: row.pinned ? "pin.slash" : "pin"
-                  ) {
-                    w.binding(row, \.pinned).wrappedValue.toggle()
-                  }
-                  HaruButton("Copy link", systemImage: "link") {
-                    w.copyLinks([row])
-                  }
-                  TaskIdentifierActions(w: w, row: row)
-                  HaruButton("View connections", systemImage: "arrow.triangle.branch") {
-                    w.showGraph(row.id)
-                  }
-                  .disabled(row.revision == 0)
-                  HaruActionGroup("Relationships", systemImage: "link") {
-                    HaruButton("Blocked by…", systemImage: "hand.raised") { w.present(.require, [row]) }
-                    HaruButton("Blocks…", systemImage: "exclamationmark.octagon") { w.present(.blocks, [row]) }
-                    HaruButton("Related to…", systemImage: "link") { w.present(.related, [row]) }
-                    HaruButton("Parent task…", systemImage: "arrow.up.to.line") { w.present(.parent, [row]) }
-                  }
-                  HaruButton("Duplicate", systemImage: "plus.square.on.square") {
-                    w.duplicate(row)
-                  }
-                  Divider()
-                  HaruButton("Move to…", systemImage: "folder") {
-                    w.present(.move, [row])
-                  }
-                  if row.canceled == nil && row.completed == nil {
-                    HaruActionGroup("Convert to", systemImage: "arrow.triangle.swap") {
-                      HaruButton("Convert checklist to subtasks…", systemImage: "list.bullet.indent") {
-                        w.present(.checklist, [row])
-                      }
-                      HaruButton("Convert to project…", systemImage: "folder.badge.plus") {
-                        w.present(.promote, [row])
-                      }
-                      HaruButton("Merge into another task…", systemImage: "arrow.triangle.merge") {
-                        w.present(.merge, [row])
-                      }
-                    }
-                  }
-                  HaruButton("Save as template", systemImage: "doc.on.doc") {
-                    w.template(row.id.uuidString, revision: row.revision, saving: true)
-                  }
-                  HaruButton("Version history", systemImage: "clock.arrow.circlepath") {
-                    showingVersionHistory = true
-                  }
-                  HaruActionGroup("Export", systemImage: "square.and.arrow.up") {
-                    HaruButton("Export Markdown…", systemImage: "doc.text") {
-                      do {
-                        markdownDocument = try w.markdown([row])
-                        exportingMarkdown = true
-                      } catch { w.error = error.localizedDescription }
-                    }
-                    HaruButton("Export PDF…", systemImage: "doc.richtext") {
-                      do {
-                        pdfDocument = try PrintDocument(PrintDocument.pages(for: [row]))
-                        exportingPDF = true
-                      } catch { w.error = error.localizedDescription }
-                    }
-                  }
-                  Divider()
-                  if row.canceled != nil {
-                    HaruButton("Reopen", systemImage: "arrow.uturn.backward") {
-                      w.change([row], "restore")
-                    }
-                  } else if row.completed == nil {
-                    HaruButton("Cancel task", systemImage: "xmark.circle") {
-                      w.change([row], "cancel")
-                    }
-                  }
-                  if row.recurrence != nil && row.completed == nil && row.canceled == nil {
-                    HaruButton("Track as habit", systemImage: "repeat.circle") { w.trackHabit(row) }
-                  }
-                  HaruButton("Move to Trash", systemImage: "trash", role: .destructive) { w.trash(row) }
-                } label: {
-                  Image(systemName: "ellipsis")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
-                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .fixedSize()
-                .haruTooltip(String(localized: "More actions"))
-                .accessibilityLabel("More task actions")
-              }
-              headerUtilities()
             }
+            let navigation = w.taskNavigation
+            ChromeIconButton(
+              systemImage: "chevron.up",
+              label: "Previous task",
+              shortcut: .init(parsing: "⌥⌘↑"),
+              disabled: !navigation.canGoPrevious,
+              fontSize: 11.5,
+              weight: .semibold
+            ) {
+              w.navigate(-1)
+            }
+
+            ChromeIconButton(
+              systemImage: "chevron.down",
+              label: "Next task",
+              shortcut: .init(parsing: "⌥⌘↓"),
+              disabled: !navigation.canGoNext,
+              fontSize: 11.5,
+              weight: .semibold
+            ) {
+              w.navigate(1)
+            }
+          }
+          .fixedSize()
+          .layoutPriority(2)
         }
       )
       .padding(.leading, headerPadding)
 
-      // Measure from the fixed trailing edge. Both sidebar toggles can change
-      // the document's leading edge without changing the window width.
-      let margin = max(0, paneWidth - contentInset - HaruMetrics.documentWidth - 80) / 2
-      TaskViewport(documentOrigin: margin - paneWidth) {
-        let sectionSpacing = HaruMetrics.sectionGap
-        VStack(alignment: .leading, spacing: sectionSpacing) {
-          if row.trashed {
-            HStack(spacing: 10) {
-              Image(systemName: "trash").foregroundStyle(.secondary)
-              Text("This task is in Trash.").foregroundStyle(.secondary)
-              Spacer()
-              HaruButton("Restore") { w.trash(row) }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
-            .font(.callout)
-            .padding(12)
-            .background(Paper(sidebar: true), in: .rect(cornerRadius: 10))
-            .overlay(
-              RoundedRectangle(cornerRadius: 10).stroke(HaruColors.primaryTone(opacity: 0.08), lineWidth: 1))
-          }
-          DocumentRecoveryNotice(library: w, id: row.id)
-
-          let readOnly = row.trashed || w.isReadOnly(row.id)
-          // Title & completion control
-          let titleFontSize = HaruMetrics.documentTitle
-          let capHalf = NSFont.systemFont(ofSize: titleFontSize, weight: .semibold).capHeight / 2
-          HStack(alignment: .firstTextBaseline, spacing: 12) {
-            if !row.trashed {
-              TaskStateControl(w: w, row: row, size: 21, hitTarget: 24)
-                .disabled(readOnly)
-                .alignmentGuide(.firstTextBaseline) { d in
-                  d[VerticalAlignment.center] + capHalf
-                }
-            }
-
-            VStack(alignment: .leading, spacing: sectionSpacing) {
-              VStack(alignment: .leading, spacing: 6) {
-                TaskTitleField(text: titleDraft.binding(for: row, in: w), editing: titleEditingBinding,
-                  size: titleFontSize, completed: isCompleted || row.canceled != nil,
-                  completion: titleCompletion, focusRequest: titleFocusRequest,
-                  onEditingEnded: { titleDraft.flush(for: row.id, in: w) })
-                  .disabled(readOnly)
-                  .onAppear {
-                    w.prepareTitleEditing()
-                    TaskSearchWarmup.start()
-                    titleCompletion.configure(library: w, excludingTaskID: row.id, enableDuplicates: false) { action in
-                      Todo.prepareCompletionAction(action, to: row.id, in: w)
-                    }
-                    titleCompletion.prepare()
-                  }
-                  .onChange(of: row.id) { _, newID in
-                    titleCompletion.configure(library: w, excludingTaskID: newID, enableDuplicates: false) { action in
-                      Todo.prepareCompletionAction(action, to: newID, in: w)
-                    }
-                  }
-                if row.canceled != nil && !row.trashed {
-                  HStack(spacing: 8) {
-                    Text("Canceled").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                    HaruButton("Restore") { w.change([row], "restore") }
-                      .buttonStyle(.bordered).controlSize(.mini)
-                  }
-                }
-              }
-
-              // Description & inline attachments
-              TaskDetails(
-                w: w, row: row, text: w.binding(row, \.body), query: w.query,
-                findSession: findSession
-              )
-              .textFieldStyle(.plain)
-              .disabled(readOnly)
-
-              TaskSubtasksSection(w: w, row: row) { target in
-                w.highlighted = nil
-                w.selected = target.id
-              }
-              .disabled(readOnly)
-
-              TaskActivitySection(w: w, row: row)
-            }
+      let metrics = HaruMetrics.TaskDetail.self
+      let gap = paneWidth < 960 ? metrics.minimumGap : metrics.columnGap
+      let padding = paneWidth < 960 ? metrics.minimumPadding : metrics.outerPadding
+      let width = HaruMetrics.documentWidth + (compact ? 0 : gap + metrics.columnWidth)
+      let margin = max(0, paneWidth - width - padding * 2) / 2 + padding
+      // The native scroller belongs to the pane edge. Reserve the fixed column
+      // inside the scroll content while keeping its controls outside the viewport.
+      let trailingSpace = margin + (compact ? 0 : gap + metrics.columnWidth)
+      ZStack(alignment: .topTrailing) {
+        TaskViewport(documentOrigin: margin - paneWidth) {
+          document
+            .padding(.leading, margin)
+            .padding(.trailing, trailingSpace)
+            .padding(.top, 20)
+            .padding(.bottom, 64)
+        }
+        .overlay(alignment: .topTrailing) {
+          if findSession.isPresented {
+            HaruDocumentFindBar(session: findSession, tint: Kind.tasks.tint)
+              .padding(.top, 8)
+              .padding(.trailing, trailingSpace + 16)
+              .transition(.opacity)
           }
         }
-        .frame(maxWidth: HaruMetrics.documentWidth, alignment: .leading)
-        .padding(.horizontal, 40)
-        .padding(.top, 20)
-        .padding(.bottom, 64)
-        .frame(maxWidth: .infinity, alignment: .center)
-        .padding(.trailing, contentInset)
-      }
-      .overlay(alignment: .topTrailing) {
-        if findSession.isPresented {
-          HaruDocumentFindBar(session: findSession, tint: Kind.tasks.tint)
-            .padding(.top, 8)
-            .padding(.trailing, 16 + contentInset)
-            .transition(.opacity)
+
+        if !compact {
+          ScrollView {
+            TaskPropertyColumn(w: w, row: row)
+              .padding(.vertical, 20)
+          }
+          .frame(width: metrics.columnWidth)
+          .scrollBounceBehavior(.basedOnSize)
+          .scrollIndicators(.hidden)
+          .padding(.trailing, margin)
         }
       }
     }
@@ -1537,7 +1496,7 @@ struct TaskDetailView<HeaderUtilities: View>: View {
     .background(
       TaskWindowKeyMonitor(
         canClose: {
-          w.ownsKeyboard && !titleEditing.isEditing
+          w.ownsKeyboard && !titleEditing.isEditing && !showingActions && !showingDetails && !w.focusPresented
             && !exportingMarkdown
             && !exportingPDF
             && w.scheduleID == nil

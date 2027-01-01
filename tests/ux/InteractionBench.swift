@@ -528,15 +528,13 @@ import SwiftUI
             precondition(boards().count == 1)
             let first = boards()[0]
             print("Board frame", first.frame, "in", desktop.bounds)
-            w.toggleSplit()
+            w.selected = task.id
             pump(0.4)
-            w.secondPane!.layout = .board
-            pump(0.3)
-            precondition(boards().count == 2 && !boards()[0].frame.intersects(boards()[1].frame))
+            precondition(w.showsTaskDetail && boards().isEmpty && w.secondPane == nil)
+            w.selected = nil
             w.layout = .matrix
             pump(0.3)
-            precondition(boards().count == 1 && boards()[0] !== first)
-            w.toggleSplit()
+            precondition(boards().isEmpty)
             w.layout = .board
             pump(0.3)
             precondition(boards().count == 1)
@@ -548,7 +546,7 @@ import SwiftUI
             w.layout = .list
             pump(0.3)
             precondition(boards().isEmpty)
-            print("PASS native window, independent split Boards and settings popover")
+            print("PASS native Board, integrated details, matrix and settings popover")
             fflush(stdout)
             exit(0)
           }

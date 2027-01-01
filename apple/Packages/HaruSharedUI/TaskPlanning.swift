@@ -457,11 +457,6 @@
     }
 
     var body: some View {
-      #if os(macOS)
-      HaruButton("Open in Split View", systemImage: "rectangle.split.2x1") {
-        w.openInSplit { $0.browse(group: group.id) }
-      }
-      #endif
       if let onRename {
         HaruButton("Rename", systemImage: "pencil") {
           onRename(group)
@@ -786,14 +781,6 @@
             HaruButton("Open", systemImage: "arrow.up.right.square") {
               if let onOpen { onOpen() } else { w.selected = row.id }
             }
-            #if os(macOS)
-            HaruButton("Open in Split View", systemImage: "rectangle.split.2x1") {
-              w.openInSplit { pane in
-                pane.browse(group: row.collectionID ?? "")
-                pane.selected = row.id
-              }
-            }
-            #endif
             HaruButton("Quick preview", systemImage: "eye") {
               w.present(.preview, [row])
             }

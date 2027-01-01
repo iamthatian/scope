@@ -213,9 +213,8 @@ import AppKit
       if single { w.duplicate(row) } else { w.duplicateSelected(rows) }
     })
     if single {
-      var open = [Action("Open") { w.selected = row.id }, Action("Open in Split View") {
-        w.openInSplit { pane in pane.browse(group: row.collectionID ?? ""); pane.selected = row.id }
-      }, tool("Quick preview", .preview), tool("Connections", .graph), tool("Activity", .history)] + links
+      var open = [Action("Open") { w.selected = row.id }, tool("Quick preview", .preview),
+        tool("Connections", .graph), tool("Activity", .history)] + links
       if let ref = GitHubReference(row.githubURL ?? "") {
         open.append(Action("Open on GitHub", "globe") { NSWorkspace.shared.open(ref.url) })
       }

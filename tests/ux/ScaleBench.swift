@@ -182,49 +182,39 @@ import SwiftUI
     if run("split") {
       #if JOURNAL
         measure("history toggle", 6) { _ in w.history.toggle() }
-      #else
-        #if TASKS
-          precondition(w.secondPane == nil, "Expected an unsplit window")
-          measure("prepare", 1) { _ in w.selected = nil }
-        #else
-          if env["HARU_HIDE_INDEX"] == "1" {
-            measure("hide index", 1) { _ in w.hiddenIndex = true }
+      #elseif TASKS
+        let initialSize = window.contentView!.bounds.size
+        for _ in 0..<rounds {
+          measure("detail open", 1) { _ in w.selected = records[0].id }
+          measure("detail switch", 4) { i in w.selected = records[i + 1].id }
+          measure("detail resize", 6) { i in
+            window.setContentSize(NSSize(width: i.isMultiple(of: 2) ? 710 : 1420, height: 730))
           }
-          let long = w.items.filter { $0.body.utf8.count > 1000 && !$0.trashed }
-          let ranks = Dictionary(uniqueKeysWithValues: w.visible.enumerated().map { ($1.id, $0) })
-          print("split targets", long.prefix(5).map { ranks[$0.id] ?? -1 })
-          measure("prepare", 1) { _ in w.selected = long[0].id }
-        #endif
+          measure("detail close", 1) { _ in w.selected = nil }
+          window.setContentSize(initialSize)
+        }
+      #else
+        if env["HARU_HIDE_INDEX"] == "1" {
+          measure("hide index", 1) { _ in w.hiddenIndex = true }
+        }
+        let long = w.items.filter { $0.body.utf8.count > 1000 && !$0.trashed }
+        let ranks = Dictionary(uniqueKeysWithValues: w.visible.enumerated().map { ($1.id, $0) })
+        print("split targets", long.prefix(5).map { ranks[$0.id] ?? -1 })
+        measure("prepare", 1) { _ in w.selected = long[0].id }
         for round in 0..<rounds {
-          #if NOTES
-            if round > 0 { measure("prepare", 1) { _ in w.selected = long[0].id } }
-          #endif
+          if round > 0 { measure("prepare", 1) { _ in w.selected = long[0].id } }
           measure("split open", 1) { _ in w.toggleSplit() }
-          #if TASKS
-            measure("split switch", 4) { i in
-              w.secondPane!.browse(i.isMultiple(of: 2) ? .today : .all)
-            }
-          #else
-            measure("split switch", 4) { i in w.selected = long[i + 1].id }
-          #endif
+          measure("split switch", 4) { i in w.selected = long[i + 1].id }
           if round == 0 {
-            #if TASKS
+            if let split = descendants(window.contentView!).compactMap({ $0 as? NSSplitView })
+              .last
+            {
               measure("divider", 6) { i in
-                UserDefaults.standard.set(
-                  i.isMultiple(of: 2) ? 0.43 : 0.5, forKey: "TaskSplitFraction")
+                split.setPosition(
+                  split.bounds.width * (i.isMultiple(of: 2) ? 0.43 : 0.5), ofDividerAt: 0)
               }
-              scroll("left scroll", 300, 900)
-            #else
-              if let split = descendants(window.contentView!).compactMap({ $0 as? NSSplitView })
-                .last
-              {
-                measure("divider", 6) { i in
-                  split.setPosition(
-                    split.bounds.width * (i.isMultiple(of: 2) ? 0.43 : 0.5), ofDividerAt: 0)
-                }
-              }
-              scroll("left scroll", w.hiddenIndex ? 235 : 580, 1050)
-            #endif
+            }
+            scroll("left scroll", w.hiddenIndex ? 235 : 580, 1050)
             scroll("right scroll", 1050, 1600)
             measure("split resize", 6) { i in
               window.setContentSize(NSSize(width: i.isMultiple(of: 2) ? 1420 : 1560, height: 730))

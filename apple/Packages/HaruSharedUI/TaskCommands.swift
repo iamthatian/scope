@@ -616,58 +616,69 @@
     }
   }
 
-  struct TaskActivitySection: View {
+  struct TaskMetadataFooter: View {
+    @ObservedObject var w: TaskList
+    let row: Todo
+    @PlanningState private var showingActivity = false
+
+    var body: some View {
+      HStack(spacing: 6) {
+        TaskCreatedDate(date: row.created, compact: true)
+        if row.created != nil || row.activity?.isEmpty == false {
+          Button { showingActivity.toggle() } label: {
+            Image(systemName: "clock.arrow.circlepath")
+              .foregroundStyle(.secondary)
+              .frame(width: 28, height: 28)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Task activity")
+          .haruTooltip("Task activity")
+          .haruAnchoredPopover(id: "task-activity-\(row.id)", isPresented: $showingActivity) {
+            TaskActivityPopover(w: w, row: row)
+          }
+        }
+      }
+    }
+  }
+
+  struct TaskActivityPopover: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var w: TaskList
     let row: Todo
-    @PlanningState private var draft = ""
-    @PlanningState private var files: [String: Data]?
-    @PlanningState private var media: DraftMedia?
-    #if os(macOS)
-      @StateObject private var commentEditor = DraftEditor()
-    #endif
-    @StateObject private var presenter = AttachmentPresenter<Todo>()
     @PlanningState private var expandedGroups = Set<String>()
-    @PlanningState private var composerFocused = false
 
     private enum RawEntry {
       case created(Date)
       case change(Int, TaskEvent)
-      case comment(TaskComment)
 
       var date: Date {
         switch self {
         case .created(let d): d
         case .change(_, let e): e.at
-        case .comment(let c): c.at
         }
       }
     }
 
-    private enum GroupedEntry: Identifiable {
+    enum GroupedEntry: Identifiable {
       case created(Date)
       case changeGroup(id: String, events: [(Int, TaskEvent)])
-      case comment(TaskComment)
 
       var id: String {
         switch self {
         case .created: "created"
         case .changeGroup(let id, _): id
-        case .comment(let c): "comment-\(c.id)"
         }
       }
     }
 
-    private var groupedEntries: [GroupedEntry] {
+    static func groupedEntries(for row: Todo) -> [GroupedEntry] {
       var raw = [RawEntry]()
       if let created = row.created {
         raw.append(.created(created))
       }
       for (i, event) in (row.activity ?? []).enumerated() {
         raw.append(.change(i, event))
-      }
-      for comment in row.comments ?? [] {
-        raw.append(.comment(comment))
       }
       raw.sort { $0.date < $1.date }
 
@@ -688,22 +699,15 @@
           flushChanges()
           result.append(.created(d))
         case .change(let i, let e):
+          if let first = pendingChanges.first?.1.at,
+            !Calendar.current.isDate(first, inSameDayAs: e.at) || e.at.timeIntervalSince(first) > 300 {
+            flushChanges()
+          }
           pendingChanges.append((i, e))
-        case .comment(let c):
-          flushChanges()
-          result.append(.comment(c))
         }
       }
       flushChanges()
       return result
-    }
-
-    private func submitComment() {
-      if w.addComment(draft, to: row, files: files ?? [:], media: media) {
-        media = nil
-        files = nil
-        draft = ""
-      }
     }
 
     private struct SemanticChange: Identifiable {
@@ -775,48 +779,33 @@
     }
 
     var body: some View {
-      VStack(alignment: .leading, spacing: 10) {
-        HStack {
-          Text("Activity")
-            .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(.secondary)
-          Spacer()
-          if !row.trashed && (row.reminder != nil || row.placeAlert != nil || row.snoozedUntil != nil || !row.isSubscribed) {
-            NativeChoice(label: row.isSubscribed ? "Unsubscribe from task reminders" : "Subscribe to task reminders",
-              title: row.isSubscribed ? "Subscribed" : "Subscribe",
-              symbol: row.isSubscribed ? "bell.fill" : "bell.slash",
-              tint: row.isSubscribed ? Kind.tasks.tint : .secondary, action: { w.toggleSubscribed([row]) })
-            .haruTooltip(
-              row.isSubscribed ? String(localized: "Unsubscribe from task reminders") : String(localized: "Subscribe to task reminders"),
-              shortcut: .init(parsing: "⇧S")
-            )
-          }
-        }
-
-        if !groupedEntries.isEmpty {
-          VStack(alignment: .leading, spacing: 8) {
-            ForEach(groupedEntries) { entry in
-              switch entry {
-              case .created(let date):
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                  Text("Created")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                  Text("·")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                  Text(date, format: .relative(presentation: .named))
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .haruTooltip(date.formatted(date: .abbreviated, time: .shortened))
-                }
-              case .changeGroup(let groupID, let events):
-                let changes = semanticChanges(from: events)
-                let isExpanded = expandedGroups.contains(groupID)
-                let latest = changes.last?.at ?? Date()
-                VStack(alignment: .leading, spacing: 6) {
-                  let summary = changes.count == 1 ? changes[0].summary : "\(changes.count) changes"
-                  HStack(spacing: 6) {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 8) {
+          ForEach(Self.groupedEntries(for: row)) { entry in
+            switch entry {
+            case .created(let date):
+              HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("Created")
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+                Text("·")
+                  .font(.caption)
+                  .foregroundStyle(.tertiary)
+                Text(date, format: .relative(presentation: .named))
+                  .font(.caption)
+                  .foregroundStyle(.tertiary)
+                  .haruTooltip(date.formatted(date: .abbreviated, time: .shortened))
+              }
+            case .changeGroup(let groupID, let events):
+              let changes = semanticChanges(from: events)
+              let isExpanded = expandedGroups.contains(groupID)
+              let latest = changes.last?.at ?? Date()
+              VStack(alignment: .leading, spacing: 6) {
+                let summary = changes.count == 1 ? changes[0].summary : "\(changes.count) changes"
+                HStack(spacing: 6) {
+                  if changes.count == 1 {
+                    Text(summary).font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+                  } else {
                     NativeChoice(label: summary, title: summary,
                       symbol: isExpanded ? "chevron.down" : "chevron.right", expand: true, wraps: true, action: {
                         withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) {
@@ -824,108 +813,143 @@
                           else { expandedGroups.insert(groupID) }
                         }
                       })
-                    Text(latest, format: .relative(presentation: .named))
-                      .font(.caption).foregroundStyle(.tertiary)
-                      .haruTooltip(latest.formatted(date: .abbreviated, time: .shortened))
+                    .haruTooltip(isExpanded ? "Collapse changes" : "Expand changes")
                   }
-                  .haruTooltip(isExpanded ? "Collapse changes" : "Expand changes")
+                  Text(latest, format: .relative(presentation: .named))
+                    .font(.caption).foregroundStyle(.tertiary)
+                    .haruTooltip(latest.formatted(date: .abbreviated, time: .shortened))
+                }
 
-                  if isExpanded && changes.count > 1 {
-                    VStack(alignment: .leading, spacing: 5) {
-                      ForEach(changes) { change in
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                          Text(change.summary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                          Text("·")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                          Text(change.at, format: .relative(presentation: .named))
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .haruTooltip(change.at.formatted(date: .abbreviated, time: .shortened))
-                        }
+                if isExpanded && changes.count > 1 {
+                  VStack(alignment: .leading, spacing: 5) {
+                    ForEach(changes) { change in
+                      HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(change.summary)
+                          .font(.caption)
+                          .foregroundStyle(.secondary)
+                        Text("·")
+                          .font(.caption)
+                          .foregroundStyle(.tertiary)
+                        Text(change.at, format: .relative(presentation: .named))
+                          .font(.caption)
+                          .foregroundStyle(.tertiary)
+                          .haruTooltip(change.at.formatted(date: .abbreviated, time: .shortened))
                       }
                     }
-                    .padding(.leading, 16)
                   }
+                  .padding(.leading, 16)
                 }
-              case .comment(let comment):
-                VStack(alignment: .leading, spacing: 6) {
-                  HStack(spacing: 8) {
-                    Text(comment.at, format: .relative(presentation: .named))
-                      .font(.caption)
-                      .foregroundStyle(.secondary)
-                      .haruTooltip(comment.at.formatted(date: .abbreviated, time: .shortened))
-                    Spacer()
-                    if !row.trashed {
-                      NativeChoice(label: "Delete comment", title: "", symbol: "trash",
-                        action: { w.deleteComment(comment.id, from: row) })
-                      .haruTooltip(String(localized: "Delete comment"))
-                      .accessibilityLabel("Delete comment")
-                    }
-                  }
-                  let parts = comment.parts
-                  ForEach(parts.indices, id: \.self) { index in
-                    let part = parts[index]
-                    if let id = part.fileID {
-                    let record = row.attachments?[id]
-                    InlineAttachmentCard(attachment: AttachmentFactory.makeEmbed(
-                      id: id, library: w, rowID: row.id, presenter: presenter))
-                      .frame(height: record?.kind == .image || record?.kind == .video ? 200 : 82)
-                    } else {
-                      Text(part.text).font(.body).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                  }
-                }
-                .padding(.vertical, 8)
-                .padding(.horizontal, 12)
-                .background(HaruColors.primaryTone(opacity: 0.03), in: .rect(cornerRadius: 8))
               }
             }
           }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+      }
+      .frame(width: 320)
+      .frame(maxHeight: 360)
+      .fixedSize(horizontal: false, vertical: true)
+      .scrollBounceBehavior(.basedOnSize)
+    }
+  }
 
-        if !row.trashed {
+  struct TaskCommentsSection: View {
+    @ObservedObject var w: TaskList
+    let row: Todo
+    @PlanningState private var draft = ""
+    @PlanningState private var files: [String: Data]?
+    @PlanningState private var media: DraftMedia?
+    #if os(macOS)
+      @StateObject private var commentEditor = DraftEditor()
+    #endif
+    @StateObject private var presenter = AttachmentPresenter<Todo>()
+    @PlanningState private var composerFocused = false
+
+    private func submitComment() {
+      if w.addComment(draft, to: row, files: files ?? [:], media: media) {
+        media = nil
+        files = nil
+        draft = ""
+      }
+    }
+
+    var body: some View {
+      let readOnly = row.trashed || w.isReadOnly(row.id)
+      VStack(alignment: .leading, spacing: 10) {
+        ForEach((row.comments ?? []).sorted { $0.at < $1.at }) { comment in
+          VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+              Text(comment.at, format: .relative(presentation: .named))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .haruTooltip(comment.at.formatted(date: .abbreviated, time: .shortened))
+              Spacer()
+              if !readOnly {
+                NativeChoice(label: "Delete comment", title: "", symbol: "trash",
+                  action: { w.deleteComment(comment.id, from: row) })
+                .haruTooltip(String(localized: "Delete comment"))
+                .accessibilityLabel("Delete comment")
+              }
+            }
+            let parts = comment.parts
+            ForEach(parts.indices, id: \.self) { index in
+              let part = parts[index]
+              if let id = part.fileID {
+                let record = row.attachments?[id]
+                InlineAttachmentCard(attachment: AttachmentFactory.makeEmbed(
+                  id: id, library: w, rowID: row.id, presenter: presenter))
+                  .frame(height: record?.kind == .image || record?.kind == .video ? 200 : 82)
+              } else {
+                Text(part.text).font(.body).textSelection(.enabled)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
+            }
+          }
+          .padding(.vertical, 8)
+        }
+
+        if !readOnly {
+          let expanded = composerFocused || !draft.isEmpty || files?.isEmpty == false
+            || media?.placements.isEmpty == false || media?.records.isEmpty == false
           #if os(iOS)
             DraftFileList(files: $files)
           #endif
           HStack(alignment: .bottom, spacing: 8) {
             #if os(macOS)
-            DraftPaperclip(editor: commentEditor)
             DraftWritingView(w: w, editor: commentEditor, text: $draft, media: $media,
               files: $files, placeholder: String(localized: "Write a comment…"))
               .onReceive(commentEditor.owner.$focused) { composerFocused = $0 }
               .onAppear { commentEditor.owner.view.submitDraft = submitComment }
               .onDisappear { commentEditor.owner.view.submitDraft = nil }
             #else
-            DraftFileButton(files: $files)
             TaskTitleField(text: $draft, editing: $composerFocused, placeholder: "Write a comment…",
               accessibilityTitle: "Write a comment…", style: .body, bold: false, maxLines: 6)
               .modifier(DraftFileInput(files: $files))
             #endif
-            Button(action: submitComment) {
-              Image(systemName: "arrow.up.circle.fill")
-                .font(.title3)
-                .foregroundStyle(
-                  files?.isEmpty != false && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? HaruColors.secondaryTone(opacity: 0.35) : Kind.tasks.tint
-                )
+            if expanded {
+              #if os(macOS)
+                DraftPaperclip(editor: commentEditor)
+              #else
+                DraftFileButton(files: $files)
+              #endif
+              Button(action: submitComment) {
+                Image(systemName: "arrow.up.circle.fill")
+                  .font(.title3)
+                  .foregroundStyle(
+                    files?.isEmpty != false && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                      ? HaruColors.secondaryTone(opacity: 0.35) : Kind.tasks.tint
+                  )
+              }
+              .buttonStyle(.plain)
+              .disabled(files?.isEmpty != false && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+              #if os(iOS)
+                .keyboardShortcut(.return, modifiers: .command)
+              #endif
+              .haruTooltip(String(localized: "Send comment"), shortcut: .init(parsing: "⌘↩"))
+              .accessibilityLabel("Send comment")
             }
-            .buttonStyle(.plain)
-            .disabled(files?.isEmpty != false && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            #if os(iOS)
-              .keyboardShortcut(.return, modifiers: .command)
-            #endif
-            .haruTooltip(String(localized: "Send comment"), shortcut: .init(parsing: "⌘↩"))
-            .accessibilityLabel("Send comment")
           }
-          .padding(.horizontal, 4)
           .padding(.vertical, 5)
-          .background(
-            HaruColors.primaryTone(opacity: composerFocused || !draft.isEmpty ? 0.05 : 0),
-            in: .rect(cornerRadius: 8))
         }
       }
       .attachmentPresenter(presenter, library: w, rowID: row.id)

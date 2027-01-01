@@ -340,23 +340,62 @@ import SwiftUI
     check(navigation.graphFocus == children[0].id, "Forward to connections")
     navigation.returnToGraphTask()
     check(navigation.selected == children[0].id && navigation.layout == .board, "Return preserves board")
-    navigation.toggleSplit()
-    let secondary = navigation.secondPane!
-    check(secondary.selected == children[0].id, "Split preserves the open document")
-    navigation.openInSplit { $0.selected = root.id }
-    check(navigation.activePane === secondary && secondary.selected == root.id &&
-      navigation.selected == children[0].id, "Open in split keeps the originating task")
+    var timeline = root
+    let created = Calendar.current.startOfDay(for: Date())
+    timeline.created = created
+    timeline.comments = [TaskComment(body: "Only in the document", at: created.addingTimeInterval(20))]
+    timeline.activity = [700, 10, 30].map { seconds in
+      TaskEvent(key: "priority", from: "", to: "1", at: created.addingTimeInterval(seconds))
+    }
+    let history = TaskActivityPopover.groupedEntries(for: timeline)
+    check(history.count == 3, "Creation and two bounded bursts of activity")
+    if case .changeGroup(_, let events) = history[1] {
+      check(events.map { $0.0 } == [1, 2], "Activity is sorted chronologically")
+    } else { preconditionFailure("Expected property changes after creation") }
+    let breadcrumb = TaskBreadcrumbTitleControl(frame: .zero)
+    var opened = false
+    breadcrumb.onClick = { opened = true }
+    breadcrumb.configure(title: "A", identifier: "TAS-8")
+    let shortWidth = breadcrumb.intrinsicContentSize.width
+    breadcrumb.configure(title: String(repeating: "Long title ", count: 20), identifier: "TAS-8")
+    check(breadcrumb.intrinsicContentSize.width > shortWidth && breadcrumb.identifierText == "TAS-8",
+          "Live breadcrumb measures the title and retains the identifier")
+    check(breadcrumb.accessibilityPerformPress() && opened, "Accessible breadcrumb activation")
+    let preference = navigation.rightSidebarVisible
+    check(navigation.showsTaskDetail, "Board selection opens integrated details")
+    let left = navigation.paneRestoration
     TaskCrumb.task(root).open(in: navigation)
-    check(navigation.activePane === navigation && navigation.selected == root.id, "Parent breadcrumb focuses its pane")
-    TaskCrumb.list(p).open(in: secondary)
-    check(navigation.activePane === secondary && secondary.selected == nil && secondary.group == p.id &&
-      navigation.selected == root.id, "List breadcrumb stays in the originating pane")
-    secondary.rightSidebarVisible = !navigation.rightSidebarVisible
-    check(secondary.rightSidebarVisible != navigation.rightSidebarVisible, "Independent properties cards")
-    secondary.layout = .calendar
-    secondary.browse(.today)
-    check(navigation.group == p.id && navigation.layout == .board, "Independent pane navigation")
-    navigation.toggleSplit()
+    let right = navigation.paneRestoration
+    TaskCrumb.list(p).open(in: navigation)
+    check(!navigation.showsTaskDetail && navigation.rightSidebarVisible == preference,
+          "List returns with its inspector preference")
+    let legacySplit = TaskList.LegacySplit(left: left, right: right, rightActive: true)
+    navigation.restoreLegacySplit(try JSONEncoder().encode(legacySplit))
+    check(navigation.selected == root.id && navigation.secondPane == nil, "Restore only active destination")
+    check(!navigation.handleViewSearchCommand(.submitInSplit) && navigation.secondPane == nil, "No split search")
+    let rows = navigation.visible
+    if let first = rows.first, let last = rows.last {
+      navigation.selected = first.id
+      check(!navigation.taskNavigation.canGoPrevious, "First task has no predecessor")
+      navigation.navigate(-1)
+      check(navigation.selected == first.id, "Previous stays at boundary")
+      if rows.count > 1 {
+        navigation.navigate(1)
+        check(navigation.selected == rows[1].id, "Next follows the displayed order")
+        navigation.navigate(-1)
+        check(navigation.selected == first.id, "Previous returns to the first task")
+      }
+      navigation.selected = last.id
+      check(!navigation.taskNavigation.canGoNext, "Last task has no successor")
+      navigation.navigate(1)
+      check(navigation.selected == last.id, "Next stays at boundary")
+    }
+    let missing = UUID()
+    navigation.selected = missing
+    navigation.navigate(1)
+    check(navigation.selected == missing && !navigation.taskNavigation.canGoPrevious &&
+          !navigation.taskNavigation.canGoNext, "No unrelated navigation outside list")
+    navigation.selected = nil
     navigation.layout = .list
     w.present(.related, [root])
     check(w.panel == nil && w.connection?.rows.first?.id == root.id, "Connection uses picker")
@@ -373,6 +412,33 @@ import SwiftUI
       preview.rightSidebarVisible = true
       preview.selected = root.id
       try await render(Product(w: preview), width: 1120, height: 720, name: "task-document")
+      var longTask = root
+      longTask.comments = (1...20).map { TaskComment(body: "Comment " + String($0)) }
+      let detail = TaskDetailView(w: preview, row: longTask, headerPadding: 0, paneWidth: 1120)
+      let host = NSHostingView(rootView: detail.background(Paper()))
+      try await renderNative(host, width: 1120, height: 380, name: "task-scrolled", dark: false) { view in
+        @MainActor func descendants(_ node: NSView) -> [NSView] {
+          [node] + node.subviews.flatMap { descendants($0) }
+        }
+        let views = descendants(view)
+        guard let document = views.compactMap({ $0 as? NSScrollView }).first(where: {
+          $0.bounds.width > 500 && ($0.documentView?.bounds.height ?? 0) > 600
+        }), let priority = views.compactMap({ $0 as? NativeChoice.Button }).first(where: {
+          $0.choice?.label == "Priority"
+        }) else { preconditionFailure("Missing task document or property picker") }
+        let origin = priority.convert(.zero as NSPoint, to: view)
+        guard let scroller = document.verticalScroller else {
+          preconditionFailure("Missing document scrollbar")
+        }
+        let track = scroller.convert(scroller.bounds, to: view)
+        precondition(track.minX > origin.x && abs(track.maxX - view.bounds.maxX) <= 1,
+                     "Document scrollbar belongs at the outer edge beyond properties")
+        document.contentView.scroll(to: NSPoint(x: 0, y: 240))
+        document.reflectScrolledClipView(document.contentView)
+        view.layoutSubtreeIfNeeded()
+        precondition(document.contentView.bounds.minY > 200, "Task document scrolls")
+        precondition(priority.convert(.zero as NSPoint, to: view) == origin, "Properties stay fixed")
+      }
       try await render(Product(w: preview), width: 710, height: 530, name: "task-narrow", dark: false)
       preview.selected = children[0].id
       try await render(Product(w: preview), width: 1260, height: 720, name: "task-child", dark: true)
@@ -391,18 +457,8 @@ import SwiftUI
       preview.rightSidebarVisible = false
       preview.layout = .calendar
       try await render(Product(w: preview), width: 1280, height: 720, name: "task-calendar")
-      preview.toggleSplit()
-      preview.secondPane?.layout = .list
-      preview.secondPane?.rightSidebarVisible = true
-      precondition(!preview.rightSidebarVisible)
-      preview.secondPane?.rightSidebarVisible = false
-      try await render(Product(w: preview), width: 1440, height: 760, name: "task-split", dark: true)
-      try await render(Product(w: preview), width: 1440, height: 760, name: "task-split-light", dark: false)
       preview.selected = root.id
-      preview.secondPane?.selected = children[0].id
-      preview.rightSidebarVisible = true
-      preview.secondPane?.rightSidebarVisible = true
-      try await render(Product(w: preview), width: 1400, height: 760, name: "split-details")
+      try await render(Product(w: preview), width: 1440, height: 760, name: "task-wide", dark: true)
     }
     w.filter.rule = TaskRule(
       op: "all",
@@ -1751,8 +1807,9 @@ import SwiftUI
     precondition(w.contextualSelection == .task(taskB.id), "Opened task overrides stale highlight")
     precondition(w.prospectiveFocusTarget == taskB.id, "Opened task is prospective focus target")
 
-    // Start focus -> session associated with B
-    precondition(w.startFocus(mode: .pomodoro, minutes: 25), "Start focus on B")
+    w.selected = taskA.id
+    precondition(!w.startFocus(mode: .pomodoro, minutes: 25, target: UUID()), "Reject missing target")
+    precondition(w.startFocus(mode: .pomodoro, minutes: 25, target: taskB.id), "Explicit target overrides selection")
     precondition(w.activeFocusTask?.id == taskB.id, "Active focus associated with B")
 
     // Open task C -> session remains associated with B
@@ -2060,7 +2117,7 @@ import SwiftUI
   }
 
   @MainActor static func renderNative(_ host: NSView, width: CGFloat, height: CGFloat, name: String,
-    dark: Bool?) async throws {
+    dark: Bool?, beforeCapture: ((NSView) -> Void)? = nil) async throws {
     let rect = NSRect(x: 0, y: 0, width: width, height: height)
     let window = NSWindow(
       contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
@@ -2070,6 +2127,7 @@ import SwiftUI
     let graphCapture = ["graph", "backlinks", "dependencies", "task-connections"].contains(name)
     try await Task.sleep(for: .milliseconds(graphCapture ? 1200 : 400))
     host.layoutSubtreeIfNeeded()
+    beforeCapture?(host)
     let bitmap = NSBitmapImageRep(
       bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width),
       pixelsHigh: Int(host.bounds.height), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,

@@ -5440,9 +5440,6 @@
     "More properties" : {
 
     },
-    "More task actions" : {
-
-    },
     "Move" : {
 
     },
@@ -6224,9 +6221,6 @@
 
     },
     "Open in new window" : {
-
-    },
-    "Open in Split View" : {
 
     },
     "Open link" : {
@@ -7452,9 +7446,6 @@
     "Resize media" : {
 
     },
-    "Resize panes" : {
-
-    },
     "Resize selection" : {
 
     },
@@ -8164,6 +8155,9 @@
 
     },
     "Set date" : {
+
+    },
+    "Set duration" : {
 
     },
     "Set end date" : {
@@ -8968,6 +8962,12 @@
     "Task" : {
 
     },
+    "Task actions for %@" : {
+
+    },
+    "Task activity" : {
+
+    },
     "Task closed or occurrence ended. The event is unchanged." : {
 
     },
@@ -9536,6 +9536,9 @@
           }
         }
       }
+    },
+    "Todo" : {
+
     },
     "Toggle Markdown source" : {
 

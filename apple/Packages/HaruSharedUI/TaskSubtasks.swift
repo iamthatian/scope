@@ -152,7 +152,6 @@
     let open: (Todo) -> Void
 
     @SwiftUI.State private var prefs = SubtaskDisplayPreferences.load()
-    @SwiftUI.State private var isSectionExpanded = true
     @SwiftUI.State private var expandedSubtasks: Set<UUID> = []
     @SwiftUI.State private var showDisplayPopover = false
     @SwiftUI.State private var quickAddActive = false
@@ -257,81 +256,12 @@
 
     var body: some View {
       let grouped = childrenByParent
-      let directChildren = grouped[row.id.uuidString] ?? []
-      let directDone = directChildren.filter { $0.completed != nil }.count
-      let nodes = isSectionExpanded ? buildDisplayNodes(from: grouped) : []
+      let nodes = buildDisplayNodes(from: grouped)
       let visibleTasks = nodes.map(\.task)
       let expandedComposerActive = w.inlineSubtaskComposer.isActive(for: row.id, surface: .detail)
 
       VStack(alignment: .leading, spacing: 6) {
-        // Header row (disclosure chevron, title, direct count, display options, quick add)
-        HStack(spacing: 6) {
-          Button {
-            withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) {
-              isSectionExpanded.toggle()
-            }
-          } label: {
-            HStack(spacing: 6) {
-              Image(systemName: "arrowtriangle.right.fill")
-                .font(.system(size: 8))
-                .foregroundStyle(.tertiary)
-                .rotationEffect(.degrees(isSectionExpanded ? 90 : 0))
-                .frame(width: 12, height: 12)
-              Text("Subtasks")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.secondary)
-              if !directChildren.isEmpty {
-                Text("\(directDone)/\(directChildren.count)")
-                  .font(.caption.monospacedDigit())
-                  .foregroundStyle(.tertiary)
-              }
-            }
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .accessibilityLabel(isSectionExpanded ? "Collapse subtasks" : "Expand subtasks")
-
-          Spacer(minLength: 0)
-
-          if !directChildren.isEmpty {
-            Button {
-              showDisplayPopover.toggle()
-            } label: {
-              Image(systemName: "slider.horizontal.3")
-                .font(.system(size: 12))
-                .foregroundStyle(showDisplayPopover ? Kind.tasks.tint : .secondary)
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .haruTooltip(String(localized: "Subtask display options"))
-            .accessibilityLabel("Subtask display options")
-            .haruAnchoredPopover(
-              id: "subtask-display-\(row.id)",
-              isPresented: $showDisplayPopover,
-              edge: .bottom
-            ) {
-              SubtaskDisplayPopover(prefs: $prefs)
-            }
-          }
-
-          if !row.trashed {
-            Button {
-              startQuickAdd(for: row.id)
-            } label: {
-              Image(systemName: "plus")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .haruTooltip(String(localized: "Add subtask"))
-            .accessibilityLabel("Add subtask")
-          }
-        }
-
-        if isSectionExpanded {
+        Group {
           if !nodes.isEmpty {
             let subtaskScope = DropPresentationID(paneID: ObjectIdentifier(w), surface: "subtasks:\(row.id.uuidString)")
             VStack(alignment: .leading, spacing: 1) {
@@ -528,12 +458,16 @@
           }
         }
       }
+      .contentShape(Rectangle())
+      .contextMenu {
+        Button("Subtask display options") { showDisplayPopover = true }
+      }
+      .haruAnchoredPopover(id: "subtask-display-\(row.id)", isPresented: $showDisplayPopover, edge: .bottom) {
+        SubtaskDisplayPopover(prefs: $prefs)
+      }
       .buttonStyle(.plain)
       .onChange(of: prefs) {
         prefs.save()
-        reconcileSubtaskSelection(visibleTasks: visibleTasks)
-      }
-      .onChange(of: isSectionExpanded) {
         reconcileSubtaskSelection(visibleTasks: visibleTasks)
       }
       .onChange(of: expandedSubtasks) {
@@ -560,7 +494,6 @@
     }
 
     private func startQuickAdd(for parentID: UUID) {
-      isSectionExpanded = true
       quickAddTargetParentID = parentID
       quickAddActive = true
       pendingMultilineTitles = []

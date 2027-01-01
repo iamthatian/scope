@@ -386,16 +386,15 @@ struct Application: App {
               }
               Button("Next task") { commandWorkspace.navigate(1) }.keyboardShortcut(
                 .downArrow, modifiers: [.command, .option])
+                .disabled(!commandWorkspace.taskNavigation.canGoNext)
               Button("Previous task") { commandWorkspace.navigate(-1) }.keyboardShortcut(
                 .upArrow, modifiers: [.command, .option])
+                .disabled(!commandWorkspace.taskNavigation.canGoPrevious)
               Button("Toggle selected task") {
                 guard !commandWorkspace.composer.isPresented,
                   delegate.workspace.paletteMode == nil
                 else { return }
-                if commandWorkspace.viewSearchActive {
-                  _ = commandWorkspace.handleViewSearchCommand(.submitInSplit)
-                  return
-                }
+                guard !commandWorkspace.viewSearchActive else { return }
                 if let row = commandWorkspace.item(commandWorkspace.selected ?? commandWorkspace.highlighted) {
                   commandWorkspace.toggle(row)
                 }

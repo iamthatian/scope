@@ -1378,9 +1378,11 @@ enum Scope: String, CaseIterable {
   }
 
   /// Start a focus session associated with the current prospective task target, or an independent session if none.
-  @discardableResult func startFocus(mode: FocusTimerMode, minutes: Int) -> Bool {
+  @discardableResult func startFocus(mode: FocusTimerMode, minutes: Int, target: UUID? = nil) -> Bool {
     guard !hasActiveFocus, mode == .stopwatch || (1...120).contains(minutes) else { return false }
-    if let targetID = prospectiveFocusTarget, var task = item(targetID) {
+    if let targetID = target ?? prospectiveFocusTarget {
+      guard var task = item(targetID), !task.trashed, task.completed == nil,
+        task.canceled == nil, !isReadOnly(targetID) else { return false }
       if mode == .countdown {
         task.focusStart = Date()
         task.countdownMinutes = minutes
@@ -1879,15 +1881,8 @@ enum Scope: String, CaseIterable {
     return activePane === self
   }
 
-  func openInSplit(_ navigate: (TaskList) -> Void) {
-    let owner = sourceLibrary as? TaskList ?? self
-    if owner.secondPane == nil { owner.toggleSplit() }
-    guard let other = owner.secondPane else { return }
-    let destination = self === owner ? other : owner
-    navigate(destination)
-    owner.secondaryActive = destination === other
-  }
-
+  #if HARU_BENCH
+  // Exercise shared-library projections without exposing workspace split commands.
   func toggleSplit() {
     if secondPane != nil {
       secondaryActive = false
@@ -1901,6 +1896,19 @@ enum Scope: String, CaseIterable {
         self.objectWillChange.send()
       }
     }
+  }
+
+  #endif
+
+  struct LegacySplit: Codable {
+    let left: PaneRestoration
+    let right: PaneRestoration
+    let rightActive: Bool
+  }
+
+  func restoreLegacySplit(_ data: Data) {
+    guard let state = try? JSONDecoder().decode(LegacySplit.self, from: data) else { return }
+    restorePane(state.rightActive ? state.right : state.left)
   }
 
   struct PaneRestoration: Codable, Equatable {
@@ -2549,16 +2557,7 @@ enum Scope: String, CaseIterable {
       selected = target
       return true
 
-    case .submitInSplit:
-      let candidates = viewSearchNavigableRows
-      let target = highlighted.flatMap { id in candidates.first { $0.id == id }?.id } ?? candidates.first?.id
-      guard let target else { return true }
-      closeViewSearch()
-      openInSplit { dest in
-        dest.highlighted = nil
-        dest.selected = target
-      }
-      return true
+    case .submitInSplit: return false
 
     case .dismiss:
       closeViewSearch()
@@ -3258,7 +3257,7 @@ enum Scope: String, CaseIterable {
   }
   @discardableResult func addComment(_ rawBody: String, to row: Todo, files: [String: Data] = [:], media: DraftMedia? = nil) -> Bool {
     let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty || !files.isEmpty, var updated = item(row.id), !updated.trashed else { return false }
+    guard !isReadOnly(row.id), !trimmed.isEmpty || !files.isEmpty, var updated = item(row.id), !updated.trashed else { return false }
     var list = updated.comments ?? []
     var ids = [String]()
     var placements = media?.placements
@@ -3287,7 +3286,7 @@ enum Scope: String, CaseIterable {
     return true
   }
   func deleteComment(_ commentID: String, from row: Todo) {
-    guard !row.trashed, var updated = item(row.id) else { return }
+    guard !isReadOnly(row.id), var updated = item(row.id), !updated.trashed else { return }
     var list = updated.comments ?? []
     let removed = list.first { $0.id == commentID }?.attachmentIDs ?? []
     list.removeAll { $0.id == commentID }
@@ -3384,12 +3383,30 @@ enum Scope: String, CaseIterable {
       }
     }
   }
-  func navigate(_ direction: Int) {
-    let list = visible
-    guard !list.isEmpty else { return }
-    let i = list.firstIndex(where: { $0.id == selected }) ?? (direction > 0 ? -1 : list.count)
-    selected = list[min(list.count - 1, max(0, i + direction))].id
+  var showsTaskDetail: Bool {
+    selectedHabit == nil && item(selected) != nil && !selecting
   }
+
+  struct TaskNavigationAvailability {
+    var previous: UUID?
+    var next: UUID?
+    var canGoPrevious: Bool { previous != nil }
+    var canGoNext: Bool { next != nil }
+  }
+
+  var taskNavigation: TaskNavigationAvailability {
+    let rows = visible
+    guard let selected else { return .init(previous: rows.last?.id, next: rows.first?.id) }
+    guard let index = rows.firstIndex(where: { $0.id == selected }) else { return .init() }
+    return .init(previous: index > 0 ? rows[index - 1].id : nil,
+                 next: index + 1 < rows.count ? rows[index + 1].id : nil)
+  }
+
+  func navigate(_ direction: Int) {
+    let destinations = taskNavigation
+    if let id = direction < 0 ? destinations.previous : destinations.next { selected = id }
+  }
+
   func move(_ row: Todo, _ direction: Int) {
     let siblings = visible.filter { $0.parentID == row.parentID }
     guard let i = siblings.firstIndex(where: { $0.id == row.id }),

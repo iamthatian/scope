@@ -12,14 +12,22 @@
 
   private typealias InspectorState<T> = SwiftUI.State<T>
 
+  enum PropertyRowStyle { case labelled, selfDescribing, iconOnly }
+
   @MainActor func propertyRow<Content: View>(
     _ label: String,
+    style: PropertyRowStyle = .labelled,
     icon: String,
     iconColor: Color = .secondary,
     @ViewBuilder content: () -> Content
   ) -> some View {
     HStack(alignment: .center, spacing: 8) {
-      if !["Status", "Priority", "Project", "Labels"].contains(label) {
+      if style == .iconOnly {
+        Image(systemName: icon)
+          .foregroundStyle(iconColor)
+          .frame(width: HaruMetrics.TaskDetail.iconWidth)
+          .accessibilityHidden(true)
+      } else if style == .labelled {
         HStack(spacing: 6) {
           Image(systemName: icon)
             .font(.system(size: 11.5))
@@ -40,7 +48,7 @@
       content()
       Spacer(minLength: 0)
     }
-    .frame(minHeight: HaruMetrics.controlHeight)
+    .frame(minHeight: style == .labelled ? HaruMetrics.controlHeight : HaruMetrics.TaskDetail.rowHeight)
     .contentShape(Rectangle())
   }
 
@@ -235,9 +243,39 @@
     @ObservedObject var w: TaskList
     let row: Todo
 
+    @InspectorState private var contentHeight: CGFloat?
+
+    var body: some View {
+      TaskViewport {
+        VStack(alignment: .leading, spacing: 0) {
+          if row.trashed {
+            HStack(spacing: 8) {
+              Text("In Trash")
+                .font(HaruTypography.supporting.weight(.medium))
+                .foregroundStyle(HaruColors.textSecondary)
+              Spacer()
+              HaruButton("Restore") { w.trash(row) }
+                .buttonStyle(.haru(.primary, scale: .compact))
+            }
+            .padding(.bottom, 12)
+          }
+
+          TaskPropertiesContent(w: w, row: row)
+          TaskMetadataFooter(w: w, row: row).padding(.top, 12)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+      }
+      .frame(maxHeight: contentHeight, alignment: .top)
+    }
+  }
+
+  struct TaskPropertiesContent: View {
+    @ObservedObject var w: TaskList
+    let row: Todo
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
-    @InspectorState private var contentHeight: CGFloat?
     @InspectorState private var showTagPicker = false
     @InspectorState private var showReminderPicker = false
     @InspectorState private var showSectionEditor = false
@@ -250,7 +288,7 @@
     @AppStorage("taskDefaultEarlyAlert") private var defaultEarlyAlert = 0
 
     private enum PendingPropertyChoice {
-      case estimate, effort, milestone
+      case effort, milestone
     }
 
 
@@ -342,460 +380,438 @@
     }
 
     private var hasOptionalProperties: Bool {
-      row.waiting == true || row.estimate != nil || row.effort != nil
+      row.waiting == true || row.effort != nil
         || (row.section?.isEmpty == false) || row.milestoneID != nil || row.milestone == true
         || row.placeAlert != nil || (row.githubURL?.isEmpty == false)
     }
 
     var body: some View {
-      TaskViewport {
-        VStack(alignment: .leading, spacing: 0) {
-          if row.trashed {
-            HStack(spacing: 8) {
-              Text("In Trash")
-                .font(HaruTypography.supporting.weight(.medium))
-                .foregroundStyle(HaruColors.textSecondary)
-              Spacer()
-              HaruButton("Restore") { w.trash(row) }
-                .buttonStyle(.haru(.primary, scale: .compact))
+      VStack(alignment: .leading, spacing: 2) {
+        // Core properties
+        VStack(alignment: .leading, spacing: 2) {
+          if w.hasWorkflow(for: row) {
+            propertyRow("Status", style: .selfDescribing, icon: isCanceled ? "xmark.circle" : isCompleted ? "checkmark.circle.fill" : stage.symbol, iconColor: isCanceled ? HaruColors.statusNeutral : isCompleted ? Kind.tasks.tint : stage.tint) {
+              let stageOptions: [HaruSelectionOption<String>] = stages.map { option in
+                HaruSelectionOption(
+                  id: option.id,
+                  title: option.name,
+                  systemImage: option.symbol,
+                  color: option.tint
+                )
+              } + (isCanceled ? [HaruSelectionOption(id: "__reopen__", title: "Reopen", systemImage: "arrow.uturn.backward", color: Kind.tasks.tint)] : [])
+              HaruSelect(
+                label: "Status",
+                selection: stage.id,
+                options: stageOptions,
+                placeholder: isCanceled ? "Canceled" : isCompleted ? "Done" : stage.name,
+                popoverID: "task-status-\(row.id)"
+              ) { selectedID in
+                if selectedID == "__reopen__" {
+                  _ = w.change([row], "restore")
+                } else if let option = stages.first(where: { $0.id == selectedID }) {
+                  _ = w.change([row], "stage", .stage(option))
+                }
+              }
             }
-            .padding(.bottom, 12)
+          } else {
+            let status = w.statePresentation(for: row)
+            NativeChoice(label: status.accessibilityLabel,
+              title: isCanceled ? String(localized: "Canceled") : isCompleted ? String(localized: "Done") : String(localized: "Todo"),
+              symbol: status.symbol, tint: status.tint, action: {
+                if isCanceled { w.change([row], "restore") }
+                else { w.toggle(row) }
+              })
+              .frame(minHeight: HaruMetrics.TaskDetail.rowHeight)
           }
 
-          // Core properties
-          VStack(alignment: .leading, spacing: 2) {
-            if w.hasWorkflow(for: row) {
-              propertyRow("Status", icon: isCanceled ? "xmark.circle" : isCompleted ? "checkmark.circle.fill" : stage.symbol, iconColor: isCanceled ? HaruColors.statusNeutral : isCompleted ? Kind.tasks.tint : stage.tint) {
-                let stageOptions: [HaruSelectionOption<String>] = stages.map { option in
-                  HaruSelectionOption(
-                    id: option.id,
-                    title: option.name,
-                    systemImage: option.symbol,
-                    color: option.tint
-                  )
-                } + (isCanceled ? [HaruSelectionOption(id: "__reopen__", title: "Reopen", systemImage: "arrow.uturn.backward", color: Kind.tasks.tint)] : [])
-                HaruSelect(
-                  label: "Status",
-                  selection: stage.id,
-                  options: stageOptions,
-                  placeholder: isCanceled ? "Canceled" : isCompleted ? "Done" : stage.name,
-                  popoverID: "task-status-\(row.id)"
-                ) { selectedID in
-                  if selectedID == "__reopen__" {
-                    _ = w.change([row], "restore")
-                  } else if let option = stages.first(where: { $0.id == selectedID }) {
-                    _ = w.change([row], "stage", .stage(option))
+          propertyRow("Priority", style: .selfDescribing, icon: row.priority != nil ? "flag.fill" : "flag", iconColor: priorityColor) {
+            if row.priority == nil {
+              TaskPriorityGlyphView(glyph: .none, size: HaruMetrics.TaskDetail.iconWidth)
+            }
+            let priorityOptions: [HaruSelectionOption<Int>] = [
+              .init(id: 0, title: "None", taskPriorityGlyph: TaskPriorityGlyph.none, color: HaruColors.statusNeutral),
+              .init(id: 3, title: "High", taskPriorityGlyph: .high, color: HaruColors.priorityHigh),
+              .init(id: 2, title: "Medium", taskPriorityGlyph: .medium, color: HaruColors.priorityMedium),
+              .init(id: 1, title: "Low", taskPriorityGlyph: .low, color: HaruColors.priorityLow),
+            ]
+            HaruSelect(
+              label: "Priority",
+              selection: row.priority,
+              options: priorityOptions,
+              placeholder: "Set priority",
+              popoverID: "task-priority-\(row.id)"
+            ) { level in
+              if level == 0 {
+                w.change([row], "priority")
+              } else {
+                w.change([row], "priority", .number(level))
+              }
+            }
+          }
+
+          propertyRow("Project", style: .selfDescribing, icon: row.collectionID == nil ? "tray" : "folder", iconColor: HaruColors.textSecondary) {
+            let projectOptions = w.destinationOptions()
+            HaruReferencePicker(
+              label: "Project",
+              selection: row.collectionID ?? "__inbox__",
+              options: projectOptions,
+              placeholder: "Inbox",
+              searchPlaceholder: "Search projects…",
+              popoverID: "task-project-\(row.id)"
+            ) { chosenID in
+              w.assign(row, to: chosenID == "__inbox__" ? nil : chosenID)
+            }
+          }
+
+          propertyRow("Labels", style: .selfDescribing, icon: "tag", iconColor: HaruColors.textSecondary) {
+            NativeChoice(label: String(localized: "Edit labels"),
+              title: assignedTags.isEmpty ? String(localized: "Add label") : assignedTags.map(\.name).joined(separator: ", "),
+              symbol: "tag", tint: assignedTags.first.flatMap { TagColor.resolved($0.color) },
+              placeholder: assignedTags.isEmpty, action: { showTagPicker.toggle() })
+            .haruTooltip(String(localized: "Edit labels"))
+            .haruAnchoredPopover(id: "task-labels-\(row.id)", isPresented: $showTagPicker, edge: .leading) {
+              TagPickerPopover(
+                catalog: w.catalog,
+                selectedIDs: Set(row.tagIDs ?? []),
+                tint: Kind.tasks.tint,
+                onToggle: { tag in
+                  let applied = row.tagIDs?.contains(tag.id) == true
+                  w.organize([row], applied ? "untag" : "tag", name: tag.id)
+                },
+                onCreate: { name in
+                  if let created = w.createTag(named: name) {
+                    w.organize([row], "tag", name: created.id)
                   }
                 }
+              )
+            }
+          }
+        }
+
+        VStack(alignment: .leading, spacing: 2) {
+          propertyRow("Due date", style: .iconOnly, icon: "calendar", iconColor: dueColor) {
+            NativeChoice(label: String(localized: "Due date"),
+              title: row.taskDate?.label ?? String(localized: "Set date"),
+              placeholder: row.taskDate == nil, wraps: true, action: { showTaskDate.toggle() })
+            .haruAnchoredPopover(id: "task-date-\(row.id)", isPresented: $showTaskDate, edge: .bottom) {
+              TaskDateEditor(row.taskDate) { value in
+                if w.change([row], "schedule", value.map(TaskValue.taskDate)) { showTaskDate = false }
               }
             }
+          }
+          propertyRow("Duration", style: .selfDescribing, icon: "clock") {
+            HaruDurationField(
+              label: "Duration", minutes: row.estimate, placeholder: String(localized: "Set duration"),
+              presets: [15, 30, 45, 60, 90, 120], popoverID: "task-duration-\(row.id)",
+              onClear: { w.binding(row, \.estimate).wrappedValue = nil },
+              onCommit: { w.binding(row, \.estimate).wrappedValue = $0 }
+            )
+          }
+          if row.legacySchedule?.needsReview == true {
+            Label("Review migrated dates", systemImage: "exclamationmark.triangle")
+              .font(.caption).foregroundStyle(.secondary)
+          }
 
-            propertyRow("Priority", icon: row.priority != nil ? "flag.fill" : "flag", iconColor: priorityColor) {
-              let priorityOptions: [HaruSelectionOption<Int>] = [
-                .init(id: 0, title: "None", taskPriorityGlyph: TaskPriorityGlyph.none, color: HaruColors.statusNeutral),
-                .init(id: 3, title: "High", taskPriorityGlyph: .high, color: HaruColors.priorityHigh),
-                .init(id: 2, title: "Medium", taskPriorityGlyph: .medium, color: HaruColors.priorityMedium),
-                .init(id: 1, title: "Low", taskPriorityGlyph: .low, color: HaruColors.priorityLow),
-              ]
-              HaruSelect(
-                label: "Priority",
-                selection: row.priority,
-                options: priorityOptions,
-                placeholder: "Set priority",
-                popoverID: "task-priority-\(row.id)"
-              ) { level in
-                if level == 0 {
-                  w.change([row], "priority")
-                } else {
-                  w.change([row], "priority", .number(level))
-                }
-              }
-            }
-
-            propertyRow("Project", icon: row.collectionID == nil ? "tray" : "folder", iconColor: HaruColors.textSecondary) {
-              let projectOptions = w.destinationOptions()
-              HaruReferencePicker(
-                label: "Project",
-                selection: row.collectionID ?? "__inbox__",
-                options: projectOptions,
-                placeholder: "Inbox",
-                searchPlaceholder: "Search projects…",
-                popoverID: "task-project-\(row.id)"
-              ) { chosenID in
-                w.assign(row, to: chosenID == "__inbox__" ? nil : chosenID)
-              }
-            }
-
-            propertyRow("Labels", icon: "tag", iconColor: HaruColors.textSecondary) {
-              NativeChoice(label: String(localized: "Edit labels"),
-                title: assignedTags.isEmpty ? String(localized: "Add label") : assignedTags.map(\.name).joined(separator: ", "),
-                symbol: "tag", tint: assignedTags.first.flatMap { TagColor.resolved($0.color) },
-                placeholder: assignedTags.isEmpty, action: { showTagPicker.toggle() })
-              .haruTooltip(String(localized: "Edit labels"))
-              .haruAnchoredPopover(id: "task-labels-\(row.id)", isPresented: $showTagPicker, edge: .leading) {
-                TagPickerPopover(
-                  catalog: w.catalog,
-                  selectedIDs: Set(row.tagIDs ?? []),
-                  tint: Kind.tasks.tint,
-                  onToggle: { tag in
-                    let applied = row.tagIDs?.contains(tag.id) == true
-                    w.organize([row], applied ? "untag" : "tag", name: tag.id)
-                  },
-                  onCreate: { name in
-                    if let created = w.createTag(named: name) {
-                      w.organize([row], "tag", name: created.id)
-                    }
-                  }
+          if row.reminder != nil || row.alertMinutes?.isEmpty == false || row.snoozedUntil != nil {
+            propertyRow("Reminder", style: .iconOnly, icon: row.reminder != nil ? "bell.fill" : "bell", iconColor: row.reminder != nil ? Kind.tasks.tint : HaruColors.textSecondary) {
+              PropertyTrigger {
+                showReminderPicker.toggle()
+              } label: {
+                HaruSelectionTrigger(
+                  accessibilityTitle: "Reminder",
+                  valueTitle: reminderLabel,
+                  isPlaceholder: row.reminder == nil,
+                  showChevron: false
                 )
               }
+              .buttonStyle(.plain)
+              .haruTooltip(String(localized: "Reminder"))
             }
           }
+          if row.recurrence != nil {
+            propertyRow("Repeat", style: .iconOnly, icon: "repeat", iconColor: row.recurrence != nil ? Kind.tasks.tint : HaruColors.textSecondary) {
+              PropertyTrigger {
+                w.repeatTask = row
+              } label: {
+                HaruSelectionTrigger(
+                  accessibilityTitle: "Repeat",
+                  valueTitle: repeatLabel,
+                  isPlaceholder: row.recurrence == nil,
+                  showChevron: false
+                )
+              }
+              .buttonStyle(.plain)
+              .haruTooltip(String(localized: "Repeat"))
+            }
+          }
+        }
+        .haruAnchoredPopover(id: "task-reminder-\(row.id)", isPresented: $showReminderPicker, edge: .leading) {
+          reminderPopover
+        }
 
-          // Schedule properties
-          Text("Schedule")
-            .font(HaruTypography.sectionCaption)
-            .foregroundStyle(HaruColors.textSecondary)
-            .padding(.top, 18)
-            .padding(.bottom, 6)
+        if !row.trashed && (row.reminder != nil || row.placeAlert != nil || row.snoozedUntil != nil || !row.isSubscribed) {
+          NativeChoice(label: row.isSubscribed ? "Unsubscribe from task reminders" : "Subscribe to task reminders",
+            title: row.isSubscribed ? "Subscribed" : "Subscribe",
+            symbol: row.isSubscribed ? "bell.fill" : "bell.slash",
+            tint: row.isSubscribed ? Kind.tasks.tint : .secondary, action: { w.toggleSubscribed([row]) })
+          .haruTooltip(
+            row.isSubscribed ? String(localized: "Unsubscribe from task reminders") : String(localized: "Subscribe to task reminders"),
+            shortcut: .init(parsing: "⇧S")
+          )
+        }
 
+        // Optional configured properties
+        if hasOptionalProperties {
           VStack(alignment: .leading, spacing: 2) {
-            propertyRow("Due date", icon: "calendar", iconColor: dueColor) {
-              NativeChoice(label: String(localized: "Due date"),
-                title: row.taskDate?.label ?? String(localized: "Set date"),
-                placeholder: row.taskDate == nil, wraps: true, action: { showTaskDate.toggle() })
-              .haruAnchoredPopover(id: "task-date-\(row.id)", isPresented: $showTaskDate, edge: .bottom) {
-                TaskDateEditor(row.taskDate) { value in
-                  if w.change([row], "schedule", value.map(TaskValue.taskDate)) { showTaskDate = false }
-                }
-              }
-            }
-            if row.legacySchedule?.needsReview == true {
-              Label("Review migrated dates", systemImage: "exclamationmark.triangle")
-                .font(.caption).foregroundStyle(.secondary)
-            }
-
-            if row.reminder != nil || row.alertMinutes?.isEmpty == false || row.snoozedUntil != nil {
-              propertyRow("Reminder", icon: row.reminder != nil ? "bell.fill" : "bell", iconColor: row.reminder != nil ? Kind.tasks.tint : HaruColors.textSecondary) {
-                PropertyTrigger {
-                  showReminderPicker.toggle()
-                } label: {
-                  HaruSelectionTrigger(
-                    accessibilityTitle: "Reminder",
-                    valueTitle: reminderLabel,
-                    isPlaceholder: row.reminder == nil,
-                    showChevron: false
-                  )
-                }
-                .buttonStyle(.plain)
-                .haruTooltip(String(localized: "Reminder"))
-              }
-            }
-            if row.recurrence != nil {
-              propertyRow("Repeat", icon: "repeat", iconColor: row.recurrence != nil ? Kind.tasks.tint : HaruColors.textSecondary) {
-                PropertyTrigger {
-                  w.repeatTask = row
-                } label: {
-                  HaruSelectionTrigger(
-                    accessibilityTitle: "Repeat",
-                    valueTitle: repeatLabel,
-                    isPlaceholder: row.recurrence == nil,
-                    showChevron: false
-                  )
-                }
-                .buttonStyle(.plain)
-                .haruTooltip(String(localized: "Repeat"))
-              }
-            }
-          }
-          .haruAnchoredPopover(id: "task-reminder-\(row.id)", isPresented: $showReminderPicker, edge: .leading) {
-            reminderPopover
-          }
-
-          // Optional configured properties
-          if hasOptionalProperties {
-            VStack(alignment: .leading, spacing: 2) {
-              if row.waiting == true {
-                propertyRow("Waiting", icon: "hourglass", iconColor: HaruColors.statusWaiting) {
-                  HStack(spacing: 6) {
-                    Text("Waiting")
-                      .font(.callout)
-                      .foregroundStyle(HaruColors.statusWaiting)
-                    Spacer()
-                    HaruButton("Clear") {
-                      w.binding(row, \.waiting).wrappedValue = nil
-                    }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                  }
-                }
-              }
-
-              if let duration = row.estimate {
-                propertyRow("Estimate", icon: "clock", iconColor: HaruColors.textSecondary) {
-                  HaruDurationField(
-                    label: "Estimate",
-                    minutes: duration,
-                    presets: [15, 30, 45, 60, 90, 120],
-                    popoverID: "task-duration-\(row.id)",
-                    onClear: { w.binding(row, \.estimate).wrappedValue = nil },
-                    onCommit: { mins in w.binding(row, \.estimate).wrappedValue = mins }
-                  )
-                }
-              }
-
-              if let effort = row.effort {
-                propertyRow("Effort", icon: "chart.bar", iconColor: HaruColors.textSecondary) {
-                  let effortOptions: [HaruSelectionOption<Int>] =
-                    [HaruSelectionOption(id: 0, title: "Clear effort")]
-                    + effortScale.map { value in
-                      HaruSelectionOption(id: value, title: "\(value) pt")
-                    }
-                  HaruSelect(
-                    label: "Effort",
-                    selection: effort,
-                    options: effortOptions,
-                    popoverID: "task-effort-\(row.id)"
-                  ) { chosen in
-                    w.binding(row, \.effort).wrappedValue = chosen == 0 ? nil : chosen
-                  }
-                }
-              }
-
-              if let section = row.section, !section.isEmpty {
-                propertyRow("Section", icon: "rectangle.split.3x1", iconColor: .secondary) {
-                  NativeChoice(label: String(localized: "Section"), title: section, action: {
-                    sectionDraft = section
-                    showSectionEditor = true
-                  })
-                  .haruTooltip(section)
-                  .haruAnchoredPopover(id: "task-section-\(row.id)", isPresented: $showSectionEditor, edge: .leading) {
-                    sectionPopover
-                  }
-                }
-              }
-
-              if row.milestoneID != nil || row.milestone == true {
-                propertyRow("Milestone", icon: "diamond", iconColor: Kind.tasks.tint) {
-                  if !projectMilestones.isEmpty {
-                    let milestoneOptions: [HaruSelectionOption<String?>] =
-                      [HaruSelectionOption(id: nil, title: "None")]
-                      + projectMilestones.map { milestone in
-                        HaruSelectionOption(
-                          id: Optional(milestone.id),
-                          title: milestone.name,
-                          systemImage: "diamond"
-                        )
-                      }
-                    HaruSelect(
-                      label: "Milestone",
-                      selection: row.milestoneID,
-                      options: milestoneOptions,
-                      placeholder: "Milestone",
-                      variant: .inline,
-                      scale: .compact,
-                      searchable: milestoneOptions.count > 6,
-                      popoverID: "task-milestone-\(row.id)"
-                    ) { next in
-                      w.binding(row, \.milestoneID).wrappedValue = next
-                      if next == nil {
-                        w.binding(row, \.milestone).wrappedValue = nil
-                      }
-                    }
-                  } else {
-                    HaruButton("Remove milestone") {
-                      w.binding(row, \.milestone).wrappedValue = nil
-                    }
-                    .buttonStyle(.plain)
+            if row.waiting == true {
+              propertyRow("Waiting", style: .iconOnly, icon: "hourglass", iconColor: HaruColors.statusWaiting) {
+                HStack(spacing: 6) {
+                  Text("Waiting")
                     .font(.callout)
-                    .foregroundStyle(.secondary)
-                  }
-                }
-              }
-
-              #if os(iOS)
-                if row.placeAlert != nil {
-                  propertyRow("Location", icon: "location", iconColor: Kind.tasks.tint) {
-                    PlaceReminderButton(w: w, row: row)
-                  }
-                }
-              #endif
-
-              if let github = row.githubURL, !github.isEmpty {
-                propertyRow("GitHub", icon: "link", iconColor: Kind.tasks.tint) {
-                  NativeChoice(label: "GitHub", title: GitHubReference(github)?.label ?? github,
-                    action: { w.present(.github, [row]) })
-                  .haruTooltip(GitHubReference(github)?.label ?? github)
-                }
-              }
-            }
-          }
-
-          relationshipProperties
-
-          // Add property popover for unconfigured optional properties
-          if !row.trashed {
-            Divider().opacity(0.45).padding(.vertical, 12)
-            NativeChoice(label: String(localized: "Add property"), title: String(localized: "Add property"),
-              symbol: "plus", placeholder: !showAddProperty, action: {
-                pendingRelationshipTool = nil
-                pendingPropertyChoice = nil
-                showAddProperty.toggle()
-              })
-            .haruTooltip(String(localized: "Add property"))
-            .haruAnchoredPopover(
-              id: "task-add-property-\(row.id)",
-              isPresented: $showAddProperty,
-              edge: .leading
-            ) {
-              if let tool = pendingRelationshipTool {
-                TaskConnectionPicker(w: w, rows: [row], tool: tool) {
-                  pendingRelationshipTool = nil
-                  showAddProperty = false
-                }
-              } else if let choice = pendingPropertyChoice {
-                VStack(alignment: .leading, spacing: 4) {
-                  Button {
-                    pendingPropertyChoice = nil
-                  } label: {
-                    Label("Back", systemImage: "chevron.left")
-                      .font(.caption.weight(.medium))
-                      .foregroundStyle(.secondary)
+                    .foregroundStyle(HaruColors.statusWaiting)
+                  Spacer()
+                  HaruButton("Clear") {
+                    w.binding(row, \.waiting).wrappedValue = nil
                   }
                   .buttonStyle(.plain)
-                  .padding(.horizontal, 6)
-                  .padding(.bottom, 4)
-
-                  switch choice {
-                  case .estimate:
-                    ForEach([15, 30, 45, 60, 90, 120], id: \.self) { mins in
-                      InspectorAction(title: formatTaskDuration(mins), symbol: "clock") {
-                        w.binding(row, \.estimate).wrappedValue = mins
-                        pendingPropertyChoice = nil
-                        showAddProperty = false
-                      }
-                    }
-                  case .effort:
-                    ForEach(effortScale, id: \.self) { value in
-                      InspectorAction(title: String(localized: "\(value) pt"), symbol: "chart.bar") {
-                        w.binding(row, \.effort).wrappedValue = value
-                        pendingPropertyChoice = nil
-                        showAddProperty = false
-                      }
-                    }
-                  case .milestone:
-                    ForEach(projectMilestones) { milestone in
-                      InspectorAction(title: milestone.name, symbol: "diamond") {
-                        w.binding(row, \.milestoneID).wrappedValue = milestone.id
-                        pendingPropertyChoice = nil
-                        showAddProperty = false
-                      }
-                    }
-                  }
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
                 }
-                .padding(10)
-                .frame(width: 210)
-              } else {
-                VStack(alignment: .leading, spacing: 4) {
-                  if row.reminder == nil {
-                    InspectorAction(title: String(localized: "Reminder"), symbol: "bell") {
-                      showAddProperty = false
-                      showReminderPicker = true
-                    }
-                  }
-                  if row.recurrence == nil {
-                    InspectorAction(title: String(localized: "Repeat"), symbol: "repeat") {
-                      showAddProperty = false
-                      w.repeatTask = row
-                    }
-                  }
-                  if row.waiting != true {
-                    InspectorAction(title: String(localized: "Waiting"), symbol: "hourglass") {
-                      w.binding(row, \.waiting).wrappedValue = true
-                      showAddProperty = false
-                    }
-                    .haruTooltip(String(localized: "Mark task as waiting"))
-                  }
-                  if row.estimate == nil {
-                    InspectorAction(title: String(localized: "Estimate"), symbol: "clock") {
-                      pendingPropertyChoice = .estimate
-                    }
-                  }
-                  if row.effort == nil {
-                    InspectorAction(title: String(localized: "Effort"), symbol: "chart.bar") {
-                      pendingPropertyChoice = .effort
-                    }
-                  }
-                  if !projectMilestones.isEmpty && row.milestoneID == nil {
-                    InspectorAction(title: String(localized: "Milestone"), symbol: "diamond") {
-                      pendingPropertyChoice = .milestone
-                    }
-                  }
-                  if row.section == nil || row.section?.isEmpty == true {
-                    InspectorAction(title: String(localized: "Section…"), symbol: "rectangle.split.3x1") {
-                      sectionDraft = row.section ?? ""
-                      showAddProperty = false
-                      showSectionEditor = true
-                    }
-                    .haruTooltip(String(localized: "Section…"))
-                  }
-                  if row.githubURL == nil || row.githubURL?.isEmpty == true {
-                    InspectorAction(title: String(localized: "GitHub link…"), symbol: "link") {
-                      showAddProperty = false
-                      w.present(.github, [row])
-                    }
-                    .haruTooltip(String(localized: "GitHub link…"))
-                  }
-
-                  Divider().overlay(HaruColors.borderSubtle)
-                  Text("Relationships")
-                    .font(HaruTypography.sectionCaption)
-                    .foregroundStyle(HaruColors.textSecondary)
-                    .padding(.horizontal, 4)
-
-                  InspectorAction(title: String(localized: "Blocked by"), symbol: "hand.raised") { pendingRelationshipTool = .require }
-
-                  InspectorAction(title: String(localized: "Blocks"), symbol: "exclamationmark.octagon") { pendingRelationshipTool = .blocks }
-
-                  InspectorAction(title: String(localized: "Related to"), symbol: "link") { pendingRelationshipTool = .related }
-
-                  if row.parentID == nil {
-                    InspectorAction(title: String(localized: "Parent task"), symbol: "arrow.up.to.line") { pendingRelationshipTool = .parent }
-                  }
-
-                  if row.duplicateOf == nil && row.completed == nil && row.canceled == nil {
-                    InspectorAction(title: String(localized: "Duplicate of"), symbol: "doc.on.doc") { pendingRelationshipTool = .merge }
-                  }
-                }
-                .padding(12)
-                .frame(width: 236)
               }
             }
-            .haruAnchoredPopover(id: "task-section-primary-\(row.id)", isPresented: $showSectionEditor, edge: .leading) {
-              sectionPopover
+
+            if let effort = row.effort {
+              propertyRow("Effort", icon: "chart.bar", iconColor: HaruColors.textSecondary) {
+                let effortOptions: [HaruSelectionOption<Int>] =
+                  [HaruSelectionOption(id: 0, title: "Clear effort")]
+                  + effortScale.map { value in
+                    HaruSelectionOption(id: value, title: "\(value) pt")
+                  }
+                HaruSelect(
+                  label: "Effort",
+                  selection: effort,
+                  options: effortOptions,
+                  popoverID: "task-effort-\(row.id)"
+                ) { chosen in
+                  w.binding(row, \.effort).wrappedValue = chosen == 0 ? nil : chosen
+                }
+              }
             }
-            #if os(iOS)
-              if row.placeAlert == nil {
-                PlaceReminderButton(w: w, row: row)
+
+            if let section = row.section, !section.isEmpty {
+              propertyRow("Section", icon: "rectangle.split.3x1", iconColor: .secondary) {
+                NativeChoice(label: String(localized: "Section"), title: section, action: {
+                  sectionDraft = section
+                  showSectionEditor = true
+                })
+                .haruTooltip(section)
+                .haruAnchoredPopover(id: "task-section-\(row.id)", isPresented: $showSectionEditor, edge: .leading) {
+                  sectionPopover
+                }
+              }
+            }
+
+            if row.milestoneID != nil || row.milestone == true {
+              propertyRow("Milestone", icon: "diamond", iconColor: Kind.tasks.tint) {
+                if !projectMilestones.isEmpty {
+                  let milestoneOptions: [HaruSelectionOption<String?>] =
+                    [HaruSelectionOption(id: nil, title: "None")]
+                    + projectMilestones.map { milestone in
+                      HaruSelectionOption(
+                        id: Optional(milestone.id),
+                        title: milestone.name,
+                        systemImage: "diamond"
+                      )
+                    }
+                  HaruSelect(
+                    label: "Milestone",
+                    selection: row.milestoneID,
+                    options: milestoneOptions,
+                    placeholder: "Milestone",
+                    variant: .inline,
+                    scale: .compact,
+                    searchable: milestoneOptions.count > 6,
+                    popoverID: "task-milestone-\(row.id)"
+                  ) { next in
+                    w.binding(row, \.milestoneID).wrappedValue = next
+                    if next == nil {
+                      w.binding(row, \.milestone).wrappedValue = nil
+                    }
+                  }
+                } else {
+                  HaruButton("Remove milestone") {
+                    w.binding(row, \.milestone).wrappedValue = nil
+                  }
+                  .buttonStyle(.plain)
                   .font(.callout)
                   .foregroundStyle(.secondary)
-                  .padding(.top, 4)
+                }
+              }
+            }
+
+            #if os(iOS)
+              if row.placeAlert != nil {
+                propertyRow("Location", icon: "location", iconColor: Kind.tasks.tint) {
+                  PlaceReminderButton(w: w, row: row)
+                }
               }
             #endif
+
+            if let github = row.githubURL, !github.isEmpty {
+              propertyRow("GitHub", icon: "link", iconColor: Kind.tasks.tint) {
+                NativeChoice(label: "GitHub", title: GitHubReference(github)?.label ?? github,
+                  action: { w.present(.github, [row]) })
+                .haruTooltip(GitHubReference(github)?.label ?? github)
+              }
+            }
           }
-          if row.recurrence != nil && !row.trashed && row.completed == nil && row.canceled == nil {
-            HaruButton("Track as habit", systemImage: "repeat.circle") { w.trackHabit(row) }
-              .padding(.top, 10)
-          }
-          TaskCreatedDate(date: row.created).padding(.top, 12)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .disabled(row.trashed)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+
+        relationshipProperties
+
+        // Add property popover for unconfigured optional properties
+        if !row.trashed {
+          NativeChoice(label: String(localized: "Add property"), title: String(localized: "Add property"),
+            symbol: "plus", placeholder: !showAddProperty, action: {
+              pendingRelationshipTool = nil
+              pendingPropertyChoice = nil
+              showAddProperty.toggle()
+            })
+          .haruTooltip(String(localized: "Add property"))
+          .haruAnchoredPopover(
+            id: "task-add-property-\(row.id)",
+            isPresented: $showAddProperty,
+            edge: .leading
+          ) {
+            if let tool = pendingRelationshipTool {
+              TaskConnectionPicker(w: w, rows: [row], tool: tool) {
+                pendingRelationshipTool = nil
+                showAddProperty = false
+              }
+            } else if let choice = pendingPropertyChoice {
+              VStack(alignment: .leading, spacing: 4) {
+                Button {
+                  pendingPropertyChoice = nil
+                } label: {
+                  Label("Back", systemImage: "chevron.left")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 6)
+                .padding(.bottom, 4)
+
+                switch choice {
+                case .effort:
+                  ForEach(effortScale, id: \.self) { value in
+                    InspectorAction(title: String(localized: "\(value) pt"), symbol: "chart.bar") {
+                      w.binding(row, \.effort).wrappedValue = value
+                      pendingPropertyChoice = nil
+                      showAddProperty = false
+                    }
+                  }
+                case .milestone:
+                  ForEach(projectMilestones) { milestone in
+                    InspectorAction(title: milestone.name, symbol: "diamond") {
+                      w.binding(row, \.milestoneID).wrappedValue = milestone.id
+                      pendingPropertyChoice = nil
+                      showAddProperty = false
+                    }
+                  }
+                }
+              }
+              .padding(10)
+              .frame(width: 210)
+            } else {
+              VStack(alignment: .leading, spacing: 4) {
+                if row.reminder == nil {
+                  InspectorAction(title: String(localized: "Reminder"), symbol: "bell") {
+                    showAddProperty = false
+                    showReminderPicker = true
+                  }
+                }
+                if row.recurrence == nil {
+                  InspectorAction(title: String(localized: "Repeat"), symbol: "repeat") {
+                    showAddProperty = false
+                    w.repeatTask = row
+                  }
+                }
+                if row.waiting != true {
+                  InspectorAction(title: String(localized: "Waiting"), symbol: "hourglass") {
+                    w.binding(row, \.waiting).wrappedValue = true
+                    showAddProperty = false
+                  }
+                  .haruTooltip(String(localized: "Mark task as waiting"))
+                }
+                if row.effort == nil {
+                  InspectorAction(title: String(localized: "Effort"), symbol: "chart.bar") {
+                    pendingPropertyChoice = .effort
+                  }
+                }
+                if !projectMilestones.isEmpty && row.milestoneID == nil {
+                  InspectorAction(title: String(localized: "Milestone"), symbol: "diamond") {
+                    pendingPropertyChoice = .milestone
+                  }
+                }
+                if row.section == nil || row.section?.isEmpty == true {
+                  InspectorAction(title: String(localized: "Section…"), symbol: "rectangle.split.3x1") {
+                    sectionDraft = row.section ?? ""
+                    showAddProperty = false
+                    showSectionEditor = true
+                  }
+                  .haruTooltip(String(localized: "Section…"))
+                }
+                if row.githubURL == nil || row.githubURL?.isEmpty == true {
+                  InspectorAction(title: String(localized: "GitHub link…"), symbol: "link") {
+                    showAddProperty = false
+                    w.present(.github, [row])
+                  }
+                  .haruTooltip(String(localized: "GitHub link…"))
+                }
+
+                Divider().overlay(HaruColors.borderSubtle)
+                Text("Relationships")
+                  .font(HaruTypography.sectionCaption)
+                  .foregroundStyle(HaruColors.textSecondary)
+                  .padding(.horizontal, 4)
+
+                InspectorAction(title: String(localized: "Blocked by"), symbol: "hand.raised") { pendingRelationshipTool = .require }
+
+                InspectorAction(title: String(localized: "Blocks"), symbol: "exclamationmark.octagon") { pendingRelationshipTool = .blocks }
+
+                InspectorAction(title: String(localized: "Related to"), symbol: "link") { pendingRelationshipTool = .related }
+
+                if row.parentID == nil {
+                  InspectorAction(title: String(localized: "Parent task"), symbol: "arrow.up.to.line") { pendingRelationshipTool = .parent }
+                }
+
+                if row.duplicateOf == nil && row.completed == nil && row.canceled == nil {
+                  InspectorAction(title: String(localized: "Duplicate of"), symbol: "doc.on.doc") { pendingRelationshipTool = .merge }
+                }
+              }
+              .padding(12)
+              .frame(width: 236)
+            }
+          }
+          .haruAnchoredPopover(id: "task-section-primary-\(row.id)", isPresented: $showSectionEditor, edge: .leading) {
+            sectionPopover
+          }
+          #if os(iOS)
+            if row.placeAlert == nil {
+              PlaceReminderButton(w: w, row: row)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.top, 4)
+            }
+          #endif
+        }
+        if row.recurrence != nil && !row.trashed && row.completed == nil && row.canceled == nil {
+          HaruButton("Track as habit", systemImage: "repeat.circle") { w.trackHabit(row) }
+            .padding(.top, 10)
+        }
       }
+      .disabled(row.trashed || w.isReadOnly(row.id))
       .environment(\.nativeInspectorControls, true)
-      .frame(maxHeight: contentHeight, alignment: .top)
       #if os(macOS)
         .onChange(of: showSectionEditor && w.contextualSelection != .task(row.id)) {
           if showSectionEditor && w.contextualSelection != .task(row.id) { showSectionEditor = false }
@@ -1602,6 +1618,7 @@
   /// and locks the task association when a session starts.
   struct TaskFocusView: View {
     @ObservedObject var w: TaskList
+    var target: UUID? = nil
     @AppStorage("taskFocusLength") private var length = 25
     @AppStorage("taskFocusMode") private var modeRaw = TaskList.FocusTimerMode.pomodoro.rawValue
     @InspectorState private var editingDuration = false
@@ -1611,8 +1628,14 @@
       TaskList.FocusTimerMode(rawValue: modeRaw) ?? .pomodoro
     }
 
+    private var canStart: Bool {
+      guard let target else { return true }
+      guard let task = w.item(target) else { return false }
+      return !task.trashed && task.completed == nil && task.canceled == nil && !w.isReadOnly(target)
+    }
+
     private var prospectiveTask: Todo? {
-      w.prospectiveFocusTarget.flatMap { w.item($0) }
+      (target ?? w.prospectiveFocusTarget).flatMap { w.item($0) }
     }
 
     private struct HistoryEntry: Identifiable {
@@ -1765,12 +1788,13 @@
         }
 
         Button {
-          _ = w.startFocus(mode: mode, minutes: length)
+          _ = w.startFocus(mode: mode, minutes: length, target: target)
         } label: {
           Text("Start focus")
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(.borderedProminent)
+        .disabled(!canStart)
         .haruTooltip(String(localized: "Start focus"))
         .tint(Kind.tasks.tint)
       }

@@ -1093,12 +1093,6 @@ private func openAppSettings(_ library: AppModel) {
             action: .execute { [w, onOpenTask] in
               w.jump(task)
               onOpenTask?(task.id)
-            },
-            splitAction: { [w] in
-              w.openInSplit { dest in
-                dest.highlighted = nil
-                dest.selected = task.id
-              }
             }
           )
         }
@@ -1149,13 +1143,6 @@ private func openAppSettings(_ library: AppModel) {
                 w.jump(task)
                 w.searchMatchVisit = Library.SearchMatchVisit(record: task.id, query: trimmed)
                 onOpenTask?(task.id)
-              },
-              splitAction: { [w] in
-                w.openInSplit { dest in
-                  dest.highlighted = nil
-                  dest.selected = task.id
-                  dest.searchMatchVisit = Library.SearchMatchVisit(record: task.id, query: trimmed)
-                }
               }
             )
           )
@@ -1254,13 +1241,6 @@ private func openAppSettings(_ library: AppModel) {
                 w.jump(task)
                 w.searchMatchVisit = Library.SearchMatchVisit(record: task.id, query: trimmed)
                 onOpenTask?(task.id)
-              },
-              splitAction: { [w] in
-                w.openInSplit { dest in
-                  dest.highlighted = nil
-                  dest.selected = task.id
-                  dest.searchMatchVisit = Library.SearchMatchVisit(record: task.id, query: trimmed)
-                }
               }
             )
             if isTitleMatch {

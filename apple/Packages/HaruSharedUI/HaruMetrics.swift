@@ -55,6 +55,18 @@ enum HaruMetrics {
   static let inspectorWidth = 256.0
   static let calendarWidth = 464.0
   static let documentWidth: CGFloat = 680
+
+  enum TaskDetail {
+    static let columnWidth: CGFloat = 248
+    static let columnGap: CGFloat = 40
+    static let minimumGap: CGFloat = 24
+    static let compactThreshold: CGFloat = 720
+    static let outerPadding: CGFloat = 40
+    static let minimumPadding: CGFloat = 24
+    static let rowHeight: CGFloat = 30
+    static let iconWidth: CGFloat = 16
+    static let metadataSpacing: CGFloat = 22
+  }
   static let documentTitle: CGFloat = 23
   static let sectionGap: CGFloat = 22
   static let surfaceInset: CGFloat = 5

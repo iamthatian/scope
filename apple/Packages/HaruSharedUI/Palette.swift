@@ -47,7 +47,6 @@ struct PaletteItem: Identifiable {
   var identifiers: [String] = []
   var isContextual: Bool = false
   let action: PaletteAction
-  var splitAction: (() -> Void)? = nil
 
   var tooltip: HaruTooltipContent {
     HaruTooltipContent(title: title, description: subtitle ?? detail, shortcut: shortcut.map(HaruKeyboardShortcut.init(parsing:)))
@@ -619,7 +618,7 @@ struct PaletteView: View {
     selection.move(by: delta, in: flatItems)
   }
 
-  private func activateCurrent(inSplit: Bool = false) {
+  private func activateCurrent() {
     if let activeStep, case .prompt(_, _, let onSubmit) = activeStep.kind {
       let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty else { return }
@@ -630,12 +629,6 @@ struct PaletteView: View {
     let items = flatItems
     guard !items.isEmpty else { return }
     let target = selection.selectedID.flatMap { id in items.first { $0.id == id } } ?? items[0]
-    if inSplit, let splitAction = target.splitAction {
-      asyncSearchTask?.cancel()
-      dismiss()
-      DispatchQueue.main.async { splitAction() }
-      return
-    }
     activate(target)
   }
 
@@ -719,8 +712,7 @@ struct PaletteView: View {
             focusNonce: focusNonce,
             onMoveUp: { moveSelection(-1) },
             onMoveDown: { moveSelection(1) },
-            onSubmit: { activateCurrent(inSplit: false) },
-            onSubmitInSplit: { activateCurrent(inSplit: true) },
+            onSubmit: { activateCurrent() },
             onEscape: handleEscape
           )
           .frame(maxWidth: .infinity)
@@ -739,7 +731,7 @@ struct PaletteView: View {
           }
 
           if let activeStep, case .prompt(let submitLabel, _, _) = activeStep.kind {
-            HaruButton(verbatim: submitLabel, action: { activateCurrent(inSplit: false) })
+            HaruButton(verbatim: submitLabel, action: { activateCurrent() })
               .buttonStyle(.borderedProminent)
               .controlSize(.small)
               .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -820,10 +812,10 @@ struct PaletteView: View {
             Form {
               Section {
                 PopoverField(text: $query, placeholder: activeStep.placeholder,
-                  escape: handleEscape, submit: { activateCurrent(inSplit: false) }).id(focusNonce)
+                  escape: handleEscape, submit: { activateCurrent() }).id(focusNonce)
               }
               Section {
-                HaruButton(verbatim: submitLabel, action: { activateCurrent(inSplit: false) })
+                HaruButton(verbatim: submitLabel, action: { activateCurrent() })
                   .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
               }
             }
@@ -881,7 +873,6 @@ struct PaletteView: View {
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
     let onSubmit: () -> Void
-    let onSubmitInSplit: () -> Void
     let onEscape: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -962,12 +953,7 @@ struct PaletteView: View {
           return true
         case #selector(NSResponder.insertNewline(_:)),
           #selector(NSResponder.insertLineBreak(_:)):
-          let flags = NSApp.currentEvent?.modifierFlags.intersection(.deviceIndependentFlagsMask) ?? []
-          if flags.contains(.command) {
-            parent.onSubmitInSplit()
-          } else {
-            parent.onSubmit()
-          }
+          parent.onSubmit()
           return true
         case #selector(NSResponder.cancelOperation(_:)):
           parent.onEscape()

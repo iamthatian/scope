@@ -147,8 +147,9 @@ struct TaskBreadcrumb<Current: View>: View {
         ViewThatFits(in: .horizontal) {
           trail(ancestors.count).fixedSize()
           if ancestors.count > 1 { trail(1).fixedSize() }
-          trail(0)
+          trail(0).fixedSize()
         }
+        .frame(minWidth: 38)
       }
       current().layoutPriority(1)
     }

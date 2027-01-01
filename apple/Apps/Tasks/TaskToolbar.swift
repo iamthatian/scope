@@ -11,8 +11,8 @@ enum ProjectRequest {
 struct TaskHeaderLayout {
   let compact: Bool
 
-  init(windowWidth: CGFloat, split: Bool) {
-    compact = (split ? windowWidth / 2 : windowWidth) < 650
+  init(windowWidth: CGFloat) {
+    compact = windowWidth < 650
   }
 
   var controlsEnd: CGFloat {
@@ -37,7 +37,7 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
   private var lastViewSearchFocusNonce = -1
   override var isFlipped: Bool { true }
   private var header: TaskHeaderLayout {
-    TaskHeaderLayout(windowWidth: superview?.bounds.width ?? bounds.width, split: owner.secondPane != nil)
+    TaskHeaderLayout(windowWidth: superview?.bounds.width ?? bounds.width)
   }
 
   override func hitTest(_ point: NSPoint) -> NSView? {
@@ -174,10 +174,6 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
       let width: CGFloat = owner.hasActiveFocus ? 84 : 28
       button("focus", "Focus", owner.focusPausedAt == nil ? "timer" : "pause.circle",
         focusTime(), take(width), width, active: owner.hasActiveFocus) { bar, b in bar.focus(b) }
-      button("split", owner.secondPane == nil
-        ? (w.paneLayout == .calendar ? "Split view" : "Split with Calendar") : "Close right pane",
-        "rectangle.split.2x1", "",
-        take(26), 26, active: owner.secondPane != nil) { bar, _ in bar.owner.toggleSplit() }
       if owner.hasActiveFocus && clock == nil {
         clock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
           MainActor.assumeIsolated {
@@ -504,7 +500,6 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
   private func projectMenu(_ b: NSView) {
     guard let list = w.currentProject else { return }
     var actions = [
-      BoardAction("Open in Split View", "rectangle.split.2x1") { [w] in w.openInSplit { $0.browse(group: list.id) } },
       BoardAction("Rename", "pencil") { [weak self] in self?.name("Rename", list.name) { [w = self?.w] in w?.renameProject(list, to: $0) } },
       BoardAction("New task", "plus.circle") { [w] in w.openComposer() },
       BoardAction("Create sublist", "folder.badge.plus", enabled: w.catalog.canCreateChildList(under: list.id)) { [weak self] in self?.request(.child) },

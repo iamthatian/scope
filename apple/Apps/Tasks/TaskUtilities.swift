@@ -8,10 +8,6 @@ struct TaskUtilities: View {
   var body: some View {
     HStack(spacing: 2) {
       if w.secondPane == nil {
-        ChromeIconButton(systemImage: "rectangle.split.2x1",
-          label: owner.secondPane == nil
-            ? (w.paneLayout == .calendar ? "Split view" : "Split with Calendar") : "Close right pane",
-          active: owner.secondPane != nil, tint: Kind.tasks.tint) { owner.toggleSplit() }
         FocusControl(w: owner)
       }
       Button { w.rightSidebarVisible.toggle() } label: {
