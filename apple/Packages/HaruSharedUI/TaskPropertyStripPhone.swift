@@ -72,13 +72,25 @@
               key: .blocked, title: title, value: nil, text: title, icon: condition.symbol,
               tint: HaruColors.statusWaiting, caption: true))
         }
-        if properties.contains(.parent), let id = row.parentID,
+        if w.isFlatSubtaskView, properties.contains(.parent), let id = row.parentID,
           let title = w.item(UUID(uuidString: id))?.name
         {
           items.append(
             Item(
               key: .parent, title: title, value: nil, text: title, icon: "arrow.turn.down.right",
               tint: .secondary, caption: true))
+        }
+        for detail in TaskRowDetail.resolve(row, properties: properties, grouping: w.filter.grouping, history: w.isHistory) {
+          items.append(Item(key: .secondary, title: detail.key.title, value: detail.value,
+            text: detail.value, icon: detail.icon, tint: .secondary, caption: true))
+        }
+        if properties.contains(.recurrence), row.recurrence != nil {
+          items.append(Item(key: .secondary, title: TaskPropertyKey.recurrence.title, value: nil,
+            text: nil, icon: "repeat", tint: .secondary, caption: true))
+        }
+        if properties.contains(.reminder), row.reminder != nil || row.placeAlert != nil {
+          items.append(Item(key: .secondary, title: TaskPropertyKey.reminder.title, value: nil,
+            text: nil, icon: row.placeAlert == nil ? "bell" : "location", tint: .secondary, caption: true))
         }
         if properties.contains(.created), let date = row.created {
           let short = Calendar.current.isDate(date, equalTo: .now, toGranularity: .year)
@@ -263,10 +275,12 @@
         guard next != item || font != type else { return }
         item = next
         font = type
-        accessibilityLabel = next.caption ? next.text : next.title
+        accessibilityLabel = next.caption ? (next.text ?? next.title) : next.title
         accessibilityValue = next.value
         accessibilityTraits = next.caption ? .staticText : .button
-        if let glyph = next.glyph {
+        if next.key == .blocked && next.text == TaskAvailability.blocked.title {
+          symbol = TaskBlockedGlyph.uiImage(size: 13, color: UIColor(next.tint))
+        } else if let glyph = next.glyph {
           symbol = glyph.image(size: 14)
         } else {
           symbol = next.icon.flatMap {
@@ -326,7 +340,10 @@
       }
 
       private func paint(_ item: Item, in bounds: CGRect) {
-        if !item.caption {
+        if item.key == .labels {
+          UIColor(item.tint).withAlphaComponent(isHighlighted || hovering ? 0.22 : 0.13).setFill()
+          UIBezierPath(roundedRect: bounds, cornerRadius: 5).fill()
+        } else if !item.caption {
           let capsule = UIBezierPath(
             roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), cornerRadius: bounds.height / 2)
           if isSelected || isHighlighted || hovering {

@@ -464,7 +464,7 @@ import AppKit
         button.active = face.editing == key
         button.symbol = isTag ? nil : image(chip.icon, size: 11, tint: chip.tint)
         let text = chip.value ?? (chip.iconOnlyWhenEmpty ? nil : chip.title)
-        let textColor: NSColor = hasColor ? chip.tint : .secondaryLabelColor
+        let textColor: NSColor = hasColor && key != .project ? chip.tint : .secondaryLabelColor
         button.label = text.map { NSAttributedString(string: $0, attributes: [
           .font: NSFont.systemFont(ofSize: 11, weight: isTag ? .medium : .regular),
           .foregroundColor: textColor]) }

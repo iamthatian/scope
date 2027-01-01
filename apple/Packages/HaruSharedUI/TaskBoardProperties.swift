@@ -5,6 +5,35 @@
     case created, parent, secondary, add, effort, estimate, milestone, labels, project, priority, status, blocked, date
   }
 
+  struct TaskRowDetail {
+    let key: TaskPropertyKey
+    let icon: String
+    let value: String
+
+    static func resolve(_ row: Todo, properties: Set<TaskPropertyKey>, grouping: String?,
+      history: Bool) -> [TaskRowDetail] {
+      var details = [TaskRowDetail]()
+      if properties.contains(.section), grouping != "Section", let name = row.section, !name.isEmpty {
+        details.append(.init(key: .section, icon: "rectangle.split.3x1", value: name))
+      }
+      if properties.contains(.connections), !row.links.isEmpty {
+        details.append(.init(key: .connections, icon: "link", value: String(row.links.count)))
+      }
+      if properties.contains(.tracked), let sessions = row.sessions, !sessions.isEmpty {
+        let seconds = sessions.reduce(0.0) { $0 + max(0, $1.end.timeIntervalSince($1.start)) }
+        let value = seconds < 60 ? "\(Int(seconds))s" : formatTaskDuration(Int(seconds / 60))
+        details.append(.init(key: .tracked, icon: "stopwatch", value: value))
+      }
+      if properties.contains(.modified) {
+        details.append(.init(key: .modified, icon: "pencil", value: row.modified.formatted(date: .abbreviated, time: .omitted)))
+      }
+      if !history, properties.contains(.completed), let completion = row.completed {
+        details.append(.init(key: .completed, icon: "checkmark", value: completion.formatted(date: .abbreviated, time: .omitted)))
+      }
+      return details
+    }
+  }
+
   struct TaskLabelPresentation {
     let name: String
     let tint: Color?
@@ -66,6 +95,7 @@
       var values: [PropertyControl] = []
       let statePresentation = w.statePresentation(for: row)
       if let statusText = statePresentation.statusLabel(mode: w.statusLabelMode),
+        !properties.contains(.blocked) || statusText != w.availability(for: row)?.title,
         let stage = statePresentation.stage {
         values.append(PropertyControl(title: TaskPropertyKey.status.title, icon: stage.symbol, value: statusText, tint: stage.tint) { shown in
           let stages = w.availableStages(for: row)
@@ -105,7 +135,7 @@
           values.append(dateProperty().rank(.date))
         }
       }
-      if properties.contains(.project), showEmpty || w.showsDestination(of: row) {
+      if properties.contains(.project), showEmpty || (w.showsDestination(of: row) && (!inList || w.filter.grouping != "Project")) {
         values.append(projectProperty.rank(.project))
       }
       if properties.contains(.labels) {

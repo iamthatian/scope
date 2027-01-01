@@ -106,6 +106,7 @@ struct TaskRowLayoutSnapshot: Equatable {
   private enum Target: Hashable {
     case select, complete, title, subtaskDisclosure, parentContext, restore, background, reference, time, focus, reminder, recurrence
     case label(Int)
+    case detail(TaskPropertyKey)
     case property(TaskLinePriority)
 
     var layoutKind: String {
@@ -122,6 +123,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       case .focus: "focus"
       case .reminder: "reminder"
       case .recurrence: "recurrence"
+      case .detail(let key): "detail.\(key.rawValue)"
       case .label(let index): "label.\(index)"
       case .property(let p): "property.\(p.rawValue)"
       }
@@ -505,11 +507,11 @@ struct TaskRowLayoutSnapshot: Equatable {
         suffixPart(.focus, value, icon("timer", 10, boardColor(Kind.tasks.tint)),
           text(value, 11.5, color: boardColor(Kind.tasks.tint), digits: true))
       }
-      if row.reminder != nil || row.placeAlert != nil {
+      if properties.contains(.reminder), row.reminder != nil || row.placeAlert != nil {
         suffixPart(.reminder, String(localized: "Reminder"), icon(row.placeAlert == nil ? "bell" : "location", 10.5, .tertiaryLabelColor), nil,
           hint: String(localized: "Reminder set"))
       }
-      if row.recurrence != nil {
+      if properties.contains(.recurrence), row.recurrence != nil {
         suffixPart(.recurrence, String(localized: "Repeating"), icon("repeat", 10.5, .tertiaryLabelColor), nil,
           hint: String(localized: "Repeating"))
       }
@@ -540,13 +542,13 @@ struct TaskRowLayoutSnapshot: Equatable {
       }
     }
 
-    var annotations = [(BoardChip?, Part)]()
+    var annotations = [(BoardChip, Part)]()
     let fields = BoardFields(w: w, row: row, properties: properties, columnStage: nil,
       section: section, leadingControls: true)
     func chipPart(_ chip: BoardChip) -> Part {
       let image = icon(chip.icon, 11, chip.tint)
       let label = chip.value.map { text($0, 11, color: chip.id == .project ? .secondaryLabelColor : chip.tint) }
-      let width = measuredWidth(icon: image, label: label, iconGap: 4, maxWidth: chip.id == .date ? 180 : 140)
+      let width = measuredWidth(icon: image, label: label, iconGap: 4, maxWidth: chip.id == .date ? 224 : 140)
       return Part(target: .property(chip.id), frame: rect(0, width, 20), name: chip.title,
         detail: chip.value, icon: image, label: label, appearance: .plainText,
         interaction: .propertyEditor, hint: chip.title)
@@ -591,9 +593,16 @@ struct TaskRowLayoutSnapshot: Equatable {
         switch chip.id {
         case .date:
           if let date = row.taskDate, date.timed {
-            var times = date.start.formatted(date: .omitted, time: .shortened)
-            if let end = date.end { times += "–" + end.formatted(date: .omitted, time: .shortened) }
-            reduced.label = text(times, 11, color: chip.tint)
+            let time = date.start.formatted(date: .omitted, time: .shortened)
+            let compactTime: String
+            if let end = date.end, Calendar.current.isDate(date.start, inSameDayAs: end) {
+              compactTime = time + "–" + end.formatted(date: .omitted, time: .shortened)
+            } else {
+              // A pair of clock times alone would imply a same-day appointment.
+              compactTime = date.start.formatted(.dateTime.month().day()) + " " + time
+                + (date.end == nil ? "" : "…")
+            }
+            reduced.label = text(compactTime, 11, color: chip.tint)
           } else {
             reduced.icon = nil
           }
@@ -612,7 +621,7 @@ struct TaskRowLayoutSnapshot: Equatable {
         importance: importance, continuous: flexible, intermediate: intermediate))
     }
     for (chip, part) in annotations {
-      let critical = chip?.id == .blocked
+      let critical = chip.id == .blocked
       add(part, chip, importance: critical ? 95 : 62, minimum: critical ? 16 : 42, flexible: !critical)
     }
 
@@ -666,6 +675,17 @@ struct TaskRowLayoutSnapshot: Equatable {
         hint: String(localized: "Parent: \(parent.name)"))
       add(part, nil, importance: 30, minimum: 36, flexible: true)
     }
+    if !row.trashed {
+      for detail in TaskRowDetail.resolve(row, properties: properties, grouping: w.filter.grouping, history: w.isHistory) {
+        let glyph = icon(detail.icon, 10, .secondaryLabelColor)
+        let label = text(detail.value, 11)
+        let size = measuredWidth(icon: glyph, label: label, iconGap: 4, maxWidth: 140)
+        let part = Part(target: .detail(detail.key), frame: rect(0, size, 20), name: detail.key.title,
+          detail: detail.value, icon: glyph, label: label, interaction: .informational,
+          hint: detail.key.title + " · " + detail.value)
+        add(part, nil, importance: 20, minimum: detail.key == .section ? 44 : size, flexible: detail.key == .section)
+      }
+    }
     for part in suffix {
       let critical = part.target == .focus || part.target == .restore
       add(part, nil, importance: critical ? 100 : 35, minimum: part.target == .focus ? 16 : part.frame.width)
@@ -674,6 +694,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       add(chipPart(date), date, importance: 90, minimum: 16)
     }
 
+    var hiddenDetails = [String]()
     let widths = TaskRowLayout.allocate(candidates, span: available, title: intrinsic, editing: editing)
     var cursor = trailingRight
     for i in entries.indices.reversed() {
@@ -681,6 +702,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       let size = widths[i]
       guard size > 0 else {
         if let chip { overflowProperties.append(chip) }
+        else { hiddenDetails.append(original.hint ?? original.name) }
         continue
       }
       if chip?.id == .labels {
@@ -709,6 +731,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     let budget = max(0, cursor - x - disclosureReserve)
     let length = editing ? budget : min(budget, intrinsic)
     parts.append(Part(target: .title, frame: rect(x, length, editing ? 17 : 18), name: row.name,
+      detail: hiddenDetails.isEmpty ? nil : hiddenDetails.joined(separator: ", "),
       label: title, interaction: .propertyEditor))
     if var disclosure {
       disclosure.frame.origin.x = x + length + 6
@@ -1632,7 +1655,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       if !w.selecting && !Privacy.shared.locked { w.present(.reminder, [row]) }
     case .recurrence:
       if !w.selecting && !Privacy.shared.locked { w.repeatTask = row }
-    case .property(.created): return
+    case .property(.created), .detail: return
     case .property(.blocked):
       guard let part = parts.first(where: { $0.target == target }) else { open(modifiers); return }
       guard !w.selecting, !Privacy.shared.locked else { open(modifiers); return }

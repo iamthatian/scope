@@ -136,7 +136,8 @@ private final class WindowFrames: NSObject, SCStreamOutput, @unchecked Sendable 
 
   static func seedDense() throws {
     let now = Date()
-    let tags = ["Design", "Blocked", "팀 회의", "Review"].map { CollectionRecord(kind: .tag, name: $0) }
+    let tags = zip(["Design", "Blocked", "팀 회의", "Review"], ["blue", "orange", "green", "purple"])
+      .map { CollectionRecord(kind: .tag, color: $1, name: $0) }
     var projects = [CollectionRecord]()
     for i in 0..<12 {
       var project = CollectionRecord(kind: .project, name: "Workspace \(i)",

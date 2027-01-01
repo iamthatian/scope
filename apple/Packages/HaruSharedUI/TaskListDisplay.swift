@@ -10,7 +10,7 @@
         HaruSelectionOption(id: "priority", title: "Priority"),
         HaruSelectionOption(id: "date", title: "Due date"),
         HaruSelectionOption(id: "effort", title: "Effort"),
-        HaruSelectionOption(id: "duration", title: "Estimate"),
+        HaruSelectionOption(id: "duration", title: "Duration"),
         HaruSelectionOption(id: "modified", title: "Modified"),
       ]
       TaskDisplaySelect(
@@ -70,7 +70,10 @@
           }
         }
 
-        TaskPropertyVisibility(title: "Properties", selection: $w.listProperties, keys: TaskPropertyKey.listKeys)
+        ForEach(TaskPropertyKey.listGroups.indices, id: \.self) { index in
+          let group = TaskPropertyKey.listGroups[index]
+          TaskPropertyVisibility(title: LocalizedStringKey(group.title), selection: $w.listProperties, keys: group.keys)
+        }
       }
     }
   }

@@ -759,17 +759,22 @@ final class ListSettings: NSView {
     let habits = w.supportsHabitRows && !w.catalog.groups(.habit).isEmpty
     if habits { toggle(0, "Show habits", w.showHabits) }
     if !w.group.isEmpty || w.scope == .today || (habits && w.showHabits) { toggle(1, "Show completed", w.showCompletedInList) }
-    label("List properties")
-    y += 25
-    for (i, key) in TaskPropertyKey.listKeys.enumerated() {
-      let button = NSButton(checkboxWithTitle: key.title, target: self, action: #selector(property))
-      button.tag = i
-      button.font = .systemFont(ofSize: 12)
-      button.frame = CGRect(x: CGFloat(12 + i % 2 * 146), y: y + CGFloat(i / 2 * 22), width: 142, height: 19)
-      button.state = w.listProperties.contains(key) ? .on : .off
-      addSubview(button)
+    var index = 0
+    for group in TaskPropertyKey.listGroups {
+      label(group.title)
+      y += 25
+      for (i, key) in group.keys.enumerated() {
+        let button = NSButton(checkboxWithTitle: key.title, target: self, action: #selector(property))
+        button.tag = index
+        index += 1
+        button.font = .systemFont(ofSize: 12)
+        button.frame = CGRect(x: CGFloat(12 + i % 2 * 146), y: y + CGFloat(i / 2 * 22), width: 142, height: 19)
+        button.state = w.listProperties.contains(key) ? .on : .off
+        addSubview(button)
+      }
+      y += CGFloat((group.keys.count + 1) / 2 * 22) + 4
     }
-    frame.size = CGSize(width: 310, height: y + 166)
+    frame.size = CGSize(width: 310, height: y + 8)
   }
   required init?(coder: NSCoder) { fatalError() }
   private func selectOption(_ tag: Int, _ i: Int) {

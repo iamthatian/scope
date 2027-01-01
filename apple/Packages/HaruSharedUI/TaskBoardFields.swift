@@ -152,7 +152,8 @@ struct BoardChip {
         add(.date, .date, "calendar", nil)
       }
     }
-    let sourceIsSectionContext = section?.listID != nil && section?.listID == row.collectionID
+    let sourceIsSectionContext = section != nil && section?.listID == row.collectionID
+      && (row.collectionID != nil || w.filter.grouping == "Project")
     if properties.contains(.project), !sourceIsSectionContext, showEmpty || w.showsDestination(of: row) {
       let list = w.propertyRecord(row.collectionID)
       add(.project, .project, list?.listIconName ?? "tray",

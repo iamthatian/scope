@@ -600,7 +600,7 @@
           )
         }
 
-        if let detail = w.blockedTooltipDetail(for: row), w.availability(for: row) != .waiting || row.someday == true || w.plan.availabilityReasons?[row.id.uuidString]?.predecessor != nil {
+        if let detail = w.blockedTooltipDetail(for: row), detail != TaskAvailability.waiting.title {
           Text(verbatim: detail).font(.callout).foregroundStyle(.secondary)
         }
         if row.someday == true {

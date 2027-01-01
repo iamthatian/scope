@@ -17,24 +17,29 @@ enum TaskRowLayout {
     var remaining = max(0, span - protected)
     var widths = Array(repeating: CGFloat.zero, count: candidates.count)
     let order = candidates.indices.sorted { candidates[$0].importance > candidates[$1].importance }
-    for i in order {
+    func reserve(_ i: Int) {
       let minimum = candidates[i].minimum
-      guard minimum > 0, minimum + gap <= remaining else { continue }
+      guard minimum > 0, minimum + gap <= remaining else { return }
       widths[i] = minimum
       remaining -= minimum + gap
     }
-    for i in order where widths[i] > 0 {
-      let extra = candidates[i].preferred - widths[i]
-      if extra > remaining && !candidates[i].continuous {
-        if let step = candidates[i].intermediate, step > widths[i], step - widths[i] <= remaining {
-          remaining -= step - widths[i]
-          widths[i] = step
-        }
-        continue
-      }
+    func expand(_ i: Int, to desired: CGFloat) {
+      guard widths[i] > 0 else { return }
+      let extra = desired - widths[i]
+      guard extra > 0, extra <= remaining || candidates[i].continuous else { return }
       let increase = min(remaining, extra)
       widths[i] += increase
       remaining -= increase
+    }
+    // Keep due times legible before spending space on supporting properties.
+    for i in order where candidates[i].importance >= 60 { reserve(i) }
+    for i in order where candidates[i].importance >= 90 {
+      expand(i, to: candidates[i].intermediate ?? candidates[i].preferred)
+    }
+    for i in order where candidates[i].importance < 60 { reserve(i) }
+    for i in order {
+      expand(i, to: candidates[i].preferred)
+      if let step = candidates[i].intermediate { expand(i, to: step) }
     }
     return widths
   }

@@ -1499,7 +1499,8 @@ import SwiftUI
       for mask in 0..<64 {
         let items: [TaskRowLayout.Candidate] = (0..<6).compactMap { i in
           guard mask & (1 << i) != 0 else { return nil }
-          return .init(preferred: CGFloat(90 + i * 3), minimum: CGFloat(16 + i), importance: i, continuous: i % 2 == 0)
+          return .init(preferred: CGFloat(90 + i * 3), minimum: CGFloat(16 + i), importance: 20 * i,
+            continuous: i % 2 == 0, intermediate: i == 5 ? 60 : nil)
         }
         for editing in [true, false] {
           let span = CGFloat(width)
@@ -1514,8 +1515,17 @@ import SwiftUI
 
   @MainActor static func subtaskHierarchyTests(_ w: TaskList) {
     checkTaskAllocation()
+    let sequentialID = UUID().uuidString
+    let firstStep = Todo(title: "First", position: 0, collectionID: sequentialID)
+    let nextStep = Todo(title: "Next", dependencies: [firstStep.id.uuidString], waiting: true,
+      position: 1, collectionID: sequentialID)
+    let projection = try! Storage.schedule([firstStep, nextStep], scope: "All", until: Date(), sequential: [sequentialID])
+    let reasons = projection.availabilityReasons?[nextStep.id.uuidString]
+    precondition(projection.blocked == [nextStep.id] && reasons?.manual == true)
+    precondition(reasons?.blockers == [firstStep.id.uuidString] && reasons?.predecessor == firstStep.id.uuidString)
     precondition(Set<TaskPropertyKey>.defaultList.isSuperset(of: [.status, .created]))
     precondition(!TaskPropertyKey.listKeys.contains(.status))
+    precondition(Set(TaskPropertyKey.listKeys).count == TaskPropertyKey.listKeys.count)
     // 1. Row geometry invariants
     precondition(TaskRowMetrics.indentation == 20, "Indentation per depth must be 20pt")
     precondition(TaskRowMetrics.selectionLane == 24, "Selection lane must be 24pt")
@@ -1736,6 +1746,29 @@ import SwiftUI
         }
       }
 
+      let originalProperties = w.listProperties
+      let styles = [style, TaskCellStyle(BoardStyle(displayScale: 2, dark: true, rtl: true))]
+      var sample = chain[0]
+      sample.created = nil
+      sample.section = "Section"
+      sample.waiting = true
+      sample.someday = true
+      precondition(w.availability(for: sample) == .waiting)
+      sample.canceled = .now
+      precondition(w.availability(for: sample) == nil)
+      for appearance in styles {
+        for width in widths {
+          cell.configure(w, row: sample, section: sampleSection, properties: Set(TaskPropertyKey.listKeys),
+            width: width, artwork: artwork, style: appearance)
+          let snapshot = cell.layoutSnapshot()
+          precondition(!snapshot.parts.contains { $0.kind == "property.\(TaskLinePriority.created.rawValue)" })
+          let frames = snapshot.parts.map(\.frame).sorted { $0.minX < $1.minX }
+          precondition(frames.allSatisfy { $0.minX >= 0 && $0.maxX <= width })
+          precondition(zip(frames, frames.dropFirst()).allSatisfy { $0.maxX <= $1.minX })
+        }
+      }
+      precondition(w.listProperties == originalProperties)
+
       // History presentation: normal contrast (no strikethrough), protected right-aligned timestamp,
       // and zero overlap even on very short titles at narrow widths.
       let completedTask = Todo(
@@ -1933,11 +1966,17 @@ import SwiftUI
     precondition(!w.createQuickSubtasks(titles: ["Too deep"], parent: deepest))
     let actions = BoardCommands(w: w, row: deepest).menu(up: nil, down: nil)
     let childAction = actions.first { $0.title == "Add subtask" }
-    let menu = TaskMenuItem.menu(actions) { _ in preconditionFailure("Unexpected editor") }
+    var requestedEditor: TaskLinePriority?
+    let menu = TaskMenuItem.menu(actions) { requestedEditor = $0 }
     precondition(menu.items.filter { $0.title == String(localized: "Complete") }.count == 1)
     precondition(menu.item(withTitle: "Properties")?.submenu?.item(withTitle: "Duration…") != nil)
     precondition(menu.item(withTitle: "Edit labels…")?.submenu == nil)
     precondition(menu.item(withTitle: "Move to…")?.submenu == nil)
+    menu.performActionForItem(at: menu.indexOfItem(withTitle: "Edit labels…"))
+    precondition(requestedEditor == .labels)
+    let propertiesMenu = menu.item(withTitle: "Properties")!.submenu!
+    propertiesMenu.performActionForItem(at: propertiesMenu.indexOfItem(withTitle: "Duration…"))
+    precondition(requestedEditor == .estimate)
     precondition(childAction?.enabled == false && childAction?.disabledReason == TaskList.taskDepthHint)
     let blocked = Todo(title: "Rejected child", parentID: deepest.id.uuidString, revision: 1)
     let legacy = try! Storage.schedule(depthRows + [blocked], scope: "All", until: Date())
