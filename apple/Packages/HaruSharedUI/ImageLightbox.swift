@@ -628,22 +628,26 @@ final class ViewerHost: NSHostingView<AnyView> {
     handle(event) || super.performKeyEquivalent(with: event)
   }
   private func handle(_ event: NSEvent) -> Bool {
-    guard event.type == .keyDown, let requestID else { return false }
+    guard event.type == .keyDown, let requestID,
+      window?.interaction.permits(.keyboardCommand, self) == true else { return false }
     let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
     guard (modifiers.isEmpty && [53, 123, 124].contains(event.keyCode)) ||
       (modifiers.subtracting(.shift) == .command && [8, 24, 27, 29].contains(event.keyCode)) else { return false }
+    if window?.interaction.consumeEscape(event) == true { return true }
     NotificationCenter.default.post(name: Self.key, object: requestID, userInfo: ["key": event.keyCode])
     return true
   }
 }
 
 // Cropping and drawing have their own editing controls and keyboard focus.
-private final class ViewerPanel: NSPanel {
+final class ViewerPanel: NSPanel {
   static let escape = Notification.Name("HaruViewerEscape")
   var requestID: UUID?
   override var canBecomeKey: Bool { true }
   override func sendEvent(_ event: NSEvent) {
-    if event.type == .keyDown, event.keyCode == 53, let requestID {
+    if event.type == .keyDown, event.keyCode == 53, !interaction.nativeTracking, let requestID {
+      if event.isARepeat { return }
+      if (firstResponder as? NSTextView)?.hasMarkedText() == true { super.sendEvent(event); return }
       NotificationCenter.default.post(name: Self.escape, object: requestID)
       return
     }
@@ -657,7 +661,7 @@ private struct MediaOverlay<Overlay: View>: NSViewRepresentable {
   let overlay: Overlay
   final class Anchor: NSView {
     var host: NSHostingView<AnyView>?
-    weak var previousResponder: NSResponder?
+    private var token: PresentationToken?
     var requestID: UUID? { didSet {
       panel?.requestID = requestID
       (host as? ViewerHost)?.requestID = requestID
@@ -668,13 +672,13 @@ private struct MediaOverlay<Overlay: View>: NSViewRepresentable {
       closeViewer()
       guard let window, let host else { return }
       if let viewer = host as? ViewerHost, let content = window.contentView {
-        previousResponder = window.firstResponder
+        token = window.interaction.begin(viewer)
         viewer.requestID = requestID
         viewer.safeAreaRegions = []
         viewer.frame = content.bounds
         viewer.autoresizingMask = [.width, .height]
         content.addSubview(viewer, positioned: .above, relativeTo: nil)
-        window.makeFirstResponder(viewer)
+        if let token { window.interaction.didPresent(token) }
         return
       }
       let panel = ViewerPanel(contentRect: window.contentLayoutRect, styleMask: [.borderless],
@@ -685,11 +689,13 @@ private struct MediaOverlay<Overlay: View>: NSViewRepresentable {
       panel.hasShadow = false
       panel.isOpaque = false
       panel.backgroundColor = .clear
+      token = window.interaction.begin(host)
       panel.contentView = host
       self.panel = panel
       fitParent()
       window.addChildWindow(panel, ordered: .above)
       panel.makeKeyAndOrderFront(nil)
+      if let token { window.interaction.didPresent(token) }
       NotificationCenter.default.addObserver(self, selector: #selector(fitParent),
         name: NSWindow.didResizeNotification, object: window)
     }
@@ -701,15 +707,15 @@ private struct MediaOverlay<Overlay: View>: NSViewRepresentable {
 
     func closeViewer() {
       if let viewer = host as? ViewerHost, let parent = viewer.window {
+        if let token { parent.interaction.beginDismissal(token) }
         viewer.removeFromSuperview()
-        if let previousResponder, (previousResponder as? NSView)?.window === parent {
-          parent.makeFirstResponder(previousResponder)
-        }
-        previousResponder = nil
+        if let token { parent.interaction.didDismiss(token) }
+        token = nil
       }
       guard let panel else { return }
       NotificationCenter.default.removeObserver(self, name: NSWindow.didResizeNotification, object: nil)
       let parent = panel.parent
+      if let token { parent?.interaction.beginDismissal(token) }
       parent?.removeChildWindow(panel)
       panel.orderOut(nil)
       panel.contentView = nil
@@ -717,6 +723,8 @@ private struct MediaOverlay<Overlay: View>: NSViewRepresentable {
       if parent?.childWindows?.contains(where: { $0 is ViewerPanel }) != true {
         parent?.makeKey()
       }
+      if let token { parent?.interaction.didDismiss(token) }
+      token = nil
     }
   }
   func makeNSView(context: Context) -> Anchor {

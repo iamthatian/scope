@@ -488,20 +488,7 @@
               placeholder: assignedTags.isEmpty, action: { showTagPicker.toggle() })
             .haruTooltip(String(localized: "Edit labels"))
             .haruAnchoredPopover(id: "task-labels-\(row.id)", isPresented: $showTagPicker, edge: .leading) {
-              TagPickerPopover(
-                catalog: w.catalog,
-                selectedIDs: Set(row.tagIDs ?? []),
-                tint: Kind.tasks.tint,
-                onToggle: { tag in
-                  let applied = row.tagIDs?.contains(tag.id) == true
-                  w.organize([row], applied ? "untag" : "tag", name: tag.id)
-                },
-                onCreate: { name in
-                  if let created = w.createTag(named: name) {
-                    w.organize([row], "tag", name: created.id)
-                  }
-                }
-              )
+              TagPickerPopover(library: w, rows: [row])
             }
           }
         }

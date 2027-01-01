@@ -1763,7 +1763,6 @@ struct TaskCellState: Equatable {
   var children: [Int]?
   let availability: Storage.TaskPlan.Availability?
   let stage, parent: String?
-  let statusLabelMode: TaskStatusLabelMode
   let query: String
   let titleOnly: Bool
 
@@ -1781,7 +1780,6 @@ struct TaskCellState: Equatable {
     availability = w.plan.availabilityReasons?[key]
     stage = w.plan.stages?[key]
     parent = w.displayedParentID(of: row).flatMap { w.item(UUID(uuidString: $0))?.name }
-    statusLabelMode = w.statusLabelMode
     query = w.query
     titleOnly = w.filter.titleOnly
   }
@@ -1811,8 +1809,9 @@ private final class TaskTableView: NSTableView, HoverTarget {
 
   func movePointer(to point: CGPoint) {
     let index = row(at: convert(point, from: nil))
-    dropCoordinator?.hoverGuide(at: index)
-    let cell = index < 0 ? nil : view(atColumn: 0, row: index, makeIfNecessary: false) as? AppKitTaskCell
+    let candidate = index < 0 ? nil : view(atColumn: 0, row: index, makeIfNecessary: false) as? AppKitTaskCell
+    let cell = candidate?.acceptsPointer(point) == true ? candidate : nil
+    dropCoordinator?.hoverGuide(at: cell == nil ? -1 : index)
     if hoveredCell !== cell {
       hoveredCell?.clearHover()
       hoveredCell = cell
@@ -1830,11 +1829,13 @@ private final class TaskTableView: NSTableView, HoverTarget {
   weak var dropCoordinator: TaskTableSurface.Coordinator?
 
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-    dropCoordinator?.draggingEntered(sender) ?? []
+    guard window?.interaction.permits(.receiveDrop, self) == true else { return [] }
+    return dropCoordinator?.draggingEntered(sender) ?? []
   }
 
   override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-    dropCoordinator?.draggingUpdated(sender) ?? []
+    guard window?.interaction.permits(.receiveDrop, self) == true else { return [] }
+    return dropCoordinator?.draggingUpdated(sender) ?? []
   }
 
   override func draggingExited(_ sender: NSDraggingInfo?) {
@@ -1842,11 +1843,13 @@ private final class TaskTableView: NSTableView, HoverTarget {
   }
 
   override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-    dropCoordinator?.prepareForDragOperation(sender) ?? false
+    guard window?.interaction.permits(.receiveDrop, self) == true else { return false }
+    return dropCoordinator?.prepareForDragOperation(sender) ?? false
   }
 
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-    dropCoordinator?.performDragOperation(sender) ?? false
+    guard window?.interaction.permits(.receiveDrop, self) == true else { return false }
+    return dropCoordinator?.performDragOperation(sender) ?? false
   }
 
   override func concludeDragOperation(_ sender: NSDraggingInfo?) {

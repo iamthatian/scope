@@ -9,7 +9,11 @@ sed '/^\/\/ MARK: - Standardized Visual Primitives/,$d' "$ui/DragAndDrop.swift" 
 sed '/MARK: - Faithful Drag Previews/,$d' "$ui/TaskDragSupport.swift" > "$work/Resolver.swift"
 echo '#endif' >> "$work/Resolver.swift"
 flags=(-O -D TASKS)
+if grep -q haruMaxTaskDepth "$work/Resolver.swift"; then
+  flags+=(-I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap
+    build/bindings/haru_ffi.swift target/release/libharu_ffi.a -lsqlite3)
+fi
 if (( $# )) && ! grep -q previousProposal "$work/Resolver.swift"; then flags+=(-D BASELINE); fi
 if ! grep -q TaskHierarchyIndex "$work/Resolver.swift"; then flags+=(-D LEGACY_LIST); fi
-swiftc "${flags[@]}" "$ui/HaruHover.swift" "$work"/{Session,Resolver}.swift tests/ux/DropBench.swift -o "$work/drop"
+swiftc "${flags[@]}" "$ui/HaruHover.swift" "$ui"/InteractionContext.swift(N) "$work"/{Session,Resolver}.swift tests/ux/DropBench.swift -o "$work/drop"
 "$work/drop"

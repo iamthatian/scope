@@ -763,18 +763,19 @@ struct SearchContinuation<Record: Entity>: View {
       return false
     }
   }
-  @discardableResult func createTag(named rawName: String, color: String? = nil) -> CollectionRecord? {
+  @discardableResult func createTag(_ request: LabelCreationRequest) -> CollectionRecord? {
+    createTag(named: request.name, color: request.colorID, in: request.scope)
+  }
+
+  @discardableResult func createTag(named rawName: String, color: String? = nil,
+    in scope: LabelScope = .library) -> CollectionRecord? {
     let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
-    if let existing = catalog.groups(.tag).first(where: {
-      $0.name.localizedCaseInsensitiveCompare(trimmed) == .orderedSame
-    }) {
-      return existing
-    }
+    if let existing = catalog.label(named: trimmed, in: scope) { return existing }
     var record = CollectionRecord(kind: .tag, name: trimmed)
     record.color = color
     guard saveGroup(record) else { return nil }
-    return catalog.groups(.tag).first(where: { $0.id == record.id }) ?? record
+    return catalog.labels(in: scope).first(where: { $0.id == record.id }) ?? record
   }
   func tagUsageCount(for tagID: String) -> Int {
     items.filter { !$0.trashed && ($0.tagIDs?.contains(tagID) == true) }.count

@@ -316,25 +316,7 @@
         }
         .haruTooltip(String(localized: "Add or remove labels"))
         .haruAnchoredPopover(id: "task-planning-tags", isPresented: $showTagPicker, edge: .top) {
-          let sharedTagIDs = Set(
-            w.catalog.groups(.tag).map(\.id).filter { id in
-              !rows.isEmpty && rows.allSatisfy { $0.tagIDs?.contains(id) == true }
-            }
-          )
-          TagPickerPopover(
-            catalog: w.catalog,
-            selectedIDs: sharedTagIDs,
-            tint: Kind.tasks.tint,
-            onToggle: { tag in
-              let applied = sharedTagIDs.contains(tag.id)
-              w.organize(rows, applied ? "untag" : "tag", name: tag.id)
-            },
-            onCreate: { name in
-              if let created = w.createTag(named: name) {
-                w.organize(rows, "tag", name: created.id)
-              }
-            }
-          )
+          TagPickerPopover(library: w, rows: rows)
         }
       } overflowActions: {
         Text("Workflow stage").font(.caption)

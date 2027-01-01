@@ -814,17 +814,10 @@
       .haruTooltip(String(localized: "Edit labels"))
       .accessibilityLabel("Labels: \(assignedTags.map(\.name).joined(separator: ", "))")
       .haruAnchoredPopover(id: "composer-tags", isPresented: $showTagPopover, edge: .bottom) {
-        TagPickerPopover(
-          catalog: w.catalog,
-          selectedIDs: Set(coordinator.effectiveTagIDs),
-          tint: Kind.tasks.tint,
-          onToggle: { tag in coordinator.toggleTag(tag.id) },
-          onCreate: { name in
-            if let created = w.createTag(named: name) {
-              coordinator.toggleTag(created.id)
-            }
-          }
-        )
+        TagPickerPopover(library: w, selectedIDs: Set(coordinator.effectiveTagIDs)) { tag in
+          coordinator.toggleTag(tag.id)
+          return true
+        }
       }
     }
 
@@ -1052,17 +1045,10 @@
           set: { if !$0 { showTagPopover = false } }
         ), edge: .bottom
       ) {
-        TagPickerPopover(
-          catalog: w.catalog,
-          selectedIDs: Set(coordinator.effectiveTagIDs),
-          tint: Kind.tasks.tint,
-          onToggle: { tag in coordinator.toggleTag(tag.id) },
-          onCreate: { name in
-            if let created = w.createTag(named: name) {
-              coordinator.toggleTag(created.id)
-            }
-          }
-        )
+        TagPickerPopover(library: w, selectedIDs: Set(coordinator.effectiveTagIDs)) { tag in
+          coordinator.toggleTag(tag.id)
+          return true
+        }
       }
       .haruAnchoredPopover(
         id: "composer-recurrence-extra",
@@ -1613,11 +1599,21 @@
     @ObservedObject var w: TaskList
     @ObservedObject var coordinator: TaskComposerCoordinator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    #if os(macOS)
-      @SwiftUI.State private var previousResponder: NSResponder?
-    #endif
-
     func body(content: Content) -> some View {
+      #if os(macOS)
+      hostContent(content).background {
+        if let prompt = coordinator.pendingDiscardPrompt {
+          NativeModalHost {
+            ZStack {
+              HaruColors.blackOverlay(opacity: 0.24).ignoresSafeArea()
+                .onTapGesture { coordinator.cancelDiscardPrompt() }
+                .accessibilityHidden(true)
+              TaskDraftConfirmation(prompt: prompt, w: w, coordinator: coordinator).padding(16)
+            }
+          }
+        }
+      }
+      #else
       hostContent(content)
         .disabled(coordinator.pendingDiscardPrompt != nil)
         .allowsHitTesting(coordinator.pendingDiscardPrompt == nil)
@@ -1635,52 +1631,30 @@
             }
           }
         }
+      #endif
     }
 
     @ViewBuilder private func hostContent(_ content: Content) -> some View {
       #if os(macOS)
-        content
-          .overlay {
-            if coordinator.isPresented {
+        content.background {
+          if coordinator.isPresented {
+            NativeModalHost {
               GeometryReader { geo in
                 ZStack(alignment: .top) {
                   HaruColors.blackOverlay(opacity: 0.05)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
-                    .onTapGesture {
-                      coordinator.requestDismiss()
-                    }
-
-                  TaskComposerView(
-                    w: w,
-                    coordinator: coordinator,
-                    maxHeight: max(220, geo.size.height * 0.68)
-                  )
-                  .frame(width: min(520, max(360, geo.size.width - 48)))
-                  .padding(.top, max(64, min(110, geo.size.height * 0.14)))
-                  .transition(
-                    reduceMotion
-                      ? .opacity
-                      : .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
-                        .combined(with: .offset(y: -6))
-                  )
+                    .onTapGesture { coordinator.requestDismiss() }
+                  TaskComposerView(w: w, coordinator: coordinator,
+                    maxHeight: max(220, geo.size.height * 0.68))
+                    .frame(width: min(520, max(360, geo.size.width - 48)))
+                    .padding(.top, max(64, min(110, geo.size.height * 0.14)))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
               }
-              .zIndex(950)
             }
           }
-          .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: coordinator.isPresented)
-          .onChange(of: coordinator.isPresented) { _, presented in
-            if presented {
-              previousResponder = NSApp.keyWindow?.firstResponder
-            } else if let responder = previousResponder {
-              previousResponder = nil
-              DispatchQueue.main.async {
-                NSApp.keyWindow?.makeFirstResponder(responder)
-              }
-            }
-          }
+        }
       #else
         content
           .overlay {

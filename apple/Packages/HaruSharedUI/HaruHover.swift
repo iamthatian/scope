@@ -17,8 +17,7 @@ struct HoverState<ID: Hashable> {
   }
 }
 
-/// The viewport keeps just the ID while a lazy row is unmounted. Only
-/// presentation callbacks for the current and previous regions are invoked.
+/// The viewport clears transient ownership when the mounted occurrence leaves.
 final class HoverScope {
   var state = HoverState<AnyHashable>()
 
@@ -35,7 +34,7 @@ extension EnvironmentValues {
 import AppKit
 
 /// One registration per native table or mounted SwiftUI region. None participates
-/// in responder hit testing. Scroll and layout never invoke the resolver.
+/// in responder hit testing. Scroll settlement reconciles once.
 @MainActor protocol HoverTarget: NSView {
   var tooltip: Bool { get }
   func movePointer(to point: CGPoint)
@@ -58,12 +57,22 @@ extension HoverBarrier {
   var blocksHover: Bool { true }
 }
 
-/// Direct window dispatch bypasses the application event monitor. Normal
-/// moves arrive through both paths and share the router's point filter.
+/// Managed windows observe native dispatch directly. Other windows use the
+/// compatibility monitor below, never both paths for the same event.
 class HaruPointerWindow: NSWindow {
   override func sendEvent(_ event: NSEvent) {
-    if event.type == .mouseMoved { WindowPointerRouter.windowMovedPointer(event, in: self) }
+    if event.type == .keyDown, interaction.consumeEscape(event) { return }
+    WindowPointerRouter.observe(event, in: self)
+    if handleWorkspaceEvent(event) { return }
     super.sendEvent(event)
+  }
+
+  func handleWorkspaceEvent(_ event: NSEvent) -> Bool { false }
+
+  override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+    if interaction.blocked, let view = responder as? NSView,
+      !interaction.permits(.keyboardFocus, view) { return false }
+    return super.makeFirstResponder(responder)
   }
 }
 
@@ -79,11 +88,18 @@ class HaruPointerWindow: NSWindow {
   private weak var scope: HoverScope?
   private weak var tip: (any HoverTarget)?
   private var lastPoint: CGPoint?
+  private var modifiers: NSEvent.ModifierFlags = []
+  private var refreshPending = false
+  private var settlement: Timer?
+  private var scrollPoint: CGPoint?
+  private weak var scrollingClip: NSClipView?
+  private static weak var dragWindow: NSWindow?
+  private let policy: InteractionContext
   private let acceptedMoves: Bool
   private var trackingScroller = false
   private var tooltipPoint: CGPoint?
 
-  fileprivate static func windowMovedPointer(_ event: NSEvent, in window: NSWindow) {
+  fileprivate static func observe(_ event: NSEvent, in window: NSWindow) {
     routers[ObjectIdentifier(window)]?.route(event)
   }
 
@@ -97,7 +113,7 @@ class HaruPointerWindow: NSWindow {
     if let region = target as? HoverRegion, region.tooltip, region.replayEntry {
       DispatchQueue.main.async { [weak router, weak region] in
         guard let router, let region, let window = router.window,
-          region.window === window, let point = router.tooltipPoint,
+          region.window === window, router.policy.permits(.tooltip, region), let point = router.tooltipPoint,
           region.visibleRect.contains(region.convert(point, from: nil)) else { return }
         guard !region.isHiddenOrHasHiddenAncestor,
           !router.isOccluded(region, at: point),
@@ -107,25 +123,15 @@ class HaruPointerWindow: NSWindow {
         region.movePointer(to: point)
       }
     }
-    if let region = target as? HoverRegion, let id = region.itemID,
-      let scope = router.scope, region.scope === scope, scope.state.hoveredID == id {
-      // NSView attachment can happen inside a SwiftUI update. Recheck ownership
-      // after that transaction, including rapid reuse and intervening input.
-      DispatchQueue.main.async { [weak region, weak router, weak scope] in
-        guard let region, let router, let scope, region.window === router.window,
-          router.scope === scope, scope.state.hoveredID == id, region.itemID == id,
-          router.row == nil else { return }
-        router.row = region
-        region.restore()
-      }
-    }
-    if monitor == nil {
+    if !target.tooltip { geometryChanged(in: window) }
+    if monitor == nil && !(window is HaruPointerWindow) {
       monitor = NSEvent.addLocalMonitorForEvents(matching: [
-        .mouseMoved, .scrollWheel, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+        .mouseMoved, .flagsChanged, .keyDown, .scrollWheel, .leftMouseDown, .rightMouseDown, .otherMouseDown,
         .leftMouseDragged, .rightMouseDragged, .otherMouseDragged
       ]) { event in
-        if let window = event.window {
-          routers[ObjectIdentifier(window)]?.route(event)
+        if let window = event.window, !(window is HaruPointerWindow), let router = routers[ObjectIdentifier(window)] {
+          if event.type == .keyDown, window.interaction.consumeEscape(event) { return nil }
+          router.route(event)
         }
         return event
       }
@@ -135,7 +141,12 @@ class HaruPointerWindow: NSWindow {
   static func detach(_ target: any HoverTarget, from window: NSWindow) {
     guard let router = routers[ObjectIdentifier(window)] else { return }
     router.targets.remove(target)
-    if router.row === target { router.row = nil }
+    if router.row === target {
+      router.row = nil
+      router.scope?.state.move(to: nil)
+      router.scope = nil
+      geometryChanged(in: window)
+    }
     if router.tip === target { router.tip = nil }
     target.clearHover()
     if router.targets.count == 0 && router.barriers.count == 0 { router.close() }
@@ -154,6 +165,18 @@ class HaruPointerWindow: NSWindow {
     if router.targets.count == 0 && router.barriers.count == 0 { router.close() }
   }
 
+  // Coalesce reuse and layout callbacks for the same AppKit transaction.
+  static func geometryChanged(in window: NSWindow) {
+    guard let router = routers[ObjectIdentifier(window)], !router.refreshPending,
+      router.lastPoint != nil, !router.policy.scrolling else { return }
+    router.refreshPending = true
+    DispatchQueue.main.async { [weak router] in
+      guard let router else { return }
+      router.refreshPending = false
+      if let point = router.lastPoint { router.resolve(point) }
+    }
+  }
+
   static func refresh(in window: NSWindow) {
     guard let router = routers[ObjectIdentifier(window)], let point = router.lastPoint else { return }
     router.resolve(point)
@@ -161,6 +184,7 @@ class HaruPointerWindow: NSWindow {
 
   private init(_ window: NSWindow) {
     self.window = window
+    policy = window.interaction
     acceptedMoves = window.acceptsMouseMovedEvents
     super.init()
     window.acceptsMouseMovedEvents = true
@@ -172,19 +196,62 @@ class HaruPointerWindow: NSWindow {
     let center = NotificationCenter.default
     center.addObserver(self, selector: #selector(clear), name: NSWindow.didResignKeyNotification, object: window)
     center.addObserver(self, selector: #selector(close), name: NSWindow.willCloseNotification, object: window)
-    center.addObserver(self, selector: #selector(clear), name: NSMenu.didBeginTrackingNotification, object: nil)
+    center.addObserver(self, selector: #selector(resized), name: NSWindow.didResizeNotification, object: window)
+    center.addObserver(self, selector: #selector(scrollEnded), name: NSScrollView.didEndLiveScrollNotification, object: nil)
     center.addObserver(self, selector: #selector(boundsChanged), name: NSView.boundsDidChangeNotification, object: nil)
   }
 
+  @objc private func resized() {
+    if let window { Self.geometryChanged(in: window) }
+  }
+
+  static func suspend(in window: NSWindow) {
+    routers[ObjectIdentifier(window)]?.clear()
+  }
+
+  static func reconcile(in window: NSWindow) {
+    guard window.isKeyWindow, let router = routers[ObjectIdentifier(window)] else { return }
+    router.resolve(window.mouseLocationOutsideOfEventStream)
+  }
+
   @objc private func boundsChanged(_ note: Notification) {
-    guard let clip = note.object as? NSClipView else { return }
-    // Scrolling can move the hovered row before its new markers attach.
-    if tooltipPoint != nil, row?.isDescendant(of: clip) == true { tooltipPoint = nil }
-    guard let tip, tip.isDescendant(of: clip) else { return }
-    cancelTooltip()
+    guard let clip = note.object as? NSClipView, clip.window === window,
+      scrollingClip === clip || row?.isDescendant(of: clip) == true || tip?.isDescendant(of: clip) == true else { return }
+    scrollingClip = clip
+    suspendScroll()
+  }
+
+  @objc private func scrollEnded(_ note: Notification) {
+    guard let scroll = note.object as? NSScrollView, scroll.window === window, policy.scrolling,
+      scrollingClip == nil || scrollingClip === scroll.contentView else { return }
+    settled()
+  }
+
+  // Programmatic offsets and phase-less wheels don't send live-scroll end.
+  private func suspendScroll() {
+    if let lastPoint { scrollPoint = lastPoint }
+    policy.scroll(true)
+    if let settlement {
+      settlement.fireDate = Date(timeIntervalSinceNow: 0.12)
+    } else {
+      let timer = Timer(timeInterval: 0.12, target: self, selector: #selector(settled), userInfo: nil, repeats: false)
+      settlement = timer
+      RunLoop.main.add(timer, forMode: .common)
+    }
+  }
+
+  @objc private func settled() {
+    settlement?.invalidate()
+    settlement = nil
+    scrollingClip = nil
+    scrollPoint = nil
+    policy.scroll(false)
+    if let window, NSEvent.pressedMouseButtons == 0 { Self.reconcile(in: window) }
   }
 
   @objc private func close() {
+    settlement?.invalidate()
+    policy.scroll(false)
     clear()
     NotificationCenter.default.removeObserver(self)
     if let tracking { host?.removeTrackingArea(tracking) }
@@ -192,27 +259,23 @@ class HaruPointerWindow: NSWindow {
       window.acceptsMouseMovedEvents = acceptedMoves
       Self.routers.removeValue(forKey: ObjectIdentifier(window))
     }
-    if Self.routers.isEmpty, let monitor = Self.monitor {
+    if let monitor = Self.monitor, !Self.routers.values.contains(where: { !($0.window is HaruPointerWindow) }) {
       NSEvent.removeMonitor(monitor)
       Self.monitor = nil
     }
   }
 
   static func dragBegan() {
-    if let window = NSApp?.keyWindow { routers[ObjectIdentifier(window)]?.clear() }
+    dragWindow = NSApp?.keyWindow
+    dragWindow?.interaction.drag(true)
   }
 
-  /// Re-evaluates pointer hover after a drag ends so the row currently under
-  /// the cursor immediately regains its hover state and selection checkbox.
   static func dragEnded() {
-    DispatchQueue.main.async {
-      guard NSEvent.pressedMouseButtons == 0,
-        let window = NSApp?.keyWindow,
-        let router = routers[ObjectIdentifier(window)] else { return }
-      let point = window.mouseLocationOutsideOfEventStream
-      if let content = window.contentView, content.bounds.contains(content.convert(point, from: nil)) {
-        router.resolve(point)
-      }
+    guard let window = dragWindow else { return }
+    dragWindow = nil
+    window.interaction.drag(false)
+    DispatchQueue.main.async { [weak window] in
+      if let window, NSEvent.pressedMouseButtons == 0 { reconcile(in: window) }
     }
   }
 
@@ -239,10 +302,25 @@ class HaruPointerWindow: NSWindow {
     switch event.type {
     case .mouseMoved:
       trackingScroller = false
-      guard let window, window.isKeyWindow || window.parent?.isKeyWindow == true,
-        lastPoint != event.locationInWindow else { return }
+      guard lastPoint != event.locationInWindow || modifiers != event.modifierFlags else { return }
+      if policy.scrolling {
+        guard event.locationInWindow != scrollPoint else { return }
+        settlement?.invalidate()
+        settlement = nil
+        scrollingClip = nil
+        scrollPoint = nil
+        policy.scroll(false)
+      }
+      modifiers = event.modifierFlags
       resolve(event.locationInWindow)
+    case .flagsChanged:
+      guard modifiers != event.modifierFlags else { return }
+      modifiers = event.modifierFlags
+      if let lastPoint { resolve(lastPoint) }
+    case .scrollWheel:
+      suspendScroll()
     case .leftMouseDown:
+      policy.help?.pressedPointer()
       // Scrollbar tracking is content motion, not a drag session.
       if let host {
         let point = host.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
@@ -251,8 +329,10 @@ class HaruPointerWindow: NSWindow {
       cancelTooltip()
     case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
       if !trackingScroller { clear() }
-    default:
+    case .rightMouseDown, .otherMouseDown:
+      policy.help?.pressedPointer()
       cancelTooltip()
+    default: break
     }
   }
 
@@ -261,6 +341,8 @@ class HaruPointerWindow: NSWindow {
   #endif
 
   private func resolve(_ point: CGPoint) {
+    guard !policy.scrolling, !policy.dragging, !policy.nativeTracking,
+      window?.isKeyWindow == true || window?.parent?.isKeyWindow == true else { clear(); return }
     lastPoint = point
     tooltipPoint = point
     #if HARU_HOVER_PROFILE
@@ -279,6 +361,7 @@ class HaruPointerWindow: NSWindow {
     var nextRow: (any HoverTarget)?
     var nextTip: (any HoverTarget)?
     for case let target as any HoverTarget in targets.allObjects {
+      if policy.blocked && !policy.permits(target.tooltip ? .tooltip : .hover, target) { continue }
       let local = target.convert(point, from: nil)
       guard target.bounds.contains(local), target.visibleRect.contains(local), !target.isHiddenOrHasHiddenAncestor else { continue }
       if !activeBarriers.isEmpty, activeBarriers.contains(where: { isInFront($0, of: target) }) { continue }
@@ -290,7 +373,8 @@ class HaruPointerWindow: NSWindow {
     #if HARU_HOVER_PROFILE
     Self.measurements.append(((CACurrentMediaTime() - start) * 1000, targets.count))
     #endif
-    if row !== nextRow || nextRow == nil {
+    let region = nextRow as? HoverRegion
+    if row !== nextRow || nextRow == nil || region?.scope !== scope || (scope != nil && region?.itemID != scope?.state.hoveredID) {
       row?.clearHover()
       scope?.state.move(to: nil)
       scope = nil
@@ -420,6 +504,7 @@ private struct HoverMarker: NSViewRepresentable {
   func updateNSView(_ view: HoverRegion, context: Context) {
     if view.itemID != id || view.scope !== scope {
       view.clearHover()
+      if let window = view.window { WindowPointerRouter.geometryChanged(in: window) }
     }
     view.scope = scope
     view.itemID = id

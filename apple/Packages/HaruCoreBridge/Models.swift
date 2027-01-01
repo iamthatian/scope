@@ -661,28 +661,6 @@ struct SearchFilter: Codable, Equatable {
     }
   }
 }
-enum TaskStatusLabelMode: String, Codable, CaseIterable, Hashable, Sendable {
-  case automatic
-  case always
-  case iconOnly
-
-  var title: String {
-    switch self {
-    case .automatic: String(localized: "Automatic")
-    case .always: String(localized: "Always")
-    case .iconOnly: String(localized: "Icon only")
-    }
-  }
-
-  var summary: String {
-    switch self {
-    case .automatic: String(localized: "Hide default open status; show other statuses")
-    case .always: String(localized: "Show all workflow status names")
-    case .iconOnly: String(localized: "Display only the circular glyph")
-    }
-  }
-}
-
 struct TaskViewPresentation: Codable, Equatable {
   var sort: String?
   var grouping: String?
@@ -691,7 +669,6 @@ struct TaskViewPresentation: Codable, Equatable {
   var boardDetails: Bool?  // Legacy combined display preference.
   var listProperties: Set<String>?
   var boardProperties: Set<String>?
-  var statusLabelMode: TaskStatusLabelMode?
   var boardHidden: Bool?
   var hiddenBoardColumns: [String: Set<String>]?
   var timelineGroup: String?
@@ -720,12 +697,11 @@ struct TaskViewPresentation: Codable, Equatable {
     result.habitsCollapsed = habitsCollapsed ?? false
     result.nestSubtasks = nestSubtasks ?? true
     func migrated(_ values: Set<String>?) -> Set<String>? {
-      values.map { Set($0.map { ["planned", "due"].contains($0) ? "date" : $0 }) }
+      values.map { Set($0.subtracting(["status"]).map { ["planned", "due"].contains($0) ? "date" : $0 }) }
     }
     result.listProperties = migrated(listProperties)
     result.boardProperties = migrated(boardProperties)
     result.boardDetails = boardProperties == nil ? boardDetails ?? true : nil
-    result.statusLabelMode = statusLabelMode ?? (listProperties?.contains("status") == true ? .automatic : .iconOnly)
     return result
   }
 }
@@ -851,7 +827,29 @@ struct ListTreeSnapshot: Codable, Equatable {
   var roots: [String] = []
   var nodes: [String: ListTreeNode] = [:]
 }
+enum LabelScope: Hashable, Sendable {
+  case library
+}
+
+struct LabelCreationRequest: Sendable {
+  let name: String
+  let colorID: String
+  var scope: LabelScope = .library
+}
+
 struct Catalog: Codable {
+  func labels(in scope: LabelScope = .library) -> [CollectionRecord] {
+    switch scope {
+    case .library: groups(.tag)
+    }
+  }
+
+  func label(named name: String, in scope: LabelScope = .library) -> CollectionRecord? {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    return labels(in: scope).first { $0.name.localizedCaseInsensitiveCompare(trimmed) == .orderedSame }
+  }
+
+
   static let maxListDepth = 4
   var records: [CollectionRecord] = []
   var paths: [String: String] = [:]

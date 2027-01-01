@@ -46,15 +46,6 @@
           TaskOrderControls(sort: Binding(get: { w.filter.sort }, set: w.setSort),
             grouping: Binding(get: { w.filter.grouping }, set: w.setGrouping))
 
-          TaskDisplaySelect(
-            label: "Status text",
-            selection: w.statusLabelMode,
-            options: TaskStatusLabelMode.allCases.map {
-              HaruSelectionOption(id: $0, title: $0.title)
-            },
-            popoverID: "tasks-display-status-mode"
-          ) { w.statusLabelMode = $0 }
-
           if w.currentListHasChildren {
             HaruSwitch(title: "Include sublists", isOn: $w.includeSublists, scale: .compact)
           }

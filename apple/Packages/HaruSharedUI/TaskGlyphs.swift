@@ -155,7 +155,6 @@
   struct TaskStatePresentation: Equatable {
     let glyph: TaskLifecycleGlyph
     let stage: Stage?
-    let defaultOpenStageID: String?
     let isWorkflow: Bool
     let isCompleted: Bool
     let isCanceled: Bool
@@ -170,23 +169,6 @@
     /// previewing a completed checkmark before the user acts.
     var showsCompletionPreviewOnHover: Bool {
       false
-    }
-
-    /// Returns the inline status text to display for a given view mode.
-    /// Regular tasks never display fake Todo or Done labels.
-    func statusLabel(mode: TaskStatusLabelMode) -> String? {
-      guard isWorkflow, let stage else { return nil }
-      switch mode {
-      case .iconOnly:
-        return nil
-      case .always:
-        return stage.name
-      case .automatic:
-        if !isCompleted && !isCanceled && stage.id == defaultOpenStageID {
-          return nil
-        }
-        return stage.name
-      }
     }
 
     static func resolve(
@@ -221,7 +203,6 @@
         return TaskStatePresentation(
           glyph: glyph,
           stage: stage,
-          defaultOpenStageID: defaultOpen?.id,
           isWorkflow: true,
           isCompleted: completed,
           isCanceled: canceled,
@@ -247,7 +228,6 @@
       return TaskStatePresentation(
         glyph: glyph,
         stage: nil,
-        defaultOpenStageID: nil,
         isWorkflow: false,
         isCompleted: completed,
         isCanceled: canceled,

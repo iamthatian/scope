@@ -3,12 +3,13 @@ import SwiftUI
 
 /// AppKit buttons provide key traversal, VoiceOver and the hit regions. The
 /// disclosure, icon, menu and field only exist on rows that can use them.
-@MainActor final class SidebarCell: NSTableCellView, NSTextFieldDelegate, NSPopoverDelegate {
+@MainActor final class SidebarCell: NSTableCellView, InteractionIdentity, HoverTarget, NSTextFieldDelegate, NSPopoverDelegate {
   override var isFlipped: Bool { true }
 
   private final class Control: NSButton {
     weak var owner: SidebarCell?
     var perform: (() -> Void)?
+    private var captured = false
     var direct = false
     var reveal = false
 
@@ -28,10 +29,15 @@ import SwiftUI
     override func mouseDown(with event: NSEvent) {
       if event.modifierFlags.contains(.control) { rightMouseDown(with: event); return }
       // NSButton's modal tracking loop hides drag events from the list source.
-      if !direct { super.mouseDown(with: event) }
+      guard let policy = window?.interaction, policy.permits(.activate, self) else { return }
+      if !direct { super.mouseDown(with: event); return }
+      policy.capture(self) { [weak self] in self?.captured = false }
+      captured = true
     }
     override func mouseUp(with event: NSEvent) {
-      if direct, isEnabled, !event.modifierFlags.contains(.control),
+      let valid = captured
+      window?.interaction.releasePress(self)
+      if valid, direct, isEnabled, !event.modifierFlags.contains(.control),
         bounds.contains(convert(event.locationInWindow, from: nil)) { perform?() }
     }
     override func accessibilityPerformShowMenu() -> Bool {
@@ -51,6 +57,7 @@ import SwiftUI
     }
   }
 
+  var interactionID: AnyHashable? { item?.id }
   private var item: SidebarItem?
   private var inset: CGFloat = 0
   private var environment = EnvironmentValues()
@@ -76,9 +83,9 @@ import SwiftUI
   private var trailing: Control?
   private var editor: NSTextField?
   private var panel: NSPopover?
-  private var tracking: NSTrackingArea?
   private var hovering = false
   private var targeted = false
+  private var clipped = false
   private var hint: String?
   private var tipID = UUID()
   private var row: CGRect {
@@ -308,6 +315,9 @@ import SwiftUI
     super.layout()
     guard let item else { return }
     primary?.frame = row
+    let countWidth = item.count > 0 ? ceil((String(item.count) as NSString).size(
+      withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)]).width) + 10 : 0
+    clipped = (item.title as NSString).size(withAttributes: [.font: font]).width > titleEnd - titleX - countWidth
     icon?.frame = mirror(CGRect(x: iconX, y: row.midY - 12, width: 18, height: 24))
     if let disclosure {
       let length = ceil((item.title as NSString).size(withAttributes: [.font: font]).width)
@@ -406,18 +416,8 @@ import SwiftUI
     trailing.setAccessibilityHidden(false)
   }
 
-  override func updateTrackingAreas() {
-    super.updateTrackingAreas()
-    if let tracking { removeTrackingArea(tracking) }
-    let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .mouseMoved,
-      .activeInKeyWindow], owner: self)
-    addTrackingArea(area)
-    tracking = area
-  }
-  override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
-  override func mouseExited(with event: NSEvent) { clearHover() }
-  override func mouseMoved(with event: NSEvent) {
-    let p = convert(event.locationInWindow, from: nil)
+  func movePointer(to point: CGPoint) {
+    let p = convert(point, from: nil)
     guard let item, row.contains(p), environment.isEnabled else { clearHover(); return }
     if !hovering { hovering = true; needsDisplay = true; revealActions() }
     guard let control = [trailing, disclosure, icon, primary].compactMap({ $0 }).first(where: { $0.frame.contains(p) }),
@@ -430,8 +430,8 @@ import SwiftUI
     #if TASKS || NOTES || JOURNAL
     var tip = HaruTooltipContent(title: text)
     if control === primary {
-      guard let preview = item.tooltip?() else { return }
-      tip = preview
+      guard clipped else { return }
+      tip = HaruTooltipContent(title: item.title)
     }
     tip.preferredPlacement = rtl ? .leading : .trailing
     _ = haruRequestTooltip(id: tipID, content: tip, in: row,
@@ -445,7 +445,7 @@ import SwiftUI
     #endif
     hint = nil
   }
-  private func clearHover() {
+  func clearHover() {
     hideTip()
     if hovering { hovering = false; needsDisplay = true; revealActions() }
   }
@@ -536,7 +536,7 @@ import SwiftUI
   }
 
   private func acceptsDrop(_ sender: NSDraggingInfo) -> Bool {
-    guard item?.drop != nil, environment.isEnabled else { return false }
+    guard window?.interaction.permits(.receiveDrop, self) == true, item?.drop != nil, environment.isEnabled else { return false }
     if let canDrop = item?.canDrop {
       let values = pasteboardValues(sender)
       return !values.isEmpty && canDrop(values)
@@ -565,13 +565,14 @@ import SwiftUI
   }
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
     defer { target(false) }
+    guard acceptsDrop(sender) else { return false }
     let values = pasteboardValues(sender)
     return !values.isEmpty && item?.drop?(values) == true
   }
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    if window != nil { refreshAppearanceColors() }
+    if let window { refreshAppearanceColors(); WindowPointerRouter.attach(self, to: window) }
     #if TASKS
     if window != nil {
       MacDragController.shared.register(.init(view: self,
@@ -604,6 +605,10 @@ import SwiftUI
   }
 
   private func clear() {
+    if let primary { window?.interaction.releasePress(primary) }
+    #if TASKS
+    MacDragController.shared.invalidatePress(for: self)
+    #endif
     disclosure?.layer?.removeAnimation(forKey: "disclosure")
     closeMenu()
     clearHover()
@@ -612,6 +617,7 @@ import SwiftUI
   }
   override func viewWillMove(toWindow next: NSWindow?) {
     if let window, window !== next {
+      WindowPointerRouter.detach(self, from: window)
       #if TASKS
       MacDragController.shared.unregister(for: self)
       #endif

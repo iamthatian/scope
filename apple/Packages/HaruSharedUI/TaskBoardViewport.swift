@@ -482,11 +482,13 @@ private final class BoardDocument: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+      guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return [] }
       if let event = NSApp.currentEvent { _ = autoscroll(with: event) }
       return updateDestination(sender)
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+      guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return [] }
       if let event = NSApp.currentEvent { _ = autoscroll(with: event) }
       return updateDestination(sender)
     }
@@ -501,6 +503,7 @@ private final class BoardDocument: NSView {
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return false }
       guard let model else { return false }
       let values = boardDropValues(sender)
       guard !values.isEmpty else {
@@ -537,6 +540,7 @@ private final class BoardDocument: NSView {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return false }
       guard let model, let destination = frozenDestination ?? currentDestination else { return false }
       let values = boardDropValues(sender)
       guard !values.isEmpty, model.canDrop(values, destination) else {
@@ -930,6 +934,7 @@ private final class BoardDocument: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+      guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return [] }
       let values = boardDropValues(sender)
       guard let model, !values.isEmpty, let destination = fallbackDestination(),
         model.rows.canDrop(values, destination) else {
@@ -942,6 +947,7 @@ private final class BoardDocument: NSView {
       return DragSessionCoordinator.shared.localPayload == nil ? .copy : .move
     }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+      guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return [] }
       guard validTarget else { return [] }
       return DragSessionCoordinator.shared.localPayload == nil ? .copy : .move
     }
@@ -954,6 +960,7 @@ private final class BoardDocument: NSView {
       model?.hover(nil)
     }
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return false }
       let values = boardDropValues(sender)
       guard let model, !values.isEmpty, let destination = fallbackDestination(),
         model.rows.canDrop(values, destination) else {
@@ -966,6 +973,7 @@ private final class BoardDocument: NSView {
       return true
     }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return false }
       guard let destination = fallbackDestination(), let model else { return false }
       let values = boardDropValues(sender)
       validTarget = false

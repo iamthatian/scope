@@ -22,14 +22,14 @@ struct KeyboardFocusTests {
     app.setActivationPolicy(.accessory)
     app.finishLaunching()
     let host = NSHostingView(rootView: Fixture())
-    let window = NSPanel(contentRect: NSRect(x: 100, y: 120, width: 240, height: 120),
+    let window = NSPanel(contentRect: NSRect(x: -3000, y: 120, width: 240, height: 120),
                           styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
     window.contentView = host
     window.makeKeyAndOrderFront(nil)
     window.makeKey()
 
     func settle() {
-      let end = Date().addingTimeInterval(0.08)
+      let end = Date().addingTimeInterval(0.12)
       while Date() < end {
         if let event = app.nextEvent(matching: .any, until: end, inMode: .default, dequeue: true) {
           app.sendEvent(event)
@@ -46,7 +46,13 @@ struct KeyboardFocusTests {
         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
         context: nil, characters: character, charactersIgnoringModifiers: character,
         isARepeat: false, keyCode: 48)!
-      app.postEvent(event, atStart: false)
+      app.sendEvent(event)
+      let release = NSEvent.keyEvent(
+        with: .keyUp, location: .zero, modifierFlags: event.modifierFlags,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, characters: character, charactersIgnoringModifiers: character,
+        isARepeat: false, keyCode: 48)!
+      app.sendEvent(release)
       settle()
     }
 

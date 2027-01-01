@@ -264,6 +264,7 @@ import SwiftUI
   @main
 #endif
 struct Application: App {
+  @StateObject private var commands = WorkspaceCommandAvailability()
   @AppStorage("HaruAppearance") private var appearance = "system"
   @AppStorage("HaruCloudSync") private var cloudEnabled = false
   @AppStorage("ShowCaptureMenu") private var showCaptureMenu = false
@@ -304,9 +305,9 @@ struct Application: App {
   var body: some Scene {
     primaryScene
       .commands {
-        if !privacy.locked { WritingCommands() }
+        if !privacy.locked && commands.enabled { WritingCommands() }
         CommandGroup(replacing: .newItem) {
-          if !privacy.locked {
+          if !privacy.locked && commands.enabled {
             Button("New " + Product.kind.singular.capitalized) {
               #if TASKS
                 delegate.workspace.activePane.create()
@@ -360,12 +361,12 @@ struct Application: App {
         }
         #if TASKS
           CommandGroup(after: .sidebar) {
-            if !privacy.locked { TaskWorkspaceCommands(w: delegate.workspace) }
+            if !privacy.locked && commands.enabled { TaskWorkspaceCommands(w: delegate.workspace) }
           }
         #endif
         #if NOTES
           CommandGroup(after: .sidebar) {
-            NoteViewCommands(w: delegate.workspace)
+            if commands.enabled { NoteViewCommands(w: delegate.workspace) }
           }
         #endif
         CommandGroup(replacing: .undoRedo) {
@@ -377,7 +378,7 @@ struct Application: App {
         }
         ClipboardCommands(workspace: delegate.workspace, locked: privacy.locked)
         CommandGroup(after: .textEditing) {
-          if !privacy.locked {
+          if !privacy.locked && commands.enabled {
             Button("Back") { commandWorkspace.travel(back: true, in: commandWorkspace.visible) }
               .keyboardShortcut("[")
             Button("Forward") {

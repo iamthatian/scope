@@ -306,6 +306,7 @@ struct TaskRowLayoutSnapshot: Equatable {
         }
       }
     }
+    if let window { WindowPointerRouter.geometryChanged(in: window) }
     let previousClosed = closed
     if !sameTask {
       resetInteraction()
@@ -359,7 +360,10 @@ struct TaskRowLayoutSnapshot: Equatable {
   func updateSelection(_ mode: Bool, _ value: Bool, above: Bool, below: Bool) {
     guard selecting != mode || selected != value || selectedAbove != above || selectedBelow != below else { return }
     let wasSelected = selected
-    if selecting != mode { window?.invalidateCursorRects(for: self) }
+    if selecting != mode, let window {
+      window.invalidateCursorRects(for: self)
+      WindowPointerRouter.geometryChanged(in: window)
+    }
     selecting = mode
     selected = value
     selectedAbove = above
@@ -566,17 +570,6 @@ struct TaskRowLayoutSnapshot: Equatable {
         name: availability.title, icon: image, iconGap: 4, label: label,
         appearance: .annotation, interaction: .command, hint: availability.title)))
     }
-    // Workflow status label annotation
-    let statePresentation = w.statePresentation(for: row)
-    if !row.trashed, let statusText = statePresentation.statusLabel(mode: w.statusLabelMode),
-      statusText != availability?.title, let stage = statePresentation.stage {
-      let label = text(statusText, 11, color: .secondaryLabelColor)
-      let width = measuredWidth(icon: nil, label: label, iconGap: 0, maxWidth: 140)
-      let chip = BoardChip(id: .status, title: TaskPropertyKey.status.title, icon: stage.symbol, value: stage.name)
-      annotations.append((chip, Part(target: .property(.status), frame: rect(0, width, 20),
-        name: TaskPropertyKey.status.title, detail: stage.name, label: label,
-        appearance: .annotation, interaction: .propertyEditor, hint: String(localized: "Change status: \(stage.name)"))))
-    }
     let strike = closed && !w.isHistory
     lastTitleHasStrikethrough = strike
     let title = text(row.name, 14, color: strike || row.title.isEmpty ? .secondaryLabelColor : .labelColor, strike: strike)
@@ -631,7 +624,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     var group = TaskRowLayout.Labels(count: 0, names: [], overflow: [])
     if count > 0 {
       func tag(_ name: String, _ tint: NSColor?, index: Int) -> Part {
-        let ink = style.contrast ? NSColor.labelColor : tint?.blended(withFraction: 0.42, of: .labelColor)
+        let ink = tint.map { boardColor(LabelAppearance.ink(Color(nsColor: $0), dark: style.scheme, contrast: style.contrast)) }
         let label = text(name, 11, color: ink ?? .secondaryLabelColor)
         let size = measuredWidth(icon: nil, label: label, iconGap: 0, horizontalPadding: 6, maxWidth: 112)
         return Part(target: .label(index), frame: rect(0, size, 18), name: name, label: label,
@@ -732,7 +725,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     let length = editing ? budget : min(budget, intrinsic)
     parts.append(Part(target: .title, frame: rect(x, length, editing ? 17 : 18), name: row.name,
       detail: hiddenDetails.isEmpty ? nil : hiddenDetails.joined(separator: ", "),
-      label: title, interaction: .propertyEditor))
+      label: title, interaction: .propertyEditor, hint: intrinsic > length && !editing ? row.name : nil))
     if var disclosure {
       disclosure.frame.origin.x = x + length + 6
       parts.append(disclosure)
@@ -1397,7 +1390,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       context.strokePath()
     } else if part.appearance == .tintedTag {
       let base = part.tagTint ?? NSColor.secondaryLabelColor
-      base.withAlphaComponent(style.scheme ? 0.16 : 0.11).setFill()
+      base.withAlphaComponent(LabelAppearance.opacity(dark: style.scheme)).setFill()
       context.addPath(CGPath(roundedRect: r, cornerWidth: 5, cornerHeight: 5, transform: nil))
       context.fillPath()
     }
@@ -1454,16 +1447,31 @@ struct TaskRowLayoutSnapshot: Equatable {
 
   // MARK: Pointer and keyboard
 
+  private func containsRow(_ point: CGPoint) -> Bool {
+    guard style?.interactive == true, visibleRect.contains(point) else { return false }
+    if selected { return selectionPath(rowHighlightRect).contains(point) }
+    return InteractionRegion(rect: rowHighlightRect, radius: 7).contains(point)
+  }
+
+  func acceptsPointer(_ point: CGPoint) -> Bool {
+    containsRow(convert(point, from: nil)) && !isHiddenOrHasHiddenAncestor
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard containsRow(convert(point, from: superview)) else { return nil }
+    return super.hitTest(point)
+  }
+
   private func target(at point: CGPoint) -> Target? {
-    guard style?.interactive == true, bounds.contains(point), point.x < width else { return nil }
+    guard containsRow(point) else { return nil }
     for part in parts where frame(part).contains(point) {
       let r = frame(part)
       if part.target == .select && !part.enabled { continue }
       if part.appearance == .capsule
-        && !NSBezierPath(roundedRect: r, xRadius: 12, yRadius: 12).contains(point) { continue }
+        && !InteractionRegion(rect: r, radius: 12).contains(point) { continue }
       if part.target == .complete {
         let hit = CGRect(x: r.midX - 10, y: r.midY - 10, width: 20, height: 20)
-        if !NSBezierPath(ovalIn: hit).contains(point) { continue }
+        if !InteractionRegion(rect: hit, radius: 10).contains(point) { continue }
       }
       return part.target
     }
@@ -1473,7 +1481,14 @@ struct TaskRowLayoutSnapshot: Equatable {
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
   override func resetCursorRects() {
-    if !selecting, slot?.trashed == false, let frame = frame(for: .title) { addCursorRect(frame, cursor: .iBeam) }
+    guard window?.interaction.permits(.cursor, self) == true, editsTitle(NSEvent.modifierFlags),
+      let frame = frame(for: .title) else { return }
+    addCursorRect(frame.intersection(rowHighlightRect), cursor: .iBeam)
+  }
+
+  func editsTitle(_ flags: NSEvent.ModifierFlags) -> Bool {
+    !selecting && slot?.trashed == false && style?.interactive == true && field == nil
+      && flags.intersection([.shift, .command, .control]).isEmpty
   }
 
   private func refreshHover() {
@@ -1485,6 +1500,7 @@ struct TaskRowLayoutSnapshot: Equatable {
   }
 
   func movePointer(to point: CGPoint) {
+    guard acceptsPointer(point) else { clearHover(); return }
     let entered = !hovered
     if entered { hovered = true; updateLeading(redraw: false) }
     let local = convert(point, from: nil)
@@ -1493,6 +1509,9 @@ struct TaskRowLayoutSnapshot: Equatable {
     if next == .subtaskDisclosure, let rect = frame(for: .subtaskDisclosure),
       !NSBezierPath(roundedRect: rect.insetBy(dx: 0, dy: 2), xRadius: 8, yRadius: 8).contains(local) {
       next = .background
+    }
+    if next == .title && field == nil {
+      (editsTitle(NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags) ? NSCursor.iBeam : .arrow).set()
     }
     if next == hot {
       if entered { refreshHover() }
@@ -1520,20 +1539,7 @@ struct TaskRowLayoutSnapshot: Equatable {
         } else if key != .blocked && key != .status && key != .created {
           tip.description = part.detail
         }
-      case .complete:
-        if w.statePresentation(for: row).isWorkflow { tip.shortcut = .init("S") }
-      case .subtaskDisclosure:
-        tip.description = part.detail
-        guard part.disclosure?.interactive == true, part.disclosure?.expanded == false else { break }
-        let parentID = row.id.uuidString
-        let children = w.items.lazy.filter { w.displayedParentID(of: $0) == parentID && !$0.trashed }
-        tip.details = children.prefix(3).map { child in
-          let stage = w.stage(child)
-          return .init(label: stage.name, value: child.name, systemImage: stage.symbol)
-        }
-        if let total = part.disclosure?.total, total > 3 {
-          tip.description = (part.detail ?? "") + String(localized: " · +\(total - 3) more")
-        }
+      case .select, .complete, .subtaskDisclosure, .reference: return
       case .parentContext:
         if let id = w.displayedParentID(of: row), let parent = w.item(UUID(uuidString: id)) {
           tip.description = [w.stage(parent).name, w.propertyRecord(parent.collectionID)?.name]
@@ -1571,9 +1577,15 @@ struct TaskRowLayoutSnapshot: Equatable {
 
   override func mouseDown(with event: NSEvent) {
     if event.modifierFlags.contains(.control) { rightMouseDown(with: event); return }
+    guard let policy = window?.interaction, policy.permits(.activate, self),
+      let target = target(at: convert(event.locationInWindow, from: nil)) else { return }
     focus = nil
-    let point = convert(event.locationInWindow, from: nil)
-    pressed = target(at: point)
+    policy.capture(self) { [weak self] in
+      guard let self, self.pressed != nil else { return }
+      self.pressed = nil
+      self.needsDisplay = true
+    }
+    pressed = target
     if pressed == .complete, let layer {
       CATransaction.begin()
       CATransaction.setDisableActions(true)
@@ -1605,6 +1617,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     let point = convert(event.locationInWindow, from: nil)
     let matched = previousPressed != nil && target(at: point) == previousPressed
     pressed = nil
+    window?.interaction.releasePress(self)
     if matched, let target = previousPressed {
       activate(target, modifiers: event.modifierFlags, at: point)
     }
@@ -1620,7 +1633,7 @@ struct TaskRowLayoutSnapshot: Equatable {
 
   private func activate(_ target: Target, modifiers: NSEvent.ModifierFlags = [], at point: CGPoint? = nil) {
     haruDismissTooltips(reason: .activated)
-    guard let w = model, let row = slot, style.interactive else { return }
+    guard window?.interaction.permits(.activate, self) != false, let w = model, let row = slot, style.interactive else { return }
     switch target {
     case .select:
       if w.selecting || selected || hovered || w.highlighted == row.id || focus != nil {
@@ -1822,6 +1835,7 @@ struct TaskRowLayoutSnapshot: Equatable {
 
 
   override func rightMouseDown(with event: NSEvent) {
+    guard acceptsPointer(event.locationInWindow), window?.interaction.permits(.activate, self) == true else { return }
     showMenu(at: convert(event.locationInWindow, from: nil))
   }
 
@@ -2040,6 +2054,8 @@ struct TaskRowLayoutSnapshot: Equatable {
   }
 
   private func resetInteraction() {
+    window?.interaction.releasePress(self)
+    MacDragController.shared.invalidatePress(for: self)
     dismissPanel()
     finishEditing(commit: true)
     hideDisclosure()

@@ -648,11 +648,11 @@ extension View {
   #if os(macOS)
     func haruKeyboardFocus() -> some View {
       #if NOTES
-        haruKeyboardFocus(accent: Kind.notes.tint)
+        haruKeyboardFocus(accent: Kind.notes.tint) { $0.window?.interaction.permits(.keyboardFocus, $0) == true }
       #elseif JOURNAL
-        haruKeyboardFocus(accent: Kind.journal.tint)
+        haruKeyboardFocus(accent: Kind.journal.tint) { $0.window?.interaction.permits(.keyboardFocus, $0) == true }
       #else
-        haruKeyboardFocus(accent: Kind.tasks.tint)
+        haruKeyboardFocus(accent: Kind.tasks.tint) { $0.window?.interaction.permits(.keyboardFocus, $0) == true }
       #endif
     }
   #endif

@@ -3,10 +3,12 @@ set -eu
 root="${0:A:h:h}"
 cd "$root"
 python3 scripts/check-localization.py
+python3 scripts/check-interaction.py
 cargo test --workspace --locked --offline
 ./scripts/build.sh
 ./scripts/check-canvas.sh --with-bindings
 ./scripts/check-task-workflows.sh
+./scripts/check-native-interaction.sh
 ./scripts/check-reminders.sh
 ./scripts/check-journal-tracking.sh
 ./scripts/check-capture.sh

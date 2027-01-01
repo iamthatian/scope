@@ -101,10 +101,6 @@ struct HaruTooltipHostModifier: ViewModifier {
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.haruPresentationCoordinator) private var presentationCoordinator
 
-  #if os(macOS)
-    @SwiftUI.State private var escapeMonitor: Any?
-  #endif
-
   init(coordinator: TooltipCoordinator? = nil) {
     _coordinator = SwiftUI.State(initialValue: coordinator ?? TooltipCoordinator())
   }
@@ -140,47 +136,9 @@ struct HaruTooltipHostModifier: ViewModifier {
         ) { _ in
           coordinator.dismiss(reason: .windowInactive)
         }
-        .onReceive(
-          NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)
-        ) { _ in
-          coordinator.dismiss(reason: .windowInactive)
-        }
-        .onChange(of: coordinator.phase.isVisible) { _, isVisible in
-          updateEscapeMonitor(active: isVisible)
-        }
       #endif
-      .onDisappear {
-        #if os(macOS)
-          removeEscapeMonitor()
-        #endif
-        coordinator.dismiss(reason: .windowInactive)
-      }
+      .onDisappear { coordinator.dismiss(reason: .windowInactive) }
   }
-
-  #if os(macOS)
-    private func updateEscapeMonitor(active: Bool) {
-      if active {
-        guard escapeMonitor == nil else { return }
-        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [coordinator] event in
-          if event.keyCode == 53 { // Escape
-            Task { @MainActor in
-              coordinator.dismiss(reason: .escape)
-            }
-          }
-          return event
-        }
-      } else {
-        removeEscapeMonitor()
-      }
-    }
-
-    private func removeEscapeMonitor() {
-      if let monitor = escapeMonitor {
-        NSEvent.removeMonitor(monitor)
-        escapeMonitor = nil
-      }
-    }
-  #endif
 }
 
 extension View {
@@ -209,22 +167,57 @@ extension View {
     var container: CGRect
   }
 
-  private static var entries: [ObjectIdentifier: Entry] = [:]
+  private final class Registry: WindowHelp {
+    var entries: [Entry] = []
 
-  static func register(window: NSWindow, coordinator: TooltipCoordinator, overlay: NSView, container: CGRect) {
-    entries[ObjectIdentifier(window)] = Entry(coordinator: coordinator, overlay: overlay, container: container)
+    func eligible(in window: NSWindow) -> Entry? {
+      entries.first {
+        guard let overlay = $0.overlay, overlay.window === window, $0.coordinator != nil else { return false }
+        return window.interaction.permits(.tooltip, overlay)
+      }
+    }
+    func suspendHelp() {
+      for entry in entries { entry.coordinator?.dismiss(reason: .competingPresentation) }
+    }
+    func pressedPointer() {
+      for entry in entries { entry.coordinator?.dismiss(reason: .activated) }
+    }
+    func cancelHelp() -> Bool {
+      guard let active = entries.compactMap(\.coordinator).first(where: { $0.phase.isVisible }) else { return false }
+      active.dismiss(reason: .escape)
+      return true
+    }
   }
 
-  static func unregister(window: NSWindow, coordinator: TooltipCoordinator) {
-    let key = ObjectIdentifier(window)
-    if entries[key]?.coordinator === coordinator {
-      entries.removeValue(forKey: key)
+  private static func entry(in window: NSWindow) -> Entry? {
+    (window.interaction.help as? Registry)?.eligible(in: window)
+  }
+
+  static func register(window: NSWindow, coordinator: TooltipCoordinator, overlay: NSView, container: CGRect) {
+    let registry = window.interaction.help as? Registry ?? Registry()
+    window.interaction.help = registry
+    registry.entries.removeAll { $0.overlay == nil || $0.coordinator == nil }
+    let entry = Entry(coordinator: coordinator, overlay: overlay, container: container)
+    if let index = registry.entries.firstIndex(where: { $0.overlay === overlay }) {
+      registry.entries[index] = entry
+    } else {
+      registry.entries.append(entry)
     }
+    coordinator.eligible = { [weak window, weak overlay] in
+      guard let window, let overlay else { return false }
+      return Self.entry(in: window)?.overlay === overlay
+    }
+  }
+
+  static func unregister(window: NSWindow, coordinator: TooltipCoordinator, overlay: NSView) {
+    guard let registry = window.interaction.help as? Registry else { return }
+    registry.entries.removeAll { $0.overlay === overlay && $0.coordinator === coordinator }
+    coordinator.dismiss(reason: .anchorInvalidated)
   }
 
   static func coordinator(for window: NSWindow?) -> TooltipCoordinator? {
     guard let window else { return nil }
-    return entries[ObjectIdentifier(window)]?.coordinator
+    return entry(in: window)?.coordinator
   }
 
   static func anchorRect(
@@ -232,7 +225,7 @@ extension View {
   ) -> CGRect? {
     guard let sourceWindow = view.window else { return nil }
     let screen = sourceWindow.convertToScreen(view.convert(localRect, to: nil))
-    if let entry = entries[ObjectIdentifier(targetWindow)], let overlay = entry.overlay,
+    if let entry = entry(in: targetWindow), let overlay = entry.overlay,
       overlay.window === targetWindow
     {
       let inOverlay = overlay.convert(targetWindow.convertFromScreen(screen), from: nil)
@@ -248,7 +241,7 @@ extension View {
 
   static func anchorRect(for localRect: CGRect, in view: NSView) -> CGRect? {
     guard let window = view.window else { return nil }
-    if let entry = entries[ObjectIdentifier(window)], let overlay = entry.overlay, overlay.window === window {
+    if let entry = entry(in: window), let overlay = entry.overlay, overlay.window === window {
       let inOverlay = view.convert(localRect, to: overlay)
       return inOverlay.offsetBy(dx: entry.container.minX, dy: entry.container.minY)
     }
@@ -272,7 +265,7 @@ extension NSView {
     groupID: String? = nil,
     coordinator overrideCoordinator: TooltipCoordinator? = nil
   ) -> Bool {
-    guard !content.isEmpty else {
+    guard window?.interaction.permits(.tooltip, self) == true, !content.isEmpty else {
       haruInvalidateTooltip(id: id, coordinator: overrideCoordinator)
       return false
     }
@@ -377,14 +370,14 @@ private struct MacTooltipWindowRegistrar: NSViewRepresentable {
 
     func unregister() {
       if let registeredWindow, let coordinator {
-        HaruWindowTooltips.unregister(window: registeredWindow, coordinator: coordinator)
+        HaruWindowTooltips.unregister(window: registeredWindow, coordinator: coordinator, overlay: self)
       }
       registeredWindow = nil
     }
 
     private func sync() {
       if let registeredWindow, registeredWindow !== window, let coordinator {
-        HaruWindowTooltips.unregister(window: registeredWindow, coordinator: coordinator)
+        HaruWindowTooltips.unregister(window: registeredWindow, coordinator: coordinator, overlay: self)
         self.registeredWindow = nil
       }
       if let window, let coordinator {

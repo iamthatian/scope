@@ -977,41 +977,22 @@ struct PaletteHostModifier: ViewModifier {
 
   func body(content: Content) -> some View {
     #if os(macOS)
-      content
-        .overlay {
-          if let activeMode = mode {
+      content.background {
+        if let activeMode = mode {
+          NativeModalHost {
             ZStack(alignment: .top) {
               HaruColors.blackOverlay(opacity: 0.04)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
-                .onTapGesture {
-                  withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
-                    mode = nil
-                  }
-                }
-
-              PaletteView(
-                mode: activeMode,
-                commandProvider: commandProvider(),
-                searchProvider: searchProvider(),
-                dismiss: {
-                  withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
-                    mode = nil
-                  }
-                }
-              )
-              .padding(.top, 76)
-              .padding(.horizontal, 24)
-              .transition(
-                reduceMotion
-                  ? .opacity
-                  : .opacity.combined(with: .offset(y: -8))
-              )
+                .onTapGesture { mode = nil }
+              PaletteView(mode: activeMode, commandProvider: commandProvider(),
+                searchProvider: searchProvider(), dismiss: { mode = nil })
+                .padding(.top, 76)
+                .padding(.horizontal, 24)
             }
-            .zIndex(1000)
           }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: mode)
+      }
     #else
       content
         .sheet(item: $mode) { activeMode in

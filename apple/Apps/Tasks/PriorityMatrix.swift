@@ -456,6 +456,11 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
 
   private func makeRow(_ task: Todo, _ index: Int, width: CGFloat, inset: CGFloat) -> NSView {
     let row = MatrixRow()
+    if row.focusTaskID != task.id {
+      row.label?.cancelPress()
+      MacDragController.shared.invalidatePress(for: row)
+      row.clearHover()
+    }
     row.focusTaskID = task.id
     let x: CGFloat = inset + (compact ? 23 : 26)
     let label = MatrixLabel()
@@ -638,6 +643,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     }
 
     func movePointer(to point: CGPoint) {
+      guard InteractionRegion(rect: bounds, radius: 7).contains(convert(point, from: nil)) else { clearHover(); return }
       if !hovered {
         hovered = true
         needsDisplay = true
@@ -645,10 +651,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
       let local = convert(point, from: nil)
       var rect = CGRect.zero
       var title = ""
-      if let toggle, toggle.frame.contains(local) {
-        rect = toggle.frame
-        title = "Complete " + taskTitle
-      } else if let actionButton, actionButton.frame.contains(local) {
+      if let actionButton, actionButton.frame.contains(local) {
         rect = actionButton.frame
         title = "Move or edit " + taskTitle
       }
@@ -684,6 +687,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     weak var dragHost: NSView?
     override func viewWillMove(toWindow next: NSWindow?) {
       if window != nil && window !== next {
+        cancelPress()
         MacDragController.shared.unregister(for: self)
         if let dragHost { MacDragController.shared.unregister(for: dragHost) }
       }
@@ -713,11 +717,20 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     }
     override func accessibilityPerformPress() -> Bool { action(); return true }
     override func accessibilityPerformShowMenu() -> Bool { menuAction(); return true }
-    override func mouseDown(with event: NSEvent) { pressed = true }
+    func cancelPress() {
+      window?.interaction.releasePress(self)
+      pressed = false
+    }
+    override func mouseDown(with event: NSEvent) {
+      guard let policy = window?.interaction, policy.permits(.activate, self) else { return }
+      policy.capture(self) { [weak self] in self?.pressed = false }
+      pressed = true
+    }
     override func mouseDragged(with event: NSEvent) { pressed = false }
     override func mouseUp(with event: NSEvent) {
-      if pressed && bounds.contains(convert(event.locationInWindow, from: nil)) { action() }
-      pressed = false
+      let activate = pressed && bounds.contains(convert(event.locationInWindow, from: nil))
+      cancelPress()
+      if activate { action() }
     }
     override func rightMouseDown(with event: NSEvent) { menuAction() }
   }
@@ -823,6 +836,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+      guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return [] }
       guard let owner, let scope = owner.dragScope else {
         clearTarget()
         return []
@@ -861,6 +875,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return false }
       guard let owner else { return false }
       let ids = draggedIDs(sender)
       guard owner.canMove(ids, to: index) else {
@@ -879,6 +894,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+      guard window?.interaction.permits(.receiveDrop, self) == true else { draggingExited(sender); return false }
       guard let owner else { return false }
       let values = taskDropValues(sender)
       guard !values.isEmpty else {

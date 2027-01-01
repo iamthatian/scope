@@ -446,7 +446,7 @@ final class HaruBoardPopup: NSView {
   private var highlightedIndex: Int?
   private var typeBuffer = ""
   private var lastTypeTime = Date.distantPast
-  private weak var previousFirstResponder: NSResponder?
+  private var previousFocus: InteractionFocus?
   private weak var anchorWindow: NSWindow?
   private var history = [[BoardAction]]()
   private var dateSelected: ((TaskDate?) -> Void)?
@@ -454,7 +454,40 @@ final class HaruBoardPopup: NSView {
   private var headerText: String?
   private var showsKeyboardHints = false
   var reload: (() -> [BoardAction])?
-  var create: ((String) -> Void)?
+  private var existingLabel: ((String) -> String?)?
+  private var createLabel: ((LabelCreationRequest) -> Bool)?
+  private var manageLabels: (() -> Void)?
+  private var pendingLabel: String?
+  private var creationFailed = false
+
+  func configureLabels(existing: @escaping (String) -> String?,
+    create: @escaping (LabelCreationRequest) -> Bool, manage: @escaping () -> Void) {
+    existingLabel = existing
+    createLabel = create
+    manageLabels = manage
+    rebuild()
+  }
+
+  private func showColors(for name: String) {
+    pendingLabel = name
+    creationFailed = false
+    search.isHidden = true
+    root.window?.makeFirstResponder(root)
+    rebuild()
+  }
+
+  private func returnToLabels(created: Bool) {
+    pendingLabel = nil
+    creationFailed = false
+    search.isHidden = false
+    if created {
+      search.field.stringValue = ""
+      if let reload { actions = reload() }
+    }
+    rebuild()
+    search.focus()
+  }
+
   var closed: (() -> Void)?
 
   private let inset: CGFloat = HaruMetrics.Menu.padding
@@ -541,8 +574,39 @@ final class HaruBoardPopup: NSView {
     itemButtons.removeAll(keepingCapacity: true)
     let query = search.superview == nil ? "" : search.field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     var items = query.isEmpty ? actions : actions.filter { $0.title.localizedCaseInsensitiveContains(query) }
-    if let create, !query.isEmpty && !items.contains(where: { $0.title.caseInsensitiveCompare(query) == .orderedSame }) {
-      items.append(BoardAction("Create “\(query)”", "plus") { create(query) })
+    if let name = pendingLabel {
+      items = [BoardAction(String(localized: "Back"), "chevron.left") { [weak self] in
+        self?.returnToLabels(created: false)
+      }]
+      let prompt = creationFailed ? String(localized: "Couldn’t assign label. Try again.") : String(localized: "Choose color for “\(name)”")
+      items.append(BoardAction(prompt, enabled: false))
+      items += TagColor.quick.map { color in
+        BoardAction(color.label, "circle.fill", symbolTint: boardColor(color.swiftUIColor)) { [weak self] in
+          guard let self else { return }
+          if self.createLabel?(.init(name: name, colorID: color.id)) == true {
+            self.returnToLabels(created: true)
+          } else {
+            self.creationFailed = true
+            self.rebuild()
+          }
+        }
+      }
+    } else if let existingLabel {
+      if !query.isEmpty {
+        if let title = existingLabel(query), let index = items.firstIndex(where: { $0.title == title }) {
+          items.insert(items.remove(at: index), at: 0)
+        } else if !items.contains(where: { $0.title.localizedCaseInsensitiveCompare(query) == .orderedSame }) {
+          items.insert(BoardAction(String(localized: "Create “\(query)”"), "plus") { [weak self] in
+            self?.showColors(for: query)
+          }, at: 0)
+        }
+      } else {
+        items.append(BoardAction(String(localized: "Manage labels…"), "slider.horizontal.3") { [weak self] in
+          guard let self, let manage = self.manageLabels else { return }
+          self.close()
+          manage()
+        })
+      }
     }
     if !history.isEmpty {
       items.insert(BoardAction("Back", "chevron.left") { [weak self] in
@@ -556,7 +620,7 @@ final class HaruBoardPopup: NSView {
     let pitch = rowHeight + rowGap
     let contentHeight = CGFloat(max(1, items.count)) * pitch - rowGap
     let headerHeight: CGFloat = headerText == nil ? 0 : 22
-    let searchHeight: CGFloat = search.superview == nil ? 0 : HaruMetrics.Menu.searchHeight + HaruMetrics.Menu.searchGap
+    let searchHeight: CGFloat = search.superview == nil || search.isHidden ? 0 : HaruMetrics.Menu.searchHeight + HaruMetrics.Menu.searchGap
     let footerHeight: CGFloat = showsKeyboardHints ? 24 : 0
     let listY = inset + headerHeight + searchHeight
     let visible = min(contentHeight, max(rowHeight, HaruMetrics.Menu.maxHeight - listY - footerHeight - inset))
@@ -588,8 +652,10 @@ final class HaruBoardPopup: NSView {
       document.addSubview(button)
       itemButtons.append(button)
     }
-    let initial = items.firstIndex(where: { $0.selected && $0.enabled })
-      ?? items.firstIndex(where: { $0.enabled })
+    let initial: Int?
+    if pendingLabel != nil { initial = 2 }
+    else if existingLabel != nil && !query.isEmpty { initial = 0 }
+    else { initial = items.firstIndex(where: { $0.selected && $0.enabled }) ?? items.firstIndex(where: { $0.enabled }) }
     setHighlight(initial, scroll: true)
     if popup.isShown { popup.contentSize = root.frame.size }
   }
@@ -604,10 +670,27 @@ final class HaruBoardPopup: NSView {
     }
   }
 
+  #if HARU_BENCH
+  func testLabelSearch(_ query: String) -> [BoardAction] {
+    search.field.stringValue = query
+    rebuild()
+    return visibleItems
+  }
+
+  @discardableResult func testPick(_ index: Int) -> [BoardAction] {
+    triggerItem(at: index)
+    return visibleItems
+  }
+  #endif
+
   private func triggerItem(at index: Int) {
     guard visibleItems.indices.contains(index) else { return }
     let item = visibleItems[index]
     guard item.enabled else { return }
+    if pendingLabel != nil || (manageLabels != nil && search.field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && index == visibleItems.count - 1) {
+      item.run()
+      return
+    }
     let back = index == 0 && !history.isEmpty
     if back { item.run(); return }
     if !item.children.isEmpty {
@@ -617,6 +700,7 @@ final class HaruBoardPopup: NSView {
       rebuild()
     } else if let reload = reload {
       item.run()
+      guard pendingLabel == nil else { return }
       actions = reload()
       rebuild()
     } else {
@@ -626,7 +710,16 @@ final class HaruBoardPopup: NSView {
   }
 
   private func handleKeyDown(_ event: NSEvent) -> Bool {
-    if event.keyCode == 53 { close(); return true }
+    if event.keyCode == 53 {
+      guard !event.isARepeat else { return true }
+      if pendingLabel != nil { returnToLabels(created: false) }
+      else { close() }
+      return true
+    }
+    if pendingLabel != nil && event.keyCode == 123 {
+      returnToLabels(created: false)
+      return true
+    }
     guard !visibleItems.isEmpty else { return false }
     switch event.keyCode {
     case 36, 76: // Return / Enter
@@ -675,7 +768,7 @@ final class HaruBoardPopup: NSView {
   func show(from view: NSView, rect: CGRect) {
     guard let window = view.window else { return }
     anchorWindow = window
-    previousFirstResponder = window.firstResponder
+    previousFocus = InteractionFocus(window.firstResponder)
     if let dateController {
       dateController.view.appearance = view.effectiveAppearance
       popup.contentViewController = dateController
@@ -701,10 +794,10 @@ final class HaruBoardPopup: NSView {
   func close() {
     popup.delegate = nil
     if popup.isShown { popup.close() }
-    if let window = anchorWindow, let previous = previousFirstResponder, window.firstResponder !== previous {
-      window.makeFirstResponder(previous)
+    if let window = anchorWindow, window.isKeyWindow {
+      _ = previousFocus?.restore(in: window)
     }
-    previousFirstResponder = nil
+    previousFocus = nil
     anchorWindow = nil
     let done = closed
     closed = nil

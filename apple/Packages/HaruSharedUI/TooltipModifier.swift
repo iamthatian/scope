@@ -28,7 +28,6 @@ struct HaruTooltipModifier: ViewModifier {
 
   @Environment(\.haruTooltipAnchor) private var anchor
   @Environment(\.haruTooltipCoordinator) private var coordinator
-  @Environment(\.haruCommandRegistry) private var registry
   // A lazily materialized row may disappear without ever receiving hover.
   // Allocate its coordinator identity only when it can register an anchor.
   @SwiftUI.State private var triggerID: UUID?
@@ -42,18 +41,13 @@ struct HaruTooltipModifier: ViewModifier {
     if coordinator != nil {
       coordinated(view)
     } else {
-      #if os(macOS)
-        let resolved = content.resolved(using: registry ?? .shared)
-        view.help(shouldShow ? resolved.nativeHelp : "")
-      #else
-        view
-      #endif
+      view
     }
   }
 
   private func coordinated(_ view: Content) -> some View {
     view
-      .haruHover(tracking: anchor?.tracking() ?? true, cancel: {
+      .haruHover(tracking: shouldShow && (anchor?.tracking() ?? true), cancel: {
         isHovering = false
         if let triggerID { coordinator?.invalidateTrigger(id: triggerID) }
       }) { hovering in

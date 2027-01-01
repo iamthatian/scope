@@ -289,7 +289,7 @@ struct Product: View {
                     HStack(spacing: 0) {
                       TaskFilterButton(w: w, showFilterPopover: $showFilterPopover)
                       .background {
-                        TaskWindowKeyMonitor { event, modifiers in
+                        TaskCommandAnchor { event, modifiers in
                           guard w.ownsKeyboard, event.charactersIgnoringModifiers?.lowercased() == "f",
                             modifiers.isEmpty || modifiers == .shift, !showFilterPopover,
                             w.paletteMode == nil, w.panel == nil, w.editingRowID == nil,
@@ -446,7 +446,7 @@ struct Product: View {
               .overlay(alignment: .leading) {
                 HaruColors.divider.opacity(0.55).frame(width: 1)
                   .frame(width: 7, alignment: .leading).contentShape(Rectangle())
-                  .onHover { over in if over { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
+                  .background { HorizontalResizeCursor() }
                   .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { value in
                       guard !DragSessionCoordinator.shared.isDragging else { return }
@@ -1504,7 +1504,7 @@ struct TaskDetailView: View {
       if case .failure(let error) = result { w.error = error.localizedDescription }
     }
     .background(
-      TaskWindowKeyMonitor(
+      TaskCommandAnchor(
         canClose: {
           w.ownsKeyboard && !titleEditing.isEditing && !showingActions && !showingDetails && w.focusRequest == nil
             && !exportingMarkdown
@@ -1546,7 +1546,7 @@ struct TaskDetailView: View {
   }
 }
 
-private struct TaskWindowKeyMonitor: NSViewRepresentable {
+struct TaskCommandAnchor: NSViewRepresentable {
   typealias Handler = (NSEvent, NSEvent.ModifierFlags) -> Bool
   let handle: Handler
 
@@ -1560,151 +1560,21 @@ private struct TaskWindowKeyMonitor: NSViewRepresentable {
     }
   }
 
-  func makeCoordinator() -> Coordinator { Coordinator(handle) }
-
-  func makeNSView(context: Context) -> HostView {
-    let view = HostView()
-    view.onWindowChange = { [weak coordinator = context.coordinator] window in
-      coordinator?.attach(to: window)
-    }
-    return view
-  }
-
-  func updateNSView(_ nsView: HostView, context: Context) {
-    context.coordinator.handle = handle
-    context.coordinator.attach(to: nsView.window)
-  }
-
-  static func dismantleNSView(_ nsView: HostView, coordinator: Coordinator) {
-    nsView.onWindowChange = nil
-    coordinator.teardown()
-  }
-
   final class HostView: NSView {
-    var onWindowChange: ((NSWindow?) -> Void)?
-
+    var handle: Handler?
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
+    override func viewWillMove(toWindow next: NSWindow?) {
+      (window?.contentView as? TaskWindowContent)?.commands.remove(self)
+      super.viewWillMove(toWindow: next)
+    }
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      onWindowChange?(window)
+      (window?.contentView as? TaskWindowContent)?.commands.add(self)
     }
   }
 
-  final class Coordinator {
-    var handle: Handler
-    private weak var window: NSWindow?
-    private var keyMonitor: Any?
-    private var observers: [NSObjectProtocol] = []
-    private var openMenus: Set<ObjectIdentifier> = []
-    private var openPopovers: Set<ObjectIdentifier> = []
-    private var lastTransientDismissUptime: TimeInterval = 0
-    private var lastTransientDismissEventTimestamp: TimeInterval?
-
-    init(_ handle: @escaping Handler) { self.handle = handle }
-
-    deinit {
-      teardown()
-    }
-
-    func attach(to newWindow: NSWindow?) {
-      window = newWindow
-      guard newWindow != nil else {
-        teardown()
-        return
-      }
-      installIfNeeded()
-    }
-
-    private func installIfNeeded() {
-      if observers.isEmpty {
-        let nc = NotificationCenter.default
-        observers.append(
-          nc.addObserver(
-            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
-          ) { [weak self] note in
-            if let obj = note.object as AnyObject? {
-              self?.openMenus.insert(ObjectIdentifier(obj))
-            }
-          }
-        )
-        observers.append(
-          nc.addObserver(
-            forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main
-          ) { [weak self] note in
-            guard let self else { return }
-            if let obj = note.object as AnyObject? {
-              self.openMenus.remove(ObjectIdentifier(obj))
-            }
-            self.lastTransientDismissUptime = ProcessInfo.processInfo.systemUptime
-            self.lastTransientDismissEventTimestamp = NSApp.currentEvent?.timestamp
-          }
-        )
-        observers.append(
-          nc.addObserver(
-            forName: NSPopover.willShowNotification, object: nil, queue: .main
-          ) { [weak self] note in
-            if let obj = note.object as AnyObject? {
-              self?.openPopovers.insert(ObjectIdentifier(obj))
-            }
-          }
-        )
-        observers.append(
-          nc.addObserver(
-            forName: NSPopover.didCloseNotification, object: nil, queue: .main
-          ) { [weak self] note in
-            guard let self else { return }
-            if let obj = note.object as AnyObject? {
-              self.openPopovers.remove(ObjectIdentifier(obj))
-            }
-            self.lastTransientDismissUptime = ProcessInfo.processInfo.systemUptime
-            self.lastTransientDismissEventTimestamp = NSApp.currentEvent?.timestamp
-          }
-        )
-      }
-
-      if keyMonitor == nil {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-          guard let self else { return event }
-          return self.handleKeyDown(event)
-        }
-      }
-    }
-
-    private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
-      guard !event.isARepeat else { return event }
-      let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        .subtracting([.capsLock, .numericPad, .function])
-
-      guard let window, window.isKeyWindow, event.window === window else { return event }
-      guard window.attachedSheet == nil, NSApp.modalWindow == nil else { return event }
-      guard RunLoop.current.currentMode != .eventTracking else { return event }
-      guard openMenus.isEmpty, openPopovers.isEmpty else { return event }
-
-      if let dismissedTS = lastTransientDismissEventTimestamp, dismissedTS == event.timestamp {
-        return event
-      }
-      if ProcessInfo.processInfo.systemUptime - lastTransientDismissUptime < 0.08 {
-        return event
-      }
-
-      guard !(window.firstResponder is NSTextView) else { return event }
-      return handle(event, modifiers) ? nil : event
-    }
-
-    func teardown() {
-      if let keyMonitor {
-        NSEvent.removeMonitor(keyMonitor)
-        self.keyMonitor = nil
-      }
-      for observer in observers {
-        NotificationCenter.default.removeObserver(observer)
-      }
-      observers.removeAll()
-      openMenus.removeAll()
-      openPopovers.removeAll()
-    }
-  }
+  func makeNSView(context: Context) -> HostView { HostView() }
+  func updateNSView(_ view: HostView, context: Context) { view.handle = handle }
 }
 
 private extension View {

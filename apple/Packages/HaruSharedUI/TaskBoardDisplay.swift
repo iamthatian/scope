@@ -2,12 +2,12 @@
   import SwiftUI
 
   enum TaskPropertyKey: String, CaseIterable {
-    case status, priority, project, labels, date, milestone, estimate, effort
+    case priority, project, labels, date, milestone, estimate, effort
     case identifier, parent, subtasks, blocked, created
     case section, connections, recurrence, reminder, tracked, modified, completed
 
     static let displayKeys: [TaskPropertyKey] = [
-      .priority, .status, .identifier, .labels, .date, .project, .subtasks, .blocked,
+      .priority, .identifier, .labels, .date, .project, .subtasks, .blocked,
       .estimate, .effort, .milestone, .created,
     ]
 
@@ -27,7 +27,6 @@
 
     var title: String {
       switch self {
-      case .status: String(localized: "Status text")
       case .priority: String(localized: "Priority")
       case .project: String(localized: "Source list")
       case .labels: String(localized: "Labels")
@@ -58,7 +57,7 @@
       [.priority, .identifier, .labels, .date, .project, .subtasks, .blocked]
     }
     static var defaultList: Self {
-      var keys: Self = [.priority, .identifier, .labels, .date, .project, .subtasks, .blocked, .created, .status, .parent, .recurrence, .reminder]
+      var keys: Self = [.priority, .identifier, .labels, .date, .project, .subtasks, .blocked, .created, .parent, .recurrence, .reminder]
       if UserDefaults.standard.object(forKey: "TaskShowTags") as? Bool == false {
         keys.remove(.labels)
       }
@@ -77,7 +76,6 @@
     private func chipTitle(_ key: TaskPropertyKey) -> String {
       switch key {
       case .identifier: "ID"
-      case .status: String(localized: "Status")
       case .created: String(localized: "Created")
       default: key.title
       }

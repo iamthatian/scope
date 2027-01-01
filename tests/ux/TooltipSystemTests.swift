@@ -92,6 +92,7 @@ struct TooltipSystemTests {
     await testPendingCancellationOnExitAndRapidMovement()
     await testExitGraceAndBubbleHover()
     await testAnchorDeletionAndInvalidation()
+    await testEligibilityAtDelivery()
     await testEscapeSuppressionAndReentry()
     await testActivationPopoverDragAndWindowDismissal()
     await testMultiWindowIndependence()
@@ -234,6 +235,25 @@ struct TooltipSystemTests {
     check(coordinator.phase == .idle, "anchor scrolled out of container bounds dismisses tooltip")
   }
 
+  static func testEligibilityAtDelivery() async {
+    let clock = VirtualTooltipClock()
+    let coordinator = makeCoordinator(clock)
+    let rect = CGRect(x: 80, y: 40, width: 28, height: 28)
+    let content = HaruTooltipContent(title: "Expanded value")
+    coordinator.request(id: "pending", content: content, anchorRect: rect)
+    await clock.settle()
+    coordinator.eligible = { false }
+    await clock.advance(by: .milliseconds(500))
+    check(coordinator.phase == .idle, "suspended scope cannot publish from a stale timer")
+    coordinator.request(id: "pending", content: content, anchorRect: rect)
+    check(coordinator.phase == .idle, "suspended scope cannot arm another timer")
+    coordinator.eligible = { true }
+    coordinator.request(id: "pending", content: content, anchorRect: rect)
+    await clock.settle()
+    await clock.advance(by: .milliseconds(500))
+    check(coordinator.phase.isVisible, "new eligible lifetime can present again")
+  }
+
   static func testEscapeSuppressionAndReentry() async {
     let clock = VirtualTooltipClock()
     let coordinator = makeCoordinator(clock)
@@ -279,6 +299,11 @@ struct TooltipSystemTests {
       coordinator.dismiss(reason: reason)
       check(coordinator.phase == .idle, "\(reason) dismisses tooltip")
       check(coordinator.lastDismissReason == reason, "records dismiss reason \(reason)")
+      if reason == .activated {
+        coordinator.request(id: "ctl", content: HaruTooltipContent(title: "Action"), anchorRect: rect)
+        check(coordinator.phase == .idle, "activation suppresses stationary re-entry")
+      }
+      coordinator.pointerExited(id: "ctl")
     }
   }
 

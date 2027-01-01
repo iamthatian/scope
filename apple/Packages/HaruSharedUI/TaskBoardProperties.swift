@@ -93,26 +93,6 @@
 
     func propertyChips(showEmpty: Bool, properties: Set<TaskPropertyKey>) -> [PropertyControl] {
       var values: [PropertyControl] = []
-      let statePresentation = w.statePresentation(for: row)
-      if let statusText = statePresentation.statusLabel(mode: w.statusLabelMode),
-        !properties.contains(.blocked) || statusText != w.availability(for: row)?.title,
-        let stage = statePresentation.stage {
-        values.append(PropertyControl(title: TaskPropertyKey.status.title, icon: stage.symbol, value: statusText, tint: stage.tint) { shown in
-          let stages = w.availableStages(for: row)
-          TaskStatusPickerPopover(
-            stages: stages,
-            currentStageID: stage.id,
-            onSelect: { choice in
-              shown.wrappedValue = false
-              if choice.id != stage.id {
-                w.change([row], "stage", .stage(choice))
-              }
-            },
-            onDismiss: { shown.wrappedValue = false }
-          )
-        }
-        .rank(.status))
-      }
       if properties.contains(.priority) {
         let priority = row.priority ?? 0
         values.append(PropertyControl(
@@ -210,24 +190,11 @@
     }
 
     private func labelsProperty(_ label: TaskLabelPresentation?, hidden: Int = 0) -> PropertyControl {
-      let ids = row.tagIDs ?? []
       return PropertyControl(
         title: TaskPropertyKey.labels.title, icon: label == nil ? (hidden > 0 ? "" : "tag") : "circle.fill",
         value: label?.name ?? (hidden > 0 ? "+\(hidden)" : nil), tint: label?.tint ?? .secondary
       ) { _ in
-        TagPickerPopover(
-          catalog: w.catalog, selectedIDs: Set(ids), tint: Kind.tasks.tint,
-          onToggle: { tag in
-            guard let current = w.item(row.id) else { return }
-            let applied = current.tagIDs?.contains(tag.id) == true
-            w.organize([current], applied ? "untag" : "tag", name: tag.id)
-          },
-          onCreate: { name in
-            if let tag = w.createTag(named: name), let current = w.item(row.id) {
-              w.organize([current], "tag", name: tag.id)
-            }
-          }
-        )
+        TagPickerPopover(library: w, rows: [row])
       }
     }
 

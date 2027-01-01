@@ -4,9 +4,11 @@ import Combine
 import Observation
 import SwiftUI
 
-@MainActor protocol TaskFocusAnchor: NSView {
+@MainActor protocol TaskFocusAnchor: InteractionIdentity {
   var focusTaskID: UUID? { get }
 }
+
+extension TaskFocusAnchor { var interactionID: AnyHashable? { focusTaskID } }
 
 /// AppKit owns the toolbar and all three task surfaces in each pane.
 final class TaskWindowContent: NSView {
@@ -232,10 +234,13 @@ final class TaskWindowContent: NSView {
 
   override func hitTest(_ point: NSPoint) -> NSView? {
     let local = convert(point, from: superview)
-    guard workspace.activePane.paletteMode == nil, !workspace.activePane.composer.isPresented,
-      !Privacy.shared.locked else { return super.hitTest(point) }
+    if let policy = window?.interaction, policy.blocked {
+      if let root = policy.modalRoot, root.superview === self { return root.hitTest(local) ?? root }
+      return self
+    }
+    guard !Privacy.shared.locked else { return super.hitTest(point) }
     for pane in panes.values {
-      guard let w = pane.model, !w.composer.isPresented else { continue }
+      guard let w = pane.model else { continue }
       if let toolbar = pane.toolbar, !toolbar.isHidden, toolbar.frame.contains(local),
         let hit = toolbar.hitTest(local) { return hit }
       guard let surface = pane.current, surface.frame.contains(local) else { continue }
@@ -250,8 +255,7 @@ final class TaskWindowContent: NSView {
   weak var leftHost: NSView?
   weak var rightHost: NSView?
   func activatePane(at point: CGPoint) {
-    guard let other = workspace.secondPane, workspace.activePane.paletteMode == nil,
-      !workspace.activePane.composer.isPresented else { return }
+    guard let other = workspace.secondPane, window?.interaction.permits(.activate, self) == true else { return }
     for host in [leftHost, rightHost].compactMap({ $0 }) where host.window === window {
       if host.bounds.contains(host.convert(point, from: nil)) {
         let secondary = host === rightHost
@@ -292,14 +296,21 @@ final class TaskWindowContent: NSView {
     return find(in: surface)
   }
 
+  let commands = NSHashTable<TaskCommandAnchor.HostView>.weakObjects()
+
   func handleKey(_ event: NSEvent) -> Bool {
+    guard let window, window.interaction.allowsCommand(event), !Privacy.shared.locked else { return false }
+    let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
+    if !event.isARepeat {
+      for anchor in commands.allObjects where anchor.window === window && !anchor.isHiddenOrHasHiddenAncestor {
+        if anchor.handle?(event, modifiers) == true { return true }
+      }
+    }
     let w = workspace.activePane
     guard let pane = panes[ObjectIdentifier(w)], pane.mode != nil, w.ownsKeyboard,
-      w.paletteMode == nil, w.panel == nil, w.editingRowID == nil, !w.composer.isPresented,
-      !w.searchActive, !Privacy.shared.locked, window?.attachedSheet == nil,
-      !(window?.firstResponder is NSTextView) else { return false }
+      w.panel == nil, w.editingRowID == nil, !w.searchActive else { return false }
     if [36, 48, 49].contains(event.keyCode),
-      window?.firstResponder is AppKitTaskCell || window?.firstResponder is NSButton { return false }
+      window.firstResponder is AppKitTaskCell || window.firstResponder is NSButton { return false }
     if pane.toolbar?.handleKey(event) == true { return true }
     return pane.mode == .list && w.handleKey(event)
   }
@@ -319,17 +330,13 @@ struct TaskPaneBounds: NSViewRepresentable {
   }
 }
 
-private final class TaskWindow: HaruPointerWindow {
-  override func sendEvent(_ event: NSEvent) {
-    if contentView?.subviews.last is ViewerHost {
-      super.sendEvent(event)
-      return
-    }
+class TaskWindow: HaruPointerWindow {
+  override func handleWorkspaceEvent(_ event: NSEvent) -> Bool {
+    guard !interaction.blocked, !interaction.nativeTracking else { return false }
     if event.type == .leftMouseDown || event.type == .rightMouseDown {
       (contentView as? TaskWindowContent)?.activatePane(at: event.locationInWindow)
     }
-    if event.type == .keyDown, (contentView as? TaskWindowContent)?.handleKey(event) == true { return }
-    super.sendEvent(event)
+    return event.type == .keyDown && (contentView as? TaskWindowContent)?.handleKey(event) == true
   }
 }
 

@@ -743,6 +743,7 @@ struct SpatialStringDropDelegate: DropDelegate {
 
     private var entries: [ObjectIdentifier: Entry] = [:]
     private var monitor: Any?
+    private var pressRevision: UInt64 = 0
     private var pendingDownEvent: NSEvent?
     private var pendingEntry: Entry?
     private var activeSessions: [ObjectIdentifier: ActiveNativeSession] = [:]
@@ -757,8 +758,12 @@ struct SpatialStringDropDelegate: DropDelegate {
       entries[ObjectIdentifier(view)] = entry
     }
 
+    func invalidatePress(for view: NSView) {
+      if pendingEntry?.view === view || pendingEntry?.view?.isDescendant(of: view) == true { cancelPress() }
+    }
+
     func unregister(for view: NSView) {
-      if pendingEntry?.view === view { cancelPress() }
+      invalidatePress(for: view)
       entries.removeValue(forKey: ObjectIdentifier(view))
     }
 
@@ -793,6 +798,7 @@ struct SpatialStringDropDelegate: DropDelegate {
         }
 
         if let hit = hitTestEntry(in: window, windowPoint: event.locationInWindow) {
+          pressRevision = window.interaction.revision
           pendingDownEvent = event
           pendingEntry = hit
         }
@@ -813,7 +819,8 @@ struct SpatialStringDropDelegate: DropDelegate {
 
         cancelPress()
 
-        guard entry.isEnabled() else { return event }
+        guard pressRevision == window.interaction.revision, window.interaction.permits(.beginDrag, anchorView),
+          !anchorView.isHiddenOrHasHiddenAncestor, entry.isEnabled() else { return event }
         let text = entry.payload()
         guard !text.isEmpty else { return event }
 
@@ -848,7 +855,7 @@ struct SpatialStringDropDelegate: DropDelegate {
       // wins over smaller transparent drag anchors in those layouts.
       if let root = window.contentView,
         let hit = root.hitTest(root.superview?.convert(windowPoint, from: nil) ?? windowPoint),
-        let entry = entries[ObjectIdentifier(hit)], entry.direct, entry.isEnabled() {
+        let entry = entries[ObjectIdentifier(hit)], entry.direct, window.interaction.permits(.beginDrag, hit), entry.isEnabled() {
         return entry
       }
       // Background anchors deliberately return nil from hitTest.
@@ -856,7 +863,7 @@ struct SpatialStringDropDelegate: DropDelegate {
       var best: (entry: Entry, area: CGFloat)?
       for entry in entries.values {
         guard !entry.direct, let view = entry.view,
-          view.window === window else { continue }
+          view.window === window, window.interaction.permits(.beginDrag, view) else { continue }
         let local = view.convert(windowPoint, from: nil)
         guard view.bounds.contains(local), !view.isHiddenOrHasHiddenAncestor, view.visibleRect.contains(local),
           entry.isEnabled() else { continue }

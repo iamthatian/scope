@@ -5,25 +5,27 @@ import SwiftUI
 /// without interfering with other open windows or legitimate nested presentations.
 @MainActor
 final class HaruPresentationCoordinator: ObservableObject {
-  @Published private(set) var activePeerID: String?
-
-  init() {}
-
-  func open(peerID: String, allowNesting: Bool = false) {
-    if !allowNesting {
-      activePeerID = peerID
-    }
+  struct Peer: Equatable {
+    let id: String
+    let lifetime = UUID()
   }
 
-  func close(peerID: String) {
-    if activePeerID == peerID {
-      activePeerID = nil
-    }
+  @Published private(set) var activePeer: Peer?
+  var activePeerID: String? { activePeer?.id }
+
+  @discardableResult
+  func open(peerID: String, allowNesting: Bool = false) -> Peer? {
+    guard !allowNesting else { return nil }
+    let peer = Peer(id: peerID)
+    activePeer = peer
+    return peer
   }
 
-  func closeAll() {
-    activePeerID = nil
+  func close(_ peer: Peer?) {
+    if let peer, peer == activePeer { activePeer = nil }
   }
+
+  func closeAll() { activePeer = nil }
 
   func isPeerActive(_ peerID: String) -> Bool {
     activePeerID == peerID
@@ -64,6 +66,7 @@ struct HaruAnchoredPopoverModifier<PopoverContent: View>: ViewModifier {
   var onDismiss: (() -> Void)? = nil
   @ViewBuilder let popoverContent: () -> PopoverContent
 
+  @SwiftUI.State private var peer: HaruPresentationCoordinator.Peer?
   @Environment(\.haruPresentationCoordinator) private var coordinator
   @Environment(\.haruTooltipCoordinator) private var tooltipCoordinator
 
@@ -100,22 +103,24 @@ struct HaruAnchoredPopoverModifier<PopoverContent: View>: ViewModifier {
       .onChange(of: isPresented) { wasPresented, nowPresented in
         if nowPresented {
           tooltipCoordinator?.dismiss(reason: .competingPresentation)
-          coordinator?.open(peerID: id, allowNesting: allowNesting)
+          peer = coordinator?.open(peerID: id, allowNesting: allowNesting)
         } else {
-          coordinator?.close(peerID: id)
+          coordinator?.close(peer)
+          peer = nil
           if wasPresented {
             onDismiss?()
           }
         }
       }
-      .onChange(of: coordinator?.activePeerID) { _, activeID in
-        guard !allowNesting, isPresented, let activeID, activeID != id else { return }
+      .onChange(of: coordinator?.activePeer) { _, active in
+        guard !allowNesting, isPresented, let peer, active != peer else { return }
         isPresented = false
       }
       .onDisappear {
         if isPresented {
           isPresented = false
-          coordinator?.close(peerID: id)
+          coordinator?.close(peer)
+          peer = nil
         }
       }
   }

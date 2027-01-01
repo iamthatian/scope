@@ -79,7 +79,7 @@ import AppKit
         print("frame", frame, "row bodies", bodies, "callbacks", requests, "state writes", transitions)
         #if HARU_HOVER_PROFILE
         if frame == 240 && !legacy {
-          precondition(WindowPointerRouter.measurements.count == 1 && scope.state.hoveredID != nil)
+          precondition(WindowPointerRouter.measurements.count == 1 && scope.state.hoveredID == nil)
         }
         #endif
         bodies = 0

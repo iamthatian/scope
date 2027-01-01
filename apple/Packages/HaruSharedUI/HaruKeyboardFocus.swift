@@ -4,10 +4,10 @@
 
   extension View {
     /// Suppress automatic focus decoration without changing the key-view loop.
-    func haruKeyboardFocus(accent: Color) -> some View {
+    func haruKeyboardFocus(accent: Color, eligible: @escaping @MainActor (NSView) -> Bool = { _ in true }) -> some View {
       focusEffectDisabled()
         .overlay {
-          HaruFocusOverlay(accent: accent)
+          HaruFocusOverlay(accent: accent, eligible: eligible)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
@@ -16,11 +16,13 @@
 
   private struct HaruFocusOverlay: NSViewRepresentable {
     let accent: Color
+    let eligible: @MainActor (NSView) -> Bool
 
     func makeNSView(context: Context) -> HaruFocusView { HaruFocusView() }
 
     func updateNSView(_ view: HaruFocusView, context: Context) {
       view.accent = NSColor(accent)
+      view.eligible = eligible
     }
   }
 
@@ -29,6 +31,7 @@
   private final class HaruFocusView: NSView {
     private static weak var active: HaruFocusView?
     private weak var target: NSView?
+    var eligible: @MainActor (NSView) -> Bool = { _ in true }
     private var monitor: Any?
     private var ring = NSRect.zero
     var accent = NSColor.labelColor
@@ -49,7 +52,8 @@
         matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
       ) { [weak self] event in
         guard let self else { return event }
-        if event.type != .keyDown {
+        guard event.window === self.window else { return event }
+        if event.type != .keyDown || !self.eligible(self) {
           self.clear()
         } else if event.window === self.window, event.keyCode == 48,
           event.modifierFlags.intersection([.command, .control, .option]).isEmpty
@@ -66,7 +70,7 @@
     }
 
     private func showDestination() {
-      guard let window, window.isKeyWindow, let view = window.firstResponder as? NSView,
+      guard let window, eligible(self), window.isKeyWindow, let view = window.firstResponder as? NSView,
         view.window === window, bounds.intersects(convert(view.bounds, from: view))
       else { return }
       Self.active?.clear()
@@ -87,7 +91,7 @@
     @objc private func refresh() {
       guard Self.active === self else { return }
       guard let target, let window, window.isKeyWindow, window.firstResponder === target,
-        target.window === window
+        eligible(target), target.window === window
       else { return clear() }
       let rect = convert(target.bounds, from: target).insetBy(dx: -2, dy: -2).intersection(bounds)
       if ring != rect {

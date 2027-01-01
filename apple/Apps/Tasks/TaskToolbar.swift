@@ -738,8 +738,6 @@ final class ListSettings: NSView {
       sorts.firstIndex(of: w.filter.sort ?? "") ?? 0)
     choice(2, "Group by", ["Default"] + groups.dropFirst().map { Kind.tasks.groupingDisplayName($0) },
       groups.firstIndex(of: w.filter.grouping ?? "") ?? 0)
-    choice(4, "Status text", TaskStatusLabelMode.allCases.map(\.title),
-      TaskStatusLabelMode.allCases.firstIndex(of: w.statusLabelMode) ?? 0)
     let separator = NSBox(frame: CGRect(x: 12, y: y, width: 286, height: 1))
     separator.boxType = .separator
     addSubview(separator)
@@ -782,10 +780,6 @@ final class ListSettings: NSView {
     case 0: w.includeSublists = i == 0
     case 1: w.setSort(i == 0 ? nil : sorts[i])
     case 3: w.nestSubtasksInList = i == 0
-    case 4:
-      if TaskStatusLabelMode.allCases.indices.contains(i) {
-        w.statusLabelMode = TaskStatusLabelMode.allCases[i]
-      }
     default: w.setGrouping(i == 0 ? nil : groups[i])
     }
   }

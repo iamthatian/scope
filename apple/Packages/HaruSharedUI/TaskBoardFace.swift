@@ -1,5 +1,6 @@
 #if TASKS && os(macOS)
 import AppKit
+import SwiftUI
 
 @MainActor struct BoardFace {
   let row: Todo
@@ -50,6 +51,7 @@ import AppKit
   // A single flipped view draws the card. The same frames feed drawing,
   // pointer hit testing, keyboard focus and the accessibility tree.
   final class Trigger: NSAccessibilityElement {
+    var acceptsActivation: () -> Bool = { false }
     var tip = ""
     var frame = CGRect.zero
     var activate: () -> Void = {}
@@ -67,7 +69,7 @@ import AppKit
     var fraction: CGFloat = 1
 
     override func accessibilityPerformPress() -> Bool {
-      guard enabled else { return false }
+      guard enabled, acceptsActivation() else { return false }
       activate()
       return true
     }
@@ -77,9 +79,7 @@ import AppKit
       let bounds = frame
       if tintedTag {
         let base = tagTint ?? NSColor.secondaryLabelColor
-        let alpha: CGFloat = (hovered || active || pressed)
-          ? (dark ? 0.24 : 0.17)
-          : (dark ? 0.16 : 0.11)
+        let alpha = LabelAppearance.opacity(dark: dark, active: hovered || active || pressed)
         base.withAlphaComponent(alpha).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
       } else if capsule {
@@ -120,6 +120,7 @@ import AppKit
     var onHoverChanged: ((Bool) -> Void)?
     private var cardHovered = false
     private var previewFields: BoardFields?
+    private weak var completion: Trigger?
     private weak var taskTitle: Trigger?
     private var hovered: Trigger?
     private var down: Trigger?
@@ -136,6 +137,7 @@ import AppKit
     override func viewWillMove(toWindow next: NSWindow?) {
       if let window, window !== next {
         layer?.contents = nil
+        window.interaction.releasePress(self)
         WindowPointerRouter.detach(self, from: window)
         clearHover()
         haruInvalidateTooltip(id: tipID)
@@ -153,17 +155,27 @@ import AppKit
       }
     }
 
+    private func containsCard(_ local: CGPoint) -> Bool {
+      visibleRect.contains(local) && InteractionRegion(rect: bounds, radius: 10).contains(local)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+      guard containsCard(convert(point, from: superview)) else { return nil }
+      return super.hitTest(point)
+    }
+
     private func target(_ point: CGPoint) -> Trigger? {
       let local = convert(point, from: nil)
+      guard containsCard(local) else { return nil }
       if let caption, caption.frame.contains(local) { return caption }
       return buttons.first { b in
         b.frame.contains(local) && (!b.capsule ||
-          NSBezierPath(roundedRect: b.frame, xRadius: 12, yRadius: 12).contains(local))
+          InteractionRegion(rect: b.frame, radius: 12).contains(local))
       }
     }
 
     func movePointer(to point: CGPoint) {
-      guard window != nil else { return }
+      guard containsCard(convert(point, from: nil)) else { clearHover(); return }
       setCardHovered(true)
       let next = target(point)
       guard next !== hovered else { return }
@@ -175,7 +187,7 @@ import AppKit
       }
       hovered = next
       needsDisplay = true
-      guard next !== taskTitle else { return }
+      guard next !== completion, next !== taskTitle || (next.label?.size().width ?? 0) > next.frame.width else { return }
       var tip = HaruTooltipContent(title: next.tip)
       if let key = next.key, let source = previewFields,
         let preview = source.w.propertyPreview(key, for: source.row) {
@@ -196,18 +208,6 @@ import AppKit
     }
 
     private var showMenu: ((CGPoint) -> Void)?
-    private weak var controlClick: NSEvent?
-    override func hitTest(_ point: NSPoint) -> NSView? {
-      guard let hit = super.hitTest(point) else { return nil }
-      // AppKit can consume a control-click before mouseDown.
-      if let event = NSApp.currentEvent, event.type == .leftMouseDown,
-        event.modifierFlags.contains(.control), controlClick !== event {
-        controlClick = event
-        DispatchQueue.main.async { [weak self] in self?.rightMouseDown(with: event) }
-      }
-      return hit
-    }
-
     override func rightMouseDown(with event: NSEvent) {
       guard bounds.width > 0, bounds.height > 0 else { return }
       let p = convert(event.locationInWindow, from: nil)
@@ -221,7 +221,9 @@ import AppKit
     }
 
     override func mouseDown(with event: NSEvent) {
-      guard !event.modifierFlags.contains(.control) else { return }
+      if event.modifierFlags.contains(.control) { rightMouseDown(with: event); return }
+      guard let policy = window?.interaction, policy.permits(.activate, self) else { return }
+      policy.capture(self) { [weak self] in self?.down = nil; self?.needsDisplay = true }
       down = target(event.locationInWindow)
       needsDisplay = true
     }
@@ -231,7 +233,7 @@ import AppKit
     }
 
     override func mouseUp(with event: NSEvent) {
-      defer { down = nil; needsDisplay = true }
+      defer { window?.interaction.releasePress(self); down = nil; needsDisplay = true }
       if let down, down === target(event.locationInWindow), down.enabled { down.activate() }
     }
 
@@ -338,6 +340,12 @@ import AppKit
     private func roundUp(_ n: CGFloat) -> CGFloat { ceil(n * scale) / scale }
 
     func configure(_ face: BoardFace, environment: BoardStyle, fields: BoardFields) {
+      if focusTaskID != face.slot.id {
+        if let window { WindowPointerRouter.geometryChanged(in: window) }
+        window?.interaction.releasePress(self)
+        MacDragController.shared.invalidatePress(for: self)
+        clearHover()
+      }
       focusTaskID = face.slot.id
       showMenu = environment.isEnabled ? face.showMenu : nil
       scale = environment.displayScale
@@ -345,6 +353,10 @@ import AppKit
       func trigger(_ title: String, _ detail: String? = nil, action: @escaping () -> Void) -> Trigger {
         if next == buttons.count {
           let button = Trigger()
+          button.acceptsActivation = { [weak self] in
+            guard let self else { return false }
+            return self.window?.interaction.permits(.activate, self) == true
+          }
           button.setAccessibilityRole(.button)
           button.setAccessibilityParent(self)
           buttons.append(button)
@@ -352,7 +364,10 @@ import AppKit
         let b = buttons[next]
         next += 1
         let tip = [title, detail].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
-        if b.tip != tip && hovered === b { clearHover() }
+        if b.tip != tip {
+          if down === b { window?.interaction.releasePress(self) }
+          if hovered === b { clearHover() }
+        }
         b.tip = tip
         b.setAccessibilityLabel(title)
         b.setAccessibilityValue(detail ?? "")
@@ -406,6 +421,7 @@ import AppKit
       }
       let statePresentation = fields.statePresentation
       let check = trigger(statePresentation.tooltip, action: {})
+      completion = check
       check.setAccessibilityLabel(statePresentation.accessibilityLabel)
       check.capsule = false
       check.tintedTag = false
@@ -464,7 +480,10 @@ import AppKit
         button.active = face.editing == key
         button.symbol = isTag ? nil : image(chip.icon, size: 11, tint: chip.tint)
         let text = chip.value ?? (chip.iconOnlyWhenEmpty ? nil : chip.title)
-        let textColor: NSColor = hasColor && key != .project ? chip.tint : .secondaryLabelColor
+        let textColor: NSColor = if isTag && hasColor {
+          boardColor(LabelAppearance.ink(Color(nsColor: chip.tint), dark: environment.dark,
+            contrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast))
+        } else { hasColor && key != .project ? chip.tint : .secondaryLabelColor }
         button.label = text.map { NSAttributedString(string: $0, attributes: [
           .font: NSFont.systemFont(ofSize: 11, weight: isTag ? .medium : .regular),
           .foregroundColor: textColor]) }

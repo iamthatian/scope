@@ -74,6 +74,7 @@ final class TooltipCoordinator {
   @ObservationIgnored private var hoveredTriggerID: AnyHashable?
   @ObservationIgnored private var suppressedTriggerID: AnyHashable?
   @ObservationIgnored private var liveAnchors: [AnyHashable: CGRect] = [:]
+  @ObservationIgnored var eligible: () -> Bool = { true }
   @ObservationIgnored private var generation: UInt64 = 0
 
   @ObservationIgnored private let now: NowProvider
@@ -157,7 +158,7 @@ final class TooltipCoordinator {
     groupID: String? = nil,
     isKeyboardFocus: Bool = false
   ) {
-    guard !content.isEmpty else {
+    guard eligible(), !content.isEmpty else {
       if phase.activeRequest?.id == id {
         dismiss(reason: .anchorInvalidated)
       }
@@ -191,12 +192,14 @@ final class TooltipCoordinator {
     // Repeated hover notifications for the same active trigger should not restart timers.
     switch phase {
     case .visible(var existing) where existing.id == id:
+      guard existing.content != content || existing.anchorRect != effectiveRect || existing.groupID != groupID else { return }
       existing.content = content
       existing.anchorRect = effectiveRect
       existing.groupID = groupID
       phase = .visible(existing)
       return
     case .pending(var existing) where existing.id == id:
+      guard existing.content != content || existing.anchorRect != effectiveRect || existing.groupID != groupID else { return }
       existing.content = content
       existing.anchorRect = effectiveRect
       existing.groupID = groupID
@@ -300,7 +303,8 @@ final class TooltipCoordinator {
       lastVisibleGroupID = previousGroup
     }
 
-    if reason == .escape, let previousID {
+    generation &+= 1
+    if (reason == .escape || reason == .activated), let previousID {
       suppressedTriggerID = previousID
     }
 
@@ -332,6 +336,8 @@ final class TooltipCoordinator {
   private func presentIfValid(request: TooltipRequest, expectedGeneration: UInt64) {
     guard generation == expectedGeneration else { return }
     guard case .pending(let pendingRequest) = phase, pendingRequest.id == request.id else { return }
+
+    guard eligible() else { dismiss(reason: .competingPresentation); return }
 
     // Ensure the anchor still exists and is valid when the delay completes.
     guard let latestRect = liveAnchors[request.id],

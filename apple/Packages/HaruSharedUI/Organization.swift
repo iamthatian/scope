@@ -6,6 +6,8 @@ enum TagColor: String, CaseIterable, Identifiable {
   case mint, teal, cyan, sky, blue, indigo
   case lavender, purple, mauve, pink, brown, gray
 
+  static let quick: [Self] = [.gray, .red, .orange, .yellow, .green, .teal, .blue, .purple, .pink]
+
   var id: String { rawValue }
   var paletteColor: HaruPaletteColor {
     HaruPaletteColor(rawValue: rawValue) ?? .gray
@@ -17,6 +19,26 @@ enum TagColor: String, CaseIterable, Identifiable {
   static func resolved(_ name: String?) -> Color? {
     guard let name, !name.isEmpty else { return nil }
     return HaruPaletteColor(rawValue: name.lowercased())?.color
+  }
+}
+
+enum LabelAppearance {
+  static func opacity(dark: Bool, active: Bool = false) -> CGFloat {
+    (dark ? 0.22 : 0.16) + (active ? 0.08 : 0)
+  }
+
+  // Darken bright palette colors on light paper and lift them on dark paper.
+  static func ink(_ color: Color, dark: Bool, contrast: Bool) -> Color {
+    if contrast { return .primary }
+    var environment = EnvironmentValues()
+    environment.colorScheme = dark ? .dark : .light
+    let rgb = color.resolve(in: environment)
+    let lightness = 0.2126 * rgb.red + 0.7152 * rgb.green + 0.0722 * rgb.blue
+    let scale = dark ? min(1, 0.28 / max(0.001, 1 - lightness)) : min(1, 0.37 / max(0.001, lightness))
+    func channel(_ value: Float) -> Double {
+      Double(dark ? 1 - (1 - value) * scale : value * scale)
+    }
+    return Color(.sRGB, red: channel(rgb.red), green: channel(rgb.green), blue: channel(rgb.blue))
   }
 }
 
@@ -38,131 +60,174 @@ struct TagCapsule: View {
   var active: Bool = false
   var tint: Color = .accentColor
 
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.colorSchemeContrast) private var contrast
+
   var body: some View {
-    HStack(spacing: 4) {
-      TagDot(color: color, size: 5.5)
-      Text(name)
-        .font(.system(size: 11.5, weight: active ? .medium : .regular))
-        .lineLimit(1)
+    let base = TagColor.resolved(color) ?? (active ? tint : Color.secondary)
+    let dark = scheme == .dark
+    Text(name)
+      .font(.system(size: 11.5, weight: active ? .medium : .regular))
+      .lineLimit(1)
+      .foregroundStyle(LabelAppearance.ink(base, dark: dark, contrast: contrast == .increased))
+      .padding(.horizontal, 6).padding(.vertical, 2)
+      .background(base.opacity(LabelAppearance.opacity(dark: dark, active: active)), in: .rect(cornerRadius: 5))
+  }
+}
+
+#if TASKS
+struct TaskLabelManagement: View {
+  @ObservedObject var library: TaskList
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    NavigationStack {
+      SettingsPage(title: String(localized: "Labels")) {
+        TagSettingsView(library: library)
+      }
+      #if os(iOS)
+      .navigationTitle("Labels")
+      #endif
+      .toolbar {
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Done") { dismiss() }
+        }
+      }
     }
-    .foregroundStyle(active ? tint : .secondary)
-    .padding(.horizontal, 7)
-    .padding(.vertical, 2)
-    .background(
-      active ? tint.opacity(0.11) : HaruColors.primaryTone(opacity: 0.05),
-      in: Capsule()
-    )
-    .overlay(
-      Capsule().stroke(
-        active ? tint.opacity(0.28) : HaruColors.primaryTone(opacity: 0.08),
-        lineWidth: 0.5
-      )
-    )
+    #if os(macOS)
+    .frame(width: 530, height: 500)
+    #endif
+    .haruTooltipHost()
   }
 }
 
 struct TagPickerPopover: View {
-  let catalog: Catalog
-  let selectedIDs: Set<String>
-  let tint: Color
-  var domain: Kind = .tasks
-  let onToggle: (CollectionRecord) -> Void
-  var onCreate: ((String) -> Void)? = nil
+  @ObservedObject var library: TaskList
+  private let selection: () -> Set<String>
+  let onToggle: (CollectionRecord) -> Bool
   @SwiftUI.State private var search = ""
-  @SwiftUI.State private var hoveredID: String?
+  @SwiftUI.State private var highlighted: String?
+  @SwiftUI.State private var creating: String?
+  @SwiftUI.State private var failure: String?
+  @SwiftUI.State private var managing = false
 
-  private var trimmedSearch: String {
-    search.trimmingCharacters(in: .whitespacesAndNewlines)
+  init(library: TaskList, selectedIDs: Set<String>, onToggle: @escaping (CollectionRecord) -> Bool) {
+    self.library = library
+    self.selection = { selectedIDs }
+    self.onToggle = onToggle
   }
 
-  private var matchingTags: [CollectionRecord] {
-    let all = catalog.groups(.tag)
-    guard !trimmedSearch.isEmpty else { return all }
-    return all.filter {
-      $0.name.localizedCaseInsensitiveContains(trimmedSearch)
-        || catalog.label($0.id).localizedCaseInsensitiveContains(trimmedSearch)
+  init(library: TaskList, rows: [Todo]) {
+    self.library = library
+    self.selection = {
+      let current = rows.compactMap { library.item($0.id) }
+      return current.dropFirst().reduce(Set(current.first?.tagIDs ?? [])) {
+        $0.intersection($1.tagIDs ?? [])
+      }
+    }
+    self.onToggle = { tag in
+      let targets = rows.compactMap { library.item($0.id) }
+      guard !targets.isEmpty else { return false }
+      let applied = targets.allSatisfy { $0.tagIDs?.contains(tag.id) == true }
+      return library.organize(targets, applied ? "untag" : "tag", name: tag.id)
     }
   }
 
-  private var canCreate: Bool {
-    guard onCreate != nil, !trimmedSearch.isEmpty else { return false }
-    return !catalog.groups(.tag).contains {
-      $0.name.localizedCaseInsensitiveCompare(trimmedSearch) == .orderedSame
+  private var trimmed: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+  private func assign(_ name: String, _ color: TagColor) {
+    let request = LabelCreationRequest(name: name, colorID: color.rawValue)
+    guard let tag = library.createTag(request), selection().contains(tag.id) || onToggle(tag) else {
+      failure = library.error ?? String(localized: "Couldn’t assign this label.")
+      return
     }
+    creating = nil
+    failure = nil
+    search = ""
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: HaruMetrics.Menu.searchGap) {
-      PopoverField(
-        text: $search,
-        placeholder: "Search or create \(domain.tagSingular)…",
-        search: true,
-        inline: true,
-        submit: {
-          if canCreate, let onCreate {
-            let name = trimmedSearch
-            search = ""
-            onCreate(name)
-          } else if let first = matchingTags.first {
-            onToggle(first)
-          }
+      if let creating {
+        Button {
+          self.creating = nil
+          failure = nil
+        } label: {
+          Label("Create “\(creating)”", systemImage: "chevron.left").lineLimit(1)
         }
-      )
-      .padding(.horizontal, HaruMetrics.Menu.rowInset)
-      .frame(height: HaruMetrics.Menu.searchHeight)
-
-      if matchingTags.isEmpty && !canCreate {
-        Text("No \(domain.tagPlural) yet")
-          .font(HaruTypography.supporting)
-          .foregroundStyle(HaruColors.textTertiary)
-          .frame(maxWidth: .infinity, alignment: .center)
-          .padding(.vertical, 14)
+        .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
+        .keyboardShortcut(.cancelAction)
+        Text("Choose color").font(HaruTypography.sectionCaption).foregroundStyle(.secondary)
+          .padding(.horizontal, HaruMetrics.Menu.rowInset)
+        ForEach(TagColor.quick) { color in
+          HaruSelectionRow(
+            option: HaruSelectionOption(id: color.id, title: color.label, color: color.swiftUIColor),
+            isSelected: false, isHighlighted: highlighted == color.id,
+            onSelect: { assign(creating, color) },
+            onHoverChanged: { hovering in highlighted = hovering ? color.id : nil })
+        }
       } else {
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: HaruMetrics.Menu.rowSpacing) {
-            ForEach(matchingTags) { tag in
-              let active = selectedIDs.contains(tag.id)
-              let title = catalog.label(tag.id)
-              let option = HaruSelectionOption(
-                id: tag.id,
-                title: title,
-                systemImage: tag.color == nil ? "tag" : nil,
-                color: TagColor.resolved(tag.color)
-              )
-              HaruSelectionRow(
-                option: option,
-                isSelected: active,
-                isHighlighted: hoveredID == tag.id,
-                multiSelect: true,
-                onSelect: { onToggle(tag) },
-                onHoverChanged: { hovering in
-                  if hovering { hoveredID = tag.id }
-                  else if hoveredID == tag.id { hoveredID = nil }
+        let catalog = library.catalog
+        let selectedIDs = selection()
+        let matches = catalog.labels().filter {
+          trimmed.isEmpty || $0.name.localizedCaseInsensitiveContains(trimmed)
+            || catalog.label($0.id).localizedCaseInsensitiveContains(trimmed)
+        }
+        let exact = matches.first { $0.name.localizedCaseInsensitiveCompare(trimmed) == .orderedSame }
+        let canCreate = !trimmed.isEmpty && exact == nil
+        PopoverField(text: $search, placeholder: "Search or create label…", search: true, inline: true,
+          move: { delta in
+            let current = matches.firstIndex { $0.id == highlighted } ?? (delta > 0 ? -1 : matches.count)
+            if !matches.isEmpty { highlighted = matches[min(matches.count - 1, max(0, current + delta))].id }
+          },
+          submit: {
+            if let tag = matches.first(where: { $0.id == highlighted }) ?? exact { _ = onToggle(tag) }
+            else if canCreate { creating = trimmed }
+            else if let first = matches.first { _ = onToggle(first) }
+          })
+          .padding(.horizontal, HaruMetrics.Menu.rowInset)
+          .frame(height: HaruMetrics.Menu.searchHeight)
+          .onChange(of: search) { highlighted = nil; failure = nil }
+        if !matches.isEmpty {
+          ScrollViewReader { reader in
+            ScrollView {
+              LazyVStack(alignment: .leading, spacing: HaruMetrics.Menu.rowSpacing) {
+                ForEach(matches) { tag in
+                  HaruSelectionRow(
+                    option: HaruSelectionOption(id: tag.id, title: catalog.label(tag.id),
+                      systemImage: tag.color == nil ? "tag" : nil, color: TagColor.resolved(tag.color)),
+                    isSelected: selectedIDs.contains(tag.id), isHighlighted: highlighted == tag.id,
+                    multiSelect: true, onSelect: { _ = onToggle(tag) },
+                    onHoverChanged: { hovering in
+                      if hovering { highlighted = tag.id }
+                      else if highlighted == tag.id { highlighted = nil }
+                    })
                 }
-              )
+              }
             }
+            .frame(maxHeight: HaruMetrics.Menu.listHeight)
+            .fixedSize(horizontal: false, vertical: true)
+            .onChange(of: highlighted) { if let highlighted { reader.scrollTo(highlighted) } }
           }
         }
-        .frame(maxHeight: HaruMetrics.Menu.listHeight)
-        .fixedSize(horizontal: false, vertical: true)
-
-        if canCreate, let onCreate {
-          if !matchingTags.isEmpty { Divider().overlay(HaruColors.borderSubtle) }
-          Button {
-            let name = trimmedSearch
-            search = ""
-            onCreate(name)
-          } label: {
-            Label("Create \"\(trimmedSearch)\"", systemImage: "plus")
+        if canCreate {
+          Button { creating = trimmed } label: {
+            Label("Create “\(trimmed)”", systemImage: "plus").lineLimit(1)
           }
           .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
         }
+        Divider()
+        Button("Manage labels…") { managing = true }
+          .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
       }
+      if let failure { Text(failure).font(.caption).foregroundStyle(HaruColors.validationError) }
     }
     .padding(HaruMetrics.Menu.padding)
     .frame(width: HaruMetrics.Menu.width)
+    .sheet(isPresented: $managing) { TaskLabelManagement(library: library) }
   }
 }
+#endif
 
 struct CollectionEditor: View {
   let domain: Kind
@@ -173,6 +238,7 @@ struct CollectionEditor: View {
   @Environment(\.dismiss) private var dismiss
   @SwiftUI.State private var newName = ""
   @SwiftUI.State private var newParentID: String?
+  @SwiftUI.State private var newColor: String?
   @SwiftUI.State private var editingID: String?
   @SwiftUI.State private var editingDraft = CollectionRecord(kind: .project, name: "")
   @FocusState private var addingFocused: Bool
@@ -205,6 +271,11 @@ struct CollectionEditor: View {
           HaruButton("Add", systemImage: "plus", action: createQuick)
             .buttonStyle(.borderedProminent)
             .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        if kind == .tag {
+          HaruColorPicker(label: "Color", selectedID: newColor,
+            palette: TagColor.allCases.map { HaruColorSwatch(id: $0.id, title: $0.label, color: $0.swiftUIColor) },
+            onClear: { newColor = nil }, onSelect: { newColor = $0 })
         }
         if let parent = kind.parentKind, !catalog.groups(parent).isEmpty {
           let parentName = domain.groupLabel(parent).lowercased()
@@ -329,7 +400,9 @@ struct CollectionEditor: View {
     guard !trimmed.isEmpty else { return }
     var record = CollectionRecord(kind: kind, name: trimmed)
     record.parentID = newParentID
+    if kind == .tag { record.color = newColor }
     if save(record) {
+      newColor = nil
       newName = ""
       addingFocused = true
     }

@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// swiftc -O apple/Packages/HaruSharedUI/HaruHover.swift tests/ux/HoverTests.swift -o build/HoverTests
+// swiftc -O apple/Packages/HaruSharedUI/{InteractionContext,HaruHover}.swift tests/ux/HoverTests.swift -o build/HoverTests
 @main @MainActor struct HoverTests {
   final class Window: HaruPointerWindow {
     override var isKeyWindow: Bool { true }
@@ -80,13 +80,13 @@ import SwiftUI
           scroll.contentView.scroll(to: .init(x: 0, y: CGFloat(y)))
           move(41, 400)
         }
-        precondition(table.calls == 2 && table.state.hoveredID == retained)
+        precondition(table.calls == 2 && table.state.hoveredID == nil)
         let physical = table.row(at: table.convert(CGPoint(x: 41, y: 400), from: nil))
         precondition(physical != retained)
         for type in [NSEvent.EventType.leftMouseDown, .rightMouseDown] {
           table.clicked = nil
           move(41, 400, type: type)
-          precondition(table.clicked == physical && table.state.hoveredID == retained)
+          precondition(table.clicked == physical && table.state.hoveredID == nil)
         }
         move(42, 400)
         precondition(table.mutations == 2 && table.state.hoveredID != retained)
@@ -111,7 +111,7 @@ import SwiftUI
           move(42, CGFloat(5 + (i * 29) % 580))
           samples.append((CACurrentMediaTime() - start) * 1000)
         }
-        print(count, variable ? "variable" : "fixed", "dispatch p95 ms", samples.sorted()[1425])
+        print(count, variable ? "variable" : "fixed", "p50 p95 p99", [750,1425,1485].map { samples.sorted()[$0] })
         move(42, 399, type: .leftMouseDragged)
         precondition(table.state.hoveredID == nil)
         WindowPointerRouter.detach(table, from: window)
@@ -200,7 +200,7 @@ import SwiftUI
     precondition(updates == [1, -1, 2])
     let removed = host.subviews[2]
     removed.removeFromSuperview()
-    precondition(scope.state.hoveredID == AnyHashable(2))
+    precondition(scope.state.hoveredID == nil)
     let replacement = HoverRegion(frame: removed.frame)
     replacement.scope = scope
     replacement.itemID = 2
@@ -356,6 +356,53 @@ import SwiftUI
     precondition(swiftRow == 0, "SwiftUI row outside overlay should hover, got \(swiftRow)")
     move(480, 585)
     precondition(swiftRow == -1, "SwiftUI overlay barrier must block row behind it, got \(swiftRow)")
+    // Generate interruptions, out-of-order teardown and repeated teardown
+    // against the production window adapter with a deterministic seed.
+    var seed: UInt64 = 42
+    let policy = window.interaction
+    var open: [(NSView, PresentationToken)] = []
+    var cancelled = 0
+    for _ in 0..<500 {
+      seed = seed &* 6364136223846793005 &+ 1
+      switch (seed >> 32) % 6 {
+      case 0, 1:
+        let root = NSView(frame: host.bounds)
+        let token = policy.begin(root)
+        precondition(!policy.permits(.activate, host))
+        host.addSubview(root)
+        policy.didPresent(token)
+        open.append((root, token))
+      case 2, 3:
+        if !open.isEmpty {
+          let (root, token) = open.remove(at: Int(seed % UInt64(open.count)))
+          policy.beginDismissal(token)
+          precondition(!policy.permits(.activate, root))
+          root.removeFromSuperview()
+          policy.didDismiss(token)
+          policy.didDismiss(token)
+        }
+      case 4:
+        policy.drag(true)
+        precondition(!policy.permits(.hover, open.last?.0 ?? host))
+        precondition(policy.permits(.receiveDrop, open.last?.0 ?? host))
+        policy.drag(false)
+      default:
+        let before = cancelled
+        policy.capture(open.last?.0 ?? host) { cancelled += 1 }
+        policy.interrupt()
+        policy.interrupt()
+        precondition(cancelled == before + 1)
+      }
+      precondition(policy.modalRoot === open.last?.0)
+      precondition(policy.permits(.activate, host) == open.isEmpty)
+      precondition(policy.permits(.activate, open.last?.0 ?? host))
+    }
+    for (root, token) in open.reversed() {
+      policy.beginDismissal(token)
+      root.removeFromSuperview()
+      policy.didDismiss(token)
+    }
+    precondition(!policy.blocked)
     window.close()
     print("Hover tests passed")
   }

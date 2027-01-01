@@ -108,9 +108,9 @@ import AppKit
   }
 
   private func tags() -> [BoardAction] {
-    w.catalog.groups(.tag).map { tag in
+    w.catalog.labels().map { tag in
       let applied = rows.allSatisfy { w.item($0.id)?.tagIDs?.contains(tag.id) == true }
-      return Action(w.catalog.label(tag.id), "tag", symbolTint: TagColor.resolved(tag.color).map(boardColor), selected: applied) {
+      return Action(w.catalog.label(tag.id), tag.color == nil ? "tag" : "circle.fill", symbolTint: TagColor.resolved(tag.color).map(boardColor), selected: applied) {
         w.organize(rows.compactMap { w.item($0.id) }, applied ? "untag" : "tag", name: tag.id)
       }
     }
@@ -145,11 +145,14 @@ import AppKit
     case .labels:
       let picker = BoardPanel(actions: tags(), width: HaruMetrics.Menu.width, search: "Search labels…")
       picker.reload = { tags() }
-      picker.create = { name in
-        if let tag = w.createTag(named: name) {
-          w.organize(rows.compactMap { w.item($0.id) }, "tag", name: tag.id)
-        }
-      }
+      picker.configureLabels(
+        existing: { w.catalog.label(named: $0).map { w.catalog.label($0.id) } },
+        create: { request in
+          guard let tag = w.createTag(request) else { return false }
+          let targets = rows.compactMap { w.item($0.id) }
+          return !targets.isEmpty && w.organize(targets, "tag", name: tag.id)
+        },
+        manage: { w.managingLabels = true })
       return picker
     case .milestone:
       let first = Action("No milestone", row.milestoneID == nil ? "checkmark" : nil) { w.change(rows, "milestone") }

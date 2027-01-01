@@ -149,7 +149,7 @@ struct SelectionSystemTests {
     check(windowB.isPeerActive("priority"), "windowB tracks priority independently")
 
     // Opening another peer in windowA replaces activePeerID in windowA only
-    windowA.open(peerID: "labels")
+    let first = windowA.open(peerID: "labels")
     check(windowA.isPeerActive("labels") && !windowA.isPeerActive("status"), "peer replaces peer in same window")
     check(windowB.isPeerActive("priority"), "windowB unaffected by windowA")
 
@@ -157,7 +157,10 @@ struct SelectionSystemTests {
     windowA.open(peerID: "custom-color", allowNesting: true)
     check(windowA.isPeerActive("labels"), "nested presentation keeps parent peer active")
 
-    windowA.close(peerID: "labels")
+    let second = windowA.open(peerID: "labels")
+    windowA.close(first)
+    check(windowA.isPeerActive("labels"), "late callback cannot close replacement")
+    windowA.close(second)
     check(windowA.activePeerID == nil, "closing active peer clears state")
   }
 }

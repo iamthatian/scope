@@ -214,11 +214,7 @@ private struct TagEditor<Record: Entity>: View {
   private func save() {
     var next = draft
     next.name = next.name.trimmingCharacters(in: .whitespacesAndNewlines)
-    if next.revision == 0
-      && library.catalog.groups(.tag).contains(where: {
-        $0.name.localizedCaseInsensitiveCompare(next.name) == .orderedSame
-      })
-    {
+    if next.revision == 0, library.catalog.label(named: next.name) != nil {
       failure = "That name is already in use."
       return
     }

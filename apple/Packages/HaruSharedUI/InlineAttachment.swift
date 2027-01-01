@@ -673,9 +673,7 @@ struct InlineAttachmentCard: View {
       .frame(width: 20, height: 52)
       .contentShape(Rectangle())
       #if os(macOS)
-      .onHover { inside in
-        if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-      }
+      .background { HorizontalResizeCursor() }
       #endif
       .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
         .onChanged { value in

@@ -2267,9 +2267,6 @@
     "Allow place reminders" : {
 
     },
-    "Always" : {
-
-    },
     "Amount" : {
 
     },
@@ -3075,6 +3072,12 @@
     "Choose another note" : {
 
     },
+    "Choose color" : {
+
+    },
+    "Choose color for “%@”" : {
+
+    },
     "Choose date & time…" : {
 
     },
@@ -3673,6 +3676,12 @@
     "Could not save the default presentation." : {
 
     },
+    "Couldn’t assign label. Try again." : {
+
+    },
+    "Couldn’t assign this label." : {
+
+    },
     "Count from completion" : {
 
     },
@@ -3963,9 +3972,6 @@
 
     },
     "Display" : {
-
-    },
-    "Display only the circular glyph" : {
 
     },
     "Display options" : {
@@ -4681,9 +4687,6 @@
     "Hide Contextual Sidebar" : {
 
     },
-    "Hide default open status; show other statuses" : {
-
-    },
     "Hide details" : {
 
     },
@@ -4855,9 +4858,6 @@
 
     },
     "Icon & color" : {
-
-    },
-    "Icon only" : {
 
     },
     "Identifier" : {
@@ -5365,6 +5365,9 @@
 
     },
     "Manage Labels…" : {
+
+    },
+    "Manage labels…" : {
 
     },
     "Manage Projects…" : {
@@ -8111,6 +8114,9 @@
     "Search or create a task…" : {
 
     },
+    "Search or create label…" : {
+
+    },
     "Search place or address…" : {
 
     },
@@ -8618,9 +8624,6 @@
     "Show all" : {
 
     },
-    "Show all workflow status names" : {
-
-    },
     "Show ancestors" : {
 
     },
@@ -8904,9 +8907,6 @@
 
     },
     "Status" : {
-
-    },
-    "Status text" : {
 
     },
     "Status: %@" : {

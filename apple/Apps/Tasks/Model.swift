@@ -212,6 +212,7 @@ enum Scope: String, CaseIterable {
   #endif
   @Published var pendingChord: String?
   @Published var panel: TaskPanel?
+  @Published var managingLabels = false
   @Published var connection: TaskPanel?
 
   func dismissCompletionToast() -> Bool {
@@ -473,7 +474,7 @@ enum Scope: String, CaseIterable {
       if a.sort != b.sort { result.insert(.sorting) }
       if a.grouping != b.grouping { result.insert(.grouping) }
       if a.listProperties != b.listProperties || a.boardProperties != b.boardProperties
-        || a.boardDetails != b.boardDetails || a.statusLabelMode != b.statusLabelMode { result.insert(.properties) }
+        || a.boardDetails != b.boardDetails { result.insert(.properties) }
       if a.boardGrouping != b.boardGrouping || a.boardLanes != b.boardLanes || a.boardHidden != b.boardHidden
         || a.hiddenBoardColumns != b.hiddenBoardColumns { result.insert(.boardOptions) }
       if a.timelineGroup != b.timelineGroup || a.timelineScale != b.timelineScale || a.timelineColors != b.timelineColors
@@ -1356,40 +1357,12 @@ enum Scope: String, CaseIterable {
       if isHistory { keys.remove(.created) }
       return keys
     }
-    set {
-      let mode: TaskStatusLabelMode = newValue.contains(.status)
-        ? (statusLabelMode == .iconOnly ? .automatic : statusLabelMode) : .iconOnly
-      setListProperties(newValue, mode: mode)
-    }
-  }
-  private func setListProperties(_ keys: Set<TaskPropertyKey>, mode: TaskStatusLabelMode) {
-    var value = presentation
-    value.listProperties = Set(keys.map(\.rawValue))
-    value.statusLabelMode = mode
-    presentation = value
-    if persistsDisplayImmediately { views.write(value, to: viewKey) }
+    set { update(\.listProperties, Set(newValue.map(\.rawValue))) }
   }
   /// True when list properties have not been explicitly customized by the user,
   /// allowing compact subtask metadata suppression without overriding deliberate settings.
   var usesDefaultListProperties: Bool {
     displayState.preferences.listProperties == nil
-  }
-  var statusLabelMode: TaskStatusLabelMode {
-    get {
-      if let saved = displayState.preferences.statusLabelMode {
-        return saved
-      }
-      return listProperties.contains(.status) ? .automatic : .iconOnly
-    }
-    set {
-      var props = listProperties
-      if newValue == .iconOnly {
-        props.remove(.status)
-      } else {
-        props.insert(.status)
-      }
-      setListProperties(props, mode: newValue)
-    }
   }
   var boardProperties: Set<TaskPropertyKey> {
     get {

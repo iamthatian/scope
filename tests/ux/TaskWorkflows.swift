@@ -636,7 +636,7 @@ import SwiftUI
         width: 920, height: 540, name: "task-timeline")
       try await renderBoard(fresh, width: 1050, height: 580, name: "board")
       let listProperties = fresh.listProperties
-      fresh.listProperties = [.status, .priority, .date, .estimate, .project, .subtasks]
+      fresh.listProperties = [.priority, .date, .estimate, .project, .subtasks]
       try await renderNative(ListSettings(fresh), width: 310, height: 480, name: "list-display", dark: true)
       let previewSection = TaskSection(day: nil, rows: Array(fresh.visible.prefix(6)))
       for width: CGFloat in [420, 960] {
@@ -1523,8 +1523,14 @@ import SwiftUI
     let reasons = projection.availabilityReasons?[nextStep.id.uuidString]
     precondition(projection.blocked == [nextStep.id] && reasons?.manual == true)
     precondition(reasons?.blockers == [firstStep.id.uuidString] && reasons?.predecessor == firstStep.id.uuidString)
-    precondition(Set<TaskPropertyKey>.defaultList.isSuperset(of: [.status, .created]))
-    precondition(!TaskPropertyKey.listKeys.contains(.status))
+    precondition(Set<TaskPropertyKey>.defaultList.contains(.created))
+    precondition(TaskPropertyKey.migrated(["status", "date"]) == [.date])
+    let legacyStatus = try! JSONDecoder().decode(TaskViewPresentation.self,
+      from: Data(#"""
+      {"layout":"List","includeSublists":true,"showCompleted":false,
+       "statusLabelMode":"always","listProperties":["status","date"]}
+      """#.utf8))
+    precondition(legacyStatus.comparable == TaskViewPresentation(listProperties: ["date"]).comparable)
     precondition(Set(TaskPropertyKey.listKeys).count == TaskPropertyKey.listKeys.count)
     // 1. Row geometry invariants
     precondition(TaskRowMetrics.indentation == 20, "Indentation per depth must be 20pt")
@@ -1598,10 +1604,7 @@ import SwiftUI
     )
     precondition(regularPresentation.interaction == .toggleCompletion
       && !regularPresentation.isWorkflow
-      && !regularPresentation.showsCompletionPreviewOnHover
-      && regularPresentation.statusLabel(mode: .always) == nil,
-      "Regular tasks toggle completion, never preview a completed checkmark on hover, and never display fake status labels"
-    )
+      && !regularPresentation.showsCompletionPreviewOnHover, "Regular tasks toggle completion without a workflow picker")
     let workflowTodoPresentation = TaskStatePresentation.resolve(
       taskName: "Calendar integration", completed: false, canceled: false,
       workflowStages: Stage.standard, resolvedStage: readyStage
@@ -1609,22 +1612,16 @@ import SwiftUI
     precondition(workflowTodoPresentation.interaction == .selectWorkflowStatus
       && workflowTodoPresentation.isWorkflow
       && !workflowTodoPresentation.showsCompletionPreviewOnHover
-      && workflowTodoPresentation.statusLabel(mode: .automatic) == nil
-      && workflowTodoPresentation.statusLabel(mode: .always) == "Todo"
-      && workflowTodoPresentation.statusLabel(mode: .iconOnly) == nil,
-      "Workflow Todo tasks open status picker, never show checkmark hover preview, and respect status label modes"
-    )
+      && workflowTodoPresentation.glyph == .checkbox,
+      "Todo uses the leading checkbox to open the status picker")
     let workflowActiveStage = Stage.standard.first { $0.id == "started" }!
     let workflowActivePresentation = TaskStatePresentation.resolve(
       taskName: "Calendar integration", completed: false, canceled: false,
       workflowStages: Stage.standard, resolvedStage: workflowActiveStage
     )
     precondition(workflowActivePresentation.interaction == .selectWorkflowStatus
-      && workflowActivePresentation.statusLabel(mode: .automatic) == "In progress"
-      && workflowActivePresentation.statusLabel(mode: .always) == "In progress"
-      && workflowActivePresentation.statusLabel(mode: .iconOnly) == nil,
-      "Workflow active tasks show status text in Automatic and Always modes, and hide it in Icon only mode"
-    )
+      && workflowActivePresentation.glyph == .workflow(workflowActiveStage),
+      "In progress uses the leading workflow icon")
     let workflowDoneStage = Stage.standard.first { $0.id == "done" }!
     let workflowDonePresentation = TaskStatePresentation.resolve(
       taskName: "Shipped feature", completed: true, canceled: false,
@@ -1635,6 +1632,17 @@ import SwiftUI
       && !workflowDonePresentation.showsCompletionPreviewOnHover,
       "Completed workflow tasks still open the status picker on click"
     )
+    precondition(workflowDonePresentation.glyph == .completed)
+    let review = TaskStatePresentation.resolve(taskName: "Review", completed: false, canceled: false,
+      workflowStages: Stage.standard, resolvedStage: Stage.standard.first { $0.id == "review" })
+    precondition(review.accessibilityLabel.contains("In review") && review.tooltip.contains("In review"))
+    let request = LabelCreationRequest(name: "  Picker test  ", colorID: TagColor.purple.id)
+    let createdLabel = w.createTag(request)!
+    precondition(createdLabel.color == "purple" && createdLabel.name == "Picker test")
+    let existingLabel = w.createTag(LabelCreationRequest(name: "picker TEST", colorID: "blue"))
+    precondition(existingLabel?.id == createdLabel.id && existingLabel?.color == "purple")
+    precondition(w.catalog.label(named: "Picker test")?.id == createdLabel.id)
+    precondition(w.createTag(LabelCreationRequest(name: "   ", colorID: "red")) == nil)
     precondition(TaskDisclosureMetrics.width(for: "2/5") >= 28
       && TaskDisclosureMetrics.width(for: "127/185") > TaskDisclosureMetrics.width(for: "2/5"),
       "Disclosure width accommodates large fractions")
@@ -1993,6 +2001,23 @@ import SwiftUI
     precondition(w.item(blocked.id) == nil)
     w.selected = nil
     w.setFold(depthRows[0].id, collapsed: false)
+
+    let targets = Array(depthRows.prefix(2))
+    let picker = BoardCommands(w: w, row: targets[0], targets: targets).editor(.labels)
+    let labelName = "Multi-select picker"
+    precondition(picker.testLabelSearch(labelName).first?.symbol == "plus")
+    let colors = picker.testPick(0)
+    precondition(colors.count == TagColor.quick.count + 2 && w.catalog.label(named: labelName) == nil)
+    precondition(picker.testPick(0).first?.symbol == "plus")
+    let choices = picker.testPick(0)
+    picker.testPick(choices.firstIndex { $0.title == TagColor.blue.label }!)
+    let label = w.catalog.label(named: labelName)!
+    precondition(label.color == TagColor.blue.id)
+    precondition(targets.allSatisfy { w.item($0.id)?.tagIDs?.contains(label.id) == true })
+    precondition(picker.testLabelSearch(labelName.uppercased()).first?.selected == true)
+    picker.testPick(0)
+    precondition(targets.allSatisfy { w.item($0.id)?.tagIDs?.contains(label.id) != true })
+    print("PASS label color selection, cancellation, duplicate detection and multi-task assignment")
 
     print("PASS subtask hierarchy metrics, disclosure, selection, keyboard, flat views, inline creation, and drop alignment")
   }

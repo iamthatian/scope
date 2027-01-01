@@ -118,6 +118,7 @@
             }
             .padding(.top, 36).padding(.trailing, 46)
         }
+        .sheet(isPresented: $w.managingLabels) { TaskLabelManagement(library: w) }
         .sheet(item: $w.overview) { p in
           ProjectOverview(w: w, project: p, plan: p.planning ?? ProjectPlan()).haruTooltipHost()
         }
@@ -209,14 +210,6 @@
         for p in w.catalog.groups(.project) where matches(p.name) {
           result.append(Choice(p.name) { change("project", .project(p.id)) })
         }
-      case .tag:
-        for t in w.catalog.groups(.tag) where matches(t.name) {
-          let applied = rows.allSatisfy { $0.tagIDs?.contains(t.id) == true }
-          result.append(
-            Choice(t.name, applied ? "Remove" : "Add") {
-              if w.organize(rows, applied ? "untag" : "tag", name: t.id) { dismiss() }
-            })
-        }
       default: break
       }
       return result
@@ -238,7 +231,7 @@
     var search: Bool {
       [
         .commands, .rename, .child, .createRelated, .createParent, .createBlocked, .createBlocking,
-        .parent, .parentOf, .move, .tag, .require, .release, .blocks, .related, .merge,
+        .parent, .parentOf, .move, .require, .release, .blocks, .related, .merge,
       ]
       .contains(tool)
     }
@@ -260,7 +253,7 @@
       switch tool {
       case .priority: return 4
       case .status: return stages.count
-      case .commands, .tag, .move: return choices.count
+      case .commands, .move: return choices.count
       case .blocks, .require, .related, .release, .parent, .parentOf, .merge:
         return candidates.count
       default: return 0
@@ -296,7 +289,7 @@
       }
     }
     func submit() {
-      if [.commands, .move, .tag].contains(tool) {
+      if [.commands, .move].contains(tool) {
         let matches = choices
         if matches.indices.contains(cursor) { matches[cursor].activate() }
       } else if tool == .priority {
@@ -360,7 +353,9 @@
             }.padding(12).background(.quaternary, in: .rect(cornerRadius: 10)).padding(.horizontal)
               .padding(.bottom, 8)
           }
-          if tool == .github {
+          if tool == .tag {
+            TagPickerPopover(library: w, rows: rows)
+          } else if tool == .github {
             ScrollView {
               content
                 .padding(.horizontal, 18)
@@ -426,7 +421,8 @@
     }
     @ViewBuilder var content: some View {
       switch tool {
-      case .commands, .move, .tag:
+      case .tag: EmptyView()
+      case .commands, .move:
         let menu = choices
         if menu.isEmpty { Text("No matches").foregroundStyle(.secondary) }
         ForEach(Array(menu.enumerated()), id: \.offset) { i, item in

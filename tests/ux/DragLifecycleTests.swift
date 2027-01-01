@@ -1027,10 +1027,17 @@ private func testHoverSelectionCheckboxAndDragExclusion() {
     cell.updateLayer()
     cell.needsDisplay = false
 
-    // Entering even on the right edge (where target(at:) == nil == hot) must
-    // still trigger a hover refresh and enable the selection checkbox.
+    // Allocation edges and insertion gaps cannot reveal row controls.
     let rightEdgeInWindow = cell.convert(NSPoint(x: 640, y: 17), to: nil)
+    precondition(!cell.acceptsPointer(rightEdgeInWindow))
+    let pendingDisplay = cell.needsDisplay
     cell.movePointer(to: rightEdgeInWindow)
+    precondition(cell.needsDisplay == pendingDisplay, "Outer margin must not invalidate the row")
+    precondition(cell.layoutSnapshot().parts.first { $0.kind == "select" }?.enabled == false)
+    let inside = cell.convert(NSPoint(x: 640 - TaskRowMetrics.rowHighlightInset - 1, y: 17), to: nil)
+    precondition(cell.acceptsPointer(inside))
+    cell.movePointer(to: inside)
+    precondition(cell.layoutSnapshot().parts.first { $0.kind == "select" }?.enabled == true)
     let selectAX = (cell.accessibilityChildren() as? [NSAccessibilityElement])?
       .first(where: { $0.accessibilityRole() == .checkBox })
     precondition(selectAX != nil, "Hovered row must expose selection checkbox")

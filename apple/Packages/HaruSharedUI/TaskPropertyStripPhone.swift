@@ -287,7 +287,12 @@
             UIImage(systemName: $0, withConfiguration: UIImage.SymbolConfiguration(font: type))
           }
         }
-        let color: UIColor = next.caption ? UIColor(next.tint) : .secondaryLabel
+        let color: UIColor = if next.key == .labels {
+          UIColor { traits in
+            UIColor(LabelAppearance.ink(next.tint, dark: traits.userInterfaceStyle == .dark,
+              contrast: traits.accessibilityContrast == .high))
+          }
+        } else { next.caption ? UIColor(next.tint) : .secondaryLabel }
         text = next.text.map {
           NSAttributedString(string: $0, attributes: [.font: type, .foregroundColor: color])
         }
@@ -341,7 +346,8 @@
 
       private func paint(_ item: Item, in bounds: CGRect) {
         if item.key == .labels {
-          UIColor(item.tint).withAlphaComponent(isHighlighted || hovering ? 0.22 : 0.13).setFill()
+          UIColor(item.tint).withAlphaComponent(LabelAppearance.opacity(
+            dark: traitCollection.userInterfaceStyle == .dark, active: isHighlighted || hovering)).setFill()
           UIBezierPath(roundedRect: bounds, cornerRadius: 5).fill()
         } else if !item.caption {
           let capsule = UIBezierPath(

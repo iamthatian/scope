@@ -4,7 +4,7 @@ import SwiftUI
 
 /// One native face serves both table rows and gallery tiles. Reuse does not
 /// construct a hosting graph. Only an open menu builds its action content.
-@MainActor final class LibraryCell: NSTableCellView, HoverTarget, NSDraggingSource, NSPopoverDelegate {
+@MainActor final class LibraryCell: NSTableCellView, InteractionIdentity, HoverTarget, NSDraggingSource, NSPopoverDelegate {
   enum Content: Equatable {
     case heading(String), record(Row), continuation
     #if NOTES
@@ -58,6 +58,7 @@ import SwiftUI
   private var open: ((Row) -> Void)?
   private var actions: ((Row) -> AnyView)?
   private(set) var panel: NSPopover?
+  var interactionID: AnyHashable? { value?.row?.id }
   private var value: Content?
   private var style: Style!
   private var width: CGFloat = 0
@@ -418,6 +419,7 @@ import SwiftUI
   }
 
   private func reset() {
+    window?.interaction.releasePress(self)
     clearHover()
     environment.haruTooltipCoordinator?.invalidateTrigger(id: tipID)
     panel?.close()
@@ -435,6 +437,7 @@ import SwiftUI
 
   override func viewWillMove(toWindow next: NSWindow?) {
     if let window, window !== next {
+      window.interaction.releasePress(self)
       WindowPointerRouter.detach(self, from: window)
       clearHover()
       environment.haruTooltipCoordinator?.invalidateTrigger(id: tipID)
@@ -489,13 +492,12 @@ import SwiftUI
     hovered = true
     onCheckbox = check
     needsDisplay = true
-    let hint = check ? checkLabel : (library?.kind == .journal ? String(localized: "Open entry") : row.name)
-    _ = haruRequestTooltip(
-      id: tipID,
-      content: HaruTooltipContent(title: hint),
-      in: check ? checkbox : bodyRect,
-      coordinator: environment.haruTooltipCoordinator
-    )
+    guard !check, let title = labels.first, title.text.size().width > title.rect.width else {
+      haruExitTooltip(id: tipID, coordinator: environment.haruTooltipCoordinator)
+      return
+    }
+    _ = haruRequestTooltip(id: tipID, content: HaruTooltipContent(title: row.name),
+      in: title.rect, coordinator: environment.haruTooltipCoordinator)
   }
 
   func clearHover() {
@@ -543,11 +545,14 @@ import SwiftUI
 
   override func mouseDown(with event: NSEvent) {
     if event.modifierFlags.contains(.control) { rightMouseDown(with: event); return }
+    guard let policy = window?.interaction, policy.permits(.activate, self) else { return }
+    policy.capture(self) { [weak self] in self?.press = nil }
     press = convert(event.locationInWindow, from: nil)
   }
 
   override func mouseUp(with event: NSEvent) {
     guard let press else { return }
+    window?.interaction.releasePress(self)
     self.press = nil
     let point = convert(event.locationInWindow, from: nil)
     guard bodyRect.contains(press), bodyRect.contains(point) else {
@@ -629,6 +634,7 @@ import SwiftUI
 
   override func mouseDragged(with event: NSEvent) {
     guard let press else { return }
+    window?.interaction.releasePress(self)
     let point = convert(event.locationInWindow, from: nil)
     guard hypot(point.x - press.x, point.y - press.y) >= DragDropTuning.activationDistance else { return }
     self.press = nil

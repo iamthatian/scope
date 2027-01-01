@@ -18,7 +18,7 @@ import AppKit
       w.layout = .board
       w.boardGrouping = "Priority"
       w.listProperties = [.date, .labels, .estimate]
-      w.boardProperties = [.status, .date, .subtasks]
+      w.boardProperties = [.date, .subtasks]
       w.includeSublists = false
       w.showCompletedInList = true
       w.setSort("priority")
@@ -47,7 +47,7 @@ import AppKit
       w.useViewAsDefault()
       let fresh = TaskList()
       fresh.browse(group: "parent")
-      precondition(fresh.layout == .board && fresh.boardProperties == [.status, .date, .subtasks] && fresh.boardGrouping == "Priority")
+      precondition(fresh.layout == .board && fresh.boardProperties == [.date, .subtasks] && fresh.boardGrouping == "Priority")
       precondition(fresh.listProperties == [.date, .labels, .estimate])
       precondition(!fresh.includeSublists && fresh.showCompletedInList)
       precondition(fresh.filter.sort == "priority" && fresh.filter.grouping == "Section")
@@ -133,11 +133,8 @@ import AppKit
       local.browse(.today)
       local.createTemporaryView()
       local.layout = .board
-      local.listProperties = [.status]
-      precondition(local.statusLabelMode == .automatic)
-      local.statusLabelMode = .always
-      local.listProperties.remove(.status)
-      precondition(local.statusLabelMode == .iconOnly && !local.boardProperties.contains(.status))
+      local.listProperties = TaskPropertyKey.migrated(["status", "priority"])
+      precondition(local.listProperties == [.priority])
       local.filter.rule = all
       precondition(local.filterConditions.count == 2)
       let preference: TaskViewPresentation? = local.views.read(local.viewKey)
