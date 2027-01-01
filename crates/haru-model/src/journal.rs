@@ -210,7 +210,9 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
         let id = field(row, "id")?;
         for (place_name, coords) in &row_places {
             if let Some((latitude, longitude)) = coords {
-                pins.push(json!({"id":id,"latitude":latitude,"longitude":longitude,"label":place_name}));
+                pins.push(
+                    json!({"id":id,"latitude":latitude,"longitude":longitude,"label":place_name}),
+                );
             }
         }
         words += statistics(body)["words"].as_u64().unwrap_or_default();

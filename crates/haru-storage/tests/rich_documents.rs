@@ -395,6 +395,279 @@ fn unsupported_historical_mark_is_preserved_for_recovery() -> Result<()> {
 }
 
 #[test]
+fn schema16_retries_only_byte_identical_awaiting_legacy_rows() -> Result<()> {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("awaiting-v2.sqlite");
+    let mut store = Store::open(path.to_str().unwrap(), Domain::Notes)?;
+    store.capture(&json!({"now":1,"data":json!([
+        {"id":"legacy","title":"Legacy","body":"Preserved body"}
+    ]).to_string()}))?;
+    let mut row = store.get("legacy")?;
+    row["richVersion"] = json!(2);
+    row.as_object_mut().unwrap().remove("richDocumentV3");
+    let original = row.to_string();
+    let snapshot = haru_replica::Document::restore(None)?
+        .edit_historical_fixture(Domain::Notes, &row, 904)?
+        .snapshot;
+    drop(store);
+    {
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute("UPDATE notes SET data=? WHERE id='legacy'", [&original])?;
+        conn.execute(
+            "UPDATE documents SET snapshot=? WHERE id='legacy'",
+            [&snapshot],
+        )?;
+        conn.execute(
+            "INSERT INTO document_recovery(entity,revision,original,snapshot,reason,readable,pending_revision,resolved,reason_code,state)
+             VALUES('legacy',1,?,?, 'Preserved for a newer document promoter',1,NULL,0,'unsupportedLegacyFormat','awaitingUpgrade')",
+            rusqlite::params![original, snapshot],
+        )?;
+        conn.pragma_update(None, "user_version", 16)?;
+    }
+
+    let migrated = Store::open(path.to_str().unwrap(), Domain::Notes)?;
+    assert_eq!(migrated.get("legacy")?["richVersion"], 3);
+    assert!(migrated.recovery_ids()?.is_empty());
+    let conn = rusqlite::Connection::open(&path)?;
+    let (resolved, state, preserved): (i64, String, String) = conn.query_row(
+        "SELECT resolved,state,original FROM document_recovery WHERE entity='legacy'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!(resolved, 1);
+    assert_eq!(state, "resolved");
+    assert_eq!(preserved, original);
+    Ok(())
+}
+
+#[test]
+fn schema16_retry_preserves_empty_heading_level_and_terminator() -> Result<()> {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("awaiting-empty-heading.sqlite");
+    let mut store = Store::open(path.to_str().unwrap(), Domain::Notes)?;
+    store.capture(&json!({"now":1,"data":json!([
+        {"id":"legacy","title":"Legacy","body":"\nnext"}
+    ]).to_string()}))?;
+    let mut row = store.get("legacy")?;
+    row["richVersion"] = json!(2);
+    row.as_object_mut().unwrap().remove("richDocumentV3");
+    let blocks = json!([
+        {"id":"heading","kind":"heading","text":"\n","marks":[{"kind":"heading","value":"2","start":0,"length":1}],"objects":[]},
+        {"id":"paragraph","kind":"paragraph","text":"next","marks":[],"objects":[]}
+    ]);
+    row["richBlocks"] = blocks.clone();
+    haru_model::validate(Domain::Notes, &row)?;
+    let original = row.to_string();
+    let snapshot = haru_replica::Document::restore(None)?
+        .edit_historical_fixture(Domain::Notes, &row, 905)?
+        .snapshot;
+    drop(store);
+    {
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute("UPDATE notes SET data=? WHERE id='legacy'", [&original])?;
+        conn.execute(
+            "UPDATE documents SET snapshot=? WHERE id='legacy'",
+            [&snapshot],
+        )?;
+        conn.execute(
+            "INSERT INTO document_recovery(entity,revision,original,snapshot,reason,readable,pending_revision,resolved,reason_code,state)
+             VALUES('legacy',1,?,?, 'Preserved for a newer document promoter',1,NULL,0,'unsupportedLegacyFormat','awaitingUpgrade')",
+            rusqlite::params![original, snapshot],
+        )?;
+        conn.pragma_update(None, "user_version", 16)?;
+    }
+
+    let migrated = Store::open(path.to_str().unwrap(), Domain::Notes)?;
+    let promoted = migrated.get("legacy")?;
+    assert_eq!(promoted["richVersion"], 3);
+    assert_eq!(promoted["richBlocks"], blocks);
+    assert!(migrated.recovery_ids()?.is_empty());
+    let doc: haru_model::editor_v3::DocumentV3 =
+        serde_json::from_value(promoted["richDocumentV3"].clone())?;
+    assert_eq!(
+        haru_model::editor_v3::v2::project_to_v2(&doc, "\nnext")?,
+        Some(blocks)
+    );
+    Ok(())
+}
+
+#[test]
+fn schema16_retry_preserves_historical_fence_mark_length() -> Result<()> {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("awaiting-fence-range.sqlite");
+    let mut store = Store::open(path.to_str().unwrap(), Domain::Notes)?;
+    store.capture(&json!({"now":1,"data":json!([
+        {"id":"legacy","title":"Legacy","body":"abcdef\nnext"}
+    ]).to_string()}))?;
+    let mut row = store.get("legacy")?;
+    row["richVersion"] = json!(2);
+    row.as_object_mut().unwrap().remove("richDocumentV3");
+    let blocks = json!([
+        {"id":"code","kind":"code","text":"abcdef\n","marks":[{"kind":"fence","value":"swift","start":0,"length":3}],"objects":[]},
+        {"id":"paragraph","kind":"paragraph","text":"next","marks":[],"objects":[]}
+    ]);
+    row["richBlocks"] = blocks.clone();
+    haru_model::validate(Domain::Notes, &row)?;
+    let original = row.to_string();
+    let snapshot = haru_replica::Document::restore(None)?
+        .edit_historical_fixture(Domain::Notes, &row, 906)?
+        .snapshot;
+    drop(store);
+    {
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute("UPDATE notes SET data=? WHERE id='legacy'", [&original])?;
+        conn.execute(
+            "UPDATE documents SET snapshot=? WHERE id='legacy'",
+            [&snapshot],
+        )?;
+        conn.execute(
+            "INSERT INTO document_recovery(entity,revision,original,snapshot,reason,readable,pending_revision,resolved,reason_code,state)
+             VALUES('legacy',1,?,?, 'Preserved for a newer document promoter',1,NULL,0,'unsupportedLegacyFormat','awaitingUpgrade')",
+            rusqlite::params![original, snapshot],
+        )?;
+        conn.pragma_update(None, "user_version", 16)?;
+    }
+
+    let migrated = Store::open(path.to_str().unwrap(), Domain::Notes)?;
+    let promoted = migrated.get("legacy")?;
+    assert_eq!(promoted["richVersion"], 3);
+    assert_eq!(promoted["richBlocks"], blocks);
+    assert!(migrated.recovery_ids()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn upgrade_promotes_only_v2_rows_materialized_by_reconciliation() -> Result<()> {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("rebuild-materialized-v2.sqlite");
+    let mut store = Store::open(path.to_str().unwrap(), Domain::Notes)?;
+    store.capture(&json!({"now":1,"data":json!([
+        {"id":"restored","title":"Restored","body":"Restore me"},
+        {"id":"blocked","title":"Blocked","body":"Keep this mark"}
+    ]).to_string()}))?;
+    let mut restored = store.get("restored")?;
+    restored["richVersion"] = json!(2);
+    restored.as_object_mut().unwrap().remove("richDocumentV3");
+    let restored_raw = restored.to_string();
+    let restored_snapshot = haru_replica::Document::restore(None)?
+        .edit_historical_fixture(Domain::Notes, &restored, 907)?
+        .snapshot;
+
+    let mut blocked = store.get("blocked")?;
+    blocked["richVersion"] = json!(2);
+    blocked.as_object_mut().unwrap().remove("richDocumentV3");
+    blocked["richBlocks"][0]["marks"] = json!([
+        {"kind":"bold","value":"custom-weight","start":0,"length":4}
+    ]);
+    haru_model::validate(Domain::Notes, &blocked)?;
+    assert!(rich::upgrade_document(&mut blocked.clone()).is_err());
+    let blocked_raw = blocked.to_string();
+    let blocked_snapshot = haru_replica::Document::restore(None)?
+        .edit_historical_fixture(Domain::Notes, &blocked, 908)?
+        .snapshot;
+    drop(store);
+
+    {
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+        conn.execute("DELETE FROM notes WHERE id='restored'", [])?;
+        conn.execute("UPDATE notes SET data=? WHERE id='blocked'", [&blocked_raw])?;
+        conn.execute(
+            "UPDATE documents SET snapshot=? WHERE id='restored'",
+            [&restored_snapshot],
+        )?;
+        conn.execute(
+            "UPDATE documents SET snapshot=? WHERE id='blocked'",
+            [&blocked_snapshot],
+        )?;
+        conn.execute(
+            "INSERT INTO document_recovery(entity,revision,original,snapshot,reason,readable,pending_revision,resolved,reason_code,state)
+             VALUES('restored',1,?,?, 'Local row was unavailable',0,NULL,0,'invalidLocalRecord','needsReview')",
+            rusqlite::params![restored_raw, restored_snapshot],
+        )?;
+        conn.execute(
+            "INSERT INTO document_recovery(entity,revision,original,snapshot,reason,readable,pending_revision,resolved,reason_code,state)
+             VALUES('blocked',1,?,?, 'Preserved unsupported historical marks',1,NULL,0,'unsupportedLegacyFormat','awaitingUpgrade')",
+            rusqlite::params![blocked_raw, blocked_snapshot],
+        )?;
+        conn.pragma_update(None, "user_version", 15)?;
+    }
+
+    let migrated = Store::open(path.to_str().unwrap(), Domain::Notes)?;
+    assert_eq!(migrated.get("restored")?["richVersion"], 3);
+    assert_eq!(migrated.get("blocked")?["richVersion"], 2);
+    assert_eq!(migrated.recovery_ids()?, vec!["blocked"]);
+    drop(migrated);
+
+    let reopened = Store::open(path.to_str().unwrap(), Domain::Notes)?;
+    assert_eq!(reopened.get("restored")?["richVersion"], 3);
+    assert_eq!(reopened.get("blocked")?["richVersion"], 2);
+    assert_eq!(reopened.recovery_ids()?, vec!["blocked"]);
+    let conn = rusqlite::Connection::open(path)?;
+    let unresolved: i64 = conn.query_row(
+        "SELECT count(*) FROM document_recovery WHERE resolved<>1",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(unresolved, 1);
+    Ok(())
+}
+
+#[test]
+fn schema16_legacy_retry_does_not_replace_changed_current_bytes() -> Result<()> {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("changed-awaiting-v2.sqlite");
+    let mut store = Store::open(path.to_str().unwrap(), Domain::Notes)?;
+    store.capture(&json!({"now":1,"data":json!([
+        {"id":"legacy","title":"Legacy","body":"Saved body"}
+    ]).to_string()}))?;
+    let mut original_row = store.get("legacy")?;
+    original_row["richVersion"] = json!(2);
+    original_row
+        .as_object_mut()
+        .unwrap()
+        .remove("richDocumentV3");
+    let original = original_row.to_string();
+    let snapshot = haru_replica::Document::restore(None)?
+        .edit_historical_fixture(Domain::Notes, &original_row, 905)?
+        .snapshot;
+    let mut changed_row = original_row.clone();
+    changed_row["body"] = json!("Changed body");
+    changed_row["richBlocks"][0]["text"] = json!("Changed body");
+    haru_model::validate(Domain::Notes, &changed_row)?;
+    let changed = changed_row.to_string();
+    drop(store);
+    {
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute("UPDATE notes SET data=? WHERE id='legacy'", [&changed])?;
+        conn.execute(
+            "UPDATE documents SET snapshot=? WHERE id='legacy'",
+            [&snapshot],
+        )?;
+        conn.execute(
+            "INSERT INTO document_recovery(entity,revision,original,snapshot,reason,readable,pending_revision,resolved,reason_code,state)
+             VALUES('legacy',1,?,?, 'Preserved for a newer document promoter',1,NULL,0,'unsupportedLegacyFormat','awaitingUpgrade')",
+            rusqlite::params![original, snapshot],
+        )?;
+        conn.pragma_update(None, "user_version", 16)?;
+    }
+
+    let reopened = Store::open(path.to_str().unwrap(), Domain::Notes)?;
+    assert_eq!(reopened.get("legacy")?["body"], "Changed body");
+    assert_eq!(reopened.get("legacy")?["richVersion"], 2);
+    assert_eq!(reopened.recovery_ids()?, vec!["legacy"]);
+    let conn = rusqlite::Connection::open(&path)?;
+    let (resolved, preserved): (i64, String) = conn.query_row(
+        "SELECT resolved,original FROM document_recovery WHERE entity='legacy'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(resolved, 0);
+    assert_eq!(preserved, original);
+    Ok(())
+}
+
+#[test]
 fn valid_v2_row_with_invalid_replica_snapshot_is_quarantined_during_upgrade() -> Result<()> {
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("invalid-replica-v2.sqlite");
@@ -413,10 +686,7 @@ fn valid_v2_row_with_invalid_replica_snapshot_is_quarantined_during_upgrade() ->
 
     {
         let conn = rusqlite::Connection::open(&path)?;
-        conn.execute(
-            "UPDATE notes SET data=? WHERE id='legacy'",
-            [&raw],
-        )?;
+        conn.execute("UPDATE notes SET data=? WHERE id='legacy'", [&raw])?;
         conn.execute(
             "UPDATE documents SET snapshot=? WHERE id='legacy'",
             [&invalid_snapshot],
@@ -429,13 +699,18 @@ fn valid_v2_row_with_invalid_replica_snapshot_is_quarantined_during_upgrade() ->
     assert_eq!(migrated.recovery_ids()?, vec!["legacy"]);
     assert!(migrated.get("legacy").is_err());
     let conn = rusqlite::Connection::open(&path)?;
-    let (original, snapshot, readable, reason_code, state): (String, Vec<u8>, bool, String, String) =
-        conn.query_row(
-            "SELECT original,snapshot,readable,reason_code,state FROM document_recovery
+    let (original, snapshot, readable, reason_code, state): (
+        String,
+        Vec<u8>,
+        bool,
+        String,
+        String,
+    ) = conn.query_row(
+        "SELECT original,snapshot,readable,reason_code,state FROM document_recovery
              WHERE entity='legacy' AND resolved=0",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
     assert_eq!(original, raw);
     assert_eq!(snapshot, invalid_snapshot);
     assert!(!readable);

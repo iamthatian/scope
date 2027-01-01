@@ -57,7 +57,11 @@ pub(crate) fn create_pre_upgrade_checkpoint(
                 params![tmp.to_str().ok_or("Invalid checkpoint path")?, raw_key],
             )?;
             let export_res = (|| -> Result<()> {
-                db.query_row("SELECT sqlcipher_export('pre_upgrade_ckpt')", [], |_| Ok(()))?;
+                db.query_row(
+                    "SELECT sqlcipher_export('pre_upgrade_ckpt')",
+                    [],
+                    |_| Ok(()),
+                )?;
                 db.execute_batch(&format!(
                     "PRAGMA pre_upgrade_ckpt.application_id={tag}; PRAGMA pre_upgrade_ckpt.user_version={version};"
                 ))?;
@@ -67,8 +71,7 @@ pub(crate) fn create_pre_upgrade_checkpoint(
             export_res?;
 
             let check = crate::cipher::keyed(&tmp, raw_key)?;
-            let integrity: String =
-                check.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            let integrity: String = check.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
             if integrity != "ok" {
                 return Err("Encrypted pre-upgrade checkpoint failed verification".into());
             }
@@ -77,8 +80,7 @@ pub(crate) fn create_pre_upgrade_checkpoint(
             db.backup("main", &tmp, None)?;
             let check = Connection::open(&tmp)?;
             check.execute_batch("PRAGMA journal_mode=DELETE;")?;
-            let integrity: String =
-                check.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            let integrity: String = check.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
             if integrity != "ok" {
                 return Err("Pre-upgrade checkpoint failed verification".into());
             }

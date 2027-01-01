@@ -1236,13 +1236,17 @@ fn apply_step(
                 .is_some_and(|(projected_blocks, _)| projected_blocks == blocks)
                 || super::v2::migrate_from_v2(blocks).is_ok_and(|source| source == *doc);
             if !source_matches {
-                return Err("List command source is stale or does not match the V3 document".into());
+                return Err(
+                    "List command source is stale or does not match the V3 document".into(),
+                );
             }
             let mut patched_blocks = blocks.clone();
             let values = patched_blocks
                 .as_array_mut()
                 .ok_or("List command blocks must be an array")?;
-            let end = first.checked_add(*count).ok_or("List command range overflow")?;
+            let end = first
+                .checked_add(*count)
+                .ok_or("List command range overflow")?;
             if *count == 0 || end > values.len() {
                 return Err("List command block range is invalid".into());
             }
@@ -1262,7 +1266,9 @@ fn apply_step(
             let is_indent = command == "indent" || command == "outdent";
             for (index, patch) in patches.into_iter().enumerate() {
                 let block = &mut values[*first + index];
-                let text = block["text"].as_str().ok_or("List command block is missing text")?;
+                let text = block["text"]
+                    .as_str()
+                    .ok_or("List command block is missing text")?;
                 let byte_end = utf16_to_byte(text, patch.remove)?;
                 let inserted_len = patch.text.encode_utf16().count();
                 let updated_text = format!("{}{}", patch.text, &text[byte_end..]);
@@ -1704,13 +1710,18 @@ mod list_reconcile_tests {
             {"id":"after","kind":"paragraph","text":"After","marks":[],"objects":[]}
         ]);
         let doc = super::super::v2::migrate_from_v2(&seed).unwrap();
-        let (source, _) = super::super::v2::project_to_v2_derived(&doc).unwrap().unwrap();
+        let (source, _) = super::super::v2::project_to_v2_derived(&doc)
+            .unwrap()
+            .unwrap();
         let mut patched = source.clone();
         let values = patched.as_array_mut().unwrap();
         values[2]["kind"] = json!("list");
         values[2]["text"] = json!("• Two\n");
         let bounded = bounded_list_reconcile(&doc, &source, &patched, 2, 3).unwrap();
-        assert_eq!(bounded, super::super::v2::migrate_from_v2(&patched).unwrap());
+        assert_eq!(
+            bounded,
+            super::super::v2::migrate_from_v2(&patched).unwrap()
+        );
         let mut engine = EditorEngine::new(doc).unwrap();
         apply_list_command(
             &mut engine,

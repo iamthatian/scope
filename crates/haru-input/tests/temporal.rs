@@ -65,7 +65,11 @@ fn all_languages() {
                         && f[k]["cursor"] == f["taskDate"]["start"]
                         && f[k]["zone"] == "Asia/Seoul";
                 } else {
-                    valid &= if k == "start" { &f["taskDate"][k] } else { &f[k] } == v
+                    valid &= if k == "start" {
+                        &f["taskDate"][k]
+                    } else {
+                        &f[k]
+                    } == v
                 }
             }
             if !valid {

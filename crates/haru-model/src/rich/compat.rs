@@ -218,7 +218,10 @@ mod tests {
         assert_eq!(blocks[0]["kind"], "diagram");
         assert_eq!(blocks[1]["kind"], "equation");
         assert_eq!(blocks[2]["kind"], "table");
-        let exported = super::super::export(&v2)["body"].as_str().unwrap().to_owned();
+        let exported = super::super::export(&v2)["body"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         assert!(exported.contains("```mermaid"));
         assert!(exported.contains(formula));
         assert!(exported.contains("| **Done** |"));

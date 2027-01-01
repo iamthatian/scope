@@ -28,6 +28,16 @@ Compare native content frames, TextKit fragment origins, baselines, caret height
 | Modal | Underlying viewport stays fixed |
 | Text scale | Intentional reflow preserves selection, responder, undo and visible anchor |
 
+### V3 regression requirement for list transitions
+
+Rendered paragraph attributes, native typing attributes and insertion geometry must derive from the same resolved semantic block context. Entering, exiting or toggling list formatting must never produce transient disagreement between those metrics.
+
+The semantic editor supplies the block identity, kind, nesting level and position within the list group. `HaruDocumentTypography` resolves line height, spacing and indentation for that context. Apply those metrics to attributed text, paragraph terminators, empty paragraphs (including the final paragraph without a terminator) and native typing attributes. TextKit 2 lays out the result. Use the resulting line fragment for the native insertion indicator, list marker and gutter positioning. Never compensate with manual caret offsets or animation.
+
+**Native verification pending.** On AppKit and UIKit, convert an empty paragraph to a bullet, numbered item and checklist, toggle each off, and press Return on an empty numbered item to exit the list. Repeat between populated paragraphs and at document end. Include a control that inserts a new paragraph.
+
+At fixed width and scale, trace the block and selection before the command, at each native attribute and selection update, and on every displayed layout pass through the settled frame. Compare rendered and typing paragraph styles with the resolved metrics. Record the fragment origin, baseline, caret rect, visible marker and gutter centers, viewport offset and following block origin in consistent coordinates. When the plus targets the caret line, both must share its vertical center. Allow movement explained by a new paragraph, resolved spacing or wrapping from indentation. Fail on any unexplained vertical jump, even if it corrects itself on the next frame.
+
 ## B. Semantic editing integration
 
 Rust EditorEngine validates schema and computes transformations. The Rust replica EditorSession owns committed operations, history and replication. Swift EditorSession adopts native input and projects semantic selections. EditorProjection reconciles affected native storage ranges. AppKit and UIKit handle text input, composition, selection interaction, drawing and layout. Share committed state and revision per document. Keep selection, focus, viewport, composition and visibility per view.

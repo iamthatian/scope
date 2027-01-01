@@ -83,7 +83,7 @@ impl Store {
 
 // Compare document fields only. The local task rollup, for example, can
 // legitimately differ from the replicated lifecycle at this frontier.
-fn compare(row: &Value, head: &Value) -> std::result::Result<(), &'static str> {
+pub(super) fn compare(row: &Value, head: &Value) -> std::result::Result<(), &'static str> {
     for key in ["title", "body", "richVersion"] {
         if row[key] != head[key] {
             return Err(key);

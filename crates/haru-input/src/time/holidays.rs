@@ -1,6 +1,6 @@
 use chrono::{Datelike, Days, Months, NaiveDate};
-use haru_calendar::{convert, status, NAMES};
 use haru_calendar::region;
+use haru_calendar::{convert, status, NAMES};
 
 pub(super) fn resolve(
     w: &[&str],

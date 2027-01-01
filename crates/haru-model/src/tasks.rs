@@ -60,7 +60,11 @@ pub fn plan(request: &Value) -> Result<Value> {
 // complete maps, including zero depth and ready.
 pub fn plan_rows(request: &Value, rows: &[Value], compact: bool) -> Result<Value> {
     if rows.iter().any(|r| r["habitOwner"].is_string()) {
-        let active: Vec<_> = rows.iter().filter(|r| !r["habitOwner"].is_string()).cloned().collect();
+        let active: Vec<_> = rows
+            .iter()
+            .filter(|r| !r["habitOwner"].is_string())
+            .cloned()
+            .collect();
         return plan_rows(request, &active, compact);
     }
     let (projected, roots) = crate::hierarchy::project_tasks(std::borrow::Cow::Borrowed(rows));
@@ -80,7 +84,9 @@ fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Valu
     requested_stages(&request["rule"], false, &mut requested);
     // Flat lists can sort once for both views. Only send the positions of
     // missing rows. With parents, including closed rows can reorder subtrees.
-    let board_delta = compact && request["boardDelta"] == true && request["boardOnly"] != true
+    let board_delta = compact
+        && request["boardDelta"] == true
+        && request["boardOnly"] != true
         && request["includeClosed"] != true
         && matches!(scope, "Project" | "All" | "Inbox" | "Today" | "Upcoming")
         && request["rule"].is_null()
@@ -127,7 +133,10 @@ fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Valu
             .and_then(|p| first.get(&(p, row["parentID"].as_str())))
             .map(|(_, current)| *current)
             .filter(|current| *current != id);
-        let blockers: Vec<_> = dag.effective(row).filter(|d| !finished.contains(d)).collect();
+        let blockers: Vec<_> = dag
+            .effective(row)
+            .filter(|d| !finished.contains(d))
+            .collect();
         let manual = row["waiting"] == true;
         let waiting = predecessor.is_some() || manual || !blockers.is_empty();
         if !board_only && !trash && !done && !canceled {
@@ -150,18 +159,33 @@ fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Valu
                 }
             }
         }
-        if !board_only && !trash && !done && !canceled && row["subscribed"] != false && row["reminder"].is_number() {
+        if !board_only
+            && !trash
+            && !done
+            && !canceled
+            && row["subscribed"] != false
+            && row["reminder"].is_number()
+        {
             reminders.insert(id, &row["reminder"]);
         }
-        if !board_only && !trash && !done && !canceled && row["subscribed"] != false && row["placeAlert"].is_object() {
+        if !board_only
+            && !trash
+            && !done
+            && !canceled
+            && row["subscribed"] != false
+            && row["placeAlert"].is_object()
+        {
             places.insert(id, &row["placeAlert"]);
         }
         if waiting && !trash && !done && !canceled {
             // Keep the aggregate for saved filters and scheduling.
             blocked.push(id);
-            reasons.insert(id, json!({
-                "blockers": blockers, "manual": manual, "predecessor": predecessor
-            }));
+            reasons.insert(
+                id,
+                json!({
+                    "blockers": blockers, "manual": manual, "predecessor": predecessor
+                }),
+            );
         }
         let later = row["someday"] == true;
         if !board_only && !trash && !canceled {
@@ -228,7 +252,11 @@ fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Valu
     let mut reverse = BTreeMap::<&str, Vec<&str>>::new();
     // Workflow predicates need the complete dependency context even if
     // only the order is returned. Unfiltered boards need none of these maps.
-    let context_rows = if board_only && request["rule"].is_null() { &[][..] } else { rows };
+    let context_rows = if board_only && request["rule"].is_null() {
+        &[][..]
+    } else {
+        rows
+    };
     for row in context_rows {
         if row["trashed"] == true {
             continue;
@@ -337,7 +365,9 @@ fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Valu
             let pinned = scope != "Project" && row["pinned"] == true;
             let date = match scope {
                 "Project" => None,
-                "Trash" => row["deletedAt"].as_f64().or_else(|| row["modified"].as_f64()),
+                "Trash" => row["deletedAt"]
+                    .as_f64()
+                    .or_else(|| row["modified"].as_f64()),
                 "Done" => row["completed"].as_f64(),
                 _ => date,
             };
@@ -357,8 +387,14 @@ fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Valu
                 .then_with(|| a.position.cmp(&b.position))
                 .then_with(|| b.pinned.cmp(&a.pinned))
                 .then_with(|| match scope {
-                    "Trash" | "Done" => b.date.partial_cmp(&a.date).unwrap_or(std::cmp::Ordering::Equal),
-                    _ => a.date.unwrap_or(f64::INFINITY).total_cmp(&b.date.unwrap_or(f64::INFINITY)),
+                    "Trash" | "Done" => b
+                        .date
+                        .partial_cmp(&a.date)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    _ => a
+                        .date
+                        .unwrap_or(f64::INFINITY)
+                        .total_cmp(&b.date.unwrap_or(f64::INFINITY)),
                 })
                 .then_with(|| a.id.cmp(b.id))
         });
@@ -425,20 +461,26 @@ fn plan_projected(request: &Value, rows: &[Value], compact: bool) -> Result<Valu
 
 #[test]
 fn availability_preserves_independent_reasons() {
-    let result = plan(&json!({"scope":"Waiting","dayEnd":20,"sequential":["p"],"rows":[
-        {"id":"a","collectionID":"p","position":0,"waiting":true},
-        {"id":"b","collectionID":"p","position":1},
-        {"id":"c","collectionID":"p","position":2,"waiting":true,"dependencies":["a","d"]},
-        {"id":"d","completed":1,"waiting":true},
-        {"id":"e","canceled":1,"waiting":true},
-        {"id":"f","trashed":true,"waiting":true}
-    ]})).unwrap();
-    assert_eq!(result["blocked"], json!(["a","b","c"]));
-    assert_eq!(result["availabilityReasons"], json!({
-        "a":{"blockers":[],"manual":true,"predecessor":null},
-        "b":{"blockers":[],"manual":false,"predecessor":"a"},
-        "c":{"blockers":["a"],"manual":true,"predecessor":"a"}
-    }));
+    let result = plan(
+        &json!({"scope":"Waiting","dayEnd":20,"sequential":["p"],"rows":[
+            {"id":"a","collectionID":"p","position":0,"waiting":true},
+            {"id":"b","collectionID":"p","position":1},
+            {"id":"c","collectionID":"p","position":2,"waiting":true,"dependencies":["a","d"]},
+            {"id":"d","completed":1,"waiting":true},
+            {"id":"e","canceled":1,"waiting":true},
+            {"id":"f","trashed":true,"waiting":true}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(result["blocked"], json!(["a", "b", "c"]));
+    assert_eq!(
+        result["availabilityReasons"],
+        json!({
+            "a":{"blockers":[],"manual":true,"predecessor":null},
+            "b":{"blockers":[],"manual":false,"predecessor":"a"},
+            "c":{"blockers":["a"],"manual":true,"predecessor":"a"}
+        })
+    );
 }
 
 #[test]
@@ -545,7 +587,9 @@ pub fn duplicate(original: &Value, id: &str, now: f64) -> Result<Value> {
         return Err("Cannot duplicate this task".into());
     }
     let mut copy = original.clone();
-    copy.as_object_mut().ok_or("Invalid task")?.remove("taskReference");
+    copy.as_object_mut()
+        .ok_or("Invalid task")?
+        .remove("taskReference");
     copy["id"] = json!(id);
     copy["revision"] = json!(1);
     copy["modified"] = json!(now);
@@ -657,8 +701,11 @@ pub fn validate_task(row: &Value) -> Result<()> {
         return Err("Invalid paused timer".into());
     }
     if !row["countdownMinutes"].is_null()
-        && (!row["focusStart"].is_number() || !row["pomodoro"].is_null()
-            || !row["countdownMinutes"].as_u64().is_some_and(|m| (1..=120).contains(&m)))
+        && (!row["focusStart"].is_number()
+            || !row["pomodoro"].is_null()
+            || !row["countdownMinutes"]
+                .as_u64()
+                .is_some_and(|m| (1..=120).contains(&m)))
     {
         return Err("Invalid countdown".into());
     }
@@ -676,7 +723,13 @@ pub fn validate_task(row: &Value) -> Result<()> {
             return Err(format!("Invalid {key}").into());
         }
     }
-    for key in ["milestoneID", "duplicateOf", "githubURL", "previousActiveStatus", "section"] {
+    for key in [
+        "milestoneID",
+        "duplicateOf",
+        "githubURL",
+        "previousActiveStatus",
+        "section",
+    ] {
         if !row[key].is_null() && !row[key].is_string() {
             return Err("Invalid task reference".into());
         }
@@ -692,7 +745,13 @@ pub fn validate_task(row: &Value) -> Result<()> {
     {
         return Err("Invalid GitHub state".into());
     }
-    for key in ["waiting", "someday", "autoFinish", "githubWatch", "subscribed"] {
+    for key in [
+        "waiting",
+        "someday",
+        "autoFinish",
+        "githubWatch",
+        "subscribed",
+    ] {
         if !row[key].is_null() && !row[key].is_boolean() {
             return Err(format!("Invalid {key}").into());
         }
@@ -704,9 +763,13 @@ pub fn validate_task(row: &Value) -> Result<()> {
                 Value::Array(ids) => ids.as_slice(),
                 _ => return Err("Invalid comment attachments".into()),
             };
-            if ids.iter().any(|id| id.as_str().is_none_or(|key| !row["attachments"][key].is_object()))
-                || comment["id"].as_str().is_none_or(|s| s.is_empty())
-                || comment["body"].as_str().is_none_or(|s| ids.is_empty() && s.trim().is_empty())
+            if ids.iter().any(|id| {
+                id.as_str()
+                    .is_none_or(|key| !row["attachments"][key].is_object())
+            }) || comment["id"].as_str().is_none_or(|s| s.is_empty())
+                || comment["body"]
+                    .as_str()
+                    .is_none_or(|s| ids.is_empty() && s.trim().is_empty())
                 || !comment["at"].is_number()
             {
                 return Err("Invalid comment".into());
@@ -753,8 +816,16 @@ fn edit_interval(row: &mut Value, edit: &Value) -> Result<()> {
 #[test]
 fn relative_schedule_edits() {
     let zone = chrono_tz::America::New_York;
-    let at = |day| crate::recurrence::resolve(zone, chrono::NaiveDate::from_ymd_opt(2026, 3, day)
-        .unwrap().and_hms_opt(9, 30, 0).unwrap()).unwrap();
+    let at = |day| {
+        crate::recurrence::resolve(
+            zone,
+            chrono::NaiveDate::from_ymd_opt(2026, 3, day)
+                .unwrap()
+                .and_hms_opt(9, 30, 0)
+                .unwrap(),
+        )
+        .unwrap()
+    };
     let mut task = json!({"id":"a","revision":0,"trashed":false,"taskDate":TaskDate::new(at(7),Some(at(7)+2700.),true,zone).unwrap(),"estimate":120,"recurrence":{"cursor":at(7)}});
     let edit = |edge, days| json!({"zone":"America/New_York","days":days,"edge":edge});
     change(&mut task, "schedule", 1., &edit("move", 1), 0).unwrap();
@@ -784,7 +855,10 @@ pub fn change(row: &mut Value, command: &str, now: f64, value: &Value, rank: usi
             .ok_or("Invalid task")?
             .remove("snoozedUntil");
     }
-    if matches!(command, "stop" | "toggle" | "complete" | "cancel" | "trash" | "skip") {
+    if matches!(
+        command,
+        "stop" | "toggle" | "complete" | "cancel" | "trash" | "skip"
+    ) {
         if let Some(start) = row["focusStart"].as_f64() {
             crate::productivity::record(row, start, now)?;
         } else if command == "stop" {
@@ -1123,12 +1197,26 @@ fn sibling_ranking_preserves_manual_dates_position_and_id_ties() {
         assert_eq!(result["depth"]["e"], 1);
     }
     for (scope, rows) in [
-        ("Done", [json!({"id":"a","completed":1}), json!({"id":"b","completed":2})]),
-        ("Trash", [json!({"id":"a","trashed":true,"modified":1}),
-                   json!({"id":"b","trashed":true,"deletedAt":2,"modified":0})]),
+        (
+            "Done",
+            [
+                json!({"id":"a","completed":1}),
+                json!({"id":"b","completed":2}),
+            ],
+        ),
+        (
+            "Trash",
+            [
+                json!({"id":"a","trashed":true,"modified":1}),
+                json!({"id":"b","trashed":true,"deletedAt":2,"modified":0}),
+            ],
+        ),
     ] {
         let q = json!({"scope":scope,"dayEnd":10});
-        assert_eq!(plan_rows(&q, &rows, true).unwrap()["order"], json!(["b", "a"]));
+        assert_eq!(
+            plan_rows(&q, &rows, true).unwrap()["order"],
+            json!(["b", "a"])
+        );
     }
 }
 
@@ -1147,11 +1235,18 @@ fn board_delta_matches_a_full_flat_schedule() {
             let list = plan_rows(&q, &rows, true).unwrap();
             q["boardDelta"] = json!(true);
             let mut result = plan_rows(&q, &rows, true).unwrap();
-            let extra = result.as_object_mut().unwrap().remove("boardInsertions").unwrap();
+            let extra = result
+                .as_object_mut()
+                .unwrap()
+                .remove("boardInsertions")
+                .unwrap();
             assert_eq!(result, list);
             let mut order = list["order"].as_array().unwrap().clone();
             for entry in extra.as_array().unwrap() {
-                order.insert(entry["index"].as_u64().unwrap() as usize, entry["id"].clone());
+                order.insert(
+                    entry["index"].as_u64().unwrap() as usize,
+                    entry["id"].clone(),
+                );
             }
             q["includeClosed"] = json!(true);
             assert_eq!(json!(order), plan_rows(&q, &rows, true).unwrap()["order"]);
@@ -1166,7 +1261,10 @@ fn board_only_preserves_hierarchy_and_skips_unrelated_fields() {
         json!({"id":"child","parentID":"parent"}),
     ];
     let mut q = json!({"scope":"All","dayEnd":10,"boardDelta":true});
-    assert!(plan_rows(&q, &rows, true).unwrap().get("boardInsertions").is_none());
+    assert!(plan_rows(&q, &rows, true)
+        .unwrap()
+        .get("boardInsertions")
+        .is_none());
     q["includeClosed"] = json!(true);
     let full = plan_rows(&q, &rows, true).unwrap();
     q["boardOnly"] = json!(true);

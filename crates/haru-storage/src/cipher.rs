@@ -42,8 +42,7 @@ pub(crate) fn keyed(path: &Path, key: &str) -> Result<Connection> {
 pub(crate) fn keyed_readonly(path: &Path, key: &str) -> Result<Connection> {
     let db = Connection::open_with_flags(
         path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     // SAFETY: sqlite3_key copies the supplied buffer during this call.
     let status =
@@ -74,7 +73,9 @@ pub(crate) fn copy_encrypted_snapshot(source: &Path, target: &Path, key: &[u8]) 
         // The read transaction pins one consistent SQLite snapshot, including
         // committed WAL frames, while sqlcipher_export writes the same-key copy.
         source_db.execute_batch("BEGIN DEFERRED;")?;
-        source_db.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))?;
+        source_db.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })?;
         let app_id: i64 = source_db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         let version: i64 = source_db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         source_db.execute(

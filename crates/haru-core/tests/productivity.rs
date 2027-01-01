@@ -131,10 +131,14 @@ fn global_parent_completion_overrides_task_flags_and_tracks_preference_changes()
     .unwrap();
     let complete = |db: &mut Store, id: &str, enabled: bool, now: f64| {
         let revision = db.get(id).unwrap()["revision"].clone();
-        run(db, &json!({
-            "action":"taskChange", "command":"complete", "now":now,
-            "autoCompleteParent":enabled, "targets":[{"id":id,"revision":revision}]
-        })).unwrap()
+        run(
+            db,
+            &json!({
+                "action":"taskChange", "command":"complete", "now":now,
+                "autoCompleteParent":enabled, "targets":[{"id":id,"revision":revision}]
+            }),
+        )
+        .unwrap()
     };
     complete(&mut db, "a", true, 1.);
     assert!(db.get("p").unwrap()["completed"].is_null());
@@ -143,7 +147,8 @@ fn global_parent_completion_overrides_task_flags_and_tracks_preference_changes()
     change(&mut db, "b", "reopen", 3.);
     let undo = complete(&mut db, "b", true, 4.);
     assert_eq!(db.get("root").unwrap()["completed"], 4.);
-    db.reverse_selection(undo["name"].as_str().unwrap(), 5.).unwrap();
+    db.reverse_selection(undo["name"].as_str().unwrap(), 5.)
+        .unwrap();
     for id in ["root", "p", "b"] {
         assert!(db.get(id).unwrap()["completed"].is_null());
     }
@@ -189,10 +194,15 @@ fn concurrent_task_depth_overflow_is_projected_without_repair_writes() {
     let mut a = replica(Domain::Tasks);
     let mut b = replica(Domain::Tasks);
     a.create_tasks(&[
-        step("a", None), step("b", Some("a")), step("c", Some("b")),
-        step("d", Some("c")), step("e", Some("d")), step("f", Some("e")),
+        step("a", None),
+        step("b", Some("a")),
+        step("c", Some("b")),
+        step("d", Some("c")),
+        step("e", Some("d")),
+        step("f", Some("e")),
         step("moving", Some("b")),
-    ]).unwrap();
+    ])
+    .unwrap();
     sync(&mut a, &mut b);
 
     // Each replica makes a legal change in isolation. Combined, the new
@@ -201,7 +211,8 @@ fn concurrent_task_depth_overflow_is_projected_without_repair_writes() {
     moving["parentID"] = json!("f");
     moving["revision"] = json!(2);
     a.save(&moving).unwrap();
-    b.create_tasks(&[step("child", Some("moving")), step("leaf", Some("child"))]).unwrap();
+    b.create_tasks(&[step("child", Some("moving")), step("leaf", Some("child"))])
+        .unwrap();
     sync(&mut a, &mut b);
     sync(&mut b, &mut a);
     let query = json!({"scope":"All", "dayEnd":10});
@@ -223,8 +234,12 @@ fn concurrent_task_depth_overflow_is_projected_without_repair_writes() {
         };
         let list = haru_api::Command::parse("list", json!({})).unwrap();
         let public = haru_core::execute(db, &grant, &list, None).unwrap();
-        let child = public["rows"].as_array().unwrap().iter()
-            .find(|row| row["id"] == "child").unwrap();
+        let child = public["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "child")
+            .unwrap();
         assert!(child["parentID"].is_null());
         assert_eq!(db.get("child").unwrap()["parentID"], "moving");
     }
@@ -397,7 +412,9 @@ fn habit_conversion_preserves_task_and_checks_revisions() {
         "targets":[{"id":ID,"revision":1}],"data":habit.to_string()});
     run(&mut db, &start).unwrap();
     assert!(run(&mut db, &start).is_err());
-    let plan = db.local_schedule(db.version().unwrap(), &json!({"scope":"All","dayEnd":800})).unwrap();
+    let plan = db
+        .local_schedule(db.version().unwrap(), &json!({"scope":"All","dayEnd":800}))
+        .unwrap();
     assert!(!plan.to_string().contains(ID));
     let stop = json!({"action":"organize","command":"resumeTask","now":20.,
         "targets":[{"id":"group:read","revision":1}],
@@ -446,13 +463,17 @@ fn board_worker_reads_only_the_requested_library_generation() {
     let mut writer = Store::open(path.to_str().unwrap(), Domain::Tasks).unwrap();
     let read = |generation: i64, board: bool| {
         let data = json!({"scope":"All", "dayEnd":800, "boardOnly":board});
-        query(json!({"domain":"Tasks", "path":path, "action":"localSchedule",
-            "version":generation, "data":data.to_string()}))
+        query(
+            json!({"domain":"Tasks", "path":path, "action":"localSchedule",
+            "version":generation, "data":data.to_string()}),
+        )
     };
     let prior = writer.version().unwrap();
     assert_eq!(read(prior, false)["rows"][0]["order"], json!([]));
-    writer.create_tasks(&[json!({"id":ID,"revision":1,"modified":0,"body":"",
-        "project":"","title":"Review","trashed":false,"pinned":true})]).unwrap();
+    writer
+        .create_tasks(&[json!({"id":ID,"revision":1,"modified":0,"body":"",
+        "project":"","title":"Review","trashed":false,"pinned":true})])
+        .unwrap();
     let current = writer.version().unwrap();
     assert_ne!(current, prior);
     let list = read(current, false);

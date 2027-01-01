@@ -282,10 +282,7 @@ fn child_list_can_inherit_parent_identifiers_and_backfill() {
 
 #[test]
 fn schema_migration_renumbers_legacy_seven_digit_ids_sequentially() {
-    let path = std::env::temp_dir().join(format!(
-        "haru-migrate-seq-{}.sqlite",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("haru-migrate-seq-{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let path_str = path.to_str().unwrap();
 

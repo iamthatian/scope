@@ -31,6 +31,7 @@ pub struct V3DryRunSummary {
     pub invalid: usize,
     pub recovery_tickets: i64,
     pub recovery_reasons: Vec<String>,
+    pub promotion_diagnostics: Vec<String>,
     pub recovery_only: bool,
     pub media_rows: i64,
     pub media_bytes: i64,
@@ -121,17 +122,60 @@ fn summarize_v3_db(
         0
     };
     let recovery_reasons = if db.table_exists(None, "document_recovery")? {
-        let mut query = db.prepare(
-            "SELECT coalesce(reason_code,'unknown'), count(*)
-             FROM document_recovery WHERE resolved<>1
-             GROUP BY coalesce(reason_code,'unknown') ORDER BY 1",
-        )?;
-        let reasons = query
-            .query_map([], |r| {
-                Ok(format!("{}={}", r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        reasons
+        let mut columns = db.prepare("PRAGMA table_info(document_recovery)")?;
+        let names = columns
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+        drop(columns);
+        if names.contains("reason_code") && names.contains("state") {
+            let mut query = db.prepare(
+                "SELECT coalesce(reason_code,'unknown'), coalesce(state,'unknown'), count(*)
+                 FROM document_recovery WHERE resolved<>1
+                 GROUP BY coalesce(reason_code,'unknown'), coalesce(state,'unknown') ORDER BY 1,2",
+            )?;
+            let rows = query.query_map([], |r| {
+                Ok(format!(
+                    "{}/{}={}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        } else if recovery_tickets > 0 {
+            vec![format!("legacyReasonCodeUnavailable={recovery_tickets}")]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let promotion_diagnostics = if db.table_exists(None, "document_recovery")? {
+        let query = db.prepare(
+            "SELECT original FROM document_recovery
+             WHERE resolved<>1 AND reason_code='unsupportedLegacyFormat'
+               AND original IS NOT NULL",
+        );
+        match query {
+            Ok(mut query) => {
+                let originals = query
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut counts = std::collections::BTreeMap::<String, usize>::new();
+                for original in originals {
+                    for category in
+                        crate::migrations::promotion_failure_categories(domain, &original)
+                    {
+                        *counts.entry(category.to_owned()).or_default() += 1;
+                    }
+                }
+                counts
+                    .into_iter()
+                    .map(|(category, count)| format!("{category}={count}"))
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        }
     } else {
         Vec::new()
     };
@@ -157,6 +201,7 @@ fn summarize_v3_db(
         invalid,
         recovery_tickets,
         recovery_reasons,
+        promotion_diagnostics,
         recovery_only,
         media_rows,
         media_bytes,
@@ -176,12 +221,28 @@ fn finish_upgrade(
     peer: u64,
 ) -> Result<()> {
     if previous >= target {
+        crate::migrations::retry_awaiting_v2_rows(tx, domain, table, peer)?;
         return Ok(());
     }
     let migrated = crate::migrations::migrate_v1_rows(tx, domain, table)?;
     if previous >= 13 {
+        crate::migrations::retry_awaiting_v2_rows(tx, domain, table, peer)?;
         crate::migrations::migrate_v2_rows(tx, domain, table, peer)?;
+        let ids_before_rebuild = local_row_ids(tx, table)?;
         crate::reconciliation::rebuild(tx, domain, table, peer)?;
+        let materialized_ids = local_row_ids(tx, table)?
+            .into_iter()
+            .filter(|id| !ids_before_rebuild.contains(id))
+            .collect::<Vec<_>>();
+        if !materialized_ids.is_empty() {
+            crate::migrations::migrate_materialized_v2_rows(
+                tx,
+                domain,
+                table,
+                peer,
+                &materialized_ids,
+            )?;
+        }
         crate::migrations::reprocess_quarantined_packets(tx, domain, table, peer)?;
     } else {
         if migrated > 0 {
@@ -195,6 +256,14 @@ fn finish_upgrade(
     }
     tx.pragma_update(None, "user_version", target)?;
     Ok(())
+}
+
+fn local_row_ids(tx: &rusqlite::Transaction, table: &str) -> Result<std::collections::HashSet<String>> {
+    let mut query = tx.prepare(&format!("SELECT id FROM {table}"))?;
+    let ids = query
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    Ok(ids)
 }
 
 impl Store {
@@ -222,9 +291,7 @@ impl Store {
         let application_id: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         let schema: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        let sql = format!(
-            "SELECT count(*), coalesce(sum(revision),0) FROM {table}"
-        );
+        let sql = format!("SELECT count(*), coalesce(sum(revision),0) FROM {table}");
         let (rows, revision_sum): (i64, i64) =
             db.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let attachment_references = logical_attachment_references(&db, table)?;

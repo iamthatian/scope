@@ -136,6 +136,106 @@ pub fn blob_keys(row: &Value) -> impl Iterator<Item = &str> {
                 .filter(|r| r["kind"] == "url" || r["kind"] == "image")
                 .filter_map(|r| r["value"].as_str()?.strip_prefix("haru-file:")),
         )
+        .chain(v3_media_keys(row))
+}
+
+fn v3_media_keys(row: &Value) -> std::vec::IntoIter<&str> {
+    fn walk<'a>(value: &'a Value, keys: &mut Vec<&'a str>) {
+        match value {
+            Value::Array(values) => values.iter().for_each(|value| walk(value, keys)),
+            Value::Object(object) => {
+                let media_kind = object
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| {
+                        matches!(
+                            kind,
+                            "image"
+                                | "video"
+                                | "audio"
+                                | "file"
+                                | "drawing"
+                                | "entityEmbed"
+                                | "media"
+                        )
+                    });
+                if media_kind {
+                    if let Some(key) = object.get("attachment").and_then(Value::as_str) {
+                        keys.push(key);
+                    }
+                }
+                object.values().for_each(|value| walk(value, keys));
+            }
+            _ => {}
+        }
+    }
+    let mut references = Vec::new();
+    if let Some(document) = row.get("richDocumentV3") {
+        walk(document, &mut references);
+    }
+    let attachments = row["attachments"].as_object();
+    let keys: Vec<&str> = references
+        .into_iter()
+        .map(|reference| {
+            attachments
+                .and_then(|map| map.get(reference))
+                .and_then(|attachment| attachment["key"].as_str())
+                .unwrap_or_else(|| {
+                    // Preserve dangling identifiers for callers that validate
+                    // media existence. A direct content key remains supported.
+                    reference
+                })
+        })
+        .collect();
+    keys.into_iter()
+}
+
+#[cfg(test)]
+mod v3_media_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn content_key() -> String {
+        format!("u1-{}", "a".repeat(64))
+    }
+
+    fn keys(row: &Value) -> BTreeSet<String> {
+        blob_keys(row).map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn v3_media_refs_resolve_attachment_ids_to_blob_keys() {
+        let key = content_key();
+        let row = json!({
+            "attachments": {"att-1": {"id":"att-1", "key":key}},
+            "richDocumentV3": {"version":3,"nodes":[
+                {"id":"img-1","kind":"image","attachment":"att-1"},
+                {"id":"p-1","kind":"paragraph","content":{"text":"","marks":[],"objects":[
+                    {"id":"media-1","kind":"media","attachment":"att-1"}
+                ]}}
+            ]}
+        });
+        assert_eq!(keys(&row), [key].into_iter().collect());
+    }
+
+    #[test]
+    fn v3_direct_and_dangling_media_refs_are_retained_for_validation() {
+        let direct = content_key();
+        let dangling = "att-missing";
+        let row = json!({
+            "richDocumentV3": {"version":3,"nodes":[
+                {"id":"file-1","kind":"file","attachment":direct},
+                {"id":"file-2","kind":"file","attachment":dangling}
+            ]}
+        });
+        assert_eq!(
+            keys(&row),
+            [direct.to_owned(), dangling.to_owned()]
+                .into_iter()
+                .collect()
+        );
+    }
 }
 
 pub fn has_attachments(row: &Value) -> bool {

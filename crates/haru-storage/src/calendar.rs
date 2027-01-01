@@ -53,7 +53,9 @@ impl Store {
                 rusqlite::params![name, id, anchor.to_string(), rev],
             )?;
             if changed != 1 || task["revision"] != rev {
-                return Err(haru_model::Error::Conflict("Task changed. Review the block again."));
+                return Err(haru_model::Error::Conflict(
+                    "Task changed. Review the block again.",
+                ));
             }
             return Ok(json!({}));
         }

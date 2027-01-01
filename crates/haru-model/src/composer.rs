@@ -353,7 +353,9 @@ pub fn resolve_context(
                 .parents
                 .iter()
                 .find(|p| {
-                    p.id == pid && !p.trashed && p.project_id.as_deref() == resolved_project_id.as_deref()
+                    p.id == pid
+                        && !p.trashed
+                        && p.project_id.as_deref() == resolved_project_id.as_deref()
                 })
                 .map(|p| p.id.clone())
         })
@@ -555,10 +557,7 @@ pub struct DraftValidationResult {
 }
 
 /// Validates a draft before persistence.
-pub fn validate_draft(
-    draft: &TaskDraftInput,
-    catalog: &CatalogSnapshot,
-) -> DraftValidationResult {
+pub fn validate_draft(draft: &TaskDraftInput, catalog: &CatalogSnapshot) -> DraftValidationResult {
     let mut errors = Vec::new();
 
     if draft.task_date.is_some_and(|d| d.check().is_err()) {
@@ -572,9 +571,14 @@ pub fn validate_draft(
         if !pid.is_empty() {
             let project = catalog.projects.iter().find(|p| p.id == *pid);
             match project {
-                None => errors.push("Selected project no longer exists. Choose another destination.".to_string()),
-                Some(p) if p.removed => errors.push("Selected project was deleted. Choose another destination.".to_string()),
-                Some(p) if p.retired => errors.push("Cannot create tasks in an archived project.".to_string()),
+                None => errors.push(
+                    "Selected project no longer exists. Choose another destination.".to_string(),
+                ),
+                Some(p) if p.removed => errors
+                    .push("Selected project was deleted. Choose another destination.".to_string()),
+                Some(p) if p.retired => {
+                    errors.push("Cannot create tasks in an archived project.".to_string())
+                }
                 Some(_) => {}
             }
         }
@@ -588,7 +592,10 @@ pub fn validate_draft(
 
     if let Some(ref parent_id) = draft.parent_id {
         if !parent_id.is_empty() {
-            let parent = catalog.parents.iter().find(|p| p.id == *parent_id && !p.trashed);
+            let parent = catalog
+                .parents
+                .iter()
+                .find(|p| p.id == *parent_id && !p.trashed);
             match parent {
                 None => errors.push("Parent task is no longer available.".to_string()),
                 Some(p) if p.project_id.as_deref() != draft.project_id.as_deref() => {
@@ -614,7 +621,9 @@ pub fn validate_draft(
             }
             if let (Some(anchor), Some(until)) = (rec["anchor"].as_f64(), rec["until"].as_f64()) {
                 if until <= anchor {
-                    errors.push("Recurrence end date must be after the first occurrence.".to_string());
+                    errors.push(
+                        "Recurrence end date must be after the first occurrence.".to_string(),
+                    );
                 }
             }
         }
@@ -643,11 +652,36 @@ mod tests {
                     retired: false,
                     removed: false,
                     stages: vec![
-                        StageSnapshot { id: "backlog".into(), name: "Backlog".into(), category: "backlog".into(), hidden: false },
-                        StageSnapshot { id: "ready".into(), name: "Todo".into(), category: "ready".into(), hidden: false },
-                        StageSnapshot { id: "started".into(), name: "In Progress".into(), category: "started".into(), hidden: false },
-                        StageSnapshot { id: "proofreading".into(), name: "Proofreading".into(), category: "started".into(), hidden: false },
-                        StageSnapshot { id: "done".into(), name: "Done".into(), category: "done".into(), hidden: false },
+                        StageSnapshot {
+                            id: "backlog".into(),
+                            name: "Backlog".into(),
+                            category: "backlog".into(),
+                            hidden: false,
+                        },
+                        StageSnapshot {
+                            id: "ready".into(),
+                            name: "Todo".into(),
+                            category: "ready".into(),
+                            hidden: false,
+                        },
+                        StageSnapshot {
+                            id: "started".into(),
+                            name: "In Progress".into(),
+                            category: "started".into(),
+                            hidden: false,
+                        },
+                        StageSnapshot {
+                            id: "proofreading".into(),
+                            name: "Proofreading".into(),
+                            category: "started".into(),
+                            hidden: false,
+                        },
+                        StageSnapshot {
+                            id: "done".into(),
+                            name: "Done".into(),
+                            category: "done".into(),
+                            hidden: false,
+                        },
                     ],
                     milestone_ids: vec!["ms-1".into()],
                 },
@@ -670,8 +704,16 @@ mod tests {
             ],
             tag_ids: vec!["tag-eng".into(), "tag-design".into()],
             parents: vec![
-                ParentTaskSnapshot { id: "task-1".into(), project_id: Some("proj-haru".into()), trashed: false },
-                ParentTaskSnapshot { id: "task-trashed".into(), project_id: Some("proj-haru".into()), trashed: true },
+                ParentTaskSnapshot {
+                    id: "task-1".into(),
+                    project_id: Some("proj-haru".into()),
+                    trashed: false,
+                },
+                ParentTaskSnapshot {
+                    id: "task-trashed".into(),
+                    project_id: Some("proj-haru".into()),
+                    trashed: true,
+                },
             ],
         }
     }
@@ -684,7 +726,10 @@ mod tests {
 
         // Inbox -> Inbox, no properties
         let r = resolve_context(
-            &TaskCreationContext { origin: Some(CreationOrigin::Inbox), ..Default::default() },
+            &TaskCreationContext {
+                origin: Some(CreationOrigin::Inbox),
+                ..Default::default()
+            },
             &catalog,
             now,
         );
@@ -694,7 +739,10 @@ mod tests {
 
         // Today -> Inbox, scheduled today
         let r = resolve_context(
-            &TaskCreationContext { origin: Some(CreationOrigin::Today), ..Default::default() },
+            &TaskCreationContext {
+                origin: Some(CreationOrigin::Today),
+                ..Default::default()
+            },
             &catalog,
             now,
         );
@@ -823,13 +871,15 @@ mod tests {
         let cleared: DraftProperty<String> = DraftProperty::cleared();
         let nlp = "tomorrow".to_string();
         let inherited = "today".to_string();
-        let resolved = resolve_property_precedence(Some(&cleared), Some(&nlp), Some(&inherited), None);
+        let resolved =
+            resolve_property_precedence(Some(&cleared), Some(&nlp), Some(&inherited), None);
         assert_eq!(resolved.value, None);
         assert_eq!(resolved.source, PropertySource::ExplicitlyCleared);
 
         // Explicit value beats NLP
         let explicit = DraftProperty::explicit("friday".to_string());
-        let resolved = resolve_property_precedence(Some(&explicit), Some(&nlp), Some(&inherited), None);
+        let resolved =
+            resolve_property_precedence(Some(&explicit), Some(&nlp), Some(&inherited), None);
         assert_eq!(resolved.value.as_deref(), Some("friday"));
         assert_eq!(resolved.source, PropertySource::Explicit);
 

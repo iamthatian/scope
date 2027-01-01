@@ -79,12 +79,20 @@ impl Selection {
                 let node = doc.find_node(id).ok_or("Selection Object node not found")?;
                 let role = spec(&node.kind).editing_role;
                 if role != EditingRole::AtomicObject && role != EditingRole::InteractiveObject {
-                    return Err("Object selection is not permitted on text-flow or container nodes".into());
+                    return Err(
+                        "Object selection is not permitted on text-flow or container nodes".into(),
+                    );
                 }
                 Ok(())
             }
-            Self::Cells { table, anchor, head } => {
-                let node = doc.find_node(table).ok_or("Selection Table node not found")?;
+            Self::Cells {
+                table,
+                anchor,
+                head,
+            } => {
+                let node = doc
+                    .find_node(table)
+                    .ok_or("Selection Table node not found")?;
                 let NodeKind::Table { header, rows, .. } = &node.kind else {
                     return Err("Cells selection target is not a Table".into());
                 };
@@ -113,7 +121,9 @@ fn validate_text_point(point: &TextPoint, doc: &DocumentV3) -> Result<()> {
         .find_node(&point.node_id)
         .ok_or("TextPoint node not found")?;
     let text = match &node.kind {
-        NodeKind::Paragraph { content } | NodeKind::Heading { content, .. } => content.text.as_str(),
+        NodeKind::Paragraph { content } | NodeKind::Heading { content, .. } => {
+            content.text.as_str()
+        }
         NodeKind::CodeBlock { source, .. } => source.as_str(),
         _ => return Err("TextPoint targets non-text node".into()),
     };

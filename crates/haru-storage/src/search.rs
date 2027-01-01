@@ -63,9 +63,11 @@ pub(crate) fn update_exact(tx: &Transaction, row: &Value) -> Result<Option<(i64,
     }
     if row["purged"] == true {
         if let Some(n) = tx
-            .query_row("SELECT n FROM search_ids WHERE id=?", [row["id"].as_str()], |r| {
-                r.get::<_, i64>(0)
-            })
+            .query_row(
+                "SELECT n FROM search_ids WHERE id=?",
+                [row["id"].as_str()],
+                |r| r.get::<_, i64>(0),
+            )
             .optional()?
         {
             tx.execute("DELETE FROM search_text WHERE rowid=?", [n])?;
@@ -190,10 +192,9 @@ impl Store {
                 "SELECT data FROM {} WHERE instr(json_extract(data,'$.body'),?)>0 OR instr(coalesce(json_extract(data,'$.attachments'),''),?)>0",
                 self.table
             ))?;
-            for item in stmt.query_map(
-                params![format!("](haru-file:{key})"), key],
-                |r| r.get::<_, String>(0),
-            )? {
+            for item in stmt.query_map(params![format!("](haru-file:{key})"), key], |r| {
+                r.get::<_, String>(0)
+            })? {
                 update(&tx, &serde_json::from_str(&item?)?)?;
             }
         }

@@ -130,7 +130,7 @@
       }
       let keys = [
         "schema", "rows", "documents", "typed_rows", "v3", "legacy", "invalid",
-        "recovery_tickets", "recovery_reasons", "recovery_only", "revision_sum",
+        "recovery_tickets", "recovery_reasons", "promotion_diagnostics", "recovery_only", "revision_sum",
         "attachment_references", "media_rows", "media_bytes",
       ]
       return keys.compactMap { key in

@@ -95,6 +95,7 @@ fn reversal(before: &Value, after: &Value) -> Result<Value> {
         serde_json::json!({"id": after["id"], "revision": after["revision"], "base":before["revision"], "values":values}),
     )
 }
+
 fn completion_changed(before: &Value, next: &Value) -> bool {
     before["completed"] != next["completed"]
         || before["recurrence"]["index"] != next["recurrence"]["index"]
@@ -770,6 +771,10 @@ impl Store {
         Ok(token)
     }
 
+    /// Temporary guarded purge for the one authorized Journal V3 blocker.
+    /// This is intentionally narrower than normal selection and is removed
+    /// after the one-off local migration. It requires one readable, exact-byte
+    /// awaiting-upgrade ticket whose preserved row fails the standalone-object
     /// Atomically move, reparent, update grouping properties, and/or reorder tasks
     /// relative to a stable anchor ID, producing a single reversible undo token.
     fn task_move_op(&mut self, request: &Value, generation: i64) -> Result<String> {

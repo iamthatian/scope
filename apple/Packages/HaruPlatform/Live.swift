@@ -276,25 +276,33 @@
         try check(try library.file(image, for: note.id) == boardImage, "Board-only image mismatch")
         print("PASS whiteboard", phase, "cards, connection, stroke and image bytes")
       }
-      guard let target = Writing.spans(row.body).compactMap(\.target).first else {
-        throw CocoaError(.fileReadCorruptFile)
+      // The Markdown importer stores the destination in a semantic run.
+      guard let link = row.richRuns?.first(where: {
+        $0.kind == "url" && $0.value.hasPrefix("haru-file:")
+      }), NSMaxRange(link.range) <= row.body.utf16.count,
+        (row.body as NSString).substring(with: link.range) == "file.bin"
+      else {
+        throw NSError(domain: "HaruLive.MissingAttachmentLink", code: 1)
       }
       try check(
-        try library.file(String(target.dropFirst("haru-file:".count)), for: row.id) == bytes,
+        try library.file(String(link.value.dropFirst("haru-file:".count)), for: row.id) == bytes,
         "Asset mismatch")
+      print("PASS paragraph link and attachment bytes", phase)
       if phase == "upload" {
         guard let key = try LibraryProtection.current(domain) else { throw CocoaError(.fileReadNoPermission) }
         let security = SecureZone(cloud: cloud, transport: bridge, local: key)
         let current = try await security.load()
+        print("PASS server manifest")
         for packet in before {
           let record = try await db.record(for: DomainTransport.id(packet.name))
           try check(
             try DomainTransport.packet(record).payload.starts(with: LibraryProtection.v3),
             "Server payload was not encrypted")
           try check(try security.packet(record, session: current.session) == packet, "Server payload mismatch")
+          print("PASS encrypted server packet", packet.payload.count)
         }
       } else if phase == "receive" {
-        try check(row.body.hasSuffix(")") && !row.trashed, "Unexpected starting state")
+        try check(row.body.hasSuffix("\nfile.bin") && !row.trashed, "Unexpected starting state")
         if var note = row as? Note, let image = note.board?["picture"]?.image {
           try exerciseBoard(library)
           guard let latest = library.items.first as? Note else { throw CocoaError(.fileReadCorruptFile) }

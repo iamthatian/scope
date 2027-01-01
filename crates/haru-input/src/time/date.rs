@@ -60,10 +60,7 @@ fn numeric(text: &str, today: NaiveDate, locale: Option<&str>) -> Option<NaiveDa
         true
     } else {
         let region = haru_calendar::region(locale)?;
-        matches!(
-            region.as_str(),
-            "US" | "PH" | "BZ" | "FM" | "PW"
-        )
+        matches!(region.as_str(), "US" | "PH" | "BZ" | "FM" | "PW")
     };
     if us {
         calendar(today, year, a, b)

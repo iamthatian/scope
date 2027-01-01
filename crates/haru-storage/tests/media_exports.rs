@@ -1,7 +1,7 @@
 //! Run with HARU_MEDIA_FIXTURES pointing at the folder populated from tests/platform/public-imports.tsv.
 use haru_model::{Domain, Result};
-use haru_storage::{Store, plan_import};
-use serde_json::{Value, json};
+use haru_storage::{plan_import, Store};
+use serde_json::{json, Value};
 use std::{fs, path::Path};
 use uuid::Uuid;
 
@@ -28,13 +28,11 @@ fn roundtrip(domain: Domain, sources: Value, media: Value, count: usize) -> Resu
     );
     let export = reopened.markdown(&json!({"targets":rows}))?;
     for data in media.as_object().unwrap().values() {
-        assert!(
-            export["media"]
-                .as_object()
-                .unwrap()
-                .values()
-                .any(|v| v == data)
-        );
+        assert!(export["media"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|v| v == data));
     }
     for row in &rows {
         assert!(!row["body"].as_str().unwrap().contains("dayone-moment:"));
@@ -142,12 +140,10 @@ fn original_exports() -> Result<()> {
             let mut all_files = paths.clone();
             all_files.push("photos/6b73e9bd86a91d3a7ead09268b0fb266.jpeg");
             let req = json!({"data":json!([{"format":"journalJSON","body":data.to_string()}]).to_string(),"names":all_files});
-            assert!(
-                plan_import(Domain::Journal, &req)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("842e6f3b")
-            );
+            assert!(plan_import(Domain::Journal, &req)
+                .unwrap_err()
+                .to_string()
+                .contains("842e6f3b"));
             // This published sample omits one video. Test the remaining intact entries.
             data["entries"]
                 .as_array_mut()
@@ -192,11 +188,9 @@ fn media_positions_and_partial_archives() -> Result<()> {
     assert!(text.find("Attachment.png").unwrap() < text.find("after").unwrap());
     let mut store = Store::open(":memory:", Domain::Notes)?;
     let invalid = json!([{"format":"enex","body":enex.replace("AQID","AgID")}]);
-    assert!(
-        store
-            .capture(&json!({"data":invalid.to_string(),"now":100}))
-            .is_err()
-    );
+    assert!(store
+        .capture(&json!({"data":invalid.to_string(),"now":100}))
+        .is_err());
     assert!(store.rows()?.is_empty());
     Ok(())
 }
@@ -218,12 +212,11 @@ fn damaged_or_ambiguous_media_never_commits() -> Result<()> {
         "photos":[{"md5":"5289df737df57326fcdd22597afb1fac","identifier":"a"}]}]),
         "photos/5289df737df57326fcdd22597afb1fac.jpg",
     );
-    assert!(
-        db.capture(&corrupt)
-            .unwrap_err()
-            .to_string()
-            .contains("checksum mismatch")
-    );
+    assert!(db
+        .capture(&corrupt)
+        .unwrap_err()
+        .to_string()
+        .contains("checksum mismatch"));
     assert!(db.rows()?.is_empty());
     Ok(())
 }

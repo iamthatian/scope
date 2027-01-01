@@ -113,10 +113,14 @@ pub fn review(rows: &[Value], v: &Value) -> Result<Value> {
         }
     }
     let placement = |item: &Value| {
-        item["start"].as_f64().or_else(|| item["deadline"].as_f64()).unwrap_or(f64::INFINITY)
+        item["start"]
+            .as_f64()
+            .or_else(|| item["deadline"].as_f64())
+            .unwrap_or(f64::INFINITY)
     };
     timeline.sort_by(|a, b| {
-        placement(a).total_cmp(&placement(b))
+        placement(a)
+            .total_cmp(&placement(b))
             .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
     });
     dependencies.sort_by(|a, b| {

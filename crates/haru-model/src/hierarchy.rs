@@ -41,7 +41,9 @@ pub fn project_tasks(mut rows: Cow<'_, [Value]>) -> (Cow<'_, [Value]>, BTreeSet<
         }
         let mut cursor = Some(start);
         while let Some(id) = cursor {
-            let Some(&parent) = parents.get(id) else { break };
+            let Some(&parent) = parents.get(id) else {
+                break;
+            };
             if depths.contains_key(id) {
                 break;
             }
@@ -449,10 +451,7 @@ impl ListTree {
             }
 
             if let Some(history) = row["history"].as_array() {
-                historical_completions += history
-                    .iter()
-                    .filter(|h| h["skipped"] != true)
-                    .count();
+                historical_completions += history.iter().filter(|h| h["skipped"] != true).count();
             }
 
             let done = row["completed"].is_number();

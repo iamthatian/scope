@@ -437,12 +437,16 @@ proptest::proptest! {
 
 #[test]
 fn dependency_projection_snapshot() {
-    let view = run(Domain::Tasks, &[
-        json!({"id":"a","duration":10,"completed":1}),
-        json!({"id":"b","duration":5,"dependencies":["a"]}),
-        json!({"id":"c","duration":20,"dependencies":["a"]}),
-        json!({"id":"d","duration":15,"dependencies":["c","b","a"]}),
-    ], json!({}));
+    let view = run(
+        Domain::Tasks,
+        &[
+            json!({"id":"a","duration":10,"completed":1}),
+            json!({"id":"b","duration":5,"dependencies":["a"]}),
+            json!({"id":"c","duration":20,"dependencies":["a"]}),
+            json!({"id":"d","duration":15,"dependencies":["c","b","a"]}),
+        ],
+        json!({}),
+    );
     insta::assert_snapshot!(format!("ready {}\npath {}\nminutes {}", view.ready.join(", "),
         view.critical_path.join(" -> "), view.critical_minutes.unwrap()), @r"
     ready Tasks/b, Tasks/c

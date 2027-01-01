@@ -1,7 +1,9 @@
 //! Use grammar-specific captures for source styling
 //! and always leave the original fenced source and offsets intact.
 use std::{ops::Range, sync::OnceLock};
-use tree_sitter::{InputEdit, Language, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
+use tree_sitter::{
+    InputEdit, Language, Parser, Point, Query, QueryCursor, StreamingIterator, Tree,
+};
 
 struct Grammar {
     language: Language,
@@ -74,10 +76,18 @@ pub fn detect_language(source: &str) -> Option<&'static str> {
     // 1. Shebangs
     if let Some(rest) = first_line.strip_prefix("#!") {
         let lower = rest.to_ascii_lowercase();
-        if lower.contains("python") { return Some("python"); }
-        if lower.contains("bash") || lower.contains("/sh") || lower.contains("zsh") { return Some("bash"); }
-        if lower.contains("node") || lower.contains("deno") { return Some("javascript"); }
-        if lower.contains("swift") { return Some("swift"); }
+        if lower.contains("python") {
+            return Some("python");
+        }
+        if lower.contains("bash") || lower.contains("/sh") || lower.contains("zsh") {
+            return Some("bash");
+        }
+        if lower.contains("node") || lower.contains("deno") {
+            return Some("javascript");
+        }
+        if lower.contains("swift") {
+            return Some("swift");
+        }
     }
     // 2. Git diff / unified patch
     if first_line.starts_with("diff --git ")
@@ -86,7 +96,12 @@ pub fn detect_language(source: &str) -> Option<&'static str> {
         || (trimmed.lines().count() >= 2
             && trimmed.lines().any(|l| l.starts_with("+ "))
             && trimmed.lines().any(|l| l.starts_with("- "))
-            && trimmed.lines().all(|l| l.starts_with('+') || l.starts_with('-') || l.starts_with(' ') || l.starts_with("@@")))
+            && trimmed.lines().all(|l| {
+                l.starts_with('+')
+                    || l.starts_with('-')
+                    || l.starts_with(' ')
+                    || l.starts_with("@@")
+            }))
     {
         return Some("diff");
     }
@@ -99,29 +114,54 @@ pub fn detect_language(source: &str) -> Option<&'static str> {
         }
     }
     // 4. High-confidence language markers
-    if trimmed.contains("fn ") && (trimmed.contains("-> ") || trimmed.contains("pub fn ") || trimmed.contains("impl ") || trimmed.contains("let mut ")) {
+    if trimmed.contains("fn ")
+        && (trimmed.contains("-> ")
+            || trimmed.contains("pub fn ")
+            || trimmed.contains("impl ")
+            || trimmed.contains("let mut "))
+    {
         return Some("rust");
     }
-    if trimmed.contains("func ") && (trimmed.contains("-> ") || trimmed.contains("struct ") || trimmed.contains("guard let ") || trimmed.contains("@MainActor") || trimmed.contains("import SwiftUI")) {
+    if trimmed.contains("func ")
+        && (trimmed.contains("-> ")
+            || trimmed.contains("struct ")
+            || trimmed.contains("guard let ")
+            || trimmed.contains("@MainActor")
+            || trimmed.contains("import SwiftUI"))
+    {
         return Some("swift");
     }
-    if (trimmed.contains("def ") && trimmed.contains(":\n")) || trimmed.contains("if __name__ == \"__main__\":") {
+    if (trimmed.contains("def ") && trimmed.contains(":\n"))
+        || trimmed.contains("if __name__ == \"__main__\":")
+    {
         return Some("python");
     }
     if trimmed.contains("package main") && trimmed.contains("func ") {
         return Some("go");
     }
-    if trimmed.starts_with("<!DOCTYPE html") || (trimmed.starts_with('<') && trimmed.contains("</") && (trimmed.contains("<div") || trimmed.contains("<html") || trimmed.contains("<table"))) {
+    if trimmed.starts_with("<!DOCTYPE html")
+        || (trimmed.starts_with('<')
+            && trimmed.contains("</")
+            && (trimmed.contains("<div")
+                || trimmed.contains("<html")
+                || trimmed.contains("<table")))
+    {
         return Some("html");
     }
     let upper = trimmed.to_ascii_uppercase();
-    if (upper.starts_with("SELECT ") || upper.starts_with("CREATE TABLE ") || upper.starts_with("INSERT INTO "))
+    if (upper.starts_with("SELECT ")
+        || upper.starts_with("CREATE TABLE ")
+        || upper.starts_with("INSERT INTO "))
         && (upper.contains(" FROM ") || upper.contains(" VALUES ") || upper.contains(" WHERE "))
     {
         return Some("sql");
     }
-    if (trimmed.contains("interface ") || trimmed.contains(": string") || trimmed.contains(": number"))
-        && (trimmed.contains("const ") || trimmed.contains("function ") || trimmed.contains("export "))
+    if (trimmed.contains("interface ")
+        || trimmed.contains(": string")
+        || trimmed.contains(": number"))
+        && (trimmed.contains("const ")
+            || trimmed.contains("function ")
+            || trimmed.contains("export "))
     {
         return Some("typescript");
     }
@@ -136,7 +176,11 @@ fn highlight_diff(source: &str, range: Range<usize>, out: &mut Vec<(Range<usize>
             let content = &line[..content_len];
             let kind = if content.starts_with("@@") {
                 Some("codeType")
-            } else if content.starts_with("diff ") || content.starts_with("index ") || content.starts_with("--- ") || content.starts_with("+++ ") {
+            } else if content.starts_with("diff ")
+                || content.starts_with("index ")
+                || content.starts_with("--- ")
+                || content.starts_with("+++ ")
+            {
                 Some("codeComment")
             } else if content.starts_with('+') {
                 Some("codeDiffAdd")
@@ -298,7 +342,9 @@ pub(crate) fn tokens(
         highlight_diff(text, range, out);
         return;
     }
-    let Some(grammar) = grammar(effective_lang) else { return };
+    let Some(grammar) = grammar(effective_lang) else {
+        return;
+    };
     let mut parser = Parser::new();
     if parser.set_language(&grammar.language).is_err() {
         return;
@@ -511,7 +557,11 @@ impl CodeHighlightSession {
         } else {
             text_edit(&self.source, source)
         };
-        let mut old_tree = if language_changed { None } else { self.tree.take() };
+        let mut old_tree = if language_changed {
+            None
+        } else {
+            self.tree.take()
+        };
         if let (Some(tree), Some(edit)) = (old_tree.as_mut(), edit.as_ref()) {
             tree.edit(edit);
         }
@@ -528,17 +578,12 @@ impl CodeHighlightSession {
             // token crossing the edit boundary is replaced consistently.
             let mut ranges: Vec<Range<usize>> = old
                 .changed_ranges(&tree)
-                .filter(|range| {
-                    range.start_byte <= source.len() && range.end_byte <= source.len()
-                })
-                .map(|range| {
-                    line_start(source, range.start_byte)..line_end(source, range.end_byte)
-                })
+                .filter(|range| range.start_byte <= source.len() && range.end_byte <= source.len())
+                .map(|range| line_start(source, range.start_byte)..line_end(source, range.end_byte))
                 .collect();
             if edit.start_byte <= source.len() && edit.new_end_byte <= source.len() {
-                ranges.push(
-                    line_start(source, edit.start_byte)..line_end(source, edit.new_end_byte),
-                );
+                ranges
+                    .push(line_start(source, edit.start_byte)..line_end(source, edit.new_end_byte));
             }
             let query_ranges = merge_ranges(ranges);
             let delta = edit.new_end_byte as isize - edit.old_end_byte as isize;
@@ -554,7 +599,9 @@ impl CodeHighlightSession {
                 } else {
                     None
                 };
-                let Some(mapped) = mapped else { continue; };
+                let Some(mapped) = mapped else {
+                    continue;
+                };
                 if mapped.end > source.len() {
                     continue;
                 }
@@ -751,36 +798,60 @@ fn highlight_utf16_handles_cjk_emoji_and_combining_marks() {
     let spans = highlight_utf16("swift", source);
     let extract = |s: usize, l: usize| String::from_utf16(&utf16[s..s + l]).unwrap();
     assert!(
-        spans.iter().any(|&(s, l, k)| k == "keyword" && extract(s, l) == "let"),
+        spans
+            .iter()
+            .any(|&(s, l, k)| k == "keyword" && extract(s, l) == "let"),
         "Missing swift keyword: {spans:?}"
     );
     assert!(
-        spans.iter().any(|&(s, l, k)| k == "codeString" && extract(s, l).contains("👩🏽‍💻")),
+        spans
+            .iter()
+            .any(|&(s, l, k)| k == "codeString" && extract(s, l).contains("👩🏽‍💻")),
         "Emoji/CJK string misaligned: {spans:?}"
     );
     assert!(
-        spans.iter().any(|&(s, l, k)| k == "codeComment" && extract(s, l) == "// 주석"),
+        spans
+            .iter()
+            .any(|&(s, l, k)| k == "codeComment" && extract(s, l) == "// 주석"),
         "Korean comment misaligned: {spans:?}"
     );
     assert!(
-        spans.iter().any(|&(s, l, k)| k == "codeNumber" && extract(s, l) == "42"),
+        spans
+            .iter()
+            .any(|&(s, l, k)| k == "codeNumber" && extract(s, l) == "42"),
         "Trailing number misaligned after surrogate pairs: {spans:?}"
     );
 }
 
 #[test]
 fn diff_highlighting_and_conservative_auto_detection() {
-    let diff_src = "@@ -1,2 +1,2 @@\n- let status = Status::Pending;\n+ let status = Status::Ready;";
+    let diff_src =
+        "@@ -1,2 +1,2 @@\n- let status = Status::Pending;\n+ let status = Status::Ready;";
     let spans = highlight_utf16("diff", diff_src);
-    assert!(spans.iter().any(|&(_, _, k)| k == "codeType"), "Missing hunk header");
-    assert!(spans.iter().any(|&(_, _, k)| k == "codeDiffDelete"), "Missing diff delete");
-    assert!(spans.iter().any(|&(_, _, k)| k == "codeDiffAdd"), "Missing diff add");
+    assert!(
+        spans.iter().any(|&(_, _, k)| k == "codeType"),
+        "Missing hunk header"
+    );
+    assert!(
+        spans.iter().any(|&(_, _, k)| k == "codeDiffDelete"),
+        "Missing diff delete"
+    );
+    assert!(
+        spans.iter().any(|&(_, _, k)| k == "codeDiffAdd"),
+        "Missing diff add"
+    );
 
     // Auto detection recognizes clear diff/Rust/Swift/JSON and rejects pseudocode.
     assert_eq!(detect_language(diff_src), Some("diff"));
-    assert_eq!(detect_language("fn is_actionable(task: &Task) -> bool { true }"), Some("rust"));
+    assert_eq!(
+        detect_language("fn is_actionable(task: &Task) -> bool { true }"),
+        Some("rust")
+    );
     assert_eq!(detect_language("{\"a\": 1, \"b\": true}"), Some("json"));
-    assert_eq!(detect_language("Actionable =\n    unfinished\n    AND active workflow"), None);
+    assert_eq!(
+        detect_language("Actionable =\n    unfinished\n    AND active workflow"),
+        None
+    );
     assert!(highlight_utf16("auto", "Actionable =\n    unfinished").is_empty());
     assert!(!highlight_utf16("auto", "fn demo() -> i32 { 1 }").is_empty());
 }

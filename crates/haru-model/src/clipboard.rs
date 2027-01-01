@@ -217,7 +217,8 @@ impl Fragment {
                         if self.text.ends_with("• ") {
                             let new_len = self.text.len() - "• ".len();
                             self.text.truncate(new_len);
-                            self.text.push_str(if checked { "- [x] " } else { "- [ ] " });
+                            self.text
+                                .push_str(if checked { "- [x] " } else { "- [ ] " });
                         }
                     }
                     self.text.push_str(&s);
@@ -330,7 +331,9 @@ impl Fragment {
                         {
                             let clean: String = lang
                                 .chars()
-                                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '#'))
+                                .filter(|c| {
+                                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '#')
+                                })
                                 .take(24)
                                 .collect();
                             if !clean.is_empty() {
@@ -636,9 +639,9 @@ pub fn markdown_table_to_tsv(markdown_text: &str) -> Option<String> {
             .map(|c| c.trim().replace("\\|", "|").replace('\t', " "))
             .collect();
         if idx == 1
-            && cells.iter().all(|c| {
-                !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
-            })
+            && cells
+                .iter()
+                .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
         {
             continue;
         }
@@ -771,10 +774,14 @@ impl ClipboardFragment {
         if raw.len() > MAX_FRAGMENT_BYTES {
             return Err("Clipboard fragment exceeds size limit".into());
         }
-        let fragment: Self = serde_json::from_str(raw)
-            .map_err(|_| "Invalid Haru clipboard fragment".to_owned())?;
+        let fragment: Self =
+            serde_json::from_str(raw).map_err(|_| "Invalid Haru clipboard fragment".to_owned())?;
         if fragment.version != FRAGMENT_VERSION {
-            return Err(format!("Unsupported clipboard fragment version {}", fragment.version).into());
+            return Err(format!(
+                "Unsupported clipboard fragment version {}",
+                fragment.version
+            )
+            .into());
         }
         let mut count = 0usize;
         for task in &fragment.tasks {
@@ -849,7 +856,9 @@ impl ClipboardFragment {
 }
 
 fn validate_task_tree(task: &TransferTask, depth: usize, count: &mut usize) -> Result<()> {
-    if let Some(date) = task.task_date { date.check()?; }
+    if let Some(date) = task.task_date {
+        date.check()?;
+    }
     if depth > MAX_NESTING_DEPTH {
         return Err("Clipboard task hierarchy too deeply nested".into());
     }
@@ -1162,11 +1171,15 @@ pub fn plan_paste(req: &PastePlanRequest) -> Result<PastePlan> {
             return Err("Clipboard text exceeds 10 MiB limit".into());
         }
     }
-    let destination = req.destination.clone().unwrap_or(PasteDestination::RichText);
+    let destination = req
+        .destination
+        .clone()
+        .unwrap_or(PasteDestination::RichText);
 
     // Explicit attachment destination or attachment-only clipboard
     if matches!(req.mode, PasteMode::Attachment)
-        || (matches!(destination, PasteDestination::AttachmentCollection) && req.attachment_count > 0)
+        || (matches!(destination, PasteDestination::AttachmentCollection)
+            && req.attachment_count > 0)
     {
         return Ok(PastePlan::ImportAttachments {
             count: req.attachment_count.max(1),
@@ -1573,10 +1586,7 @@ fn plan_rich_text_paste(
     })
 }
 
-fn best_rich_text(
-    req: &PastePlanRequest,
-    fragment: Option<&ClipboardFragment>,
-) -> Result<String> {
+fn best_rich_text(req: &PastePlanRequest, fragment: Option<&ClipboardFragment>) -> Result<String> {
     if let Some(frag) = fragment {
         return Ok(frag.to_markdown());
     }
@@ -1630,7 +1640,10 @@ mod tests {
         let html = r#"<table><thead><tr><th>Milestone</th><th>Status</th></tr></thead><tbody><tr><td>Prototype</td><td>Done</td></tr></tbody></table><pre><code class="language-swift">let x = 1
 let y = 2</code></pre><ul><li><input type="checkbox" checked>Ship</li><li><input type="checkbox">Verify</li></ul><blockquote><p>Quoted line</p></blockquote>"#;
         let out = markdown(html).unwrap();
-        assert!(out.contains("| Milestone | Status |\n| --- | --- |\n| Prototype | Done |"), "{out}");
+        assert!(
+            out.contains("| Milestone | Status |\n| --- | --- |\n| Prototype | Done |"),
+            "{out}"
+        );
         assert!(out.contains("```swift\nlet x = 1\nlet y = 2\n```"), "{out}");
         assert!(out.contains("- [x] Ship\n- [ ] Verify"), "{out}");
         assert!(out.contains("> Quoted line"), "{out}");
@@ -1780,7 +1793,10 @@ let y = 2</code></pre><ul><li><input type="checkbox" checked>Ship</li><li><input
         }
 
         // Forged unsupported version is rejected
-        assert!(ClipboardFragment::parse_and_validate(r#"{"version":99,"kind":"task-selection"}"#).is_err());
+        assert!(
+            ClipboardFragment::parse_and_validate(r#"{"version":99,"kind":"task-selection"}"#)
+                .is_err()
+        );
         // Filename sanitization
         assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_filename("   ...  "), "Attachment");
@@ -1809,16 +1825,26 @@ let a = 1
         let md = markdown(html).unwrap();
         assert!(!md.contains("Copy code"), "UI button chrome leaked: {md}");
         assert!(md.contains("# Consolidated planning"), "{md}");
-        assert!(md.contains("Line one\u{2028}Line two"), "Soft line break lost: {md}");
-        assert!(md.contains("````markdown\n```swift\nlet a = 1\n```\n````"), "Fence did not escape nested backticks: {md}");
+        assert!(
+            md.contains("Line one\u{2028}Line two"),
+            "Soft line break lost: {md}"
+        );
+        assert!(
+            md.contains("````markdown\n```swift\nlet a = 1\n```\n````"),
+            "Fence did not escape nested backticks: {md}"
+        );
         assert!(md.contains("| Concept | Haru implementation |\n| --- | --- |\n| Anytime | Filter for active tasks |\n| Tomorrow | Date shortcut |"), "{md}");
-        assert!(md.contains("``a `b` c``"), "Inline code backticks not escaped: {md}");
+        assert!(
+            md.contains("``a `b` c``"),
+            "Inline code backticks not escaped: {md}"
+        );
 
         // Feed the normalized markdown into Haru's rich document importer and verify NO monospace leaks
         // into the paragraph after the code block.
         let imported = crate::rich::input(&md, &[]);
         let body = imported["body"].as_str().unwrap();
-        let runs: Vec<crate::rich::Run> = serde_json::from_value(imported["richRuns"].clone()).unwrap();
+        let runs: Vec<crate::rich::Run> =
+            serde_json::from_value(imported["richRuns"].clone()).unwrap();
         let prose = "Ordinary prose after code block must stay proportional.";
         let prose_byte = body.find(prose).expect("trailing prose missing");
         let prose_utf16 = body[..prose_byte].encode_utf16().count();
@@ -1833,9 +1859,18 @@ let a = 1
                 );
             }
         }
-        assert!(runs.iter().any(|r| r.kind == "tableHeader"), "Missing tableHeader run");
-        assert!(runs.iter().any(|r| r.kind == "tableRow"), "Missing tableRow run");
-        assert!(runs.iter().any(|r| r.kind == "heading" && r.value == "1"), "Missing H1 run");
+        assert!(
+            runs.iter().any(|r| r.kind == "tableHeader"),
+            "Missing tableHeader run"
+        );
+        assert!(
+            runs.iter().any(|r| r.kind == "tableRow"),
+            "Missing tableRow run"
+        );
+        assert!(
+            runs.iter().any(|r| r.kind == "heading" && r.value == "1"),
+            "Missing H1 run"
+        );
     }
 
     #[test]
@@ -1844,11 +1879,14 @@ let a = 1
         let md = markdown(html).unwrap();
         let imported = crate::rich::input(&md, &[]);
         let body = imported["body"].as_str().unwrap();
-        let runs: Vec<crate::rich::Run> = serde_json::from_value(imported["richRuns"].clone()).unwrap();
+        let runs: Vec<crate::rich::Run> =
+            serde_json::from_value(imported["richRuns"].clone()).unwrap();
         let after_byte = body.find("After paragraph").unwrap();
         let after_utf16 = body[..after_byte].encode_utf16().count();
         assert!(
-            runs.iter().filter(|r| r.kind == "code" || r.kind == "fence").all(|r| r.start + r.length <= after_utf16),
+            runs.iter()
+                .filter(|r| r.kind == "code" || r.kind == "fence")
+                .all(|r| r.start + r.length <= after_utf16),
             "Unclosed <code> leaked into next paragraph: {runs:?}"
         );
     }

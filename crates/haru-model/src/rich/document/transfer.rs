@@ -264,7 +264,11 @@ fn table_output(t: &Table) -> Output {
 }
 
 pub fn export_fragment(input: Value) -> Result<Value> {
-    let Fragment { mut row, media, runs } = Fragment::read(input)?;
+    let Fragment {
+        mut row,
+        media,
+        runs,
+    } = Fragment::read(input)?;
     let labels = media
         .values()
         .map(|item| {
@@ -275,8 +279,8 @@ pub fn export_fragment(input: Value) -> Result<Value> {
         })
         .collect();
     let projected = super::super::export_validated(&row, &runs);
-    let markdown =
-        crate::attachments::export_markdown_with_labels(&projected, &labels).replace('\u{fffc}', "");
+    let markdown = crate::attachments::export_markdown_with_labels(&projected, &labels)
+        .replace('\u{fffc}', "");
     let blocks: Vec<Block> = serde_json::from_value(row["richBlocks"].take())?;
     let mut out = Output::default();
     let mut base = 0;

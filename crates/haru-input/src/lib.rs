@@ -518,9 +518,18 @@ pub fn analyze(d: Domain, q: &Input, now: DateTime<Utc>) -> Result<Value, haru_a
             part.dismissed = None;
             let mut part_fields = json!({});
             let mut part_edits = vec![];
-            if time::parse(&part, &[(0, body.len())], now, search, &mut part_fields, &mut part_edits)
-                .is_ok()
-                && part_fields.as_object().is_some_and(|values| !values.is_empty())
+            if time::parse(
+                &part,
+                &[(0, body.len())],
+                now,
+                search,
+                &mut part_fields,
+                &mut part_edits,
+            )
+            .is_ok()
+                && part_fields
+                    .as_object()
+                    .is_some_and(|values| !values.is_empty())
             {
                 partial_fields.insert((a, b), part_fields);
             }

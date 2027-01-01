@@ -287,14 +287,8 @@ impl Plan {
                     self.calendar = holidays::annual_key(&w[prefix..], locale, d);
                     self.when.day = Some(d)
                 }
-                self.edits.push(edit(
-                    count,
-                    if search {
-                        "start"
-                    } else {
-                        "taskDate"
-                    },
-                ));
+                self.edits
+                    .push(edit(count, if search { "start" } else { "taskDate" }));
                 i += count;
                 continue;
             }

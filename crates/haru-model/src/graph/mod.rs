@@ -116,7 +116,8 @@ pub fn snapshot(
     if query.depth.is_some_and(|n| n > MAX_DEPTH) {
         return Err("Maximum graph depth is 12".into());
     }
-    let projected = tasks.then(|| crate::hierarchy::project_tasks(std::borrow::Cow::Borrowed(rows)).0);
+    let projected =
+        tasks.then(|| crate::hierarchy::project_tasks(std::borrow::Cow::Borrowed(rows)).0);
     let rows = projected.as_deref().unwrap_or(rows);
     let dag = Dependencies::new(if tasks { rows } else { &[] });
     let mut nodes = BTreeMap::new();

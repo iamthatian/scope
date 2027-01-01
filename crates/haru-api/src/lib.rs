@@ -1,19 +1,19 @@
 //! Shared wire contract. Storage paths, keys and authority are never command arguments.
 mod error;
 pub use error::Error;
-pub mod links;
 pub mod graph;
 pub mod input;
+pub mod links;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-pub fn decode_value<T:serde::de::DeserializeOwned>(value:Value)->serde_json::Result<T>{
+pub fn decode_value<T: serde::de::DeserializeOwned>(value: Value) -> serde_json::Result<T> {
     serde_path_to_error::deserialize(value).map_err(serde::de::Error::custom)
 }
 
-pub fn decode_json<T:serde::de::DeserializeOwned>(text:&str)->serde_json::Result<T>{
-    let mut decoder=serde_json::Deserializer::from_str(text);
-    let value=serde_path_to_error::deserialize(&mut decoder)
+pub fn decode_json<T: serde::de::DeserializeOwned>(text: &str) -> serde_json::Result<T> {
+    let mut decoder = serde_json::Deserializer::from_str(text);
+    let value = serde_path_to_error::deserialize(&mut decoder)
         .map_err(<serde_json::Error as serde::de::Error>::custom)?;
     decoder.end()?;
     Ok(value)
@@ -60,7 +60,7 @@ patch! {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature="schema",derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Domain {
     Notes,
     Tasks,
@@ -207,28 +207,42 @@ impl Fields {
                     && kind == "project"
                     && matches!(
                         key,
-                        "planning" | "sequential" | "recurrence" | "icon" | "color" | "position" | "archived"
+                        "planning"
+                            | "sequential"
+                            | "recurrence"
+                            | "icon"
+                            | "color"
+                            | "position"
+                            | "archived"
                     ))
         } else {
             matches!(key, "body" | "collectionID" | "tagIDs")
                 || (d != Domain::Journal && matches!(key, "title" | "pinned"))
                 || match d {
                     Domain::Journal => {
-                        matches!(key, "date" | "tracking" | "activities" | "place" | "mood" | "favorite")
+                        matches!(
+                            key,
+                            "date" | "tracking" | "activities" | "place" | "mood" | "favorite"
+                        )
                     }
                     Domain::Notes => {
-                        matches!(key, "archived" | "aliases" | "properties" | "manualRank" | "board")
+                        matches!(
+                            key,
+                            "archived" | "aliases" | "properties" | "manualRank" | "board"
+                        )
                     }
                     Domain::Tasks => matches!(
                         key,
                         "date"
-                            | "taskDate" | "estimate"
+                            | "taskDate"
+                            | "estimate"
                             | "planned"
                             | "start"
                             | "priority"
                             | "duration"
                             | "parentID"
-                            | "reminder" | "alertMinutes"
+                            | "reminder"
+                            | "alertMinutes"
                             | "placeAlert"
                             | "waiting"
                             | "someday"
@@ -254,7 +268,10 @@ impl Spec {
         if self.action == "graph" {
             schema["properties"]["depth"]["maximum"] = graph::MAX_DEPTH.into();
             if d != Domain::Tasks {
-                if let Some(modes) = schema.pointer_mut("/properties/projection/enum").and_then(Value::as_array_mut) {
+                if let Some(modes) = schema
+                    .pointer_mut("/properties/projection/enum")
+                    .and_then(Value::as_array_mut)
+                {
                     modes.retain(|mode| mode != "dependencies");
                 }
             }
@@ -290,9 +307,14 @@ impl Spec {
                 }
                 Some("reflect") => d == Domain::Journal,
                 Some("archive" | "unarchive" | "metadata" | "manual") => d == Domain::Notes,
-                Some("archiveCollection" | "unarchiveCollection" | "moveCollection" | "reorderCollections" | "trackHabit" | "resumeTask") => {
-                    d == Domain::Tasks
-                }
+                Some(
+                    "archiveCollection"
+                    | "unarchiveCollection"
+                    | "moveCollection"
+                    | "reorderCollections"
+                    | "trackHabit"
+                    | "resumeTask",
+                ) => d == Domain::Tasks,
                 _ => true,
             });
         }
@@ -504,7 +526,7 @@ impl Command {
 
 #[test]
 fn command_error_identifies_index() {
-    let err=Command::parse("graph",serde_json::json!({"ids":["a",false]})).unwrap_err();
+    let err = Command::parse("graph", serde_json::json!({"ids":["a",false]})).unwrap_err();
     assert!(err.to_string().contains("ids[1]"));
     assert!(decode_json::<Value>("{} {}").is_err());
 }

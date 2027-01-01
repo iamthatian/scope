@@ -21,7 +21,9 @@ pub fn phases(start: f64, minutes: u64) -> Result<Vec<Value>> {
 }
 pub fn record(row: &mut Value, start: f64, now: f64) -> Result<()> {
     let now = row["focusPausedAt"].as_f64().unwrap_or(now).min(now);
-    let now = row["countdownMinutes"].as_f64().map_or(now, |m| now.min(start + m * 60.));
+    let now = row["countdownMinutes"]
+        .as_f64()
+        .map_or(now, |m| now.min(start + m * 60.));
     let slices = if let Some(n) = row["pomodoro"].as_u64() {
         phases(start, n)?
     } else {

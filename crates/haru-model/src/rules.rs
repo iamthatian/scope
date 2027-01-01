@@ -78,10 +78,10 @@ pub fn validate(project: &Value) -> Result<()> {
                 "duration" | "remindAfter"
                     if action["minutes"]
                         .as_u64()
-                        .is_some_and(|v| (1..=1440).contains(&v)) =>
-                {}
+                        .is_some_and(|v| (1..=1440).contains(&v)) => {}
                 "wait" | "resume" => (),
-                "pin" | "unpin" | "focus" | "stop" | "complete" | "clearPlan" | "clearDeadline" => {}
+                "pin" | "unpin" | "focus" | "stop" | "complete" | "clearPlan" | "clearDeadline" => {
+                }
                 _ => return Err("Unknown rule action".into()),
             }
         }

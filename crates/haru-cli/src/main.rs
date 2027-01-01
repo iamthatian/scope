@@ -201,12 +201,20 @@ fn schema(a: &Args) -> Result<()> {
 }
 fn main() {
     if std::env::var_os("HARU_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        use tracing_subscriber::{filter::Targets,fmt::format::FmtSpan};
-        let filter = Targets::new().with_target("haru.operations",tracing_subscriber::filter::LevelFilter::DEBUG);
-        use tracing_subscriber::{Layer,prelude::*};
-        let _ = tracing_subscriber::registry().with(tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr).with_span_events(FmtSpan::CLOSE)
-            .with_filter(filter)).try_init();
+        use tracing_subscriber::{filter::Targets, fmt::format::FmtSpan};
+        let filter = Targets::new().with_target(
+            "haru.operations",
+            tracing_subscriber::filter::LevelFilter::DEBUG,
+        );
+        use tracing_subscriber::{prelude::*, Layer};
+        let _ = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .with_span_events(FmtSpan::CLOSE)
+                    .with_filter(filter),
+            )
+            .try_init();
     }
     if let Err(e) = run(Args::parse()) {
         eprintln!("{}", json!({"error":e.to_string()}));
@@ -231,7 +239,8 @@ fn run(a: Args) -> Result<()> {
             .worker_threads(2)
             .enable_all()
             .build()?
-            .block_on(haru_mcp::serve(grants, host, a.root.is_none())).map_err(Into::into);
+            .block_on(haru_mcp::serve(grants, host, a.root.is_none()))
+            .map_err(Into::into);
     }
     if matches!(a.app.as_str(), "search" | "summary" | "export") {
         if !a.all {

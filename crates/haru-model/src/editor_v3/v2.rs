@@ -271,7 +271,12 @@ pub fn project_to_v2_derived(doc: &DocumentV3) -> Result<Option<(Value, String)>
     collect(&doc.nodes, &mut boundaries);
     let last = blocks.len().saturating_sub(1);
     for (index, block) in blocks.iter_mut().enumerate() {
-        if index != last {
+        let has_terminator = block
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| boundaries.get(id))
+            .is_some_and(|line| !line.terminator.is_empty());
+        if index != last || has_terminator {
             if let Some(text) = block.get("text").and_then(Value::as_str).map(str::to_owned) {
                 if let Some(meta) = block["id"].as_str().and_then(|id| boundaries.get(id)) {
                     let end = text.encode_utf16().count();
@@ -306,6 +311,204 @@ pub fn project_to_v2_derived(doc: &DocumentV3) -> Result<Option<(Value, String)>
     Ok(Some((Value::Array(blocks), body)))
 }
 
+/// Content-free static reasons a validated V3 document cannot be represented
+/// in V2. Categories name semantic structure only and never include values.
+pub fn projection_blockers(doc: &DocumentV3) -> Vec<&'static str> {
+    fn text(content: &TextContent, out: &mut std::collections::BTreeSet<&'static str>) {
+        if content.text.contains('\n') {
+            out.insert("textNodeContainsNewline");
+        }
+        for mark in &content.marks {
+            match &mark.kind {
+                MarkKind::TextColor { .. } => {
+                    out.insert("inlineMark:textColor");
+                }
+                MarkKind::EntityRef { .. } => {
+                    out.insert("inlineMark:entityRef");
+                }
+                MarkKind::Html { value } if value == "sup" || value == "sub" => {
+                    out.insert("inlineMark:htmlSupSub");
+                }
+                MarkKind::Link { title: Some(_), .. } => {
+                    out.insert("inlineMark:linkTitle");
+                }
+                _ => {}
+            }
+        }
+    }
+    fn walk(nodes: &[Node], out: &mut std::collections::BTreeSet<&'static str>) {
+        for node in nodes {
+            match &node.kind {
+                NodeKind::Paragraph { content } => text(content, out),
+                NodeKind::Heading {
+                    level,
+                    content,
+                    attrs,
+                } => {
+                    text(content, out);
+                    let edge_marks = node
+                        .native
+                        .as_ref()
+                        .and_then(|layout| layout.lines.first())
+                        .map(|line| line.terminator.as_slice())
+                        .unwrap_or_default();
+                    let has_heading_edge = edge_marks
+                        .iter()
+                        .any(|mark| mark.kind == "heading" && mark.value == level.to_string());
+                    let has_attrs_edge = attrs.as_ref().is_none_or(|attrs| {
+                        edge_marks
+                            .iter()
+                            .any(|mark| mark.kind == "headingAttrs" && &mark.value == attrs)
+                    });
+                    if content.utf16_len() == 0 && !(has_heading_edge && has_attrs_edge) {
+                        out.insert("heading:empty");
+                    }
+                }
+                NodeKind::BulletList { items }
+                | NodeKind::OrderedList { items, .. }
+                | NodeKind::Checklist { items } => {
+                    for item in items {
+                        if let NodeKind::ListItem { children, .. } = &item.kind {
+                            if children
+                                .iter()
+                                .filter(|child| child.text_content().is_some())
+                                .count()
+                                != 1
+                                || children.first().and_then(Node::text_content).is_none()
+                            {
+                                out.insert("listItem:requiresOneLeadingParagraph");
+                            }
+                            walk(children, out);
+                        } else {
+                            out.insert("listItem:invalidChild");
+                        }
+                    }
+                }
+                NodeKind::ListItem { .. } => {
+                    out.insert("node:detachedListItem");
+                }
+                NodeKind::Blockquote {
+                    attribution,
+                    children,
+                } => {
+                    if attribution.is_some() {
+                        out.insert("blockquote:attribution");
+                    }
+                    if children.iter().any(|child| child.text_content().is_none()) {
+                        out.insert("blockquote:nestedStructuralContent");
+                    }
+                    walk(children, out);
+                }
+                NodeKind::Callout { variant, children } => {
+                    if matches!(variant, CalloutVariant::Custom(_)) {
+                        out.insert("callout:customVariant");
+                    }
+                    if children.iter().any(|child| child.text_content().is_none()) {
+                        out.insert("callout:nestedStructuralContent");
+                    }
+                    walk(children, out);
+                }
+                NodeKind::CodeBlock { source, .. } => {
+                    let lines: Vec<_> = source.split('\n').collect();
+                    let missing_final_line = lines.last().is_some_and(|line| line.is_empty())
+                        && node.native.as_ref().is_none_or(|layout| {
+                            let index = lines.len() - 1;
+                            index + 1 >= layout.lines.len()
+                                && layout.lines.get(index).is_none_or(|meta| {
+                                    !meta.terminator.iter().any(|mark| mark.kind == "fence")
+                                })
+                        });
+                    if missing_final_line {
+                        out.insert("codeBlock:emptyFinalFencedLine");
+                    }
+                }
+                NodeKind::Divider => {
+                    if node
+                        .native
+                        .as_ref()
+                        .is_none_or(|layout| layout.lines.is_empty())
+                    {
+                        out.insert("divider:missingNativeIdentity");
+                    }
+                }
+                NodeKind::Table {
+                    columns,
+                    header,
+                    rows,
+                } => {
+                    if node
+                        .native
+                        .as_ref()
+                        .is_none_or(|layout| layout.lines.is_empty())
+                    {
+                        out.insert("table:missingNativeIdentity");
+                    }
+                    if columns.is_empty()
+                        || header.cells.len() != columns.len()
+                        || rows.iter().any(|row| row.cells.len() != columns.len())
+                    {
+                        out.insert("table:invalidCellStructure");
+                    }
+                    for cell in header
+                        .cells
+                        .iter()
+                        .chain(rows.iter().flat_map(|row| &row.cells))
+                    {
+                        text(&cell.content, out);
+                    }
+                }
+                NodeKind::Image {
+                    source: Some(_),
+                    attachment: None,
+                    alt: None,
+                    caption: None,
+                }
+                | NodeKind::File { title: None, .. }
+                | NodeKind::Equation { display: true, .. }
+                | NodeKind::Diagram { .. } => {
+                    if node
+                        .native
+                        .as_ref()
+                        .is_none_or(|layout| layout.lines.is_empty())
+                    {
+                        out.insert("object:missingNativeIdentity");
+                    }
+                }
+                NodeKind::Image { .. } => {
+                    out.insert("node:imageAttributesOrAttachment");
+                }
+                NodeKind::File { .. } => {
+                    out.insert("node:fileTitle");
+                }
+                NodeKind::Equation { .. } => {
+                    out.insert("node:inlineEquation");
+                }
+                NodeKind::Video { .. } => {
+                    out.insert("node:video");
+                }
+                NodeKind::Audio { .. } => {
+                    out.insert("node:audio");
+                }
+                NodeKind::Bookmark { .. } => {
+                    out.insert("node:bookmark");
+                }
+                NodeKind::EntityEmbed { .. } => {
+                    out.insert("node:entityEmbed");
+                }
+                NodeKind::Drawing { .. } => {
+                    out.insert("node:drawing");
+                }
+                NodeKind::Custom { .. } => {
+                    out.insert("node:customExtension");
+                }
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    walk(&doc.nodes, &mut out);
+    out.into_iter().collect()
+}
+
 fn project_nodes(nodes: &[Node], indent: usize, out: &mut Vec<Value>) -> Result<()> {
     for node in nodes {
         match &node.kind {
@@ -317,14 +520,37 @@ fn project_nodes(nodes: &[Node], indent: usize, out: &mut Vec<Value>) -> Result<
                 content,
                 attrs,
             } => {
-                if content.utf16_len() == 0 {
-                    return Err("Empty heading cannot be represented in V2".into());
+                let extra = if content.utf16_len() == 0 {
+                    let edge_marks = node
+                        .native
+                        .as_ref()
+                        .and_then(|layout| layout.lines.first())
+                        .map(|line| line.terminator.as_slice())
+                        .unwrap_or_default();
+                    let has_heading_edge = edge_marks
+                        .iter()
+                        .any(|mark| mark.kind == "heading" && mark.value == level.to_string());
+                    let has_attrs_edge = attrs.as_ref().is_none_or(|attrs| {
+                        edge_marks
+                            .iter()
+                            .any(|mark| mark.kind == "headingAttrs" && &mark.value == attrs)
+                    });
+                    if !has_heading_edge || !has_attrs_edge {
+                        return Err("Empty heading marks have no V2 native representation".into());
+                    }
+                    None
+                } else {
+                    let mut extra = vec![("heading", level.to_string())];
+                    if let Some(attrs) = attrs {
+                        extra.push(("headingAttrs", attrs.clone()));
+                    }
+                    Some(extra)
+                };
+                if let Some(extra) = extra {
+                    push_text_block(&node.id, "heading", content, "", Some(extra), out)?;
+                } else {
+                    push_text_block(&node.id, "heading", content, "", None, out)?;
                 }
-                let mut extra = vec![("heading", level.to_string())];
-                if let Some(attrs) = attrs {
-                    extra.push(("headingAttrs", attrs.clone()));
-                }
-                push_text_block(&node.id, "heading", content, "", Some(extra), out)?;
             }
             NodeKind::BulletList { items } => project_list(items, indent, '•', 1, out)?,
             NodeKind::OrderedList { start, items } => {
@@ -396,18 +622,25 @@ fn project_nodes(nodes: &[Node], indent: usize, out: &mut Vec<Value>) -> Result<
                         }
                     });
                     let mut marks = meta.map(|m| m.marks.clone()).unwrap_or_default();
+                    let has_native_fence = marks.iter().any(|mark| mark.kind == "fence");
                     let length = text.encode_utf16().count();
                     if length > 0 {
-                        marks.push(Run {
-                            kind: "fence".into(),
-                            start: 0,
-                            length,
-                            value: language.clone(),
-                        });
-                    } else if node.native.as_ref().is_some_and(|n| {
-                        index + 1 < n.lines.len()
-                            || meta.is_some_and(|m| m.terminator.iter().any(|r| r.kind == "fence"))
-                    }) {
+                        if !has_native_fence {
+                            marks.push(Run {
+                                kind: "fence".into(),
+                                start: 0,
+                                length,
+                                value: language.clone(),
+                            });
+                        }
+                    } else if !has_native_fence
+                        && !meta
+                            .is_some_and(|m| m.terminator.iter().any(|mark| mark.kind == "fence"))
+                        && node
+                            .native
+                            .as_ref()
+                            .is_some_and(|n| index + 1 < n.lines.len())
+                    {
                         marks.push(Run {
                             kind: "fence".into(),
                             start: 0,
@@ -415,7 +648,13 @@ fn project_nodes(nodes: &[Node], indent: usize, out: &mut Vec<Value>) -> Result<
                             value: language.clone(),
                         });
                     } else {
-                        return Err("Empty final fenced line has no native representation".into());
+                        let has_terminator_fence = meta
+                            .is_some_and(|m| m.terminator.iter().any(|mark| mark.kind == "fence"));
+                        if length == 0 && !has_native_fence && !has_terminator_fence {
+                            return Err(
+                                "Empty final fenced line has no native representation".into()
+                            );
+                        }
                     }
                     out.push(json!({"id":id,"kind":"code","text":text,"marks":marks,"objects":[]}));
                 }
@@ -857,9 +1096,13 @@ pub fn migrate_from_v2(rich_blocks: &Value) -> Result<DocumentV3> {
         if matches!(
             block.kind.as_str(),
             "media" | "image" | "equation" | "diagram" | "table"
-        ) && (block.objects.len() != 1 || strip_trailing_nl(&block.text) != "\u{fffc}")
-        {
-            return Err("Invalid standalone native object".into());
+        ) {
+            if block.objects.len() != 1 {
+                return Err("Standalone block must contain exactly one object".into());
+            }
+            if strip_trailing_nl(&block.text) != "\u{fffc}" {
+                return Err("Standalone object text mismatch".into());
+            }
         }
         if !block.objects.is_empty() && matches!(block.kind.as_str(), "code" | "divider") {
             return Err("Cannot discard objects in code or divider".into());
@@ -903,12 +1146,7 @@ pub fn migrate_from_v2(rich_blocks: &Value) -> Result<DocumentV3> {
                                 terminator: vec![],
                                 id: b.id.clone(),
                                 prefix: String::new(),
-                                marks: b
-                                    .marks
-                                    .iter()
-                                    .filter(|r| r.kind != "fence")
-                                    .cloned()
-                                    .collect(),
+                                marks: b.marks.clone(),
                             })
                             .collect(),
                     }),
@@ -1450,6 +1688,19 @@ mod prefix_tests {
     use super::*;
 
     #[test]
+    fn projection_blockers_report_static_custom_callout_category() {
+        let doc = DocumentV3::new(vec![Node {
+            native: None,
+            id: NodeId::new("callout"),
+            kind: NodeKind::Callout {
+                variant: CalloutVariant::Custom("private-value-not-reported".into()),
+                children: vec![Node::paragraph("paragraph", "text")],
+            },
+        }]);
+        assert_eq!(projection_blockers(&doc), vec!["callout:customVariant"]);
+    }
+
+    #[test]
     fn prefixes_toggle_force_and_preserve_checkbox_state() {
         let lines = vec!["  ☑ done\n".to_owned(), "plain".to_owned()];
         let patches = plan_list_prefixes(&lines, "checklist").unwrap();
@@ -1505,6 +1756,45 @@ mod prefix_tests {
 #[cfg(test)]
 mod cutover_tests {
     use super::*;
+
+    #[test]
+    fn empty_headings_keep_heading_level_and_line_terminator() -> Result<()> {
+        let fixtures = [json!([
+            {"id":"level-two","kind":"heading","text":"\n","marks":[{"kind":"heading","value":"2","start":0,"length":1}],"objects":[]},
+            {"id":"after","kind":"paragraph","text":"next","marks":[],"objects":[]}
+        ])];
+        for blocks in fixtures {
+            let body: String = blocks
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect();
+            let mut row = json!({"richVersion":2,"richBlocks":blocks,"body":body});
+            crate::rich::upgrade_document(&mut row)?;
+            assert_eq!(row["richBlocks"], blocks);
+            let doc = migrate_from_v2(&blocks)?;
+            assert_eq!(project_to_v2(&doc, &body)?, Some(blocks));
+            assert!(!projection_blockers(&doc).contains(&"heading:empty"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn code_fence_marks_keep_original_ranges_and_line_boundaries() -> Result<()> {
+        for length in [3, 7] {
+            let blocks = json!([
+                {"id":"code","kind":"code","text":"abcdef\n","marks":[{"kind":"fence","value":"swift","start":0,"length":length}],"objects":[]},
+                {"id":"after","kind":"paragraph","text":"next","marks":[],"objects":[]}
+            ]);
+            let mut row = json!({"richVersion":2,"richBlocks":blocks,"body":"abcdef\nnext"});
+            crate::rich::upgrade_document(&mut row)?;
+            assert_eq!(row["richBlocks"], blocks);
+            let doc = migrate_from_v2(&blocks)?;
+            assert_eq!(project_to_v2(&doc, "abcdef\nnext")?, Some(blocks));
+        }
+        Ok(())
+    }
 
     #[test]
     fn list_marks_span_marker_surrogate_pair_and_line_break() -> Result<()> {

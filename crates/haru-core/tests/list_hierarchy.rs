@@ -104,7 +104,10 @@ fn bounded_four_level_hierarchy_and_atomic_lifecycle() {
         }),
     );
     let loaded = call(&path, json!({"action": "load"}));
-    assert_eq!(loaded["listTree"]["nodes"]["group:p2"]["parentID"], "group:l2");
+    assert_eq!(
+        loaded["listTree"]["nodes"]["group:p2"]["parentID"],
+        "group:l2"
+    );
     assert_eq!(loaded["listTree"]["nodes"]["group:p2"]["depth"], 3);
     assert!(loaded["listTree"]["nodes"].get("group:p1").is_none());
 
@@ -131,8 +134,14 @@ fn bounded_four_level_hierarchy_and_atomic_lifecycle() {
         "modified": 1_700_000_000.0,
         "revision": 1
     });
-    call(&path, json!({"action": "save", "data": t_parent.to_string()}));
-    call(&path, json!({"action": "save", "data": t_child.to_string()}));
+    call(
+        &path,
+        json!({"action": "save", "data": t_parent.to_string()}),
+    );
+    call(
+        &path,
+        json!({"action": "save", "data": t_child.to_string()}),
+    );
 
     // Trash l2 with promoteChildren: l2 and t_parent go to Trash; l3 and t_child survive under l1
     call(
@@ -173,7 +182,8 @@ fn recursive_summary_uses_combined_counts_not_averaged_percentages() {
     let mut tasks = Vec::new();
     // 90/100 in Haru Tasks
     for i in 0..100 {
-        let mut t = json!({"id": format!("t-{i}"), "collectionID": "group:tasks", "trashed": false});
+        let mut t =
+            json!({"id": format!("t-{i}"), "collectionID": "group:tasks", "trashed": false});
         if i < 90 {
             t["completed"] = json!(100.0);
         } else if i == 90 {
@@ -184,7 +194,8 @@ fn recursive_summary_uses_combined_counts_not_averaged_percentages() {
     }
     // 1/10 in Haru Notes
     for i in 0..10 {
-        let mut t = json!({"id": format!("n-{i}"), "collectionID": "group:notes", "trashed": false});
+        let mut t =
+            json!({"id": format!("n-{i}"), "collectionID": "group:notes", "trashed": false});
         if i == 0 {
             t["completed"] = json!(100.0);
         }
@@ -216,8 +227,12 @@ fn concurrent_offline_moves_converge_across_replicas() {
 
     let mut store_a = Store::open(&p_a, Domain::Tasks).unwrap();
     let mut store_b = Store::open(&p_b, Domain::Tasks).unwrap();
-    store_a.sync(&json!({"action": "syncBind", "account": "acc"})).unwrap();
-    store_b.sync(&json!({"action": "syncBind", "account": "acc"})).unwrap();
+    store_a
+        .sync(&json!({"action": "syncBind", "account": "acc"}))
+        .unwrap();
+    store_b
+        .sync(&json!({"action": "syncBind", "account": "acc"}))
+        .unwrap();
 
     // Seed two root lists on A and replicate to B.
     let la = json!({"id":"group:a","kind":"project","name":"A","body":"","revision":1});
@@ -233,7 +248,9 @@ fn concurrent_offline_moves_converge_across_replicas() {
         }
     };
 
-    let pending = store_a.sync(&json!({"action": "syncPending", "account": "acc"})).unwrap();
+    let pending = store_a
+        .sync(&json!({"action": "syncPending", "account": "acc"}))
+        .unwrap();
     import_all(&mut store_b, &pending);
 
     // Offline conflict: A moves B under A; B moves A under B.
@@ -248,8 +265,12 @@ fn concurrent_offline_moves_converge_across_replicas() {
     store_b.save(&la_on_b).unwrap();
 
     // Exchange updates in both directions.
-    let pend_a = store_a.sync(&json!({"action": "syncPending", "account": "acc"})).unwrap();
-    let pend_b = store_b.sync(&json!({"action": "syncPending", "account": "acc"})).unwrap();
+    let pend_a = store_a
+        .sync(&json!({"action": "syncPending", "account": "acc"}))
+        .unwrap();
+    let pend_b = store_b
+        .sync(&json!({"action": "syncPending", "account": "acc"}))
+        .unwrap();
     import_all(&mut store_b, &pend_a);
     import_all(&mut store_a, &pend_b);
 

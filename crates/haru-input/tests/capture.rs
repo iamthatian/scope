@@ -291,9 +291,21 @@ fn spans_carry_independent_parsed_fields() {
             .find(|span| span["text"] == text)
             .unwrap_or_else(|| panic!("missing span {text}: {p}"))
     };
-    assert_eq!(by_text("tomorrow")["fields"]["taskDate"]["kind"], "day", "{p}");
-    assert_eq!(by_text("3pm")["fields"]["taskDate"]["kind"], "instant", "{p}");
-    assert_eq!(by_text("Friday")["fields"]["taskDate"]["kind"], "day", "{p}");
+    assert_eq!(
+        by_text("tomorrow")["fields"]["taskDate"]["kind"],
+        "day",
+        "{p}"
+    );
+    assert_eq!(
+        by_text("3pm")["fields"]["taskDate"]["kind"],
+        "instant",
+        "{p}"
+    );
+    assert_eq!(
+        by_text("Friday")["fields"]["taskDate"]["kind"],
+        "day",
+        "{p}"
+    );
     // The aggregate title-level date still honors ordering semantics.
     assert_eq!(p["fields"]["taskDate"]["kind"], "instant", "{p}");
 }
@@ -309,7 +321,10 @@ fn multiword_wiki_references_stay_one_token() {
     let quoted = plan(Tasks, json!({"body":"Read [[\"Review Haru\"","caret":20}));
     assert_eq!(quoted["matches"][0]["id"], "note", "{quoted}");
     let body = plan(Tasks, json!({"body":"[[Review Haru"}));
-    assert_eq!(body["matches"][0]["insert"], "[Review Haru](note)", "{body}");
+    assert_eq!(
+        body["matches"][0]["insert"], "[Review Haru](note)",
+        "{body}"
+    );
 }
 
 #[test]

@@ -53,7 +53,12 @@ pub fn haru_protected_command(input: String, key: Vec<u8>) -> String {
 /// Open only a caller-owned private copy, run the storage upgrade, and return
 /// aggregate validation data. Key material never leaves this process.
 #[uniffi::export]
-pub fn haru_v3_dry_run(domain: String, source_path: String, work_path: String, key: Vec<u8>) -> String {
+pub fn haru_v3_dry_run(
+    domain: String,
+    source_path: String,
+    work_path: String,
+    key: Vec<u8>,
+) -> String {
     let key = zeroize::Zeroizing::new(key);
     let run = || -> Result<serde_json::Value, String> {
         let source = std::path::Path::new(&source_path);
@@ -94,8 +99,9 @@ pub fn haru_v3_dry_run(domain: String, source_path: String, work_path: String, k
             "Journal" => haru_model::Domain::Journal,
             _ => return Err("Unknown library domain".into()),
         };
-        let before = haru_storage::Store::inspect_encrypted_content_totals(&source_path, domain, &key)
-            .map_err(|error| error.to_string())?;
+        let before =
+            haru_storage::Store::inspect_encrypted_content_totals(&source_path, domain, &key)
+                .map_err(|error| error.to_string())?;
         let expected_app_id = match domain {
             haru_model::Domain::Tasks => 101,
             haru_model::Domain::Notes => 102,
@@ -106,8 +112,9 @@ pub fn haru_v3_dry_run(domain: String, source_path: String, work_path: String, k
         }
         haru_storage::Store::copy_encrypted_snapshot(&source_path, &work_path, &key)
             .map_err(|error| error.to_string())?;
-        let copied = haru_storage::Store::inspect_encrypted_content_totals(&work_path, domain, &key)
-            .map_err(|error| error.to_string())?;
+        let copied =
+            haru_storage::Store::inspect_encrypted_content_totals(&work_path, domain, &key)
+                .map_err(|error| error.to_string())?;
         if before != copied {
             return Err("SQLCipher copy did not preserve source snapshot totals".into());
         }
@@ -119,15 +126,32 @@ pub fn haru_v3_dry_run(domain: String, source_path: String, work_path: String, k
         drop(store);
         let after = haru_storage::Store::inspect_encrypted_content_totals(&work_path, domain, &key)
             .map_err(|error| error.to_string())?;
-        if before.rows != after.rows
-            || before.revision_sum != after.revision_sum
-            || before.attachment_references != after.attachment_references
+        let conservation =
+            haru_storage::verify_encrypted_migration_copy(&source_path, &work_path, domain, &key)
+                .map_err(|error| {
+                    format!(
+                        "{error}; copy_summary schema={} rows={} documents={} typed_rows={} v3={} legacy={} recovery_tickets={} recovery_reasons={} promotion_diagnostics={}",
+                        summary.schema,
+                        summary.rows,
+                        summary.documents,
+                        summary.typed_rows,
+                        summary.v3,
+                        summary.legacy,
+                        summary.recovery_tickets,
+                        summary.recovery_reasons.join(","),
+                        summary.promotion_diagnostics.join(",")
+                    )
+                })?;
+        if before.rows + conservation.added_rows as i64 != after.rows
+            || before.revision_sum + conservation.added_revision_sum != after.revision_sum
+            || before.attachment_references + conservation.attachment_references_proven as i64
+                != after.attachment_references
             || before.media_rows != after.media_rows
             || before.media_bytes != after.media_bytes
             || after.integrity != "ok"
         {
             return Err(format!(
-                "V3 conversion conservation failed: before_rows={} after_rows={} before_revision_sum={} after_revision_sum={} before_attachment_refs={} after_attachment_refs={} before_media_rows={} after_media_rows={} before_media_bytes={} after_media_bytes={} after_integrity={}",
+                "V3 conversion conservation failed: before_rows={} after_rows={} before_revision_sum={} after_revision_sum={} before_attachment_refs={} after_attachment_refs={} before_media_rows={} after_media_rows={} before_media_bytes={} after_media_bytes={} after_integrity={} prior_rows={} preserved_prior_rows={} added_rows={} added_revision_sum={} recovery_ticket_proofs={} existing_row_attachment_references_proven={} added_row_attachment_references_proven={} attachment_references_proven={} removed_prior_rows={} changed_prior_rows={} recovery_rejections={} tombstone_conflicts={} media_references_missing={} media_digest_mismatches={} prior_row_checks={:?} proof_result={}",
                 before.rows,
                 after.rows,
                 before.revision_sum,
@@ -138,7 +162,23 @@ pub fn haru_v3_dry_run(domain: String, source_path: String, work_path: String, k
                 after.media_rows,
                 before.media_bytes,
                 after.media_bytes,
-                after.integrity
+                after.integrity,
+                conservation.prior_rows,
+                conservation.preserved_prior_rows,
+                conservation.added_rows,
+                conservation.added_revision_sum,
+                conservation.recovery_ticket_proofs,
+                conservation.existing_row_attachment_references_proven,
+                conservation.added_row_attachment_references_proven,
+                conservation.attachment_references_proven,
+                conservation.removed_prior_rows,
+                conservation.changed_prior_rows,
+                conservation.recovery_rejections,
+                conservation.tombstone_conflicts,
+                conservation.media_references_missing,
+                conservation.media_digest_mismatches,
+                conservation.prior_row_checks,
+                conservation.result
             ));
         }
         if summary.schema != 16
@@ -148,7 +188,7 @@ pub fn haru_v3_dry_run(domain: String, source_path: String, work_path: String, k
             || summary.recovery_only
         {
             return Err(format!(
-                "Copied library did not pass V3 validation: schema={} rows={} documents={} typed_rows={} v3={} legacy={} invalid={} recovery_tickets={} recovery_only={} recovery_reasons={}",
+                "Copied library did not pass V3 validation: schema={} rows={} documents={} typed_rows={} v3={} legacy={} invalid={} recovery_tickets={} recovery_only={} recovery_reasons={} promotion_diagnostics={}",
                 summary.schema,
                 summary.rows,
                 summary.documents,
@@ -158,7 +198,8 @@ pub fn haru_v3_dry_run(domain: String, source_path: String, work_path: String, k
                 summary.invalid,
                 summary.recovery_tickets,
                 summary.recovery_only,
-                summary.recovery_reasons.join(",")
+                summary.recovery_reasons.join(","),
+                summary.promotion_diagnostics.join(",")
             ));
         }
         serde_json::to_value(serde_json::json!({
@@ -175,6 +216,7 @@ pub fn haru_v3_dry_run(domain: String, source_path: String, work_path: String, k
             "media_bytes": summary.media_bytes,
             "revision_sum": summary.revision_sum,
             "attachment_references": summary.attachment_references,
+            "conservation": conservation,
             "integrity": after.integrity,
             "conservation": "passed"
         }))
