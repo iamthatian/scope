@@ -2,7 +2,7 @@
 import SwiftUI
 
 extension TaskList {
-  var scheduleScope: String { viewKey }
+  var scheduleScope: String { viewPlaceKey }
   var scheduleGrouping: String {
     get {
       if let saved = timelineGroup { return saved }
@@ -28,26 +28,26 @@ extension TaskList {
 
 struct ScheduleDisplay: View {
   @ObservedObject var w: TaskList
-  @SwiftUI.State private var showing = false
   var body: some View {
-    Button { showing.toggle() } label: {
-      Label("Display", systemImage: "slider.horizontal.3").labelStyle(.iconOnly)
-        .haruToolPill(active: showing, tint: Kind.tasks.tint)
-    }.buttonStyle(.plain).fixedSize().haruTooltip(command: .display)
-      .haruAnchoredPopover(id: "schedule-display", isPresented: $showing) {
-        VStack(alignment: .leading, spacing: 10) {
-          HaruPropertyRow(label: "Group by", labelWidth: 72) {
-            HaruSelect(label: "Group by", selection: w.scheduleGrouping,
-              options: ["None", "List", "Section", "Status", "Priority"].map {
-                HaruSelectionOption(id: $0, title: $0)
-              }, variant: .subtle, scale: .compact, popoverID: "schedule-group", expand: true,
-              allowNesting: true) { w.scheduleGrouping = $0 }
-          }
-          Toggle("Color by list", isOn: $w.timelineColors)
-          Toggle("Show completed", isOn: $w.timelineCompleted)
-          Toggle("Shade weekends", isOn: $w.timelineWeekends)
-        }.toggleStyle(.switch).controlSize(.small).padding(12).frame(width: 240)
+    VStack(alignment: .leading, spacing: 10) {
+      HaruPropertyRow(label: "Group by", labelWidth: 72) {
+        HaruSelect(label: "Group by", selection: w.scheduleGrouping,
+          options: ["None", "List", "Section", "Status", "Priority"].map {
+            HaruSelectionOption(id: $0, title: $0)
+          }, variant: .subtle, scale: .compact, popoverID: "schedule-group", expand: true,
+          allowNesting: true) { w.scheduleGrouping = $0 }
       }
+      HaruPropertyRow(label: "Scale", labelWidth: 72) {
+        let options = [HaruSelectionOption<Double?>(id: nil, title: "Default")]
+          + ScheduleZoom.allCases.map { HaruSelectionOption<Double?>(id: Double($0.rawValue), title: $0.title) }
+        HaruSelect(label: "Scale", selection: w.timelineScale, options: options,
+          variant: .subtle, scale: .compact, popoverID: "schedule-scale", expand: true,
+          allowNesting: true) { w.timelineScale = $0 }
+      }
+      HaruSwitch(title: "Color by list", isOn: $w.timelineColors, scale: .compact)
+      HaruSwitch(title: "Show completed", isOn: $w.timelineCompleted, scale: .compact)
+      HaruSwitch(title: "Shade weekends", isOn: $w.timelineWeekends, scale: .compact)
+    }
   }
 }
 

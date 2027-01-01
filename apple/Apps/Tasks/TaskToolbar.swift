@@ -236,46 +236,13 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
         }
       }
     } else if !hideSecondaryTools {
-      if w.layout != .matrix {
-        let active = w.layout == .board ? (w.boardGrouping != "Status" || w.boardLanes != "None" ||
-          w.boardProperties != .defaultBoard || w.boardHidden || !w.hiddenBoardColumnIDs.isEmpty) :
-          (w.filter.grouping != nil || w.filter.sort != nil || (w.currentListHasChildren && !w.includeSublists) ||
-          (w.scope == .all && w.group.isEmpty && !w.nestSubtasksInList) ||
-          w.listProperties != .defaultList)
-        button("display", "Display", "slider.horizontal.3", "", take(34), 34, active: active, pill: true) { bar, b in
-          if bar.w.layout == .board, let desktop = bar.w.taskWindow {
-            desktop.toggleSettings(bar.w, at: b.convert(b.bounds, to: desktop))
-          } else { bar.showPopover(TaskListDisplay(w: bar.w), from: b) }
-        }
+      button("display", "Display", "slider.horizontal.3", "", take(34), 34, pill: true) { bar, b in
+        bar.showPopover(TaskDisplayPopover(w: bar.w), from: b)
       }
       let filters = w.filterConditions
       let filterWidth: CGFloat = filters.isEmpty ? 42 : 64
       button("filter", "Filter", "line.3.horizontal.decrease.circle", filters.isEmpty ? "" : String(filters.count),
         take(filterWidth), filterWidth, active: !filters.isEmpty, pill: true) { bar, b in bar.filters(b) }
-      let compact = bounds.width < 650
-      let layoutFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-      let layoutTitle = compact ? "" : w.layout.rawValue
-      let width = HeaderPillButton.measureWidth(
-        title: layoutTitle,
-        font: layoutFont,
-        leadingSymbol: w.layout.icon,
-        leadingConfig: .init(pointSize: 12.5, weight: .medium),
-        showsChevron: true
-      )
-      headerButton(
-        "layout",
-        label: "Layout",
-        title: layoutTitle,
-        x: take(width),
-        width: width,
-        font: layoutFont,
-        leadingSymbol: w.layout.icon,
-        showsChevron: true,
-        textColor: .secondaryLabelColor,
-        iconColor: .secondaryLabelColor,
-        chevronColor: .secondaryLabelColor,
-        toolTip: "Change task layout"
-      ) { bar, b in bar.layouts(b) }
       if w.attentionDrilldown != nil {
         button("clear", "Clear filter", "xmark.circle", "", take(32), 32) { bar, _ in bar.w.attentionDrilldown = nil }
       }
@@ -410,23 +377,6 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
         x += progressWidth + 6
       }
     }
-    if right - x > 25 && !w.savedViews.isEmpty {
-      let viewsFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
-      let viewsTitle = (w.selectedView?.name ?? "Default") + (w.viewModified ? " •" : "")
-      let viewsWidth = min(160, right - x, HeaderPillButton.measureWidth(title: viewsTitle, font: viewsFont, showsChevron: true))
-      headerButton(
-        "views",
-        label: "Views",
-        title: viewsTitle,
-        x: x,
-        width: viewsWidth,
-        font: viewsFont,
-        showsChevron: true,
-        textColor: .secondaryLabelColor,
-        chevronColor: .secondaryLabelColor,
-        toolTip: "Switch or save a view"
-      ) { bar, b in bar.views(b) }
-    }
     for (id, b) in buttons where !used.contains(id) { b.isHidden = true }
     for (id, b) in headerButtons where !usedHeaders.contains(id) { b.isHidden = true }
     if usedSeparators < separators.count {
@@ -449,8 +399,16 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     panel = BoardPanel(actions: actions, width: HaruMetrics.Menu.width, search: search)
     panel?.show(from: b, rect: b.bounds)
   }
+  private weak var configurationAnchor: NSView?
+  func dismissConfiguration() {
+    if configurationAnchor != nil { popup?.close() }
+    configurationAnchor = nil
+  }
   private func showPopover<V: View>(_ content: V, from b: NSView) {
+    let toggleOff = configurationAnchor === b && popup?.isShown == true
     popup?.close()
+    if toggleOff { return }
+    configurationAnchor = b
     let root = content
       .background(HaruColors.surfacePopover)
       .environment(\.haruAccent, Kind.tasks.tint)
@@ -482,21 +440,15 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
   }
   func popoverDidClose(_ notification: Notification) {
     if notification.object as? NSPopover === popup {
+      configurationAnchor = nil
       popup = nil
       if owner.focusPresented { owner.focusPresented = false }
     }
   }
-  private func layouts(_ b: NSView) {
-    var options: [TaskLayout] = [.list, .board, .calendar, .timeline, .matrix, .graph]
-    if !w.supportsTimeline { options.removeAll { $0 == .timeline } }
-    if w.currentProject != nil { options.append(.overview) }
-    menu(options.map { layout in BoardAction(layout.rawValue, layout.icon, selected: w.layout == layout) { [weak w] in
-      w?.layout = layout
-    } }, b)
-  }
   private func request(_ request: ProjectRequest) {
     NotificationCenter.default.post(name: ProjectRequest.notification, object: w, userInfo: ["request": request])
   }
+
   private func projectMenu(_ b: NSView) {
     guard let list = w.currentProject else { return }
     var actions = [
@@ -527,95 +479,10 @@ final class TaskToolbar: WindowDragArea, NSPopoverDelegate {
     prompt.window.initialFirstResponder = field
     prompt.beginSheetModal(for: window) { if $0 == .alertFirstButtonReturn { save(field.stringValue) } }
   }
-  private func views(_ b: NSView) {
-    let w = w
-    var actions = [BoardAction("Default") { w.selectView(nil) }]
-    if let selected = w.selectedView, w.viewModified {
-      actions += [BoardAction("Update " + selected.name) { w.saveView(named: selected.name, updating: selected) },
-        BoardAction("Revert changes") { w.selectView(selected) }]
-    }
-    let records = w.savedViews
-    for (i, record) in records.enumerated() {
-      actions.append(BoardAction(record.name, selected: w.selectedViewID == record.id) { w.selectView(record) })
-      var edit = [BoardAction("Rename") { [weak self] in self?.name("Rename", record.name) { w.renameView(record, to: $0) } },
-        BoardAction("Duplicate") { w.duplicateView(record) }, BoardAction("Delete") { _ = w.deleteView(record) }]
-      for j in [i - 1, i + 1] where records.indices.contains(j) {
-        edit.append(BoardAction(j < i ? "Move up" : "Move down") { _ = w.moveView(record.id, to: records[j].id) })
-      }
-      actions.append(BoardAction("Manage " + record.name, "ellipsis", children: edit))
-    }
-    actions.append(saveView())
-    menu(actions, b)
-  }
-  private func saveView() -> BoardAction {
-    BoardAction(w.selectedView == nil ? "New view…" : "Save as new view…") { [weak self] in
-      self?.name("Save view") { [w = self?.w] in w?.saveView(named: $0) }
-    }
-  }
-    private struct Option: Identifiable {
-      let id: String
-      let title: String
-      var rule: TaskRule?
-    }
-
-    private var categories: [Option] {
-      [
-        Option(id: "status", title: "Status"), Option(id: "priority", title: "Priority"),
-        Option(id: "tag", title: "Label"), Option(id: "collectionID", title: "List"),
-        Option(id: "date", title: "Due date"),
-        Option(id: "recurring", title: "Recurrence"), Option(id: "dependencies", title: "Dependencies"),
-        Option(id: "starred", title: "Pinned"), Option(id: "filesOnly", title: "With attachments")
-      ]
-    }
-
-    private func values(_ field: String) -> [Option] {
-      func choice(_ title: String, _ value: String = "", op: String = "is", exclude: Bool = false) -> Option {
-        Option(id: "\(op):\(value):\(exclude)", title: title,
-               rule: TaskRule(field: field, op: op, value: value, exclude: exclude))
-      }
-      switch field {
-      case "status":
-        var seen = Set<String>()
-        return (Stage.standard + w.catalog.groups(.project).flatMap { $0.planning?.stages ?? [] })
-          .filter { seen.insert($0.id).inserted }.map { choice($0.name, $0.id) }
-      case "priority":
-        return [choice("High", "3"), choice("Medium", "2"), choice("Low", "1"), choice("None", op: "empty")]
-      case "date":
-        return [choice("Overdue", "0", op: "before"), choice("Today", "0"), choice("Tomorrow", "1"),
-                choice("This week", "6", op: "through"), choice("No due date", op: "empty")]
-      case "recurring":
-        return [choice("Recurring"), choice("Non-recurring", exclude: true)]
-      case "dependencies":
-        return ["blocked", "blocking", "waiting", "available"].map {
-          let rule = TaskRule(field: $0)
-          return Option(id: $0, title: w.ruleConditionLabel(rule), rule: rule)
-        }
-      default:
-        return w.catalog.groups(field == "tag" ? .tag : .project).map { choice(w.catalog.label($0.id), $0.id) }
-      }
-    }
-
   private func filters(_ b: BoardButton) {
-    let w = w
-    var actions = [BoardAction("Reset", enabled: w.hasActiveFilter) { w.clearFilterCriteria() }]
-    for condition in w.filterConditions {
-      actions.append(BoardAction(condition.label, "xmark.circle") { w.replaceCondition(condition.id) })
-    }
-    for category in categories {
-      let children = values(category.id).compactMap { option -> BoardAction? in
-        guard let rule = option.rule else { return nil }
-        return BoardAction(option.title) { w.toggleFilterValue(rule) }
-      }
-      actions.append(BoardAction(category.title, children: children) {
-        if ["starred", "filesOnly"].contains(category.id) { w.replaceCondition(category.id) }
-      })
-    }
-    if w.canSaveView { actions.append(saveView()) }
-    actions.append(BoardAction("Advanced filter…") {
-      w.editingSearch = CollectionRecord(kind: .search, filter: w.filter.criteriaOnly, name: "")
-    })
-    menu(actions, b, search: "Search filters")
+    showPopover(TaskFilterPopover(w: w) { [weak self] in self?.dismissConfiguration() }, from: b)
   }
+
   private func focusTime() -> String {
     let task = owner.activeFocusTask
     guard let start = task?.focusStart ?? owner.standaloneFocus?.start else { return "" }

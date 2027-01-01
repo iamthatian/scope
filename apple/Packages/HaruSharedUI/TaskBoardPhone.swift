@@ -64,7 +64,6 @@
     @PlanningState var targetedColumnID: String?
     @PlanningState var targetedCardID: UUID?
     @PlanningState var dropDestination: TaskDropDestination?
-    @PlanningState private var showDisplayPopover = false
     private var dragScope: DropPresentationID {
       DropPresentationID(paneID: ObjectIdentifier(w), surface: "board")
     }
@@ -107,23 +106,6 @@
     }
     var body: some View {
       VStack(alignment: .leading, spacing: 14) {
-          HStack {
-            Button {
-              showDisplayPopover.toggle()
-            } label: {
-              Label("Display · \(Kind.tasks.groupingDisplayName(grouping))", systemImage: "slider.horizontal.3")
-                .font(HaruTypography.compactControlMedium)
-                .foregroundStyle(showDisplayPopover ? Kind.tasks.tint : HaruColors.textSecondary)
-                .haruToolPill(active: showDisplayPopover, tint: Kind.tasks.tint)
-            }
-            .buttonStyle(.plain)
-            .haruTooltip(command: .display, description: Kind.tasks.groupingDisplayName(grouping))
-            .fixedSize()
-            .haruAnchoredPopover(id: "board-ios-display", isPresented: $showDisplayPopover) {
-              TaskBoardDisplay(w: w)
-            }
-            Spacer()
-          }
         if let e = w.error { Text(e).foregroundStyle(HaruColors.validationError).font(.callout) }
         GeometryReader { geo in
           let all = columns
@@ -143,10 +125,13 @@
             return AnyView(hiddenColumns(concealed, cards: cards).frame(width: width))
           }
             .onChange(of: firstColumn) {
-              if let firstColumn { w.boardColumns[w.viewKey] = firstColumn }
+              if let firstColumn { w.boardColumns[w.viewPlaceKey] = firstColumn }
+            }
+            .onChange(of: w.viewPlaceKey) {
+              firstColumn = w.boardColumns[w.viewPlaceKey] ?? visible.first?.id
             }
             .onChange(of: projection.isEmpty, initial: true) {
-              if let saved = w.boardColumns[w.viewKey], visible.contains(where: { $0.id == saved }) {
+              if let saved = w.boardColumns[w.viewPlaceKey], visible.contains(where: { $0.id == saved }) {
                 firstColumn = saved
               } else if geo.size.width < 500 && !projection.isEmpty {
                 firstColumn = visible.first { cards[$0.id] != nil }?.id

@@ -116,7 +116,7 @@ struct ScheduleGrid: View {
             }
         }
         .onAppear {
-          let key = openProject == nil ? w.viewKey : "portfolio"
+          let key = openProject == nil ? w.viewPlaceKey : "portfolio"
           positionKey = key
           if let position = w.timelinePositions[key] {
             anchor = position.date

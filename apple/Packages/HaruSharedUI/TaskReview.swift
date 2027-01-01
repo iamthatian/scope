@@ -48,144 +48,25 @@
     }
   }
 
-  #if os(iOS)
-    struct TaskOrderMenu: View {
-      @ObservedObject var w: TaskList
-      @SwiftUI.State private var presented = false
+  struct TaskDisplayButton: View {
+    @ObservedObject var w: TaskList
+    @SwiftUI.State private var showing = false
 
-      var body: some View {
-        Button { presented.toggle() } label: {
-          Label("Display options", systemImage: "slider.horizontal.3").labelStyle(.iconOnly)
-        }
-        .buttonStyle(.plain)
-        .haruTooltip("Display options")
-        .haruAnchoredPopover(id: "tasks-list-display", isPresented: $presented) {
-          ScrollView { TaskListDisplay(w: w) }
-            .presentationDetents([.large])
-        }
+    var body: some View {
+      Button { showing.toggle() } label: {
+        Label("Display", systemImage: "slider.horizontal.3").labelStyle(.iconOnly)
+          .haruToolPill(active: showing, tint: Kind.tasks.tint)
       }
-    }
-  #endif
-
-  #if os(macOS)
-  // NSPopover starts an ~88 MiB graphics pool even with a plain, empty
-  // AppKit content view. Keep this frequently used picker in a child panel.
-  private struct LayoutPanel<Contents: View>: NSViewRepresentable {
-    @Binding var presented: Bool
-    let contents: Contents
-
-    final class Panel: NSPanel {
-      override var canBecomeKey: Bool { true }
-      var cancel: (() -> Void)?
-      override func cancelOperation(_ sender: Any?) { cancel?() }
-    }
-
-    final class Anchor: NSView, NSWindowDelegate {
-      private var panel: Panel?
-      private var clickMonitor: Any?
-      var dismiss: (() -> Void)?
-      var root: AnyView?
-
-      override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        guard window != nil else { close(); return }
-        DispatchQueue.main.async { [weak self] in self?.show() }
+      .buttonStyle(.plain)
+      .haruTooltip(command: .display)
+      .haruAnchoredPopover(id: "tasks-display", isPresented: $showing) {
+        TaskDisplayPopover(w: w)
       }
-
-      private func show() {
-        guard let parent = window, let root, panel == nil else { return }
-        let host = NSHostingView(rootView: root)
-        let size = host.fittingSize
-        let anchor = parent.convertToScreen(convert(bounds, to: nil))
-        var frame = NSRect(x: anchor.midX - size.width / 2, y: anchor.minY - size.height - 5,
-          width: size.width, height: size.height)
-        if let screen = parent.screen?.visibleFrame {
-          frame.origin.x = max(screen.minX, min(frame.minX, screen.maxX - size.width))
-          frame.origin.y = max(screen.minY, min(frame.minY, screen.maxY - size.height))
-        }
-        let popup = Panel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
-          backing: .buffered, defer: false)
-        panel = popup
-        popup.isOpaque = false
-        popup.backgroundColor = .clear
-        popup.hasShadow = true
-        popup.isReleasedWhenClosed = false
-        popup.title = String(localized: "Display options")
-        popup.animationBehavior = .none
-        popup.contentView = host
-        popup.cancel = { [weak self] in self?.endPresentation() }
-        popup.delegate = self
-        parent.addChildWindow(popup, ordered: .above)
-        // A click delivered to an inactive window must not steal focus
-        // from another application and immediately lose it again.
-        if NSApp.isActive && parent.isKeyWindow {
-          popup.makeKeyAndOrderFront(nil)
-        } else {
-          popup.orderFront(nil)
-        }
-        clickMonitor = NSEvent.addLocalMonitorForEvents(
-          matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] event in
-          guard let self, let panel = self.panel, event.window !== panel else { return event }
-          let trigger = event.window === self.window && self.bounds.contains(
-            self.convert(event.locationInWindow, from: nil))
-          self.endPresentation()
-          // The trigger click already closed the picker.
-          return trigger && event.type == .leftMouseDown ? nil : event
-        }
-        NotificationCenter.default.addObserver(self, selector: #selector(endPresentation),
-          name: NSWindow.willStartLiveResizeNotification, object: parent)
-        NotificationCenter.default.addObserver(self, selector: #selector(endPresentation),
-          name: NSApplication.didResignActiveNotification, object: nil)
-      }
-
-      @objc private func endPresentation() { dismiss?() }
-      func windowDidResignKey(_ notification: Notification) { endPresentation() }
-
-      func close() {
-        NotificationCenter.default.removeObserver(self)
-        if let clickMonitor {
-          NSEvent.removeMonitor(clickMonitor)
-          self.clickMonitor = nil
-        }
-        guard let panel else { return }
-        panel.delegate = nil
-        panel.parent?.removeChildWindow(panel)
-        panel.orderOut(nil)
-        panel.contentView = nil
-        self.panel = nil
-      }
-
-      func refresh(_ view: AnyView) {
-        root = view
-        (panel?.contentView as? NSHostingView<AnyView>)?.rootView = view
-      }
-    }
-
-    func makeNSView(context: Context) -> Anchor { Anchor() }
-    func updateNSView(_ anchor: Anchor, context: Context) {
-      anchor.dismiss = { presented = false }
-      anchor.refresh(AnyView(contents.padding(13)
-        .background(HaruColors.surfacePopover, in: .rect(cornerRadius: 13))
-        .tint(Kind.tasks.tint).haruTooltipHost()
-        .environment(\.colorScheme, context.environment.colorScheme)))
-    }
-    static func dismantleNSView(_ anchor: Anchor, coordinator: ()) {
-      anchor.close()
-      anchor.root = nil
-      anchor.dismiss = nil
     }
   }
-  #endif
 
-  struct TaskLayoutPicker: View {
+  struct TaskDisplayPopover: View {
     @ObservedObject var w: TaskList
-    var compact = false
-    @SwiftUI.State private var isPresented = false
-
-    @Environment(\.haruPresentationCoordinator) private var coordinator
-    @Environment(\.haruTooltipCoordinator) private var tooltip
-    private let peer = "task-layout-picker"
 
     private var layoutOptions: [HaruSelectionOption<TaskLayout>] {
       var layouts: [TaskLayout] = [.list, .board, .timeline, .matrix, .graph]
@@ -206,77 +87,20 @@
     }
 
     var body: some View {
-      Button {
-        isPresented.toggle()
-      } label: {
-        HStack(spacing: 5) {
-          Image(systemName: w.layout.icon)
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.secondary)
-          if !compact { Text(w.layout.rawValue)
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(HaruColors.primaryTone(opacity: 0.85)) }
-          Image(systemName: "chevron.down")
-            .font(.system(size: 9.5, weight: .semibold))
-            .foregroundStyle(.tertiary)
-        }
-        .haruToolPill(active: isPresented, tint: Kind.tasks.tint)
-      }
-      .buttonStyle(.plain)
-      .haruTooltip(String(localized: "Display options"))
-      .fixedSize()
-      .accessibilityLabel("Layout: \(w.layout.rawValue)")
-      #if os(macOS)
-      .background {
-        if isPresented {
-          LayoutPanel(presented: $isPresented, contents: menu)
-            .onAppear {
-              tooltip?.dismiss(reason: .competingPresentation)
-              coordinator?.open(peerID: peer)
-            }
-            .onDisappear { coordinator?.close(peerID: peer) }
+      VStack(alignment: .leading, spacing: 16) {
+        HaruSelect(label: "Layout", selection: w.layout, options: layoutOptions,
+          variant: .subtle, scale: .compact, popoverID: "tasks-layout", expand: true,
+          allowNesting: true) { w.layout = $0 }
+          .frame(height: 32)
+        switch w.layout {
+        case .list: TaskListDisplay(w: w)
+        case .board: TaskBoardDisplay(w: w)
+        case .timeline: ScheduleDisplay(w: w)
+        default: EmptyView()
         }
       }
-      .onChange(of: coordinator?.activePeerID) { _, active in
-        if let active, active != peer { isPresented = false }
-      }
-      .onDisappear { isPresented = false }
-      #else
-      .haruAnchoredPopover(id: peer, isPresented: $isPresented) { menu }
-      #endif
-    }
-
-    private var menu: some View {
-      VStack(alignment: .leading, spacing: 4) {
-        HaruSelectionList(
-          options: layoutOptions,
-          selectedIDs: [w.layout],
-          onSelect: { layout in
-            w.layout = layout
-            isPresented = false
-          },
-          onDismiss: { isPresented = false }
-        )
-        Divider()
-        if w.group.isEmpty {
-          HaruButton("Use as Default for Task Views") {
-            w.useViewAsDefault()
-            isPresented = false
-          }
-        } else {
-          HaruButton("Use as Default for Projects") {
-            w.useViewAsDefault()
-            isPresented = false
-          }
-        }
-        HaruButton("Reset View to Default") {
-          w.resetView()
-          isPresented = false
-        }
-      }
-      .buttonStyle(.haru(.ghost, expand: true))
-      .padding(6)
-      .frame(width: 244)
+      .padding(15)
+      .frame(width: 316)
     }
   }
 
@@ -317,13 +141,11 @@
           surface(.list) { list() }
           surface(.board) {
             VStack(alignment: .leading, spacing: 12) {
-              TaskLayoutPicker(w: w)
               TaskBoard(w: w, open: navigate, embedded: true)
             }.padding(.horizontal)
           }
           surface(.matrix) {
             VStack(alignment: .leading, spacing: 12) {
-              TaskLayoutPicker(w: w)
               PriorityMatrix(w: w, open: navigate)
             }.padding(.horizontal)
           }

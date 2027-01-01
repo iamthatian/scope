@@ -7,15 +7,23 @@ struct LibraryPlaces: ViewModifier {
   @Environment(\.scenePhase) private var phase
   @SwiftUI.State private var resumed = false
 
+  private var placeKey: String {
+    #if TASKS
+      w.viewPlaceKey
+    #else
+      w.viewKey
+    #endif
+  }
+
   func body(content: Content) -> some View {
     content
       .onChange(of: w.ready, initial: true) {
         guard w.ready, !resumed else { return }
         resumed = true
-        w.resumePlaces(saved, key: w.viewKey, rows: w.visible)
+        w.resumePlaces(saved, key: placeKey, rows: w.visible)
       }
       .onChange(of: phase) {
-        if phase != .active && w.ready { saved = w.scenePlaces(w.viewKey) }
+        if phase != .active && w.ready { saved = w.scenePlaces(placeKey) }
       }
   }
 }

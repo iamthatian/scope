@@ -234,7 +234,7 @@ struct SearchActions<Record: Entity>: View {
           }
           Text(categories.first { $0.id == category }?.title ?? "Filters").font(.headline)
           Spacer()
-          Button("Reset") { w.clearFilterCriteria(); category = nil; search = "" }
+          Button("Clear all") { w.clearFilterCriteria(); category = nil; search = "" }
             .disabled(!w.hasActiveFilter)
         }.padding(.horizontal, HaruMetrics.Menu.rowInset).frame(height: HaruMetrics.Menu.rowHeight)
         if category == nil && !conditions.isEmpty {
@@ -337,119 +337,125 @@ struct SearchActions<Record: Entity>: View {
     }
   }
 
-  struct TaskViewSelector: View {
+  enum TaskHeaderMetrics {
+    static let navigation: CGFloat = 44
+    static let strip: CGFloat = 32
+  }
+
+  struct TaskViewStrip: View {
     @ObservedObject var w: TaskList
-    @SwiftUI.State private var showing = false
     @SwiftUI.State private var naming = false
     @SwiftUI.State private var editing: CollectionRecord?
+    @SwiftUI.State private var conflict: CollectionRecord?
+    @SwiftUI.State private var deleting: CollectionRecord?
 
     var body: some View {
-      if !w.savedViews.isEmpty {
-        let name = w.selectedView?.name ?? String(localized: "Default")
-        NativeChoice(label: name, title: name, symbol: "chevron.down", placeholder: true,
-          action: { showing.toggle() })
-          .frame(maxWidth: 160, alignment: .leading)
-          .overlay(alignment: .trailing) {
-            if w.viewModified {
-              Circle().fill(Kind.tasks.tint).frame(width: 6, height: 6)
-                .accessibilityLabel("Unsaved changes").allowsHitTesting(false)
-            }
-          }
-        .accessibilityHint("Switch or manage saved views")
-        .haruAnchoredPopover(id: "tasks-saved-views", isPresented: $showing) {
-          if naming {
-            ViewNameForm(w: w, editing: editing) { naming = false; editing = nil }
-          } else {
-            choices
-          }
-        }
-        .onChange(of: showing) { if !showing { naming = false; editing = nil } }
-        .onChange(of: w.viewKey) { showing = false }
-      }
-    }
-
-    private var choices: some View {
-      VStack(alignment: .leading, spacing: 8) {
-        Text("Views in \(w.viewDestination)").font(.headline).lineLimit(1)
-        if let selected = w.selectedView, w.viewModified {
-          Text("Unsaved changes").foregroundStyle(.secondary)
-          NativePanel("Update \(selected.name)") {
-            if w.saveView(named: selected.name, updating: selected) { showing = false }
-          }
-          NativePanel("Revert changes") { w.selectView(selected); showing = false }
-          Divider()
-        }
-        choice(nil)
-        let records = w.savedViews
-        let order = records.map(\.id)
+      let records = w.savedViews
+      let order = records.map(\.id)
+      HStack(spacing: 6) {
         SavedViewSurface(order: order) { reorder in
           CalendarDragSurface {
-            TaskViewport {
-              VStack(spacing: 2) {
-                ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
-                  HStack {
-                    choice(record)
-                    NativeChoice(label: "View actions", title: "", symbol: "ellipsis",
-                      items: actions(records, at: index)).fixedSize()
+            ScrollViewReader { proxy in
+              ScrollView(.horizontal) {
+                HStack(spacing: 4) {
+                  pill(.defaultView, String(localized: "Default"))
+                    .contextMenu {
+                      if w.activeView == .defaultView {
+                        Button("Save as new view…") { naming = true }
+                        Button("Use as default for similar views") { w.useViewAsDefault() }
+                        Button("Reset to default") { w.resetView() }
+                      }
+                    }
+                  ForEach(records) { record in
+                    pill(.saved(record.id), record.name)
+                      .contextMenu { actions(record) }
+                      .savedViewReorder(record.id, name: record.name, session: reorder, order: order) {
+                        w.moveView($0, to: record.id)
+                      }
                   }
-                  .savedViewReorder(record.id, name: record.name, session: reorder, order: order) { w.moveView($0, to: record.id) }
+                  ForEach(w.temporaryViews, id: \.self) { identity in
+                    pill(identity, String(localized: "Untitled"), temporary: true)
+                  }
+                  Button(action: w.createTemporaryView) {
+                    Image(systemName: "plus").frame(width: 26, height: 26).contentShape(Rectangle())
+                  }.accessibilityLabel("New view").haruTooltip("New view")
                 }
               }
+              .scrollIndicators(.hidden)
+              .buttonStyle(.plain)
+              .font(HaruTypography.compactControl)
+              .lineLimit(1)
+              .onChange(of: w.activeView, initial: true) { _, id in proxy.scrollTo(id) }
+              .onChange(of: w.canSaveView) { proxy.scrollTo(w.activeView) }
             }
           }
         }
-        #if os(macOS)
-        .frame(height: min(260, CGFloat(records.count) * 30))
-        #else
-        .frame(height: min(260, CGFloat(records.count) * 48))
-        #endif
-        Divider()
-        NativePanel(w.selectedView == nil ? "New view…" : "Save as new view…") { naming = true }
-        if let error = w.error { Text(error).foregroundStyle(HaruColors.validationError) }
+        if case .temporary = w.activeView {
+          Button("Discard", action: w.discardTemporaryView)
+          Button("Save view…") { naming = true }
+        } else if w.viewModified || w.viewConflict {
+          Button("Revert", action: w.revertView)
+          Button("Save") {
+            if let record = w.selectedView {
+              if w.viewConflict { conflict = record }
+              else { w.saveView(named: record.name, updating: record) }
+            } else if w.hasActiveFilter { naming = true }
+            else { w.saveDefaultView() }
+          }
+        }
       }
       .font(HaruTypography.compactControl)
       .buttonStyle(.plain)
-      .padding(14)
-      .frame(width: 280)
-    }
-
-    private func actions(_ records: [CollectionRecord], at index: Int) -> [NativeChoice.Item] {
-      let id = records[index].id
-      func current() -> CollectionRecord? { w.savedViews.first { $0.id == id } }
-      var items: [NativeChoice.Item] = [
-        .init(title: "Rename…", symbol: "pencil") { if let record = current() { editing = record; naming = true } },
-        .init(title: "Duplicate", symbol: "plus.square.on.square") { if let record = current() { w.duplicateView(record) } }
-      ]
-      for neighbor in [index - 1, index + 1] where records.indices.contains(neighbor) {
-        let target = records[neighbor].id
-        let up = neighbor < index
-        items.append(.init(title: up ? "Move up" : "Move down", symbol: up ? "arrow.up" : "arrow.down") {
-          _ = w.moveView(id, to: target)
-        })
+      .lineLimit(1)
+      .frame(height: TaskHeaderMetrics.strip)
+      .haruAnchoredPopover(id: "tasks-view-name", isPresented: $naming) {
+        ViewNameForm(w: w, editing: editing) { naming = false }
       }
-      items.append(.init(title: "Delete view", symbol: "trash", destructive: true) {
-        if let record = current(), w.deleteView(record) && w.savedViews.isEmpty { showing = false }
-      })
-      return items
-    }
-
-    private func choice(_ record: CollectionRecord?) -> some View {
-      let name = record?.name ?? String(localized: "Default")
-      let selected = w.selectedViewID == record?.id
-      return HStack {
-        NativeChoice(label: name, title: name, symbol: selected ? "checkmark" : nil,
-          tint: Kind.tasks.tint, expand: true, action: {
-            if let record {
-              guard let current = w.savedViews.first(where: { $0.id == record.id }) else { return }
-              w.selectView(current)
-            } else { w.selectView(nil) }
-            showing = false
-          })
-          .accessibilityAddTraits(selected ? .isSelected : [])
-        if let record {
-          Text(record.viewPresentation?.layout ?? record.filter?.layout ?? "List").foregroundStyle(.secondary)
+      .onChange(of: naming) { if !naming { editing = nil } }
+      .onChange(of: w.viewKey) { naming = false }
+      .confirmationDialog("This view changed on another device", isPresented: present($conflict),
+        titleVisibility: .visible, presenting: conflict) { record in
+          Button("Save as new view…") { naming = true }
+          Button("Use incoming version") { w.revertView() }
+          Button("Replace incoming version", role: .destructive) {
+            w.saveView(named: record.name, updating: record, overwrite: true)
+          }
         }
+      .confirmationDialog("Delete view and discard its changes?", isPresented: present($deleting),
+        titleVisibility: .visible, presenting: deleting) { record in
+          Button("Delete view", role: .destructive) { w.deleteView(record) }
+        }
+    }
+
+    private func present(_ record: Binding<CollectionRecord?>) -> Binding<Bool> {
+      Binding(get: { record.wrappedValue != nil }, set: { if !$0 { record.wrappedValue = nil } })
+    }
+
+    private func pill(_ identity: TaskList.ViewIdentity, _ name: String, temporary: Bool = false) -> some View {
+      let selected = identity == w.activeView
+      let modified = w.modified(identity)
+      return Button { w.activateView(identity) } label: {
+        HStack(spacing: 5) {
+          Text(verbatim: name).italic(temporary)
+          if modified { Circle().frame(width: 5, height: 5) }
+        }
+        .padding(.horizontal, 10).frame(height: 27)
+        .background(HaruColors.primaryTone(opacity: selected ? 0.1 : 0), in: Capsule())
+        .contentShape(Capsule())
       }
+      .accessibilityAddTraits(selected ? .isSelected : [])
+      .accessibilityValue(modified ? Text("Unsaved changes") : Text(""))
+      .id(identity)
+    }
+
+    @ViewBuilder private func actions(_ record: CollectionRecord) -> some View {
+      Button("Rename…") { editing = record; naming = true }
+      Button("Duplicate") { w.duplicateView(record) }
+      if w.selectedViewID == record.id {
+        Button("Save as new view…") { naming = true }
+        if w.viewModified { Button("Revert changes", action: w.revertView) }
+      }
+      Button("Delete view", role: .destructive) { deleting = record }
     }
   }
 #endif

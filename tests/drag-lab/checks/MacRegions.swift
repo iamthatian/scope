@@ -16,7 +16,7 @@ struct PlacementProbe: NSViewRepresentable {
 
 private struct ObservedChoices: View {
   @ObservedObject var w: TaskList
-  var body: some View { TaskViewSelector(w: w).choices }
+  var body: some View { TaskViewStrip(w: w) }
 }
 
 private struct GapRows: View {

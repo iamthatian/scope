@@ -706,9 +706,15 @@ struct SearchContinuation<Record: Entity>: View {
   @Published var preferences = false
   @Published var filesVisible = false
   @Published var editingSearch: CollectionRecord?
+  var routesOwnCriteria: Bool { false }
+  func leavingRoute() {}
+  func criteriaWillChange() {}
+
   @Published var filter = SearchFilter() {
     willSet {
       guard newValue != filter else { return }
+      criteriaWillChange()
+      guard !routesOwnCriteria else { return }
       // Coalesce typing into one visit, but retain scope and tag edits even
       // when they happen while a search phrase is still present.
       var options = newValue
@@ -1092,6 +1098,7 @@ struct SearchContinuation<Record: Entity>: View {
       navigating = true
       changingRoute = false
       defer { navigating = false }
+      leavingRoute()
       namedView = target.namedView
       target.restore()
       returningToList = !target.showingDetail
@@ -1100,7 +1107,7 @@ struct SearchContinuation<Record: Entity>: View {
       searchActive = target.searchActive
       restoredSearch = true
       showingDetail = target.showingDetail
-      filter = target.filter
+      if !routesOwnCriteria { filter = target.filter }
       selection = target.selection.intersection(items.map(\.id))
       selecting = target.selecting
       anchor = target.anchor

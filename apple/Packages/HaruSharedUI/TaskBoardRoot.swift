@@ -74,7 +74,7 @@ struct BoardStyle: Equatable {
       hidden = w.boardHidden
       filter = w.filter
       day = Calendar.current.startOfDay(for: Date())
-      key = w.viewKey
+      key = w.viewPlaceKey
     }
   }
 
@@ -108,7 +108,7 @@ struct BoardStyle: Equatable {
     let input = Input(w)
     if loaded?.grouping != input.grouping || loaded?.key != input.key {
       composer = nil
-      selected = w.boardColumns[w.viewKey]
+      selected = w.boardColumns[w.viewPlaceKey]
       strip.resetPosition()
     }
     if loaded != input || projection.expires <= Date()
@@ -162,7 +162,7 @@ struct BoardStyle: Equatable {
       save: { [weak self] id in
         guard let self else { return }
         self.selected = id
-        self.w.boardColumns[self.w.viewKey] = id
+        self.w.boardColumns[self.w.viewPlaceKey] = id
       }, heading: { [weak self] i in
         guard let self, i < visible.count else { return nil }
         return self.heading(visible[i])

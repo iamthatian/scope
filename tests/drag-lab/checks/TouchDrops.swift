@@ -68,13 +68,11 @@ final class TouchDrops: XCTestCase {
     let today = app.buttons["Today"].firstMatch
     let studio = app.buttons["Studio"].firstMatch
     XCTAssertTrue(studio.waitForExistence(timeout: 4))
-    let top = focus.frame.midY
-    let middle = today.frame.midY
-    let bottom = studio.frame.midY
+    let leading = focus.frame.minX
     focus.press(forDuration: 0.65, thenDragTo: studio, withVelocity: .slow, thenHoldForDuration: 3)
-    XCTAssertEqual(today.frame.midY, top, accuracy: 1)
-    XCTAssertEqual(studio.frame.midY, middle, accuracy: 1)
-    XCTAssertEqual(focus.frame.midY, bottom, accuracy: 1)
+    XCTAssertEqual(today.frame.minX, leading, accuracy: 1)
+    XCTAssertLessThan(today.frame.midX, studio.frame.midX)
+    XCTAssertLessThan(studio.frame.midX, focus.frame.midX)
   }
 
   @MainActor func testComparison() throws {
@@ -110,9 +108,9 @@ final class TouchDrops: XCTestCase {
       let focus = app.buttons["Focus"].firstMatch
       let studio = app.buttons["Studio"].firstMatch
       drag(focus, studio)
-      XCTAssertGreaterThan(focus.frame.midY, studio.frame.midY, mode)
+      XCTAssertGreaterThan(focus.frame.midX, studio.frame.midX, mode)
       drag(focus, app.buttons["Today"].firstMatch)
-      XCTAssertLessThan(focus.frame.midY, app.buttons["Today"].firstMatch.frame.midY, mode)
+      XCTAssertLessThan(focus.frame.midX, app.buttons["Today"].firstMatch.frame.midX, mode)
       select("Hours")
       XCTAssertTrue(chip.waitForExistence(timeout: 3))
       let origin = app.coordinate(withNormalizedOffset: .zero)

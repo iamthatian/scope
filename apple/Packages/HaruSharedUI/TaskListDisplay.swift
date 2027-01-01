@@ -6,42 +6,6 @@
 
     var body: some View {
       VStack(alignment: .leading, spacing: 10) {
-        if w.currentListHasChildren {
-          HaruPropertyRow(label: "Scope", labelWidth: 72) {
-            HaruSelect(
-              label: "Scope",
-              selection: w.includeSublists,
-              options: [
-                HaruSelectionOption(id: true, title: "Include sublists"),
-                HaruSelectionOption(id: false, title: "This list only"),
-              ],
-              variant: .subtle,
-              scale: .compact,
-              popoverID: "tasks-display-scope",
-              expand: true,
-              allowNesting: true
-            ) { w.includeSublists = $0 }
-          }
-        }
-
-        if w.scope == .all && w.group.isEmpty {
-          HaruPropertyRow(label: "Subtasks", labelWidth: 72) {
-            HaruSelect(
-              label: "Subtasks",
-              selection: w.nestSubtasksInList,
-              options: [
-                HaruSelectionOption(id: true, title: "Nested"),
-                HaruSelectionOption(id: false, title: "Flat"),
-              ],
-              variant: .subtle,
-              scale: .compact,
-              popoverID: "tasks-display-subtasks",
-              expand: true,
-              allowNesting: true
-            ) { w.nestSubtasksInList = $0 }
-          }
-        }
-
         HaruPropertyRow(label: "Sort by", labelWidth: 72) {
           let sortOptions: [HaruSelectionOption<String?>] = [
             HaruSelectionOption(id: nil, title: "Default"),
@@ -99,8 +63,13 @@
           ) { w.statusLabelMode = $0 }
         }
 
-        Divider().overlay(HaruColors.borderSubtle)
 
+        if w.currentListHasChildren {
+          HaruSwitch(title: "Include sublists", isOn: $w.includeSublists, scale: .compact)
+        }
+        if w.scope == .all && w.group.isEmpty {
+          HaruSwitch(title: "Nested subtasks", isOn: $w.nestSubtasksInList, scale: .compact)
+        }
         let hasHabits = w.supportsHabitRows && !w.catalog.groups(.habit).isEmpty
         if hasHabits {
           HaruSwitch(title: "Show habits", isOn: $w.showHabits, scale: .compact)
@@ -110,8 +79,6 @@
         }
         TaskPropertyVisibility(title: "List properties", selection: $w.listProperties)
       }
-      .padding(12)
-      .frame(width: 310)
     }
   }
 #endif

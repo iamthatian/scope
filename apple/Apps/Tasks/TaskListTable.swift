@@ -283,6 +283,16 @@ import Observation
     private var guides: [Item: CALayer] = [:]
     private var guideExtents: [Item: CGRect] = [:]
 
+    private var hoveredGuide: Item?
+
+    func hoverGuide(at row: Int) {
+      let owner = hierarchy.owner(at: row, collapsed: parent.foldedTasks)
+      let next = owner.map { items[$0] }
+      guard hoveredGuide != next else { return }
+      hoveredGuide = next
+      paintHierarchy()
+    }
+
     // Reuse one underlay per visible guide and a single continuous wash.
     // The table's backing layer is flipped, just like projectedLayout().
     func paintHierarchy(displacing: Bool = false) {
@@ -306,6 +316,8 @@ import Observation
       let receiving = slotRow.flatMap { hierarchy.parents[$0] }
       let pending = dwellTimer != nil ? candidate.flatMap { occurrence($0) } : nil
       let active = pending ?? receiving
+      // Ordinary hover changes only guide contrast. Drag owns the entire underlay.
+      let hover = hasDragPresentation || active != nil ? nil : hoveredGuide
       // Keep following the outgoing branch until the wash has faded.
       let owner = active ?? washOwner.flatMap { branchRows[$0] }
       if let owner { rows.insert(owner) }
@@ -391,7 +403,7 @@ import Observation
           host.insertSublayer(layer, at: 0)
         }
         place(layer, geometry.guide, highlighted ? tint : .labelColor,
-          highlighted ? (pending == nil ? 0.85 : 0.32) : 0.135)
+          highlighted ? (pending == nil ? 0.85 : 0.32) : (hover == key ? 0.45 : 0.135))
         if opening {
           // Initially there may be less room than the guide's two end
           // clearances. Keep it at zero height until both ends fit.
@@ -1783,6 +1795,7 @@ private final class TaskTableView: NSTableView, HoverTarget {
 
   func movePointer(to point: CGPoint) {
     let index = row(at: convert(point, from: nil))
+    dropCoordinator?.hoverGuide(at: index)
     let cell = index < 0 ? nil : view(atColumn: 0, row: index, makeIfNecessary: false) as? AppKitTaskCell
     if hoveredCell !== cell {
       hoveredCell?.clearHover()
@@ -1792,6 +1805,7 @@ private final class TaskTableView: NSTableView, HoverTarget {
   }
 
   func clearHover() {
+    dropCoordinator?.hoverGuide(at: -1)
     hoveredCell?.clearHover()
     hoveredCell = nil
   }
@@ -1839,105 +1853,30 @@ private final class TaskTableView: NSTableView, HoverTarget {
   override var acceptsFirstResponder: Bool { false }
 }
 
-final class TaskListTable: NSView, NSTextFieldDelegate {
+final class TaskListTable: NSView {
   override var isFlipped: Bool { true }
   private let w: TaskList
   private var source: TaskTableSurface.Coordinator?
   private var scroll: NSScrollView?
   var tableViewForTesting: NSTableView? { scroll?.documentView as? NSTableView }
   var coordinatorForTesting: TaskTableSurface.Coordinator? { source }
-  private let add = BoardFlipped()
-  private let field = NSTextField()
   private let empty = ListAccessory()
-  private let completion = TaskCompletionController()
-  private var pendingContext = TaskCreationContext()
-  private var hasPendingContext = false
 
   init(w: TaskList) {
     self.w = w
     super.init(frame: .zero)
     wantsLayer = true
-    addSubview(add)
-    add.wantsLayer = true
-    add.layer?.cornerRadius = 9
-    let plus = BoardButton("", symbol: "plus") { [weak self] in self?.field.becomeFirstResponder() }
-    plus.frame = CGRect(x: 6, y: 4, width: 26, height: 30)
-    plus.contentTintColor = .secondaryLabelColor
-    plus.setAccessibilityLabel("Add task")
-    plus.haruTip = HaruTooltipContent(title: "Add task")
-    add.addSubview(plus)
-    field.isBordered = false
-    field.drawsBackground = false
-    // The containing add row draws the focus treatment while the text field
-    // remains the first responder. Avoid AppKit's separate editor ring.
-    field.focusRingType = .none
-    field.font = .systemFont(ofSize: 14)
-    field.placeholderString = "Add task"
-    field.delegate = self
-    add.addSubview(field)
     addSubview(empty)
-    completion.configure(library: w, excludingTaskID: nil, enableDuplicates: false) { [weak self] action in
-      guard let self else { return nil }
-      return TaskCompletionController.prepareAction(
-        action, from: self.pendingContext,
-        apply: { [weak self] context in
-          guard let self else { return }
-          self.pendingContext = context
-          self.hasPendingContext = context != TaskCreationContext()
-        }, in: self.w)
-    }
   }
   required init?(coder: NSCoder) { fatalError() }
 
-  func controlTextDidChange(_ note: Notification) {
-    guard let sender = note.object as? NSTextField, sender === field else { return }
-    completion.handleTextFieldChange(field)
-  }
-
-  func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
-    if completion.handleTextFieldCommand(command, textView: textView) { return true }
-    if command == #selector(cancelOperation(_:)) {
-      completion.dismiss()
-      field.stringValue = ""
-      pendingContext = TaskCreationContext()
-      hasPendingContext = false
-      window?.makeFirstResponder(nil)
-    } else if command == #selector(insertNewline(_:)) {
-      let ctx: TaskCreationContext? = hasPendingContext ? pendingContext : nil
-      if w.createInlineTask(field.stringValue, context: ctx) {
-        completion.dismiss()
-        field.stringValue = ""
-        pendingContext = TaskCreationContext()
-        hasPendingContext = false
-      }
-    } else { return false }
-    return true
-  }
-  func controlTextDidBeginEditing(_ note: Notification) { focus(true) }
-  func controlTextDidEndEditing(_ note: Notification) {
-    completion.titleFieldDidEndEditing()
-    focus(false)
-  }
-  private func focus(_ value: Bool) {
-    effectiveAppearance.performAsCurrentDrawingAppearance {
-      add.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(value ? 0.015 : 0.04).cgColor
-      add.layer?.borderColor = boardColor(Kind.tasks.tint).cgColor
-    }
-    add.layer?.borderWidth = value ? 1 : 0
-  }
   func deactivate() {
     source?.active = false
     (source?.table as? TaskTableView)?.clearHover()
-    if field.currentEditor() != nil { window?.makeFirstResponder(nil) }
   }
   func update(_ style: BoardStyle, sections: [TaskSection]? = nil) {
     let width = max(1, bounds.width - style.inspectorInset)
-    let top: CGFloat = w.canCapture ? 54 : 0
-    add.isHidden = !w.canCapture
-    add.frame = CGRect(x: 20, y: 8, width: max(1, width - 40), height: 38)
-    field.frame = CGRect(x: 32, y: 10, width: max(1, width - 84), height: 20)
-    focus(field.currentEditor() != nil)
-    let area = CGRect(x: 0, y: top, width: bounds.width, height: max(1, bounds.height - top))
+    let area = bounds
     let habits = w.listHabitRows
     let grouped = w.listSections(with: habits)
     var rows = sections ?? grouped.sections

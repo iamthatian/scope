@@ -2,9 +2,13 @@
 set -euo pipefail
 cd "${0:A:h:h}"
 mkdir -p build/modules
-swiftc -parse-as-library -module-cache-path build/modules \
-  -D TASKS apple/Packages/HaruSharedUI/{WindowDragArea,TaskTitleField,TaskViewport,TaskCalendarGrid,ScheduleTracking,PopoverField,NativePanel,NativePopoverAnchor,SuggestionSurface}.swift \
-  apple/Packages/HaruUI/DesktopWorkspace.swift tests/ux/PanelSmoke.swift tests/ux/WorkspaceSmoke.swift \
+# The title field now uses task drafts and the picker uses shared domain colors.
+swiftc -parse-as-library -module-cache-path build/modules -D TASKS -D HARU_BENCH \
+  -whole-module-optimization -num-threads 4 -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
+  -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
+  build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit,HaruUI,HaruDocument,HaruSharedUI,HaruEditor}/*.swift \
+  apple/Apps/Tasks/*.swift tests/ux/PanelSmoke.swift tests/ux/WorkspaceSmoke.swift \
+  target/release/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3 \
   -o build/workspace-smoke
 build/workspace-smoke
 

@@ -266,11 +266,9 @@ struct PhoneHome: View {
             .font(.largeTitle.bold())
         })
       }
-      if w.scope != .trash && !w.isHistory {
+      if w.currentProject != nil && w.scope != .trash && !w.isHistory {
         top.append(Item(.controls) {
           HStack(spacing: 8) {
-            TaskLayoutPicker(w: w)
-            TaskOrderMenu(w: w)
             Spacer()
             if let project = w.currentProject {
               ProjectEllipsisButton(
@@ -422,8 +420,10 @@ struct PhoneHome: View {
     ToolbarItemGroup(placement: .topBarLeading) {
 
       #if TASKS
-        TaskViewSelector(w: w)
-        TaskFilterButton(w: w, showFilterPopover: $showingFilters)
+        if !w.isHistory && !w.isHabitScope && w.scope != .trash {
+          TaskFilterButton(w: w, showFilterPopover: $showingFilters)
+          TaskDisplayButton(w: w)
+        }
       #else
         Button { showingFilters.toggle() } label: {
           Label(
@@ -644,7 +644,6 @@ struct PhoneHome: View {
             }
           } else if w.layout == .overview, let project = w.currentProject, !w.selecting && w.scope != .trash {
             VStack(alignment: .leading, spacing: 12) {
-              TaskLayoutPicker(w: w)
               ProjectOverviewCanvas(w: w, project: project)
                 .id(project.id)
             }.padding(.horizontal)
@@ -654,7 +653,6 @@ struct PhoneHome: View {
               .id(w.viewKey)
           } else if let mode = w.layout.reviewMode, (!w.selecting || mode == .timeline) && w.scope != .trash && !w.isHistory {
             VStack(alignment: .leading, spacing: 12) {
-              HStack { TaskLayoutPicker(w: w); if mode == .timeline { ScheduleDisplay(w: w) } }
               TaskReview(
                 w: w,
                 mode: mode,
@@ -708,6 +706,11 @@ struct PhoneHome: View {
           itemList
         #endif
       }
+      #if TASKS
+        .safeAreaInset(edge: .top, spacing: 0) {
+          if w.canUseViews { TaskViewStrip(w: w).padding(.horizontal, 12) }
+        }
+      #endif
       .onChange(of: w.selecting) { extending = false }
       #if JOURNAL
         .onChange(of: w.day) {

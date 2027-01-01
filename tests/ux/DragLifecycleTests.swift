@@ -615,11 +615,25 @@ private func testSubtreeDragCarryAndEdgeCases() {
   let rootARow = coordinator.items.firstIndex(of: .task(0, rootA.id))!
   let original = coordinator.projectedLayout()
   let frames = coordinator.items.indices.map { table.rect(ofRow: $0) }
-  for hovered in [rootARow, rootARow + 1, rootARow + 2, -1] {
+  window.contentView?.wantsLayer = true
+  table.scrollToVisible(frames[rootARow].union(frames[rootARow + 3]))
+  window.displayIfNeeded()
+  let nestedRow = coordinator.items.firstIndex(of: .task(0, childA1.id))!
+  let leafRow = coordinator.items.firstIndex(of: .task(0, grandchildA1a.id))!
+  let otherLeaf = coordinator.items.firstIndex(of: .task(0, childA2.id))!
+  for (hovered, owner) in [(rootARow, rootARow), (nestedRow, nestedRow),
+    (leafRow, nestedRow), (otherLeaf, rootARow), (-1, -1)] {
     let router = table as! HoverTarget
     if hovered < 0 { router.clearHover() }
     else { router.movePointer(to: table.convert(CGPoint(x: 120, y: frames[hovered].midY), to: nil)) }
     precondition(!((table.layer?.sublayers ?? []).contains { $0.cornerRadius == 6 && $0.opacity > 0 }))
+    for parent in [rootARow, nestedRow] {
+      let guide = table.layer?.sublayers?.first {
+        $0.frame.width == 1 / window.backingScaleFactor && $0.frame.minY == frames[parent].maxY + 2
+      }
+      precondition(guide?.opacity == (parent == owner ? 0.45 : 0.135),
+        "Only the hovered branch's guide should gain contrast")
+    }
     let current = coordinator.projectedLayout()
     precondition(current.starts == original.starts && current.heights == original.heights)
     precondition(frames == coordinator.items.indices.map { table.rect(ofRow: $0) })
@@ -628,10 +642,27 @@ private func testSubtreeDragCarryAndEdgeCases() {
   rootACell.layoutSubtreeIfNeeded()
   let capsule = rootACell.layoutSnapshot().parts.first { $0.kind == "subtaskDisclosure" }!
   precondition(capsule.frame.height == 20 && capsule.frame.width >= 28)
-  rootACell.movePointer(to: rootACell.convert(
-    CGPoint(x: capsule.frame.midX, y: capsule.frame.midY), to: nil))
-  precondition(rootACell.layoutSnapshot().parts.contains(capsule))
-  rootACell.clearHover()
+  let outline = capsule.frame.insetBy(dx: 0, dy: 2)
+  func checkDisclosure(_ point: CGPoint?, chevron: Bool) {
+    if let point { rootACell.movePointer(to: rootACell.convert(point, to: nil)) }
+    else { rootACell.clearHover() }
+    rootACell.updateLayer()
+    precondition(rootACell.layoutSnapshot().parts.contains(capsule))
+    guard let host = rootACell.layer?.sublayers?.first(where: { $0.frame == outline && $0.masksToBounds }),
+      let contents = host.sublayers, contents.count == 3 else { fatalError("Missing disclosure capsule") }
+    precondition(host.borderWidth > 0 && host.cornerRadius == outline.height / 2)
+    let fill = contents[0], count = contents[1], arrow = contents[2]
+    precondition(fill.opacity == count.opacity && count.opacity == (chevron ? 0 : 1))
+    precondition(arrow.opacity == (chevron ? 1 : 0))
+    precondition(abs(count.transform.m11 - (chevron ? 0.85 : 1)) < 0.001)
+    precondition(abs(arrow.transform.m11 + (chevron ? 1 : 0.85)) < 0.001, "Expanded chevron points up")
+  }
+  checkDisclosure(CGPoint(x: outline.minX - 4, y: outline.midY), chevron: false)
+  checkDisclosure(CGPoint(x: outline.minX + 1, y: outline.minY + 1), chevron: false)
+  checkDisclosure(CGPoint(x: outline.midX, y: outline.midY), chevron: true)
+  checkDisclosure(CGPoint(x: outline.midX, y: outline.minY - 1), chevron: false)
+  checkDisclosure(CGPoint(x: outline.midX, y: outline.midY), chevron: true)
+  checkDisclosure(nil, chevron: false)
   guard let bundleA = coordinator.makeSubtreeDragBundle(from: rootACell, roots: [rootA]) else {
     fatalError("Expected SubtreeDragBundle for expanded parent")
   }

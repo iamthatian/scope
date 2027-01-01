@@ -155,7 +155,7 @@ struct Product: View {
     } else {
       VStack(alignment: .leading, spacing: 0) {
         if w.paneLayout == .list && w.graphFocus == nil && !w.isHabitScope && w.scope != .trash {
-          Color.clear.frame(height: 44)
+          Color.clear.frame(height: TaskHeaderMetrics.navigation)
         } else {
         // Minimal edge-anchored window chrome — no background, no connecting bar, no divider.
         WindowChrome.EdgeRow(
@@ -196,11 +196,9 @@ struct Product: View {
                   .padding(.horizontal, 6)
                   .frame(height: 26)
               }
-              if w.graphFocus == nil && !w.isHabitScope { TaskViewSelector(w: w) }
             }
           },
           trailing: {
-            let compact = availableMainAndRight < 650
             HStack(spacing: 2) {
               if w.attentionDrilldown != nil {
                 Button {
@@ -246,7 +244,6 @@ struct Product: View {
                 }
               } else if w.scope != .trash && w.paneLayout != .projects {
                 HStack(spacing: 0) {
-                  TaskLayoutPicker(w: w, compact: compact).fixedSize()
                   if w.paneLayout != .overview {
                     TaskFilterButton(w: w, showFilterPopover: $showFilterPopover)
                     .background {
@@ -264,7 +261,7 @@ struct Product: View {
                     }
                     .padding(.leading, 2)
                   }
-                  if w.paneLayout == .timeline { ScheduleDisplay(w: w).padding(.leading, 2) }
+                  TaskDisplayButton(w: w)
                 }
               }
             }
@@ -288,6 +285,9 @@ struct Product: View {
         .padding(.leading, headerPadding)
         }
 
+        if w.canUseViews && w.graphFocus == nil {
+          TaskViewStrip(w: w).padding(.horizontal, 16)
+        }
         Group {
         if w.scope == .trash && w.group.isEmpty && w.graphFocus == nil {
           HaruTrashView(library: w, usesWindowDock: true, contentInset: contentInset)

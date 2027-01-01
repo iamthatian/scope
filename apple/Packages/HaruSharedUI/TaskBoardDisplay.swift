@@ -67,14 +67,30 @@
     var body: some View {
       VStack(alignment: .leading, spacing: 8) {
         Text(title).font(HaruTypography.sectionCaption).foregroundStyle(.secondary)
-        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 5) {
+        TaskPropertyFlowLayout(spacing: 5, lineSpacing: 5) {
           ForEach(keys, id: \.self) { key in
             Toggle(isOn: binding(key)) {
-              Text(key.title).fixedSize(horizontal: false, vertical: true)
+              Text(key == .identifier ? "ID" : key == .status ? String(localized: "Status") : key.title)
             }
-            .toggleStyle(HaruCheckboxStyle())
+            .toggleStyle(PropertyChipStyle())
           }
         }
+      }
+    }
+  }
+
+  private struct PropertyChipStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+      Button { configuration.isOn.toggle() } label: {
+        configuration.label.font(HaruTypography.compactControl)
+          .padding(.horizontal, 9).frame(height: 24)
+          .background(HaruColors.primaryTone(opacity: configuration.isOn ? 0.11 : 0), in: Capsule())
+          .overlay { if !configuration.isOn { Capsule().strokeBorder(HaruColors.borderSubtle) } }
+          .contentShape(Capsule())
+      }
+      .buttonStyle(.plain)
+      .accessibilityRepresentation {
+        Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
       }
     }
   }
@@ -117,14 +133,10 @@
           ) { w.boardLanes = $0 }
         }
 
-        Divider().overlay(HaruColors.borderSubtle)
 
         HaruSwitch(title: "Show hidden and archived", isOn: $w.boardHidden, scale: .compact)
-        Divider().overlay(HaruColors.borderSubtle)
         TaskPropertyVisibility(title: "Card properties", selection: $w.boardProperties)
       }
-      .padding(12)
-      .frame(width: 310)
     }
   }
 #endif

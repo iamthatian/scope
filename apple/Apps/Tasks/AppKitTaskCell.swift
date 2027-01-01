@@ -783,7 +783,8 @@ struct TaskRowLayoutSnapshot: Equatable {
   private var disclosureLayer: CALayer?
   private var disclosureCountLayer: CALayer?
   private var disclosureFillLayer: CALayer?
-  private var disclosureVisual: DisclosureState?
+  private var disclosureChevronLayer: CALayer?
+  private var disclosureVisual: DisclosureVisual?
   private var completionLayer: CALayer?
   private var completionFillLayer: CAShapeLayer?
   private var completionRingLayer: CAShapeLayer?
@@ -828,20 +829,29 @@ struct TaskRowLayoutSnapshot: Equatable {
       centered: true, disclosure: state, hint: activity)
   }
 
+  private struct DisclosureVisual {
+    let state: DisclosureState
+    let showsChevron: Bool
+  }
+
+  private func wantsChevron(_ state: DisclosureState) -> Bool {
+    !state.showsCount || (state.interactive && hot == .subtaskDisclosure)
+  }
+
   private var disclosureInk: NSColor {
     let emphasized = !selecting && (hot == .subtaskDisclosure || pressed == .subtaskDisclosure
       || focus == .subtaskDisclosure)
     return NSColor.labelColor.withAlphaComponent(emphasized ? 0.40 : 0.24)
   }
 
-  private func disclosureContent(_ part: Part) -> Part {
+  private func disclosureContent(_ part: Part, showChevron: Bool, expanded: Bool = false) -> Part {
     var visual = part
     visual.cacheable = false
     visual.interaction = .informational
-    if part.disclosure?.showsCount == false {
+    if showChevron {
       visual.label = nil
-      visual.icon = icon(part.disclosure?.expanded == true ? "arrowtriangle.down.fill" : "arrowtriangle.right.fill",
-        8, .secondaryLabelColor)
+      visual.icon = icon(expanded ? "chevron.up" : "chevron.down",
+        10, .secondaryLabelColor)
       visual.appearance = .glyph
     } else {
       visual.icon = nil
@@ -853,24 +863,46 @@ struct TaskRowLayoutSnapshot: Equatable {
     return visual
   }
 
-  private func ensureDisclosureLayers(on host: CALayer) -> (CALayer, CALayer, CALayer) {
+  private func ensureDisclosureLayers(on host: CALayer) -> (CALayer, CALayer, CALayer, CALayer) {
     let base = disclosureLayer ?? CALayer()
     let fill = disclosureFillLayer ?? CALayer()
     let count = disclosureCountLayer ?? CALayer()
+    let chevron = disclosureChevronLayer ?? CALayer()
     if disclosureLayer == nil {
       base.addSublayer(fill)
       base.addSublayer(count)
+      base.addSublayer(chevron)
+      disclosureChevronLayer = chevron
       disclosureLayer = base
       disclosureFillLayer = fill
       disclosureCountLayer = count
     }
     if base.superlayer !== host { host.addSublayer(base) }
-    return (base, count, fill)
+    return (base, count, fill, chevron)
+  }
+
+  // Retarget an interrupted morph from the visible value, including on rapid exits.
+  private func animateDisclosure(_ layer: CALayer, keyPath: String, to value: Any, animated: Bool) {
+    let key = "disclosure-" + keyPath
+    let start = (layer.presentation() ?? layer).value(forKeyPath: keyPath)
+    layer.setValue(value, forKeyPath: keyPath)
+    layer.removeAnimation(forKey: key)
+    guard animated, let start, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+    let animation = CABasicAnimation(keyPath: keyPath)
+    animation.fromValue = start
+    animation.toValue = value
+    animation.duration = 0.14
+    animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    layer.add(animation, forKey: key)
   }
 
   private func updateDisclosure(_ part: Part, on host: CALayer) {
-    guard let state = part.disclosure else { hideDisclosure(on: host); return }
-    let (base, count, fill) = ensureDisclosureLayers(on: host)
+    guard let state = part.disclosure else { hideDisclosure(); return }
+    let (base, count, fill, chevron) = ensureDisclosureLayers(on: host)
+    let show = wantsChevron(state)
+    let previous = disclosureVisual
+    let animate = previous?.state.showsCount == state.showsCount
+    let morph = animate && previous?.showsChevron != show
     let rect = frame(part)
     base.isHidden = false
     base.frame = rect.insetBy(dx: 0, dy: 2)
@@ -878,10 +910,32 @@ struct TaskRowLayoutSnapshot: Equatable {
     base.cornerRadius = state.showsCount ? 8 : 0
     base.masksToBounds = state.showsCount
     base.borderWidth = state.showsCount ? 1 / style.scale : 0
-    base.borderColor = disclosureInk.cgColor
-    count.frame = base.bounds.insetBy(dx: 0, dy: -2)
-    count.contentsScale = style.scale
-    count.contents = chipImage(disclosureContent(part))
+    // The clipped host owns the stationary outline. Never set frame on a scaled layer.
+    for content in [count, chevron] {
+      content.bounds = CGRect(origin: .zero, size: rect.size)
+      content.position = CGPoint(x: base.bounds.midX, y: base.bounds.midY)
+      content.contentsScale = style.scale
+    }
+    count.contents = state.showsCount ? chipImage(disclosureContent(part, showChevron: false)) : nil
+    chevron.contents = chipImage(disclosureContent(part, showChevron: true))
+    let background = NSColor.labelColor.withAlphaComponent(show && state.showsCount ? 0.09 : 0).cgColor
+    if !animate || morph || base.borderColor != disclosureInk.cgColor {
+      animateDisclosure(base, keyPath: "borderColor", to: disclosureInk.cgColor, animated: morph)
+    }
+    if !animate || morph || base.backgroundColor != background {
+      animateDisclosure(base, keyPath: "backgroundColor", to: background, animated: morph)
+    }
+    if !animate || morph {
+      for (layer, visible) in [(count, !show), (chevron, show)] {
+        animateDisclosure(layer, keyPath: "opacity", to: visible ? 1.0 : 0.0, animated: morph)
+        animateDisclosure(layer, keyPath: "transform.scale", to: visible ? 1.0 : 0.85, animated: morph)
+      }
+      animateDisclosure(fill, keyPath: "opacity", to: show ? 0.0 : 1.0, animated: morph)
+    }
+    if !animate || previous?.state.expanded != state.expanded {
+      animateDisclosure(chevron, keyPath: "transform.rotation.z", to: state.expanded ? CGFloat.pi : 0,
+        animated: animate && show)
+    }
     fill.isHidden = !state.showsCount
     fill.backgroundColor = NSColor.labelColor.withAlphaComponent(0.16).cgColor
     fill.anchorPoint = CGPoint(x: style.rtl ? 1 : 0, y: 0)
@@ -892,7 +946,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     fill.bounds = CGRect(x: 0, y: 0, width: width, height: 16)
     if changed {
       fill.removeAnimation(forKey: "progress")
-      if let previous = disclosureVisual, previous.showsCount && state.showsCount,
+      if let previous = previous?.state, previous.showsCount && state.showsCount,
         previous.fraction != state.fraction, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
         let animation = CABasicAnimation(keyPath: "bounds.size.width")
         animation.fromValue = old
@@ -902,13 +956,14 @@ struct TaskRowLayoutSnapshot: Equatable {
         fill.add(animation, forKey: "progress")
       }
     }
-    disclosureVisual = state
+    disclosureVisual = DisclosureVisual(state: state, showsChevron: show)
   }
 
-  private func hideDisclosure(on host: CALayer) {
+  private func hideDisclosure() {
     disclosureLayer?.removeAllAnimations()
     disclosureCountLayer?.removeAllAnimations()
     disclosureFillLayer?.removeAllAnimations()
+    disclosureChevronLayer?.removeAllAnimations()
     disclosureLayer?.isHidden = true
     disclosureVisual = nil
   }
@@ -1199,14 +1254,11 @@ struct TaskRowLayoutSnapshot: Equatable {
     }
     while controlLayers.count > used { controlLayers.removeLast().removeFromSuperlayer() }
     updateCompletionControl(on: layer)
-    if let disclosure {
-      if controlsSeparated {
-        updateDisclosure(disclosure, on: layer)
-      } else {
-        disclosureLayer?.isHidden = true
-      }
+    // Keep the morph alive even when pressed or completed rows paint other controls inline.
+    if let disclosure, focus != .subtaskDisclosure {
+      updateDisclosure(disclosure, on: layer)
     } else {
-      hideDisclosure(on: layer)
+      hideDisclosure()
     }
   }
 
@@ -1228,16 +1280,15 @@ struct TaskRowLayoutSnapshot: Equatable {
           ceil(TaskRowMetrics.titleX(depth: depth, showsPriority: properties.contains(.priority))))
       }
     }
-    let hasCompletionLayer = layer != nil && parts.contains(where: { $0.target == .complete })
     if !updateTaskBacking(scale: style.scale, paintedWidth: paintedWidth, paint: {
-      render(bounds, excludingControls: controlsSeparated, excludingCompletion: hasCompletionLayer)
+      render(bounds, excludingControls: controlsSeparated, excludingIndicators: true)
     }) { controlsSeparated = false }
     updateControls()
   }
 
   override func draw(_ dirtyRect: NSRect) { render(dirtyRect) }
 
-  private func render(_ dirtyRect: NSRect, excludingControls: Bool = false, excludingCompletion: Bool = false) {
+  private func render(_ dirtyRect: NSRect, excludingControls: Bool = false, excludingIndicators: Bool = false) {
     guard style != nil, let context = NSGraphicsContext.current?.cgContext else { return }
     let rect = rowHighlightRect
     let path = selected ? selectionPath(rect) : CGPath(roundedRect: rect, cornerWidth: 7, cornerHeight: 7, transform: nil)
@@ -1253,7 +1304,8 @@ struct TaskRowLayoutSnapshot: Equatable {
     // stacking a global alpha wash that makes the whole row look disabled.
     let opacity: CGFloat = 1
     for part in parts where dirtyRect.intersects(frame(part)) {
-      if excludingCompletion && part.target == .complete { continue }
+      if excludingIndicators && (part.target == .complete ||
+        (part.target == .subtaskDisclosure && focus != .subtaskDisclosure)) { continue }
       if excludingControls && part.usesControlLayer { continue }
       if part.target == .title && field != nil { continue }
       let r = frame(part)
@@ -1274,13 +1326,14 @@ struct TaskRowLayoutSnapshot: Equatable {
         NSGraphicsContext.restoreGraphicsState()
       }
       if part.target == .subtaskDisclosure, let state = part.disclosure {
+        let show = wantsChevron(state)
         if state.showsCount {
           let rect = r.insetBy(dx: 0, dy: 2)
           let pixel = 1 / style.scale
           context.saveGState()
           NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8).addClip()
-          let width = rect.width * state.fraction
-          context.setFillColor(NSColor.labelColor.withAlphaComponent(0.16).cgColor)
+          let width = show ? rect.width : rect.width * state.fraction
+          context.setFillColor(NSColor.labelColor.withAlphaComponent(show ? 0.09 : 0.16).cgColor)
           context.fill(CGRect(x: style.rtl ? rect.maxX - width : rect.minX,
             y: rect.minY, width: width, height: rect.height))
           context.restoreGState()
@@ -1290,7 +1343,7 @@ struct TaskRowLayoutSnapshot: Equatable {
           disclosureInk.setStroke()
           outline.stroke()
         }
-        drawContent(disclosureContent(part), in: r, context: context)
+        drawContent(disclosureContent(part, showChevron: show, expanded: state.expanded), in: r, context: context)
       } else if part.appearance == .capsule, let chip = chipImage(part) {
         // The cell is flipped. Keep the original bitmap orientation without
         // making an additional NSImage representation for each label.
@@ -1450,7 +1503,13 @@ struct TaskRowLayoutSnapshot: Equatable {
   func movePointer(to point: CGPoint) {
     let entered = !hovered
     if entered { hovered = true; updateLeading(redraw: false) }
-    let next = target(at: convert(point, from: nil))
+    let local = convert(point, from: nil)
+    var next = target(at: local)
+    // Keep the larger click target, but exclude its padding and corners from hover.
+    if next == .subtaskDisclosure, let rect = frame(for: .subtaskDisclosure),
+      !NSBezierPath(roundedRect: rect.insetBy(dx: 0, dy: 2), xRadius: 8, yRadius: 8).contains(local) {
+      next = .background
+    }
     if next == hot {
       if entered { refreshHover() }
       return
@@ -1981,11 +2040,7 @@ struct TaskRowLayoutSnapshot: Equatable {
   private func resetInteraction() {
     dismissPanel()
     finishEditing(commit: true)
-    disclosureLayer?.removeAllAnimations()
-    disclosureCountLayer?.removeAllAnimations()
-    disclosureFillLayer?.removeAllAnimations()
-    disclosureLayer?.isHidden = true
-    disclosureVisual = nil
+    hideDisclosure()
     hideCompletionLayer()
     timer?.invalidate()
     timer = nil
@@ -2011,6 +2066,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       disclosureLayer = nil
       disclosureCountLayer = nil
       disclosureFillLayer = nil
+      disclosureChevronLayer = nil
       disclosureVisual = nil
       completionLayer?.removeFromSuperlayer()
       completionLayer = nil

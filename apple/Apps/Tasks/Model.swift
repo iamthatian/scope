@@ -425,13 +425,82 @@ enum Scope: String, CaseIterable {
     receive(Kind.tasks.entityURL(row.id, canonical: true))
 
   }
-  @Published private(set) var selectedViewID: String?
-  private struct WorkingView {
-    let id: String?
-    let criteria: SearchFilter
-    let display: ListPresentation?
+  enum ViewIdentity: Hashable {
+    case defaultView, saved(String), temporary(UUID)
   }
-  private var workingViews: [String: WorkingView] = [:]
+  private struct SessionKey: Hashable {
+    let destination: String
+    let identity: ViewIdentity
+  }
+  private enum Difference: Hashable {
+    case filters, layout, grouping, sorting, properties, listOptions, boardOptions, timelineOptions
+  }
+
+  private struct Configuration {
+    var criteria: SearchFilter
+    var display: ListPresentation
+
+    func matches(_ other: Self) -> Bool {
+      differences(from: other).isEmpty
+    }
+
+    func differences(from other: Self) -> Set<Difference> {
+      var result: Set<Difference> = []
+      if !criteria.semanticallyMatchesCriteria(other.criteria) { result.insert(.filters) }
+      let a = display.comparable
+      let b = other.display.comparable
+      if a.layout != b.layout { result.insert(.layout) }
+      if a.sort != b.sort { result.insert(.sorting) }
+      if a.grouping != b.grouping { result.insert(.grouping) }
+      if a.listProperties != b.listProperties || a.boardProperties != b.boardProperties
+        || a.boardDetails != b.boardDetails || a.statusLabelMode != b.statusLabelMode { result.insert(.properties) }
+      if a.boardGrouping != b.boardGrouping || a.boardLanes != b.boardLanes || a.boardHidden != b.boardHidden
+        || a.hiddenBoardColumns != b.hiddenBoardColumns { result.insert(.boardOptions) }
+      if a.timelineGroup != b.timelineGroup || a.timelineScale != b.timelineScale || a.timelineColors != b.timelineColors
+        || a.timelineWeekends != b.timelineWeekends || a.timelineCompleted != b.timelineCompleted { result.insert(.timelineOptions) }
+      if a.showHabits != b.showHabits || a.habitsCollapsed != b.habitsCollapsed || a.showCompleted != b.showCompleted
+        || a.includeSublists != b.includeSublists || a.nestSubtasks != b.nestSubtasks { result.insert(.listOptions) }
+      return result
+    }
+  }
+  private struct ViewSession {
+    var baseline: Configuration?
+    var working: Configuration
+    var modified: Bool { baseline.map { !working.matches($0) } ?? false }
+  }
+  private var sessions: [SessionKey: ViewSession] = [:]
+  private var activeViews: [String: ViewIdentity] = [:]
+  private var temporaryOrder: [SessionKey] = []
+  private var reconciledCatalog: UUID?
+  private var deletingViewID: String?
+  @Published private(set) var activeView = ViewIdentity.defaultView
+  var selectedViewID: String? {
+    if case .saved(let id) = activeView { return id }
+    return nil
+  }
+  var temporaryViews: [ViewIdentity] {
+    temporaryOrder.filter { $0.destination == viewKey }.map(\.identity)
+  }
+  private func key(_ identity: ViewIdentity) -> SessionKey {
+    SessionKey(destination: viewKey, identity: identity)
+  }
+  private var foldKey: String {
+    switch activeView {
+    case .defaultView: viewKey
+    case .saved(let id): viewKey + ".saved." + id
+    case .temporary(let id): viewKey + ".temporary." + id.uuidString
+    }
+  }
+  var viewPlaceKey: String { layout == .list ? foldKey : foldKey + "." + layout.rawValue }
+  private var currentConfiguration: Configuration {
+    Configuration(criteria: normalizedCriteria(filter), display: presentation)
+  }
+  private var defaultConfiguration: Configuration {
+    Configuration(criteria: SearchFilter(), display: views.read(viewKey) ?? views.read(defaultKey) ?? ListPresentation())
+  }
+  private func configuration(_ record: CollectionRecord) -> Configuration {
+    Configuration(criteria: normalizedCriteria(record.filter ?? SearchFilter()), display: display(for: record))
+  }
 
   var hasActiveFilter: Bool {
     filter.hasCriteria
@@ -494,23 +563,145 @@ enum Scope: String, CaseIterable {
   }
 
   private func display(for record: CollectionRecord) -> ListPresentation {
-    var value = record.viewPresentation ?? ListPresentation(
+    record.viewPresentation ?? ListPresentation(
       sort: record.filter?.sort, grouping: record.filter?.grouping,
       layout: record.filter?.layout ?? TaskLayout.list.rawValue)
-    if !supported(TaskLayout(rawValue: value.layout) ?? .projects) {
-      value.layout = TaskLayout.list.rawValue
+  }
+
+  var viewModified: Bool { modified(activeView) }
+  func modified(_ identity: ViewIdentity) -> Bool {
+    guard let session = sessions[key(identity)] else { return false }
+    if identity != activeView { return session.modified }
+    return session.baseline.map { !currentConfiguration.matches($0) } ?? false
+  }
+  var canSaveView: Bool { canUseViews && (viewModified || temporaryViews.contains(activeView)) }
+  var viewConflict: Bool {
+    guard let record = selectedView, let baseline = sessions[key(activeView)]?.baseline else { return false }
+    return !baseline.matches(configuration(record))
+  }
+
+  private func cancelConfigurationDrag() {
+    let drag = DragSessionCoordinator.shared
+    if !drag.activeTaskIDs.isEmpty { drag.cancelDrag() }
+  }
+  override func criteriaWillChange() { cancelConfigurationDrag() }
+  override var routesOwnCriteria: Bool { true }
+  override func leavingRoute() {
+    rememberPlace(viewPlaceKey)
+    folds[foldKey] = (folded, foldedSections)
+    guard canUseViews else { return }
+    sessions[key(activeView)]?.working = currentConfiguration
+    activeViews[viewKey] = activeView
+  }
+
+  private func install(_ identity: ViewIdentity, initial: Configuration? = nil) {
+    let target = key(identity)
+    if sessions[target] == nil {
+      let baseline: Configuration
+      switch identity {
+      case .defaultView: baseline = defaultConfiguration
+      case .saved(let id):
+        guard let record = savedViews.first(where: { $0.id == id }) else { return install(.defaultView) }
+        baseline = configuration(record)
+      case .temporary: return install(.defaultView)
+      }
+      sessions[target] = ViewSession(baseline: baseline, working: initial ?? baseline)
     }
-    return value
+    guard let working = sessions[target]?.working else { return }
+    activeView = identity
+    activeViews[viewKey] = identity
+    (folded, foldedSections) = folds[foldKey] ?? ([], [])
+    recentlyCompleted.removeAll()
+    applyConfiguration(working)
   }
 
-  var viewModified: Bool {
-    guard let selectedView, let saved = selectedView.filter else { return false }
-    return !filter.semanticallyMatchesCriteria(normalizedCriteria(saved))
-      || presentation != display(for: selectedView)
+  private func applyConfiguration(_ config: Configuration) {
+    var next = config.criteria
+    next.sort = config.display.sort
+    next.grouping = config.display.grouping
+    if next != filter { filter = next }
+    restorePresentation(config.display)
   }
 
-  var canSaveView: Bool {
-    canUseViews && (selectedViewID == nil ? hasActiveFilter || presentation != ListPresentation() : viewModified)
+  func activateView(_ identity: ViewIdentity) {
+    guard canUseViews, identity != activeView else { return }
+    checkpoint()
+    leavingRoute()
+    restoreDestination { install(identity) }
+    #if os(iOS)
+      restorePlace(viewPlaceKey, rows: [])
+    #else
+      restorePlace(viewPlaceKey, rows: visible)
+    #endif
+  }
+
+  func createTemporaryView() {
+    guard canUseViews else { return }
+    let identity = ViewIdentity.temporary(UUID())
+    temporaryOrder.append(key(identity))
+    sessions[key(identity)] = ViewSession(baseline: nil, working: defaultConfiguration)
+    activateView(identity)
+  }
+
+  func discardTemporaryView() {
+    guard case .temporary = activeView else { return }
+    let target = key(activeView)
+    activateView(.defaultView)
+    sessions[target] = nil
+    temporaryOrder.removeAll { $0 == target }
+  }
+
+  func revertView() {
+    let target = key(activeView)
+    guard var session = sessions[target], let baseline = session.baseline else { return }
+    let saved = selectedView.map(configuration) ?? baseline
+    session.baseline = saved
+    session.working = saved
+    sessions[target] = session
+    let changes = saved.differences(from: currentConfiguration)
+    if changes.isSubset(of: [.properties, .boardOptions]) {
+      presentation = saved.display
+      objectWillChange.send()
+    } else {
+      restoreDestination { applyConfiguration(saved) }
+    }
+  }
+
+  func saveDefaultView() {
+    guard canUseViews, activeView == .defaultView, !hasActiveFilter else { return }
+    views.write(presentation, to: viewKey)
+    sessions[key(activeView)] = ViewSession(baseline: currentConfiguration, working: currentConfiguration)
+    objectWillChange.send()
+  }
+
+  // A catalog change can affect drafts in destinations other than the visible one.
+  private func reconcileViews() {
+    guard reconciledCatalog != catalogRevision else { return }
+    reconciledCatalog = catalogRevision
+    if canUseViews { sessions[key(activeView)]?.working = currentConfiguration }
+    let records = catalog.groups(.search)
+    for (target, session) in sessions {
+      guard case .saved(let id) = target.identity else { continue }
+      let visible = canUseViews && target == key(activeView)
+      if let record = records.first(where: { $0.id == id && destinationKey($0) == target.destination && $0.filter != nil }) {
+        let incoming = configuration(record)
+        guard session.baseline?.matches(incoming) != true,
+          !session.modified || session.working.matches(incoming) else { continue }
+        sessions[target] = ViewSession(baseline: incoming, working: incoming)
+        if visible { applyConfiguration(incoming) }
+      } else {
+        sessions[target] = nil
+        var replacement = ViewIdentity.defaultView
+        if session.modified && deletingViewID != id {
+          replacement = .temporary(UUID())
+          let draft = SessionKey(destination: target.destination, identity: replacement)
+          sessions[draft] = ViewSession(baseline: nil, working: session.working)
+          temporaryOrder.append(draft)
+        }
+        if activeViews[target.destination] == target.identity { activeViews[target.destination] = replacement }
+        if visible { install(replacement) }
+      }
+    }
   }
 
   func openSavedView(_ record: CollectionRecord) {
@@ -525,16 +716,15 @@ enum Scope: String, CaseIterable {
 
   func selectView(_ record: CollectionRecord?) {
     if let record, destinationKey(record) != viewKey { return }
-    checkpoint()
-    selectedViewID = record?.id
-    recentlyCompleted.removeAll()
-    restoreDestination {
-      filter = record?.filter.map(normalizedCriteria) ?? SearchFilter()
-      restorePresentation(record.map(display))
-    }
+    activateView(record.map { .saved($0.id) } ?? .defaultView)
   }
 
-  @discardableResult func saveView(named rawName: String, updating: CollectionRecord? = nil) -> Bool {
+  @discardableResult func saveView(named rawName: String, updating: CollectionRecord? = nil,
+                                   overwrite: Bool = false) -> Bool {
+    if let updating {
+      guard let latest = selectedView, latest.id == updating.id, latest.revision == updating.revision,
+        overwrite || !viewConflict else { return false }
+    }
     let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
     guard canUseViews, !name.isEmpty else { return false }
     var record = updating ?? CollectionRecord(kind: .search, name: name)
@@ -542,8 +732,22 @@ enum Scope: String, CaseIterable {
     record.viewPresentation = presentation
     record.filter = normalizedCriteria(filter)
     if updating == nil { record.viewPosition = (savedViews.last?.viewPosition ?? 0) + 1 }
-    guard saveGroup(record) else { return false }
-    selectedViewID = record.id
+    guard saveGroup(record) else {
+      let failure = error
+      reload()
+      error = failure
+      return false
+    }
+    let old = key(activeView)
+    if case .temporary = activeView {
+      temporaryOrder.removeAll { $0 == old }
+      sessions[old] = nil
+    } else if updating == nil {
+      sessions[old]?.working = currentConfiguration
+    }
+    activeView = .saved(record.id)
+    activeViews[viewKey] = activeView
+    sessions[key(activeView)] = ViewSession(baseline: currentConfiguration, working: currentConfiguration)
     return true
   }
 
@@ -593,6 +797,8 @@ enum Scope: String, CaseIterable {
   @discardableResult func deleteView(_ record: CollectionRecord) -> Bool {
     var removed = record
     removed.removed = true
+    deletingViewID = record.id
+    defer { deletingViewID = nil }
     guard saveGroup(removed) else { return false }
     if selectedViewID == record.id { selectView(nil) }
     return true
@@ -932,8 +1138,10 @@ enum Scope: String, CaseIterable {
     }
     set {
       let old = displayState.preferences
+      cancelConfigurationDrag()
       if old.sort != newValue.sort || old.grouping != newValue.grouping
-        || old.includeSublists != newValue.includeSublists || old.showCompleted != newValue.showCompleted {
+        || old.includeSublists != newValue.includeSublists || old.showCompleted != newValue.showCompleted
+        || old.nestSubtasks != newValue.nestSubtasks {
         invalidateRows()
       }
       displayState.savedLayout = newValue.layout
@@ -992,12 +1200,14 @@ enum Scope: String, CaseIterable {
         || graphFocus != nil || arrangingTasks else { return }
       let timelineChanged = (displayedLayout == .timeline) != (newValue == .timeline)
       checkpoint()
+      rememberPlace(viewPlaceKey)
       if graphFocus != nil { graphFocus = nil }
       if !graphSelection.isEmpty { graphSelection = [] }
       displayedLayout = newValue
       if newValue != .timeline && arrangingTasks { arrangingTasks = false }
       update(\.layout, newValue.rawValue, afterUpdate: true)
       if timelineChanged && timelineCompleted { recordsChanged() }
+      if newValue == .list { restorePlace(viewPlaceKey, rows: []) }
     }
   }
 
@@ -1009,7 +1219,7 @@ enum Scope: String, CaseIterable {
 
   private func update<Value>(_ field: WritableKeyPath<ListPresentation, Value>, _ value: Value, afterUpdate: Bool = false) {
     presentation[keyPath: field] = value
-    if selectedViewID == nil { views.write(presentation, to: viewKey, afterUpdate: afterUpdate) }
+    if namedView != nil || isHistory || scope == .trash || isHabitScope { views.write(presentation, to: viewKey, afterUpdate: afterUpdate) }
   }
 
   func clearDisplayOrder() {
@@ -1048,7 +1258,7 @@ enum Scope: String, CaseIterable {
   /// Configurable nested vs flat subtask presentation for All tasks.
   var nestSubtasksInList: Bool {
     get { displayState.preferences.nestSubtasks ?? true }
-    set { update(\.nestSubtasks, newValue); invalidateRows() }
+    set { update(\.nestSubtasks, newValue) }
   }
   /// Flat views (Today, Upcoming, Search, or All tasks set to Flat) present
   /// subtasks independently with lightweight parent context rather than as a nested outline.
@@ -1075,7 +1285,18 @@ enum Scope: String, CaseIterable {
       }
       return .defaultList
     }
-    set { update(\.listProperties, Set(newValue.map(\.rawValue))) }
+    set {
+      let mode: TaskStatusLabelMode = newValue.contains(.status)
+        ? (statusLabelMode == .iconOnly ? .automatic : statusLabelMode) : .iconOnly
+      setListProperties(newValue, mode: mode)
+    }
+  }
+  private func setListProperties(_ keys: Set<TaskPropertyKey>, mode: TaskStatusLabelMode) {
+    var value = presentation
+    value.listProperties = Set(keys.map(\.rawValue))
+    value.statusLabelMode = mode
+    presentation = value
+    if namedView != nil || isHistory || scope == .trash || isHabitScope { views.write(value, to: viewKey) }
   }
   /// True when list properties have not been explicitly customized by the user,
   /// allowing compact subtask metadata suppression without overriding deliberate settings.
@@ -1090,14 +1311,13 @@ enum Scope: String, CaseIterable {
       return listProperties.contains(.status) ? .automatic : .iconOnly
     }
     set {
-      update(\.statusLabelMode, newValue)
       var props = listProperties
       if newValue == .iconOnly {
         props.remove(.status)
       } else {
         props.insert(.status)
       }
-      update(\.listProperties, Set(props.map(\.rawValue)))
+      setListProperties(props, mode: newValue)
     }
   }
   var boardProperties: Set<TaskPropertyKey> {
@@ -1172,8 +1392,9 @@ enum Scope: String, CaseIterable {
 
   func resetView() {
     checkpoint()
-    if let selectedView { selectView(selectedView); return }
+    if activeView != .defaultView { revertView(); return }
     views.reset(viewKey)
+    sessions[key(.defaultView)] = ViewSession(baseline: defaultConfiguration, working: defaultConfiguration)
     restorePresentation()
   }
 
@@ -1954,21 +2175,30 @@ enum Scope: String, CaseIterable {
   }
 
   var paneRestoration: PaneRestoration {
-    PaneRestoration(scope: scope.rawValue, group: group, selected: selected, root: graphFocus,
-      view: selectedViewID, display: presentation, filter: filter, named: namedView, portfolio: layout == .projects, habitID: selectedHabit?.id)
+    let temporary = temporaryViews.contains(activeView)
+    return PaneRestoration(scope: scope.rawValue, group: group, selected: selected, root: graphFocus,
+      view: selectedViewID, display: temporary ? defaultConfiguration.display : presentation,
+      filter: temporary ? SearchFilter() : filter, named: namedView, portfolio: layout == .projects, habitID: selectedHabit?.id)
   }
 
   func restorePane(_ state: PaneRestoration) {
     guard let scope = Scope(rawValue: state.scope),
       state.group.isEmpty || catalog.activeGroup(state.group) != nil else { return }
+    leavingRoute()
     restoreDestination {
       selectedHabitID = state.habitID
       self.scope = scope
       group = state.group
       namedView = state.named
-      filter = state.filter
-      selectedViewID = state.view.flatMap { id in savedViews.contains { $0.id == id } ? id : nil }
-      restorePresentation(state.display)
+      displayedLayout = .list
+      if canUseViews && !state.portfolio {
+        install(state.view.map(ViewIdentity.saved) ?? .defaultView,
+          initial: Configuration(criteria: normalizedCriteria(state.filter), display: state.display))
+      } else {
+        activeView = .defaultView
+        filter = state.filter
+        restorePresentation(state.display)
+      }
       if state.portfolio { displayedLayout = .projects }
       else if state.named == "calendar" { displayedLayout = .calendar }
       graphFocus = state.root.flatMap { item($0)?.trashed == false ? $0 : nil }
@@ -1988,7 +2218,10 @@ enum Scope: String, CaseIterable {
       filter = source.filter
       presentation = source.presentation
       displayedLayout = source.displayedLayout
-      selectedViewID = source.selectedViewID
+      sessions = source.sessions
+      activeViews = source.activeViews
+      temporaryOrder = source.temporaryOrder
+      activeView = source.activeView
       selected = source.selected
       graphFocus = source.graphFocus
       graphSelection = source.graphSelection
@@ -2017,10 +2250,10 @@ enum Scope: String, CaseIterable {
   }
   private func savePersistedFolds() {
     guard shouldPersistFolds else { return }
-    folds[viewKey] = (folded, foldedSections)
+    folds[foldKey] = (folded, foldedSections)
     var payload = [String: PersistedFold]()
     payload.reserveCapacity(folds.count)
-    for (key, value) in folds where !value.0.isEmpty || !value.1.isEmpty {
+    for (key, value) in folds where !key.contains(".temporary.") && (!value.0.isEmpty || !value.1.isEmpty) {
       payload[key] = PersistedFold(tasks: value.0.map(\.uuidString), sections: Array(value.1))
     }
     if let data = try? JSONEncoder().encode(payload) {
@@ -2169,7 +2402,7 @@ enum Scope: String, CaseIterable {
     observeHabitWidget()
     migrateListViews()
     loadPersistedFolds()
-    restorePresentation()
+    restoreDestination { install(.defaultView) }
     scheduleStandaloneEnd()
   }
   override func prepareTitleEditing() {
@@ -2392,6 +2625,9 @@ enum Scope: String, CaseIterable {
 
   override func recordsChanged() {
     guard !restoringDestination else { return }
+    restoringDestination = true
+    reconcileViews()
+    restoringDestination = false
     refreshHabitWidget()
     if let graphFocus, item(graphFocus)?.trashed != false {
       self.graphFocus = nil
@@ -2701,22 +2937,26 @@ enum Scope: String, CaseIterable {
     return result
   }
   override func route() -> () -> Void {
-    { [weak self, selectedHabitID, scope, group, folded, foldedSections, highlighted, layout, presentation, selectedViewID, graphFocus, graphSelection] in
-      self?.selectedHabitID = selectedHabitID
-      self?.scope = scope
-      self?.group = group
-      self?.folded = folded
-      self?.foldedSections = foldedSections
-      self?.highlighted = highlighted
-      self?.selectedViewID = selectedViewID.flatMap { id in
-        self?.catalog.groups(.search).contains(where: { $0.id == id }) == true ? id : nil
+    { [weak self, selectedHabitID, scope, group, highlighted, layout, presentation, activeView,
+       filter, graphFocus, graphSelection, canUseViews] in
+      guard let self else { return }
+      self.restoreDestination {
+        self.selectedHabitID = selectedHabitID
+        self.scope = scope
+        self.group = group
+        self.highlighted = highlighted
+        self.displayedLayout = .list
+        if canUseViews {
+          self.install(activeView)
+        } else {
+          self.activeView = .defaultView
+          self.filter = filter
+          self.restorePresentation(presentation)
+          self.displayedLayout = layout
+        }
+        self.graphFocus = graphFocus.flatMap { self.item($0)?.trashed == false ? $0 : nil }
+        self.graphSelection = graphSelection
       }
-      self?.presentation = presentation
-      self?.graphFocus = graphFocus.flatMap { self?.item($0)?.trashed == false ? $0 : nil }
-      self?.graphSelection = graphSelection
-      self?.displayedLayout = layout
-      self?.arrangingTasks = false
-      self?.recordsChanged()
     }
   }
   func matchesAttention(_ row: Todo, drilldown: AttentionDrilldown) -> Bool {
@@ -2750,14 +2990,9 @@ enum Scope: String, CaseIterable {
   func browse(_ filter: Scope = .all, group: String = "", named: String? = nil,
               criteria: SearchFilter? = nil) {
     closeViewSearch()
-    if namedView == nil {
-      workingViews[viewKey] = WorkingView(id: selectedViewID, criteria: self.filter.criteriaOnly,
-        display: selectedViewID == nil ? nil : presentation)
-    }
     checkpoint()
+    leavingRoute()
     selectedHabitID = nil
-    rememberPlace(viewKey)
-    folds[viewKey] = (folded, foldedSections)
     savePersistedFolds()
     endSelection()
     recentlyCompleted.removeAll()
@@ -2771,18 +3006,21 @@ enum Scope: String, CaseIterable {
       namedView = named
       displayedLayout = .list
       if !group.isEmpty { expandAncestors(of: group) }
-      var working = criteria == nil && named == nil ? workingViews[viewKey] : nil
-      if let id = working?.id, !savedViews.contains(where: { $0.id == id }) { working = nil }
-      selectedViewID = working?.id
-      self.filter = criteria.map(normalizedCriteria) ?? working?.criteria ?? SearchFilter()
-      (folded, foldedSections) = folds[viewKey] ?? ([], [])
-      restorePresentation(working?.display)
+      if canUseViews {
+        install(criteria == nil ? activeViews[viewKey] ?? .defaultView : .defaultView)
+        if let criteria { applySavedFilter(criteria) }
+      } else {
+        activeView = .defaultView
+        self.filter = criteria.map(normalizedCriteria) ?? SearchFilter()
+        (folded, foldedSections) = folds[foldKey] ?? ([], [])
+        restorePresentation()
+      }
     }
     #if os(iOS)
       // A selected task pushes a detail controller on iPhone.
-      restorePlace(viewKey, rows: [])
+      restorePlace(viewPlaceKey, rows: [])
     #else
-      restorePlace(viewKey, rows: visible)
+      restorePlace(viewPlaceKey, rows: visible)
     #endif
   }
   func receive(_ url: URL) {

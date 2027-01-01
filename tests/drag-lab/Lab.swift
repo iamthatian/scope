@@ -104,7 +104,7 @@ private struct Samples: View {
 
   @ViewBuilder private var surface: some View {
     if sample == .views {
-      TaskViewSelector(w: w).choices.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+      TaskViewStrip(w: w).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
       CalendarPanel(w: w, calendar: calendar)

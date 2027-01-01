@@ -23,6 +23,9 @@ import AppKit
       w.showCompletedInList = true
       w.setSort("priority")
       w.setGrouping("Section")
+      precondition(w.viewModified)
+      w.saveDefaultView()
+      precondition(!w.viewModified)
       w.filter.text = "temporary"
       w.browse(.upcoming)
       precondition(w.layout == .list && w.filter.text.isEmpty && w.filter.sort == nil)
@@ -72,6 +75,18 @@ import AppKit
       fresh.browse(.inbox)
       precondition(fresh.selectedViewID == pinned.id && fresh.viewModified && !fresh.filter.starred)
       fresh.selectView(pinned)
+      precondition(fresh.viewModified && !fresh.filter.starred)
+      fresh.createTemporaryView()
+      let temporary = fresh.activeView
+      precondition(!fresh.hasActiveFilter)
+      fresh.layout = .matrix
+      fresh.selectView(pinned)
+      precondition(fresh.viewModified && fresh.layout == .list)
+      fresh.activateView(temporary)
+      precondition(fresh.layout == .matrix)
+      fresh.discardTemporaryView()
+      fresh.selectView(pinned)
+      fresh.revertView()
       precondition(fresh.layout == .board && fresh.filter.starred && fresh.boardProperties == [.date])
       fresh.setSort("priority")
       precondition(fresh.saveView(named: pinned.name, updating: pinned))
@@ -97,6 +112,65 @@ import AppKit
       reopened.openSavedView(legacy)
       precondition(reopened.scope == .all && reopened.filter.text == "older")
       precondition(reopened.deleteView(reopened.savedViews[0]))
+
+      let high = TaskRule(field: "priority", value: "high")
+      let medium = TaskRule(field: "priority", value: "medium")
+      let status = TaskRule(field: "status", value: "active")
+      let priorities = TaskRule(op: "any", children: [high, medium])
+      let all = TaskRule(op: "all", children: [priorities, status])
+      let reordered = TaskRule(op: "all", children: [
+        TaskRule(field: "status", value: "active"), TaskRule(op: "any", children: [medium, high, high])])
+      precondition(all.semanticallyEquals(reordered))
+      precondition(!all.semanticallyEquals(TaskRule(op: "any", children: [priorities, status])))
+      precondition(SearchFilter(tag: "a").semanticallyMatchesCriteria(
+        SearchFilter(rule: TaskRule(field: "tag", value: "a"))))
+      precondition(TaskPropertyKey.migrated(["planned", "due"]) == [.date])
+      precondition(TaskViewPresentation().comparable ==
+        TaskViewPresentation(boardGrouping: "Status", boardLanes: "None").comparable)
+      precondition(TaskViewPresentation().comparable != TaskViewPresentation(listProperties: []).comparable)
+
+      let local = TaskList()
+      local.browse(.today)
+      local.createTemporaryView()
+      local.layout = .board
+      local.listProperties = [.status]
+      precondition(local.statusLabelMode == .automatic)
+      local.statusLabelMode = .always
+      local.listProperties.remove(.status)
+      precondition(local.statusLabelMode == .iconOnly && !local.boardProperties.contains(.status))
+      local.filter.rule = all
+      precondition(local.filterConditions.count == 2)
+      let preference: TaskViewPresentation? = local.views.read(local.viewKey)
+      precondition(preference?.layout == "Timeline")
+      precondition(!local.saveView(named: " ") && local.temporaryViews.count == 1)
+      precondition(local.saveView(named: "Review") && local.temporaryViews.isEmpty)
+      local.filter.rule = reordered
+      precondition(!local.viewModified)
+      local.clearFilterCriteria()
+      precondition(local.scope == .today && local.viewModified)
+      local.revertView()
+      precondition(!local.viewModified && local.filterConditions.count == 2)
+
+      let remote = TaskList()
+      remote.browse(.today)
+      remote.selectView(remote.savedViews.first)
+      remote.layout = .matrix
+      precondition(remote.saveView(named: "Review", updating: remote.selectedView))
+      local.reload()
+      precondition(local.layout == .matrix && !local.viewModified)
+      local.layout = .board
+      remote.layout = .list
+      precondition(remote.saveView(named: "Review", updating: remote.selectedView))
+      precondition(!local.saveView(named: "Review", updating: local.selectedView))
+      local.reload()
+      precondition(local.viewConflict && local.viewModified && local.layout == .board)
+      precondition(!local.saveView(named: "Review", updating: local.selectedView))
+      precondition(remote.deleteView(remote.savedViews[0]))
+      local.reload()
+      precondition(local.selectedViewID == nil && local.temporaryViews.contains(local.activeView))
+      precondition(local.layout == .board)
+      local.discardTemporaryView()
+      precondition(local.layout == .list && !local.hasActiveFilter)
     #elseif NOTES
       w.browse(group: "research")
       w.sort = "title"

@@ -502,18 +502,24 @@ extension TaskRule{
     default:return true
     }
   }
+  private indirect enum Predicate: Hashable {
+    case leaf(String, String, String, Bool)
+    case group(String, Bool, Set<Predicate>)
+    case ordered(String, String, String, Bool, [Predicate])
+  }
+
+  private var predicate: Predicate {
+    guard let children else { return .leaf(field, op, value, exclude) }
+    if op == "all" || op == "any" {
+      let terms = Set(children.map(\.predicate))
+      if !exclude, terms.count == 1, let term = terms.first { return term }
+      return .group(op, exclude, terms)
+    }
+    return .ordered(field, op, value, exclude, children.map(\.predicate))
+  }
+
   func semanticallyEquals(_ other: TaskRule) -> Bool {
-    guard field == other.field, op == other.op, value == other.value, exclude == other.exclude else {
-      return false
-    }
-    switch (children, other.children) {
-    case (nil, nil):
-      return true
-    case let (lhs?, rhs?):
-      return lhs.count == rhs.count && zip(lhs, rhs).allSatisfy { $0.semanticallyEquals($1) }
-    default:
-      return false
-    }
+    predicate == other.predicate
   }
 }
 struct Stage: Codable, Equatable, Identifiable {
@@ -633,11 +639,22 @@ struct SearchFilter: Codable, Equatable {
   func semanticallyMatchesCriteria(_ other: SearchFilter) -> Bool {
     let a = criteriaOnly
     let b = other.criteriaOnly
-    guard a.text == b.text, a.tag == b.tag, a.collection == b.collection,
+    guard a.text == b.text,
       a.start == b.start, a.end == b.end, a.filesOnly == b.filesOnly,
-      a.titleOnly == b.titleOnly, a.starred == b.starred, a.descendants == b.descendants
+      a.titleOnly == b.titleOnly, a.starred == b.starred, (a.descendants ?? false) == (b.descendants ?? false)
     else { return false }
-    switch (a.rule, b.rule) {
+    // Legacy tag and list constraints are conjuncts of the rule expression.
+    func expression(_ criteria: Self) -> TaskRule? {
+      var terms: [TaskRule] = []
+      if let rule = criteria.rule {
+        if rule.op == "all", !rule.exclude, let children = rule.children { terms = children }
+        else { terms = [rule] }
+      }
+      if let tag = criteria.tag { terms.append(TaskRule(field: "tag", value: tag)) }
+      if let list = criteria.collection { terms.append(TaskRule(field: "collectionID", value: list)) }
+      return terms.count > 1 ? TaskRule(op: "all", children: terms) : terms.first
+    }
+    switch (expression(a), expression(b)) {
     case (nil, nil): return true
     case let (lhs?, rhs?): return lhs.semanticallyEquals(rhs)
     default: return false
@@ -688,6 +705,29 @@ struct TaskViewPresentation: Codable, Equatable {
   var habitsCollapsed: Bool?
   var showCompleted: Bool = false
   var nestSubtasks: Bool?
+
+  // Compare effective values without rewriting the stored representation.
+  var comparable: Self {
+    var result = self
+    result.boardGrouping = boardGrouping ?? "Status"
+    result.boardLanes = boardLanes ?? "None"
+    result.boardHidden = boardHidden ?? false
+    result.hiddenBoardColumns = hiddenBoardColumns ?? [:]
+    result.timelineColors = timelineColors ?? true
+    result.timelineWeekends = timelineWeekends ?? true
+    result.timelineCompleted = timelineCompleted ?? false
+    result.showHabits = showHabits ?? true
+    result.habitsCollapsed = habitsCollapsed ?? false
+    result.nestSubtasks = nestSubtasks ?? true
+    func migrated(_ values: Set<String>?) -> Set<String>? {
+      values.map { Set($0.map { ["planned", "due"].contains($0) ? "date" : $0 }) }
+    }
+    result.listProperties = migrated(listProperties)
+    result.boardProperties = migrated(boardProperties)
+    result.boardDetails = boardProperties == nil ? boardDetails ?? true : nil
+    result.statusLabelMode = statusLabelMode ?? (listProperties?.contains("status") == true ? .automatic : .iconOnly)
+    return result
+  }
 }
 
 // Day keys are local Gregorian dates, never elapsed multiples of 24 hours.

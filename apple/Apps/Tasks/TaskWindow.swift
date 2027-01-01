@@ -62,8 +62,6 @@ final class TaskWindowContent: NSView {
     }
     var observingRows = false
     var changes: AnyCancellable?
-    var display: NSPopover?
-    var settings: BoardSettings?
   }
 
   init(_ model: TaskList, chrome: NSView) {
@@ -113,7 +111,7 @@ final class TaskWindowContent: NSView {
   func remove(_ w: TaskList, owner: UUID) {
     let key = ObjectIdentifier(w)
     guard let pane = panes[key], pane.owner == owner else { return }
-    pane.display?.close()
+    pane.toolbar?.dismissConfiguration()
     pane.mode = nil
     pane.discardInactive()
     pane.toolbar?.removeFromSuperview()
@@ -170,7 +168,7 @@ final class TaskWindowContent: NSView {
       w?.selected = row.id
     }
     if next != pane.mode {
-      pane.display?.close()
+      pane.toolbar?.dismissConfiguration()
       if let old = pane.current {
         (old as? BoardRoot)?.update(open: open, active: false, style: BoardStyle())
         (old as? TaskListTable)?.deactivate()
@@ -195,10 +193,9 @@ final class TaskWindowContent: NSView {
         addSubview(toolbar, positioned: .below, relativeTo: chrome)
       }
       toolbar.isHidden = false
-      toolbar.frame = CGRect(x: pane.rect.minX, y: 0, width: pane.rect.width, height: 44)
+      toolbar.frame = CGRect(x: pane.rect.minX, y: 0, width: pane.rect.width, height: TaskHeaderMetrics.navigation)
       toolbar.update()
-    } else { pane.toolbar?.isHidden = true }
-    if pane.display?.isShown == true { pane.settings?.configure(w) }
+    } else { pane.toolbar?.dismissConfiguration(); pane.toolbar?.isHidden = true }
     let inset = w.rightSidebarVisible && pane.rect.width >= 570 ? min(300, max(254, pane.rect.width - 365)) + 24 : 0
     let style = BoardStyle(
       displayScale: window?.backingScaleFactor ?? 2,
@@ -270,25 +267,7 @@ final class TaskWindowContent: NSView {
     return pane.mode == .list && w.handleKey(event)
   }
 
-  func toggleSettings(_ w: TaskList, at rect: CGRect) {
-    guard let pane = panes[ObjectIdentifier(w)] else { return }
-    if let popup = pane.display, popup.isShown { popup.close(); return }
-    let root = TaskBoardDisplay(w: w)
-      .background(HaruColors.surfacePopover)
-      .environment(\.haruAccent, Kind.tasks.tint)
-      .haruPresentationScope()
-      .haruTooltipHost()
-    let controller = NSHostingController(rootView: root)
-    controller.sizingOptions = [.preferredContentSize]
-    let popup = NSPopover()
-    popup.contentViewController = controller
-    popup.contentSize = controller.view.fittingSize
-    popup.behavior = .transient
-    popup.animates = false
-    pane.display = popup
-    pane.settings = nil
-    popup.show(relativeTo: rect, of: self, preferredEdge: .maxY)
-  }
+
 }
 
 private final class TaskWindow: HaruPointerWindow {

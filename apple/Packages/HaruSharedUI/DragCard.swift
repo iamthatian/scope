@@ -318,7 +318,7 @@ struct SavedRow: ViewModifier {
   func body(content: Content) -> some View {
     content.opacity(move.source == id || landing.ids.contains(id) ? 0 : 1)
       .visualEffect { [shift = move.shift(id)] effect, geometry in
-        effect.offset(y: CGFloat(shift) * (geometry.size.height + 2))
+        effect.offset(x: CGFloat(shift) * (geometry.size.width + 4))
       }
       .animation(reduceMotion || move.source == nil ? nil : DragDropTuning.displacementSpring, value: move.target)
       .background { if move.target == id { CalendarSlot() } }
