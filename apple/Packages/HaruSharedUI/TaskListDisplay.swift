@@ -70,7 +70,7 @@
           }
         }
 
-        TaskPropertyVisibility(title: "Properties", selection: $w.listProperties)
+        TaskPropertyVisibility(title: "Properties", selection: $w.listProperties, keys: TaskPropertyKey.listKeys)
       }
     }
   }

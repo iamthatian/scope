@@ -1477,7 +1477,45 @@ import SwiftUI
     w.composer.discardDraft()
     print("PASS context-aware task composer workflows")
   }
+  static func checkTaskAllocation() {
+    for count in [0, 1, 2, 3, 4, 100, 1000] {
+      for length in [24, 55, 112] {
+        let names = Array(repeating: CGFloat(length), count: min(3, count))
+        let overflow = (0...3).map { CGFloat(20 + String(count - $0).count * 7) }
+        let labels = TaskRowLayout.Labels(count: count, names: names, overflow: overflow)
+        for budget in 0...240 {
+          let fit = labels.fit(CGFloat(budget))
+          precondition(fit.width <= CGFloat(budget) && fit.visible <= min(count, 3))
+          if fit.width > 0 {
+            let hidden = count - fit.visible
+            let gaps = max(0, fit.visible - (hidden > 0 ? 0 : 1))
+            let expected = CGFloat(fit.visible * length + gaps * 4) + (hidden > 0 ? overflow[fit.visible] : 0)
+            precondition(fit.width == expected)
+          }
+        }
+      }
+    }
+    for width in stride(from: 0, through: 1800, by: 7) {
+      for mask in 0..<64 {
+        let items: [TaskRowLayout.Candidate] = (0..<6).compactMap { i in
+          guard mask & (1 << i) != 0 else { return nil }
+          return .init(preferred: CGFloat(90 + i * 3), minimum: CGFloat(16 + i), importance: i, continuous: i % 2 == 0)
+        }
+        for editing in [true, false] {
+          let span = CGFloat(width)
+          let sizes = TaskRowLayout.allocate(items, span: span, title: 5000, editing: editing)
+          let used = sizes.filter { $0 > 0 }.reduce(CGFloat.zero) { $0 + $1 + 8 }
+          precondition(used <= span - min(span, max(120, span * (editing ? 0.6 : 0.4))) + 0.001)
+        }
+      }
+    }
+
+  }
+
   @MainActor static func subtaskHierarchyTests(_ w: TaskList) {
+    checkTaskAllocation()
+    precondition(Set<TaskPropertyKey>.defaultList.isSuperset(of: [.status, .created]))
+    precondition(!TaskPropertyKey.listKeys.contains(.status))
     // 1. Row geometry invariants
     precondition(TaskRowMetrics.indentation == 20, "Indentation per depth must be 20pt")
     precondition(TaskRowMetrics.selectionLane == 24, "Selection lane must be 24pt")
@@ -1653,7 +1691,7 @@ import SwiftUI
       }
 
       for width in widths {
-        for level in [0, 2, 4] {
+        for level in chain.indices {
           let row = chain[level]
           cell.frame = CGRect(x: 0, y: 0, width: width, height: 34)
           cell.configure(w, row: row, section: sampleSection, properties: allProps,
@@ -1664,6 +1702,11 @@ import SwiftUI
             precondition(!snap.overflowPropertyIDs.isEmpty,
               "Omitted properties must be exposed in overflow at w=\(width) d=\(level)")
           }
+          precondition(cell.baseHeight == 34 && !snap.parts.contains { $0.kind == "more" })
+          let disclosure = snap.parts.first { $0.kind == "subtaskDisclosure" }!
+          precondition(disclosure.frame.minX == snap.titleFrame!.maxX + 6)
+          let created = snap.parts.first { $0.kind == "property.\(TaskLinePriority.created.rawValue)" }
+          precondition(width < 520 ? created == nil : created?.frame.maxX == width - 24)
           let beforeTitle = snap.titleFrame
           let beforeTrailing = snap.trailingMinX
           cell.movePointer(to: CGPoint(x: width / 2, y: 17))
@@ -1671,6 +1714,21 @@ import SwiftUI
           precondition(hoveredSnap.titleFrame == beforeTitle && hoveredSnap.trailingMinX == beforeTrailing,
             "Row hover must not shift geometry at w=\(width) d=\(level)")
           cell.clearHover()
+        }
+      }
+
+      for (i, count) in [0, 1, 2, 3, 4, 100, 1000].enumerated() {
+        var sample = chain[0]
+        sample.title = ["", "A", "中文", "🧑🏾‍💻", "مرحبا", "語", "Task"][i] + String(repeating: "界", count: i * 80)
+        sample.tagIDs = Array(repeating: geomTag.id, count: count)
+        cell.configure(w, row: sample, section: sampleSection, properties: allProps,
+          width: 1400, artwork: artwork, style: style)
+        let snap = cell.layoutSnapshot()
+        assertNonOverlapping(snap, context: "labels=\(count)")
+        let labels = snap.parts.filter { $0.kind.hasPrefix("label.") }
+        precondition(labels.count <= 4 && labels.isEmpty == (count == 0))
+        if let first = labels.first, let last = labels.last {
+          precondition(last.frame.maxX - first.frame.minX <= 240)
         }
       }
 
@@ -2200,7 +2258,7 @@ import SwiftUI
     w.browse(group: l2.id)
     precondition(w.hiddenBoardColumnIDs.isEmpty)
     precondition(w.layout == .list, "Sibling list stays in List layout")
-    precondition(w.listProperties == .defaultList)
+    precondition(w.listProperties == Set<TaskPropertyKey>.defaultList.union([.effort, .milestone]))
     precondition(w.boardProperties == .defaultBoard)
     w.browse(group: l1.id)
     precondition(w.layout == .board, "Parent list remembers Board layout")

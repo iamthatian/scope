@@ -5,6 +5,28 @@
     case created, parent, secondary, add, effort, estimate, milestone, labels, project, priority, status, blocked, date
   }
 
+  struct TaskLabelPresentation {
+    let name: String
+    let tint: Color?
+  }
+
+  extension TaskList {
+    // Membership order is persisted. Only resolve the bounded visible prefix.
+    func labelPrefix(for row: Todo) -> [TaskLabelPresentation] {
+      (row.tagIDs ?? []).prefix(3).map { id in
+        let tag = propertyRecord(id)
+        return TaskLabelPresentation(name: tag?.name ?? String(localized: "Unknown label"),
+          tint: TagColor.resolved(tag?.color))
+      }
+    }
+
+    func showsDestination(of row: Todo) -> Bool {
+      if !query.isEmpty { return true }
+      if let id = row.collectionID { return id != currentProject?.id }
+      return scope != .inbox
+    }
+  }
+
   #if os(iOS)
   struct TaskInlineProperties: View {
     let w: TaskList
@@ -83,9 +105,17 @@
           values.append(dateProperty().rank(.date))
         }
       }
-      if properties.contains(.project), showEmpty || row.collectionID != nil,
-        showEmpty || row.collectionID != w.currentProject?.id { values.append(projectProperty.rank(.project)) }
-      if properties.contains(.labels), showEmpty || row.tagIDs?.isEmpty == false { values.append(labelsProperty.rank(.labels)) }
+      if properties.contains(.project), showEmpty || w.showsDestination(of: row) {
+        values.append(projectProperty.rank(.project))
+      }
+      if properties.contains(.labels) {
+        let labels = w.labelPrefix(for: row)
+        for label in labels { values.append(labelsProperty(label).rank(.labels)) }
+        let hidden = (row.tagIDs?.count ?? 0) - labels.count
+        if hidden > 0 || (showEmpty && labels.isEmpty) {
+          values.append(labelsProperty(nil, hidden: hidden).rank(.labels))
+        }
+      }
       if properties.contains(.milestone), showEmpty || row.milestoneID != nil,
         let milestones = w.project(row)?.milestones, !milestones.isEmpty
       {
@@ -137,7 +167,7 @@
         $0.trashed == true || $0.removed == true || $0.archived == true ? nil : $0
       }
       return PropertyControl(title: TaskPropertyKey.project.title,
-        icon: list?.listIconName ?? "tray", value: row.collectionID.map { w.catalog.label($0) }) { shown in
+        icon: list?.listIconName ?? "tray", value: row.collectionID.map { w.catalog.label($0) } ?? String(localized: "Inbox"), tint: list?.listTintColor ?? .secondary) { shown in
         HaruSelectionList(
           options: w.destinationOptions(),
           selectedIDs: [row.collectionID ?? "__inbox__"], searchable: true, searchPlaceholder: "Search projects…",
@@ -149,13 +179,11 @@
       }
     }
 
-    private var labelsProperty: PropertyControl {
+    private func labelsProperty(_ label: TaskLabelPresentation?, hidden: Int = 0) -> PropertyControl {
       let ids = row.tagIDs ?? []
-      let first = w.propertyRecord(ids.first)
-      let suffix = ids.count > 1 ? " +\(ids.count - 1)" : ""
       return PropertyControl(
-        title: TaskPropertyKey.labels.title, icon: first == nil ? "tag" : "circle.fill",
-        value: first.map { $0.name + suffix }, tint: TagColor.resolved(first?.color) ?? .secondary
+        title: TaskPropertyKey.labels.title, icon: label == nil ? (hidden > 0 ? "" : "tag") : "circle.fill",
+        value: label?.name ?? (hidden > 0 ? "+\(hidden)" : nil), tint: label?.tint ?? .secondary
       ) { _ in
         TagPickerPopover(
           catalog: w.catalog, selectedIDs: Set(ids), tint: Kind.tasks.tint,

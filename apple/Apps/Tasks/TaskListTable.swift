@@ -1724,6 +1724,24 @@ struct TaskCellStyle: Equatable {
   let locale: Locale
   let rtl, bold, contrast, interactive: Bool
 
+  // Shared by every row, including rows without a timestamp. Measure once
+  // per locale and weight, independently of task content or hierarchy.
+  private static let dateWidths = NSCache<NSString, NSNumber>()
+  @MainActor func createdLane(width: CGFloat) -> CGFloat {
+    guard width >= 520 else { return 0 }
+    let key = (locale.identifier + (bold ? "-bold" : "")) as NSString
+    if let cached = Self.dateWidths.object(forKey: key) { return CGFloat(cached.doubleValue) }
+    let font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: bold ? .bold : .regular)
+    let calendar = Calendar.current
+    let samples = (1...12).compactMap { calendar.date(from: DateComponents(year: 2024, month: $0, day: 28)) }
+    let widest = samples.map {
+      ($0.formatted(date: .abbreviated, time: .omitted) as NSString).size(withAttributes: [.font: font]).width
+    }.max() ?? 80
+    let lane = min(112, max(68, ceil(widest) + 4))
+    Self.dateWidths.setObject(NSNumber(value: Double(lane)), forKey: key)
+    return lane
+  }
+
   @MainActor init(_ style: BoardStyle) {
     scale = style.displayScale
     scheme = style.dark

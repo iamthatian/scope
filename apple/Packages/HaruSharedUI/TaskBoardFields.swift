@@ -153,19 +153,20 @@ struct BoardChip {
       }
     }
     let sourceIsSectionContext = section?.listID != nil && section?.listID == row.collectionID
-    if properties.contains(.project), !sourceIsSectionContext,
-      showEmpty || (row.collectionID != nil && row.collectionID != w.currentProject?.id) {
-      let list = w.propertyRecord(row.collectionID).flatMap {
-        $0.trashed == true || $0.removed == true || $0.archived == true ? nil : $0
-      }
-      add(.project, .project, list?.listIconName ?? "tray", row.collectionID.map { w.catalog.shortLabel($0) })
+    if properties.contains(.project), !sourceIsSectionContext, showEmpty || w.showsDestination(of: row) {
+      let list = w.propertyRecord(row.collectionID)
+      add(.project, .project, list?.listIconName ?? "tray",
+        row.collectionID.map { w.catalog.shortLabel($0) } ?? String(localized: "Inbox"),
+        list.map { boardColor($0.listTintColor) } ?? .secondaryLabelColor)
     }
-    if properties.contains(.labels), showEmpty || row.tagIDs?.isEmpty == false {
-      let ids = row.tagIDs ?? []
-      let first = w.propertyRecord(ids.first)
-      let suffix = ids.count > 1 ? " +\(ids.count - 1)" : ""
-      add(.labels, .labels, first == nil ? "tag" : "circle.fill", first.map { $0.name + suffix },
-        TagColor.resolved(first?.color).map(boardColor) ?? .secondaryLabelColor)
+    if properties.contains(.labels), !leadingControls {
+      let labels = w.labelPrefix(for: row)
+      for label in labels {
+        add(.labels, .labels, "circle.fill", label.name, label.tint.map(boardColor) ?? .secondaryLabelColor)
+      }
+      let hidden = (row.tagIDs?.count ?? 0) - labels.count
+      if hidden > 0 { add(.labels, .labels, "", "+\(hidden)") }
+      if showEmpty && labels.isEmpty { add(.labels, .labels, "tag", nil) }
     }
     let milestoneIsSectionContext = section?.milestoneID != nil
       && section?.milestoneID == row.milestoneID

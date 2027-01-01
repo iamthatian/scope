@@ -734,7 +734,7 @@ final class ListSettings: NSView {
     }
     if w.currentListHasChildren { choice(0, "Scope", ["Include sublists", "This list only"], w.includeSublists ? 0 : 1) }
     if w.scope == .all && w.group.isEmpty { choice(3, "Subtasks", ["Nested", "Flat"], w.nestSubtasksInList ? 0 : 1) }
-    choice(1, "Sort by", ["Default", "Priority", "Due date", "Effort", "Estimate", "Modified"],
+    choice(1, "Sort by", ["Default", "Priority", "Due date", "Effort", "Duration", "Modified"],
       sorts.firstIndex(of: w.filter.sort ?? "") ?? 0)
     choice(2, "Group by", ["Default"] + groups.dropFirst().map { Kind.tasks.groupingDisplayName($0) },
       groups.firstIndex(of: w.filter.grouping ?? "") ?? 0)
@@ -761,7 +761,7 @@ final class ListSettings: NSView {
     if !w.group.isEmpty || w.scope == .today || (habits && w.showHabits) { toggle(1, "Show completed", w.showCompletedInList) }
     label("List properties")
     y += 25
-    for (i, key) in TaskPropertyKey.displayKeys.enumerated() {
+    for (i, key) in TaskPropertyKey.listKeys.enumerated() {
       let button = NSButton(checkboxWithTitle: key.title, target: self, action: #selector(property))
       button.tag = i
       button.font = .systemFont(ofSize: 12)
@@ -789,7 +789,7 @@ final class ListSettings: NSView {
     else { w.showCompletedInList = sender.state == .on }
   }
   @objc private func property(_ sender: NSButton) {
-    let key = TaskPropertyKey.displayKeys[sender.tag]
+    let key = TaskPropertyKey.listKeys[sender.tag]
     if sender.state == .on { w.listProperties.insert(key) } else { w.listProperties.remove(key) }
   }
 }

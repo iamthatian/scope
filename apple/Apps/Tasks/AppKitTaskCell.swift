@@ -70,6 +70,7 @@ struct TaskRowLayoutSnapshot: Equatable {
   var baseHeight: CGFloat { contentHeight }
   private let tipID = UUID()
   private var parts = [Part]()
+  private var labelCache: (catalog: UUID, task: UUID, revision: Int, ids: [String], labels: [TaskLabelPresentation])?
   private var overflowProperties = [BoardChip]()
   private var lastTrailingMinX: CGFloat = 0
   private var lastTitleHasStrikethrough = false
@@ -100,7 +101,8 @@ struct TaskRowLayoutSnapshot: Equatable {
   }
 
   private enum Target: Hashable {
-    case select, complete, title, subtaskDisclosure, parentContext, restore, background, reference, time, focus, reminder, recurrence, more
+    case select, complete, title, subtaskDisclosure, parentContext, restore, background, reference, time, focus, reminder, recurrence
+    case label(Int)
     case property(TaskLinePriority)
 
     var layoutKind: String {
@@ -117,7 +119,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       case .focus: "focus"
       case .reminder: "reminder"
       case .recurrence: "recurrence"
-      case .more: "more"
+      case .label(let index): "label.\(index)"
       case .property(let p): "property.\(p.rawValue)"
       }
     }
@@ -229,7 +231,11 @@ struct TaskRowLayoutSnapshot: Equatable {
     let color = tint == .secondaryLabelColor ? NSColor.secondaryLabelColor.withAlphaComponent(1) : tint
     let configuration = NSImage.SymbolConfiguration(pointSize: size, weight: style.bold ? .bold : .regular)
       .applying(.init(paletteColors: [color])).applying(.preferringMonochrome())
-    let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(configuration)
+    var image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(configuration)
+    if image == nil, name.count == 1 {
+      let emoji = text(name, size, color: tint)
+      image = NSImage(size: emoji.size(), flipped: true) { rect in emoji.draw(in: rect); return true }
+    }
     if artwork.symbols.count >= 256 { artwork.symbols.removeAll(keepingCapacity: true) }
     artwork.symbols[key] = image
     return image
@@ -406,11 +412,6 @@ struct TaskRowLayoutSnapshot: Equatable {
       parts[i].hint = presentation.tooltip
       parts[i].detail = nil
     }
-    if let i = parts.firstIndex(where: { $0.target == .more }) {
-      let showMore = !selecting && (hovered || focus == .more || panelTarget == .more || hot == .more)
-      parts[i].enabled = showMore
-      parts[i].icon = showMore ? icon("ellipsis", 11, .secondaryLabelColor) : nil
-    }
     access = nil
     if redraw { needsDisplay = true }
   }
@@ -418,7 +419,8 @@ struct TaskRowLayoutSnapshot: Equatable {
   private func rebuild() {
     guard let w = model, let row = slot else { return }
     let key = row.id.uuidString
-    let depth = flatView ? 0 : TaskRowMetrics.clampedDepth(w.plan.depth[key] ?? 0)
+    let maxDepth = max(0, Int((width - 228) / TaskRowMetrics.indentation))
+    let depth = flatView ? 0 : min(maxDepth, TaskRowMetrics.clampedDepth(w.plan.depth[key] ?? 0))
     let leading = TaskLeadingLayout(showsPriority: properties.contains(.priority))
     let identifier = properties.contains(.identifier) ? w.catalog.identifier(for: row, inList: true) : nil
     let children = w.plan.children?[key]
@@ -457,35 +459,22 @@ struct TaskRowLayoutSnapshot: Equatable {
       : leading.contentX(depth: depth)
 
     let right = max(0, width - 24)
-    let moreReserve: CGFloat = !row.trashed && !editing && !properties.isEmpty ? 22 : 0
-    var trailingRight = right - moreReserve
-
-    // 2. Protected right-aligned History timestamp lane.
-    if !row.trashed && w.isHistory, let date = row.completed ?? row.canceled {
-      let value = date.formatted(date: .omitted, time: .shortened)
-      let label = text(value, 10.5, color: .tertiaryLabelColor, digits: true)
-      let measured = measuredWidth(icon: nil, label: label, iconGap: 0)
-      let laneWidth = max(54, measured)
-      if trailingRight - laneWidth - 8 >= x + 56 {
-        let timeX = trailingRight - measured
-        parts.append(Part(target: .time, frame: rect(timeX, measured), name: value,
-          label: label, appearance: .annotation, interaction: .informational,
-          hint: date.formatted(date: .abbreviated, time: .shortened)))
-        trailingRight -= laneWidth + 8
+    var trailingRight = right
+    let lane = w.isHistory ? CGFloat(66) : properties.contains(.created) ? style.createdLane(width: width) : 0
+    if lane > 0 && !row.trashed {
+      if let date = w.isHistory ? row.completed ?? row.canceled : row.created {
+        let sameYear = Calendar.current.isDate(date, equalTo: .now, toGranularity: .year)
+        let day = sameYear ? date.formatted(.dateTime.month().day()) : date.formatted(date: .abbreviated, time: .omitted)
+        let value = w.isHistory ? date.formatted(date: .omitted, time: .shortened) : day
+        let full = date.formatted(date: .long, time: .standard)
+        let hint = w.isHistory ? full : String(localized: "Created \(full)")
+        let label = text(value, 10.5, color: .secondaryLabelColor, digits: true)
+        let size = min(lane, ceilPixel(label.size().width))
+        parts.append(Part(target: w.isHistory ? .time : .property(.created),
+          frame: rect(right - size, size), name: hint, label: label,
+          appearance: .annotation, interaction: .informational, hint: hint))
       }
-    }
-
-    // Compact identifier policy: omit identifier on deeply nested or narrow rows
-    // so the task title retains readable width.
-    if let identifier {
-      let label = text(identifier, 10, digits: true)
-      let size = measuredWidth(icon: nil, label: label, iconGap: 0)
-      let contentSpace = trailingRight - x
-      let showIdentifier = (contentSpace - (size + 8) >= 120) && !(depth >= 3 && contentSpace < 210)
-      if showIdentifier {
-        parts.append(Part(target: .reference, frame: rect(x, size), name: identifier, label: label))
-        x += size + 8
-      }
+      trailingRight -= lane + 14
     }
 
     // 3. Critical trailing information: restore, active focus timer, reminder, recurrence.
@@ -509,8 +498,8 @@ struct TaskRowLayoutSnapshot: Equatable {
         suffixPart(.focus, value, icon("timer", 10, boardColor(Kind.tasks.tint)),
           text(value, 11.5, color: boardColor(Kind.tasks.tint), digits: true))
       }
-      if row.reminder != nil {
-        suffixPart(.reminder, String(localized: "Reminder"), icon("bell", 10.5, .tertiaryLabelColor), nil,
+      if row.reminder != nil || row.placeAlert != nil {
+        suffixPart(.reminder, String(localized: "Reminder"), icon(row.placeAlert == nil ? "bell" : "location", 10.5, .tertiaryLabelColor), nil,
           hint: String(localized: "Reminder set"))
       }
       if row.recurrence != nil {
@@ -522,65 +511,38 @@ struct TaskRowLayoutSnapshot: Equatable {
     // 4. Combined subtask count / disclosure control after the title.
     var disclosure: Part?
     var disclosureReserve: CGFloat = 0
-    if !row.trashed, !editing, let counts = children, counts.count == 2 {
+    if !row.trashed, let counts = children, counts.count == 2 {
       let showsCount = properties.contains(.subtasks)
       if !flatView || showsCount {
-        let part = disclosurePart(row, counts: counts, showsCount: showsCount, isCollapsed: isCollapsed)
+        var part = disclosurePart(row, counts: counts, showsCount: showsCount, isCollapsed: isCollapsed)
+        if !flatView && trailingRight - x - part.frame.width < 52 {
+          part = disclosurePart(row, counts: counts, showsCount: false, isCollapsed: isCollapsed)
+        }
         disclosure = part
         disclosureReserve = part.frame.width + 6
       }
     }
 
-    // 5. Local annotations (blocked, status, tags, parent context) and trailing properties.
+    let span = max(0, trailingRight - x - disclosureReserve)
+    if let identifier {
+      let label = text(identifier, 10, digits: true)
+      let size = min(100, ceilPixel(label.size().width), span - 152)
+      if size >= min(32, label.size().width) {
+        parts.append(Part(target: .reference, frame: rect(x, size), name: identifier, label: label, hint: identifier))
+        x += size + 8
+      }
+    }
+
     var annotations = [(BoardChip?, Part)]()
-    var parentPart: Part?
     let fields = BoardFields(w: w, row: row, properties: properties, columnStage: nil,
       section: section, leadingControls: true)
-    var trailing = [(TaskLinePriority, BoardChip, Part)]()
-    func chipPart(_ chip: BoardChip, annotation: Bool) -> Part {
-      let isTag = chip.id == .labels
-      if isTag {
-        let hasColor = chip.tint != .secondaryLabelColor
-        let textColor = hasColor ? chip.tint : NSColor.secondaryLabelColor
-        let value = chip.value ?? (chip.iconOnlyWhenEmpty ? nil : chip.title)
-        let label = value.map { text($0, 11, color: textColor) }
-        let width = measuredWidth(icon: nil, label: label, iconGap: 0, horizontalPadding: 6, maxWidth: 160)
-        return Part(target: .property(chip.id), frame: rect(0, width, 18), name: chip.title,
-          detail: chip.value, icon: nil, iconGap: 0, label: label,
-          tagTint: hasColor ? chip.tint : nil,
-          appearance: .tintedTag, interaction: .propertyEditor, alpha: 1,
-          hint: chip.title)
-      }
+    func chipPart(_ chip: BoardChip) -> Part {
       let image = icon(chip.icon, 11, chip.tint)
-      let value = chip.value ?? (chip.iconOnlyWhenEmpty ? nil : chip.title)
-      let label = value.map {
-        text($0, 11, color: chip.tint == .secondaryLabelColor ? .secondaryLabelColor : chip.tint)
-      }
-      let gap: CGFloat = image != nil && label != nil ? 4 : 0
-      let width = measuredWidth(icon: image, label: label, iconGap: gap, maxWidth: 180)
+      let label = chip.value.map { text($0, 11, color: chip.id == .project ? .secondaryLabelColor : chip.tint) }
+      let width = measuredWidth(icon: image, label: label, iconGap: 4, maxWidth: chip.id == .date ? 180 : 140)
       return Part(target: .property(chip.id), frame: rect(0, width, 20), name: chip.title,
-        detail: chip.value, icon: image, iconGap: gap, label: label,
-        appearance: annotation ? .annotation : .plainText,
-        interaction: .propertyEditor, alpha: chip.tint == .secondaryLabelColor ? NSColor.secondaryLabelColor.alphaComponent : 1,
-        hint: chip.title)
-    }
-    let parentTask = compactSubtasks && depth > 0
-      ? w.displayedParentID(of: row).flatMap(UUID.init(uuidString:)).flatMap { w.item($0) }
-      : nil
-    let chips = fields.chips(showEmpty: false)
-    let populated = Set(chips.map(\.id))
-    var tagAnnotations = [(BoardChip?, Part)]()
-    for chip in chips {
-      if compactSubtasks && depth > 0, chip.id == .project, let parentTask,
-        row.collectionID == parentTask.collectionID {
-        continue
-      }
-      let part = chipPart(chip, annotation: chip.id == .labels)
-      if chip.id == .labels {
-        tagAnnotations.append((chip, part))
-      } else {
-        trailing.append((chip.id, chip, part))
-      }
+        detail: chip.value, icon: image, label: label, appearance: .plainText,
+        interaction: .propertyEditor, hint: chip.title)
     }
     let availability = properties.contains(.blocked) ? w.availability(for: row) : nil
     if let availability {
@@ -606,134 +568,117 @@ struct TaskRowLayoutSnapshot: Equatable {
         name: TaskPropertyKey.status.title, detail: stage.name, label: label,
         appearance: .annotation, interaction: .propertyEditor, hint: String(localized: "Change status: \(stage.name)"))))
     }
-    // Secondary inline annotations: labels/tags
-    annotations.append(contentsOf: tagAnnotations)
-    if flatView && !editing && !row.trashed,
+    let strike = closed && !w.isHistory
+    lastTitleHasStrikethrough = strike
+    let title = text(row.name, 14, color: strike || row.title.isEmpty ? .secondaryLabelColor : .labelColor, strike: strike)
+    let intrinsic = ceilPixel(title.size().width)
+    let available = max(0, trailingRight - x - disclosureReserve)
+    let scheduled = w.scope == .today || w.scope == .upcoming
+    var candidates = [TaskRowLayout.Candidate]()
+    var entries = [(BoardChip?, Part)]()
+    func add(_ part: Part, _ chip: BoardChip?, importance: Int, minimum: CGFloat, flexible: Bool = false) {
+      entries.append((chip, part))
+      candidates.append(.init(preferred: part.frame.width, minimum: min(minimum, part.frame.width),
+        importance: importance, continuous: flexible))
+    }
+    for (chip, part) in annotations {
+      let critical = chip?.id == .blocked
+      add(part, chip, importance: critical ? 95 : 62, minimum: critical ? 16 : 42, flexible: !critical)
+    }
+
+    let count = properties.contains(.labels) && !row.trashed ? row.tagIDs?.count ?? 0 : 0
+    var tags = [Part]()
+    var counters = [Part]()
+    var group = TaskRowLayout.Labels(count: 0, names: [], overflow: [])
+    if count > 0 {
+      func tag(_ name: String, _ tint: NSColor?, index: Int) -> Part {
+        let ink = style.contrast ? NSColor.labelColor : tint?.blended(withFraction: 0.42, of: .labelColor)
+        let label = text(name, 11, color: ink ?? .secondaryLabelColor)
+        let size = measuredWidth(icon: nil, label: label, iconGap: 0, horizontalPadding: 6, maxWidth: 112)
+        return Part(target: .label(index), frame: rect(0, size, 18), name: name, label: label,
+          tagTint: tint, appearance: .tintedTag, interaction: .propertyEditor, hint: name)
+      }
+      let ids = Array((row.tagIDs ?? []).prefix(3))
+      if labelCache?.catalog != w.catalogRevision || labelCache?.ids != ids || labelCache?.task != row.id
+        || labelCache?.revision != row.revision {
+        labelCache = (w.catalogRevision, row.id, row.revision, ids, w.labelPrefix(for: row))
+      }
+      for label in labelCache?.labels ?? [] {
+        tags.append(tag(label.name, label.tint.map(boardColor), index: tags.count))
+      }
+      for k in 0...tags.count where k < count {
+        counters.append(tag("+\(count - k)", nil, index: k))
+      }
+      group = .init(count: count, names: tags.map { $0.frame.width }, overflow: counters.map { $0.frame.width })
+      let best = group.fit(min(240, available * 0.35))
+      var placeholder = tags[0]
+      placeholder.frame.size.width = best.width
+      let chip = BoardChip(id: .labels, title: TaskPropertyKey.labels.title, icon: "tag", value: nil)
+      add(placeholder, chip, importance: 65, minimum: counters[0].frame.width, flexible: true)
+    }
+
+    let chips = row.trashed ? [] : fields.chips(showEmpty: false)
+    for chip in chips where chip.id != .date {
+      let part = chipPart(chip)
+      switch chip.id {
+      case .project: add(part, chip, importance: 75, minimum: 52, flexible: true)
+      case .milestone: add(part, chip, importance: 55, minimum: 42, flexible: true)
+      default: add(part, chip, importance: scheduled && chip.id == .estimate ? 70 : 40, minimum: part.frame.width)
+      }
+    }
+    if flatView && properties.contains(.parent), !row.trashed,
       let pid = w.displayedParentID(of: row), let parent = w.item(UUID(uuidString: pid)) {
       let label = text("↳ " + parent.name, 11.5, color: .tertiaryLabelColor)
-      let length = measuredWidth(icon: nil, label: label, iconGap: 0, maxWidth: 140)
-      parentPart = Part(target: .parentContext, frame: rect(0, length, 18),
+      let length = min(140, ceilPixel(label.size().width))
+      let part = Part(target: .parentContext, frame: rect(0, length, 18),
         name: String(localized: "Subtask of \(parent.name)"), detail: parent.name,
         label: label, appearance: .annotation, interaction: .informational,
         hint: String(localized: "Parent: \(parent.name)"))
+      add(part, nil, importance: 30, minimum: 36, flexible: true)
     }
-    if properties.contains(.created), let date = row.created {
-      let short = Calendar.current.isDate(date, equalTo: .now, toGranularity: .year)
-      let day = short ? date.formatted(.dateTime.month().day()) : date.formatted(date: .abbreviated, time: .omitted)
-      let title = String(localized: "Created \(day)")
-      let label = text(title, 10, color: .secondaryLabelColor)
-      let width = measuredWidth(icon: nil, label: label, iconGap: 0, maxWidth: 140)
-      trailing.append((.created, BoardChip(id: .created, title: title, icon: "", value: title), Part(
-        target: .property(.created), frame: rect(0, width, 20), name: title, detail: title,
-        label: label, appearance: .plainText, interaction: .propertyEditor,
-        hint: date.formatted(date: .long, time: .shortened))))
+    for part in suffix {
+      let critical = part.target == .focus || part.target == .restore
+      add(part, nil, importance: critical ? 100 : 35, minimum: part.target == .focus ? 16 : part.frame.width)
+    }
+    if let date = chips.first(where: { $0.id == .date }) {
+      add(chipPart(date), date, importance: 90, minimum: 16)
     }
 
-    // 6. Place critical suffix items from trailingRight moving left.
-    var propertyRight = trailingRight
-    for var part in suffix {
-      let minTitleSpace: CGFloat = (part.target == .focus || part.target == .restore) ? 48 : 84
-      let candidateX = propertyRight - part.frame.width
-      if candidateX >= x + minTitleSpace {
-        part.frame.origin.x = candidateX
-        parts.append(part)
-        propertyRight = candidateX - 8
-      }
-    }
-
-    // 7. Allocate trailing properties by descending priority while protecting
-    // a readable title and subtask disclosure.
-    let availableSpan = max(0, propertyRight - x)
-    let readableTitle = editing ? max(120, availableSpan * 0.55) : min(180, max(84, availableSpan * 0.38))
-    let protectedDisclosure = (disclosure != nil && availableSpan - readableTitle >= disclosureReserve)
-      ? disclosureReserve : 0
-    let propertyLimit = max(0, propertyRight - x - readableTitle - protectedDisclosure - 12)
-    let spacing = TaskRowMetrics.propertySpacing
-    var remaining = propertyLimit
-    var keep = Set<TaskLinePriority>()
-    for (rank, _, part) in trailing.sorted(by: { $0.0.rawValue > $1.0.rawValue }) {
-      let next = part.frame.width + (keep.isEmpty ? 0 : spacing)
-      if next <= remaining {
-        remaining -= next
-        keep.insert(rank)
-      }
-    }
-    let used = propertyLimit - remaining
-    let propertyStart = propertyRight - used
-    var propertyCursor = propertyStart
-    if used > 0 {
-      for (rank, _, part) in trailing where keep.contains(rank) {
-        var placed = part
-        placed.frame.origin.x = propertyCursor
-        parts.append(placed)
-        propertyCursor += part.frame.width + spacing
-      }
-    }
-    let trailingLeft = max(x, propertyStart - (used > 0 ? 8 : 0))
-    lastTrailingMinX = trailingLeft
-
-    // 8. Title, disclosure, inline annotations, and parent context stay strictly
-    // inside [x, trailingLeft]. Annotations participate in overflow instead of
-    // starving the title.
-    let useCompletedTitleStyle = closed && !w.isHistory
-    lastTitleHasStrikethrough = useCompletedTitleStyle
-    let titleColor: NSColor = (useCompletedTitleStyle || row.title.isEmpty) ? .secondaryLabelColor : .labelColor
-    let title = text(row.name, 14, color: titleColor, strike: useCompletedTitleStyle)
-    let titleAvailable = max(0, trailingLeft - x)
-    let canShowDisclosure = disclosure != nil && (titleAvailable - disclosureReserve >= 48)
-    let titleBudget = max(0, titleAvailable - (canShowDisclosure ? disclosureReserve : 0))
-    let length = editing ? titleBudget : min(titleBudget, ceilPixel(title.size().width))
-    parts.append(Part(target: .title, frame: rect(x, length, editing ? 17 : 18), name: row.name,
-      label: title, interaction: .propertyEditor))
-    var cursorX = x + length
-    if canShowDisclosure, var disclosure {
-      disclosure.frame.origin.x = cursorX + 6
-      if disclosure.frame.maxX <= trailingLeft {
-        parts.append(disclosure)
-        cursorX = disclosure.frame.maxX
-      }
-    }
-    var omittedAnnotations = [(TaskLinePriority, BoardChip)]()
-    for (chip, var annotation) in annotations {
-      let originX = cursorX + 6
-      let available = trailingLeft - originX
-      let minRequired = min(annotation.frame.width, 36)
-      guard available >= minRequired else {
-        if let chip { omittedAnnotations.append((chip.id, chip)) }
+    let widths = TaskRowLayout.allocate(candidates, span: available, title: intrinsic, editing: editing)
+    var cursor = trailingRight
+    for i in entries.indices.reversed() {
+      let (chip, original) = entries[i]
+      let size = widths[i]
+      guard size > 0 else {
+        if let chip { overflowProperties.append(chip) }
         continue
       }
-      annotation.frame.origin.x = originX
-      annotation.frame.size.width = min(annotation.frame.width, available)
-      cursorX = annotation.frame.maxX
-      parts.append(annotation)
-    }
-    if var parentPart {
-      let originX = cursorX + 8
-      let available = trailingLeft - originX
-      if available >= 36 {
-        parentPart.frame.origin.x = originX
-        parentPart.frame.size.width = min(parentPart.frame.width, available)
-        cursorX = parentPart.frame.maxX
-        parts.append(parentPart)
+      if chip?.id == .labels {
+        let fit = group.fit(size)
+        var visible = Array(tags.prefix(fit.visible))
+        if fit.visible < count { visible.append(counters[fit.visible]) }
+        for var part in visible.reversed() {
+          part.frame.origin.x = cursor - part.frame.width
+          parts.append(part)
+          cursor = part.frame.minX - 4
+        }
+        cursor -= 4
+      } else {
+        var part = original
+        if size < part.frame.width && !candidates[i].continuous { part.label = nil }
+        part.frame = rect(cursor - size, size, part.frame.height)
+        parts.append(part)
+        cursor = part.frame.minX - 8
       }
     }
-    // Overflow includes populated properties omitted by width (both trailing and
-    // inline annotations) plus unassigned properties that remain directly editable.
-    let empty = fields.chips(showEmpty: true).filter { !populated.contains($0.id) }
-    let omitted = trailing.filter { !keep.contains($0.0) }
-    var overflow = [BoardChip]()
-    var seen = Set<TaskLinePriority>()
-    for (rank, chip, _) in omitted where seen.insert(rank).inserted { overflow.append(chip) }
-    for (rank, chip) in omittedAnnotations where seen.insert(rank).inserted { overflow.append(chip) }
-    for chip in empty where seen.insert(chip.id).inserted { overflow.append(chip) }
-    overflowProperties = overflow
-    if !overflow.isEmpty && moreReserve > 0 {
-      let more = Part(target: .more, frame: rect(right - 20, 20, 22),
-        name: String(localized: "More properties"),
-        icon: nil,
-        appearance: .glyph, interaction: .command, cacheable: true, enabled: false,
-        hint: String(localized: "More properties"))
-      parts.append(more)
+    lastTrailingMinX = cursor
+    let budget = max(0, cursor - x - disclosureReserve)
+    let length = editing ? budget : min(budget, intrinsic)
+    parts.append(Part(target: .title, frame: rect(x, length, editing ? 17 : 18), name: row.name,
+      label: title, interaction: .propertyEditor))
+    if var disclosure {
+      disclosure.frame.origin.x = x + length + 6
+      parts.append(disclosure)
     }
     if style.rtl {
       for i in parts.indices { parts[i].frame.origin.x = width - parts[i].frame.maxX }
@@ -818,7 +763,7 @@ struct TaskRowLayoutSnapshot: Equatable {
   }
 
   private func wantsChevron(_ state: DisclosureState) -> Bool {
-    !state.showsCount || (state.interactive && hot == .subtaskDisclosure)
+    !state.showsCount || (state.interactive && (hot == .subtaskDisclosure || focus == .subtaskDisclosure))
   }
 
   private var disclosureInk: NSColor {
@@ -827,13 +772,13 @@ struct TaskRowLayoutSnapshot: Equatable {
     return NSColor.labelColor.withAlphaComponent(emphasized ? 0.40 : 0.24)
   }
 
-  private func disclosureContent(_ part: Part, showChevron: Bool, expanded: Bool = false) -> Part {
+  private func disclosureContent(_ part: Part, showChevron: Bool) -> Part {
     var visual = part
     visual.cacheable = false
     visual.interaction = .informational
     if showChevron {
       visual.label = nil
-      visual.icon = icon(expanded ? "chevron.up" : "chevron.down",
+      visual.icon = icon("chevron.down",
         10, .secondaryLabelColor)
       visual.appearance = .glyph
     } else {
@@ -1217,7 +1162,7 @@ struct TaskRowLayoutSnapshot: Equatable {
         }
         let control = controlLayers[used]
         used += 1
-        if (part.target == .select || part.target == .more) && part.icon == nil {
+        if part.target == .select && part.icon == nil {
           control.backgroundColor = nil
           control.contents = nil
           continue
@@ -1326,7 +1271,12 @@ struct TaskRowLayoutSnapshot: Equatable {
           disclosureInk.setStroke()
           outline.stroke()
         }
-        drawContent(disclosureContent(part, showChevron: show, expanded: state.expanded), in: r, context: context)
+        if show && state.expanded {
+          context.translateBy(x: r.midX, y: r.midY)
+          context.rotate(by: .pi)
+          context.translateBy(x: -r.midX, y: -r.midY)
+        }
+        drawContent(disclosureContent(part, showChevron: show), in: r, context: context)
       } else if part.appearance == .capsule, let chip = chipImage(part) {
         // The cell is flipped. Keep the original bitmap orientation without
         // making an additional NSImage representation for each label.
@@ -1451,7 +1401,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     guard style?.interactive == true, bounds.contains(point), point.x < width else { return nil }
     for part in parts where frame(part).contains(point) {
       let r = frame(part)
-      if (part.target == .select || part.target == .more) && !part.enabled { continue }
+      if part.target == .select && !part.enabled { continue }
       if part.appearance == .capsule
         && !NSBezierPath(roundedRect: r, xRadius: 12, yRadius: 12).contains(point) { continue }
       if part.target == .complete {
@@ -1494,7 +1444,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     let previous = hot
     clearTip()
     hot = next
-    if previous == .complete || next == .complete || previous == .more || next == .more {
+    if previous == .complete || next == .complete {
       updateLeading(redraw: false)
     }
     refreshHover()
@@ -1517,11 +1467,15 @@ struct TaskRowLayoutSnapshot: Equatable {
         if w.statePresentation(for: row).isWorkflow { tip.shortcut = .init("S") }
       case .subtaskDisclosure:
         tip.description = part.detail
+        guard part.disclosure?.interactive == true, part.disclosure?.expanded == false else { break }
         let parentID = row.id.uuidString
         let children = w.items.lazy.filter { w.displayedParentID(of: $0) == parentID && !$0.trashed }
         tip.details = children.prefix(3).map { child in
           let stage = w.stage(child)
           return .init(label: stage.name, value: child.name, systemImage: stage.symbol)
+        }
+        if let total = part.disclosure?.total, total > 3 {
+          tip.description = (part.detail ?? "") + String(localized: " · +\(total - 3) more")
         }
       case .parentContext:
         if let id = w.displayedParentID(of: row), let parent = w.item(UUID(uuidString: id)) {
@@ -1531,14 +1485,14 @@ struct TaskRowLayoutSnapshot: Equatable {
       case .reminder:
         tip.title = String(localized: "Reminder")
         tip.description = row.reminder?.formatted(date: .complete, time: .shortened)
-      case .more:
-        tip.description = overflowProperties.map(\.title).joined(separator: ", ")
+      case .label:
+        tip = w.propertyPreview(.labels, for: row) ?? tip
       default: break
       }
     }
     switch part.target {
     case .property(.priority): tip.shortcut = .init("P")
-    case .property(.labels): tip.shortcut = .init("L")
+    case .label, .property(.labels): tip.shortcut = .init("L")
     case .property(.status): tip.shortcut = .init("S")
     case .property(.date): tip.shortcut = .init("D")
     case .reminder: tip.shortcut = .init("H", modifiers: ["⇧"])
@@ -1637,17 +1591,14 @@ struct TaskRowLayoutSnapshot: Equatable {
       if !modifiers.intersection([.shift, .command]).isEmpty { w.choose(row.id, in: w.visible) }
       else if w.selecting { w.toggleSelection(row.id, in: w.visible) }
       else { rename(at: point) }
-    case .more:
-      guard !w.selecting, !Privacy.shared.locked, let rect = frame(for: .more) else { return }
-      let commands = BoardCommands(w: w, row: row)
-      let actions = overflowProperties.map { chip in
-        BoardAction(chip.title, chip.icon.isEmpty ? nil : chip.icon) { [weak self] in
-          guard let self else { return }
-          self.present(commands.editor(chip.id), .more, rect)
-        }
-      }
-      guard !actions.isEmpty else { return }
-      present(BoardPanel(actions: actions, width: 220), .more, rect)
+    case .label:
+      guard !w.selecting, !Privacy.shared.locked, let rect = frame(for: target) else { return }
+      present(BoardCommands(w: w, row: row).editor(.labels), target, rect)
+    case .reminder:
+      if !w.selecting && !Privacy.shared.locked { w.present(.reminder, [row]) }
+    case .recurrence:
+      if !w.selecting && !Privacy.shared.locked { w.repeatTask = row }
+    case .property(.created): return
     case .property(.blocked):
       guard let part = parts.first(where: { $0.target == target }) else { open(modifiers); return }
       guard !w.selecting, !Privacy.shared.locked else { open(modifiers); return }
@@ -1679,7 +1630,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       present(BoardPanel(actions: actions, width: 240, header: header), target, frame(part))
     case .property(let rank):
       guard let part = parts.first(where: { $0.target == target }) else { open(modifiers); return }
-      guard part.enabled else { open(modifiers); return }
+      guard part.enabled, part.interaction == .propertyEditor else { return }
       guard !w.selecting, !Privacy.shared.locked else { return }
       let commands = BoardCommands(w: w, row: row)
       present(commands.editor(rank), target, frame(part))
@@ -1898,12 +1849,15 @@ struct TaskRowLayoutSnapshot: Equatable {
       element.setAccessibilityParent(self)
       let role: NSAccessibility.Role = switch part.target {
       case .select: .checkBox
-      case .subtaskDisclosure: .disclosureTriangle
+      case .subtaskDisclosure: flatView ? .button : .disclosureTriangle
       default: part.interaction == .informational ? .staticText : .button
       }
       element.setAccessibilityRole(role)
       element.setAccessibilityLabel(part.name)
-      if let state = part.disclosure, part.target == .subtaskDisclosure {
+      if part.target == .title && !overflowProperties.isEmpty {
+        element.setAccessibilityHelp(overflowProperties.map { $0.value ?? $0.title }.joined(separator: ", "))
+      }
+      if let state = part.disclosure, state.interactive, part.target == .subtaskDisclosure {
         element.setAccessibilityValue(state.expanded ? "Expanded" : "Collapsed")
         element.setAccessibilityExpanded(state.expanded)
       } else {

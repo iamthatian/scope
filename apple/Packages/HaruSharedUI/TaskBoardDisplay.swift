@@ -10,6 +10,8 @@
       .estimate, .effort, .milestone, .created,
     ]
 
+    static let listKeys = displayKeys.filter { $0 != .status } + [.parent]
+
     static func migrated(_ stored: Set<String>) -> Set<TaskPropertyKey> {
       Set(stored.compactMap { key in
         ["planned", "due"].contains(key) ? .date : TaskPropertyKey(rawValue: key)
@@ -24,12 +26,12 @@
       case .labels: String(localized: "Labels")
       case .date: String(localized: "Due date")
       case .milestone: String(localized: "Milestone")
-      case .estimate: String(localized: "Estimate")
+      case .estimate: String(localized: "Duration")
       case .effort: String(localized: "Effort")
       case .identifier: String(localized: "Identifier")
       case .parent: String(localized: "Parent task")
       case .subtasks: String(localized: "Subtasks")
-      case .blocked: String(localized: "Blocked")
+      case .blocked: String(localized: "Availability")
       case .created: String(localized: "Created date")
       }
     }
@@ -42,7 +44,7 @@
       [.priority, .identifier, .labels, .date, .project, .subtasks, .blocked]
     }
     static var defaultList: Self {
-      var keys: Self = [.priority, .identifier, .labels, .date, .project, .subtasks, .blocked]
+      var keys: Self = [.priority, .identifier, .labels, .date, .project, .subtasks, .blocked, .created, .status, .parent]
       if UserDefaults.standard.object(forKey: "TaskShowTags") as? Bool == false {
         keys.remove(.labels)
       }

@@ -1350,7 +1350,11 @@ enum Scope: String, CaseIterable {
       if let saved = displayState.preferences.listProperties {
         return TaskPropertyKey.migrated(saved)
       }
-      return .defaultList
+      var keys = Set<TaskPropertyKey>.defaultList
+      if scope == .today || scope == .upcoming { keys.insert(.estimate) }
+      if currentProject != nil { keys.formUnion([.effort, .milestone]) }
+      if isHistory { keys.remove(.created) }
+      return keys
     }
     set {
       let mode: TaskStatusLabelMode = newValue.contains(.status)
