@@ -19,6 +19,7 @@ required-features = ["bindgen"]
 libc = "0.2"
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
 haru-text.workspace = true
+haru-search.workspace = true
 thiserror = "2"
 haru-model.workspace = true
 haru-api.workspace = true

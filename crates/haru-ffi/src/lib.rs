@@ -487,6 +487,11 @@ impl From<haru_api::Error> for HaruFailure {
     }
 }
 
+#[uniffi::export]
+pub fn haru_warm_search() {
+    haru_search::warm();
+}
+
 /// The caller supplies host context and key separately. Only the native API
 /// can supply a storage path. Pure commands run without an open database.
 #[uniffi::export]

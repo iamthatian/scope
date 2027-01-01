@@ -20,15 +20,23 @@ enum BlockSchema {
     case interactiveObject
   }
 
+  /// Structural movement unit, cleanly separated from `EditingRole`.
+  enum MoveUnit: Equatable, Sendable {
+    case none
+    case node
+    case subtree
+    case outlineSection
+  }
+
   /// Presentation affordances, explicitly decoupled from semantic identity.
   struct PresentationCapabilities: Equatable, Sendable {
     let contextualControls: Bool
     let sourceEditor: Bool
     let resizable: Bool
-    /// Only supported embedded objects (e.g. image/video) are repositionable in the
-    /// writing surface. Ordinary paragraphs, headings, lists, and containers are NOT.
-    let repositionable: Bool
+    let moveUnit: MoveUnit
     let collapsible: Bool
+
+    var repositionable: Bool { moveUnit != .none }
   }
 
   struct Spec: Equatable, Sendable {
@@ -52,54 +60,91 @@ enum BlockSchema {
     case .paragraph:
       return Spec(
         kind: kind, editingRole: .textFlow,
-        capabilities: PresentationCapabilities(contextualControls: false, sourceEditor: false, resizable: false, repositionable: false, collapsible: false),
+        capabilities: PresentationCapabilities(contextualControls: false, sourceEditor: false, resizable: false, moveUnit: .node, collapsible: false),
         isContainer: false, allowsInlineMarks: true, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     case .heading:
       return Spec(
         kind: kind, editingRole: .textFlow,
-        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: false, repositionable: false, collapsible: true),
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: false, moveUnit: .outlineSection, collapsible: true),
         isContainer: false, allowsInlineMarks: true, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     case .quote:
       return Spec(
         kind: kind, editingRole: .editableContainer,
-        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: false, repositionable: false, collapsible: true),
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: false, moveUnit: .subtree, collapsible: true),
         isContainer: true, allowsInlineMarks: true, exitsOnDoubleReturn: true, containerAttributeKey: "quote")
     case .list:
       return Spec(
         kind: kind, editingRole: .textFlow,
-        capabilities: PresentationCapabilities(contextualControls: false, sourceEditor: false, resizable: false, repositionable: false, collapsible: false),
+        capabilities: PresentationCapabilities(contextualControls: false, sourceEditor: false, resizable: false, moveUnit: .subtree, collapsible: false),
         isContainer: false, allowsInlineMarks: true, exitsOnDoubleReturn: true, containerAttributeKey: nil)
     case .code:
       return Spec(
         kind: kind, editingRole: .editableContainer,
-        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, repositionable: false, collapsible: true),
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, moveUnit: .node, collapsible: true),
         isContainer: true, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: "fence")
     case .divider:
       return Spec(
         kind: kind, editingRole: .atomicObject,
-        capabilities: PresentationCapabilities(contextualControls: false, sourceEditor: false, resizable: false, repositionable: false, collapsible: false),
+        capabilities: PresentationCapabilities(contextualControls: false, sourceEditor: false, resizable: false, moveUnit: .node, collapsible: false),
         isContainer: false, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     case .table:
       return Spec(
         kind: kind, editingRole: .interactiveObject,
-        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: true, repositionable: false, collapsible: false),
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: true, moveUnit: .node, collapsible: false),
         isContainer: true, allowsInlineMarks: true, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     case .equation:
       return Spec(
         kind: kind, editingRole: .atomicObject,
-        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, repositionable: false, collapsible: false),
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, moveUnit: .node, collapsible: false),
         isContainer: false, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     case .diagram:
       return Spec(
         kind: kind, editingRole: .interactiveObject,
-        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, repositionable: false, collapsible: false),
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: true, resizable: false, moveUnit: .node, collapsible: false),
         isContainer: false, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     case .media, .image:
       return Spec(
         kind: kind, editingRole: .atomicObject,
-        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: true, repositionable: true, collapsible: false),
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: true, moveUnit: .node, collapsible: false),
         isContainer: false, allowsInlineMarks: false, exitsOnDoubleReturn: false, containerAttributeKey: nil)
     }
+  }
+
+  /// Generalized source for structural drags. Keeps the native drag lifecycle
+  /// (preview, insertion guide, auto-scroll, cancellation, single transaction
+  /// commit) independent of the dragged content type.
+  enum StructuralDragSource: Equatable, Sendable {
+    /// A single logical node/object (paragraph, code block, table, media, equation).
+    case node(String)
+    /// A node plus all nested descendants (list item, callout, blockquote).
+    case subtree(String)
+    /// A heading and its complete logical section, including folded descendants.
+    case section(String)
+  }
+
+  /// Returns whether content of `kind` is meaningful enough to display a contextual
+  /// manipulation handle. Empty and whitespace-only ordinary paragraphs suppress handles
+  /// while retaining their semantic node identity, height, and caret placement.
+  static func hasMeaningfulContent(kind: SemanticBlocks.Kind, text: String) -> Bool {
+    switch kind {
+    case .paragraph:
+      return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    default:
+      return true
+    }
+  }
+
+  /// Evaluates Linear-style contextual hover handle eligibility:
+  /// Editable AND supported movement capability AND meaningful content AND no conflicting interaction.
+  static func isHandleEligible(
+    kind: SemanticBlocks.Kind,
+    text: String,
+    isEditable: Bool,
+    hasConflictingInteraction: Bool = false
+  ) -> Bool {
+    guard isEditable, !hasConflictingInteraction else { return false }
+    guard spec(for: kind).capabilities.moveUnit != .none else { return false }
+    return hasMeaningfulContent(kind: kind, text: text)
   }
 
   /// Classifies the block kind at `offset` in `storage` (bounded by `logicalLength`).

@@ -166,18 +166,11 @@
               selection: selection,
               isComposing: composing,
               anchorRect: anchor,
-              in: editor
-            ) { [weak field, weak editor, weak self] range, replacement in
-              guard let editor, let storage = editor.textStorage,
-                range.location != NSNotFound, NSMaxRange(range) <= storage.length else { return }
-              if editor.shouldChangeText(in: range, replacementString: replacement) {
-                storage.replaceCharacters(in: range, with: replacement)
-                editor.didChangeText()
-                let newCaret = NSRange(location: range.location + (replacement as NSString).length, length: 0)
-                editor.setSelectedRange(newCaret)
-                if let field { self?.parent.text = field.stringValue }
+              in: editor,
+              editor: TaskTitleField.editorAdapter(for: field, editor: editor) { [weak self] updated in
+                self?.parent.text = updated
               }
-            }
+            )
           }
         }
 
@@ -321,23 +314,10 @@
 
     var body: some View {
       VStack(alignment: .leading, spacing: 10) {
-        VStack(alignment: .leading, spacing: 4) {
-          titleInputRow
-          if !titleCompletion.isActive && !titleCompletion.duplicateMatches.isEmpty {
-            let count = titleCompletion.duplicateMatches.count
-            Button {
-              titleCompletion.presentDuplicatesFromLastAnchor()
-            } label: {
-              Text(count == 1 ? "1 similar task" : "\(count) similar tasks")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(count == 1 ? "1 similar task" : "\(count) similar tasks")
-          }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 16)
+        titleInputRow
+          .padding(.trailing, showsDuplicateAdvisory ? 118 : 0)
+          .padding(.horizontal, 16)
+          .padding(.top, 16)
 
         ScrollView {
           VStack(alignment: .leading, spacing: 8) {
@@ -464,6 +444,23 @@
         .padding(.top, 2)
       }
       .fixedSize(horizontal: false, vertical: true)
+      .overlay(alignment: .topTrailing) {
+        if showsDuplicateAdvisory {
+          let count = titleCompletion.duplicateMatches.count
+          Button {
+            titleCompletion.presentDuplicatesFromLastAnchor()
+          } label: {
+            Text(count == 1 ? "1 similar task" : "\(count) similar tasks")
+              .font(.system(size: 11.5))
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          }
+          .buttonStyle(.plain)
+          .padding(.top, 17)
+          .padding(.trailing, 16)
+          .accessibilityLabel(count == 1 ? "1 similar task" : "\(count) similar tasks")
+        }
+      }
       .background(
         RoundedRectangle(cornerRadius: inline ? 12 : 14, style: .continuous)
           .fill(Paper())
@@ -484,7 +481,7 @@
       )
       .onAppear {
         titleCompletion.configure(library: w, excludingTaskID: nil, enableDuplicates: coordinator.draft.habitGoal == nil) { action in
-          coordinator.applyCompletionAction(action, in: w)
+          coordinator.prepareCompletionAction(action, in: w)
         }
       }
       .onDisappear {
@@ -532,6 +529,10 @@
     }
 
     // MARK: - Title Input
+
+    private var showsDuplicateAdvisory: Bool {
+      !titleCompletion.isActive && !titleCompletion.duplicateMatches.isEmpty
+    }
 
     @ViewBuilder private var titleInputRow: some View {
       #if os(macOS)

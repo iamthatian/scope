@@ -51,6 +51,15 @@ enum Scope { case all, trash }
     boards[id] = show
     views.write(show, to: "board." + id.uuidString)
   }
+  /// Toggles the secondary editor pane for the current note (split editor).
+  func toggleSplit() {
+    if let splitID {
+      if selected == nil { selected = splitID }
+      self.splitID = nil
+    } else if let row = item(selected), row.revision > 0, !row.trashed {
+      splitID = row.id
+    }
+  }
   func useViewAsDefault() { views.write(display, to: "default.notes") }
   func resetView() {
     views.reset(viewKey)

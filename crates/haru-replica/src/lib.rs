@@ -1,5 +1,6 @@
 //! One Loro document per entity. The local optimistic revision never travels.
 mod body;
+pub mod editor_session;
 pub mod editor_tree;
 mod inline;
 use base64::{engine::general_purpose::STANDARD, Engine};

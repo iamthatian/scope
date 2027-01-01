@@ -1506,10 +1506,14 @@ final class TaskListTable: NSView, NSTextFieldDelegate {
     add.addSubview(field)
     addSubview(empty)
     completion.configure(library: w, excludingTaskID: nil, enableDuplicates: false) { [weak self] action in
-      guard let self else { return false }
-      let applied = TaskCompletionController.applyAction(action, to: &self.pendingContext, in: self.w)
-      if applied { self.hasPendingContext = true }
-      return applied
+      guard let self else { return nil }
+      return TaskCompletionController.prepareAction(
+        action, from: self.pendingContext,
+        apply: { [weak self] context in
+          guard let self else { return }
+          self.pendingContext = context
+          self.hasPendingContext = context != TaskCreationContext()
+        }, in: self.w)
     }
   }
   required init?(coder: NSCoder) { fatalError() }

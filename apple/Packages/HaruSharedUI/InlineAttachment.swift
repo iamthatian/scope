@@ -684,6 +684,7 @@ struct InlineAttachmentCard: View {
           if resizeStart == nil {
             resizeStart = viewport.metrics.width
             attachment.resizing = true
+            attachment.onResizeBegin?()
             attachment.onSelect?()
           }
           let width = min(available, max(136, (resizeStart ?? available) + side * 2 * value.translation.width))
@@ -699,6 +700,7 @@ struct InlineAttachmentCard: View {
         })
       .accessibilityLabel("Resize media")
       .accessibilityAdjustableAction { direction in
+        attachment.onResizeBegin?()
         attachment.displayFraction = min(1, max(0.1, attachment.displayFraction + (direction == .increment ? 0.1 : -0.1)))
         container()?.placeCard()
         attachment.onResize?(attachment.displayFraction)

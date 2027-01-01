@@ -1,7 +1,7 @@
 //! Phase 2 Rust semantic transaction engine, ProseMirror-style `StepMap`,
 //! atomic validate-before-commit execution, and unified scoped history (V3 Parts IV & XI).
 use super::node::*;
-use super::outline::{apply_outline_command, OutlineCommand};
+use super::outline::{apply_outline_command, OutlineCommand, SectionDestination};
 use super::schema::{normalize, validate};
 use super::selection::{Affinity, PositionMap, PositionTransform, Selection};
 use crate::Result;
@@ -155,6 +155,16 @@ pub enum TableStep {
     },
 }
 
+/// Stable semantic anchor for structural node moves, avoiding brittle raw offsets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "anchor", rename_all = "camelCase")]
+pub enum MoveAnchor {
+    Before { target_id: NodeId },
+    After { target_id: NodeId },
+    StartOf { parent_id: Option<NodeId> },
+    EndOf { parent_id: Option<NodeId> },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "camelCase")]
 pub enum Step {
@@ -188,6 +198,10 @@ pub enum Step {
         target_parent: Option<NodeId>,
         target_index: usize,
     },
+    MoveNodeAnchored {
+        node_id: NodeId,
+        anchor: MoveAnchor,
+    },
     SetNodeKind {
         node_id: NodeId,
         kind: NodeKind,
@@ -211,10 +225,22 @@ pub enum Step {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outlineOp", rename_all = "camelCase")]
 pub enum OutlineStep {
-    MoveUp { heading_id: NodeId },
-    MoveDown { heading_id: NodeId },
-    Promote { heading_id: NodeId },
-    Demote { heading_id: NodeId },
+    MoveUp {
+        heading_id: NodeId,
+    },
+    MoveDown {
+        heading_id: NodeId,
+    },
+    Promote {
+        heading_id: NodeId,
+    },
+    Demote {
+        heading_id: NodeId,
+    },
+    Relocate {
+        heading_id: NodeId,
+        destination: SectionDestination,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -236,10 +262,52 @@ pub struct TransactionResult {
     pub removed_nodes: Vec<NodeId>,
 }
 
+/// Minimal incremental slice diff over top-level document nodes so history stores
+/// only the changed span `[start..start+old_nodes.len()] <-> new_nodes` instead of
+/// cloning the entire document on every transaction.
+#[derive(Clone, Debug)]
+struct DocumentDelta {
+    start: usize,
+    old_nodes: Vec<Node>,
+    new_nodes: Vec<Node>,
+}
+
+impl DocumentDelta {
+    fn compute(before: &DocumentV3, after: &DocumentV3) -> Self {
+        let b = &before.nodes;
+        let a = &after.nodes;
+        let mut prefix = 0;
+        let min_len = b.len().min(a.len());
+        while prefix < min_len && b[prefix] == a[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < (min_len - prefix) && b[b.len() - 1 - suffix] == a[a.len() - 1 - suffix] {
+            suffix += 1;
+        }
+        Self {
+            start: prefix,
+            old_nodes: b[prefix..b.len() - suffix].to_vec(),
+            new_nodes: a[prefix..a.len() - suffix].to_vec(),
+        }
+    }
+
+    fn apply_forward(&self, doc: &mut DocumentV3) -> Vec<NodeId> {
+        let end = (self.start + self.old_nodes.len()).min(doc.nodes.len());
+        doc.nodes.splice(self.start..end, self.new_nodes.clone());
+        self.new_nodes.iter().map(|n| n.id.clone()).collect()
+    }
+
+    fn apply_inverse(&self, doc: &mut DocumentV3) -> Vec<NodeId> {
+        let end = (self.start + self.new_nodes.len()).min(doc.nodes.len());
+        doc.nodes.splice(self.start..end, self.old_nodes.clone());
+        self.old_nodes.iter().map(|n| n.id.clone()).collect()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct HistoryEntry {
-    before_doc: DocumentV3,
-    after_doc: DocumentV3,
+    delta: DocumentDelta,
     selection_before: Selection,
     selection_after: Selection,
     group: Option<String>,
@@ -298,7 +366,13 @@ impl EditorEngine {
         let mut removed = Vec::new();
 
         for step in &tx.steps {
-            apply_step(&mut candidate, step, &mut pos_map, &mut changed, &mut removed)?;
+            apply_step(
+                &mut candidate,
+                step,
+                &mut pos_map,
+                &mut changed,
+                &mut removed,
+            )?;
         }
 
         normalize(&mut candidate);
@@ -319,17 +393,26 @@ impl EditorEngine {
             TransactionOrigin::Undo | TransactionOrigin::Redo | TransactionOrigin::Remote
         );
         if record_history {
+            let delta = DocumentDelta::compute(&self.doc, &candidate);
             let entry = HistoryEntry {
-                before_doc: self.doc.clone(),
-                after_doc: candidate.clone(),
+                delta,
                 selection_before: tx.selection_before.clone(),
                 selection_after: resolved_sel.clone(),
                 group: tx.history_group.clone(),
             };
-            // Coalesce consecutive NativeTyping entries sharing the same history_group.
+            // Coalesce consecutive NativeTyping entries sharing the same history_group
+            // when editing the same node slice.
             if let (Some(g), Some(last)) = (&entry.group, self.undo_stack.last_mut()) {
-                if last.group.as_ref() == Some(g) && tx.origin == TransactionOrigin::NativeTyping {
-                    last.after_doc = entry.after_doc;
+                let same_node = last.delta.new_nodes.len() == 1
+                    && entry.delta.old_nodes.len() == 1
+                    && entry.delta.new_nodes.len() == 1
+                    && last.delta.new_nodes[0].id == entry.delta.old_nodes[0].id;
+                if last.group.as_ref() == Some(g)
+                    && tx.origin == TransactionOrigin::NativeTyping
+                    && last.delta.start == entry.delta.start
+                    && same_node
+                {
+                    last.delta.new_nodes = entry.delta.new_nodes;
                     last.selection_after = entry.selection_after;
                 } else {
                     self.undo_stack.push(entry);
@@ -355,7 +438,7 @@ impl EditorEngine {
 
     pub fn undo(&mut self) -> Option<TransactionResult> {
         let entry = self.undo_stack.pop()?;
-        self.doc = entry.before_doc.clone();
+        let changed = entry.delta.apply_inverse(&mut self.doc);
         self.revision += 1;
         self.selection = entry.selection_before.clone();
         self.redo_stack.push(entry);
@@ -363,14 +446,14 @@ impl EditorEngine {
             revision: self.revision,
             selection: self.selection.clone(),
             position_map: PositionMap::default(),
-            changed_nodes: Vec::new(),
+            changed_nodes: changed,
             removed_nodes: Vec::new(),
         })
     }
 
     pub fn redo(&mut self) -> Option<TransactionResult> {
         let entry = self.redo_stack.pop()?;
-        self.doc = entry.after_doc.clone();
+        let changed = entry.delta.apply_forward(&mut self.doc);
         self.revision += 1;
         self.selection = entry.selection_after.clone();
         self.undo_stack.push(entry);
@@ -378,7 +461,7 @@ impl EditorEngine {
             revision: self.revision,
             selection: self.selection.clone(),
             position_map: PositionMap::default(),
-            changed_nodes: Vec::new(),
+            changed_nodes: changed,
             removed_nodes: Vec::new(),
         })
     }
@@ -427,7 +510,9 @@ fn replace_text_content(
     let byte_start = utf16_to_byte(&content.text, start)?;
     let byte_end = utf16_to_byte(&content.text, start + removed_len)?;
     let inserted_len = replacement.encode_utf16().count();
-    content.text.replace_range(byte_start..byte_end, replacement);
+    content
+        .text
+        .replace_range(byte_start..byte_end, replacement);
 
     // Adjust inline marks through the UTF-16 replacement via StepMap.
     let sm = StepMap::single(start, removed_len, inserted_len);
@@ -512,8 +597,8 @@ fn apply_step(
             changed.push(node_id.clone());
         }
         Step::AddMark { node_id, mark } => {
-            let node = find_node_mut(&mut doc.nodes, node_id)
-                .ok_or("AddMark target node not found")?;
+            let node =
+                find_node_mut(&mut doc.nodes, node_id).ok_or("AddMark target node not found")?;
             let content = node
                 .text_content_mut()
                 .ok_or("AddMark target does not allow inline marks")?;
@@ -526,8 +611,8 @@ fn apply_step(
             length,
             kind,
         } => {
-            let node = find_node_mut(&mut doc.nodes, node_id)
-                .ok_or("RemoveMark target node not found")?;
+            let node =
+                find_node_mut(&mut doc.nodes, node_id).ok_or("RemoveMark target node not found")?;
             let content = node
                 .text_content_mut()
                 .ok_or("RemoveMark target does not allow inline marks")?;
@@ -579,8 +664,7 @@ fn apply_step(
             changed.push(node.id.clone());
         }
         Step::DeleteNode { node_id } => {
-            remove_node_recursive(&mut doc.nodes, node_id)
-                .ok_or("DeleteNode target not found")?;
+            remove_node_recursive(&mut doc.nodes, node_id).ok_or("DeleteNode target not found")?;
             removed.push(node_id.clone());
         }
         Step::MoveNode {
@@ -611,9 +695,103 @@ fn apply_step(
             dest_vec.insert(idx, moved);
             changed.push(node_id.clone());
         }
+        Step::MoveNodeAnchored { node_id, anchor } => {
+            // Resolve stable semantic anchor to (target_parent, target_index) BEFORE mutating,
+            // rejecting self/descendant cycles.
+            let (target_parent, anchor_target) = match anchor {
+                MoveAnchor::Before { target_id } => {
+                    if target_id == node_id {
+                        return Err("Cannot move node relative to itself".into());
+                    }
+                    if let Some(src) = doc.find_node(node_id) {
+                        if DocumentV3::new(vec![src.clone()])
+                            .find_node(target_id)
+                            .is_some()
+                        {
+                            return Err(
+                                "Cannot move container relative to its own descendant".into()
+                            );
+                        }
+                    }
+                    let (parent, _) = find_parent_and_index(&doc.nodes, target_id)
+                        .ok_or("MoveNodeAnchored target not found")?;
+                    (parent, Some((target_id.clone(), false)))
+                }
+                MoveAnchor::After { target_id } => {
+                    if target_id == node_id {
+                        return Err("Cannot move node relative to itself".into());
+                    }
+                    if let Some(src) = doc.find_node(node_id) {
+                        if DocumentV3::new(vec![src.clone()])
+                            .find_node(target_id)
+                            .is_some()
+                        {
+                            return Err(
+                                "Cannot move container relative to its own descendant".into()
+                            );
+                        }
+                    }
+                    let (parent, _) = find_parent_and_index(&doc.nodes, target_id)
+                        .ok_or("MoveNodeAnchored target not found")?;
+                    (parent, Some((target_id.clone(), true)))
+                }
+                MoveAnchor::StartOf { parent_id } => {
+                    if let Some(pid) = parent_id {
+                        if pid == node_id {
+                            return Err("Cannot move node into itself".into());
+                        }
+                        if let Some(src) = doc.find_node(node_id) {
+                            if DocumentV3::new(vec![src.clone()]).find_node(pid).is_some() {
+                                return Err("Cannot move container into its own descendant".into());
+                            }
+                        }
+                    }
+                    (parent_id.clone(), None)
+                }
+                MoveAnchor::EndOf { parent_id } => {
+                    if let Some(pid) = parent_id {
+                        if pid == node_id {
+                            return Err("Cannot move node into itself".into());
+                        }
+                        if let Some(src) = doc.find_node(node_id) {
+                            if DocumentV3::new(vec![src.clone()]).find_node(pid).is_some() {
+                                return Err("Cannot move container into its own descendant".into());
+                            }
+                        }
+                    }
+                    (parent_id.clone(), None)
+                }
+            };
+            let moved = remove_node_recursive(&mut doc.nodes, node_id)
+                .ok_or("MoveNodeAnchored source not found")?;
+            let dest_vec = match &target_parent {
+                None => &mut doc.nodes,
+                Some(pid) => find_node_mut(&mut doc.nodes, pid)
+                    .and_then(|n| n.children_mut())
+                    .ok_or("MoveNodeAnchored target container not found")?,
+            };
+            let insert_idx = match (&anchor, anchor_target) {
+                (_, Some((tid, after))) => {
+                    let pos = dest_vec
+                        .iter()
+                        .position(|n| n.id == tid)
+                        .ok_or("MoveNodeAnchored target vanished")?;
+                    if after {
+                        pos + 1
+                    } else {
+                        pos
+                    }
+                }
+                (MoveAnchor::StartOf { .. }, None) => 0,
+                (MoveAnchor::EndOf { .. }, None) => dest_vec.len(),
+                _ => dest_vec.len(),
+            };
+            dest_vec.insert(insert_idx.min(dest_vec.len()), moved);
+            changed.push(node_id.clone());
+        }
         Step::SetNodeKind { node_id, kind } => {
-            let node = find_node_mut(&mut doc.nodes, node_id)
-                .ok_or("SetNodeKind target not found")?;
+            let node =
+                find_node_mut(&mut doc.nodes, node_id).ok_or("SetNodeKind target not found")?;
             node.kind = kind.clone();
             changed.push(node_id.clone());
         }
@@ -723,8 +901,8 @@ fn apply_step(
             removed.push(removed_id.clone());
         }
         Step::TableEdit { table_id, op } => {
-            let node = find_node_mut(&mut doc.nodes, table_id)
-                .ok_or("TableEdit target not found")?;
+            let node =
+                find_node_mut(&mut doc.nodes, table_id).ok_or("TableEdit target not found")?;
             let NodeKind::Table {
                 columns,
                 header,
@@ -800,16 +978,71 @@ fn apply_step(
             changed.push(table_id.clone());
         }
         Step::Outline(op) => {
+            let before_order: Vec<(NodeId, usize)> = doc
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(idx, n)| (n.id.clone(), idx))
+                .collect();
             let cmd = match op {
                 OutlineStep::MoveUp { heading_id } => OutlineCommand::MoveUp(heading_id.clone()),
-                OutlineStep::MoveDown { heading_id } => OutlineCommand::MoveDown(heading_id.clone()),
+                OutlineStep::MoveDown { heading_id } => {
+                    OutlineCommand::MoveDown(heading_id.clone())
+                }
                 OutlineStep::Promote { heading_id } => OutlineCommand::Promote(heading_id.clone()),
                 OutlineStep::Demote { heading_id } => OutlineCommand::Demote(heading_id.clone()),
+                OutlineStep::Relocate {
+                    heading_id,
+                    destination,
+                } => OutlineCommand::Relocate {
+                    section: heading_id.clone(),
+                    destination: destination.clone(),
+                },
             };
             apply_outline_command(doc, cmd)?;
+            // Record every node whose position changed so history/view layers can
+            // invalidate semantic projection ranges without a full-document diff.
+            for (id, old_idx) in before_order {
+                let new_idx = doc.nodes.iter().position(|n| n.id == id);
+                if new_idx != Some(old_idx) {
+                    changed.push(id);
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn find_parent_and_index(nodes: &[Node], target: &NodeId) -> Option<(Option<NodeId>, usize)> {
+    for (idx, n) in nodes.iter().enumerate() {
+        if &n.id == target {
+            return Some((None, idx));
+        }
+        if let Some(kids) = n.children() {
+            if let Some(found) = find_parent_and_index_in(kids, &n.id, target) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_parent_and_index_in(
+    nodes: &[Node],
+    parent_id: &NodeId,
+    target: &NodeId,
+) -> Option<(Option<NodeId>, usize)> {
+    for (idx, n) in nodes.iter().enumerate() {
+        if &n.id == target {
+            return Some((Some(parent_id.clone()), idx));
+        }
+        if let Some(kids) = n.children() {
+            if let Some(found) = find_parent_and_index_in(kids, &n.id, target) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 /// Ensures Affinity is used and kept in scope for callers constructing TextPoints.

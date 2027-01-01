@@ -791,6 +791,8 @@ import SwiftUI
       check((try? w.file(secondRecord.key, for: pasteTask.id)) == secondBytes, "Second pasted image persisted")
       print("PASS image paste + refreshFromSync deferred document write isolation")
     }
+    try await completionAcceptanceTests()
+    registryCommandTests()
     try scheduleTests()
     print("PASS priority matrix, focus restore, TickTick preview and browser draft")
     print("PASS task workflows, selection rollback, undo, filters, templates and reload")
@@ -955,6 +957,165 @@ import SwiftUI
     precondition(action.tooltip == HaruTooltipContent(title: "New task", description: "Inbox", shortcut: .newTask))
   }
 
+  @MainActor static func completionAcceptanceTests() async throws {
+    let probe = "Atomic completion \(UUID().uuidString.prefix(8))"
+    _ = try TaskAccess.create([Todo(title: probe, revision: 1)])
+    let fresh = TaskList()
+    fresh.browse(.all)
+    fresh.reload()
+    guard let task = fresh.items.first(where: { $0.title == probe }) else {
+      fatalError("Missing completion probe task")
+    }
+    let host = CompletionUndoHost(text: "Review 3pm")
+    let undo = UndoManager()
+    undo.groupsByEvent = false
+    defer { undo.removeAllActions() }
+    let window = NSWindow(
+      contentRect: NSRect(x: -3000, y: 100, width: 420, height: 180),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    let anchor = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 180))
+    window.contentView = anchor
+    let controller = TaskCompletionController()
+    controller.configure(library: fresh, excludingTaskID: task.id, enableDuplicates: false) { action in
+      Todo.prepareCompletionAction(action, to: task.id, in: fresh)
+    }
+    let editor = TaskTitleEditorAdapter(
+      snapshot: {
+        TaskTitleEditorSnapshot(text: host.text, selection: host.selection, isComposing: false)
+      },
+      replace: { range, replacement in host.replace(range, replacement, undo: undo) },
+      undoManager: { undo })
+
+    func present() async {
+      controller.titleFieldDidChange(
+        text: host.text, selection: host.selection, isComposing: false,
+        anchorRect: NSRect(x: 20, y: 20, width: 1, height: 16),
+        in: anchor, editor: editor)
+      let deadline = Date().addingTimeInterval(2)
+      while !controller.isActive && Date() < deadline {
+        try? await Task.sleep(for: .milliseconds(5))
+      }
+      precondition(controller.isActive, "Completion session did not present")
+    }
+
+    // A stale live snapshot must reject acceptance without mutating either side.
+    await present()
+    host.text = "Review 3pm changed"
+    host.selection = NSRange(location: host.text.utf16.count, length: 0)
+    precondition(controller.titleFieldHandleKey(.tab))
+    precondition(fresh.item(task.id)?.taskDate == nil && host.text == "Review 3pm changed",
+      "Stale editor snapshot leaked a property mutation")
+    precondition(controller.titleFieldHandleKey(.escape) == false)
+
+    // Accepting the date candidate removes the token and schedules the task.
+    host.text = "Review 3pm"
+    host.selection = NSRange(location: host.text.utf16.count, length: 0)
+    await present()
+    precondition(controller.titleFieldHandleKey(.tab))
+    guard let scheduled = fresh.item(task.id)?.taskDate else {
+      fatalError("Completion did not schedule the task")
+    }
+    precondition(scheduled.kind == .instant, "Partial acceptance did not use the time span parse")
+    precondition(host.text == "Review", "Slash token was not removed with its leading space")
+
+    // One undo group restores both the task property and the editor text.
+    undo.undo()
+    precondition(fresh.item(task.id)?.taskDate == nil, "Undo kept the completion property")
+    precondition(host.text == "Review 3pm", "Undo did not restore the editor text")
+    undo.redo()
+    precondition(fresh.item(task.id)?.taskDate == scheduled, "Redo lost the completion property")
+    precondition(host.text == "Review", "Redo did not restore the accepted text")
+    window.orderOut(nil)
+
+    // Natural-language date mentions in rich-text editors use the shared suggestion surface.
+    let picker = EditorSuggestions()
+    var body = "Meet tomorro"
+    var caret = NSRange(location: body.utf16.count, length: 0)
+    var mentionedSource = ""
+    var mentionedRange = NSRange(location: NSNotFound, length: 0)
+    var shown = 0
+    picker.selection = { (body, caret) }
+    picker.textAtCaret = { (body as NSString, caret) }
+    picker.position = { shown += 1 }
+    picker.dateMentionRequest = { source, range in
+      mentionedSource = source
+      mentionedRange = range
+    }
+    picker.willEdit(NSRange(location: caret.location, length: 0), replacement: "w")
+    body += "w"
+    caret = NSRange(location: body.utf16.count, length: 0)
+    picker.changed()
+    let mentionDeadline = Date().addingTimeInterval(2)
+    while shown == 0 && Date() < mentionDeadline {
+      try? await Task.sleep(for: .milliseconds(10))
+    }
+    precondition(shown == 1, "Natural-language date mention did not present")
+    precondition(picker.handle(.accept), "Date mention did not accept")
+    let calendar = Calendar.current
+    let expectedDay = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: .now))!
+    let parts = calendar.dateComponents([.year, .month, .day], from: expectedDay)
+    let expectedSource = String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
+    precondition(mentionedSource == expectedSource, "Date mention source \(mentionedSource) != \(expectedSource)")
+    precondition(mentionedRange == NSRange(location: 5, length: 8),
+      "Date mention range \(mentionedRange) did not cover the phrase")
+    picker.dismiss()
+  }
+
+  @MainActor static func registryCommandTests() {
+    let journal = Set(EditorCommandRegistry.candidates(for: .journal).map(\.id))
+    precondition(["prompt", "gratitude", "reflection", "mood"].allSatisfy(journal.contains))
+    precondition(!journal.contains("reference") && !journal.contains("labels"))
+    let notes = Set(EditorCommandRegistry.candidates(for: .notes).map(\.id))
+    precondition(notes.contains("reference") && notes.contains("table") && notes.contains("fence"))
+    precondition(!notes.contains("labels") && !notes.contains("prompt"))
+    let tasks = Set(EditorCommandRegistry.candidates(for: .tasks).map(\.id))
+    precondition(tasks.contains("reference") && tasks.contains("labels") && tasks.contains("subtask"))
+    precondition(tasks.contains("table") && !tasks.contains("prompt"))
+
+    let w = TaskList()
+    for descriptor in EditorCommandRegistry.candidates(for: .tasks) {
+      let picker = EditorSuggestions()
+      picker.configure(w, id: UUID())
+      let body = "/" + descriptor.id
+      let caret = NSRange(location: body.utf16.count, length: 0)
+      var fired = ""
+      picker.textAtCaret = { (body as NSString, caret) }
+      picker.selection = { (body, caret) }
+      picker.position = {}
+      picker.apply = { _ in fired = "apply" }
+      picker.removeRange = { _ in }
+      picker.insertRich = { _, _, _ in fired = "rich" }
+      picker.insertCommand = { command, _ in fired = "command:" + command }
+      picker.attachFileRequest = { _ in fired = "attach" }
+      picker.recordAudioRequest = { _ in fired = "audio" }
+      picker.linkRequest = { _ in fired = "link" }
+      picker.embedRequest = { kind, _ in fired = "embed:" + kind.rawValue }
+      picker.extraCommands = ["draw", "labels", "subtask"].map { id in
+        (id: id, title: id, perform: { fired = "extra:" + id })
+      }
+      picker.willEdit(NSRange(location: 0, length: 0), replacement: "/")
+      picker.willEdit(NSRange(location: 1, length: 0), replacement: descriptor.id)
+      picker.changed()
+      precondition(picker.handle(.accept), "Command /\(descriptor.id) did not open")
+      let expected: String
+      switch descriptor.id {
+      case "task", "reference": expected = "embed:Tasks"
+      case "note": expected = "embed:Notes"
+      case "journal": expected = "embed:Journal"
+      case "file", "media": expected = "attach"
+      case "audio": expected = "audio"
+      case "link": expected = "link"
+      case "draw", "labels", "subtask": expected = "extra:" + descriptor.id
+      case "collapse", "footnote", "date", "mermaid", "latex": expected = "command:" + descriptor.id
+      default: expected = "rich"
+      }
+      precondition(fired == expected,
+        "Command /\(descriptor.id) routed to \(fired), expected \(expected)")
+      picker.dismiss()
+    }
+    print("PASS authoritative slash registry execution for \(EditorCommandRegistry.descriptors.count) descriptors")
+  }
+
   @MainActor static func scheduleTests() throws {
     let calendar = Calendar.current
     let day = calendar.startOfDay(for: .now)
@@ -989,6 +1150,12 @@ import SwiftUI
     precondition(decoded.taskDate == point.taskDate)
     let plan = InputPlan.read("Review tomorrow 9-10am", .tasks, "capture", [])
     precondition(plan?.fields.taskDate?.reservedMinutes == 60)
+    let compound = InputPlan.read("Review tomorrow 3pm", .tasks, "capture", [])
+    let spans = compound?.spans ?? []
+    precondition(spans.first(where: { $0.text == "tomorrow" })?.fields?.taskDate?.kind == .day,
+      "Date span inherited the aggregate time parse")
+    precondition(spans.first(where: { $0.text == "3pm" })?.fields?.taskDate?.kind == .instant,
+      "Time span did not get an independent parse")
     let a = Todo(title: "Plan", taskDate: TaskDate(day, end: day.addingTimeInterval(1800), timed: true), estimate: 30, revision: 1)
     let tooltip = ScheduleMark(id: a.id.uuidString, title: a.title, start: day, last: day,
       kind: .work, task: a).tooltip
@@ -1914,6 +2081,34 @@ import SwiftUI
   }
 }
 
+@MainActor private final class CompletionUndoHost: NSObject {
+  var text: String
+  var selection: NSRange
+
+  init(text: String) {
+    self.text = text
+    self.selection = NSRange(location: text.utf16.count, length: 0)
+  }
+
+  func replace(_ range: NSRange, _ replacement: String, undo: UndoManager?) -> Bool {
+    let ns = text as NSString
+    guard range.location != NSNotFound, NSMaxRange(range) <= ns.length else { return false }
+    let removed = ns.substring(with: range)
+    text = ns.replacingCharacters(in: range, with: replacement)
+    selection = NSRange(location: range.location + (replacement as NSString).length, length: 0)
+    if let undo {
+      let inserted = NSRange(location: range.location, length: (replacement as NSString).length)
+      undo.registerUndo(withTarget: self) { host in
+        _ = host.replace(inserted, removed, undo: nil)
+        undo.registerUndo(withTarget: host) { host in
+          _ = host.replace(range, replacement, undo: nil)
+        }
+      }
+    }
+    return true
+  }
+}
+
 @MainActor private func checkDescriptionHeight(_ library: TaskList) {
   let emptyOwner = EditorOwner()
   let emptyHost = NSHostingView(
@@ -2223,29 +2418,30 @@ import SwiftUI
   editor.allowsUndo = true
   editor.loadRich(checklist, runs: nil, embeds: [])
   let visible = "☐ Verify\nBefore\n"
-  precondition(editor.string == visible)
+  let logical = { HaruBlockSentinel.logicalString(of: editor.textStorage!) }
+  precondition(logical() == visible)
   let expected = RichDocument.runs(in: editor.textStorage!)
   precondition(expected.first?.value == "green")
   for i in 0..<300 {
     editor.setSelectedRange(NSRange(location: i % editor.textStorage!.length, length: 0))
     editor.updateMarkers(focused: true)
   }
-  precondition(editor.string == visible && RichDocument.runs(in: editor.textStorage!) == expected)
+  precondition(logical() == visible && RichDocument.runs(in: editor.textStorage!) == expected)
   editor.setSelectedRange((visible as NSString).range(of: "Verify"))
   editor.applyStyle(bold)
-  precondition(editor.string == visible && RichDocument.runs(in: editor.textStorage!).count == 2)
+  precondition(logical() == visible && RichDocument.runs(in: editor.textStorage!).count == 2)
   precondition(editor.toggleCheck(at: 0) && editor.string.hasPrefix("☑ "))
   editor.loadRich("", runs: [], embeds: [])
   for c in "**bold**" {
     editor.insertText(String(c), replacementRange: editor.selectedRange())
   }
-  precondition(editor.string == "bold" && RichDocument.runs(in: editor.textStorage!).first?.kind == "bold", editor.string)
+  precondition(logical() == "bold" && RichDocument.runs(in: editor.textStorage!).first?.kind == "bold", editor.string)
   precondition(RichDocument.runs(in: editor.textStorage!).count == 1, "Typing inherited an earlier document’s marks")
   let clip = Formatting.clipboardItem(editor.textStorage!)
   editor.loadRich("🌱 ", runs: [], embeds: [])
   editor.setSelectedRange(NSRange(location: 3, length: 0))
   editor.pasteText("bold", from: clip)
-  precondition(editor.string == "🌱 bold" && RichDocument.runs(in: editor.textStorage!).first?.start == 3)
+  precondition(logical() == "🌱 bold" && RichDocument.runs(in: editor.textStorage!).first?.start == 3)
   let native = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 500, height: 200),
                         styleMask: .borderless, backing: .buffered, defer: false)
   native.contentView = editor
@@ -2262,11 +2458,11 @@ import SwiftUI
   precondition(RichDocument.runs(in: editor.textStorage!).count == 2)
   precondition(undo.canUndo, "Missing rich undo")
   undo.undo()
-  precondition(RichDocument.runs(in: editor.textStorage!).count == 1 && editor.string == "🌱 bold",
+  precondition(RichDocument.runs(in: editor.textStorage!).count == 1 && logical() == "🌱 bold",
     "Undo restored \(editor.string.debugDescription), \(RichDocument.runs(in: editor.textStorage!))")
   precondition(undo.canRedo)
   undo.redo()
-  precondition(RichDocument.runs(in: editor.textStorage!).count == 2 && editor.string == "🌱 bold")
+  precondition(RichDocument.runs(in: editor.textStorage!).count == 2 && logical() == "🌱 bold")
   native.contentView = nil
   native.orderOut(nil)
   for (input, visible, kind) in [
@@ -2280,30 +2476,47 @@ import SwiftUI
   ] {
     editor.loadRich("", runs: [], embeds: [])
     for c in input { editor.insertText(String(c), replacementRange: editor.selectedRange()) }
-    precondition(editor.string == visible, "Typed \(input.debugDescription) produced \(editor.string.debugDescription)")
     let runs = RichDocument.runs(in: editor.textStorage!)
-    precondition(runs.contains(where: { $0.kind == kind }), "Missing \(kind) in \(runs)")
+    if kind == "tableRow" {
+      // Complete typed Markdown tables collapse into one native table attachment.
+      precondition(logical() == "\u{fffc}\n", "Typed \(input.debugDescription) produced \(logical().debugDescription)")
+      guard let payload = runs.first(where: { $0.kind == "payload" }),
+        let table = HaruTableBlock.fromPayload(payload.value)
+      else { preconditionFailure("Typed table did not produce a table payload: \(runs)") }
+      precondition(table.columnCount == 2 && table.totalRowCount == 2)
+    } else {
+      precondition(logical() == visible, "Typed \(input.debugDescription) produced \(logical().debugDescription)")
+      precondition(runs.contains(where: { $0.kind == kind }), "Missing \(kind) in \(runs)")
+    }
     for i in 0...editor.textStorage!.length {
       editor.setSelectedRange(NSRange(location: i, length: 0))
       editor.updateMarkers(focused: true)
     }
-    precondition(editor.string == visible && RichDocument.runs(in: editor.textStorage!) == runs)
+    if kind == "tableRow" {
+      precondition(logical() == "\u{fffc}\n" && RichDocument.runs(in: editor.textStorage!) == runs)
+    } else {
+      precondition(logical() == visible && RichDocument.runs(in: editor.textStorage!) == runs)
+    }
   }
   editor.loadRich("", runs: [], embeds: [])
   precondition(editor.performEdit("template", label: "**Ready**"))
-  precondition(editor.string == "Ready")
+  precondition(logical() == "Ready")
   precondition(editor.performEdit("footnote"))
-  precondition(editor.string == "Ready1\n\n1 ", editor.string)
+  precondition(logical() == "Ready1\n\n1 ", logical())
   precondition(RichDocument.runs(in: editor.textStorage!).filter { $0.kind == "footnote" }.count == 2)
   editor.loadRich("", runs: [], embeds: [])
   precondition(editor.performEdit("formula"))
-  precondition(editor.string == "\u{fffc}" && RichDocument.runs(in: editor.textStorage!).contains { $0.kind == "payload" })
+  precondition(logical() == "\u{fffc}" && RichDocument.runs(in: editor.textStorage!).contains { $0.kind == "payload" })
   editor.loadRich("", runs: [], embeds: [])
   editor.applyStyle(.table)
+  editor.setSelectedRange(NSRange(location: 0, length: 0))
   precondition(editor.performEdit("column"))
   editor.setSelectedRange(NSRange(location: 0, length: 0))
   precondition(editor.performEdit("row"))
-  precondition(RichDocument.runs(in: editor.textStorage!).filter { $0.kind == "tableRow" }.count == 2)
+  guard let payloadRun = RichDocument.runs(in: editor.textStorage!).first(where: { $0.kind == "payload" }),
+    let resizedTable = HaruTableBlock.fromPayload(payloadRun.value)
+  else { preconditionFailure("Native table actions lost the table payload") }
+  precondition(resizedTable.columnCount == 4 && resizedTable.totalRowCount == 4)
   let tile = NSImage(size: NSSize(width: 80, height: 40), flipped: false) { rect in
     NSColor.systemGreen.setFill()
     rect.fill()
@@ -2312,11 +2525,11 @@ import SwiftUI
   let imageData = tile.tiffRepresentation!
   editor.inlineFile = { $0 == "haru-file:chart" ? imageData : nil }
   editor.loadRich(#"<div><b>Chart</b><img src="haru-file:chart" alt="Plot"></div>"#, runs: nil, embeds: [])
-  precondition(editor.string == "Chart\u{fffc}", editor.string)
+  precondition(logical() == "Chart\u{fffc}", logical())
   let picture = editor.textStorage!.attribute(.attachment, at: 5, effectiveRange: nil) as? NSTextAttachment
   precondition(picture?.image != nil && picture!.bounds.width == picture!.bounds.height*2, "Image not decoded")
   editor.loadRich(#"$$\frac{\sqrt{x_1^2}}{\alpha}$$"#, runs: nil, embeds: [])
-  precondition(editor.string == "\u{fffc}")
+  precondition(logical() == "\u{fffc}")
   let equation = editor.textStorage!.attribute(.attachment, at: 0, effectiveRange: nil) as? NSTextAttachment
   precondition(equation?.image?.tiffRepresentation != nil && equation!.bounds.height > 32, "Missing fraction")
   let savedRuns = RichDocument.runs(in: editor.textStorage!)
@@ -2348,7 +2561,7 @@ import SwiftUI
     let item = NSPasteboardItem()
     item.setString(source, forType: .string)
     editor.pasteText(source, from: item)
-    precondition(editor.string == "\u{fffc}", "TeX paste remained literal: \(source) => \(editor.string)")
+    precondition(logical() == "\u{fffc}", "TeX paste remained literal: \(source) => \(logical())")
     let media = editor.textStorage!.attribute(.attachment, at: 0, effectiveRange: nil) as? NSTextAttachment
     precondition(media?.image?.tiffRepresentation != nil, "No preview for \(source)")
     let payload = RichDocument.runs(in: editor.textStorage!).first { $0.kind == "payload" }!
@@ -2376,7 +2589,7 @@ import SwiftUI
     let item = NSPasteboardItem()
     item.setString(source, forType: .string)
     editor.pasteText(source, from: item)
-    precondition(editor.string == "\u{fffc}")
+    precondition(logical() == "\u{fffc}")
     let runs = RichDocument.runs(in: editor.textStorage!)
     let raw = runs.first { $0.kind == "payload" }!.value
     let decoded = try JSONDecoder().decode(String.self, from: Data(raw.utf8))

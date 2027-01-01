@@ -282,6 +282,37 @@ fn interval_and_workday_capture() {
 }
 
 #[test]
+fn spans_carry_independent_parsed_fields() {
+    let p = plan(Tasks, json!({"body":"Review tomorrow 3pm Friday"}));
+    let spans = p["spans"].as_array().unwrap();
+    let by_text = |text: &str| {
+        spans
+            .iter()
+            .find(|span| span["text"] == text)
+            .unwrap_or_else(|| panic!("missing span {text}: {p}"))
+    };
+    assert_eq!(by_text("tomorrow")["fields"]["taskDate"]["kind"], "day", "{p}");
+    assert_eq!(by_text("3pm")["fields"]["taskDate"]["kind"], "instant", "{p}");
+    assert_eq!(by_text("Friday")["fields"]["taskDate"]["kind"], "day", "{p}");
+    // The aggregate title-level date still honors ordering semantics.
+    assert_eq!(p["fields"]["taskDate"]["kind"], "instant", "{p}");
+}
+
+#[test]
+fn multiword_wiki_references_stay_one_token() {
+    let p = plan(Tasks, json!({"body":"Read [[Review Haru"}));
+    assert_eq!(p["matches"][0]["id"], "note", "{p}");
+    assert_eq!(p["start"], 5, "{p}");
+    assert_eq!(p["length"], 13, "{p}");
+    let closed = plan(Tasks, json!({"body":"Read [[Review Haru]] and"}));
+    assert_eq!(closed["matches"], json!([]), "{closed}");
+    let quoted = plan(Tasks, json!({"body":"Read [[\"Review Haru\"","caret":20}));
+    assert_eq!(quoted["matches"][0]["id"], "note", "{quoted}");
+    let body = plan(Tasks, json!({"body":"[[Review Haru"}));
+    assert_eq!(body["matches"][0]["insert"], "[Review Haru](note)", "{body}");
+}
+
+#[test]
 fn contextual_block_commands() {
     for domain in [Tasks, Notes, Journal] {
         let commands =

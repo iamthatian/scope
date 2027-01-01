@@ -167,6 +167,7 @@ final class TaskViewportController: TaskViewportBase {
 
   func update(_ content: some View, environment: EnvironmentValues, timeline extent: TimelineExtent?) {
     _ = view
+    let wasTimeline = timeline != nil
     if timeline == nil { initialOffset = extent?.slice.origin }
     timeline = extent
     if extent?.zoom != nil {
@@ -194,7 +195,7 @@ final class TaskViewportController: TaskViewportBase {
           layoutDocument()
         }
         .environment(\.self, environment))
-      measuredWidth = nil
+      if wasTimeline { measuredWidth = nil }
     }
     layoutDocument()
   }

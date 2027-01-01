@@ -14,6 +14,7 @@ private extension InputOption {
 
   var symbol: String? {
     if kind == "emoji" { return nil }
+    if kind == "command", id == "reference", domain == .tasks { return "checkmark.circle" }
     if let descriptor = EditorCommandRegistry.byID[id], kind == "command" {
       return descriptor.symbol
     }
@@ -23,7 +24,7 @@ private extension InputOption {
     case "tag", "label": return "number"
     case "destination": return "folder"
     case "person": return "at"
-    case "date": return "calendar"
+    case "date", "dateMention": return "calendar"
     case "prompt": return "questionmark.bubble"
     case "gratitude": return "heart"
     case "reflection": return "book"
@@ -107,11 +108,16 @@ private extension InputOption {
   }
   private var token: Token?
   private var awaitingEdit = false
+  private var awaitingNaturalScan = false
+  private var dateMentionSession: Bool {
+    session?.items.first?.kind == "dateMention"
+  }
 
   // Called only for accepted native edits. A deletion can shorten a live
   // query, but can never start a new one by exposing old punctuation.
   func willEdit(_ range: NSRange, replacement: String) {
     guard range.location != NSNotFound else { dismiss(); return }
+    awaitingNaturalScan = false
     let end = range.location + replacement.utf16.count
     if replacement == "/" || replacement == "#" || replacement == "@" || replacement == "~" || replacement == "[[" {
       dismiss()
@@ -138,7 +144,9 @@ private extension InputOption {
       }
       token?.end = end
     } else {
-      if token != nil { dismiss() }
+      if token != nil || dateMentionSession { dismiss() }
+      awaitingNaturalScan = !replacement.isEmpty && !replacement.contains(where: \.isNewline)
+        && dateMentionRequest != nil
       return
     }
     awaitingEdit = true
@@ -181,6 +189,8 @@ private extension InputOption {
   var insertCommand: ((String, NSRange) -> Void)?
   var attachFileRequest: ((NSRange) -> Void)?
   var recordAudioRequest: ((NSRange) -> Void)?
+  var linkRequest: ((NSRange) -> Void)?
+  var dateMentionRequest: ((String, NSRange) -> Void)?
   var extraCommands: [(id: String, title: String, perform: () -> Void)] = []
   var position: (() -> Void)?
   private var pending: Task<Void, Never>?
@@ -244,6 +254,7 @@ private extension InputOption {
   func dismiss() {
     token = nil
     awaitingEdit = false
+    awaitingNaturalScan = false
     pending?.cancel()
     pending = nil
     queryRevision &+= 1
@@ -252,7 +263,16 @@ private extension InputOption {
   }
 
   func validate() {
-    guard let token, !awaitingEdit else { return }
+    guard let token else {
+      if dateMentionSession,
+        let caret = textAtCaret?()?.1 ?? selection()?.1,
+        let active = session, caret != active.caret
+      {
+        dismiss()
+      }
+      return
+    }
+    guard !awaitingEdit else { return }
     let caret = textAtCaret?()?.1 ?? selection()?.1
     if caret != NSRange(location: token.end, length: 0) { dismiss() }
   }
@@ -263,7 +283,13 @@ private extension InputOption {
   }
 
   func changed() {
-    guard let token else { return }
+    guard let token else {
+      if awaitingNaturalScan {
+        awaitingNaturalScan = false
+        scanNaturalDate()
+      }
+      return
+    }
     guard awaitingEdit else { dismiss(); return }
     awaitingEdit = false
     pending?.cancel()
@@ -321,11 +347,8 @@ private extension InputOption {
       guard !String(word.reversed()).contains(":/"), word.first != ":",
         let (body, _) = selection() else { dismiss(); return }
       let query = rawQuery.trimmingCharacters(in: .whitespaces).lowercased()
-      // Ask the catalog about the token alone. The surrounding paragraph can
-      // contain rich headings, links, emoji or an unrelated earlier slash.
-      let basePlan = query.contains(where: \.isWhitespace) ? nil : InputPlan.read("/" + query, domain, "body", [])
       let start = token.start
-      let merged = augmentSlashCommands(basePlan?.matches ?? [], query: query, domain: domain)
+      let merged = slashCommands(query: query, domain: domain)
       if merged.isEmpty {
         dismiss()
       } else {
@@ -345,7 +368,9 @@ private extension InputOption {
         let options = self.candidates(activeMarker == "@" || activeMarker == "[[")
         let queryBody: String
         let queryCaret: Int
-        if rawQuery.contains(where: \.isWhitespace) && (activeMarker == "~" || activeMarker == "#" || activeMarker == "@") {
+        if rawQuery.contains(where: \.isWhitespace)
+          && ["~", "#", "@", "[["].contains(activeMarker)
+        {
           // Wrap multiword query in quotes for haru-input's tokenizer.
           let quoted = activeMarker + "\"" + rawQuery + "\""
           queryBody = quoted
@@ -370,6 +395,102 @@ private extension InputOption {
         self.dismiss()
       }
     }
+  }
+
+  private func scanNaturalDate() {
+    guard dateMentionRequest != nil else { return }
+    pending?.cancel()
+    pending = nil
+    queryRevision &+= 1
+    let revision = queryRevision
+    let context: (NSString, NSRange)?
+    if let textAtCaret { context = textAtCaret() }
+    else { context = selection().map { ($0.0 as NSString, $0.1) } }
+    guard let (text, caret) = context, caret.length == 0, caret.location > 0,
+      caret.location <= text.length else {
+      if dateMentionSession { dismiss() }
+      return
+    }
+    if let storage, caret.location <= storage.length {
+      let index = caret.location - 1
+      if storage.attribute(RichRun.key("fence"), at: index, effectiveRange: nil) != nil ||
+        storage.attribute(RichRun.key("code"), at: index, effectiveRange: nil) != nil ||
+        storage.attribute(RichRun.key("url"), at: index, effectiveRange: nil) != nil
+      {
+        if dateMentionSession { dismiss() }
+        return
+      }
+    }
+    // Only inspect a bounded current line; avoid parsing large documents.
+    let lineStart = text.lineRange(for: NSRange(location: caret.location - 1, length: 0)).location
+    let lineLength = caret.location - lineStart
+    guard lineLength > 0, lineLength <= 320 else {
+      if dateMentionSession { dismiss() }
+      return
+    }
+    let line = text.substring(with: NSRange(location: lineStart, length: lineLength))
+    guard let last = line.unicodeScalars.last,
+      CharacterSet.alphanumerics.contains(last) else {
+      if dateMentionSession { dismiss() }
+      return
+    }
+    let lineCaret = line.utf16.count
+    let bodySnapshot = String(text)
+    pending = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(70))
+      guard !Task.isCancelled, let self, self.queryRevision == revision else { return }
+      let plan = await Task.detached(priority: .userInitiated) {
+        InputPlan.read(line, .tasks, "title", [], caret: lineCaret)
+      }.value
+      guard !Task.isCancelled, self.queryRevision == revision,
+        let (body, currentCaret) = self.selection(), currentCaret == caret,
+        body == bodySnapshot
+      else { return }
+      self.applyNaturalDate(
+        plan, line: line, lineStart: lineStart, body: body, caret: caret, revision: revision)
+    }
+  }
+
+  private func applyNaturalDate(
+    _ plan: InputPlan?, line: String, lineStart: Int, body: String, caret: NSRange, revision: UInt64
+  ) {
+    guard revision == queryRevision else { return }
+    let temporal = (plan?.spans ?? []).filter { $0.fields?.taskDate != nil }
+    guard let last = temporal.last, last.start + last.length == line.utf16.count,
+      let date = plan?.fields.taskDate, date.kind == .day
+    else {
+      if dateMentionSession { dismiss() }
+      return
+    }
+    // Merge adjacent temporal spans written together (for example "tomorrow 3pm").
+    var start = last.start
+    let ns = line as NSString
+    for span in temporal.dropLast().reversed() {
+      let end = span.start + span.length
+      guard end <= start else { continue }
+      let gap = ns.substring(with: NSRange(location: end, length: start - end))
+      guard !gap.isEmpty, gap.allSatisfy(\.isWhitespace) else { break }
+      start = span.start
+    }
+    // Keep aggregate fields trustworthy: reject a cluster that excludes an earlier date span.
+    guard temporal.first?.start == start else {
+      if dateMentionSession { dismiss() }
+      return
+    }
+    let calendar = Calendar.current
+    let parts = calendar.dateComponents([.year, .month, .day], from: date.start)
+    guard let year = parts.year, let month = parts.month, let day = parts.day else {
+      if dateMentionSession { dismiss() }
+      return
+    }
+    let source = String(format: "%04d-%02d-%02d", year, month, day)
+    let label = date.start.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+    let item = InputOption(
+      kind: "dateMention", id: "dateMention:\(source)", name: "Date · \(label)",
+      domain: domain, insert: source)
+    show(
+      matches: [item], start: lineStart + start, length: line.utf16.count - start,
+      body: body, caret: caret, revision: revision)
   }
 
   private func show(
@@ -439,6 +560,10 @@ private extension InputOption {
       }
       return
     }
+    if item.kind == "dateMention", let source = item.insert {
+      dateMentionRequest?(source, active.range)
+      return
+    }
     if item.kind == "command" {
       if let action = extraCommands.first(where: { $0.id == item.id }) {
         removeRange?(active.range)
@@ -446,6 +571,10 @@ private extension InputOption {
         return
       }
       if item.id == "task" {
+        embedRequest?(.tasks, active.range)
+        return
+      }
+      if item.id == "reference", domain == .tasks {
         embedRequest?(.tasks, active.range)
         return
       }
@@ -465,6 +594,10 @@ private extension InputOption {
         recordAudioRequest?(active.range)
         return
       }
+      if item.id == "link" {
+        linkRequest?(active.range)
+        return
+      }
       if ["equation", "latex", "mermaid", "date"].contains(item.id) {
         insertCommand?(item.id == "equation" ? "latex" : item.id, active.range)
         return
@@ -473,6 +606,21 @@ private extension InputOption {
         insertCommand?(item.id, active.range)
         return
       }
+    }
+    let source = active.body as NSString
+    let isMention = active.range.location < source.length
+      && source.character(at: active.range.location) == 0x40
+    if isMention, (item.kind == "tag" || item.kind == "destination"), let insert = item.insert {
+      // `@` mentions insert a reference; only `#`/`~` classify the current record.
+      let replacement = insert + " "
+      if let insertRich {
+        insertRich(active.range, nil, replacement)
+      } else if let edit = Writing.edit(
+        "template", text: active.body, selection: active.range, label: replacement)
+      {
+        apply(edit)
+      }
+      return
     }
     if item.kind == "tag" || item.kind == "destination" {
       // Validate and apply classification before consuming the trigger token so a deleted
@@ -570,82 +718,68 @@ private extension InputOption {
     }
   #endif
 
-  private func augmentSlashCommands(_ existing: [InputOption], query: String, domain: Kind) -> [InputOption] {
-    let seen = Set(existing.map(\.id))
-    var extra: [InputOption] = [
-      InputOption(kind: "command", id: "table", name: "Table", domain: domain, insert: "| Heading | Heading |\n| --- | --- |\n|   |   |"),
-      InputOption(kind: "command", id: "fence", name: "Code block", domain: domain, insert: "```\n\n```"),
-      InputOption(kind: "command", id: "latex", name: "Equation", domain: domain, insert: "$$"),
-      InputOption(kind: "command", id: "mermaid", name: "Mermaid diagram", domain: domain, insert: "```mermaid"),
-      InputOption(kind: "command", id: "callout", name: "Callout", domain: domain, insert: "> [!NOTE] "),
-      InputOption(kind: "command", id: "collapse", name: "Collapsible section", domain: domain, insert: ""),
-      InputOption(kind: "command", id: "footnote", name: "Footnote", domain: domain, insert: "[^1]"),
-      InputOption(kind: "command", id: "media", name: "Insert media", domain: domain, insert: ""),
-      InputOption(kind: "command", id: "file", name: "Attach file", domain: domain, insert: ""),
-      InputOption(kind: "command", id: "audio", name: "Record audio", domain: domain, insert: ""),
-      InputOption(kind: "command", id: "bold", name: "Bold", domain: domain, insert: "****"),
-      InputOption(kind: "command", id: "italic", name: "Italic", domain: domain, insert: "**"),
-      InputOption(kind: "command", id: "underline", name: "Underline", domain: domain, insert: "++++"),
-      InputOption(kind: "command", id: "strike", name: "Strikethrough", domain: domain, insert: "~~~~"),
-      InputOption(kind: "command", id: "highlight", name: "Highlight", domain: domain, insert: "===="),
-      InputOption(kind: "command", id: "code", name: "Inline code", domain: domain, insert: "``"),
-    ]
-    for command in extraCommands {
-      extra.append(InputOption(kind: "command", id: command.id, name: command.title, domain: domain, insert: ""))
+  private func slashCommands(query: String, domain: Kind) -> [InputOption] {
+    let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let availableHandlers: (String) -> Bool = { [weak self] id in
+      guard let self else { return false }
+      switch id {
+      case "media", "file": return self.attachFileRequest != nil
+      case "audio": return self.recordAudioRequest != nil
+      case "draw", "labels", "subtask":
+        return self.extraCommands.contains { $0.id == id }
+      case "link": return self.linkRequest != nil
+      case "collapse", "footnote", "date", "mermaid", "latex":
+        return self.insertCommand != nil
+      case "task", "note", "journal": return self.record != nil && self.embedRequest != nil
+      case "reference":
+        if self.domain == .tasks { return self.embedRequest != nil }
+        return true
+      case "table", "fence", "hr", "callout", "body", "h1", "h2", "h3", "h4", "h5", "h6",
+        "ul", "ol", "todo", "blockquote", "bold", "italic", "underline", "strike", "highlight", "code":
+        return true
+      default: return self.extraCommands.contains { $0.id == id }
+      }
+    }
+    let descriptors = EditorCommandRegistry.candidates(for: domain).filter { descriptor in
+      guard availableHandlers(descriptor.id) else { return false }
+      if normalized.isEmpty && descriptor.hidesOnEmptyQuery { return false }
+      return normalized.isEmpty || descriptor.matchRank(for: normalized) > 0
+    }.sorted { left, right in
+      if !normalized.isEmpty {
+        let leftRank = left.matchRank(for: normalized)
+        let rightRank = right.matchRank(for: normalized)
+        if leftRank != rightRank { return leftRank > rightRank }
+      }
+      return left.order < right.order
+    }
+    var options = descriptors.map { descriptor in
+      InputOption(
+        kind: "command", id: descriptor.id, name: descriptor.title(in: domain),
+        domain: domain, insert: descriptor.insertion)
+    }
+    let registered = Set(EditorCommandRegistry.descriptors.map(\.id))
+    for command in extraCommands where !registered.contains(command.id) {
+      guard normalized.isEmpty || command.id.lowercased().contains(normalized)
+        || command.title.lowercased().contains(normalized) else { continue }
+      options.append(InputOption(kind: "command", id: command.id, name: command.title, domain: domain, insert: ""))
     }
     for template in templates() where !template.body.isEmpty {
-      extra.append(
+      let name = "Template: \(template.name)"
+      guard normalized.isEmpty || name.lowercased().contains(normalized)
+        || template.name.lowercased().contains(normalized) else { continue }
+      options.append(
         InputOption(
-          kind: "command",
-          id: "template:\(template.id)",
-          name: "Template: \(template.name)",
-          domain: domain,
-          insert: template.body))
-    }
-    let filtered = extra.filter { option in
-      guard !seen.contains(option.id) else { return false }
-      if option.id == "audio", recordAudioRequest == nil { return false }
-      if option.id == "file" || option.id == "media" {
-        guard attachFileRequest != nil else { return false }
-      }
-      if query.isEmpty {
-        // Keep the empty `/` menu focused on structural blocks; inline formatting is discoverable by typing.
-        return !["bold", "italic", "underline", "strike", "highlight", "code"].contains(option.id)
-      }
-      if let descriptor = EditorCommandRegistry.byID[option.id] {
-        return descriptor.matchRank(for: query) > 0
-      }
-      return option.name.lowercased().contains(query) || option.id.lowercased().contains(query)
+          kind: "command", id: "template:\(template.id)", name: name,
+          domain: domain, insert: template.body))
     }
     let classification = Self.classification(for: domain)
     let chooser = classification == .labels && extraCommands.contains { $0.id == "labels" }
-    var options = (existing + filtered).filter { item in
-      switch item.id {
-      case "label", "tag": return false
-      case "labels": return chooser
-      default: return true
-      }
-    }
-    if record != nil, !chooser, query.isEmpty || (classification.command + "s").hasPrefix(query) {
-      options.append(InputOption(kind: "command", id: classification.command, name: classification.title,
+    if record != nil, !chooser, normalized.isEmpty || (classification.command + "s").hasPrefix(normalized) {
+      options.append(InputOption(
+        kind: "command", id: classification.command, name: classification.title,
         domain: domain, insert: "#"))
     }
-    if domain == .tasks {
-      options.removeAll { $0.id == "reference" }
-      if "reference".hasPrefix(query), !options.contains(where: { $0.id == "task" }) {
-        options.append(InputOption(kind: "command", id: "task", name: "Task", domain: domain, insert: ""))
-      }
-    }
-    return options.sorted { left, right in
-      if !query.isEmpty {
-        let leftRank = EditorCommandRegistry.byID[left.id]?.matchRank(for: query)
-          ?? (left.id.lowercased() == query ? 6 : (left.name.lowercased().hasPrefix(query) ? 4 : 2))
-        let rightRank = EditorCommandRegistry.byID[right.id]?.matchRank(for: query)
-          ?? (right.id.lowercased() == query ? 6 : (right.name.lowercased().hasPrefix(query) ? 4 : 2))
-        if leftRank != rightRank { return leftRank > rightRank }
-      }
-      return EditorCommandRegistry.orderIndex(for: left.id) < EditorCommandRegistry.orderIndex(for: right.id)
-    }
+    return options
   }
 }
 
@@ -673,6 +807,11 @@ struct WritingObject: Equatable {
     case "mermaid": return Self(kind: "fence", value: "mermaid", source: "flowchart LR\n    A[Start] --> B[End]")
     default: return nil
     }
+  }
+
+  static func dateMention(_ source: String) -> NSAttributedString? {
+    guard let day = dayFormat.date(from: source) else { return nil }
+    return Self(kind: "url", value: "", source: source).replacement(source: source, day: day)
   }
 
   static func read(_ storage: NSAttributedString, at index: Int) -> (Self, NSRange)? {

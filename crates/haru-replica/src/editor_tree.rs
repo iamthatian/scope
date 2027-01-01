@@ -7,8 +7,7 @@
 //! 4. Scoped local `UndoManager` isolating editor history from entity fields (`status`, `priority`).
 
 use loro::{
-    cursor::Side, ExportMode, LoroDoc, LoroMap, LoroText, LoroTree, LoroValue, TreeID,
-    TreeParentId,
+    cursor::Side, ExportMode, LoroDoc, LoroMap, LoroText, LoroTree, LoroValue, TreeID, TreeParentId,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -59,12 +58,18 @@ impl EditorTreeReplica {
     }
 
     pub fn sync_with(&self, other: &Self) {
-        let a_to_b = self.doc.export(ExportMode::Updates {
-            from: Cow::Owned(other.doc.oplog_vv()),
-        }).expect("export a->b");
-        let b_to_a = other.doc.export(ExportMode::Updates {
-            from: Cow::Owned(self.doc.oplog_vv()),
-        }).expect("export b->a");
+        let a_to_b = self
+            .doc
+            .export(ExportMode::Updates {
+                from: Cow::Owned(other.doc.oplog_vv()),
+            })
+            .expect("export a->b");
+        let b_to_a = other
+            .doc
+            .export(ExportMode::Updates {
+                from: Cow::Owned(self.doc.oplog_vv()),
+            })
+            .expect("export b->a");
         other.doc.import(&a_to_b).expect("import a->b");
         self.doc.import(&b_to_a).expect("import b->a");
     }
@@ -92,7 +97,8 @@ impl EditorTreeReplica {
         if !initial_text.is_empty() {
             text.insert(0, initial_text).expect("insert text");
         }
-        self.doc.commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+        self.doc
+            .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
         tid
     }
 
@@ -120,7 +126,8 @@ impl EditorTreeReplica {
         if !initial_text.is_empty() {
             text.insert(0, initial_text).expect("insert text");
         }
-        self.doc.commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+        self.doc
+            .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
         tid
     }
 
@@ -152,7 +159,11 @@ impl EditorTreeReplica {
         // insertion at `split_at` lands strictly AFTER `cursor`!
         let char_start = full[..split_at].chars().count();
         let (cursor, anchored_before) = if char_start > 0 {
-            (text.get_cursor(char_start - 1, Side::Right).expect("split cursor"), true)
+            (
+                text.get_cursor(char_start - 1, Side::Right)
+                    .expect("split cursor"),
+                true,
+            )
         } else {
             (text.get_cursor(0, Side::Left).expect("split cursor"), false)
         };
@@ -167,7 +178,11 @@ impl EditorTreeReplica {
         // Insert new sibling right after `tid`.
         let parent = self.tree.parent(tid).unwrap_or(TreeParentId::Root);
         let siblings = self.tree.children(parent).unwrap_or_default();
-        let idx = siblings.iter().position(|&x| x == tid).unwrap_or(siblings.len()) + 1;
+        let idx = siblings
+            .iter()
+            .position(|&x| x == tid)
+            .unwrap_or(siblings.len())
+            + 1;
         let owner = self.read_string(&self.meta_of(tid), "section_owner");
         let new_tid = self.tree.create_at(parent, idx).expect("create_at split");
         let new_meta = self.tree.get_meta(new_tid).expect("new meta");
@@ -196,7 +211,8 @@ impl EditorTreeReplica {
             .insert("split_target", new_node_id)
             .expect("split_target");
 
-        self.doc.commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+        self.doc
+            .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
         new_tid
     }
 
@@ -223,7 +239,46 @@ impl EditorTreeReplica {
                 dest_index += 1;
             }
         }
-        self.doc.commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+        self.doc
+            .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+    }
+
+    /// Deliberately moves a single node to final position `target_index` under `parent`
+    /// and updates its `section_owner` metadata in the same CRDT commit, so moving a
+    /// paragraph across heading boundaries updates ownership rather than letting Pass 2
+    /// revert it. `target_index` is the node's final zero-based index in the parent's
+    /// children after the move (valid range `0..=remaining_len` for another parent,
+    /// `0..=len-1` for the current parent).
+    pub fn move_node_with_section_owner(
+        &self,
+        tid: TreeID,
+        parent: TreeParentId,
+        target_index: usize,
+        new_section_owner: Option<&str>,
+    ) {
+        let current_siblings = self.tree.children(parent).unwrap_or_default();
+        let cur_idx = current_siblings.iter().position(|&x| x == tid);
+        let max_idx = if cur_idx.is_some() {
+            current_siblings.len().saturating_sub(1)
+        } else {
+            current_siblings.len()
+        };
+        if cur_idx != Some(target_index.min(max_idx)) {
+            self.tree
+                .mov_to(tid, parent, target_index.min(max_idx))
+                .expect("mov_to");
+        }
+        let meta = self.meta_of(tid);
+        match new_section_owner {
+            Some(owner) => {
+                meta.insert("section_owner", owner).expect("section_owner");
+            }
+            None => {
+                let _ = meta.delete("section_owner");
+            }
+        }
+        self.doc
+            .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
     }
 
     /// Sets an entity-level field (e.g. `status`, `priority`) using `FIELD_ORIGIN`
@@ -231,7 +286,8 @@ impl EditorTreeReplica {
     pub fn set_entity_field(&self, key: &str, value: &str) {
         let fields = self.doc.get_map("fields");
         fields.insert(key, value).expect("insert field");
-        self.doc.commit_with(loro::CommitOptions::new().origin(FIELD_ORIGIN));
+        self.doc
+            .commit_with(loro::CommitOptions::new().origin(FIELD_ORIGIN));
     }
 
     pub fn entity_field(&self, key: &str) -> Option<String> {
@@ -273,8 +329,10 @@ impl EditorTreeReplica {
             if let (
                 Some(loro::ValueOrContainer::Value(LoroValue::Binary(cursor_bytes))),
                 Some(target_id),
-            ) = (meta.get("split_cursor"), self.read_string(&meta, "split_target"))
-            {
+            ) = (
+                meta.get("split_cursor"),
+                self.read_string(&meta, "split_target"),
+            ) {
                 if let Ok(cursor) = loro::cursor::Cursor::decode(&cursor_bytes) {
                     if let Ok(pos) = self.doc.get_cursor_pos(&cursor) {
                         let text_str = self.text_of(*tid).to_string();
@@ -357,53 +415,203 @@ impl EditorTreeReplica {
         roots
     }
 
-    /// Writes a validated `DocumentV3` into this replica's `v3_doc` LoroTree,
-    /// preserving every `NodeId`, inline marks, nested children, and specialized
-    /// payloads (tables, equations, diagrams, media, callouts).
+    /// Reconciles a validated `DocumentV3` into this replica's `v3_doc` LoroTree using
+    /// incremental, identity-preserving CRDT operations (reusing existing `TreeID`s,
+    /// applying minimal `LoroText` diffs, updating `section_owner` when nodes cross
+    /// heading boundaries, and deleting only genuinely removed nodes).
     pub fn load_v3(&self, v3: &haru_model::editor_v3::DocumentV3) -> haru_model::Result<()> {
         haru_model::editor_v3::validate(v3)?;
-        // Clear existing root nodes before loading fresh tree snapshot.
-        if let Some(existing) = self.tree.children(TreeParentId::Root) {
-            for tid in existing {
-                self.tree.delete(tid).map_err(haru_model::Error::replica)?;
+        let mut existing_by_id: HashMap<String, TreeID> = HashMap::new();
+        self.collect_existing_nodes(TreeParentId::Root, &mut existing_by_id);
+        let mut retained: std::collections::HashSet<TreeID> = std::collections::HashSet::new();
+
+        self.reconcile_v3_children(
+            TreeParentId::Root,
+            &v3.nodes,
+            true,
+            &mut existing_by_id,
+            &mut retained,
+        )?;
+
+        // Delete only nodes that were genuinely removed from the document.
+        for (_, tid) in existing_by_id {
+            if !retained.contains(&tid) {
+                let _ = self.tree.delete(tid);
             }
         }
-        self.write_v3_children(TreeParentId::Root, &v3.nodes)?;
-        self.doc.commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+        self.doc
+            .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
         Ok(())
     }
 
-    fn write_v3_children(
+    fn collect_existing_nodes(&self, parent: TreeParentId, out: &mut HashMap<String, TreeID>) {
+        if let Some(children) = self.tree.children(parent) {
+            for tid in children {
+                let meta = self.meta_of(tid);
+                if let Some(id) = self.read_string(&meta, "node_id") {
+                    out.insert(id, tid);
+                }
+                self.collect_existing_nodes(TreeParentId::Node(tid), out);
+            }
+        }
+    }
+
+    fn reconcile_v3_children(
         &self,
         parent: TreeParentId,
         nodes: &[haru_model::editor_v3::Node],
+        track_section_owner: bool,
+        existing_by_id: &mut HashMap<String, TreeID>,
+        retained: &mut std::collections::HashSet<TreeID>,
     ) -> haru_model::Result<()> {
         use haru_model::editor_v3::NodeKind;
-        for node in nodes {
-            let tid = self.tree.create(parent).map_err(haru_model::Error::replica)?;
-            let meta = self.tree.get_meta(tid).map_err(haru_model::Error::replica)?;
-            meta.insert("node_id", node.id.as_str()).map_err(haru_model::Error::replica)?;
+        let mut current_heading: Option<&str> = None;
+
+        for (target_idx, node) in nodes.iter().enumerate() {
             let (kind_tag, level, text_str) = match &node.kind {
                 NodeKind::Paragraph { content } => ("paragraph", 0u8, content.text.as_str()),
-                NodeKind::Heading { level, content, .. } => ("heading", *level, content.text.as_str()),
+                NodeKind::Heading { level, content, .. } => {
+                    ("heading", *level, content.text.as_str())
+                }
                 NodeKind::CodeBlock { source, .. } => ("code_block", 0, source.as_str()),
                 NodeKind::Equation { source, .. } => ("equation", 0, source.as_str()),
                 NodeKind::Diagram { source, .. } => ("diagram", 0, source.as_str()),
                 _ => ("structured", 0, ""),
             };
-            meta.insert("kind", kind_tag).map_err(haru_model::Error::replica)?;
-            meta.insert("level", level as i64).map_err(haru_model::Error::replica)?;
+
+            let desired_owner: Option<&str> = if track_section_owner {
+                if matches!(node.kind, NodeKind::Heading { .. }) {
+                    current_heading = Some(node.id.as_str());
+                    None
+                } else {
+                    current_heading
+                }
+            } else {
+                None
+            };
+
             let kind_json = serde_json::to_string(&node.kind)?;
-            meta.insert("kind_json", kind_json.as_str()).map_err(haru_model::Error::replica)?;
-            let text = meta
-                .insert_container("text", LoroText::new())
-                .map_err(haru_model::Error::replica)?;
-            if !text_str.is_empty() {
-                text.insert(0, text_str).map_err(haru_model::Error::replica)?;
-            }
+
+            let tid = if let Some(&existing_tid) = existing_by_id.get(node.id.as_str()) {
+                retained.insert(existing_tid);
+                let cur_parent = self.tree.parent(existing_tid).unwrap_or(TreeParentId::Root);
+                let siblings = self.tree.children(parent).unwrap_or_default();
+                let cur_pos = siblings.iter().position(|&x| x == existing_tid);
+                if cur_parent != parent || cur_pos != Some(target_idx) {
+                    let max_idx = if cur_parent == parent {
+                        siblings.len().saturating_sub(1)
+                    } else {
+                        siblings.len()
+                    };
+                    self.tree
+                        .mov_to(existing_tid, parent, target_idx.min(max_idx))
+                        .map_err(haru_model::Error::replica)?;
+                }
+                let meta = self
+                    .tree
+                    .get_meta(existing_tid)
+                    .map_err(haru_model::Error::replica)?;
+                if self.read_string(&meta, "kind").as_deref() != Some(kind_tag) {
+                    meta.insert("kind", kind_tag)
+                        .map_err(haru_model::Error::replica)?;
+                }
+                if self.read_i64(&meta, "level") != level as i64 {
+                    meta.insert("level", level as i64)
+                        .map_err(haru_model::Error::replica)?;
+                }
+                if self.read_string(&meta, "kind_json").as_deref() != Some(kind_json.as_str()) {
+                    meta.insert("kind_json", kind_json.as_str())
+                        .map_err(haru_model::Error::replica)?;
+                }
+                let cur_owner = self.read_string(&meta, "section_owner");
+                if cur_owner.as_deref() != desired_owner {
+                    match desired_owner {
+                        Some(owner) => {
+                            meta.insert("section_owner", owner)
+                                .map_err(haru_model::Error::replica)?;
+                        }
+                        None => {
+                            let _ = meta.delete("section_owner");
+                        }
+                    }
+                }
+                // Apply minimal incremental LoroText diff instead of replacing the container.
+                let text = self.text_of(existing_tid);
+                Self::apply_incremental_text_diff(&text, text_str)?;
+                existing_tid
+            } else {
+                let siblings_len = self.tree.children(parent).map(|v| v.len()).unwrap_or(0);
+                let tid = self
+                    .tree
+                    .create_at(parent, target_idx.min(siblings_len))
+                    .map_err(haru_model::Error::replica)?;
+                retained.insert(tid);
+                let meta = self
+                    .tree
+                    .get_meta(tid)
+                    .map_err(haru_model::Error::replica)?;
+                meta.insert("node_id", node.id.as_str())
+                    .map_err(haru_model::Error::replica)?;
+                meta.insert("kind", kind_tag)
+                    .map_err(haru_model::Error::replica)?;
+                meta.insert("level", level as i64)
+                    .map_err(haru_model::Error::replica)?;
+                meta.insert("kind_json", kind_json.as_str())
+                    .map_err(haru_model::Error::replica)?;
+                if let Some(owner) = desired_owner {
+                    meta.insert("section_owner", owner)
+                        .map_err(haru_model::Error::replica)?;
+                }
+                let text = meta
+                    .insert_container("text", LoroText::new())
+                    .map_err(haru_model::Error::replica)?;
+                if !text_str.is_empty() {
+                    text.insert(0, text_str)
+                        .map_err(haru_model::Error::replica)?;
+                }
+                tid
+            };
+
             if let Some(children) = node.children() {
-                self.write_v3_children(TreeParentId::Node(tid), children)?;
+                self.reconcile_v3_children(
+                    TreeParentId::Node(tid),
+                    children,
+                    false,
+                    existing_by_id,
+                    retained,
+                )?;
             }
+        }
+        Ok(())
+    }
+
+    fn apply_incremental_text_diff(text: &LoroText, target: &str) -> haru_model::Result<()> {
+        let current = text.to_string();
+        if current == target {
+            return Ok(());
+        }
+        let cur_chars: Vec<char> = current.chars().collect();
+        let tgt_chars: Vec<char> = target.chars().collect();
+        let mut prefix = 0;
+        let min_len = cur_chars.len().min(tgt_chars.len());
+        while prefix < min_len && cur_chars[prefix] == tgt_chars[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < (min_len - prefix)
+            && cur_chars[cur_chars.len() - 1 - suffix] == tgt_chars[tgt_chars.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let del_len = cur_chars.len() - prefix - suffix;
+        if del_len > 0 {
+            text.delete(prefix, del_len)
+                .map_err(haru_model::Error::replica)?;
+        }
+        let ins_slice: String = tgt_chars[prefix..tgt_chars.len() - suffix].iter().collect();
+        if !ins_slice.is_empty() {
+            text.insert(prefix, &ins_slice)
+                .map_err(haru_model::Error::replica)?;
         }
         Ok(())
     }
@@ -434,7 +642,9 @@ impl EditorTreeReplica {
             let mut kind: NodeKind = if let Some(raw) = self.read_string(&meta, "kind_json") {
                 serde_json::from_str(&raw)?
             } else {
-                let tag = self.read_string(&meta, "kind").unwrap_or_else(|| "paragraph".into());
+                let tag = self
+                    .read_string(&meta, "kind")
+                    .unwrap_or_else(|| "paragraph".into());
                 let level = self.read_i64(&meta, "level") as u8;
                 if tag == "heading" {
                     NodeKind::Heading {
@@ -484,7 +694,9 @@ impl EditorTreeReplica {
             .map(|tid| {
                 let meta = self.meta_of(tid);
                 let node_id = self.read_string(&meta, "node_id").unwrap_or_default();
-                let kind = self.read_string(&meta, "kind").unwrap_or_else(|| "paragraph".into());
+                let kind = self
+                    .read_string(&meta, "kind")
+                    .unwrap_or_else(|| "paragraph".into());
                 let level = self.read_i64(&meta, "level") as u8;
                 let section_owner = self.read_string(&meta, "section_owner");
                 let text = self.text_of(tid).to_string();
@@ -510,17 +722,33 @@ mod tests {
     #[test]
     fn concurrent_paragraph_edits_and_moves_converge() {
         let a = EditorTreeReplica::new(1);
-        let p1 = a.append_node(TreeParentId::Root, "p1", "paragraph", 0, "Hello world", None);
-        let p2 = a.append_node(TreeParentId::Root, "p2", "paragraph", 0, "Second para", None);
+        let p1 = a.append_node(
+            TreeParentId::Root,
+            "p1",
+            "paragraph",
+            0,
+            "Hello world",
+            None,
+        );
+        let p2 = a.append_node(
+            TreeParentId::Root,
+            "p2",
+            "paragraph",
+            0,
+            "Second para",
+            None,
+        );
         let b = a.fork(2);
 
         // Peer A moves p2 before p1; Peer B concurrently edits p2's text.
         a.tree.mov_to(p2, TreeParentId::Root, 0).unwrap();
-        a.doc.commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+        a.doc
+            .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
 
         b.text_of(p2).insert(6, " edited").unwrap();
         b.text_of(p1).insert(5, " Haru").unwrap();
-        b.doc.commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+        b.doc
+            .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
 
         a.sync_with(&b);
         let norm_a = a.project_normalized();
@@ -551,12 +779,16 @@ mod tests {
 
         // Device B concurrently inserts "fast " before "native rendering." (char offset 16).
         b.text_of(p1).insert(16, "fast ").unwrap();
-        b.doc.commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+        b.doc
+            .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
 
         a.sync_with(&b);
         let norm_a = a.project_normalized();
         let norm_b = b.project_normalized();
-        assert_eq!(norm_a, norm_b, "Split + suffix edit must converge identically");
+        assert_eq!(
+            norm_a, norm_b,
+            "Split + suffix edit must converge identically"
+        );
         assert_eq!(norm_a.len(), 2);
         assert_eq!(norm_a[0].text, "The editor uses ");
         assert_eq!(norm_a[1].text, "fast native rendering.");
@@ -565,12 +797,47 @@ mod tests {
     #[test]
     fn concurrent_section_move_and_inner_insertion_keeps_section_coherent() {
         let a = EditorTreeReplica::new(1);
-        let _h_arch = a.append_node(TreeParentId::Root, "h-arch", "heading", 1, "Architecture", None);
-        let _p_intro = a.append_node(TreeParentId::Root, "p-intro", "paragraph", 0, "Introduction.", Some("h-arch"));
-        let h_rend = a.append_node(TreeParentId::Root, "h-rend", "heading", 2, "Rendering", None);
-        let p_tk = a.append_node(TreeParentId::Root, "p-tk", "paragraph", 0, "TextKit info.", Some("h-rend"));
+        let _h_arch = a.append_node(
+            TreeParentId::Root,
+            "h-arch",
+            "heading",
+            1,
+            "Architecture",
+            None,
+        );
+        let _p_intro = a.append_node(
+            TreeParentId::Root,
+            "p-intro",
+            "paragraph",
+            0,
+            "Introduction.",
+            Some("h-arch"),
+        );
+        let h_rend = a.append_node(
+            TreeParentId::Root,
+            "h-rend",
+            "heading",
+            2,
+            "Rendering",
+            None,
+        );
+        let p_tk = a.append_node(
+            TreeParentId::Root,
+            "p-tk",
+            "paragraph",
+            0,
+            "TextKit info.",
+            Some("h-rend"),
+        );
         let _h_test = a.append_node(TreeParentId::Root, "h-test", "heading", 2, "Testing", None);
-        let _p_suite = a.append_node(TreeParentId::Root, "p-suite", "paragraph", 0, "Conformance.", Some("h-test"));
+        let _p_suite = a.append_node(
+            TreeParentId::Root,
+            "p-suite",
+            "paragraph",
+            0,
+            "Conformance.",
+            Some("h-test"),
+        );
 
         let b = a.fork(2);
 
@@ -591,7 +858,10 @@ mod tests {
         a.sync_with(&b);
         let norm_a = a.project_normalized();
         let norm_b = b.project_normalized();
-        assert_eq!(norm_a, norm_b, "Section move + inner insert must converge identically");
+        assert_eq!(
+            norm_a, norm_b,
+            "Section move + inner insert must converge identically"
+        );
         let ids: Vec<&str> = norm_a.iter().map(|n| n.node_id.as_str()).collect();
         assert_eq!(
             ids,
@@ -611,7 +881,8 @@ mod tests {
 
         // 1. User edits editor text.
         a.text_of(p1).insert(7, " draft").unwrap();
-        a.doc.commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+        a.doc
+            .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
 
         // 2. User changes task status & priority in the inspector (same LoroDoc!).
         a.set_entity_field("status", "in_progress");
@@ -723,7 +994,10 @@ mod tests {
             &serde_json::json!({"id": "note-1", "richVersion": 2, "body": "overwrite"}),
             2,
         );
-        assert!(v2_edit_err.is_err(), "V2 client must not overwrite V3 document");
+        assert!(
+            v2_edit_err.is_err(),
+            "V2 client must not overwrite V3 document"
+        );
 
         // Snapshot restore + read_v3 must preserve exact tree and IDs!
         let restored = crate::Document::restore(Some(&change.snapshot)).expect("restore");
@@ -749,5 +1023,72 @@ mod tests {
             .expect("V3 edit must succeed");
         let reopened = crate::Document::restore(Some(&edited.snapshot)).expect("reopen");
         assert_eq!(reopened.read_v3().expect("read_v3 after edit"), v3);
+    }
+
+    #[test]
+    fn load_v3_reconciles_incrementally_and_tracks_section_ownership() {
+        use haru_model::editor_v3::{DocumentV3, Node};
+
+        let rep = EditorTreeReplica::new(1);
+        let v1 = DocumentV3::new(vec![
+            Node::heading("h1", 1, "One"),
+            Node::paragraph("p1", "First"),
+            Node::heading("h2", 1, "Two"),
+            Node::paragraph("p2", "Second"),
+        ]);
+        rep.load_v3(&v1).expect("initial load");
+        assert_eq!(rep.project_v3().unwrap(), v1);
+        let ids_before: Vec<TreeID> = rep.tree.children(TreeParentId::Root).unwrap();
+
+        // Reorder p2 across the heading boundary and edit p1 in place.
+        let v2 = DocumentV3::new(vec![
+            Node::heading("h1", 1, "One"),
+            Node::paragraph("p1", "First edited"),
+            Node::paragraph("p2", "Second"),
+            Node::heading("h2", 1, "Two"),
+        ]);
+        rep.load_v3(&v2).expect("incremental load");
+        assert_eq!(rep.project_v3().unwrap(), v2);
+
+        let ids_after: Vec<TreeID> = rep.tree.children(TreeParentId::Root).unwrap();
+        assert_eq!(ids_before.len(), ids_after.len());
+        for tid in &ids_after {
+            assert!(
+                ids_before.contains(tid),
+                "existing TreeID must be preserved"
+            );
+        }
+        let p2_tid = ids_after[2];
+        assert_eq!(
+            rep.read_string(&rep.meta_of(p2_tid), "section_owner")
+                .as_deref(),
+            Some("h1"),
+            "p2 moved into h1's section must replicate updated ownership"
+        );
+        let norm_ids: Vec<String> = rep
+            .project_normalized()
+            .into_iter()
+            .map(|n| n.node_id)
+            .collect();
+        assert_eq!(norm_ids, vec!["h1", "p1", "p2", "h2"]);
+
+        // Deliberately move p1 to the end and update ownership to h2 in one commit.
+        let p1_tid = ids_after[1];
+        rep.move_node_with_section_owner(p1_tid, TreeParentId::Root, 3, Some("h2"));
+        let moved = rep.project_v3().unwrap();
+        let moved_ids: Vec<&str> = moved.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(moved_ids, vec!["h1", "p2", "h2", "p1"]);
+        assert_eq!(
+            rep.read_string(&rep.meta_of(p1_tid), "section_owner")
+                .as_deref(),
+            Some("h2")
+        );
+        // Normalization must keep the deliberate move instead of pulling p1 back to h1.
+        let norm_ids: Vec<String> = rep
+            .project_normalized()
+            .into_iter()
+            .map(|n| n.node_id)
+            .collect();
+        assert_eq!(norm_ids, vec!["h1", "p2", "h2", "p1"]);
     }
 }

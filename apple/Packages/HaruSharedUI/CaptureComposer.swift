@@ -1,5 +1,10 @@
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 private typealias ComposerState<Value> = SwiftUI.State<Value>
 @MainActor struct CaptureComposer<Record: Entity>: View {
@@ -23,6 +28,7 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
   @ComposerState private var started = false
   @ComposerState private var preview: CapturePlan?
   @ComposerState private var recognized = [String]()
+  @StateObject private var completion = InputCompletionController()
 
   private var editing: CaptureQueue { .init(kind: w.kind, name: "editing") }
   private var pending: CaptureQueue {
@@ -47,6 +53,11 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
       }
       .interactiveDismissDisabled(!draft.empty && saved != draft)
       .onAppear {
+        completion.configure(
+          domain: w.kind, surface: w.kind == .tasks ? "capture" : "body"
+        ) { references in
+          w.inputOptions(references: references)
+        }
         guard !started else { return }
         started = true
         start()
@@ -65,7 +76,10 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
       .onChange(of: scene) { _, phase in
         if phase != .active { attempt { try persist() } } else { refresh() }
       }
-      .onDisappear { do { try persist() } catch { w.error = error.localizedDescription } }
+      .onDisappear {
+        completion.dismiss()
+        do { try persist() } catch { w.error = error.localizedDescription }
+      }
       .task(id: draft) {
         guard started else { return }
         do { try await Task.sleep(for: .milliseconds(240)) } catch { return }
@@ -141,8 +155,9 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
     }
   }
   @ViewBuilder private var writer: some View {
-    TextEditor(text: $draft.body).focused($focused).accessibilityLabel("Text to capture")
-      .font(.body).scrollContentBackground(.hidden).frame(minHeight: 92)
+    CaptureBodyEditor(text: $draft.body, completion: completion)
+      .accessibilityLabel("Text to capture")
+      .frame(minHeight: 92)
       .overlay(alignment: .topLeading) {
         if draft.body.isEmpty {
           Text("What’s on your mind?").foregroundStyle(.secondary).padding(6).allowsHitTesting(
@@ -480,3 +495,338 @@ private typealias ComposerState<Value> = SwiftUI.State<Value>
     }
   }
 }
+
+#if os(macOS)
+private struct CaptureBodyEditor: NSViewRepresentable {
+  @Binding var text: String
+  let completion: InputCompletionController
+
+  func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+  func makeNSView(context: Context) -> NSScrollView {
+    let scroll = NSScrollView()
+    scroll.borderType = .noBorder
+    scroll.drawsBackground = false
+    scroll.hasVerticalScroller = true
+    scroll.hasHorizontalScroller = false
+    scroll.autohidesScrollers = true
+    let view = NSTextView()
+    view.delegate = context.coordinator
+    view.isRichText = false
+    view.importsGraphics = false
+    view.allowsUndo = true
+    view.drawsBackground = false
+    view.font = .systemFont(ofSize: NSFont.systemFontSize)
+    view.textColor = .labelColor
+    view.textContainerInset = NSSize(width: 0, height: 6)
+    view.isVerticallyResizable = true
+    view.isHorizontallyResizable = false
+    view.autoresizingMask = [.width]
+    view.minSize = .zero
+    view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    view.textContainer?.widthTracksTextView = true
+    view.textContainer?.containerSize = NSSize(width: max(1, scroll.contentSize.width), height: .greatestFiniteMagnitude)
+    view.string = text
+    scroll.documentView = view
+    context.coordinator.textView = view
+    return scroll
+  }
+
+  func updateNSView(_ scroll: NSScrollView, context: Context) {
+    context.coordinator.parent = self
+    guard let view = scroll.documentView as? NSTextView else { return }
+    if view.string != text && !view.hasMarkedText() {
+      view.string = text
+    }
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+    guard let width = proposal.width, width > 0,
+      let view = nsView.documentView as? NSTextView,
+      let layout = view.layoutManager, let container = view.textContainer
+    else { return nil }
+    container.containerSize = NSSize(width: max(1, width - view.textContainerInset.width * 2),
+      height: .greatestFiniteMagnitude)
+    layout.ensureLayout(for: container)
+    let used = layout.usedRect(for: container)
+    let height = ceil(used.height + view.textContainerInset.height * 2 + 2)
+    return CGSize(width: width, height: max(92, min(220, height)))
+  }
+
+  @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+    var parent: CaptureBodyEditor
+    weak var textView: NSTextView?
+    private var observers: [NSObjectProtocol] = []
+
+    init(_ parent: CaptureBodyEditor) { self.parent = parent }
+
+    deinit {
+      for observer in observers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    private func adapter() -> TaskTitleEditorAdapter {
+      TaskTitleEditorAdapter(
+        snapshot: { [weak self] in
+          guard let view = self?.textView else { return nil }
+          return TaskTitleEditorSnapshot(
+            text: view.string, selection: view.selectedRange(), isComposing: view.hasMarkedText())
+        },
+        replace: { [weak self] range, replacement in
+          guard let self, let view = self.textView, let storage = view.textStorage,
+            range.location != NSNotFound, NSMaxRange(range) <= storage.length,
+            view.shouldChangeText(in: range, replacementString: replacement)
+          else { return false }
+          storage.replaceCharacters(in: range, with: replacement)
+          view.didChangeText()
+          view.setSelectedRange(NSRange(location: range.location + (replacement as NSString).length, length: 0))
+          self.parent.text = view.string
+          return true
+        },
+        undoManager: { [weak self] in self?.textView?.undoManager }
+      )
+    }
+
+    private func notifyViewport(_ view: NSTextView) {
+      parent.completion.titleFieldViewportDidChange(
+        anchorRect: TaskTitleField.caretAnchorRect(in: view), in: view)
+    }
+
+    private func installObservers(for view: NSTextView) {
+      guard view.window != nil, observers.isEmpty else { return }
+      let center = NotificationCenter.default
+      if let window = view.window {
+        observers.append(
+          center.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) {
+            [weak self, weak view] _ in
+            MainActor.assumeIsolated {
+              guard let self, let view else { return }
+              self.notifyViewport(view)
+            }
+          })
+      }
+      var seen = Set<ObjectIdentifier>()
+      var ancestor: NSView? = view
+      while let current = ancestor {
+        ancestor = current.superview
+        guard let clip = (current as? NSScrollView)?.contentView ?? (current as? NSClipView),
+          seen.insert(ObjectIdentifier(clip)).inserted else { continue }
+        clip.postsBoundsChangedNotifications = true
+        observers.append(
+          center.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) {
+            [weak self, weak view] _ in
+            MainActor.assumeIsolated {
+              guard let self, let view else { return }
+              self.notifyViewport(view)
+            }
+          })
+      }
+      view.postsFrameChangedNotifications = true
+      observers.append(
+        center.addObserver(forName: NSView.frameDidChangeNotification, object: view, queue: .main) {
+          [weak self, weak view] _ in
+          MainActor.assumeIsolated {
+            guard let self, let view else { return }
+            self.notifyViewport(view)
+          }
+        })
+    }
+
+    private func removeObservers() {
+      for observer in observers { NotificationCenter.default.removeObserver(observer) }
+      observers.removeAll()
+    }
+
+    func textDidBeginEditing(_ notification: Notification) {
+      if let view = notification.object as? NSTextView {
+        textView = view
+        installObservers(for: view)
+      }
+    }
+
+    func textDidEndEditing(_ notification: Notification) {
+      removeObservers()
+      parent.completion.titleFieldDidEndEditing()
+    }
+
+    func textDidChange(_ notification: Notification) {
+      guard let view = notification.object as? NSTextView else { return }
+      textView = view
+      installObservers(for: view)
+      let composing = view.hasMarkedText()
+      if !composing { parent.text = view.string }
+      parent.completion.titleFieldDidChange(
+        text: view.string,
+        selection: view.selectedRange(),
+        isComposing: composing,
+        anchorRect: TaskTitleField.caretAnchorRect(in: view),
+        in: view,
+        editor: adapter()
+      )
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+      guard let view = notification.object as? NSTextView else { return }
+      parent.completion.titleFieldSelectionDidChange(
+        text: view.string, selection: view.selectedRange(), isComposing: view.hasMarkedText())
+    }
+
+    func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+      guard !textView.hasMarkedText() else { return false }
+      switch commandSelector {
+      case #selector(NSResponder.moveUp(_:)):
+        return parent.completion.titleFieldHandleKey(.up)
+      case #selector(NSResponder.moveDown(_:)):
+        return parent.completion.titleFieldHandleKey(.down)
+      case #selector(NSResponder.insertTab(_:)):
+        return parent.completion.titleFieldHandleKey(.tab)
+      case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertLineBreak(_:)):
+        return parent.completion.titleFieldHandleKey(.enter)
+      case #selector(NSResponder.cancelOperation(_:)):
+        return parent.completion.titleFieldHandleKey(.escape)
+      default:
+        return false
+      }
+    }
+  }
+}
+#else
+private struct CaptureBodyEditor: UIViewRepresentable {
+  @Binding var text: String
+  let completion: InputCompletionController
+
+  func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+  func makeUIView(context: Context) -> UITextView {
+    let view = UITextView()
+    view.delegate = context.coordinator
+    view.backgroundColor = .clear
+    view.font = .preferredFont(forTextStyle: .body)
+    view.textColor = .label
+    view.isScrollEnabled = true
+    view.textContainerInset = UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
+    view.text = text
+    return view
+  }
+
+  func updateUIView(_ view: UITextView, context: Context) {
+    context.coordinator.parent = self
+    if view.markedTextRange == nil && view.text != text {
+      view.text = text
+    }
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+    guard let width = proposal.width, width > 0 else { return nil }
+    let height = ceil(uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+    return CGSize(width: width, height: max(92, min(220, height)))
+  }
+
+  @MainActor final class Coordinator: NSObject, UITextViewDelegate {
+    var parent: CaptureBodyEditor
+    private var observers: [NSObjectProtocol] = []
+
+    init(_ parent: CaptureBodyEditor) { self.parent = parent }
+
+    deinit {
+      for observer in observers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    private func adapter(for view: UITextView) -> TaskTitleEditorAdapter {
+      TaskTitleEditorAdapter(
+        snapshot: { [weak view] in
+          guard let view else { return nil }
+          return TaskTitleEditorSnapshot(
+            text: view.text ?? "", selection: view.selectedRange,
+            isComposing: view.markedTextRange != nil)
+        },
+        replace: { [weak self, weak view] range, replacement in
+          guard let self, let view, let current = view.text as NSString?,
+            range.location != NSNotFound, NSMaxRange(range) <= current.length else { return false }
+          if let start = view.position(from: view.beginningOfDocument, offset: range.location),
+            let end = view.position(from: start, offset: range.length),
+            let textRange = view.textRange(from: start, to: end)
+          {
+            view.replace(textRange, withText: replacement)
+          } else {
+            view.text = current.replacingCharacters(in: range, with: replacement)
+          }
+          view.selectedRange = NSRange(
+            location: range.location + (replacement as NSString).length, length: 0)
+          self.parent.text = view.text
+          return true
+        },
+        undoManager: { [weak view] in view?.undoManager }
+      )
+    }
+
+    private func notifyViewport(_ view: UITextView) {
+      let caret = view.selectedTextRange.map { view.caretRect(for: $0.start) }
+        ?? CGRect(x: 0, y: 0, width: 1, height: 24)
+      parent.completion.titleFieldViewportDidChange(anchorRect: caret, in: view)
+    }
+
+    private func installObservers(for view: UITextView) {
+      removeObservers()
+      let center = NotificationCenter.default
+      observers.append(
+        center.addObserver(forName: UIResponder.keyboardDidChangeFrameNotification, object: nil, queue: .main) {
+          [weak self, weak view] _ in
+          MainActor.assumeIsolated {
+            guard let self, let view else { return }
+            self.notifyViewport(view)
+          }
+        })
+      observers.append(
+        center.addObserver(forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main) {
+          [weak self, weak view] _ in
+          MainActor.assumeIsolated {
+            guard let self, let view else { return }
+            self.notifyViewport(view)
+          }
+        })
+    }
+
+    private func removeObservers() {
+      for observer in observers { NotificationCenter.default.removeObserver(observer) }
+      observers.removeAll()
+    }
+
+    func textViewDidBeginEditing(_ view: UITextView) {
+      installObservers(for: view)
+    }
+
+    func textViewDidEndEditing(_ view: UITextView) {
+      removeObservers()
+      parent.completion.titleFieldDidEndEditing()
+    }
+
+    func textViewDidChange(_ view: UITextView) {
+      let composing = view.markedTextRange != nil
+      if !composing { parent.text = view.text }
+      let caret = view.selectedTextRange.map { view.caretRect(for: $0.start) }
+        ?? CGRect(x: 0, y: 0, width: 1, height: 24)
+      parent.completion.titleFieldDidChange(
+        text: view.text, selection: view.selectedRange, isComposing: composing,
+        anchorRect: caret, in: view, editor: adapter(for: view))
+    }
+
+    func textView(_ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+      guard view.markedTextRange == nil else { return true }
+      if text == "\n", parent.completion.titleFieldHandleKey(.enter) { return false }
+      if text == "\t", parent.completion.titleFieldHandleKey(.tab) { return false }
+      return true
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+      guard let view = scrollView as? UITextView else { return }
+      notifyViewport(view)
+    }
+
+    func textViewDidChangeSelection(_ view: UITextView) {
+      parent.completion.titleFieldSelectionDidChange(
+        text: view.text, selection: view.selectedRange,
+        isComposing: view.markedTextRange != nil)
+    }
+  }
+}
+#endif

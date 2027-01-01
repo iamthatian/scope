@@ -154,7 +154,11 @@ extension ListTextView {
     let existing = (storage.string as NSString).substring(with: range)
     // Never replace inline attachment characters.
     guard !existing.contains("\u{fffc}") else { return false }
-    guard shouldChangeText(in: range, replacementString: replacement) else { return false }
+    forcedNativeIntent = (.findReplace, .replaceAll, .isolate)
+    guard shouldChangeText(in: range, replacementString: replacement) else {
+      forcedNativeIntent = nil
+      return false
+    }
     let map = EditorPositionMap(removed: range, insertedLength: replacement.utf16.count)
     let selection = map.map(selectedRange())
     storage.replaceCharacters(in: range, with: replacement)
@@ -190,7 +194,10 @@ extension ListTextView {
     let values = validMatches.map { NSValue(range: $0) }
     let replacements = Array(repeating: replacement, count: validMatches.count)
     guard shouldChangeText(inRanges: values, replacementStrings: replacements) else { return false }
+    pendingNativeEdit = nil
 
+    let selectionBefore = SelectionBookmark(range: selectedRange())
+    let removedSnapshots = validMatches.map { storage.attributedSubstring(from: $0) }
     var selection = selectedRange()
     beginNativeBatch()
     let length = replacement.utf16.count
@@ -201,6 +208,35 @@ extension ListTextView {
     }
     storage.endEditing()
     setSelectedRange(selection)
+    // One `replace all` is one atomic history event spanning every match.
+    if allowsUndo, !editorHistory.isReplaying {
+      var operations: [EditorOperation] = []
+      var shift = 0
+      for (index, range) in validMatches.reversed().enumerated() {
+        let originalIndex = validMatches.count - 1 - index
+        let finalStart = range.location + shift
+        let insertedRange = NSRange(location: finalStart, length: length)
+        let inserted = NSMaxRange(insertedRange) <= storage.length
+          ? storage.attributedSubstring(from: insertedRange)
+          : NSAttributedString(string: replacement)
+        // Store the range in final-state coordinates: redo applies the
+        // operations ascending (each already shifted by lower replacements)
+        // and undo reverses them descending, so both stay valid.
+        operations.append(.replaceText(TextReplacementOp(
+          range: NSRange(location: finalStart, length: range.length),
+          removed: removedSnapshots[originalIndex],
+          inserted: inserted)))
+        shift += length - range.length
+      }
+      editorHistory.record(
+        origin: .findReplace,
+        intent: .replaceAll,
+        policy: .isolate,
+        operation: .batch(operations),
+        selectionBefore: selectionBefore,
+        selectionAfter: SelectionBookmark(range: selection)
+      )
+    }
     didChangeText()
     return true
   }

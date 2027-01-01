@@ -1,3 +1,5 @@
+import SwiftUI
+
 #if os(macOS)
 import AppKit
 typealias SuggestionTintColor = NSColor
@@ -13,6 +15,7 @@ struct SuggestionMenu {
     let symbol: String?
     let glyph: String?
     let tint: SuggestionTintColor?
+    let taskPriorityGlyph: TaskPriorityGlyph?
     let command: String?
     let isShortcut: Bool
     let beginsGroup: Bool
@@ -23,6 +26,7 @@ struct SuggestionMenu {
       symbol: String? = nil,
       glyph: String? = nil,
       tint: SuggestionTintColor? = nil,
+      taskPriorityGlyph: TaskPriorityGlyph? = nil,
       command: String? = nil,
       isShortcut: Bool = true,
       beginsGroup: Bool = false
@@ -32,6 +36,7 @@ struct SuggestionMenu {
       self.symbol = symbol
       self.glyph = glyph
       self.tint = tint
+      self.taskPriorityGlyph = taskPriorityGlyph
       self.command = command
       self.isShortcut = isShortcut
       self.beginsGroup = beginsGroup
@@ -42,6 +47,7 @@ struct SuggestionMenu {
         && lhs.name == rhs.name
         && lhs.symbol == rhs.symbol
         && lhs.glyph == rhs.glyph
+        && lhs.taskPriorityGlyph == rhs.taskPriorityGlyph
         && lhs.command == rhs.command
         && lhs.isShortcut == rhs.isShortcut
         && lhs.tint == rhs.tint
@@ -88,7 +94,7 @@ struct SuggestionMenu {
     let detailFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
     var widest = Self.defaultWidth
     for item in items.prefix(24) {
-      let hasIcon = item.symbol != nil || item.glyph != nil
+      let hasIcon = item.symbol != nil || item.glyph != nil || item.taskPriorityGlyph != nil
       let iconWidth: CGFloat = hasIcon ? 24 : 0
       let nameWidth = (item.name as NSString).size(withAttributes: [.font: nameFont]).width
       let trailingWidth: CGFloat
@@ -191,17 +197,46 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
     table.tableColumns.first?.width = scroll.contentSize.width
   }
 
+  private var laidOutSize = CGSize.zero
+  private var warmCells: [Cell] = []
+
+  func prepareRows() {
+    guard warmCells.isEmpty else { return }
+    Cell.prewarmSymbols()
+    for _ in 0..<SuggestionMenu.maxVisibleRows {
+      let cell = Cell(frame: NSRect(x: 0, y: 0, width: SuggestionMenu.defaultWidth, height: SuggestionMenu.rowHeight))
+      cell.identifier = NSUserInterfaceItemIdentifier("SuggestionRow")
+      warmCells.append(cell)
+    }
+  }
+
   func update(_ value: SuggestionMenu) {
-    let reload = model?.items != value.items
+    let previousItems = model?.items
+    let previousSelection = model?.selected
+    let itemsChanged = previousItems != value.items
+    let countChanged = previousItems?.count != value.items.count
+    let resized = bounds.size != laidOutSize
+    if resized { laidOutSize = bounds.size }
     model = value
-    layoutSubtreeIfNeeded()
-    if reload { table.reloadData() }
+    if resized { layoutSubtreeIfNeeded() }
+    if countChanged { table.noteNumberOfRowsChanged() }
+    if itemsChanged || countChanged {
+      let count = value.items.count
+      for row in 0..<count {
+        if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? Cell {
+          cell.configure(item: value.items[row], index: row, total: count)
+        }
+      }
+    }
     if value.items.indices.contains(value.selected) {
       if table.selectedRow != value.selected {
         table.selectRowIndexes(IndexSet(integer: value.selected), byExtendingSelection: false)
       }
-      table.scrollRowToVisible(value.selected)
-    } else {
+      if itemsChanged || countChanged || previousSelection != value.selected {
+        let rowRect = table.rect(ofRow: value.selected)
+        if !table.visibleRect.contains(rowRect) { table.scrollRowToVisible(value.selected) }
+      }
+    } else if table.selectedRow != -1 {
       table.deselectAll(nil)
     }
   }
@@ -217,7 +252,14 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
     guard let model, model.items.indices.contains(row) else { return nil }
     let item = model.items[row]
     let id = NSUserInterfaceItemIdentifier("SuggestionRow")
-    let cell = tableView.makeView(withIdentifier: id, owner: nil) as? Cell ?? Cell(frame: .zero)
+    let cell: Cell
+    if let reused = tableView.makeView(withIdentifier: id, owner: nil) as? Cell {
+      cell = reused
+    } else if let warm = warmCells.popLast() {
+      cell = warm
+    } else {
+      cell = Cell(frame: .zero)
+    }
     cell.identifier = id
     cell.configure(item: item, index: row, total: model.items.count)
     return cell
@@ -239,60 +281,97 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
     let glyphLabel = NSTextField(labelWithString: "")
     let name = NSTextField(labelWithString: "")
     let command = NSTextField(labelWithString: "")
+    private var symbolName: String?
+    private static var symbolImages: [String: NSImage] = [:]
+
+    static func prewarmSymbols() {
+      for symbol in ["tag", "checkmark.circle", "doc.text", "folder", "calendar", "clock", "repeat", "bell", "hand.raised"] {
+        if symbolImages[symbol] == nil {
+          symbolImages[symbol] = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        }
+      }
+    }
 
     override init(frame: NSRect) {
       super.init(frame: frame)
       name.font = .systemFont(ofSize: 13, weight: .regular)
       name.textColor = .labelColor
-      name.setContentHuggingPriority(.defaultLow, for: .horizontal)
       name.lineBreakMode = .byTruncatingTail
-      name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
       command.textColor = .secondaryLabelColor
-      command.setContentHuggingPriority(.required, for: .horizontal)
-      command.setContentCompressionResistancePriority(.required, for: .horizontal)
 
       icon.contentTintColor = .secondaryLabelColor
       icon.symbolConfiguration = .init(pointSize: 14, weight: .regular)
+      icon.imageScaling = .scaleProportionallyDown
 
       glyphLabel.font = .systemFont(ofSize: 14)
       glyphLabel.alignment = .center
 
-      let line = NSStackView(views: [icon, glyphLabel, name, command])
-      line.spacing = 6
-      line.alignment = .centerY
-      line.translatesAutoresizingMaskIntoConstraints = false
-      addSubview(line)
-      NSLayoutConstraint.activate([
-        icon.widthAnchor.constraint(equalToConstant: 18),
-        glyphLabel.widthAnchor.constraint(equalToConstant: 18),
-        line.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-        line.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-        line.centerYAnchor.constraint(equalTo: centerYAnchor),
-      ])
+      addSubview(icon)
+      addSubview(glyphLabel)
+      addSubview(name)
+      addSubview(command)
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    override func layout() {
+      super.layout()
+      layoutContent()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+      super.setFrameSize(newSize)
+      layoutContent()
+    }
+
+    private func layoutContent() {
+      let y = bounds.midY - 9
+      let iconRect = NSRect(x: 8, y: y, width: 18, height: 18)
+      icon.frame = iconRect
+      glyphLabel.frame = iconRect
+      let commandWidth = command.isHidden ? 0 : ceil(command.intrinsicContentSize.width)
+      let commandX = max(iconRect.maxX + 6, bounds.width - 8 - commandWidth)
+      command.frame = NSRect(x: commandX, y: y, width: commandWidth, height: 18)
+      let nameX = iconRect.maxX + 6
+      let nameWidth = max(0, commandX - (command.isHidden ? 0 : 6) - nameX)
+      name.frame = NSRect(x: nameX, y: y, width: nameWidth, height: 18)
+    }
+
     func configure(item: SuggestionMenu.Row, index: Int, total: Int) {
-      if let glyph = item.glyph, !glyph.isEmpty {
+      if let priority = item.taskPriorityGlyph {
+        icon.image = TaskGlyphImages.priority(priority, size: 14)
+        icon.contentTintColor = nil
+        icon.isHidden = false
+        glyphLabel.isHidden = true
+      } else if let glyph = item.glyph, !glyph.isEmpty {
         glyphLabel.stringValue = glyph
         glyphLabel.isHidden = false
         icon.image = nil
         icon.isHidden = true
       } else if let symbol = item.symbol, !symbol.isEmpty {
-        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        if symbolName != symbol {
+          symbolName = symbol
+          if let cached = Cell.symbolImages[symbol] {
+            icon.image = cached
+          } else {
+            let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            if let image { Cell.symbolImages[symbol] = image }
+            icon.image = image
+          }
+        }
         icon.contentTintColor = item.tint ?? .secondaryLabelColor
         icon.isHidden = false
         glyphLabel.isHidden = true
       } else {
+        symbolName = nil
         icon.image = nil
         icon.isHidden = true
         glyphLabel.isHidden = true
       }
 
-      name.stringValue = item.name
+      if name.stringValue != item.name { name.stringValue = item.name }
       if let trailing = item.command, !trailing.isEmpty {
-        command.stringValue = trailing
+        if command.stringValue != trailing { command.stringValue = trailing }
         command.font = item.isShortcut
           ? .monospacedSystemFont(ofSize: 11, weight: .regular)
           : .systemFont(ofSize: 11.5, weight: .regular)
@@ -309,6 +388,7 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
       }
       parts.append("\(index + 1) of \(total)")
       setAccessibilityLabel(parts.joined(separator: ", "))
+      layoutContent()
     }
   }
 }
@@ -323,17 +403,42 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
   private var panel: Panel?
   private var surface: SuggestionSurface?
   private var preferredHigh: Bool?
+  private weak var parentWindow: NSWindow?
+  private var lastParentOrigin: CGPoint?
 
   var isVisible: Bool { panel?.isVisible == true }
 
+  func prepare() {
+    guard panel == nil else { return }
+    let overlay = SuggestionSurface(frame: .zero)
+    let floating = Panel(
+      contentRect: .zero,
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    floating.isOpaque = false
+    floating.backgroundColor = .clear
+    floating.hasShadow = true
+    floating.level = .popUpMenu
+    floating.isReleasedWhenClosed = false
+    floating.hidesOnDeactivate = true
+    floating.contentView = overlay
+    overlay.prepareRows()
+    surface = overlay
+    panel = floating
+  }
+
   func dismiss() {
     preferredHigh = nil
+    parentWindow = nil
+    lastParentOrigin = nil
     if let panel {
-      panel.parent?.removeChildWindow(panel)
-      panel.orderOut(nil)
+      if let parent = panel.parent {
+        parent.removeChildWindow(panel)
+      }
+      if panel.isVisible { panel.orderOut(nil) }
     }
-    panel = nil
-    surface = nil
   }
 
   func updateInPlace(_ menu: SuggestionMenu) {
@@ -341,7 +446,7 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
   }
 
   @discardableResult
-  func present(_ menu: SuggestionMenu, anchorRect: NSRect, in view: NSView) -> Bool {
+  func present(_ menu: SuggestionMenu, anchorRect: NSRect, in view: NSView, reposition: Bool = false) -> Bool {
     guard !menu.items.isEmpty, let window = view.window, let parent = window.contentView else {
       dismiss()
       return false
@@ -380,7 +485,17 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
     let screenRect = window.convertToScreen(windowRect)
 
     if let panel, let surface {
-      if panel.frame != screenRect { panel.setFrame(screenRect, display: false) }
+      let parentChanged = parentWindow !== window
+      let parentMoved = lastParentOrigin != window.frame.origin
+      var target = panel.frame
+      if target.size != screenRect.size {
+        target = screenRect
+      } else if reposition || parentChanged || parentMoved {
+        target.origin = screenRect.origin
+      }
+      if panel.frame != target { panel.setFrame(target, display: false) }
+      parentWindow = window
+      lastParentOrigin = window.frame.origin
       surface.update(menu)
       if panel.parent !== window {
         panel.parent?.removeChildWindow(panel)
@@ -407,6 +522,8 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
       floating.orderFront(nil)
       surface = overlay
       panel = floating
+      parentWindow = window
+      lastParentOrigin = window.frame.origin
     }
     return true
   }
@@ -467,7 +584,11 @@ final class SuggestionSurface: UIView, UITableViewDataSource, UITableViewDelegat
     guard let model, model.items.indices.contains(indexPath.row) else { return cell }
     let item = model.items[indexPath.row]
     var content = UIListContentConfiguration.valueCell()
-    if let glyph = item.glyph, !glyph.isEmpty {
+    if let priority = item.taskPriorityGlyph {
+      content.text = item.name
+      content.image = priority.image(size: 14)
+      content.imageProperties.tintColor = UIColor(priority.color)
+    } else if let glyph = item.glyph, !glyph.isEmpty {
       content.text = "\(glyph)  \(item.name)"
       content.image = nil
     } else {
@@ -516,6 +637,8 @@ final class SuggestionSurface: UIView, UITableViewDataSource, UITableViewDelegat
 
   var isVisible: Bool { surface?.superview != nil && surface?.isHidden == false }
 
+  func prepare() {}
+
   func dismiss() {
     preferredHigh = nil
     surface?.removeFromSuperview()
@@ -527,7 +650,7 @@ final class SuggestionSurface: UIView, UITableViewDataSource, UITableViewDelegat
   }
 
   @discardableResult
-  func present(_ menu: SuggestionMenu, anchorRect: CGRect, in view: UIView) -> Bool {
+  func present(_ menu: SuggestionMenu, anchorRect: CGRect, in view: UIView, reposition: Bool = false) -> Bool {
     guard !menu.items.isEmpty, let window = view.window else {
       dismiss()
       return false
@@ -579,6 +702,71 @@ final class SuggestionSurface: UIView, UITableViewDataSource, UITableViewDelegat
     overlay.update(menu)
     surface = overlay
     return true
+  }
+}
+#endif
+
+/// Bridges SwiftUI inputs to the shared native completion presenter.
+@MainActor final class SuggestionHost {
+  let presenter = SuggestionPresenter()
+  #if os(macOS)
+  weak var view: NSView?
+  #else
+  weak var view: UIView?
+  #endif
+
+  func present(_ menu: SuggestionMenu) -> Bool {
+    guard let view, view.window != nil else { return false }
+    let anchor = CGRect(x: view.bounds.minX, y: view.bounds.maxY,
+      width: max(1, view.bounds.width), height: 1)
+    return presenter.present(menu, anchorRect: anchor, in: view)
+  }
+
+  func update(_ menu: SuggestionMenu) {
+    presenter.updateInPlace(menu)
+  }
+
+  func dismiss() {
+    presenter.dismiss()
+  }
+}
+
+#if os(macOS)
+struct SuggestionAnchorView: NSViewRepresentable {
+  let host: SuggestionHost
+
+  final class Anchor: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+
+  func makeNSView(context: Context) -> Anchor {
+    let view = Anchor()
+    host.view = view
+    return view
+  }
+
+  func updateNSView(_ view: Anchor, context: Context) {
+    host.view = view
+  }
+}
+#else
+struct SuggestionAnchorView: UIViewRepresentable {
+  let host: SuggestionHost
+
+  final class Anchor: UIView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+  }
+
+  func makeUIView(context: Context) -> Anchor {
+    let view = Anchor()
+    view.isUserInteractionEnabled = false
+    host.view = view
+    return view
+  }
+
+  func updateUIView(_ view: Anchor, context: Context) {
+    host.view = view
   }
 }
 #endif

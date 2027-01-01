@@ -101,6 +101,7 @@ import Foundation
     // Single-line empty callout or middle empty line: unwrap this line to plain paragraph.
     let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: line))
     part.removeAttribute(quoteKey, range: NSRange(location: 0, length: part.length))
+    part.removeAttribute(RichRun.key("blockId"), range: NSRange(location: 0, length: part.length))
     for (k, v) in bodyAttributes {
       part.addAttribute(k, value: v, range: NSRange(location: 0, length: part.length))
     }
@@ -195,6 +196,7 @@ import Foundation
     {
       let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: currentLine))
       part.removeAttribute(quoteKey, range: NSRange(location: 0, length: part.length))
+      part.removeAttribute(RichRun.key("blockId"), range: NSRange(location: 0, length: part.length))
       for (k, v) in bodyAttributes {
         part.addAttribute(k, value: v, range: NSRange(location: 0, length: part.length))
       }
@@ -213,6 +215,7 @@ import Foundation
       if !prevInFence && !nextInFence {
         let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: currentLine))
         part.removeAttribute(fenceKey, range: NSRange(location: 0, length: part.length))
+        part.removeAttribute(RichRun.key("blockId"), range: NSRange(location: 0, length: part.length))
         for (k, v) in bodyAttributes {
           part.addAttribute(k, value: v, range: NSRange(location: 0, length: part.length))
         }

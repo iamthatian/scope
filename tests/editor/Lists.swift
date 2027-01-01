@@ -1062,15 +1062,14 @@ struct Lists {
         precondition(RichDocument.isCode(editor.textStorage!, at: 0), editor.textStorage!.description)
         editor.insertText(source, replacementRange: NSRange(location: NSNotFound, length: 0))
         precondition(RichDocument.isCode(editor.textStorage!, at: 0), editor.textStorage!.description)
-        let initialHeight = editor.blockBounds(for: NSRange(location: 0, length: source.utf16.count + 1))!.height
         precondition(editor.performKeyEquivalent(with: exitBlock), "Exit failed for \(command)")
         precondition(WritingObject.read(editor.textStorage!, at: 0)?.0.source == source, "Source lost for \(command)")
         precondition(editor.string == "\u{fffc}\n\nFollowing")
         precondition(editor.selectedRange() == NSRange(location: 2, length: 0))
         precondition(!RichDocument.isCode(editor.textStorage!, at: editor.selectedRange().location))
         let (preview, range) = WritingObject.read(editor.textStorage!, at: 0)!
-        let previewBox = editor.blockBounds(for: range)!
-        precondition(previewBox.height >= initialHeight - 1)
+        let previewBox = editor.previewBlockCardRect(for: range, storage: editor.textStorage!, ensureLayout: true)!
+        precondition(previewBox.height >= HaruBlockLayoutMetrics.standard.emptySourceMinHeight - 1)
         editor.updateCodeBlockHover(at: NSPoint(x: editor.bounds.midX, y: previewBox.midY))
         func findAction(_ view: NSView) -> NSButton? {
           if let button = view as? NSButton, button.title == (preview.diagram ? "Edit Mermaid" : "Edit LaTeX") { return button }
@@ -1079,10 +1078,11 @@ struct Lists {
         }
         guard let button = findAction(editor), !button.isHiddenOrHasHiddenAncestor else { fatalError("Missing preview overlay \(editor.bounds) \(editor.subviews) \(editor.characterIndexForInsertion(at: NSPoint(x: editor.bounds.midX, y: previewBox.midY)))") }
         button.performClick(nil)
-        precondition(editor.blockBounds(for: NSRange(location: 0, length: source.utf16.count + 1))!.height >= previewBox.height - 1)
+        let sourceCard = editor.codeBlockCardRect(for: NSRange(location: 0, length: source.utf16.count + 1), storage: editor.textStorage!, ensureLayout: true)!
+        precondition(sourceCard.height >= HaruBlockLayoutMetrics.standard.emptySourceMinHeight - 1)
         precondition(editor.string == source + "\n\nFollowing", editor.string)
         precondition(editor.performKeyEquivalent(with: exitBlock))
-        let repeated = editor.blockBounds(for: range)!.height
+        let repeated = editor.previewBlockCardRect(for: range, storage: editor.textStorage!, ensureLayout: true)!.height
         precondition(abs(repeated - previewBox.height) < 1, "Preview drift \(previewBox.height) -> \(repeated)")
         editor.editWritingObject(preview, replacing: range)
         editor.setSelectedRange(NSRange(location: 0, length: 0))
@@ -1522,6 +1522,619 @@ struct Lists {
       precondition(fragment.text == expected && fragment.runs.contains { $0.kind == "bold" })
       precondition(item.data(forType: .html) != nil && item.string(forType: .string) != nil)
       #endif
+    }
+
+    // P0: Production-editor caret geometry, typography synchronization, block escape,
+    // boundary navigation, and caret-jump instrumentation.
+    do {
+      let win = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+      )
+      let editor = ListTextView(usingTextLayoutManager: true)
+      editor.frame = NSRect(x: 0, y: 0, width: 640, height: 420)
+      editor.isEditable = true
+      editor.isRichText = true
+      editor.richEditing = true
+      editor.textContainer?.widthTracksTextView = true
+      editor.textContainer?.lineFragmentPadding = 0
+      win.contentView = editor
+      let base1x = HaruDocumentTypography.bodyFont(scale: 1.0)
+      editor.syncTypography(base: base1x)
+
+      // 1. Body paragraph style uses one lineHeightMultiple without stacked
+      //    minimumLineHeight or lineSpacing (which TextKit 2 includes only for
+      //    empty lines, making populated and empty carets disagree in height).
+      let bodyStyle = HaruDocumentTypography.defaultBodyStyle(base: base1x)
+      precondition(bodyStyle.minimumLineHeight == 0, "Expected minimumLineHeight == 0, got \(bodyStyle.minimumLineHeight)")
+      precondition(
+        bodyStyle.lineHeightMultiple == HaruDocumentTypography.continuousLineHeightMultiple,
+        "Expected lineHeightMultiple == \(HaruDocumentTypography.continuousLineHeightMultiple), got \(bodyStyle.lineHeightMultiple)")
+      precondition(bodyStyle.lineSpacing == 0, "Expected lineSpacing == 0, got \(bodyStyle.lineSpacing)")
+      precondition(editor.font == base1x && editor.defaultParagraphStyle == bodyStyle)
+
+      // 2. Typography synchronization across scale changes + caret geometry proportional to font metrics.
+      editor.loadRich("Hello world\n\nHeading", runs: [
+        RichRun(kind: "heading", start: 13, length: 7, value: "1")
+      ], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 5, length: 0))
+      let bodyMetrics1x = editor.captureCaretMetrics()
+      if let rect = bodyMetrics1x.caretSelectionRect {
+        precondition(
+          rect.height <= bodyMetrics1x.fontMetricsHeight + 3.5,
+          "Body caret height \(rect.height) inflated relative to font metrics \(bodyMetrics1x.fontMetricsHeight)"
+        )
+      }
+      // Empty paragraph inherits clean body metrics.
+      editor.setSelectedRange(NSRange(location: 12, length: 0))
+      let emptyMetrics = editor.captureCaretMetrics()
+      precondition(abs(emptyMetrics.effectiveFont.pointSize - base1x.pointSize) < 0.1)
+      if let rect = emptyMetrics.caretSelectionRect {
+        precondition(rect.height <= emptyMetrics.fontMetricsHeight + 3.5)
+      }
+      if let bodyRect = bodyMetrics1x.caretSelectionRect,
+        let emptyRect = emptyMetrics.caretSelectionRect
+      {
+        precondition(
+          abs(bodyRect.height - emptyRect.height) < 1.5,
+          "Populated and empty body carets disagree: body=\(bodyRect.height) empty=\(emptyRect.height)")
+      }
+      // Scale up to 1.25x and verify native view defaults + layout synchronize.
+      let base125x = HaruDocumentTypography.bodyFont(scale: 1.25)
+      editor.syncTypography(base: base125x)
+      editor.refreshFormatting()
+      precondition(editor.font == base125x, "view.font not synchronized on scale change")
+      precondition(
+        editor.defaultParagraphStyle == HaruDocumentTypography.defaultBodyStyle(base: base125x),
+        "view.defaultParagraphStyle not synchronized on scale change"
+      )
+      editor.setSelectedRange(NSRange(location: 5, length: 0))
+      let bodyMetrics125x = editor.captureCaretMetrics()
+      precondition(abs(bodyMetrics125x.effectiveFont.pointSize - base125x.pointSize) < 0.1)
+      // Korean IME composition keeps body typography clean.
+      editor.setMarkedText("ㅎ", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+      precondition(editor.hasMarkedText())
+      editor.insertText("한", replacementRange: NSRange(location: NSNotFound, length: 0))
+      precondition(!editor.hasMarkedText())
+      precondition(editor.typingAttributes[RichRun.key("fence")] == nil)
+      editor.syncTypography(base: base1x)
+
+      // 3. Double-Return exit from code block at EOF (with and without indentation).
+      var jumpEvents: [ListTextView.CaretJumpEvent] = []
+      editor.caretJumpObserver = { jumpEvents.append($0) }
+
+      editor.loadRich("fn main() {\n    println!(\"hi\");", runs: [
+        RichRun(kind: "fence", start: 0, length: 31, value: "rust")
+      ], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 31, length: 0))
+      // 1st Return: creates indented empty final line inside code block.
+      editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "fn main() {\n    println!(\"hi\");\n    ")
+      precondition(editor.typingAttributes[RichRun.key("fence")] as? String == "rust")
+      // 2nd Return on indented empty final line: strips indent and exits cleanly to prose.
+      editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      precondition(
+        HaruBlockSentinel.logicalString(of: editor.textStorage!) == "fn main() {\n    println!(\"hi\");\n",
+        "Expected clean code block exit, got \(HaruBlockSentinel.logicalString(of: editor.textStorage!).debugDescription)"
+      )
+      precondition(editor.typingAttributes[RichRun.key("fence")] == nil, "Fence leaked after double-Return exit")
+      editor.insertText("After", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let afterIdx = (HaruBlockSentinel.logicalString(of: editor.textStorage!) as NSString).range(of: "After").location
+      precondition(editor.textStorage!.attribute(RichRun.key("fence"), at: afterIdx, effectiveRange: nil) == nil)
+      precondition(
+        !jumpEvents.contains { $0.kind == .logicalSelection || $0.kind == .layout },
+        "Unexpected caret jumps during code escape: \(jumpEvents)"
+      )
+
+      // 4. Meaningful blank lines in the MIDDLE of a code block are preserved on Return.
+      editor.loadRich("line1\n\nline3", runs: [
+        RichRun(kind: "fence", start: 0, length: 12, value: "swift")
+      ], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 6, length: 0))
+      editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "line1\n\n\nline3")
+      precondition(editor.textStorage!.attribute(RichRun.key("fence"), at: 6, effectiveRange: nil) as? String == "swift")
+      precondition(editor.textStorage!.attribute(RichRun.key("fence"), at: 7, effectiveRange: nil) as? String == "swift")
+
+      // 5. Shift-Return (insertLineBreak) explicitly retains a newline inside the block even on empty final line.
+      editor.loadRich("let x = 1\n", runs: [
+        RichRun(kind: "fence", start: 0, length: 10, value: "swift")
+      ], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 10, length: 0))
+      editor.doCommand(by: #selector(NSResponder.insertLineBreak(_:)))
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "let x = 1\n\n")
+      precondition(editor.typingAttributes[RichRun.key("fence")] as? String == "swift")
+
+      // 6. Double-Return on empty final line of mid-document code block creates a plain body line before following prose.
+      editor.loadRich("let a = 1\n\nFollowing", runs: [
+        RichRun(kind: "fence", start: 0, length: 11, value: "swift")
+      ], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 10, length: 0))
+      editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "let a = 1\n\nFollowing")
+      precondition(editor.selectedRange() == NSRange(location: 10, length: 0))
+      precondition(editor.typingAttributes[RichRun.key("fence")] == nil)
+      editor.insertText("Prose", replacementRange: NSRange(location: NSNotFound, length: 0))
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "let a = 1\nProse\nFollowing")
+      precondition(editor.textStorage!.attribute(RichRun.key("fence"), at: 10, effectiveRange: nil) == nil)
+
+      // 7. Double-Return on empty final line of Mermaid/LaTeX source exits and renders preview.
+      for (lang, src) in [("mermaid-source", "graph LR\nA --> B"), ("latex-source", #"E = mc^2"#)] {
+        editor.loadRich(src + "\n", runs: [
+          RichRun(kind: "fence", start: 0, length: src.utf16.count + 1, value: lang)
+        ], embeds: [])
+        editor.refreshFormatting()
+        editor.setSelectedRange(NSRange(location: src.utf16.count + 1, length: 0))
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        let restored = WritingObject.read(editor.textStorage!, at: 0)
+        precondition(restored?.0.source == src, "Expected preview with trimmed source for \(lang), got \(String(describing: restored?.0.source))")
+        precondition(editor.typingAttributes[RichRun.key("fence")] == nil)
+      }
+
+      // 8. Arrow-key boundary navigation: Down arrow from final line exits EOF block; Up arrow from line 0 inserts prose above.
+      editor.loadRich("let z = 0", runs: [
+        RichRun(kind: "fence", start: 0, length: 9, value: "swift")
+      ], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 9, length: 0))
+      editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "let z = 0\n")
+      precondition(editor.selectedRange() == NSRange(location: 10, length: 0))
+      precondition(editor.typingAttributes[RichRun.key("fence")] == nil)
+
+      editor.loadRich("let z = 0", runs: [
+        RichRun(kind: "fence", start: 0, length: 9, value: "swift")
+      ], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 0, length: 0))
+      editor.doCommand(by: #selector(NSResponder.moveUp(_:)))
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "\nlet z = 0")
+      precondition(editor.selectedRange() == NSRange(location: 0, length: 0))
+      precondition(editor.typingAttributes[RichRun.key("fence")] == nil)
+
+      // 9. Clicking below a trailing code block card exits into ordinary body prose.
+      editor.loadRich("let bottom = 1", runs: [
+        RichRun(kind: "fence", start: 0, length: 14, value: "swift")
+      ], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 5, length: 0))
+      let cardBox = editor.blockBounds(for: NSRange(location: 0, length: 14))!
+      let clickPointInView = NSPoint(x: 40, y: cardBox.maxY + 24)
+      let clickPointInWin = editor.convert(clickPointInView, to: nil)
+      let mouseEvent = NSEvent.mouseEvent(
+        with: .leftMouseDown,
+        location: clickPointInWin,
+        modifierFlags: [],
+        timestamp: 0,
+        windowNumber: win.windowNumber,
+        context: nil,
+        eventNumber: 1,
+        clickCount: 1,
+        pressure: 1
+      )!
+      editor.mouseDown(with: mouseEvent)
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "let bottom = 1\n")
+      precondition(editor.selectedRange() == NSRange(location: 15, length: 0))
+      precondition(editor.typingAttributes[RichRun.key("fence")] == nil)
+
+      editor.caretJumpObserver = nil
+      win.orderOut(nil)
+    }
+
+    // P1: Unified Code/Mermaid/LaTeX card geometry, callout container separation,
+    // adjacent block identity, and decoupled source-to-preview spacing.
+    do {
+      let win = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+      )
+      let editor = ListTextView(usingTextLayoutManager: true)
+      editor.frame = NSRect(x: 0, y: 0, width: 640, height: 480)
+      editor.isEditable = true
+      editor.isRichText = true
+      editor.richEditing = true
+      editor.textContainer?.widthTracksTextView = true
+      editor.textContainer?.lineFragmentPadding = 0
+      win.contentView = editor
+      editor.syncTypography(base: HaruDocumentTypography.bodyFont(scale: 1.0))
+
+      // 1. Code, Mermaid source, and LaTeX source share identical outer card geometry.
+      let sample = "line 1\nline 2"
+      var cardHeights: [String: CGFloat] = [:]
+      for lang in ["swift", "mermaid-source", "latex-source"] {
+        editor.loadRich("Intro\n\(sample)\nOutro", runs: [
+          RichRun(kind: "fence", start: 6, length: sample.utf16.count, value: lang)
+        ], embeds: [])
+        editor.refreshFormatting()
+        let block = NSRange(location: 6, length: sample.utf16.count)
+        let card = editor.codeBlockCardRect(for: block, storage: editor.textStorage!, ensureLayout: true)!
+        let lastLineCaret = editor.caretSelectionRect(for: NSRange(location: NSMaxRange(block), length: 0))!
+        precondition(
+          card.maxY - lastLineCaret.maxY >= 8.0,
+          "Last line caret in \(lang) lacks bottom padding: card.maxY=\(card.maxY), caret.maxY=\(lastLineCaret.maxY)"
+        )
+        cardHeights[lang] = card.height
+      }
+      precondition(
+        abs(cardHeights["swift"]! - cardHeights["mermaid-source"]!) < 0.5
+          && abs(cardHeights["swift"]! - cardHeights["latex-source"]!) < 0.5,
+        "Inconsistent card heights across code/mermaid/latex: \(cardHeights)"
+      )
+
+      // 2. Adjacent code blocks with different languages do not merge into one group.
+      editor.loadRich("let a = 1\ngraph LR", runs: [
+        RichRun(kind: "fence", start: 0, length: 10, value: "swift"),
+        RichRun(kind: "fence", start: 10, length: 8, value: "mermaid-source")
+      ], embeds: [])
+      editor.refreshFormatting()
+      let swiftStyle = editor.textStorage!.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle
+      let mermaidStyle = editor.textStorage!.attribute(.paragraphStyle, at: 10, effectiveRange: nil) as! NSParagraphStyle
+      precondition(swiftStyle.paragraphSpacing > 0, "First adjacent code block lost its lastLine spacing")
+      precondition(mermaidStyle.paragraphSpacingBefore > 0, "Second adjacent code block lost its firstLine spacing")
+
+      // 3. Blockquote vs Callout and adjacent independent same-type Callouts stay distinct containers.
+      editor.loadRich("Quote line\nNote one\nNote two", runs: [
+        RichRun(kind: "quote", start: 0, length: 11, value: "1"),
+        RichRun(kind: "quote", start: 11, length: 9, value: "NOTE#a"),
+        RichRun(kind: "quote", start: 20, length: 8, value: "NOTE#b")
+      ], embeds: [])
+      editor.refreshFormatting()
+      let quoteStyle = editor.textStorage!.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle
+      let noteAStyle = editor.textStorage!.attribute(.paragraphStyle, at: 11, effectiveRange: nil) as! NSParagraphStyle
+      let noteBStyle = editor.textStorage!.attribute(.paragraphStyle, at: 20, effectiveRange: nil) as! NSParagraphStyle
+      precondition(quoteStyle.firstLineHeadIndent == 18, "Blockquote indent mismatch: \(quoteStyle.firstLineHeadIndent)")
+      precondition(
+        noteAStyle.firstLineHeadIndent == HaruBlockLayoutMetrics.standard.calloutLeadingIndent,
+        "Callout indent mismatch: \(noteAStyle.firstLineHeadIndent)"
+      )
+      precondition(noteAStyle.paragraphSpacing >= HaruBlockLayoutMetrics.standard.bottomPadding)
+      precondition(noteBStyle.paragraphSpacingBefore >= HaruBlockLayoutMetrics.standard.topPadding)
+      var spanA = NSRange()
+      let idA = editor.textStorage!.attribute(
+        Formatting.calloutKind, at: 11, longestEffectiveRange: &spanA,
+        in: NSRange(location: 0, length: editor.textStorage!.length)
+      ) as? String
+      precondition(idA == "NOTE#a" && NSMaxRange(spanA) == 20, "Adjacent same-type callouts merged: \(String(describing: idA)) \(spanA)")
+
+      // 4. Tall Mermaid source transitioning to preview does not retain source-height whitespace.
+      let tallMermaid = (1...12).map { "A\($0) --> B\($0)" }.joined(separator: "\n")
+      editor.loadRich("Top\n" + tallMermaid + "\nBottom", runs: [
+        RichRun(kind: "fence", start: 4, length: tallMermaid.utf16.count + 1, value: "mermaid-source")
+      ], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 4 + tallMermaid.utf16.count + 1, length: 0))
+      editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      let previewStyle = editor.textStorage!.attribute(.paragraphStyle, at: 4, effectiveRange: nil) as! NSParagraphStyle
+      precondition(
+        previewStyle.paragraphSpacing < 60,
+        "Preview paragraphSpacing was inflated by tall source editor height: \(previewStyle.paragraphSpacing)"
+      )
+
+      win.orderOut(nil)
+    }
+
+    // P2: Undo/redo across structural block boundaries, resize geometry stability,
+    // and edge cases (adjacent same-type blocks, IME composition, selection boundaries).
+    do {
+      func makeEditor(width: CGFloat = 640, height: CGFloat = 480) -> (NSWindow, ListTextView) {
+        let win = NSWindow(
+          contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+          styleMask: [.titled], backing: .buffered, defer: false
+        )
+        win.isReleasedWhenClosed = false
+        let editor = ListTextView(usingTextLayoutManager: true)
+        editor.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        editor.isEditable = true
+        editor.isRichText = true
+        editor.richEditing = true
+        editor.allowsUndo = true
+        editor.textContainer?.widthTracksTextView = true
+        editor.textContainer?.lineFragmentPadding = 0
+        win.contentView = editor
+        editor.syncTypography(base: HaruDocumentTypography.bodyFont(scale: 1.0))
+        return (win, editor)
+      }
+      func logical(_ editor: ListTextView) -> String {
+        HaruBlockSentinel.logicalString(of: editor.textStorage!)
+      }
+
+      // 1. Code double-Return escape creates three isolated events and round-trips undo/redo.
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        editor.loadRich("let a = 1", runs: [
+          RichRun(kind: "fence", start: 0, length: 9, value: "swift")
+        ], embeds: [])
+        editor.refreshFormatting()
+        editor.resetDocumentRevisionTracking()
+        editor.setSelectedRange(NSRange(location: 9, length: 0))
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        precondition(logical(editor) == "let a = 1\n")
+        precondition(editor.typingAttributes[RichRun.key("fence")] as? String == "swift")
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        precondition(logical(editor) == "let a = 1\n")
+        precondition(
+          editor.typingAttributes[RichRun.key("fence")] == nil,
+          "Fence leaked into prose after double-Return exit")
+        editor.insertText("Prose", replacementRange: NSRange(location: NSNotFound, length: 0))
+        precondition(logical(editor) == "let a = 1\nProse")
+        precondition(editor.selectedRange() == NSRange(location: 15, length: 0))
+        precondition(
+          editor.editorHistory.undoDepth == 3,
+          "Expected 3 isolated events, got \(editor.editorHistory.undoDepth)")
+        editor.undoManager?.undo()
+        precondition(logical(editor) == "let a = 1\n" && editor.selectedRange() == NSRange(location: 10, length: 0))
+        precondition(editor.typingAttributes[RichRun.key("fence")] == nil)
+        editor.undoManager?.undo()
+        precondition(logical(editor) == "let a = 1\n")
+        precondition(
+          editor.textStorage!.attribute(RichRun.key("fence"), at: 9, effectiveRange: nil) as? String == "swift",
+          "Undoing the block exit must restore the fenced terminator")
+        precondition(editor.selectedRange() == NSRange(location: 10, length: 0))
+        precondition(editor.typingAttributes[RichRun.key("fence")] as? String == "swift")
+        editor.undoManager?.undo()
+        precondition(logical(editor) == "let a = 1" && editor.selectedRange() == NSRange(location: 9, length: 0))
+        editor.undoManager?.redo()
+        precondition(logical(editor) == "let a = 1\n")
+        precondition(editor.typingAttributes[RichRun.key("fence")] as? String == "swift")
+        editor.undoManager?.redo()
+        precondition(
+          logical(editor) == "let a = 1\n" && editor.typingAttributes[RichRun.key("fence")] == nil)
+        editor.undoManager?.redo()
+        precondition(logical(editor) == "let a = 1\nProse" && editor.selectedRange() == NSRange(location: 15, length: 0))
+        precondition(editor.typingAttributes[RichRun.key("fence")] == nil)
+      }
+
+      // 2. Mermaid and LaTeX source-to-preview transitions undo to the original source and redo to preview.
+      for (language, source) in [
+        ("mermaid-source", "graph LR\nA --> B"),
+        ("latex-source", #"E = mc^2"#),
+      ] {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        let end = source.utf16.count + 1
+        editor.loadRich(source + "\n", runs: [
+          RichRun(kind: "fence", start: 0, length: end, value: language)
+        ], embeds: [])
+        editor.refreshFormatting()
+        editor.resetDocumentRevisionTracking()
+        editor.setSelectedRange(NSRange(location: end, length: 0))
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        precondition(
+          WritingObject.read(editor.textStorage!, at: 0)?.0.source == source,
+          "Expected rendered preview for \(language)")
+        precondition(editor.editorHistory.undoDepth == 1)
+        editor.undoManager?.undo()
+        precondition(logical(editor) == source + "\n")
+        precondition(
+          editor.textStorage!.attribute(RichRun.key("fence"), at: 0, effectiveRange: nil) as? String == language)
+        precondition(editor.selectedRange() == NSRange(location: end, length: 0))
+        precondition(editor.typingAttributes[RichRun.key("fence")] as? String == language)
+        editor.undoManager?.redo()
+        precondition(WritingObject.read(editor.textStorage!, at: 0)?.0.source == source)
+        precondition(editor.editorHistory.redoDepth == 0)
+      }
+
+      // 3. Shift-Return retains a newline inside the block and is a single undoable event.
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        editor.loadRich("let x = 1", runs: [
+          RichRun(kind: "fence", start: 0, length: 9, value: "swift")
+        ], embeds: [])
+        editor.refreshFormatting()
+        editor.resetDocumentRevisionTracking()
+        editor.setSelectedRange(NSRange(location: 9, length: 0))
+        editor.doCommand(by: #selector(NSResponder.insertLineBreak(_:)))
+        precondition(logical(editor) == "let x = 1\n")
+        precondition(
+          editor.textStorage!.attribute(RichRun.key("fence"), at: 9, effectiveRange: nil) as? String == "swift")
+        precondition(editor.typingAttributes[RichRun.key("fence")] as? String == "swift")
+        editor.undoManager?.undo()
+        precondition(logical(editor) == "let x = 1" && editor.selectedRange() == NSRange(location: 9, length: 0))
+      }
+
+      // 4. Callout continuation, middle exit, and undo/redo.
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        editor.loadRich("First line\nSecond line", runs: [
+          RichRun(kind: "quote", start: 0, length: 22, value: "NOTE"),
+          RichRun(kind: "blockId", start: 0, length: 22, value: "callout-a")
+        ], embeds: [])
+        editor.refreshFormatting()
+        editor.resetDocumentRevisionTracking()
+        editor.setSelectedRange(NSRange(location: 10, length: 0))
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        precondition(logical(editor) == "First line\n\nSecond line")
+        precondition(
+          editor.textStorage!.attribute(RichRun.key("quote"), at: 12, effectiveRange: nil) != nil,
+          "Return inside a callout must continue the container")
+        precondition(editor.textStorage!.attribute(RichRun.key("quote"), at: 0, effectiveRange: nil) != nil)
+        // Return on the empty middle line exits into plain body prose without needing an empty first line.
+        editor.setSelectedRange(NSRange(location: 11, length: 0))
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        precondition(logical(editor) == "First line\n\nSecond line")
+        precondition(editor.textStorage!.attribute(RichRun.key("quote"), at: 11, effectiveRange: nil) == nil)
+        precondition(editor.textStorage!.attribute(RichRun.key("blockId"), at: 11, effectiveRange: nil) == nil)
+        precondition(editor.typingAttributes[RichRun.key("quote")] == nil)
+        editor.insertText("Middle", replacementRange: NSRange(location: NSNotFound, length: 0))
+        precondition(logical(editor) == "First line\nMiddle\nSecond line")
+        editor.undoManager?.undo()
+        precondition(logical(editor) == "First line\n\nSecond line")
+        editor.undoManager?.undo()
+        precondition(
+          editor.textStorage!.attribute(RichRun.key("quote"), at: 11, effectiveRange: nil) != nil,
+          "Undoing the callout exit must restore the container line")
+        editor.undoManager?.undo()
+        precondition(logical(editor) == "First line\nSecond line" && editor.selectedRange() == NSRange(location: 10, length: 0))
+        editor.undoManager?.redo()
+        editor.undoManager?.redo()
+        editor.undoManager?.redo()
+        precondition(logical(editor) == "First line\nMiddle\nSecond line")
+      }
+
+      // 5. Adjacent same-type callouts keep distinct block identities from blockId anchors.
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        editor.loadRich("Alpha\nBeta\nTail", runs: [
+          RichRun(kind: "quote", start: 0, length: 6, value: "NOTE"),
+          RichRun(kind: "blockId", start: 0, length: 6, value: "ca"),
+          RichRun(kind: "quote", start: 6, length: 5, value: "NOTE"),
+          RichRun(kind: "blockId", start: 6, length: 5, value: "cb"),
+        ], embeds: [])
+        editor.refreshFormatting()
+        var spanA = NSRange()
+        let kindA = editor.textStorage!.attribute(
+          Formatting.calloutKind, at: 0, longestEffectiveRange: &spanA,
+          in: NSRange(location: 0, length: editor.textStorage!.length)
+        ) as? String
+        var spanB = NSRange()
+        let kindB = editor.textStorage!.attribute(
+          Formatting.calloutKind, at: 6, longestEffectiveRange: &spanB,
+          in: NSRange(location: 0, length: editor.textStorage!.length)
+        ) as? String
+        precondition(kindA == "NOTE#ca" && NSMaxRange(spanA) == 6, "Adjacent callout A merged: \(String(describing: kindA)) \(spanA)")
+        precondition(kindB == "NOTE#cb" && spanB.location == 6 && NSMaxRange(spanB) == 11, "Adjacent callout B merged: \(String(describing: kindB)) \(spanB)")
+        let styleA = editor.textStorage!.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle
+        let styleB = editor.textStorage!.attribute(.paragraphStyle, at: 6, effectiveRange: nil) as! NSParagraphStyle
+        precondition(styleA.paragraphSpacing > 0 && styleB.paragraphSpacingBefore > 0)
+      }
+
+      // 6. Adjacent same-language code blocks keep separate identities, geometry and editing lines.
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        let first = "let a = 1\n"
+        let second = "let b = 2"
+        editor.loadRich(first + second, runs: [
+          RichRun(kind: "fence", start: 0, length: first.utf16.count, value: "swift"),
+          RichRun(kind: "blockId", start: 0, length: first.utf16.count, value: "blk1"),
+          RichRun(kind: "fence", start: first.utf16.count, length: second.utf16.count, value: "swift"),
+          RichRun(kind: "blockId", start: first.utf16.count, length: second.utf16.count, value: "blk2"),
+        ], embeds: [])
+        editor.refreshFormatting()
+        let firstStyle = editor.textStorage!.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle
+        let secondStyle = editor.textStorage!.attribute(.paragraphStyle, at: first.utf16.count, effectiveRange: nil) as! NSParagraphStyle
+        precondition(firstStyle.paragraphSpacing > 0, "First adjacent same-language code block lost its bottom spacing")
+        precondition(secondStyle.paragraphSpacingBefore > 0, "Second adjacent same-language code block lost its top spacing")
+        editor.resetDocumentRevisionTracking()
+        editor.setSelectedRange(NSRange(location: 9, length: 0))
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        precondition(logical(editor) == "let a = 1\n\nlet b = 2")
+        precondition(
+          editor.textStorage!.attribute(RichRun.key("blockId"), at: 9, effectiveRange: nil) as? String == "blk1",
+          "New code line must keep its block identity")
+        precondition(
+          editor.textStorage!.attribute(RichRun.key("blockId"), at: 11, effectiveRange: nil) as? String == "blk2",
+          "Second block identity moved unexpectedly")
+        let grownLastStyle = editor.textStorage!.attribute(.paragraphStyle, at: 10, effectiveRange: nil) as! NSParagraphStyle
+        precondition(grownLastStyle.paragraphSpacing > 0, "Grown first block lost its bottom spacing")
+        precondition(editor.editorHistory.undoDepth == 1)
+        editor.undoManager?.undo()
+        precondition(logical(editor) == first + second)
+      }
+
+      // 7. Resize preserves block card bottom padding, selection, typing context and undo/redo.
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        let code = "let width = 1"
+        let codeStart = 7
+        editor.loadRich("Before\n\(code)\nAfter", runs: [
+          RichRun(kind: "fence", start: codeStart, length: code.utf16.count, value: "swift")
+        ], embeds: [])
+        editor.refreshFormatting()
+        editor.resetDocumentRevisionTracking()
+        let caret = codeStart + code.utf16.count
+        editor.setSelectedRange(NSRange(location: caret, length: 0))
+        let block = NSRange(location: codeStart, length: code.utf16.count)
+        let beforeCard = editor.codeBlockCardRect(for: block, storage: editor.textStorage!, ensureLayout: true)!
+        let beforeCaret = editor.caretSelectionRect(for: NSRange(location: caret, length: 0))!
+        precondition(beforeCard.maxY - beforeCaret.maxY >= 8, "Before resize: card.maxY=\(beforeCard.maxY) caret.maxY=\(beforeCaret.maxY)")
+        win.setContentSize(NSSize(width: 360, height: 420))
+        editor.layoutSubtreeIfNeeded()
+        let width = editor.textContainer?.size.width ?? 0
+        precondition(abs(width - 360) < 2, "Text container width did not follow resize: \(width)")
+        let afterCard = editor.codeBlockCardRect(for: block, storage: editor.textStorage!, ensureLayout: true)!
+        let afterCaret = editor.caretSelectionRect(for: NSRange(location: caret, length: 0))!
+        precondition(afterCard.width <= 361, "Card escaped resized container: \(afterCard.width)")
+        precondition(afterCard.maxY - afterCaret.maxY >= 8, "After resize: card.maxY=\(afterCard.maxY) caret.maxY=\(afterCaret.maxY)")
+        precondition(editor.selectedRange() == NSRange(location: caret, length: 0))
+        editor.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+        precondition(logical(editor) == "Before\n\(code)x\nAfter")
+        precondition(editor.textStorage!.attribute(RichRun.key("fence"), at: caret, effectiveRange: nil) as? String == "swift")
+        editor.undoManager?.undo()
+        precondition(logical(editor) == "Before\n\(code)\nAfter")
+        editor.undoManager?.redo()
+        precondition(logical(editor) == "Before\n\(code)x\nAfter")
+        // Scale change keeps typography synchronised and code card padding intact.
+        let scaled = HaruDocumentTypography.bodyFont(scale: 1.25)
+        editor.syncTypography(base: scaled)
+        editor.refreshFormatting()
+        precondition(editor.font == scaled && editor.defaultParagraphStyle == HaruDocumentTypography.defaultBodyStyle(base: scaled))
+        let scaledCard = editor.codeBlockCardRect(for: block, storage: editor.textStorage!, ensureLayout: true)!
+        let scaledCaret = editor.caretSelectionRect(for: NSRange(location: caret, length: 0))!
+        precondition(scaledCard.maxY - scaledCaret.maxY >= 8, "Scaled card lost bottom padding")
+      }
+
+      // 8. Korean IME composition records one atomic event and blocks undo while marked.
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        editor.loadRich("Start ", runs: [], embeds: [])
+        editor.refreshFormatting()
+        editor.resetDocumentRevisionTracking()
+        editor.setSelectedRange(NSRange(location: 6, length: 0))
+        editor.setMarkedText("ㅎ", selectedRange: NSRange(location: 1, length: 0),
+          replacementRange: NSRange(location: NSNotFound, length: 0))
+        precondition(editor.hasMarkedText())
+        precondition(!editor.performSemanticUndo(), "Undo must not run during IME composition")
+        editor.insertText("한", replacementRange: NSRange(location: NSNotFound, length: 0))
+        editor.unmarkText()
+        precondition(!editor.hasMarkedText())
+        precondition(logical(editor) == "Start 한")
+        precondition(editor.editorHistory.undoDepth == 1, "Composition must be one history event, got \(editor.editorHistory.undoDepth)")
+        editor.undoManager?.undo()
+        precondition(logical(editor) == "Start " && editor.selectedRange() == NSRange(location: 6, length: 0))
+        editor.undoManager?.redo()
+        precondition(logical(editor) == "Start 한")
+      }
+
+      // 9. Typing coalesces in one paragraph; selection movement breaks the group.
+      do {
+        let (win, editor) = makeEditor()
+        defer { win.orderOut(nil) }
+        editor.loadRich("Alpha\nBeta", runs: [], embeds: [])
+        editor.refreshFormatting()
+        editor.resetDocumentRevisionTracking()
+        editor.setSelectedRange(NSRange(location: 5, length: 0))
+        for ch in ["a", "b", "c"] {
+          editor.insertText(ch, replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+        precondition(logical(editor) == "Alphaabc\nBeta")
+        precondition(editor.editorHistory.undoDepth == 1, "Expected coalesced typing, got \(editor.editorHistory.undoDepth)")
+        editor.setSelectedRange(NSRange(location: 9, length: 0))
+        editor.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+        precondition(logical(editor) == "Alphaabc\nxBeta")
+        precondition(editor.editorHistory.undoDepth == 2, "Selection boundary failed to start a new event")
+        editor.undoManager?.undo()
+        precondition(logical(editor) == "Alphaabc\nBeta" && editor.selectedRange() == NSRange(location: 9, length: 0))
+        editor.undoManager?.undo()
+        precondition(logical(editor) == "Alpha\nBeta" && editor.selectedRange() == NSRange(location: 5, length: 0))
+      }
+
+      print("PASS P2 editor interactions: block escape undo/redo, source preview transitions, callout identity, adjacent code block identity, resize geometry, IME composition, and coalescing")
     }
 
     print("PASS audit regressions (10/10): prepared copy, media stability, clipboard embeds, table boundaries, semantic cells, Cmd+V validation, caret semantics, atomic slash, standalone URLs, in-place formatting")

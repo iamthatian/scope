@@ -975,9 +975,12 @@
       )
       .onAppear {
         completion.configure(library: w, excludingTaskID: parent.id, enableDuplicates: false) { action in
-          let applied = TaskCompletionController.applyAction(action, to: &pendingContext, in: w)
-          if applied { hasPendingContext = true }
-          return applied
+          TaskCompletionController.prepareAction(
+            action, from: pendingContext,
+            apply: { context in
+              pendingContext = context
+              hasPendingContext = context != TaskCreationContext()
+            }, in: w)
         }
       }
       .onDisappear { completion.dismiss() }

@@ -1,20 +1,212 @@
 import Foundation
 
-/// Native input already mutated storage. Commands own only their local inverse.
-/// A projection changes the generation without creating a local publication.
+enum EditOrigin: Equatable, Sendable {
+  case userKeyboard
+  case userToolbar
+  case userMenu
+  case userDrag
+  case inputRule
+  case slashCommand
+  case paste
+  case cut
+  case findReplace
+  case ai
+  case undo
+  case redo
+  case remoteSync
+  case system
+}
+
+enum EditIntent: Equatable, Sendable {
+  case typing
+  case deleteBackward
+  case deleteForward
+  case replaceSelection
+  case composition
+  case formatting
+  case inputRule
+  case slashCommand
+  case paste
+  case cut
+  case moveBlock
+  case resizeAttachment
+  case editTable
+  case structural
+  case replaceAll
+  case external
+
+  var isCoalescable: Bool {
+    switch self {
+    case .typing, .composition, .deleteBackward, .deleteForward:
+      return true
+    default:
+      return false
+    }
+  }
+}
+
+enum HistoryPolicy: Equatable, Sendable {
+  case coalesce
+  case isolate
+  case appendToCurrent
+  case exclude
+}
+
+enum SelectionAffinity: Equatable, Sendable {
+  case upstream
+  case downstream
+}
+
+struct DocumentPosition: Equatable, Sendable {
+  let offset: Int
+  let blockID: String?
+
+  init(offset: Int, blockID: String? = nil) {
+    self.offset = max(0, offset)
+    self.blockID = blockID
+  }
+}
+
+enum SelectionBookmark: Equatable, Sendable {
+  case text(anchor: DocumentPosition, head: DocumentPosition, affinity: SelectionAffinity = .downstream)
+  case block(id: UUID, range: NSRange)
+  case tableCell(tableID: UUID, row: Int, column: Int, textRange: NSRange?)
+  case document
+
+  init(range: NSRange, affinity: SelectionAffinity = .downstream, blockID: String? = nil) {
+    let start = max(0, range.location)
+    let end = start + max(0, range.length)
+    self = .text(
+      anchor: DocumentPosition(offset: start, blockID: blockID),
+      head: DocumentPosition(offset: end, blockID: blockID),
+      affinity: affinity
+    )
+  }
+
+  var nsRange: NSRange? {
+    switch self {
+    case .text(let anchor, let head, _):
+      let start = min(anchor.offset, head.offset)
+      let end = max(anchor.offset, head.offset)
+      return NSRange(location: start, length: end - start)
+    case .block(_, let range):
+      return range
+    case .tableCell(_, _, _, let textRange):
+      return textRange
+    case .document:
+      return nil
+    }
+  }
+
+  var isCollapsed: Bool {
+    switch self {
+    case .text(let anchor, let head, _):
+      return anchor.offset == head.offset
+    case .block(_, let range):
+      return range.length == 0
+    case .tableCell(_, _, _, let textRange):
+      return (textRange?.length ?? 0) == 0
+    case .document:
+      return false
+    }
+  }
+
+  func clamped(to length: Int) -> SelectionBookmark {
+    let limit = max(0, length)
+    switch self {
+    case .text(let anchor, let head, let affinity):
+      return .text(
+        anchor: DocumentPosition(offset: min(max(0, anchor.offset), limit), blockID: anchor.blockID),
+        head: DocumentPosition(offset: min(max(0, head.offset), limit), blockID: head.blockID),
+        affinity: affinity
+      )
+    case .block(let id, let range):
+      let loc = min(max(0, range.location), limit)
+      let len = min(max(0, range.length), limit - loc)
+      return .block(id: id, range: NSRange(location: loc, length: len))
+    case .tableCell, .document:
+      return self
+    }
+  }
+
+  func mapped(through map: EditorPositionMap) -> SelectionBookmark {
+    switch self {
+    case .text(let anchor, let head, let affinity):
+      let newAnchor = map.map(anchor.offset)
+      let newHead = map.map(head.offset)
+      return .text(
+        anchor: DocumentPosition(offset: newAnchor, blockID: anchor.blockID),
+        head: DocumentPosition(offset: newHead, blockID: head.blockID),
+        affinity: affinity
+      )
+    case .block(let id, let range):
+      return .block(id: id, range: map.map(range))
+    case .tableCell, .document:
+      return self
+    }
+  }
+}
+
+/// Semantic transaction representing one committed editor change.
+/// Owns its intent, origin, history policy, and before/after selection bookmarks.
 struct EditorTransaction {
   enum Owner { case native, command, undo, redo }
+  let id: UUID
+  let documentID: UUID
   let generation: UInt64
   let owner: Owner
+  let origin: EditOrigin
+  let intent: EditIntent
+  let timestamp: ContinuousClock.Instant
   let before: NSRange
   let after: NSRange
+  let selectionBefore: SelectionBookmark
+  let selectionAfter: SelectionBookmark
   let changed: NSRange?
+  let historyPolicy: HistoryPolicy
+
+  init(
+    id: UUID = UUID(),
+    documentID: UUID = UUID(),
+    generation: UInt64,
+    owner: Owner,
+    origin: EditOrigin = .userKeyboard,
+    intent: EditIntent = .typing,
+    timestamp: ContinuousClock.Instant = ContinuousClock.now,
+    before: NSRange,
+    after: NSRange,
+    selectionBefore: SelectionBookmark? = nil,
+    selectionAfter: SelectionBookmark? = nil,
+    changed: NSRange?,
+    historyPolicy: HistoryPolicy = .coalesce
+  ) {
+    self.id = id
+    self.documentID = documentID
+    self.generation = generation
+    self.owner = owner
+    self.origin = origin
+    self.intent = intent
+    self.timestamp = timestamp
+    self.before = before
+    self.after = after
+    self.selectionBefore = selectionBefore ?? SelectionBookmark(range: before)
+    self.selectionAfter = selectionAfter ?? SelectionBookmark(range: after)
+    self.changed = changed
+    self.historyPolicy = historyPolicy
+  }
 }
 
 struct EditorTransactions {
   private(set) var generation: UInt64 = 0
-  private var pending: (selection: NSRange, owner: EditorTransaction.Owner)?
+  private var pending: (
+    selection: NSRange,
+    owner: EditorTransaction.Owner,
+    origin: EditOrigin,
+    intent: EditIntent,
+    policy: HistoryPolicy
+  )?
   private(set) var last: EditorTransaction?
+  var documentID: UUID = UUID()
 
   // Both native managers send multiple changes while replaying a group.
   // Publish the group once, with the selection from before the first step.
@@ -33,6 +225,10 @@ struct EditorTransactions {
       owner: notification.name == .NSUndoManagerWillUndoChange ? .undo : .redo, serial: serial)
   }
 
+  mutating func startSemanticReplay(owner: EditorTransaction.Owner, selection: NSRange, serial: UInt64 = 0) {
+    replay = Replay(selection: selection, owner: owner, serial: serial)
+  }
+
   mutating func replayChanged() { replay?.changed = true }
 
   mutating func finishReplay(_ notification: Notification, history: UndoManager?,
@@ -41,16 +237,45 @@ struct EditorTransactions {
       let state = replay else { return nil }
     replay = nil
     guard state.changed || state.serial != serial else { return nil }
-    pending = (state.selection, state.owner)
+    pending = (
+      state.selection,
+      state.owner,
+      state.owner == .undo ? .undo : .redo,
+      .structural,
+      .exclude
+    )
     return state
   }
 
-  mutating func begin(_ selection: NSRange, owner: EditorTransaction.Owner) {
-    if pending == nil { pending = (selection, owner) }
+  mutating func finishSemanticReplay(serial: UInt64 = 0) -> Replay? {
+    guard let state = replay else { return nil }
+    replay = nil
+    guard state.changed || state.serial != serial else { return nil }
+    pending = (
+      state.selection,
+      state.owner,
+      state.owner == .undo ? .undo : .redo,
+      .structural,
+      .exclude
+    )
+    return state
   }
 
-  mutating func reset() {
+  mutating func begin(
+    _ selection: NSRange,
+    owner: EditorTransaction.Owner,
+    origin: EditOrigin = .userKeyboard,
+    intent: EditIntent = .typing,
+    policy: HistoryPolicy = .coalesce
+  ) {
+    if pending == nil {
+      pending = (selection, owner, origin, intent, policy)
+    }
+  }
+
+  mutating func reset(documentID: UUID? = nil) {
     generation &+= 1
+    if let documentID { self.documentID = documentID }
     pending = nil
     replay = nil
     last = nil
@@ -61,9 +286,21 @@ struct EditorTransactions {
     generation &+= 1
     let owner: EditorTransaction.Owner = history?.isUndoing == true ? .undo
       : history?.isRedoing == true ? .redo : pending?.owner ?? .native
+    let origin: EditOrigin = owner == .undo ? .undo : owner == .redo ? .redo : (pending?.origin ?? .userKeyboard)
+    let intent: EditIntent = pending?.intent ?? (owner == .native ? .typing : .structural)
+    let policy: HistoryPolicy = (owner == .undo || owner == .redo) ? .exclude : (pending?.policy ?? .coalesce)
+    let before = pending?.selection ?? selection
     let transaction = EditorTransaction(
-      generation: generation, owner: owner, before: pending?.selection ?? selection,
-      after: selection, changed: changed)
+      documentID: documentID,
+      generation: generation,
+      owner: owner,
+      origin: origin,
+      intent: intent,
+      before: before,
+      after: selection,
+      changed: changed,
+      historyPolicy: policy
+    )
     pending = nil
     last = transaction
     return transaction
@@ -174,40 +411,163 @@ extension EditorReplacement {
     return EditorReplacement(line, part, selection: selection)
   }
 
-  static func codeReturn(in storage: NSAttributedString, selection: NSRange,
-    attributes: (String) -> [NSAttributedString.Key: Any]) -> EditorReplacement? {
-    guard NSMaxRange(selection) <= storage.length,
+  enum CodeReturnAction {
+    case replace(EditorReplacement)
+    case exitSource(block: NSRange, language: String, trimmedSource: String)
+  }
+
+  /// Handles `Return` (and `Shift-Return` with `allowExit: false`) inside a fenced
+  /// code, Mermaid, or LaTeX source block.
+  ///
+  /// - `allowExit == true` on an empty (or whitespace-only) **final** line of a
+  ///   multi-line block exits cleanly into ordinary body prose (stripping the
+  ///   empty trailing line from the block and removing `fence` from the separator
+  ///   newline). Meaningful blank lines in the middle of a block are preserved.
+  /// - For `mermaid-source` / `latex-source`, exiting signals `.exitSource` so the
+  ///   view can render the preview while preserving the source.
+  /// - `allowExit == false` (Shift-Return) always inserts a newline inside the block.
+  static func codeReturnAction(
+    in storage: NSAttributedString,
+    selection: NSRange,
+    allowExit: Bool = true,
+    attributes: (String) -> [NSAttributedString.Key: Any],
+    bodyAttributes: [NSAttributedString.Key: Any] = [:]
+  ) -> CodeReturnAction? {
+    let limit = HaruBlockSentinel.logicalLength(of: storage)
+    guard selection.location >= 0, selection.length >= 0, NSMaxRange(selection) <= limit,
       case .code(let language) = RichDocument.insertionContext(in: storage, at: selection.location)
     else { return nil }
-    let text = storage.string as NSString
-    let start = text.lineRange(for: NSRange(location: selection.location, length: 0)).location
+    let text = (storage as? NSMutableAttributedString)?.mutableString ?? (storage.string as NSString)
+    let fenceKey = RichRun.key("fence")
+
+    if allowExit, selection.length == 0, limit > 0 {
+      let probe = selection.location < limit ? selection.location : limit - 1
+      var block = NSRange()
+      if storage.attribute(fenceKey, at: probe, longestEffectiveRange: &block,
+        in: NSRange(location: 0, length: limit)) != nil
+      {
+        let isSourcePreview = language == "mermaid-source" || language == "latex-source"
+
+        // Subcase 1: Caret at EOF right after a fenced `\n` (empty final line at EOF).
+        if selection.location == limit, limit > block.location, text.character(at: limit - 1) == 10 {
+          if isSourcePreview {
+            var source = text.substring(with: block)
+            if source.hasSuffix("\n") { source.removeLast() }
+            return .exitSource(block: block, language: language, trimmedSource: source)
+          }
+          let sep = NSAttributedString(string: "\n", attributes: bodyAttributes)
+          return .replace(EditorReplacement(
+            NSRange(location: limit - 1, length: 1),
+            sep,
+            selection: NSRange(location: limit, length: 0)
+          ))
+        }
+
+        // Subcase 2: Caret on an actual final line of the block (including EOF on a
+        // whitespace-only indented line) that is empty or whitespace-only and preceded
+        // by another line in the same block.
+        let anchor = min(selection.location, limit - 1)
+        let rawLine = text.lineRange(for: NSRange(location: anchor, length: 0))
+        let lineEnd = min(NSMaxRange(rawLine), limit)
+        let line = NSRange(location: rawLine.location, length: max(0, lineEnd - rawLine.location))
+        let isFinalLine = NSMaxRange(line) >= NSMaxRange(block)
+        let hasPrecedingLine = line.location > block.location && text.character(at: line.location - 1) == 10
+        let endsNL = line.length > 0 && text.character(at: NSMaxRange(line) - 1) == 10
+        let contentLen = endsNL ? line.length - 1 : line.length
+        let content = contentLen > 0 ? text.substring(with: NSRange(location: line.location, length: contentLen)) : ""
+        let isBlank = content.allSatisfy { $0 == " " || $0 == "\t" }
+
+        if isFinalLine && hasPrecedingLine && isBlank {
+          if isSourcePreview {
+            let sourceRange = NSRange(location: block.location, length: (line.location - 1) - block.location)
+            let source = text.substring(with: sourceRange)
+            return .exitSource(block: block, language: language, trimmedSource: source)
+          }
+          let replaceRange = NSRange(location: line.location - 1, length: 1 + line.length)
+          if endsNL {
+            // Mid-document: separator `\n` + blank body line `\n`, caret on blank body line.
+            let out = NSAttributedString(string: "\n\n", attributes: bodyAttributes)
+            return .replace(EditorReplacement(
+              replaceRange,
+              out,
+              selection: NSRange(location: line.location, length: 0)
+            ))
+          } else {
+            // EOF (e.g. indented empty final line): strip indentation and terminate with plain `\n`.
+            let out = NSAttributedString(string: "\n", attributes: bodyAttributes)
+            return .replace(EditorReplacement(
+              replaceRange,
+              out,
+              selection: NSRange(location: line.location, length: 0)
+            ))
+          }
+        }
+      }
+    }
+
+    let lineAnchor = min(selection.location, max(0, limit - 1))
+    let start: Int
+    if selection.location == limit && limit > 0 && text.character(at: limit - 1) == 10 {
+      start = limit
+    } else if limit > 0 {
+      start = text.lineRange(for: NSRange(location: lineAnchor, length: 0)).location
+    } else {
+      start = 0
+    }
     let prefix = text.substring(with: NSRange(location: start, length: selection.location - start))
     if selection.length == 0, ["```", "~~~"].contains(prefix) { return nil }
     let indent = prefix.prefix { $0 == " " || $0 == "\t" }
-    return EditorReplacement(selection, NSAttributedString(string: "\n" + indent, attributes: attributes(language)))
+    // Keep semantic block identity on new lines inside the same fenced block.
+    var lineAttributes = attributes(language)
+    if limit > 0 {
+      let probe = min(max(0, selection.location), limit - 1)
+      if let blockId = storage.attribute(RichRun.key("blockId"), at: probe, effectiveRange: nil) as? String {
+        lineAttributes[RichRun.key("blockId")] = blockId
+      }
+    }
+    return .replace(EditorReplacement(selection, NSAttributedString(string: "\n" + indent, attributes: lineAttributes)))
+  }
+
+  static func codeReturn(in storage: NSAttributedString, selection: NSRange,
+    attributes: (String) -> [NSAttributedString.Key: Any]) -> EditorReplacement? {
+    guard case .replace(let patch) = codeReturnAction(
+      in: storage, selection: selection, allowExit: false, attributes: attributes)
+    else { return nil }
+    return patch
   }
 
   // A block mark can include its terminator or end just before it. Insert
   // a plain paragraph in front of the following content in either case.
   static func exitBlock(in storage: NSAttributedString, block: NSRange,
-    rendering preview: NSAttributedString? = nil, newParagraph: Bool = true) -> EditorReplacement {
+    rendering preview: NSAttributedString? = nil, newParagraph: Bool = true,
+    bodyAttributes: [NSAttributedString.Key: Any] = [:]) -> EditorReplacement {
     let limit = HaruBlockSentinel.logicalLength(of: storage)
     let text = storage.string as NSString
     let end = min(NSMaxRange(block), limit)
     let terminated = end > block.location && text.character(at: end - 1) == 10
     let outsideBreak = !terminated && end < limit && text.character(at: end) == 10
     let after = end + (outsideBreak ? 1 : 0)
+    let endsInCode = terminated && preview == nil &&
+      storage.attribute(RichRun.key("fence"), at: end - 1, effectiveRange: nil) != nil
+    // At EOF of a code block whose trailing `\n` carries `fence`, strip `fence`
+    // from that terminator so the caret lands in clean body prose without creating
+    // a phantom blank line inside the code card.
+    if preview == nil && newParagraph && after == limit && endsInCode {
+      return EditorReplacement(
+        NSRange(location: end - 1, length: 1),
+        NSAttributedString(string: "\n", attributes: bodyAttributes),
+        selection: NSRange(location: end, length: 0)
+      )
+    }
     let target = preview == nil ? NSRange(location: after, length: 0)
       : NSRange(location: block.location, length: after - block.location)
     let part = NSMutableAttributedString(attributedString: preview ?? NSAttributedString(string: ""))
     if preview != nil || (!terminated && !outsideBreak) {
-      part.append(NSAttributedString(string: "\n"))
+      part.append(NSAttributedString(string: "\n", attributes: bodyAttributes))
     }
     let caret = NSRange(location: target.location + part.length, length: 0)
-    let endsInCode = terminated && preview == nil &&
-      storage.attribute(RichRun.key("fence"), at: end - 1, effectiveRange: nil) != nil
     if newParagraph && (after < limit || endsInCode) {
-      part.append(NSAttributedString(string: "\n"))
+      part.append(NSAttributedString(string: "\n", attributes: bodyAttributes))
     }
     return EditorReplacement(target, part, selection: caret)
   }
@@ -245,8 +605,14 @@ extension EditorReplacement {
     case .code(let language):
       // Code, Mermaid and LaTeX own Tab independently of the suggestion menu.
       if !backwards, selection.length == 0 {
-        return EditorReplacement(selection, NSAttributedString(string: "\t",
-          attributes: [RichRun.key("fence"): language]))
+        var lineAttributes: [NSAttributedString.Key: Any] = [RichRun.key("fence"): language]
+        if storage.length > 0 {
+          let probe = min(max(0, selection.location), storage.length - 1)
+          if let blockId = storage.attribute(RichRun.key("blockId"), at: probe, effectiveRange: nil) as? String {
+            lineAttributes[RichRun.key("blockId")] = blockId
+          }
+        }
+        return EditorReplacement(selection, NSAttributedString(string: "\t", attributes: lineAttributes))
       }
       list = false
     }

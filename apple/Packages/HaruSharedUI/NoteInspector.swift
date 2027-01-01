@@ -303,7 +303,7 @@
       if HaruEditorV3Flags.outlineV3Enabled {
         OutlineNavigatorView(
           noteID: row.id.uuidString,
-          revision: row.revision,
+          revision: Int64(row.revision),
           bodyText: row.body,
           richBlocks: row.richBlocks,
           onJumpToOffset: { offset in

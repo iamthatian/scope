@@ -1,3 +1,4 @@
+import Combine
 import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
@@ -744,7 +745,7 @@ struct SearchContinuation<Record: Entity>: View {
       next.revision += 1
       try Storage.write(next, in: kind, media: media)
       reload()
-      if drafts.isEmpty { error = nil }
+      if drafts.isEmpty, error != nil { error = nil }
       return catalog.records.contains(next)
     } catch {
       self.error = error.localizedDescription
@@ -857,20 +858,28 @@ struct SearchContinuation<Record: Entity>: View {
   // once after a burst instead of laying out every inspector on each key.
   private var pendingBodyRefresh: Task<Void, Never>?
   private var deferNextRowNotification = false
+  private var suppressRowNotification = false
+  private var suppressSecondaryNotification = false
+  private var sourceTitleRefreshScheduled = false
+  let titleUpdates: PassthroughSubject<UUID, Never>
   private var storedItems = [Record]() {
     willSet {
-      pendingBodyRefresh?.cancel()
-      pendingBodyRefresh = nil
-      if deferNextRowNotification {
-        deferNextRowNotification = false
-        pendingBodyRefresh = Task { @MainActor [weak self] in
-          try? await Task.sleep(for: .milliseconds(180))
-          guard !Task.isCancelled, let self else { return }
-          self.pendingBodyRefresh = nil
-          self.objectWillChange.send()
-        }
+      if suppressRowNotification {
+        suppressRowNotification = false
       } else {
-        objectWillChange.send()
+        pendingBodyRefresh?.cancel()
+        pendingBodyRefresh = nil
+        if deferNextRowNotification {
+          deferNextRowNotification = false
+          pendingBodyRefresh = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, let self else { return }
+            self.pendingBodyRefresh = nil
+            self.objectWillChange.send()
+          }
+        } else {
+          objectWillChange.send()
+        }
       }
     }
     didSet {
@@ -881,11 +890,13 @@ struct SearchContinuation<Record: Entity>: View {
       itemOffsets = incomingOffsets
       incomingOffsets = nil
       completionCache = nil
-      defer { secondaryLibrary?.sourceChanged() }
+      let notifySecondary = !suppressSecondaryNotification
+      suppressSecondaryNotification = false
       if let (old, new) = replacement {
         replacement = nil
         recordReplaced(old, with: new)
       } else { recordsChanged() }
+      if notifySecondary { secondaryLibrary?.sourceChanged() }
     }
   }
   func recordReplaced(_ old: Record, with new: Record) { recordsChanged() }
@@ -1118,8 +1129,8 @@ struct SearchContinuation<Record: Entity>: View {
   }
   private var undoActions = [Action]()
   private var redoActions = [Action]()
-  @Published private(set) var actionName: String?
-  @Published private(set) var redoName: String?
+  private(set) var actionName: String?
+  private(set) var redoName: String?
   var redoing: Bool { redoName != nil }
 
   var topUndoReceipt: UndoReceipt? {
@@ -1782,6 +1793,7 @@ struct SearchContinuation<Record: Entity>: View {
   var hasDrafts: Bool { sourceLibrary?.hasDrafts ?? !drafts.isEmpty }
 
   init() {
+    titleUpdates = PassthroughSubject()
     views = ViewPreferencesStore(domain: Record.domain.rawValue)
     feedback = FeedbackCenter()
     _ = MediaStaging.sweep
@@ -1789,6 +1801,7 @@ struct SearchContinuation<Record: Entity>: View {
   }
 
   init(sharing source: Library<Record>) {
+    titleUpdates = source.titleUpdates
     views = ViewPreferencesStore(domain: Record.domain.rawValue + ".secondary")
     feedback = source.feedback
     sourceLibrary = source
@@ -1917,7 +1930,7 @@ struct SearchContinuation<Record: Entity>: View {
       drafts[next.id] = nil
       documentWriteBases.removeValue(forKey: next.id)
       if lastWriteFailure?.recordID == next.id { lastWriteFailure = nil }
-      if drafts.isEmpty { error = nil }
+      if drafts.isEmpty, error != nil { error = nil }
     } catch {
       next.revision = row.revision
       drafts[next.id] = next
@@ -1931,6 +1944,84 @@ struct SearchContinuation<Record: Entity>: View {
     } else { items.append(next) }
     if let prior = row as? Todo, let updated = next as? Todo, prior.completed == nil, updated.completed != nil {
       reload()
+    }
+  }
+
+  /// Persist a title edit and notify title-scoped observers. The surrounding
+  /// detail view updates its breadcrumb in place instead of invalidating its
+  /// whole SwiftUI tree; split-pane/secondary views refresh on the next frame.
+  func prepareTitleEditing() {}
+  func saveTitle(_ row: Record, notifySecondary: Bool = true) {
+    if let sourceLibrary {
+      sourceLibrary.saveTitle(row, notifySecondary: false)
+      sourceLibrary.scheduleSourceTitleRefresh()
+      return
+    }
+    guard ready, canWrite(row.id) else { return }
+    flushDocumentWrites()
+    let index = items.firstIndex { $0.id == row.id }
+    if let index, items[index].revision != row.revision {
+      error = "Item changed. Please try again."
+      return
+    }
+    let prepared = prepareSave(row, at: index)
+    var next = prepared.next
+    do {
+      let token: String?
+      if let index, drafts[row.id] == nil, let prior = items[index] as? Note,
+        let note = row as? Note, let edit = Storage.BoardEdit.between(prior, note)
+      {
+        token = try Storage.editBoard(row.id, revision: row.revision, edit: edit,
+          modified: next.modified, media: prepared.media, updateLinks: prepared.updateLinks)
+      } else {
+        token = try Storage.write(
+          next, in: kind, media: prepared.media, properties: prepared.properties,
+          updateLinks: prepared.updateLinks
+        ) { next = $0 }
+      }
+      if row.revision == 0 && !next.trashed && kind != .tasks {
+        HabitActivitySource.shared?.record(kind)
+      }
+      remember(token, action: "edit details")
+      staged[row.id] = nil
+      stagedAttachments[row.id] = nil
+      drafts[next.id] = nil
+      documentWriteBases.removeValue(forKey: next.id)
+      if lastWriteFailure?.recordID == next.id { lastWriteFailure = nil }
+      if drafts.isEmpty, error != nil { error = nil }
+    } catch {
+      next.revision = row.revision
+      drafts[next.id] = next
+      self.error = "Unsaved changes. " + error.localizedDescription
+    }
+    refreshSearch()
+    if blankPage?.id == next.id { blankPage = nil }
+    suppressRowNotification = true
+    suppressSecondaryNotification = true
+    if let index {
+      replacement = (items[index], next)
+      items[index] = next
+    } else {
+      items.append(next)
+    }
+    titleUpdates.send(next.id)
+    if notifySecondary, let secondaryLibrary { secondaryLibrary.scheduleSourceTitleRefresh() }
+  }
+
+  /// Refresh a pane whose list is visible alongside the edited detail, after
+  /// the commit frame has passed. The editing detail does not need a full
+  /// SwiftUI invalidation because its field and breadcrumb already show the title.
+  private func scheduleSourceTitleRefresh() {
+    guard !sourceTitleRefreshScheduled else { return }
+    sourceTitleRefreshScheduled = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) { [weak self] in
+      guard let self else { return }
+      self.sourceTitleRefreshScheduled = false
+      self.invalidateRows()
+      self.completionCache = nil
+      self.refreshSearch()
+      self.recordsChanged()
+      self.objectWillChange.send()
     }
   }
 

@@ -142,4 +142,16 @@ struct EditorPositionMap {
     let end = offset(NSMaxRange(selection), trailing: selection.length == 0 && followInsertion)
     return NSRange(location: start, length: max(0, end - start))
   }
+
+  /// Maps a single position (zero-length selection) across this replacement.
+  func map(_ position: Int, followInsertion: Bool = false) -> Int {
+    map(NSRange(location: position, length: 0), followInsertion: followInsertion).location
+  }
+
+  /// Maps a non-empty range across this replacement, keeping its endpoints on
+  /// the same side of an insertion so the length is preserved unless the
+  /// range is deleted.
+  func map(_ range: NSRange) -> NSRange {
+    map(range, followInsertion: true)
+  }
 }

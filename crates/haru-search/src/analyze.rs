@@ -236,6 +236,14 @@ fn stems(word: &str, mut emit: impl FnMut(String)) {
     }
 }
 
+/// Loads the lazy language analyzers away from latency-sensitive callers.
+pub fn warm() {
+    let _ = &*KO;
+    let _ = &*JA;
+    let _ = &*ZH;
+    stems("warm", |_| {});
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

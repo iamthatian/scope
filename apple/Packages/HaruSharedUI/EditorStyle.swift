@@ -81,6 +81,9 @@ final class HaruEmbedAttachment: NSTextAttachment {
   var displayFraction: Double = 1
   var resizing = false
   var onResize: ((Double) -> Void)?
+  var onResizeBegin: (() -> Void)?
+  /// Set once `ListTextView.wireMedia` wraps `onResize` for semantic history.
+  var historyWrapsResize = false
   var expanded = false
   var bookmark: WebBookmark?
   var restoreLink: ((URL, String) -> Void)?
@@ -1006,8 +1009,11 @@ extension Formatting {
       }
       storage.addAttribute(.font, value: font, range: range)
       if let quoteVal = mark("quote"), mark("tableHeader") == nil, mark("tableRow") == nil, mark("payload") == nil {
-        if ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"].contains(quoteVal) {
-          storage.addAttribute(calloutKind, value: quoteVal, range: range)
+        let parsedKind = quoteVal.split(separator: "#", maxSplits: 1).first.map(String.init) ?? quoteVal
+        if ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"].contains(parsedKind) {
+          let blockId = mark("blockId")
+          let identity = blockId.map { "\(quoteVal)#\($0)" } ?? quoteVal
+          storage.addAttribute(calloutKind, value: identity, range: range)
         } else {
           storage.addAttribute(.foregroundColor, value: EditorColor.secondaryLabelColor, range: range)
           storage.addAttribute(quoteBlockLine, value: true, range: range)
@@ -1036,17 +1042,35 @@ extension Formatting {
     }
 
     // Collect lines in `all` for block-level vertical rhythm, checkboxes, and table column layout.
-    enum RawBlock {
+    enum RawBlock: Equatable {
       case body
       case heading(Int)
       case listItem(indent: Int)
-      case codeBlock
+      case codeBlock(language: String, id: String?)
       case tableAttachment
       case tableHeader(String)
       case tableRow(String)
-      case quote
+      case quote(id: String?)
+      case callout(kind: String, id: String?)
       case rule
       case empty
+    }
+
+    let calloutTypes: Set<String> = ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"]
+
+    func classifyQuoteOrCallout(at loc: Int) -> RawBlock? {
+      guard let quoteVal = storage.attribute(RichRun.key("quote"), at: loc, effectiveRange: nil) as? String else {
+        return nil
+      }
+      let blockId = storage.attribute(RichRun.key("blockId"), at: loc, effectiveRange: nil) as? String
+      let parts = quoteVal.split(separator: "#", maxSplits: 1)
+      let baseKind = parts.first.map(String.init) ?? quoteVal
+      let suffixId = parts.count > 1 ? String(parts[1]) : nil
+      let identity = blockId ?? suffixId
+      if calloutTypes.contains(baseKind) {
+        return .callout(kind: baseKind, id: identity)
+      }
+      return .quote(id: identity)
     }
 
     func classifyLine(_ line: NSRange) -> RawBlock {
@@ -1060,21 +1084,23 @@ extension Formatting {
       }
       if contentLen == 0 {
         if line.location < text.length,
-          storage.attribute(RichRun.key("fence"), at: line.location, effectiveRange: nil) != nil,
+          let lang = storage.attribute(RichRun.key("fence"), at: line.location, effectiveRange: nil) as? String,
           storage.attribute(RichRun.key("payload"), at: line.location, effectiveRange: nil) == nil
         {
-          return .codeBlock
+          let blockId = storage.attribute(RichRun.key("blockId"), at: line.location, effectiveRange: nil) as? String
+          return .codeBlock(language: lang, id: blockId)
         }
-        if line.location < text.length, storage.attribute(RichRun.key("quote"), at: line.location, effectiveRange: nil) != nil {
-          return .quote
+        if line.location < text.length, let q = classifyQuoteOrCallout(at: line.location) {
+          return q
         }
         return .empty
       }
       let loc = line.location
-      if storage.attribute(RichRun.key("fence"), at: loc, effectiveRange: nil) != nil,
+      if let lang = storage.attribute(RichRun.key("fence"), at: loc, effectiveRange: nil) as? String,
         storage.attribute(RichRun.key("payload"), at: loc, effectiveRange: nil) == nil
       {
-        return .codeBlock
+        let blockId = storage.attribute(RichRun.key("blockId"), at: loc, effectiveRange: nil) as? String
+        return .codeBlock(language: lang, id: blockId)
       }
       if let align = storage.attribute(RichRun.key("tableHeader"), at: loc, effectiveRange: nil) as? String {
         if storage.attribute(RichRun.key("payload"), at: loc, effectiveRange: nil) != nil {
@@ -1090,8 +1116,8 @@ extension Formatting {
       {
         return .heading(level)
       }
-      if storage.attribute(RichRun.key("quote"), at: loc, effectiveRange: nil) != nil {
-        return .quote
+      if let q = classifyQuoteOrCallout(at: loc) {
+        return q
       }
       if storage.attribute(RichRun.key("rule"), at: loc, effectiveRange: nil) != nil {
         return .rule
@@ -1153,9 +1179,17 @@ extension Formatting {
       if case .codeBlock = r { return true }
       return false
     }
-    func isQuote(_ r: RawBlock?) -> Bool {
-      if case .quote = r { return true }
-      return false
+    func isSameCodeGroup(_ a: RawBlock?, _ b: RawBlock?) -> Bool {
+      guard case .codeBlock(let la, let ia) = a, case .codeBlock(let lb, let ib) = b else { return false }
+      return la == lb && ia == ib
+    }
+    func isSameQuoteGroup(_ a: RawBlock?, _ b: RawBlock?) -> Bool {
+      guard case .quote(let ia) = a, case .quote(let ib) = b else { return false }
+      return ia == ib
+    }
+    func isSameCalloutGroup(_ a: RawBlock?, _ b: RawBlock?) -> Bool {
+      guard case .callout(let ka, let ia) = a, case .callout(let kb, let ib) = b else { return false }
+      return ka == kb && ia == ib
     }
     func isTable(_ r: RawBlock?) -> Bool {
       switch r {
@@ -1186,8 +1220,15 @@ extension Formatting {
       case .listItem(let indent):
         kind = .listItem(indent: indent, firstInGroup: !isList(prev), lastInGroup: !isList(next))
       case .codeBlock:
-        kind = .codeBlock(firstLine: !isCode(prev), lastLine: !isCode(next))
-        if let lastGroup = codeGroups.last, lastGroup.last == idx - 1 {
+        kind = .codeBlock(
+          firstLine: !isSameCodeGroup(prev, entry.raw),
+          lastLine: !isSameCodeGroup(next, entry.raw)
+        )
+        if let lastGroup = codeGroups.last,
+          let prevIdx = lastGroup.last,
+          prevIdx == idx - 1,
+          isSameCodeGroup(lines[prevIdx].raw, entry.raw)
+        {
           codeGroups[codeGroups.count - 1].append(idx)
         } else {
           codeGroups.append([idx])
@@ -1209,7 +1250,15 @@ extension Formatting {
           tableGroups.append(([idx], align))
         }
       case .quote:
-        kind = .quote(firstLine: !isQuote(prev), lastLine: !isQuote(next))
+        kind = .quote(
+          firstLine: !isSameQuoteGroup(prev, entry.raw),
+          lastLine: !isSameQuoteGroup(next, entry.raw)
+        )
+      case .callout:
+        kind = .callout(
+          firstLine: !isSameCalloutGroup(prev, entry.raw),
+          lastLine: !isSameCalloutGroup(next, entry.raw)
+        )
       case .rule: kind = .rule
       case .empty: kind = .empty
       }
@@ -1313,25 +1362,44 @@ extension Formatting {
     // Apply dynamic line-number gutter paragraph styles and cached Tree-sitter syntax colors
     // per contiguous fenced code block. Incremental paints cover only the
     // touched lines but read block geometry from the full semantic fence run.
-    let fullStorageRange = NSRange(location: 0, length: storage.length)
     var computedCodeSlots: [Int: Int]?
     for group in codeGroups {
-      guard let firstIdx = group.first, firstIdx < lines.count else { continue }
+      guard let firstIdx = group.first, let lastIdx = group.last,
+        firstIdx < lines.count, lastIdx < lines.count else { continue }
       let probe = lines[firstIdx].range.location
-      var fenceRun = NSRange()
-      guard storage.attribute(
-        RichRun.key("fence"), at: probe, longestEffectiveRange: &fenceRun, in: fullStorageRange
-      ) != nil, let metrics = codeBlockMetrics(storage, text: text, fenceRange: fenceRun)
+      let language = (storage.attribute(RichRun.key("fence"), at: probe, effectiveRange: nil) as? String) ?? ""
+      let blockId = storage.attribute(RichRun.key("blockId"), at: probe, effectiveRange: nil) as? String
+      func matchesCodeLine(at location: Int) -> Bool {
+        guard location >= 0, location < text.length else { return false }
+        return (storage.attribute(RichRun.key("fence"), at: location, effectiveRange: nil) as? String) == language
+          && storage.attribute(RichRun.key("payload"), at: location, effectiveRange: nil) == nil
+          && (storage.attribute(RichRun.key("blockId"), at: location, effectiveRange: nil) as? String) == blockId
+      }
+      // Expand to the full semantic block: adjacent blocks with the same language
+      // but distinct block identities share one `fence` attribute range.
+      var blockStart = lines[firstIdx].range.location
+      var blockEnd = NSMaxRange(lines[lastIdx].range)
+      while blockStart > 0 {
+        let prev = text.lineRange(for: NSRange(location: blockStart - 1, length: 0))
+        guard prev.location < blockStart, matchesCodeLine(at: prev.location) else { break }
+        blockStart = prev.location
+      }
+      while blockEnd < text.length {
+        let next = text.lineRange(for: NSRange(location: blockEnd, length: 0))
+        guard next.length > 0, matchesCodeLine(at: next.location) else { break }
+        blockEnd = NSMaxRange(next)
+      }
+      let fenceRun = NSRange(location: blockStart, length: blockEnd - blockStart)
+      guard blockEnd > blockStart, let metrics = codeBlockMetrics(storage, text: text, fenceRange: fenceRun)
       else { continue }
-      let blockStart = metrics.firstLineStart
-      let blockEnd = metrics.lineEnd
-      let blockRange = NSRange(location: blockStart, length: blockEnd - blockStart)
+      let metricsStart = metrics.firstLineStart
+      let metricsEnd = metrics.lineEnd
+      let blockRange = NSRange(location: metricsStart, length: metricsEnd - metricsStart)
       guard blockRange.length > 0 else { continue }
       let paintedStart = lines[group[0]].range.location
       let paintedEnd = NSMaxRange(lines[group[group.count - 1]].range)
       let paintedRange = NSRange(location: paintedStart, length: paintedEnd - paintedStart)
 
-      let language = (storage.attribute(RichRun.key("fence"), at: blockStart, effectiveRange: nil) as? String) ?? ""
       let editingSource = language == "mermaid-source" || language == "latex-source"
       for lineIdx in group {
         let lineRange = lines[lineIdx].range
@@ -1373,27 +1441,39 @@ extension Formatting {
       let source = text.substring(with: blockRange)
       let tokens: [HaruCodeHighlightCache.Token]?
       if let tokenProvider {
-        var slot = storage.attribute(codeBlockSlot, at: blockStart, effectiveRange: nil) as? Int
+        var slot = storage.attribute(codeBlockSlot, at: metricsStart, effectiveRange: nil) as? Int
         if slot == nil {
           if computedCodeSlots == nil {
             var slots: [Int: Int] = [:]
             let fenceKey = RichRun.key("fence")
             let payloadKey = RichRun.key("payload")
+            let blockIdKey = RichRun.key("blockId")
             var index = 0
-            storage.enumerateAttribute(fenceKey, in: fullStorageRange, options: []) {
-              value, range, _ in
-              guard value != nil,
-                storage.attribute(payloadKey, at: range.location, effectiveRange: nil) == nil
-              else { return }
-              let lineStart = text.lineRange(
-                for: NSRange(location: range.location, length: 0)).location
-              slots[lineStart] = index
-              index += 1
+            var previousSignature: (String, String?)?
+            var cursor = 0
+            while cursor < text.length {
+              let line = text.lineRange(for: NSRange(location: cursor, length: 0))
+              let location = line.location
+              let language = storage.attribute(fenceKey, at: location, effectiveRange: nil) as? String
+              let hasPayload = storage.attribute(payloadKey, at: location, effectiveRange: nil) != nil
+              let blockId = storage.attribute(blockIdKey, at: location, effectiveRange: nil) as? String
+              if let language, !hasPayload {
+                let sameBlock = previousSignature.map { $0.0 == language && $0.1 == blockId } ?? false
+                if !sameBlock {
+                  slots[location] = index
+                  index += 1
+                  previousSignature = (language, blockId)
+                }
+              } else {
+                previousSignature = nil
+              }
+              guard NSMaxRange(line) > cursor else { break }
+              cursor = NSMaxRange(line)
             }
             computedCodeSlots = slots
           }
-          let assigned = computedCodeSlots?[blockStart]
-            ?? codeBlockSlot(in: storage, at: blockStart)
+          let assigned = computedCodeSlots?[metricsStart]
+            ?? codeBlockSlot(in: storage, at: metricsStart)
           storage.addAttribute(codeBlockSlot, value: assigned, range: blockRange)
           slot = assigned
         } else if paintedRange != blockRange, let slot {
@@ -1406,12 +1486,12 @@ extension Formatting {
       if let tokens {
         let record: HaruCodeTokenRecord?
         if let existing = storage.attribute(
-          codeTokenRecord, at: blockStart, effectiveRange: nil) as? HaruCodeTokenRecord
+          codeTokenRecord, at: metricsStart, effectiveRange: nil) as? HaruCodeTokenRecord
         {
           record = existing
-        } else if blockEnd > blockStart,
+        } else if metricsEnd > metricsStart,
           let tail = storage.attribute(
-            codeTokenRecord, at: blockEnd - 1, effectiveRange: nil) as? HaruCodeTokenRecord
+            codeTokenRecord, at: metricsEnd - 1, effectiveRange: nil) as? HaruCodeTokenRecord
         {
           record = tail
         } else {
@@ -1419,15 +1499,15 @@ extension Formatting {
         }
         if let record {
           applyTokenChanges(
-            old: record.tokens, new: tokens, blockStart: blockStart, blockEnd: blockEnd,
+            old: record.tokens, new: tokens, blockStart: metricsStart, blockEnd: metricsEnd,
             repaintRange: all, storage: storage)
         } else {
           // No prior token list: repaint base colors and every token once.
           storage.addAttribute(
             .foregroundColor, value: EditorColor.labelColor, range: blockRange)
           for token in tokens {
-            let tokenRange = NSRange(location: blockStart + token.start, length: token.length)
-            guard NSMaxRange(tokenRange) <= blockEnd,
+            let tokenRange = NSRange(location: metricsStart + token.start, length: token.length)
+            guard NSMaxRange(tokenRange) <= metricsEnd,
               let color = HaruSyntaxTheme.color(for: token.kind)
             else { continue }
             storage.addAttribute(.foregroundColor, value: color, range: tokenRange)

@@ -373,12 +373,12 @@ struct EditorBenchmark {
     view.breakUndoCoalescing()
     pump(0.01)
     let beforeMarks = view.currentSemanticRuns()
-    view.undoManager?.beginUndoGrouping()
+    view.editorHistory.beginExplicitGroup()
     for index in [1, 3] {
       view.setSelectedRange(NSRange(location: index, length: 1))
       view.applyStyle(WritingAction.inline[0])
     }
-    view.undoManager?.endUndoGrouping()
+    view.editorHistory.endExplicitGroup()
     let afterMarks = view.currentSemanticRuns()
     view.undoManager?.undo()
     check("groupedMarksUndo", beforeMarks != afterMarks && view.currentSemanticRuns() == beforeMarks, 14)
@@ -391,12 +391,12 @@ struct EditorBenchmark {
     let mixed = makeHost(Document(name: "mixed-undo", body: body, runs: [], embeds: []))
     defer { mixed.window.orderOut(nil) }
     let editor = mixed.view
-    editor.undoManager?.beginUndoGrouping()
+    editor.editorHistory.beginExplicitGroup()
     editor.setSelectedRange(NSRange(location: body.utf16.count, length: 0))
     editor.insertText("끝", replacementRange: NSRange(location: NSNotFound, length: 0))
     editor.setSelectedRange(NSRange(location: 0, length: 4))
     editor.applyStyle(WritingAction.inline[0])
-    editor.undoManager?.endUndoGrouping()
+    editor.editorHistory.endExplicitGroup()
     let marked = editor.currentSemanticRuns()
     HaruEditorStats.shared.reset()
     editor.undoManager?.undo()
@@ -407,6 +407,518 @@ struct EditorBenchmark {
       "pass": restored && !marked.isEmpty && HaruBlockSentinel.logicalString(of: editor.textStorage!) == body + "끝"
         && editor.currentSemanticRuns() == marked && repainted < 500,
       "detail": "repainted=\(repainted), restored=\(restored)"])
+  }
+
+  @MainActor
+  static func makeHistoryHost(_ body: String, runs: [RichRun]? = nil, embeds: [DocumentEmbed] = []) -> (Host, WritingView.Coordinator) {
+    let host = makeHost(Document(name: "history", body: body, runs: runs, embeds: embeds))
+    let coordinator = WritingView.Coordinator(Binding(get: { "" }, set: { _ in }))
+    host.view.delegate = coordinator
+    return (host, coordinator)
+  }
+
+  /// Acceptance + property checks for the shared semantic history model.
+  static func runHistoryAcceptance(assertions: inout [[String: Any]]) {
+    var checks: [[String: Any]] = []
+    func report(_ name: String, _ pass: Bool, _ detail: String = "") {
+      checks.append(["name": "history.\(name)", "pass": pass, "detail": detail])
+    }
+
+    // 1. Native typing grouping, pause, locality, selection boundary.
+    do {
+      let body = "First paragraph\nSecond paragraph\nThird paragraph\n"
+      let (host, coordinator) = makeHistoryHost(body)
+      var publications: [String] = []
+      coordinator.documentChanged = { publications.append($0.body) }
+      let view = host.view
+      defer { host.window.orderOut(nil); withExtendedLifetime(coordinator) {} }
+      var now = ContinuousClock.now
+      view.editorHistory.clockNow = { now }
+
+      view.setSelectedRange(NSRange(location: 15, length: 0))
+      for ch in "abc" {
+        view.insertText(String(ch), replacementRange: NSRange(location: NSNotFound, length: 0))
+        now = now.advanced(by: .milliseconds(60))
+      }
+      let continuous = view.editorHistory.undoDepth == 1 && view.string.hasPrefix("First paragraphabc")
+      report("typing.continuousGroups", continuous, "depth=\(view.editorHistory.undoDepth)")
+
+      now = now.advanced(by: .milliseconds(650))
+      view.insertText("d", replacementRange: NSRange(location: NSNotFound, length: 0))
+      report("typing.pauseCreatesSeparateEvent", view.editorHistory.undoDepth == 2, "depth=\(view.editorHistory.undoDepth)")
+
+      let depthBeforeMove = view.editorHistory.undoDepth
+      let p2 = (view.string as NSString).range(of: "Second").location
+      view.setSelectedRange(NSRange(location: p2, length: 0))
+      let moveCreatedEvent = view.editorHistory.undoDepth != depthBeforeMove
+      view.insertText("z", replacementRange: NSRange(location: NSNotFound, length: 0))
+      report("typing.otherParagraphIsolated", !moveCreatedEvent && view.editorHistory.undoDepth == 3,
+        "depth=\(view.editorHistory.undoDepth) moveEvent=\(moveCreatedEvent)")
+
+      // One undo removes the isolated paragraph edit, leaving the first edit intact.
+      publications.removeAll()
+      view.undoManager?.undo()
+      let firstEditIntact = view.string.hasPrefix("First paragraphabcd")
+        && !view.string.contains("zSecond")
+      report("typing.undoRestoresLocalContext", firstEditIntact && publications.count == 1,
+        "publications=\(publications.count)")
+
+      // Repeated Backspace coalesces and restores contiguous deleted text.
+      let (delHost, delCoord) = makeHistoryHost("Delete me")
+      let del = delHost.view
+      defer { delHost.window.orderOut(nil); withExtendedLifetime(delCoord) {} }
+      var delNow = ContinuousClock.now
+      del.editorHistory.clockNow = { delNow }
+      del.setSelectedRange(NSRange(location: 9, length: 0))
+      for _ in 0..<3 {
+        del.deleteBackward(nil)
+        delNow = delNow.advanced(by: .milliseconds(40))
+      }
+      let backspaceGrouped = del.editorHistory.undoDepth == 1 && del.string == "Delete"
+      del.undoManager?.undo()
+      report("typing.repeatedBackspaceCoalesces", backspaceGrouped && del.string == "Delete me",
+        "depth=\(del.editorHistory.undoDepth) text=\(del.string)")
+
+      // Repeated forward Delete coalesces and restores the deleted text.
+      let (fHost, fCoord) = makeHistoryHost("Forward delete")
+      let fwd = fHost.view
+      defer { fHost.window.orderOut(nil); withExtendedLifetime(fCoord) {} }
+      fwd.setSelectedRange(NSRange(location: 0, length: 0))
+      for _ in 0..<3 { fwd.deleteForward(nil) }
+      let forwardGrouped = fwd.editorHistory.undoDepth == 1 && fwd.string == "ward delete"
+      fwd.undoManager?.undo()
+      report("typing.repeatedForwardDeleteCoalesces", forwardGrouped && fwd.string == "Forward delete",
+        "depth=\(fwd.editorHistory.undoDepth) text=\(fwd.string)")
+    }
+
+    // 2. Paste isolation, formatting selection context, collapsed caret.
+    do {
+      let (host, coordinator) = makeHistoryHost("Hello")
+      let view = host.view
+      defer { host.window.orderOut(nil); withExtendedLifetime(coordinator) {} }
+      view.setSelectedRange(NSRange(location: 5, length: 0))
+      let clipboard = Formatting.clipboardItem(NSAttributedString(string: " world"))
+      guard let fragment = Formatting.readNativeFragment(clipboard) else {
+        report("paste.isolated", false, "clipboard decode failed")
+        return
+      }
+      view.pasteNativeFragment(fragment)
+      view.insertText("!", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let isolated = view.editorHistory.undoDepth == 2 && view.string == "Hello world!"
+      view.undoManager?.undo()
+      let undoOnlyTyping = view.string == "Hello world"
+      view.undoManager?.undo()
+      let undoPaste = view.string == "Hello"
+      report("paste.isolated", isolated && undoOnlyTyping && undoPaste,
+        "depth=\(view.editorHistory.undoDepth) text=\(view.string)")
+
+      // Formatting preserves the original text selection and redo restores the
+      // post-edit selection, not the selection present at undo time.
+      let sentence = "This is important information for tomorrow."
+      let (fmtHost, fmtCoord) = makeHistoryHost(sentence)
+      let fmt = fmtHost.view
+      defer { fmtHost.window.orderOut(nil); withExtendedLifetime(fmtCoord) {} }
+      let word = (sentence as NSString).range(of: "important")
+      fmt.setSelectedRange(word)
+      fmt.applyStyle(WritingAction.inline[0])
+      let bolded = fmt.currentSemanticRuns().contains { $0.kind == "bold" }
+      fmt.undoManager?.undo()
+      let restoredSelection = fmt.selectedRange() == word && fmt.string == sentence
+        && fmt.currentSemanticRuns().isEmpty
+      fmt.setSelectedRange(NSRange(location: 0, length: 0))
+      fmt.undoManager?.redo()
+      let redoSelection = fmt.selectedRange() == word
+        && fmt.currentSemanticRuns().contains { $0.kind == "bold" }
+      report("formatting.selectionContext", bolded && restoredSelection && redoSelection,
+        "selection=\(fmt.selectedRange()) expected=\(word)")
+
+      let depth = fmt.editorHistory.undoDepth
+      fmt.setSelectedRange(NSRange(location: 0, length: 0))
+      fmt.applyStyle(WritingAction.inline[0])
+      report("formatting.collapsedCaretCreatesNoEvent", fmt.editorHistory.undoDepth == depth,
+        "depth=\(fmt.editorHistory.undoDepth)")
+    }
+
+    // 3. Slash commands and markdown input rules restore literal triggers.
+    do {
+      let (host, coordinator) = makeHistoryHost(" /table")
+      let view = host.view
+      defer { host.window.orderOut(nil); withExtendedLifetime(coordinator) {} }
+      let trigger = (view.string as NSString).range(of: "/table")
+      var publications: [String] = []
+      coordinator.documentChanged = { publications.append($0.body) }
+      view.executeSlashCommand("formula", replacing: trigger)
+      let converted = view.string.contains("\u{fffc}")
+      view.undoManager?.undo()
+      let restored = view.string == " /table"
+      view.undoManager?.redo()
+      report("slash.restoresLiteralTrigger", converted && restored && view.string.contains("\u{fffc}"),
+        "text=\(view.string) pubs=\(publications.count)")
+
+      let (styleHost, styleCoord) = makeHistoryHost(" /table")
+      let styled = styleHost.view
+      defer { styleHost.window.orderOut(nil); withExtendedLifetime(styleCoord) {} }
+      if let tableAction = (WritingAction.all + WritingAction.blocks).first(where: { $0.command == "table" }) {
+        let range = (styled.string as NSString).range(of: "/table")
+        styled.executeSlashStyle(tableAction, replacing: range)
+        let inserted = styled.string.contains("\u{fffc}")
+        styled.undoManager?.undo()
+        report("slash.tableRestoresTrigger", inserted && styled.string == " /table",
+          "text=\(styled.string)")
+      }
+
+      let (ruleHost, ruleCoord) = makeHistoryHost("")
+      let rule = ruleHost.view
+      defer { ruleHost.window.orderOut(nil); withExtendedLifetime(ruleCoord) {} }
+      rule.setSelectedRange(NSRange(location: 0, length: 0))
+      rule.insertText("-", replacementRange: NSRange(location: NSNotFound, length: 0))
+      rule.insertText(" ", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let convertedBullet = rule.string == "• "
+      let depthAfterRule = rule.editorHistory.undoDepth
+      rule.undoManager?.undo()
+      let restoredLiteral = rule.string == "-"
+      let noRetrigger = rule.editorHistory.undoDepth == depthAfterRule - 1
+      rule.undoManager?.redo()
+      let redidConversion = rule.string == "• "
+      report("inputRule.reversibleWithoutRetrigger",
+        convertedBullet && restoredLiteral && noRetrigger && redidConversion,
+        "afterUndo=\(rule.string.debugDescription) afterRedo=\(rule.string.debugDescription) depth=\(rule.editorHistory.undoDepth)")
+    }
+
+    // 4. Structural moves are atomic; publication is exactly once per undo/redo.
+    do {
+      let (host, coordinator) = makeHistoryHost("Alpha\nBeta\nGamma\n")
+      let view = host.view
+      defer { host.window.orderOut(nil); withExtendedLifetime(coordinator) {} }
+      var publications = 0
+      coordinator.documentChanged = { _ in publications += 1 }
+      let source = NSRange(location: 0, length: 6) // "Alpha\n"
+      view.moveEmbeddedRange(source, to: 11)        // after "Beta\n"
+      func logical() -> String {
+        HaruBlockSentinel.logicalString(of: view.textStorage!)
+      }
+      let moved = logical() == "Beta\nAlpha\nGamma\n" && view.editorHistory.undoDepth == 1
+      publications = 0
+      view.undoManager?.undo()
+      let undoAtomic = logical() == "Alpha\nBeta\nGamma\n" && publications == 1
+      publications = 0
+      view.undoManager?.redo()
+      let redoAtomic = logical() == "Beta\nAlpha\nGamma\n" && publications == 1
+      report("structural.blockMoveAtomic", moved && undoAtomic && redoAtomic,
+        "depth=\(view.editorHistory.undoDepth) pubs=\(publications) text=\(logical().debugDescription)")
+    }
+
+    // 5. Table edits store semantic identity + payload and survive reconstruction.
+    do {
+      let table = HaruTableBlock.empty(columns: 2, bodyRows: 1)
+      let payload = table.attributedPayload()
+      let doc = Document(name: "table-history", body: payload.string,
+        runs: RichDocument.runs(in: payload), embeds: [])
+      let host = makeHost(doc)
+      let coordinator = WritingView.Coordinator(Binding(get: { "" }, set: { _ in }))
+      host.view.delegate = coordinator
+      let view = host.view
+      defer { host.window.orderOut(nil); withExtendedLifetime(coordinator) {} }
+      view.syncTables()
+      let storage = view.textStorage!
+      let ns = (storage.string as NSString).range(of: "\u{fffc}")
+      let attachment = ns.location != NSNotFound
+        ? storage.attribute(.attachment, at: ns.location, effectiveRange: nil) as? HaruTableAttachment
+        : nil
+      if let attachment {
+        let updated = attachment.table.updatingCell(row: 1, col: 0, markdown: "Changed")
+        attachment.onCommit?(updated)
+        let committed = attachment.table.cell(row: 1, col: 0).text == "Changed"
+          && view.editorHistory.undoDepth == 1
+        // Reconstruct the attachment at the same offset (new instance, new tableID).
+        storage.removeAttribute(.attachment, range: NSRange(location: ns.location, length: 1))
+        view.syncTables()
+        let rebuilt = storage.attribute(.attachment, at: ns.location, effectiveRange: nil) as? HaruTableAttachment
+        view.undoManager?.undo()
+        let afterUndo = (storage.attribute(.attachment, at: ns.location, effectiveRange: nil) as? HaruTableAttachment)?.table
+          .cell(row: 1, col: 0).text == table.cell(row: 1, col: 0).text
+        view.undoManager?.redo()
+        let afterRedo = (storage.attribute(.attachment, at: ns.location, effectiveRange: nil) as? HaruTableAttachment)?.table
+          .cell(row: 1, col: 0).text == "Changed"
+        report("table.editSurvivesReconstruction",
+          committed && rebuilt != nil && rebuilt !== attachment && afterUndo && afterRedo,
+          "committed=\(committed) rebuilt=\(rebuilt != nil) undo=\(afterUndo) redo=\(afterRedo)")
+      } else {
+        report("table.editSurvivesReconstruction", false, "missing table attachment")
+      }
+    }
+
+    // 6. Image attachment: insert/delete restore identity; resize is one event.
+    do {
+      let (host, coordinator) = makeHistoryHost("Before\nAfter\n")
+      let view = host.view
+      defer { host.window.orderOut(nil); withExtendedLifetime(coordinator) {} }
+      let embed = HaruEmbedAttachment(embedID: "img-history-1", title: "Photo.png", kindRaw: "image")
+      view.setSelectedRange(NSRange(location: 7, length: 0))
+      view.insertEmbed(embed)
+      let inserted = view.currentEmbeds().contains { $0.1 == "img-history-1" }
+        && view.editorHistory.undoDepth == 1
+
+      // Resize gesture completion creates exactly one isolated event.
+      let depthBeforeResize = view.editorHistory.undoDepth
+      embed.onResizeBegin?()
+      embed.displayFraction = 0.5
+      embed.onResize?(0.5)
+      let oneResizeEvent = view.editorHistory.undoDepth == depthBeforeResize + 1
+      view.undoManager?.undo()
+      let resizeUndone = abs(embed.displayFraction - 1.0) < 0.001
+      view.undoManager?.redo()
+      let resizeRedone = abs(embed.displayFraction - 0.5) < 0.001
+      report("attachment.resizeSingleEvent", inserted && oneResizeEvent && resizeUndone && resizeRedone,
+        "depth=\(view.editorHistory.undoDepth) fraction=\(embed.displayFraction)")
+
+      // Delete image, undo restores the asset reference.
+      if let offset = view.currentEmbeds().first(where: { $0.1 == "img-history-1" })?.0 {
+        let depthBeforeDelete = view.editorHistory.undoDepth
+        let identity = view.textStorage?.attribute(.attachment, at: offset, effectiveRange: nil) as AnyObject?
+        view.setSelectedRange(NSRange(location: offset, length: 1))
+        view.deleteBackward(nil)
+        let deleted = view.currentEmbeds().isEmpty && view.editorHistory.undoDepth == depthBeforeDelete + 1
+        view.undoManager?.undo()
+        let restored = view.currentEmbeds().contains { $0.1 == "img-history-1" }
+        let sameObject = view.textStorage?.attribute(.attachment, at: offset, effectiveRange: nil) as AnyObject? === identity
+        report("attachment.deleteRestoresAsset", deleted && restored && sameObject,
+          "deleted=\(deleted) restored=\(restored) sameObject=\(sameObject)")
+      } else {
+        report("attachment.deleteRestoresAsset", false, "embed offset missing")
+      }
+
+      // A text edit elsewhere never recreates or dirties the image attachment.
+      if let offset = view.currentEmbeds().first(where: { $0.1 == "img-history-1" })?.0 {
+        let before = view.textStorage?.attribute(.attachment, at: offset, effectiveRange: nil) as AnyObject?
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        view.insertText("X", replacementRange: NSRange(location: NSNotFound, length: 0))
+        view.undoManager?.undo()
+        let after = view.textStorage?.attribute(.attachment, at: offset, effectiveRange: nil) as AnyObject?
+        report("attachment.textUndoKeepsAttachment", before === after && view.currentEmbeds().count == 1,
+          "sameObject=\(before === after)")
+      }
+    }
+
+    // 7. IME composition (Korean, Japanese, Chinese), emoji and combining text.
+    func compositionCase(_ name: String, initial: String, marked: [String], committed: String) -> (Bool, String) {
+      let (host, coordinator) = makeHistoryHost(initial)
+      let view = host.view
+      defer { host.window.orderOut(nil); withExtendedLifetime(coordinator) {} }
+      var publications = 0
+      coordinator.documentChanged = { _ in publications += 1 }
+      let start = (initial as NSString).length
+      view.setSelectedRange(NSRange(location: start, length: 0))
+      for value in marked {
+        view.setMarkedText(value, selectedRange: NSRange(location: value.utf16.count, length: 0),
+          replacementRange: NSRange(location: NSNotFound, length: 0))
+      }
+      let intermediateDepth = view.editorHistory.undoDepth
+      view.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+      view.unmarkText()
+      let committedText = view.string == initial + committed
+      let oneEvent = view.editorHistory.undoDepth == 1 && intermediateDepth == 0
+      view.undoManager?.undo()
+      let undone = view.string == initial
+      view.undoManager?.redo()
+      let redone = view.string == initial + committed
+      return (committedText && oneEvent && undone && redone,
+        "text=\(view.string) depth=\(view.editorHistory.undoDepth) pubs=\(publications)")
+    }
+    let korean = compositionCase("korean", initial: "Start ", marked: ["ㅎ", "하"], committed: "한")
+    report("ime.koreanComposition", korean.0, korean.1)
+    let japanese = compositionCase("japanese", initial: "Start ", marked: ["に", "にほ"], committed: "日本")
+    report("ime.japaneseComposition", japanese.0, japanese.1)
+    let chinese = compositionCase("chinese", initial: "Start ", marked: ["ni", "nih"], committed: "你好")
+    report("ime.chineseComposition", chinese.0, chinese.1)
+
+    do {
+      let (host, coordinator) = makeHistoryHost("Unicode ")
+      let view = host.view
+      defer { host.window.orderOut(nil); withExtendedLifetime(coordinator) {} }
+      view.setSelectedRange(NSRange(location: 8, length: 0))
+      view.insertText("🌱", replacementRange: NSRange(location: NSNotFound, length: 0))
+      view.insertText("e\u{301}", replacementRange: NSRange(location: NSNotFound, length: 0))
+      view.insertText("👨‍👩‍👧‍👦", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let typed = view.string == "Unicode 🌱e\u{301}👨‍👩‍👧‍👦"
+      while view.editorHistory.canUndo { view.undoManager?.undo() }
+      let restored = view.string == "Unicode "
+      while view.editorHistory.canRedo { view.undoManager?.redo() }
+      report("unicode.emojiAndCombiningRoundTrip",
+        typed && restored && view.string == "Unicode 🌱e\u{301}👨‍👩‍👧‍👦",
+        "text=\(view.string) depth=\(view.editorHistory.undoDepth)")
+    }
+
+    // 8. Caret stability + single publication per undo/redo.
+    do {
+      let (host, coordinator) = makeHistoryHost("Caret stability")
+      let view = host.view
+      defer { host.window.orderOut(nil); withExtendedLifetime(coordinator) {} }
+      var publications = 0
+      coordinator.documentChanged = { _ in publications += 1 }
+      var logicalJumps = 0
+      view.caretJumpObserver = { event in
+        if event.kind == .logicalSelection { logicalJumps += 1 }
+      }
+      view.setSelectedRange(NSRange(location: 4, length: 0))
+      view.insertText("abc", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let afterTyping = view.selectedRange()
+      publications = 0
+      logicalJumps = 0
+      view.undoManager?.undo()
+      let undoOnce = publications == 1 && logicalJumps == 0
+      let undoSelection = view.selectedRange()
+      publications = 0
+      view.undoManager?.redo()
+      let redoOnce = publications == 1 && logicalJumps == 0
+      report("caret.singlePublicationNoJumps",
+        undoOnce && redoOnce && undoSelection == NSRange(location: 4, length: 0)
+          && view.selectedRange() == afterTyping,
+        "undoPubs=\(publications) jumps=\(logicalJumps) sel=\(view.selectedRange())")
+    }
+
+    // 9. Remote/external edits, document switching, acknowledgements, metadata.
+    do {
+      let (host, coordinator) = makeHistoryHost("Hello")
+      let view = host.view
+      defer { host.window.orderOut(nil); withExtendedLifetime(coordinator) {} }
+      view.setSelectedRange(NSRange(location: 5, length: 0))
+      view.insertText("!", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let depth = view.editorHistory.undoDepth
+
+      // Persistence acknowledgement / echo must not clear history.
+      let echoEmbeds = view.currentEmbeds().map { DocumentEmbed(offset: $0.0, id: $0.1) }
+      _ = view.loadRich(view.string, runs: view.currentSemanticRuns(), embeds: echoEmbeds)
+      view.notePublishedDocument(body: view.string, runs: view.currentSemanticRuns())
+      let echoKeptHistory = view.editorHistory.undoDepth == depth
+
+      // External insert at the start maps the local edit's stored range.
+      let storage = view.textStorage!
+      storage.beginEditing()
+      storage.replaceCharacters(in: NSRange(location: 0, length: 0), with: ">>")
+      storage.endEditing()
+      view.editorHistory.mapThroughExternalEdit(
+        EditorPositionMap(removed: NSRange(location: 0, length: 0), insertedLength: 2))
+      view.setSelectedRange(NSRange(location: 7, length: 0))
+      view.performSemanticUndo()
+      let mappedUndo = view.string == ">>Hello" && view.editorHistory.undoDepth == 0
+      report("replication.externalEditPreservesMappedHistory", echoKeptHistory && mappedUndo,
+        "text=\(view.string) depth=\(view.editorHistory.undoDepth)")
+
+      // A real external document update (e.g. remote sync) maps local history.
+      let (extHost, extCoord) = makeHistoryHost("Hello")
+      let ext = extHost.view
+      defer { extHost.window.orderOut(nil); withExtendedLifetime(extCoord) {} }
+      ext.setSelectedRange(NSRange(location: 5, length: 0))
+      ext.insertText("!", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let extDepth = ext.editorHistory.undoDepth
+      let extAccepted = ext.loadRich("Hello! remote", runs: [], embeds: [])
+      let extKept = ext.editorHistory.undoDepth == extDepth
+        && ext.editorHistory.canUndo && ext.string == "Hello! remote"
+      ext.undoManager?.undo()
+      let extUndidLocal = ext.string == "Hello remote"
+      ext.undoManager?.redo()
+      let extRedidLocal = ext.string == "Hello! remote"
+      report("replication.externalUpdateMapsLocalHistory",
+        extAccepted && extKept && extUndidLocal && extRedidLocal,
+        "accepted=\(extAccepted) kept=\(extKept) undo=\(extUndidLocal) redo=\(extRedidLocal) depth=\(ext.editorHistory.undoDepth)")
+
+      // Local edit after undo invalidates redo.
+      let (invHost, invCoord) = makeHistoryHost("Base")
+      let inv = invHost.view
+      defer { invHost.window.orderOut(nil); withExtendedLifetime(invCoord) {} }
+      inv.setSelectedRange(NSRange(location: 4, length: 0))
+      inv.insertText("A", replacementRange: NSRange(location: NSNotFound, length: 0))
+      inv.undoManager?.undo()
+      let hadRedo = inv.editorHistory.canRedo
+      inv.insertText("B", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let oldRedoCleared = !inv.editorHistory.canRedo
+      inv.undoManager?.undo()
+      let afterUndo = inv.string == "Base"
+      report("replication.localEditInvalidatesRedo", hadRedo && oldRedoCleared && afterUndo,
+        "text=\(inv.string) redo=\(inv.editorHistory.canRedo)")
+
+      // Excluded metadata never enters editor history.
+      let metadataRecorded = view.editorHistory.record(
+        origin: .system, intent: .external, policy: .exclude,
+        operation: .replaceText(TextReplacementOp(
+          range: NSRange(location: 0, length: 0), removed: NSAttributedString(),
+          inserted: NSAttributedString(string: "meta"))),
+        selectionBefore: SelectionBookmark(range: NSRange(location: 0, length: 0)),
+        selectionAfter: SelectionBookmark(range: NSRange(location: 0, length: 0)))
+      report("boundaries.metadataExcludedFromHistory", !metadataRecorded,
+        "recorded=\(metadataRecorded)")
+
+      // Switching documents clears history and never replays the old document.
+      let (switchHost, switchCoord) = makeHistoryHost("Doc one")
+      let switching = switchHost.view
+      defer { switchHost.window.orderOut(nil); withExtendedLifetime(switchCoord) {} }
+      switching.setSelectedRange(NSRange(location: 7, length: 0))
+      switching.insertText("x", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let hadEvents = switching.editorHistory.canUndo
+      switching.resetDocumentRevisionTracking(documentID: UUID())
+      let clearedOnSwitch = !switching.editorHistory.canUndo && !switching.editorHistory.canRedo
+      let replayed = switching.performSemanticUndo()
+      report("boundaries.documentSwitchNeverReplaysOldEdits", hadEvents && clearedOnSwitch && !replayed,
+        "hadEvents=\(hadEvents) cleared=\(clearedOnSwitch) replayed=\(replayed)")
+    }
+
+    // 10. Property test: random valid transactions, undo all → initial, redo all → final.
+    do {
+      let initial = "Alpha paragraph\nBeta paragraph\n"
+      let (host, coordinator) = makeHistoryHost(initial)
+      let view = host.view
+      defer { host.window.orderOut(nil); withExtendedLifetime(coordinator) {} }
+      var now = ContinuousClock.now
+      view.editorHistory.clockNow = { now }
+      var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
+      func next() -> UInt64 {
+        seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return seed >> 16
+      }
+      let alphabet = ["a", "b", "한", "🌱", "*", "#"]
+      func logical() -> String {
+        HaruBlockSentinel.logicalString(of: view.textStorage!)
+      }
+      view.setSelectedRange(NSRange(location: (initial as NSString).length, length: 0))
+      for _ in 0..<40 {
+        now = now.advanced(by: .milliseconds(next() % 2 == 0 ? 80 : 700))
+        let length = (logical() as NSString).length
+        switch next() % 10 {
+        case 0..<4:
+          let ch = alphabet[Int(next() % UInt64(alphabet.count))]
+          view.insertText(ch, replacementRange: NSRange(location: NSNotFound, length: 0))
+        case 4..<7:
+          if view.selectedRange().location > 0 { view.deleteBackward(nil) }
+        case 7..<9:
+          let position = Int(next() % UInt64(length + 1))
+          view.setSelectedRange(NSRange(location: position, length: 0))
+        default:
+          let position = Int(next() % UInt64(length + 1))
+          view.setSelectedRange(NSRange(location: min(position, length), length: 0))
+          if position < length { view.deleteForward(nil) }
+        }
+      }
+      let finalText = logical()
+      let events = view.editorHistory.undoDepth
+      var undone = 0
+      while view.editorHistory.canUndo {
+        view.undoManager?.undo()
+        undone += 1
+      }
+      let restoredInitial = logical() == initial
+      var redone = 0
+      while view.editorHistory.canRedo {
+        view.undoManager?.redo()
+        redone += 1
+      }
+      let restoredFinal = logical() == finalText
+      report("property.undoAllRedoAllRoundTrip",
+        events > 0 && undone == events && redone == events && restoredInitial && restoredFinal,
+        "events=\(events) undone=\(undone) redone=\(redone) initialOK=\(restoredInitial) finalOK=\(restoredFinal) text=\(logical().debugDescription)")
+    }
+
+    assertions.append(contentsOf: checks)
   }
 
   // Measure synchronous editing through the production delegate. The frame
@@ -3364,6 +3876,7 @@ struct EditorBenchmark {
     var assertions: [[String: Any]] = []
     runSemanticBlocks(assertions: &assertions)
     runTransactions(assertions: &assertions)
+    runHistoryAcceptance(assertions: &assertions)
     runEditingFrames(quick: quick, assertions: &assertions)
     if arguments.contains("--transactions-only") {
       for check in assertions { print(check) }

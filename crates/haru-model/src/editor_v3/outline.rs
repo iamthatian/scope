@@ -261,24 +261,34 @@ fn relocate_range(
         SectionDestination::RootStart => 0,
         SectionDestination::RootEnd => doc.nodes.len(),
         SectionDestination::Before(target_id) => {
-            if index.is_descendant(target_id, section_id) {
-                return Err("Cannot move a section relative to itself or its descendant".into());
+            if let Some(target_sec) = index.section(target_id) {
+                if index.is_descendant(target_id, section_id) {
+                    return Err("Cannot move a section relative to itself or its descendant".into());
+                }
+                target_sec.node_range.start
+            } else if let Some(node_idx) = doc.nodes.iter().position(|n| &n.id == target_id) {
+                if src.contains(&node_idx) {
+                    return Err("Cannot move a section relative to a node inside itself".into());
+                }
+                node_idx
+            } else {
+                return Err("Unknown destination section or node".into());
             }
-            index
-                .section(target_id)
-                .ok_or("Unknown destination section")?
-                .node_range
-                .start
         }
         SectionDestination::After(target_id) => {
-            if index.is_descendant(target_id, section_id) {
-                return Err("Cannot move a section relative to itself or its descendant".into());
+            if let Some(target_sec) = index.section(target_id) {
+                if index.is_descendant(target_id, section_id) {
+                    return Err("Cannot move a section relative to itself or its descendant".into());
+                }
+                target_sec.node_range.end
+            } else if let Some(node_idx) = doc.nodes.iter().position(|n| &n.id == target_id) {
+                if src.contains(&node_idx) {
+                    return Err("Cannot move a section relative to a node inside itself".into());
+                }
+                node_idx + 1
+            } else {
+                return Err("Unknown destination section or node".into());
             }
-            index
-                .section(target_id)
-                .ok_or("Unknown destination section")?
-                .node_range
-                .end
         }
         SectionDestination::FirstChildOf(parent_id) => {
             if index.is_descendant(parent_id, section_id) {

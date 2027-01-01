@@ -156,7 +156,6 @@
     var milestoneID: DraftProperty<String> = .empty
     var dependencies: [String] = []
     var subtasks: [String] = []
-    var dismissedSpans: [Int] = []
 
     /// Merely inheriting a project or Today's date does not constitute a meaningful draft.
     var hasMeaningfulContent: Bool {
@@ -223,7 +222,6 @@
     @Published var inlineParentID: UUID? = nil
     @Published var inlineSurface: InlineSurface? = nil
     @Published var draft = TaskComposerDraft()
-    @Published var nlpPlan: InputPlan? = nil
     @Published var caretOffset: Int? = nil
     @Published var isComposingIME = false
     @Published var validationError: String? = nil
@@ -248,7 +246,6 @@
     }
 
     private var retainedDraftRow: CaptureRow? = nil
-    private var nlpTask: Task<Void, Never>? = nil
     private static let recentProjectsKey = "HaruComposerRecentProjects"
 
     private var composingHabit = false
@@ -402,13 +399,11 @@
         pendingSubtaskText = ""
         isPresented = true
         focusTitleNonce += 1
-        scheduleNLP(in: w)
         return
       }
 
       if habit {
         draft = TaskComposerDraft(habitGoal: HabitGoal())
-        nlpPlan = nil
         pendingSubtaskText = ""
         isPresented = true
         focusTitleNonce += 1
@@ -454,7 +449,6 @@
       }
       draft = next
       pendingSubtaskText = ""
-      nlpPlan = nil
       validationError = nil
       revalidationNotice = nil
     }
@@ -540,7 +534,6 @@
         pendingSubtaskText = ""
         isPresented = true
         focusTitleNonce += 1
-        scheduleNLP(in: w)
       }
     }
 
@@ -554,7 +547,6 @@
 
     func dismiss() {
       guard isPresented else { return }
-      nlpTask?.cancel()
       pendingDiscardPrompt = nil
       if persistDrafts {
         commitPendingSubtaskIfNeeded()
@@ -565,7 +557,6 @@
         }
       } else {
         draft = TaskComposerDraft()
-        nlpPlan = nil
         validationError = nil
         revalidationNotice = nil
       }
@@ -576,12 +567,10 @@
     }
 
     func discardDraft() {
-      nlpTask?.cancel()
       pendingDiscardPrompt = nil
       clearRetainedDraft()
       draft = TaskComposerDraft()
       pendingSubtaskText = ""
-      nlpPlan = nil
       validationError = nil
       revalidationNotice = nil
       isPresented = false
@@ -725,6 +714,30 @@
 
     // MARK: - Completion Acceptance & NLP Analysis
 
+    func prepareCompletionAction(_ action: TaskCompletionAction, in w: TaskList) -> TaskCompletionMutation? {
+      switch action {
+      case .setDestination(let id):
+        guard w.catalog.records.contains(where: { $0.id == id && $0.removed != true }) else { return nil }
+      case .addLabel(let id):
+        guard w.catalog.records.contains(where: { $0.id == id && $0.removed != true }) else { return nil }
+      case .openTask(let id):
+        guard w.item(id) != nil else { return nil }
+      default:
+        break
+      }
+      let previous = draft
+      let previousError = validationError
+      let previousNotice = revalidationNotice
+      return TaskCompletionMutation(
+        apply: { [weak self] in self?.applyCompletionAction(action, in: w) ?? false },
+        revert: { [weak self] in
+          guard let self else { return }
+          self.draft = previous
+          self.validationError = previousError
+          self.revalidationNotice = previousNotice
+        })
+    }
+
     func applyCompletionAction(_ action: TaskCompletionAction, in w: TaskList) -> Bool {
       switch action {
       case .setDestination(let id):
@@ -765,49 +778,6 @@
       case .insertText:
         return true
       }
-    }
-
-    func scheduleNLP(in w: TaskList) {
-      nlpTask?.cancel()
-      nlpPlan = nil
-      guard !isComposingIME, draft.habitGoal == nil else { return }
-      let text = draft.title
-      guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        return
-      }
-      let caret = caretOffset
-      let dismissed = draft.dismissedSpans
-      let options = w.inputOptions(
-        references: text.contains("@") || text.contains("[[") || text.contains("/blocked:"))
-
-      nlpTask = Task { [weak self] in
-        try? await Task.sleep(for: .milliseconds(35))
-        guard !Task.isCancelled else { return }
-        let plan = await Task.detached(priority: .userInitiated) {
-          InputPlan.read(text, .tasks, "capture", options, caret: caret, dismissed: dismissed)
-        }.value
-        guard !Task.isCancelled, let self, self.draft.title == text, !self.isComposingIME else {
-          return
-        }
-        self.nlpPlan = plan
-      }
-    }
-
-    func dismissNLPSpan(_ span: InputPlan.Span, in w: TaskList) {
-      if !draft.dismissedSpans.contains(span.start) {
-        draft.dismissedSpans.append(span.start)
-      }
-      scheduleNLP(in: w)
-    }
-
-    func acceptAutocompleteOption(_ option: InputOption, in w: TaskList) {
-      guard let plan = nlpPlan, let start = plan.start, let length = plan.length,
-        let insert = option.insert
-      else { return }
-      let range = NSRange(location: start, length: length)
-      guard let slice = Range(range, in: draft.title) else { return }
-      draft.title.replaceSubrange(slice, with: insert + (option.kind == "command" ? "" : " "))
-      scheduleNLP(in: w)
     }
 
     // MARK: - Authoritative Submission
@@ -941,7 +911,6 @@
         } else {
           draft = TaskComposerDraft()
           pendingSubtaskText = ""
-          nlpPlan = nil
           validationError = nil
           revalidationNotice = nil
           isPresented = false

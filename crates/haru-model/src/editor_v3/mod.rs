@@ -20,14 +20,17 @@ pub use node::{
 pub use outline::{
     apply_outline_command, OutlineCommand, OutlineIndex, OutlineSection, SectionDestination,
 };
-pub use schema::{normalize, spec, validate, EditingRole, NodeSpec, PresentationCapabilities};
+pub use schema::{
+    has_meaningful_content, is_handle_eligible, normalize, spec, validate, EditingRole, MoveUnit,
+    NodeSpec, PresentationCapabilities,
+};
 pub use search::{replace_all, search, SearchField, SearchMatch, SearchOptions};
 pub use selection::{
     Affinity, BoundarySide, DocumentPosition, PositionMap, PositionTransform, Selection, TextPoint,
 };
 pub use slice::DocumentSlice;
 pub use transaction::{
-    EditorEngine, MapResult, OutlineStep, Step, StepMap, TableStep, Transaction,
+    EditorEngine, MapResult, MoveAnchor, OutlineStep, Step, StepMap, TableStep, Transaction,
     TransactionOrigin, TransactionResult,
 };
 pub use v2::migrate_from_v2;
@@ -77,8 +80,14 @@ mod tests {
             NodeKind::BulletList { items } => {
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].id, NodeId::new("l-1"));
-                let NodeKind::ListItem { children, .. } = &items[0].kind else { panic!() };
-                assert_eq!(children.len(), 2, "ListItem should hold paragraph + nested BulletList");
+                let NodeKind::ListItem { children, .. } = &items[0].kind else {
+                    panic!()
+                };
+                assert_eq!(
+                    children.len(),
+                    2,
+                    "ListItem should hold paragraph + nested BulletList"
+                );
             }
             other => panic!("Expected BulletList, got {other:?}"),
         }
@@ -116,7 +125,10 @@ mod tests {
         let ids: Vec<&str> = doc.nodes.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["h-arch", "h-model", "p-model", "h-test", "p-test", "h-rend", "h-tk", "p-tk", "h-ref"],
+            vec![
+                "h-arch", "h-model", "p-model", "h-test", "p-test", "h-rend", "h-tk", "p-tk",
+                "h-ref"
+            ],
             "Promoting Rendering must lift it after Architecture without capturing Testing"
         );
         // Verify relative depths preserved: Rendering -> H1, TextKit -> H2!
@@ -144,7 +156,10 @@ mod tests {
             },
         );
         assert!(err.is_err());
-        assert_eq!(doc, before, "Failed outline command must leave document untouched");
+        assert_eq!(
+            doc, before,
+            "Failed outline command must leave document untouched"
+        );
     }
 
     #[test]
@@ -162,9 +177,17 @@ mod tests {
             },
         ]);
         // Ordinary paragraph cannot be Object-selected (V3 Section 13.2).
-        assert!(Selection::Object { id: NodeId::new("p1") }.validate(&doc).is_err());
+        assert!(Selection::Object {
+            id: NodeId::new("p1")
+        }
+        .validate(&doc)
+        .is_err());
         // Image CAN be Object-selected.
-        assert!(Selection::Object { id: NodeId::new("img1") }.validate(&doc).is_ok());
+        assert!(Selection::Object {
+            id: NodeId::new("img1")
+        }
+        .validate(&doc)
+        .is_ok());
         // Offset 1 is inside UTF-16 surrogate pair of 🌱 -> must fail!
         assert!(Selection::caret("p1", 1).validate(&doc).is_err());
         // Offset 2 is right after 🌱 -> valid!
@@ -216,8 +239,16 @@ mod tests {
                     content: TextContent {
                         text: "hello world".into(),
                         marks: vec![
-                            InlineMark { start: 0, length: 3, kind: MarkKind::Bold },
-                            InlineMark { start: 3, length: 2, kind: MarkKind::Bold },
+                            InlineMark {
+                                start: 0,
+                                length: 3,
+                                kind: MarkKind::Bold,
+                            },
+                            InlineMark {
+                                start: 3,
+                                length: 2,
+                                kind: MarkKind::Bold,
+                            },
                         ],
                     },
                 },
@@ -240,7 +271,9 @@ mod tests {
         // Deterministic LCG fuzz over 200 random heading hierarchies & outline commands.
         let mut seed: u64 = 0x5eed_cafe_beef_1234;
         let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 33) as usize
         };
 
@@ -250,9 +283,16 @@ mod tests {
             for i in 0..count {
                 if next() % 2 == 0 {
                     let lvl = 1 + (next() % 6) as u8;
-                    nodes.push(Node::heading(format!("h-{trial}-{i}"), lvl, format!("Sec {i}")));
+                    nodes.push(Node::heading(
+                        format!("h-{trial}-{i}"),
+                        lvl,
+                        format!("Sec {i}"),
+                    ));
                 } else {
-                    nodes.push(Node::paragraph(format!("p-{trial}-{i}"), format!("Body {i}")));
+                    nodes.push(Node::paragraph(
+                        format!("p-{trial}-{i}"),
+                        format!("Body {i}"),
+                    ));
                 }
             }
             let mut doc = DocumentV3::new(nodes);
@@ -277,10 +317,16 @@ mod tests {
                         validate(&doc).expect("Valid doc after outline command");
                         let after_ids: std::collections::BTreeSet<String> =
                             doc.nodes.iter().map(|n| n.id.0.clone()).collect();
-                        assert_eq!(initial_ids, after_ids, "Outline command must never lose or duplicate NodeIds");
+                        assert_eq!(
+                            initial_ids, after_ids,
+                            "Outline command must never lose or duplicate NodeIds"
+                        );
                     }
                     Err(_) => {
-                        assert_eq!(doc, before, "Failed outline command must not partially mutate doc");
+                        assert_eq!(
+                            doc, before,
+                            "Failed outline command must not partially mutate doc"
+                        );
                     }
                 }
             }
@@ -350,8 +396,26 @@ mod tests {
         let res = engine.dispatch(tx).expect("valid tx must commit");
         assert_eq!(res.revision, 1);
         assert_eq!(engine.doc.nodes.len(), 3);
-        assert_eq!(engine.doc.find_node(&NodeId::new("p1")).unwrap().text_content().unwrap().text, "Hello Haru");
-        assert_eq!(engine.doc.find_node(&NodeId::new("p1-split")).unwrap().text_content().unwrap().text, " world");
+        assert_eq!(
+            engine
+                .doc
+                .find_node(&NodeId::new("p1"))
+                .unwrap()
+                .text_content()
+                .unwrap()
+                .text,
+            "Hello Haru"
+        );
+        assert_eq!(
+            engine
+                .doc
+                .find_node(&NodeId::new("p1-split"))
+                .unwrap()
+                .text_content()
+                .unwrap()
+                .text,
+            " world"
+        );
 
         // Undo restores exact original document
         let undone = engine.undo().expect("undo must succeed");
@@ -380,50 +444,84 @@ mod tests {
             Node::paragraph("p2", "Gamma Delta"),
         ]);
         let sel = Selection::Text {
-            anchor: TextPoint { node_id: NodeId::new("p1"), offset: 6, affinity: Affinity::Downstream },
-            head: TextPoint { node_id: NodeId::new("p2"), offset: 5, affinity: Affinity::Downstream },
+            anchor: TextPoint {
+                node_id: NodeId::new("p1"),
+                offset: 6,
+                affinity: Affinity::Downstream,
+            },
+            head: TextPoint {
+                node_id: NodeId::new("p2"),
+                offset: 5,
+                affinity: Affinity::Downstream,
+            },
         };
         let slice = DocumentSlice::extract(&doc, &sel);
         assert_eq!(slice.open_start, 1);
         assert_eq!(slice.open_end, 1);
         assert_eq!(slice.attachments, vec!["att-42".to_string()]);
 
-        let mut target = EditorEngine::new(DocumentV3::new(vec![Node::paragraph("t1", "Start End")]))
-            .expect("init target");
+        let mut target =
+            EditorEngine::new(DocumentV3::new(vec![Node::paragraph("t1", "Start End")]))
+                .expect("init target");
         target.selection = Selection::caret("t1", 6);
         let res = slice.paste_into(&mut target).expect("paste slice");
         validate(&target.doc).expect("pasted doc must be schema-valid");
         assert!(target.doc.nodes.len() >= 3);
-        assert!(target.doc.nodes.iter().all(|n| n.id != NodeId::new("p2")), "Pasted nodes must receive fresh IDs");
+        assert!(
+            target.doc.nodes.iter().all(|n| n.id != NodeId::new("p2")),
+            "Pasted nodes must receive fresh IDs"
+        );
         assert!(res.revision == 1);
     }
 
     #[test]
     fn editor_commands_query_active_mixed_and_execute() {
-        let mut engine = EditorEngine::new(DocumentV3::new(vec![
-            Node::paragraph("p1", "Hello world"),
-        ]))
-        .expect("init engine");
+        let mut engine =
+            EditorEngine::new(DocumentV3::new(vec![Node::paragraph("p1", "Hello world")]))
+                .expect("init engine");
         engine.selection = Selection::Text {
-            anchor: TextPoint { node_id: NodeId::new("p1"), offset: 0, affinity: Affinity::Downstream },
-            head: TextPoint { node_id: NodeId::new("p1"), offset: 5, affinity: Affinity::Downstream },
+            anchor: TextPoint {
+                node_id: NodeId::new("p1"),
+                offset: 0,
+                affinity: Affinity::Downstream,
+            },
+            head: TextPoint {
+                node_id: NodeId::new("p1"),
+                offset: 5,
+                affinity: Affinity::Downstream,
+            },
         };
         let st_before = query_command(&engine, &EditorCommand::ToggleMark(MarkKind::Bold));
         assert!(st_before.can_execute && !st_before.active && !st_before.mixed);
 
-        execute_command(&mut engine, EditorCommand::ToggleMark(MarkKind::Bold)).expect("toggle bold");
+        execute_command(&mut engine, EditorCommand::ToggleMark(MarkKind::Bold))
+            .expect("toggle bold");
         let st_after = query_command(&engine, &EditorCommand::ToggleMark(MarkKind::Bold));
         assert!(st_after.active && !st_after.mixed);
 
         engine.selection = Selection::Text {
-            anchor: TextPoint { node_id: NodeId::new("p1"), offset: 0, affinity: Affinity::Downstream },
-            head: TextPoint { node_id: NodeId::new("p1"), offset: 11, affinity: Affinity::Downstream },
+            anchor: TextPoint {
+                node_id: NodeId::new("p1"),
+                offset: 0,
+                affinity: Affinity::Downstream,
+            },
+            head: TextPoint {
+                node_id: NodeId::new("p1"),
+                offset: 11,
+                affinity: Affinity::Downstream,
+            },
         };
         let st_mixed = query_command(&engine, &EditorCommand::ToggleMark(MarkKind::Bold));
-        assert!(st_mixed.mixed, "Half-bold selection should report mixed=true");
+        assert!(
+            st_mixed.mixed,
+            "Half-bold selection should report mixed=true"
+        );
 
         execute_command(&mut engine, EditorCommand::SetHeading(2)).expect("set heading");
-        assert!(matches!(engine.doc.nodes[0].kind, NodeKind::Heading { level: 2, .. }));
+        assert!(matches!(
+            engine.doc.nodes[0].kind,
+            NodeKind::Heading { level: 2, .. }
+        ));
     }
 
     #[test]
@@ -432,23 +530,39 @@ mod tests {
             Node::paragraph("p1", "Haru prose"),
             Node {
                 id: NodeId::new("code1"),
-                kind: NodeKind::CodeBlock { language: "rust".into(), source: "let haru = 1;".into() },
+                kind: NodeKind::CodeBlock {
+                    language: "rust".into(),
+                    source: "let haru = 1;".into(),
+                },
             },
             Node {
                 id: NodeId::new("eq1"),
-                kind: NodeKind::Equation { source: "haru^2".into(), display: true },
+                kind: NodeKind::Equation {
+                    source: "haru^2".into(),
+                    display: true,
+                },
             },
             Node {
                 id: NodeId::new("tbl1"),
                 kind: NodeKind::Table {
-                    columns: vec![TableColumn { id: NodeId::new("c1"), width: None, alignment: TableAlignment::Left }],
+                    columns: vec![TableColumn {
+                        id: NodeId::new("c1"),
+                        width: None,
+                        alignment: TableAlignment::Left,
+                    }],
                     header: TableRow {
                         id: NodeId::new("rh"),
-                        cells: vec![TableCell { id: NodeId::new("ch1"), content: TextContent::plain("Header") }],
+                        cells: vec![TableCell {
+                            id: NodeId::new("ch1"),
+                            content: TextContent::plain("Header"),
+                        }],
                     },
                     rows: vec![TableRow {
                         id: NodeId::new("r1"),
-                        cells: vec![TableCell { id: NodeId::new("cell1"), content: TextContent::plain("Haru cell") }],
+                        cells: vec![TableCell {
+                            id: NodeId::new("cell1"),
+                            content: TextContent::plain("Haru cell"),
+                        }],
                     }],
                 },
             },
@@ -456,7 +570,11 @@ mod tests {
         .expect("init engine");
 
         let hits = search(&engine, "haru", SearchOptions::default());
-        assert_eq!(hits.len(), 4, "Must find matches across paragraph, code, equation, and table cell");
+        assert_eq!(
+            hits.len(),
+            4,
+            "Must find matches across paragraph, code, equation, and table cell"
+        );
 
         let rev = engine.revision;
         let res = replace_all(&mut engine, "haru", "Scope", SearchOptions::default(), rev)
@@ -464,5 +582,357 @@ mod tests {
         assert_eq!(res.revision, 1);
         assert_eq!(search(&engine, "haru", SearchOptions::default()).len(), 0);
         assert_eq!(search(&engine, "Scope", SearchOptions::default()).len(), 4);
+    }
+
+    #[test]
+    fn movement_capabilities_and_handle_eligibility_suppress_blank_paragraphs() {
+        use crate::editor_v3::{has_meaningful_content, is_handle_eligible, MoveUnit};
+        let paragraph = Node::paragraph("p", "Hello");
+        let empty = Node::paragraph("p-empty", "");
+        let spaces = Node::paragraph("p-space", "  \t\n ");
+        assert_eq!(spec(&paragraph.kind).editing_role, EditingRole::TextFlow);
+        assert_eq!(spec(&paragraph.kind).capabilities.move_unit, MoveUnit::Node);
+        assert!(is_handle_eligible(&paragraph, true, false));
+        assert!(!is_handle_eligible(&paragraph, false, false));
+        assert!(!is_handle_eligible(&paragraph, true, true));
+        assert!(!has_meaningful_content(&empty));
+        assert!(!has_meaningful_content(&spaces));
+        assert!(!is_handle_eligible(&empty, true, false));
+        assert!(!is_handle_eligible(&spaces, true, false));
+
+        let heading = Node::heading("h", 2, "Section");
+        assert_eq!(
+            spec(&heading.kind).capabilities.move_unit,
+            MoveUnit::OutlineSection
+        );
+        assert!(spec(&heading.kind).capabilities.collapsible);
+        assert!(is_handle_eligible(&heading, true, false));
+
+        let list_item = Node {
+            id: NodeId::new("li"),
+            kind: NodeKind::ListItem {
+                checked: None,
+                children: vec![Node::paragraph("lip", "Item")],
+            },
+        };
+        assert_eq!(
+            spec(&list_item.kind).capabilities.move_unit,
+            MoveUnit::Subtree
+        );
+        let callout = Node {
+            id: NodeId::new("co"),
+            kind: NodeKind::Callout {
+                variant: CalloutVariant::Note,
+                children: vec![Node::paragraph("cop", "Note")],
+            },
+        };
+        assert_eq!(
+            spec(&callout.kind).capabilities.move_unit,
+            MoveUnit::Subtree
+        );
+        let code = Node {
+            id: NodeId::new("cb"),
+            kind: NodeKind::CodeBlock {
+                language: "rust".into(),
+                source: String::new(),
+            },
+        };
+        assert_eq!(spec(&code.kind).capabilities.move_unit, MoveUnit::Node);
+        assert!(
+            is_handle_eligible(&code, true, false),
+            "Empty structured blocks stay movable"
+        );
+        let table = Node {
+            id: NodeId::new("tb"),
+            kind: NodeKind::Table {
+                columns: vec![TableColumn {
+                    id: NodeId::new("c"),
+                    width: None,
+                    alignment: TableAlignment::Left,
+                }],
+                header: TableRow {
+                    id: NodeId::new("rh"),
+                    cells: vec![TableCell {
+                        id: NodeId::new("ch"),
+                        content: TextContent::plain(""),
+                    }],
+                },
+                rows: vec![],
+            },
+        };
+        assert_eq!(spec(&table.kind).capabilities.move_unit, MoveUnit::Node);
+        assert!(is_handle_eligible(&table, true, false));
+        assert_eq!(
+            serde_json::to_value(MoveUnit::OutlineSection).unwrap(),
+            json!("outlineSection")
+        );
+    }
+
+    #[test]
+    fn move_node_anchored_crosses_heading_boundary_and_undo_redo_preserve_order() {
+        let mut engine = EditorEngine::new(DocumentV3::new(vec![
+            Node::heading("h1", 1, "One"),
+            Node::paragraph("p1", "First body"),
+            Node::heading("h2", 2, "Two"),
+            Node::paragraph("p2", "Second body"),
+        ]))
+        .expect("init engine");
+        let before: Vec<String> = engine.doc.nodes.iter().map(|n| n.id.0.clone()).collect();
+
+        let tx = Transaction {
+            base_revision: engine.revision,
+            steps: vec![Step::MoveNodeAnchored {
+                node_id: NodeId::new("p2"),
+                anchor: MoveAnchor::After {
+                    target_id: NodeId::new("h1"),
+                },
+            }],
+            selection_before: Selection::caret("p2", 0),
+            selection_after: None,
+            origin: TransactionOrigin::Command,
+            history_group: None,
+        };
+        let res = engine.dispatch(tx).expect("anchored move");
+        let after: Vec<String> = engine.doc.nodes.iter().map(|n| n.id.0.clone()).collect();
+        assert_eq!(after, vec!["h1", "p2", "p1", "h2"]);
+        assert!(res.changed_nodes.contains(&NodeId::new("p2")));
+        validate(&engine.doc).unwrap();
+
+        // Cycle rejection leaves the document untouched.
+        let snapshot = engine.doc.clone();
+        let rev = engine.revision;
+        let bad = Transaction {
+            base_revision: rev,
+            steps: vec![Step::MoveNodeAnchored {
+                node_id: NodeId::new("h1"),
+                anchor: MoveAnchor::EndOf {
+                    parent_id: Some(NodeId::new("h2")),
+                },
+            }],
+            selection_before: Selection::caret("h1", 0),
+            selection_after: None,
+            origin: TransactionOrigin::Command,
+            history_group: None,
+        };
+        assert!(engine.dispatch(bad).is_err());
+        assert_eq!(engine.doc, snapshot);
+        assert_eq!(engine.revision, rev);
+
+        // Undo restores original order; redo re-applies the move.
+        let undone = engine.undo().expect("undo move");
+        assert_eq!(undone.selection, Selection::caret("p2", 0));
+        assert_eq!(
+            engine
+                .doc
+                .nodes
+                .iter()
+                .map(|n| n.id.0.clone())
+                .collect::<Vec<_>>(),
+            before
+        );
+        engine.redo().expect("redo move");
+        assert_eq!(
+            engine
+                .doc
+                .nodes
+                .iter()
+                .map(|n| n.id.0.clone())
+                .collect::<Vec<_>>(),
+            after
+        );
+    }
+
+    #[test]
+    fn outline_relocate_accepts_semantic_node_destinations_and_tracks_changes() {
+        let mut engine = EditorEngine::new(DocumentV3::new(vec![
+            Node::heading("h1", 1, "One"),
+            Node::paragraph("p1", "First body"),
+            Node::heading("h2", 2, "Two"),
+            Node::paragraph("p2", "Second body"),
+        ]))
+        .expect("init engine");
+
+        let res = engine
+            .dispatch(Transaction {
+                base_revision: engine.revision,
+                steps: vec![Step::Outline(OutlineStep::Relocate {
+                    heading_id: NodeId::new("h2"),
+                    destination: SectionDestination::Before(NodeId::new("p1")),
+                })],
+                selection_before: Selection::caret("h1", 0),
+                selection_after: None,
+                origin: TransactionOrigin::Outline,
+                history_group: None,
+            })
+            .expect("relocate section before node");
+        let order: Vec<&str> = engine.doc.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(order, vec!["h1", "h2", "p2", "p1"]);
+        assert!(res.changed_nodes.contains(&NodeId::new("h2")));
+        assert!(res.changed_nodes.contains(&NodeId::new("p2")));
+
+        engine.undo().expect("undo relocate");
+        assert_eq!(
+            engine
+                .doc
+                .nodes
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["h1", "p1", "h2", "p2"]
+        );
+
+        // Relocating a section relative to a node inside itself must fail atomically.
+        let before = engine.doc.clone();
+        let err = engine.dispatch(Transaction {
+            base_revision: engine.revision,
+            steps: vec![Step::Outline(OutlineStep::Relocate {
+                heading_id: NodeId::new("h2"),
+                destination: SectionDestination::After(NodeId::new("p2")),
+            })],
+            selection_before: Selection::caret("h1", 0),
+            selection_after: None,
+            origin: TransactionOrigin::Outline,
+            history_group: None,
+        });
+        assert!(err.is_err());
+        assert_eq!(engine.doc, before);
+    }
+
+    #[test]
+    fn incremental_history_coalesces_same_node_typing_and_undoes_locally() {
+        let mut engine = EditorEngine::new(DocumentV3::new(vec![
+            Node::paragraph("p1", "abc"),
+            Node::paragraph("p2", "def"),
+        ]))
+        .expect("init engine");
+        let mut typed = 0usize;
+        for ch in ["x", "y", "z"] {
+            let tx = Transaction {
+                base_revision: engine.revision,
+                steps: vec![Step::ReplaceText {
+                    node_id: NodeId::new("p1"),
+                    start: 3 + typed,
+                    removed_len: 0,
+                    text: ch.into(),
+                }],
+                selection_before: Selection::caret("p1", 3 + typed),
+                selection_after: Some(Selection::caret("p1", 4 + typed)),
+                origin: TransactionOrigin::NativeTyping,
+                history_group: Some("typing-1".into()),
+            };
+            engine.dispatch(tx).expect("type");
+            typed += 1;
+        }
+        assert_eq!(
+            engine
+                .doc
+                .find_node(&NodeId::new("p1"))
+                .unwrap()
+                .text_content()
+                .unwrap()
+                .text,
+            "abcxyz"
+        );
+
+        // Separate edit on another paragraph with a different group.
+        engine
+            .dispatch(Transaction {
+                base_revision: engine.revision,
+                steps: vec![Step::ReplaceText {
+                    node_id: NodeId::new("p2"),
+                    start: 3,
+                    removed_len: 0,
+                    text: "!".into(),
+                }],
+                selection_before: Selection::caret("p2", 3),
+                selection_after: Some(Selection::caret("p2", 4)),
+                origin: TransactionOrigin::NativeTyping,
+                history_group: Some("typing-2".into()),
+            })
+            .expect("type p2");
+        assert_eq!(
+            engine
+                .doc
+                .find_node(&NodeId::new("p2"))
+                .unwrap()
+                .text_content()
+                .unwrap()
+                .text,
+            "def!"
+        );
+
+        let undone = engine.undo().expect("undo p2 only");
+        assert_eq!(undone.changed_nodes, vec![NodeId::new("p2")]);
+        assert_eq!(
+            engine
+                .doc
+                .find_node(&NodeId::new("p2"))
+                .unwrap()
+                .text_content()
+                .unwrap()
+                .text,
+            "def"
+        );
+        assert_eq!(
+            engine
+                .doc
+                .find_node(&NodeId::new("p1"))
+                .unwrap()
+                .text_content()
+                .unwrap()
+                .text,
+            "abcxyz"
+        );
+
+        // The coalesced typing group undoes as one event.
+        engine.undo().expect("undo typing");
+        assert_eq!(
+            engine
+                .doc
+                .find_node(&NodeId::new("p1"))
+                .unwrap()
+                .text_content()
+                .unwrap()
+                .text,
+            "abc"
+        );
+
+        engine.redo().expect("redo typing");
+        assert_eq!(
+            engine
+                .doc
+                .find_node(&NodeId::new("p1"))
+                .unwrap()
+                .text_content()
+                .unwrap()
+                .text,
+            "abcxyz"
+        );
+    }
+    #[test]
+    fn json_contract_for_structural_dispatch() {
+        let tx = Transaction {
+            base_revision: 0,
+            steps: vec![
+                Step::MoveNodeAnchored {
+                    node_id: NodeId::new("p2"),
+                    anchor: MoveAnchor::After {
+                        target_id: NodeId::new("h1"),
+                    },
+                },
+                Step::Outline(OutlineStep::Relocate {
+                    heading_id: NodeId::new("h2"),
+                    destination: SectionDestination::After(NodeId::new("p1")),
+                }),
+            ],
+            selection_before: Selection::caret("p2", 0),
+            selection_after: None,
+            origin: TransactionOrigin::Command,
+            history_group: None,
+        };
+        let v = serde_json::to_value(&tx).unwrap();
+        println!("TXJSON={}", serde_json::to_string(&v).unwrap());
+        let round: Transaction = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(round, tx);
     }
 }

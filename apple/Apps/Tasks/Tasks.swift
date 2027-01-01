@@ -1,5 +1,9 @@
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(macOS)
+import AppKit
+import Combine
+#endif
 
 struct TaskNavigationAppearance {
   let symbol: String
@@ -584,6 +588,7 @@ struct Product: View {
     .ignoresSafeArea(.container, edges: .top)
     .frame(minWidth: isSecondary ? 0 : (w.secondPane == nil ? 710 : 960))
     .onAppear {
+      TaskSearchWarmup.start()
       guard !isSecondary, !resumedSplit else { return }
       resumedSplit = true
       if w.secondPane == nil, let savedSplit,
@@ -1023,6 +1028,207 @@ private struct TaskSidebarOutline: View {
 
 
 
+#if os(macOS)
+final class TaskBreadcrumbTitleControl: NSControl {
+  private(set) var titleText = ""
+  private(set) var identifierText: String?
+  var onClick: (() -> Void)?
+  private var hovering = false
+  private var trackingArea: NSTrackingArea?
+  private var pendingIntrinsicInvalidation: DispatchWorkItem?
+  private let identifierFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+  private let titleFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    setAccessibilityRole(.button)
+  }
+  required init?(coder: NSCoder) { nil }
+
+  override var isFlipped: Bool { true }
+  override var acceptsFirstResponder: Bool { false }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+  private func measured(_ text: String, font: NSFont) -> CGFloat {
+    ceil((text as NSString).size(withAttributes: [.font: font]).width)
+  }
+  private var identifierWidth: CGFloat {
+    guard let identifierText, !identifierText.isEmpty else { return 0 }
+    return measured(identifierText, font: identifierFont)
+  }
+  private var titleNaturalWidth: CGFloat {
+    guard !titleText.isEmpty else { return 0 }
+    return measured(titleText, font: titleFont)
+  }
+  override var intrinsicContentSize: NSSize {
+    let idWidth = identifierWidth
+    return NSSize(width: idWidth + (idWidth > 0 ? 7 : 0) + titleNaturalWidth + 12, height: 26)
+  }
+
+  func configure(title: String, identifier: String?) {
+    guard title != titleText || identifier != identifierText else { return }
+    titleText = title
+    identifierText = identifier
+    let label = [identifier, title].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+    setAccessibilityLabel(label)
+    needsDisplay = true
+    guard pendingIntrinsicInvalidation == nil else { return }
+    // Keep the commit callback inside the frame budget; the header resizes on
+    // the next tick without invalidating the surrounding SwiftUI detail tree.
+    let work = DispatchWorkItem { [weak self] in
+      self?.pendingIntrinsicInvalidation = nil
+      self?.invalidateIntrinsicContentSize()
+    }
+    pendingIntrinsicInvalidation = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.012, execute: work)
+  }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let trackingArea { removeTrackingArea(trackingArea) }
+    let area = NSTrackingArea(
+      rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+      owner: self, userInfo: nil)
+    addTrackingArea(area)
+    trackingArea = area
+  }
+  override func mouseEntered(with event: NSEvent) {
+    hovering = true
+    needsDisplay = true
+  }
+  override func mouseExited(with event: NSEvent) {
+    hovering = false
+    needsDisplay = true
+  }
+  override func mouseDown(with event: NSEvent) {
+    onClick?()
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    if hovering {
+      NSColor.labelColor.withAlphaComponent(0.06).setFill()
+      NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+    }
+    let content = bounds.insetBy(dx: 6, dy: 0)
+    guard content.width > 0 else { return }
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineBreakMode = .byTruncatingTail
+    paragraph.alignment = .left
+    var x = content.minX
+    let idWidth = identifierWidth
+    if let identifierText, !identifierText.isEmpty, idWidth > 0 {
+      let width = min(idWidth, content.width)
+      let rect = CGRect(x: x, y: (bounds.height - 16) / 2, width: width, height: 16)
+      (identifierText as NSString).draw(
+        with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+        attributes: [.font: identifierFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: paragraph],
+        context: nil)
+      x += idWidth + 7
+    }
+    let remaining = content.maxX - x
+    guard remaining > 1, !titleText.isEmpty else { return }
+    let rect = CGRect(x: x, y: (bounds.height - 17) / 2, width: remaining, height: 17)
+    (titleText as NSString).draw(
+      with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+      attributes: [.font: titleFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph],
+      context: nil)
+  }
+}
+
+struct TaskLiveBreadcrumbTitleButton: NSViewRepresentable {
+  let w: AppModel
+  let row: Row
+  let action: () -> Void
+
+  @MainActor final class Coordinator {
+    var w: AppModel
+    var rowID: UUID
+    var action: () -> Void
+    weak var view: TaskBreadcrumbTitleControl?
+    private var cancellable: AnyCancellable?
+
+    init(w: AppModel, rowID: UUID, action: @escaping () -> Void) {
+      self.w = w
+      self.rowID = rowID
+      self.action = action
+    }
+
+    func subscribe() {
+      cancellable = w.titleUpdates.sink { [weak self] id in
+        MainActor.assumeIsolated {
+          guard let self, id == self.rowID else { return }
+          self.applyCurrentTitle()
+        }
+      }
+    }
+
+    func applyCurrentTitle() {
+      guard let current = w.item(rowID) else { return }
+      view?.configure(title: current.name, identifier: w.catalog.identifier(for: current))
+    }
+  }
+
+  func makeCoordinator() -> Coordinator {
+    Coordinator(w: w, rowID: row.id, action: action)
+  }
+
+  func makeNSView(context: Context) -> TaskBreadcrumbTitleControl {
+    let control = TaskBreadcrumbTitleControl(frame: .zero)
+    control.onClick = { [weak coordinator = context.coordinator] in coordinator?.action() }
+    context.coordinator.view = control
+    context.coordinator.subscribe()
+    context.coordinator.applyCurrentTitle()
+    return control
+  }
+
+  func updateNSView(_ nsView: TaskBreadcrumbTitleControl, context: Context) {
+    if context.coordinator.w !== w || context.coordinator.rowID != row.id {
+      context.coordinator.w = w
+      context.coordinator.rowID = row.id
+      context.coordinator.subscribe()
+    }
+    context.coordinator.action = action
+    context.coordinator.applyCurrentTitle()
+  }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: TaskBreadcrumbTitleControl, context: Context) -> CGSize? {
+    let natural = nsView.intrinsicContentSize
+    let width = proposal.width.map { min(max(0, $0), natural.width) } ?? natural.width
+    return CGSize(width: width, height: 26)
+  }
+}
+#else
+private struct TaskLiveBreadcrumbTitleButton: View {
+  @ObservedObject var w: AppModel
+  let row: Row
+  let action: () -> Void
+  @SwiftUI.State private var title: String
+  @SwiftUI.State private var identifier: String?
+
+  init(w: AppModel, row: Row, action: @escaping () -> Void) {
+    self.w = w
+    self.row = row
+    self.action = action
+    _title = State(initialValue: row.name)
+    _identifier = State(initialValue: w.catalog.identifier(for: row))
+  }
+
+  var body: some View {
+    TaskBreadcrumbTitleButton(title: title, identifier: identifier, action: action)
+      .onReceive(w.titleUpdates) { id in
+        guard id == row.id, let current = w.item(row.id) else { return }
+        title = current.name
+        identifier = w.catalog.identifier(for: current)
+      }
+      .onChange(of: row) { _, current in
+        if title != current.name { title = current.name }
+        let nextIdentifier = w.catalog.identifier(for: current)
+        if identifier != nextIdentifier { identifier = nextIdentifier }
+      }
+  }
+}
+#endif
+
 struct TaskDetailView<HeaderUtilities: View>: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject var w: AppModel
@@ -1031,7 +1237,9 @@ struct TaskDetailView<HeaderUtilities: View>: View {
   let paneWidth: CGFloat
   let contentInset: CGFloat
   @ViewBuilder let headerUtilities: () -> HeaderUtilities
-  @SwiftUI.State private var editingTitle = false
+  @SwiftUI.State private var titleEditing = TaskTitleEditingState()
+  @SwiftUI.State private var titleFocusRequest = 0
+  @SwiftUI.State private var titleDraft = TaskTitleDraft()
   @SwiftUI.State private var exportingMarkdown = false
   @SwiftUI.State private var markdownDocument: MarkdownBundle?
   @SwiftUI.State private var exportingPDF = false
@@ -1044,6 +1252,12 @@ struct TaskDetailView<HeaderUtilities: View>: View {
     w.selected = nil
   }
 
+  private var titleEditingBinding: Binding<Bool> {
+    Binding(
+      get: { titleEditing.isEditing },
+      set: { titleEditing.isEditing = $0 })
+  }
+
   var body: some View {
     let isCompleted = row.completed != nil
 
@@ -1053,14 +1267,15 @@ struct TaskDetailView<HeaderUtilities: View>: View {
         leadingCollapsed: false,
         center: {
           TaskBreadcrumb(w: w, ancestors: Array(w.ownership(of: row).dropLast())) {
-            TaskBreadcrumbTitleButton(
-              title: row.name,
-              identifier: w.catalog.identifier(for: row)
-            ) { editingTitle = true }
+            TaskLiveBreadcrumbTitleButton(w: w, row: row) {
+              titleEditing.isEditing = true
+              titleFocusRequest += 1
+            }
             .haruTooltip("Edit task title")
             .contextMenu {
               HaruButton("Edit task title", systemImage: "pencil") {
-                editingTitle = true
+                titleEditing.isEditing = true
+                titleFocusRequest += 1
               }
               TaskIdentifierActions(w: w, row: row)
               HaruButton("Copy link", systemImage: "link") {
@@ -1241,18 +1456,22 @@ struct TaskDetailView<HeaderUtilities: View>: View {
 
             VStack(alignment: .leading, spacing: sectionSpacing) {
               VStack(alignment: .leading, spacing: 6) {
-                TaskTitleField(text: w.binding(row, \.title), editing: $editingTitle,
+                TaskTitleField(text: titleDraft.binding(for: row, in: w), editing: titleEditingBinding,
                   size: titleFontSize, completed: isCompleted || row.canceled != nil,
-                  completion: titleCompletion)
+                  completion: titleCompletion, focusRequest: titleFocusRequest,
+                  onEditingEnded: { titleDraft.flush(for: row.id, in: w) })
                   .disabled(readOnly)
                   .onAppear {
+                    w.prepareTitleEditing()
+                    TaskSearchWarmup.start()
                     titleCompletion.configure(library: w, excludingTaskID: row.id, enableDuplicates: false) { action in
-                      Todo.applyCompletionAction(action, to: row.id, in: w)
+                      Todo.prepareCompletionAction(action, to: row.id, in: w)
                     }
+                    titleCompletion.prepare()
                   }
                   .onChange(of: row.id) { _, newID in
                     titleCompletion.configure(library: w, excludingTaskID: newID, enableDuplicates: false) { action in
-                      Todo.applyCompletionAction(action, to: newID, in: w)
+                      Todo.prepareCompletionAction(action, to: newID, in: w)
                     }
                   }
                 if row.canceled != nil && !row.trashed {
@@ -1318,7 +1537,7 @@ struct TaskDetailView<HeaderUtilities: View>: View {
     .background(
       TaskWindowKeyMonitor(
         canClose: {
-          w.ownsKeyboard && !editingTitle
+          w.ownsKeyboard && !titleEditing.isEditing
             && !exportingMarkdown
             && !exportingPDF
             && w.scheduleID == nil
@@ -1342,12 +1561,15 @@ struct TaskDetailView<HeaderUtilities: View>: View {
       )
     )
     .onKeyPress(phases: [.down]) { key in
-      guard !editingTitle, !(NSApp.keyWindow?.firstResponder is NSTextView) else { return .ignored }
+      guard !titleEditing.isEditing, !(NSApp.keyWindow?.firstResponder is NSTextView) else { return .ignored }
       if key.key == .escape { return .ignored }
       let flags = NSEvent.ModifierFlags(rawValue: UInt(key.modifiers.rawValue))
       return w.handleTaskKey(key.key.character, key.characters, flags) ? .handled : .ignored
     }
     .onDisappear {
+      let hadDraft = titleDraft.hasPendingDraft
+      titleDraft.flush(for: row.id, in: w)
+      if hadDraft { w.objectWillChange.send() }
       if w.inlineSubtaskComposer.isActive(for: row.id, surface: .detail) {
         w.inlineSubtaskComposer.dismiss()
       }

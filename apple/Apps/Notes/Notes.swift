@@ -613,17 +613,6 @@ struct Product: View {
   }
 }
 
-extension Notebook {
-  func toggleSplit() {
-    if let splitID {
-      if selected == nil { selected = splitID }
-      self.splitID = nil
-    } else if let row = item(selected), row.revision > 0, !row.trashed {
-      splitID = row.id
-    }
-  }
-}
-
 struct NoteViewCommands: View {
   @ObservedObject var w: Notebook
   var body: some View {

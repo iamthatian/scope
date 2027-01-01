@@ -110,6 +110,10 @@ pub fn index(source: &str) -> String {
     out
 }
 
+pub fn warm() {
+    analyze::warm();
+}
+
 pub fn short_cjk(s: &str) -> bool {
     !s.is_empty() && fold(s).chars().all(cjk)
 }

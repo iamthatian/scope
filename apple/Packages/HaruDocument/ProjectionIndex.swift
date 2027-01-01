@@ -26,6 +26,8 @@ struct ProjectedNode: Equatable, Sendable {
     let parentID: String?
     let depth: Int
     let role: BlockSchema.EditingRole
+    /// Heading level (1...6) for heading nodes, `0` for every other node.
+    let level: Int
     var location: Int
     var preambleLength: Int
     var textLength: Int
@@ -37,6 +39,7 @@ struct ProjectedNode: Equatable, Sendable {
         parentID: String? = nil,
         depth: Int = 0,
         role: BlockSchema.EditingRole = .textFlow,
+        level: Int = 0,
         location: Int = 0,
         preambleLength: Int = 0,
         textLength: Int = 0,
@@ -47,6 +50,7 @@ struct ProjectedNode: Equatable, Sendable {
         self.parentID = parentID
         self.depth = depth
         self.role = role
+        self.level = level
         self.location = location
         self.preambleLength = preambleLength
         self.textLength = textLength
@@ -130,6 +134,112 @@ struct ProjectionIndex: Equatable, Sendable {
         return nodes[idx]
     }
 
+    /// All direct child nodes of `nodeID` in document order.
+    func children(of nodeID: String) -> [ProjectedNode] {
+        nodes.filter { $0.parentID == nodeID }
+    }
+
+    /// Full native span of `nodeID` including every nested descendant, used for
+    /// subtree moves (list items, containers) and heading section selection.
+    /// Nodes are stored in preorder, so descendants are contiguous after the node.
+    func subtreeRange(for nodeID: String) -> NSRange? {
+        guard let startIdx = indexByID[nodeID], nodes[startIdx].isVisible else { return nil }
+        let root = nodes[startIdx]
+        var end = root.location + root.totalLength
+        var i = startIdx + 1
+        while i < nodes.count, isDescendant(nodes[i], of: nodeID) {
+            if nodes[i].isVisible {
+                end = max(end, nodes[i].location + nodes[i].totalLength)
+            }
+            i += 1
+        }
+        return NSRange(location: root.location, length: max(0, end - root.location))
+    }
+
+    /// Container span for a projected node, including child nodes. Returns `nil`
+    /// for unknown IDs. For leaf nodes this equals the node's own native range.
+    func containerRange(for nodeID: String) -> NSRange? {
+        subtreeRange(for: nodeID)
+    }
+
+    private func isDescendant(_ candidate: ProjectedNode, of ancestorID: String) -> Bool {
+        var parent = candidate.parentID
+        while let current = parent {
+            if current == ancestorID { return true }
+            guard let idx = indexByID[current] else { return false }
+            parent = nodes[idx].parentID
+        }
+        return false
+    }
+
+    /// Full native span of a logical heading section: the heading plus every
+    /// following visible node up to (but excluding) the next heading at the same
+    /// or higher level, bounded by the parent container. Used when dragging a
+    /// heading handle so folded/hidden descendants travel with the section.
+    func sectionRange(for headingNodeID: String) -> NSRange? {
+        guard let startIdx = indexByID[headingNodeID],
+              nodes[startIdx].isVisible,
+              nodes[startIdx].level > 0 else { return nil }
+        let heading = nodes[startIdx]
+        var end = heading.location + heading.totalLength
+        var i = startIdx + 1
+        while i < nodes.count {
+            let n = nodes[i]
+            if n.depth < heading.depth { break }
+            if n.depth == heading.depth {
+                if n.level > 0 && n.level <= heading.level { break }
+                // A sibling at a shallower structural content boundary still belongs
+                // to the section unless it begins a new heading of equal/higher rank.
+            }
+            if n.isVisible {
+                end = max(end, n.location + n.totalLength)
+            }
+            i += 1
+        }
+        return NSRange(location: heading.location, length: max(0, end - heading.location))
+    }
+
+    /// Returns the move span for a structural drag source within this projection.
+    func moveRange(for source: BlockSchema.StructuralDragSource) -> NSRange? {
+        switch source {
+        case .node(let id):
+            guard let idx = indexByID[id] else { return nil }
+            let node = nodes[idx]
+            // Nodes that own nested descendants (containers, callouts, list items)
+            // move their complete container, not only the container's own span.
+            return subtreeRange(for: id) ?? node.nativeRange
+        case .subtree(let id):
+            return subtreeRange(for: id)
+        case .section(let id):
+            return sectionRange(for: id)
+        }
+    }
+
+    /// Returns the innermost projected node whose native range covers `offset`,
+    /// or the nearest visible node at that boundary.
+    func deepestNode(atNativeOffset offset: Int) -> ProjectedNode? {
+        guard !nodes.isEmpty else { return nil }
+        var lo = 0
+        var hi = nodes.count - 1
+        var match = nodes.count - 1
+        let clamped = min(max(0, offset), totalUTF16Length)
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let n = nodes[mid]
+            if clamped < n.location {
+                hi = mid - 1
+            } else if clamped >= n.location + n.totalLength && mid < nodes.count - 1 {
+                lo = mid + 1
+            } else {
+                match = mid
+                break
+            }
+        }
+        if nodes[match].isVisible { return nodes[match] }
+        if let next = nodes[match...].first(where: { $0.isVisible }) { return next }
+        return nodes[..<match].last(where: { $0.isVisible })
+    }
+
     /// Resolves a semantic `SemanticTextPoint` to its native UTF-16 offset in O(1).
     public func nativeOffset(for point: SemanticTextPoint) -> Int? {
         guard let node = node(forID: point.nodeID), node.isVisible else { return nil }
@@ -138,39 +248,11 @@ struct ProjectionIndex: Equatable, Sendable {
     }
 
     /// Resolves a native UTF-16 offset to a semantic `SemanticTextPoint` in O(log N)
-    /// using binary search over projected node locations.
+    /// using binary search over non-overlapping preorder projected spans. Nested
+    /// containers own no text; their leaf descendants carry the editable spans.
     public func semanticPoint(forNativeOffset offset: Int, affinity: SemanticTextPoint.Affinity = .downstream) -> SemanticTextPoint? {
-        guard !nodes.isEmpty else { return nil }
-        let clamped = min(max(0, offset), totalUTF16Length)
-        var lo = 0
-        var hi = nodes.count - 1
-        var matchIdx = nodes.count - 1
-        while lo <= hi {
-            let mid = (lo + hi) / 2
-            let n = nodes[mid]
-            let start = n.location
-            let end = start + n.totalLength
-            if clamped < start {
-                hi = mid - 1
-            } else if clamped >= end && mid < nodes.count - 1 {
-                lo = mid + 1
-            } else {
-                matchIdx = mid
-                break
-            }
-        }
-        // If we landed on a hidden node (totalLength == 0), walk to nearest visible neighbor.
-        if !nodes[matchIdx].isVisible {
-            if let nextVis = nodes[matchIdx...].first(where: { $0.isVisible }) {
-                return SemanticTextPoint(nodeID: nextVis.nodeID, utf16Offset: 0, affinity: affinity)
-            }
-            if let prevVis = nodes[..<matchIdx].last(where: { $0.isVisible }) {
-                return SemanticTextPoint(nodeID: prevVis.nodeID, utf16Offset: prevVis.textLength, affinity: affinity)
-            }
-            return nil
-        }
-        let target = nodes[matchIdx]
-        let local = min(max(0, clamped - (target.location + target.preambleLength)), target.textLength)
+        guard let target = deepestNode(atNativeOffset: offset) else { return nil }
+        let local = min(max(0, offset - (target.location + target.preambleLength)), target.textLength)
         return SemanticTextPoint(nodeID: target.nodeID, utf16Offset: local, affinity: affinity)
     }
 

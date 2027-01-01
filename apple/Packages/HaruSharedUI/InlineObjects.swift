@@ -277,6 +277,8 @@ private final class ObjectAttachment: NSTextAttachment {
   var payload = ""
   var vector: String?
   var index = 0
+  var isBlockPreview = false
+  var isError = false
   var fetch: Task<Void, Never>?
   deinit { fetch?.cancel() }
 }
@@ -320,6 +322,41 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
     }
     pending = next
   }
+
+  /// Scoped incremental refresh: attachments outside the scanned range were not
+  /// inspected, so their in-flight preview renders must not be cancelled. Keep
+  /// pending fetches whose attachment is still attached outside the scope and
+  /// only cancel entries that were removed or superseded inside the scope.
+  fileprivate func updateScoped(
+    _ next: [ObjectAttachment], in storage: NSAttributedString, excluding scope: NSRange
+  ) {
+    let live = Set(next.map(ObjectIdentifier.init))
+    var merged = next
+    for old in pending where !live.contains(ObjectIdentifier(old)) && old.fetch != nil {
+      if let index = attachedIndex(of: old, in: storage), !NSLocationInRange(index, scope) {
+        old.index = index
+        merged.append(old)
+      } else {
+        old.fetch?.cancel()
+        old.fetch = nil
+        old.identity = ""
+      }
+    }
+    pending = merged
+  }
+
+  private func attachedIndex(of object: ObjectAttachment, in storage: NSAttributedString) -> Int? {
+    var found: Int?
+    storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) {
+      value, range, stop in
+      if let current = value as? ObjectAttachment, current === object {
+        found = range.location
+        stop.pointee = true
+      }
+    }
+    return found
+  }
+
   func cancel() { update([]) }
 }
 
@@ -327,6 +364,14 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
   static func vector(in storage: NSAttributedString, at index: Int) -> String? {
     guard index >= 0, index < storage.length else { return nil }
     return (storage.attribute(.attachment, at:index, effectiveRange:nil) as? ObjectAttachment)?.vector
+  }
+  static func isBlockPreview(in storage: NSAttributedString, at index: Int) -> Bool {
+    guard index >= 0, index < storage.length else { return false }
+    return (storage.attribute(.attachment, at: index, effectiveRange: nil) as? ObjectAttachment)?.isBlockPreview == true
+  }
+  static func isErrorPreview(in storage: NSAttributedString, at index: Int) -> Bool {
+    guard index >= 0, index < storage.length else { return false }
+    return (storage.attribute(.attachment, at: index, effectiveRange: nil) as? ObjectAttachment)?.isError == true
   }
   static func file<R: Entity>(_ target: String, library: Library<R>, record: UUID) -> Data? {
     let key: String
@@ -352,7 +397,7 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
     #endif
   }
 
-  // Layout only. The serialized payload always remains the original source.
+  // Retained for compatibility; permanent preview spacing is governed by HaruBlockLayoutMetrics.
   static let sourceHeight = NSAttributedString.Key("HaruSourceHeight")
 
   private static func centerPreview(_ storage: NSMutableAttributedString, at index: Int, height: CGFloat) {
@@ -360,12 +405,12 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
     guard index == 0 || text.character(at: index - 1) == 10,
       index + 1 == text.length || text.character(at: index + 1) == 10 else { return }
     let line = text.lineRange(for: NSRange(location: index, length: 0))
-    let floor = storage.attribute(sourceHeight, at: index, effectiveRange: nil) as? CGFloat ?? 0
+    let metrics = HaruBlockLayoutMetrics.standard
+    let verticalPad = max(metrics.topPadding, (metrics.emptySourceMinHeight - height) / 2)
     let style = NSMutableParagraphStyle()
     style.alignment = .center
-    style.paragraphSpacingBefore = max(14, (max(56, floor) - height) / 2)
-    // TextKit omits spacing before the first paragraph of the document.
-    style.paragraphSpacing = index == 0 ? max(14, max(56, floor) - height) : style.paragraphSpacingBefore
+    style.paragraphSpacingBefore = index == 0 ? 0 : metrics.externalSpacing + verticalPad
+    style.paragraphSpacing = metrics.externalSpacing + verticalPad
     storage.addAttribute(.paragraphStyle, value: style, range: line)
   }
 
@@ -375,10 +420,13 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
                       reflow: @escaping (NSRange) -> Void) {
     let all = NSRange(location: 0, length: storage.length)
     let scanRange: NSRange
+    let scoped: Bool
     if let scope, scope.location >= 0, scope.length > 0, NSMaxRange(scope) <= storage.length {
       scanRange = scope
+      scoped = !(scope.location == 0 && scope.length == storage.length)
     } else {
       scanRange = all
+      scoped = false
     }
     let text = storage.string as NSString
     var pending = [ObjectAttachment]()
@@ -409,6 +457,7 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
         object.identity = id
         object.payload = raw
         object.index = i
+        object.isBlockPreview = blockPreview
         let location = NSRange(location: i, length: 1)
         func show(_ image: ObjectImage, descent: CGFloat) {
           object.image = image
@@ -418,7 +467,8 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
         if diagram || math != nil {
           if !diagram && TikZ.recognizes(source) {
             let preview = haruExpandTex(source: source).flatMap { TikZ.render($0, size: font.pointSize) }
-            let fallback = "Unsupported TikZ · source preserved"
+            object.isError = preview == nil
+            let fallback = "Unsupported TikZ · click Edit LaTeX to inspect source"
             show((preview ?? EquationBox.glyph(fallback, size: font.pointSize)).bitmap(), descent: 3)
           } else {
             let display = math != "1"
@@ -451,6 +501,7 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
               let image: ObjectImage
               let bounds: CGRect
               if let result {
+                object.isError = false
                 let scale = min(1, maxWidth / result.size.width, (diagram ? 780 : 512) / result.size.height)
                 if diagram { object.vector = result.vector }
                 if diagram && min(result.size.width, result.size.height) * scale < 16 {
@@ -467,7 +518,8 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
                                   width: result.size.width * scale, height: result.size.height * scale)
                 }
               } else if diagram {
-                image = EquationBox.glyph("Invalid or unsupported Mermaid · source preserved", size: font.pointSize).bitmap()
+                object.isError = true
+                image = EquationBox.glyph("Invalid Mermaid diagram · source preserved", size: font.pointSize).bitmap()
                 let scale = min(1, maxWidth / image.size.width)
                 bounds = CGRect(x: 0, y: -3, width: image.size.width * scale, height: image.size.height * scale)
               } else { return } // Keep the immediate native formula preview.
@@ -514,7 +566,11 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
         storage.addAttribute(.attachment, value: object, range: location)
       }
     }
-    session.update(pending)
+    if scoped {
+      session.updateScoped(pending, in: storage, excluding: scanRange)
+    } else {
+      session.update(pending)
+    }
   }
 }
 

@@ -4,12 +4,54 @@
   import UIKit
 #endif
 
+/// Unified outer-card and content layout contract shared by code blocks,
+/// Mermaid/LaTeX source & preview cards, and callout containers.
+/// Used by paragraph styling, card drawing, hit testing, hover overlays, and block sizing.
+struct HaruBlockLayoutMetrics: Equatable {
+  let externalSpacing: CGFloat
+  let topPadding: CGFloat
+  let bottomPadding: CGFloat
+  let horizontalPadding: CGFloat
+  let cornerRadius: CGFloat
+  let codeLineHeight: CGFloat
+  let emptySourceMinHeight: CGFloat
+  let codeGutterGap: CGFloat
+  let calloutLeadingIndent: CGFloat
+  let calloutIconSize: CGFloat
+  let calloutIconLeading: CGFloat
+
+  static func forScale(_ s: CGFloat) -> HaruBlockLayoutMetrics {
+    let clamped = max(0.75, s)
+    return HaruBlockLayoutMetrics(
+      externalSpacing: ((14 * clamped) * 2).rounded() / 2,
+      topPadding: 12,
+      bottomPadding: 12,
+      horizontalPadding: 14,
+      cornerRadius: 7,
+      codeLineHeight: ((19.5 * clamped) * 2).rounded() / 2,
+      emptySourceMinHeight: 44,
+      codeGutterGap: 12,
+      calloutLeadingIndent: 38,
+      calloutIconSize: 15,
+      calloutIconLeading: 13
+    )
+  }
+
+  static let standard = forScale(1)
+}
+
 /// Centralized document typography and block-spacing system shared across Tasks, Notes, and Journal.
 /// Keeps long-form document rendering independent from application chrome typography.
 @MainActor enum HaruDocumentTypography {
   /// Default body font size (pt) at 1.0x editor scale.
   static let bodySize: CGFloat = 14.5
   static let journalBodySize: CGFloat = 16.5
+
+  /// Single line-height driver for continuous body, quote, and callout text.
+  /// TextKit 2 includes `lineHeightMultiple` in both populated and empty-line
+  /// selection rects, while `lineSpacing` is included only for empty lines and
+  /// therefore makes populated and empty carets disagree in height.
+  static let continuousLineHeightMultiple: CGFloat = 1.17
 
   enum BlockKind: Hashable {
     case body
@@ -20,6 +62,7 @@
     case tableHeader(firstRow: Bool, lastRow: Bool)
     case tableRow(lastRow: Bool)
     case quote(firstLine: Bool, lastLine: Bool)
+    case callout(firstLine: Bool, lastLine: Bool)
     case rule
     case empty
   }
@@ -72,10 +115,11 @@
     return max(24 * s, CGFloat(max(2, digits)) * 8.5 * s + 8 * s)
   }
 
-  /// Leading text indent inside a code block: left card padding (12) + optional gutter + gap.
+  /// Leading text indent inside a code block: left card padding + optional gutter + gap.
   static func codeContentLeadingIndent(lineCount: Int, scale s: CGFloat, showLineNumbers: Bool = true) -> CGFloat {
-    guard showLineNumbers else { return 14 }
-    return 12 + codeGutterWidth(lineCount: lineCount, scale: s) + 12
+    let metrics = HaruBlockLayoutMetrics.forScale(s)
+    guard showLineNumbers else { return metrics.horizontalPadding }
+    return metrics.codeGutterGap + codeGutterWidth(lineCount: lineCount, scale: s) + metrics.codeGutterGap
   }
 
   /// Builds a cached paragraph style for a fenced code block line with dynamic gutter indent
@@ -94,11 +138,14 @@
     let showLineNumbers = showLineNumbers ?? HaruCodePresentation.showLineNumbers
     let wrapLines = wrapLines ?? HaruCodePresentation.wrapLines
     let s = scale(for: base)
+    let metrics = HaruBlockLayoutMetrics.forScale(s)
     let digits = showLineNumbers ? max(2, String(max(1, lineCount)).count) : 0
-    let desiredBefore: CGFloat = firstLine ? 16 * s : 0
-    let desiredAfter: CGFloat = lastLine ? 16 * s : 0
-    let before = isFirstBlock ? 0 : max(0, desiredBefore - previousAfter)
-    let after = nextIsEmpty ? 0 : desiredAfter
+    let desiredBefore: CGFloat = firstLine ? metrics.externalSpacing + metrics.topPadding : 0
+    let desiredAfter: CGFloat = lastLine
+      ? (nextIsEmpty ? metrics.bottomPadding : metrics.externalSpacing + metrics.bottomPadding)
+      : 0
+    let before = isFirstBlock ? 0 : (firstLine ? max(metrics.topPadding, desiredBefore - previousAfter) : 0)
+    let after = desiredAfter
 
     let key = CodeStyleCacheKey(
       digits: digits,
@@ -114,13 +161,13 @@
     let style = NSMutableParagraphStyle()
     style.paragraphSpacingBefore = before
     style.paragraphSpacing = after
-    style.minimumLineHeight = roundToHalf(19.5 * s)
-    style.lineHeightMultiple = 1.3
+    style.minimumLineHeight = metrics.codeLineHeight
+    style.lineHeightMultiple = 1.0
     style.lineBreakMode = wrapLines ? .byWordWrapping : .byCharWrapping
     let leading = codeContentLeadingIndent(lineCount: lineCount, scale: s, showLineNumbers: showLineNumbers)
     style.firstLineHeadIndent = leading
     style.headIndent = leading
-    style.tailIndent = -14
+    style.tailIndent = -metrics.horizontalPadding
     let mono = codeBlockFont(base: base)
     let charWidth = (" " as NSString).size(withAttributes: [.font: mono]).width
     let tabStep = max(24, charWidth * 4)
@@ -161,7 +208,11 @@
     case .listItem(_, let first, let last):
       return (first ? 6 * s : 0, last ? 12 * s : 3 * s)
     case .codeBlock(let first, let last):
-      return (first ? 16 * s : 0, last ? 16 * s : 0)
+      let metrics = HaruBlockLayoutMetrics.forScale(s)
+      return (
+        first ? metrics.externalSpacing + metrics.topPadding : 0,
+        last ? metrics.externalSpacing + metrics.bottomPadding : 0
+      )
     case .tableAttachment:
       return (16 * s, 16 * s)
     case .tableHeader(let first, let last):
@@ -170,6 +221,12 @@
       return (8 * s, last ? 16 * s : 8 * s)
     case .quote(let first, let last):
       return (first ? 12 * s : 0, last ? 12 * s : 3 * s)
+    case .callout(let first, let last):
+      let metrics = HaruBlockLayoutMetrics.forScale(s)
+      return (
+        first ? metrics.externalSpacing + metrics.topPadding : 0,
+        last ? metrics.externalSpacing + metrics.bottomPadding : 4 * s
+      )
     case .rule:
       return (20 * s, 20 * s)
     case .empty:
@@ -200,6 +257,9 @@
     let before: CGFloat
     if case .quote(true, _) = kind {
       before = desired.before
+    } else if case .callout(true, _) = kind {
+      let metrics = HaruBlockLayoutMetrics.forScale(s)
+      before = isFirstBlock ? 0 : max(metrics.topPadding, desired.before - previousAfter)
     } else if isFirstBlock {
       before = 0
     } else if case .tableRow = kind {
@@ -237,9 +297,10 @@
       style.minimumLineHeight = roundToHalf(22 * s)
       style.lineHeightMultiple = 1.2
     case .body, .empty:
-      style.minimumLineHeight = roundToHalf(20 * s)
+      style.minimumLineHeight = 0
       style.maximumLineHeight = 0
-      style.lineHeightMultiple = 1.18
+      style.lineHeightMultiple = continuousLineHeightMultiple
+      style.lineSpacing = 0
     case .listItem(let indent, _, _):
       style.minimumLineHeight = roundToHalf(22 * s)
       style.lineHeightMultiple = 1.18
@@ -247,11 +308,12 @@
       style.firstLineHeadIndent = levelIndent
       style.headIndent = levelIndent + 18 * s
     case .codeBlock:
-      style.minimumLineHeight = roundToHalf(19.5 * s)
-      style.lineHeightMultiple = 1.3
-      style.firstLineHeadIndent = 14
-      style.headIndent = 14
-      style.tailIndent = -14
+      let metrics = HaruBlockLayoutMetrics.forScale(s)
+      style.minimumLineHeight = metrics.codeLineHeight
+      style.lineHeightMultiple = 1.0
+      style.firstLineHeadIndent = metrics.horizontalPadding
+      style.headIndent = metrics.horizontalPadding
+      style.tailIndent = -metrics.horizontalPadding
     case .tableAttachment:
       style.firstLineHeadIndent = 0
       style.headIndent = 0
@@ -263,11 +325,22 @@
       style.headIndent = 12
       style.tailIndent = -12
     case .quote:
-      style.minimumLineHeight = roundToHalf(20 * s)
-      style.lineHeightMultiple = 1.18
+      style.minimumLineHeight = 0
+      style.maximumLineHeight = 0
+      style.lineHeightMultiple = continuousLineHeightMultiple
+      style.lineSpacing = 0
       style.firstLineHeadIndent = 18
       style.headIndent = 18
       style.tailIndent = -14
+    case .callout:
+      let metrics = HaruBlockLayoutMetrics.forScale(s)
+      style.minimumLineHeight = 0
+      style.maximumLineHeight = 0
+      style.lineHeightMultiple = continuousLineHeightMultiple
+      style.lineSpacing = 0
+      style.firstLineHeadIndent = metrics.calloutLeadingIndent
+      style.headIndent = metrics.calloutLeadingIndent
+      style.tailIndent = -metrics.horizontalPadding
     case .rule:
       style.minimumLineHeight = roundToHalf(16 * s)
     }
@@ -304,7 +377,8 @@
     language: String,
     base: EditorFont,
     lineCount: Int = 1,
-    firstLine: Bool = true
+    firstLine: Bool = true,
+    blockId: String? = nil
   ) -> [NSAttributedString.Key: Any] {
     #if os(macOS)
       let color = NSColor.labelColor
@@ -321,12 +395,14 @@
       nextIsEmpty: false,
       showLineNumbers: ["latex-source", "mermaid-source"].contains(language) ? false : nil
     ).style
-    return [
+    var attributes: [NSAttributedString.Key: Any] = [
       .font: codeBlockFont(base: base),
       .foregroundColor: color,
       .paragraphStyle: style,
       RichRun.key("fence"): language,
     ]
+    if let blockId { attributes[RichRun.key("blockId")] = blockId }
+    return attributes
   }
 
   private static func roundToHalf(_ value: CGFloat) -> CGFloat {

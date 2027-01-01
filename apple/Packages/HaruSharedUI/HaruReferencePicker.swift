@@ -320,7 +320,7 @@ struct HaruReferencePicker<ID: Hashable>: View {
 
 // MARK: - HaruAutocomplete
 
-/// Inline autocomplete composed from `HaruSearchField` + anchored `HaruSelectionList`.
+/// Inline autocomplete composed from `HaruSearchField` + the shared native completion surface.
 /// Keeps keyboard focus inside the input while navigating suggestions.
 struct HaruAutocomplete<ID: Hashable>: View {
   @Binding var query: String
@@ -331,15 +331,21 @@ struct HaruAutocomplete<ID: Hashable>: View {
   var popoverID: String? = nil
   let onSelect: (HaruSelectionOption<ID>) -> Void
 
-  @SwiftUI.State private var isPresented = false
   @SwiftUI.State private var highlightedID: ID? = nil
   @SwiftUI.State private var source: NavigationSource = .keyboard
-  @SwiftUI.State private var fallbackID = UUID().uuidString
+  @SwiftUI.State private var host = SuggestionHost()
 
   private var matches: [HaruSelectionOption<ID>] {
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return [] }
     return HaruSelectionState<ID>(query: trimmed).filteredOptions(from: options)
+  }
+
+  private var selectedIndex: Int {
+    guard let highlightedID,
+      let index = matches.firstIndex(where: { $0.id == highlightedID })
+    else { return 0 }
+    return index
   }
 
   var body: some View {
@@ -348,64 +354,81 @@ struct HaruAutocomplete<ID: Hashable>: View {
       placeholder: placeholder,
       variant: variant,
       scale: scale,
-      onSubmit: {
-        if let id = highlightedID,
-          let match = matches.first(where: { $0.id == id && $0.isEnabled })
-        {
-          onSelect(match)
-          isPresented = false
-        }
+      onSubmit: { commit() },
+      onEscape: { host.dismiss() },
+      onMove: { delta in move(by: delta) }
+    )
+    .background(SuggestionAnchorView(host: host).allowsHitTesting(false))
+    .onChange(of: query) { _, _ in refresh() }
+    .onDisappear { host.dismiss() }
+  }
+
+  private func refresh() {
+    let visible = matches
+    guard !visible.isEmpty else {
+      highlightedID = nil
+      host.dismiss()
+      return
+    }
+    var session = HaruSelectionState<ID>(highlightedID: highlightedID)
+    session.reconcileHighlight(in: visible)
+    source = .keyboard
+    highlightedID = session.highlightedID
+    _ = host.present(menu(for: visible))
+  }
+
+  private func move(by delta: Int) {
+    let visible = matches
+    guard !visible.isEmpty else { return refresh() }
+    var session = HaruSelectionState<ID>(highlightedID: highlightedID)
+    session.moveHighlight(by: delta, in: visible)
+    source = .keyboard
+    highlightedID = session.highlightedID
+    host.update(menu(for: visible))
+  }
+
+  private func commit() {
+    let visible = matches
+    guard let highlightedID,
+      let match = visible.first(where: { $0.id == highlightedID && $0.isEnabled })
+    else { return }
+    host.dismiss()
+    onSelect(match)
+  }
+
+  private func menu(for visible: [HaruSelectionOption<ID>]) -> SuggestionMenu {
+    let rows = visible.map { option in
+      SuggestionMenu.Row(
+        id: String(describing: option.id),
+        name: option.title,
+        symbol: option.systemImage,
+        tint: option.color.map {
+          #if os(macOS)
+          NSColor($0)
+          #else
+          UIColor($0)
+          #endif
+        },
+        taskPriorityGlyph: option.taskPriorityGlyph,
+        command: option.subtitle,
+        isShortcut: false
+      )
+    }
+    return SuggestionMenu(
+      items: rows,
+      selected: selectedIndex,
+      onHover: { index in
+        guard visible.indices.contains(index), visible[index].isEnabled,
+          source != .pointer || highlightedID != visible[index].id else { return }
+        source = .pointer
+        highlightedID = visible[index].id
+        host.update(menu(for: visible))
       },
-      onEscape: { isPresented = false },
-      onMove: { delta in
-        guard isPresented else { return }
-        var session = HaruSelectionState<ID>(highlightedID: highlightedID)
-        source = .keyboard
-        session.moveHighlight(by: delta, in: matches)
-        highlightedID = session.highlightedID
+      choose: { index in
+        guard visible.indices.contains(index), visible[index].isEnabled else { return }
+        host.dismiss()
+        onSelect(visible[index])
       }
     )
-    .onChange(of: query) { _, newValue in
-      let hasText = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      isPresented = hasText && !matches.isEmpty
-      var session = HaruSelectionState<ID>(highlightedID: highlightedID)
-      source = .keyboard
-      session.reconcileHighlight(in: matches)
-      highlightedID = session.highlightedID
-    }
-    .haruAnchoredPopover(
-      id: popoverID ?? fallbackID,
-      isPresented: $isPresented
-    ) {
-      ScrollViewReader { proxy in
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: HaruMetrics.Menu.rowSpacing) {
-            ForEach(matches) { option in
-              HaruSelectionRow(
-                option: option,
-                isSelected: false,
-                isHighlighted: highlightedID == option.id,
-                onSelect: {
-                  onSelect(option)
-                  isPresented = false
-                },
-                onHoverChanged: { hovering in
-                  guard hovering, option.isEnabled, source != .pointer || highlightedID != option.id else { return }
-                  source = .pointer
-                  highlightedID = option.id
-                }
-              )
-            }
-          }
-        }
-        .onChange(of: highlightedID) { _, id in
-          if source == .keyboard, let id { proxy.scrollTo(id) }
-        }
-      }
-      .padding(HaruMetrics.Menu.padding)
-      .frame(width: HaruMetrics.Menu.width)
-      .frame(maxHeight: HaruMetrics.Menu.maxHeight)
-      .fixedSize(horizontal: false, vertical: true)
-    }
   }
 }

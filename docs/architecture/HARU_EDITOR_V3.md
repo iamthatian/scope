@@ -4,12 +4,14 @@
 
 ## Core Product Decision
 
-**Haru is a continuous rich-text document editor, not a Notion-style block editor.**
+**Haru is a continuous rich-text document editor with Linear-style contextual hover handles and Org-mode hierarchical section manipulation — not a permanent block-chrome editor.**
 
 - **Internal representation:** Typed hierarchical semantic tree in Rust (`crates/haru-model/src/editor_v3`), schema-validated, deterministically normalized, transactional, with stable `NodeId`s and Loro-backed replication (`crates/haru-replica/src/editor_tree.rs`).
-- **External writing experience:** Continuous native `NSTextView` / `UITextView` (TextKit 2) — ordinary paragraphs behave as text (no universal paragraph drag handles, no per-paragraph object cards, no generic block menus on prose).
-- **Document organization:** Org-mode / Outline-mode derived heading hierarchy (`OutlineIndex`), heading disclosure folding, visibility cycling (`Folded → Children → Subtree`), whole-section movement, structural promotion/demotion, and narrowing.
-- **Specialized content:** Embedded objects (`image`, `video`, `audio`, `file`, `equation`, `diagram`, `table`, `drawing`, `bookmark`, `entity_embed`) have content-specific controls and object selection; only supported embedded objects (`image`, `video`, etc.) are repositionable in the writing surface.
+- **External writing experience:** Continuous native `NSTextView` / `UITextView` (TextKit 2) — ordinary paragraphs remain `EditingRole::TextFlow` with native text selection and keyboard navigation, zero permanent block chrome, and zero layout shift.
+- **Contextual structural handles:** One reusable hover-only gutter handle appears on nonempty paragraphs (`MoveUnit::Node`), headings (`MoveUnit::OutlineSection`), list items and containers (`MoveUnit::Subtree`), code blocks, tables, equations, diagrams, and media (`MoveUnit::Node`). Empty and whitespace-only ordinary paragraphs retain full semantic node identity, layout height, and caret positions, but suppress independent hover handles.
+- **Blank-line semantics and semantic drop anchors:** Empty and whitespace-only ordinary paragraphs remain first-class typed nodes with preserved height, caret positions, clipboard behavior, and persistence, but are never draggable sources or independent insertion indicators. Contiguous blank lines between non-empty blocks collapse to one canonical insertion gap. Structural moves resolve against stable before/after semantic node anchors (`MoveAnchor`), and dragging a heading relocates its complete logical section (including folded/hidden descendants) with updated replicated `section_owner`.
+- **Document organization:** Org-mode / Outline-mode derived heading hierarchy (`OutlineIndex`), heading disclosure folding, visibility cycling (`Folded → Children → Subtree`), whole-section movement (including folded/hidden descendants), structural promotion/demotion, and narrowing.
+- **Specialized content:** Embedded objects (`image`, `video`, `audio`, `file`, `equation`, `diagram`, `table`, `drawing`, `bookmark`, `entity_embed`) have content-specific controls and object selection, and share the same generalized `StructuralDragSource` movement lifecycle as prose and heading sections.
 
 ## Phase 3 Loro Concurrency Prototype Findings (`crates/haru-replica/src/editor_tree.rs`)
 
@@ -34,5 +36,8 @@ Empirically validated against `loro 1.21.3`:
   - `v2.rs` — Lossless V2 (`richBlocks`) → V3 migration & V3 → V2 round-trip preserving all V2 block, object, and attachment identities.
 - **Rust CRDT prototype (`crates/haru-replica/src/editor_tree.rs`):**
   - `EditorTreeReplica` over `LoroTree` + `LoroText` + `UndoManager` + `proptest` convergence suite.
+- **Rust persistent editing session (`crates/haru-replica/src/editor_session.rs`):**
+  - `EditorSession` over a long-lived `LoroDoc` + scoped `UndoManager`: semantic transactions with origin/intent/history policy, selection bookmarks, explicit groups, 500 ms coalescing policy, `field:`/`system:` origin exclusion, selective local undo/redo across remote imports, and randomized undo-all/redo-all property verification.
 - **Swift native bridge (`apple/Packages/HaruDocument/`):**
-  - `BlockSchema.swift` (V3 `EditingRole` + `PresentationCapabilities`), `BlockSelection`, `BlockSearchIndex`, `BlockViewProjection.swift` (`HaruBlockSentinel`), `BlockDropResolver.swift`, `BlockCommands.swift`, `EditorProjection.swift`, `EditorTransaction.swift`.
+  - `BlockSchema.swift` (V3 `EditingRole` + `PresentationCapabilities`), `BlockSelection`, `BlockSearchIndex`, `BlockViewProjection.swift` (`HaruBlockSentinel`), `BlockDropResolver.swift`, `BlockCommands.swift`, `EditorProjection.swift`, `EditorTransaction.swift`, `EditorHistory.swift` (typed semantic operations, grouping policy, selection bookmarks, authoritative undo/redo stacks, `EditorUndoManagerBridge`).
+  - `ListTextView.swift` (macOS) and `MobileWriting.swift` (iOS) both record edits through `EditorHistory` with shared intent/policy semantics; native undo managers are bridged, not independent history owners.

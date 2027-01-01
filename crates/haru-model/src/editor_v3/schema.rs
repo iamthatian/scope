@@ -2,9 +2,11 @@
 //! and deterministic idempotent normalization (V3 Sections 9 & 49).
 use super::node::*;
 use crate::Result;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum EditingRole {
     TextFlow,
     EditableContainer,
@@ -12,11 +14,21 @@ pub enum EditingRole {
     InteractiveObject,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MoveUnit {
+    None,
+    Node,
+    Subtree,
+    OutlineSection,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PresentationCapabilities {
     pub contextual_controls: bool,
     pub source_editor: bool,
     pub resizable: bool,
+    pub move_unit: MoveUnit,
     pub repositionable: bool,
     pub collapsible: bool,
 }
@@ -31,13 +43,27 @@ pub struct NodeSpec {
 
 pub fn spec(kind: &NodeKind) -> NodeSpec {
     match kind {
-        NodeKind::Paragraph { .. } | NodeKind::ListItem { .. } => NodeSpec {
+        NodeKind::Paragraph { .. } => NodeSpec {
             editing_role: EditingRole::TextFlow,
             capabilities: PresentationCapabilities {
                 contextual_controls: false,
                 source_editor: false,
                 resizable: false,
-                repositionable: false,
+                move_unit: MoveUnit::Node,
+                repositionable: true,
+                collapsible: false,
+            },
+            allows_inline_marks: true,
+            isolating: false,
+        },
+        NodeKind::ListItem { .. } => NodeSpec {
+            editing_role: EditingRole::TextFlow,
+            capabilities: PresentationCapabilities {
+                contextual_controls: false,
+                source_editor: false,
+                resizable: false,
+                move_unit: MoveUnit::Subtree,
+                repositionable: true,
                 collapsible: false,
             },
             allows_inline_marks: true,
@@ -49,7 +75,8 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
                 contextual_controls: true,
                 source_editor: false,
                 resizable: false,
-                repositionable: false,
+                move_unit: MoveUnit::OutlineSection,
+                repositionable: true,
                 collapsible: true,
             },
             allows_inline_marks: true,
@@ -63,7 +90,8 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
                 contextual_controls: false,
                 source_editor: false,
                 resizable: false,
-                repositionable: false,
+                move_unit: MoveUnit::Subtree,
+                repositionable: true,
                 collapsible: false,
             },
             allows_inline_marks: false,
@@ -75,7 +103,8 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
                 contextual_controls: true,
                 source_editor: false,
                 resizable: false,
-                repositionable: false,
+                move_unit: MoveUnit::Subtree,
+                repositionable: true,
                 collapsible: true,
             },
             allows_inline_marks: false,
@@ -87,7 +116,8 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
                 contextual_controls: true,
                 source_editor: true,
                 resizable: false,
-                repositionable: false,
+                move_unit: MoveUnit::Node,
+                repositionable: true,
                 collapsible: true,
             },
             allows_inline_marks: false,
@@ -99,7 +129,8 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
                 contextual_controls: false,
                 source_editor: false,
                 resizable: false,
-                repositionable: false,
+                move_unit: MoveUnit::Node,
+                repositionable: true,
                 collapsible: false,
             },
             allows_inline_marks: false,
@@ -111,7 +142,8 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
                 contextual_controls: true,
                 source_editor: false,
                 resizable: true,
-                repositionable: false,
+                move_unit: MoveUnit::Node,
+                repositionable: true,
                 collapsible: false,
             },
             allows_inline_marks: false,
@@ -123,6 +155,7 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
                 contextual_controls: true,
                 source_editor: false,
                 resizable: true,
+                move_unit: MoveUnit::Node,
                 repositionable: true,
                 collapsible: false,
             },
@@ -135,6 +168,7 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
                 contextual_controls: true,
                 source_editor: false,
                 resizable: true,
+                move_unit: MoveUnit::Node,
                 repositionable: true,
                 collapsible: false,
             },
@@ -149,7 +183,8 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
                     contextual_controls: true,
                     source_editor: false,
                     resizable: false,
-                    repositionable: false,
+                    move_unit: MoveUnit::Node,
+                    repositionable: true,
                     collapsible: false,
                 },
                 allows_inline_marks: false,
@@ -162,7 +197,8 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
                 contextual_controls: true,
                 source_editor: true,
                 resizable: false,
-                repositionable: false,
+                move_unit: MoveUnit::Node,
+                repositionable: true,
                 collapsible: false,
             },
             allows_inline_marks: false,
@@ -174,13 +210,33 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
                 contextual_controls: true,
                 source_editor: true,
                 resizable: false,
-                repositionable: false,
+                move_unit: MoveUnit::Node,
+                repositionable: true,
                 collapsible: false,
             },
             allows_inline_marks: false,
             isolating: true,
         },
     }
+}
+
+/// Returns whether `node` has meaningful content eligible for a contextual hover handle.
+/// Empty and whitespace-only ordinary paragraphs return `false` while retaining full
+/// semantic identity, height, and caret placement. Structured containers and objects
+/// (e.g. an empty code block or table) return `true`.
+pub fn has_meaningful_content(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::Paragraph { content } => !content.text.trim().is_empty(),
+        _ => true,
+    }
+}
+
+/// Evaluates whether a contextual manipulation handle should be eligible for `node`.
+pub fn is_handle_eligible(node: &Node, editable: bool, conflicting_interaction: bool) -> bool {
+    editable
+        && !conflicting_interaction
+        && spec(&node.kind).capabilities.move_unit != MoveUnit::None
+        && has_meaningful_content(node)
 }
 
 /// Checks whether UTF-16 code-unit offset `offset` is a valid char boundary in `text`.

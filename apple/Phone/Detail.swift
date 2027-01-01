@@ -13,6 +13,7 @@ struct PhoneDetail: View {
   #endif
   #if TASKS
   @StateObject private var titleCompletion = TaskCompletionController()
+  @ViewState private var titleDraft = TaskTitleDraft()
   #endif
   @ViewState private var showingProperties = false
 
@@ -63,17 +64,23 @@ struct PhoneDetail: View {
           HStack {
             #if TASKS
               TaskStateControl(w: w, row: row, size: 22, hitTarget: 44)
-              TaskTitleField(text: w.binding(row, \.title), editing: $editingTitle, completion: titleCompletion)
+              TaskTitleField(text: titleDraft.binding(for: row, in: w), editing: $editingTitle,
+                completion: titleCompletion, onEditingEnded: { titleDraft.flush(for: row.id, in: w) })
                 .onAppear {
+                  w.prepareTitleEditing()
+                  TaskSearchWarmup.start()
                   titleCompletion.configure(library: w, excludingTaskID: row.id, enableDuplicates: false) { action in
-                    Todo.applyCompletionAction(action, to: row.id, in: w)
+                    Todo.prepareCompletionAction(action, to: row.id, in: w)
                   }
+                  titleCompletion.prepare()
                 }
-                .onChange(of: row.id) { _, newID in
+                .onChange(of: row.id) { oldID, newID in
+                  titleDraft.flush(for: oldID, in: w)
                   titleCompletion.configure(library: w, excludingTaskID: newID, enableDuplicates: false) { action in
-                    Todo.applyCompletionAction(action, to: newID, in: w)
+                    Todo.prepareCompletionAction(action, to: newID, in: w)
                   }
                 }
+                .onDisappear { titleDraft.flush(for: row.id, in: w) }
             #else
               TaskTitleField(text: w.binding(row, \.title), editing: $editingTitle,
                 placeholder: "Add title", accessibilityTitle: "Add title", style: .title1)

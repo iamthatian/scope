@@ -2135,6 +2135,9 @@ enum Scope: String, CaseIterable {
     restorePresentation()
     scheduleStandaloneEnd()
   }
+  override func prepareTitleEditing() {
+    refreshDay()
+  }
   override func recordReplaced(_ old: Todo, with new: Todo) {
     // Body-only changes cannot affect the schedule. Reminders carry their
     // revision, so refresh those even when just the title changed.

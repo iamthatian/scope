@@ -116,7 +116,7 @@ extension ListTextView {
         return
       }
       if let (targetRange, part) = Formatting.styled(storage, selection: range, action: action) {
-        replaceRich(targetRange, with: part, select: true)
+        replaceRich(targetRange, with: part, select: true, origin: .userToolbar, intent: .formatting)
       }
       return
     }
@@ -197,7 +197,7 @@ extension ListTextView {
     linkPopover = popover
   }
 
-  private func presentLinkPicker() {
+  func presentLinkPicker() {
     linkPopover?.close()
     guard let window else { return }
     let snapshotBody = string

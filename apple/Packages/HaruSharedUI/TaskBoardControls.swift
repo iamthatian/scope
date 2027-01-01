@@ -235,12 +235,14 @@ final class BoardComposer: NSView, NSTextFieldDelegate {
     addSubview(calendar)
     addSubview(more)
     completion.configure(library: w, excludingTaskID: nil, enableDuplicates: false) { [weak self] action in
-      guard let self else { return false }
-      if case .setTaskDate(let date) = action {
-        self.selectedDate = date
-        return true
-      }
-      return TaskCompletionController.applyAction(action, to: &self.destination, in: self.w)
+      guard let self else { return nil }
+      return TaskCompletionController.prepareAction(
+        action, from: self.destination,
+        apply: { [weak self] context in
+          guard let self else { return }
+          self.destination = context
+          self.selectedDate = context.taskDate
+        }, in: self.w)
     }
   }
   required init?(coder: NSCoder) { fatalError("Programmatic Board composer") }

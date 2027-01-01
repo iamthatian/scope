@@ -1338,6 +1338,7 @@ dependencies = [
  "haru-core",
  "haru-crypto",
  "haru-model",
+ "haru-search",
  "haru-text",
  "libc",
  "serde_json",

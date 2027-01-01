@@ -101,6 +101,18 @@ struct WritingView: NSViewRepresentable {
         view.executeSlashCommand(command, replacing: range)
       }
     }
+    suggestions.linkRequest = { [weak view] range in
+      guard let view, view.isEditable, !view.hasMarkedText(),
+        let storage = view.textStorage, NSMaxRange(range) <= storage.length else { return }
+      view.setSelectedRange(range)
+      view.presentLinkPicker()
+    }
+    suggestions.dateMentionRequest = { [weak view] source, range in
+      guard let view, view.isEditable, !view.hasMarkedText(),
+        let storage = view.textStorage, NSMaxRange(range) <= storage.length,
+        let part = WritingObject.dateMention(source) else { return }
+      view.replaceRich(range, with: part)
+    }
     suggestions.attachFileRequest = { [weak view] range in
       guard let view, let storage = view.textStorage, NSMaxRange(range) <= storage.length else { return }
       // Preserve the trigger token until insertion succeeds so canceling never deletes typed input.
@@ -157,8 +169,7 @@ struct WritingView: NSViewRepresentable {
     view.isAutomaticQuoteSubstitutionEnabled = false
     view.isAutomaticDashSubstitutionEnabled = false
     view.caretMarkers = Formatting.CaretMarkers(for: library.kind)
-    view.font = writingFont
-    view.defaultParagraphStyle = HaruDocumentTypography.defaultBodyStyle(base: writingFont)
+    view.syncTypography(base: writingFont)
     view.textColor = .labelColor
     view.insertionPointColor = .textInsertionPointColor
     view.textContainer?.lineFragmentPadding = 0
@@ -517,9 +528,9 @@ struct WritingView: NSViewRepresentable {
     }
     if !view.isEditable { context.coordinator.suggestions.dismiss() }
     if !view.hasMarkedText(),
-      view.baseFont != writingFont
+      view.baseFont != writingFont || view.font != writingFont
     {
-      view.baseFont = writingFont
+      view.syncTypography(base: writingFont)
       view.refreshFormatting()
     }
     let previousRevision = view.documentRevision

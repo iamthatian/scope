@@ -10,3 +10,5 @@ DerivedData/
 
 /.haru-dictionaries/
 /.cargo/cache.local.toml
+
+/.build/

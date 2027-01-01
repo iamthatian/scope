@@ -115,10 +115,73 @@ import UIKit
   let committed = comp.commitComposition(finalText: "한글", survivingNodeIDs: ["h-arch"])
   precondition(committed.recovery == .insertRecoveredParagraph(text: "한글") && committed.deferredRevisions == [5])
 
-  // 5. BlockSchema non-negotiable V3 Section 9.1 invariant
-  precondition(!BlockSchema.spec(for: .paragraph).capabilities.repositionable)
-  precondition(!BlockSchema.spec(for: .heading).capabilities.repositionable)
-  precondition(BlockSchema.spec(for: .media).capabilities.repositionable)
+  // 5. Movement capabilities are separated from editing roles (Linear-style handles)
+  precondition(BlockSchema.spec(for: .paragraph).editingRole == .textFlow)
+  precondition(BlockSchema.spec(for: .paragraph).capabilities.moveUnit == .node)
+  precondition(BlockSchema.spec(for: .heading).capabilities.moveUnit == .outlineSection)
+  precondition(BlockSchema.spec(for: .list).capabilities.moveUnit == .subtree)
+  precondition(BlockSchema.spec(for: .quote).capabilities.moveUnit == .subtree)
+  precondition(BlockSchema.spec(for: .code).capabilities.moveUnit == .node)
+  precondition(BlockSchema.spec(for: .table).capabilities.moveUnit == .node)
+  precondition(BlockSchema.spec(for: .equation).capabilities.moveUnit == .node)
+  precondition(BlockSchema.spec(for: .diagram).capabilities.moveUnit == .node)
+  precondition(BlockSchema.spec(for: .media).capabilities.moveUnit == .node)
+  precondition(BlockSchema.isHandleEligible(kind: .paragraph, text: "Hello", isEditable: true))
+  precondition(!BlockSchema.isHandleEligible(kind: .paragraph, text: "", isEditable: true))
+  precondition(!BlockSchema.isHandleEligible(kind: .paragraph, text: " \t\n ", isEditable: true))
+  precondition(BlockSchema.isHandleEligible(kind: .code, text: "", isEditable: true))
+  precondition(BlockSchema.isHandleEligible(kind: .table, text: "", isEditable: true))
+  precondition(!BlockSchema.isHandleEligible(kind: .paragraph, text: "Hello", isEditable: false))
+  precondition(!BlockSchema.isHandleEligible(kind: .paragraph, text: "Hello", isEditable: true, hasConflictingInteraction: true))
+
+  // 5b. Nested semantic projection: listItem -> paragraph/nested list, containers,
+  // section span, deep offset mapping, and anchored structural transactions.
+  let nested = EditorSession(executor: { haruCommand(input: $0) })
+  let nestedBlocks: [[String: Any]] = [
+    ["id": "h-one", "kind": "heading", "text": "One\n", "marks": [["kind": "heading", "start": 0, "length": 3, "value": "1"]], "objects": []],
+    ["id": "p-body", "kind": "paragraph", "text": "Body\n", "marks": [], "objects": []],
+    ["id": "l-parent", "kind": "list", "text": "• Parent\n", "marks": [], "objects": []],
+    ["id": "l-child", "kind": "list", "text": "  • Child\n", "marks": [], "objects": []],
+    ["id": "p-tail", "kind": "paragraph", "text": "Tail\n", "marks": [], "objects": []],
+    ["id": "h-two", "kind": "heading", "text": "Two\n", "marks": [["kind": "heading", "start": 0, "length": 3, "value": "1"]], "objects": []],
+    ["id": "p-last", "kind": "paragraph", "text": "Last\n", "marks": [], "objects": []],
+  ]
+  _ = try! nested.loadFromV2Blocks(nestedBlocks)
+  precondition(nested.outline.count == 2)
+  nested.rebuildProjection()
+  let nestedProj = nested.projection
+  precondition(nestedProj.node(forID: "l-parent:list") != nil)
+  precondition(nestedProj.node(forID: "l-parent")?.parentID == "l-parent:list")
+  precondition(nestedProj.node(forID: "l-parent")?.depth == 1)
+  precondition(nestedProj.node(forID: "l-parent:p")?.parentID == "l-parent")
+  precondition(nestedProj.node(forID: "l-parent:p")?.depth == 2)
+  precondition(nestedProj.node(forID: "l-child:p")?.depth == 4)
+  let childPoint = SemanticTextPoint(nodeID: "l-child:p", utf16Offset: 2)
+  let childNative = nestedProj.nativeOffset(for: childPoint)!
+  let childRound = nestedProj.semanticPoint(forNativeOffset: childNative)!
+  precondition(childRound.nodeID == "l-child:p" && childRound.utf16Offset == 2,
+    "Deepest semantic mapping must resolve nested leaf nodes: \(childRound)")
+  let parentSpan = nestedProj.subtreeRange(for: "l-parent")!
+  let childLeaf = nestedProj.node(forID: "l-child:p")!
+  precondition(parentSpan.length > 0 && NSLocationInRange(childNative, parentSpan),
+    "List item container span must include nested descendants")
+  precondition(nestedProj.containerRange(for: "l-parent:list") == parentSpan)
+  let sectionOne = nestedProj.sectionRange(for: "h-one")!
+  let hTwoNode = nestedProj.node(forID: "h-two")!
+  precondition(sectionOne.location == nestedProj.node(forID: "h-one")!.location)
+  precondition(NSMaxRange(sectionOne) == hTwoNode.location,
+    "Heading section must stop before the next heading of equal/higher level")
+
+  // Anchored move across a heading boundary, routed through the shared transaction engine.
+  let moveResult = try! nested.moveNode("p-tail", anchor: .after("h-one"))
+  precondition((moveResult["changedNodes"] as? [String])?.contains("p-tail") == true)
+  let afterMoveIDs = (nested.documentJSON!["nodes"] as! [[String: Any]]).map { $0["id"] as! String }
+  precondition(afterMoveIDs.prefix(3) == ["h-one", "p-tail", "p-body"], "Unexpected anchored order: \(afterMoveIDs)")
+  let movedOutline = try! nested.relocateSection(headingID: "h-two", destination: ["After": "h-one"])
+  precondition(movedOutline.contains { $0.headingID == "h-two" })
+  let afterRelocateIDs = (nested.documentJSON!["nodes"] as! [[String: Any]]).map { $0["id"] as! String }
+  precondition(afterRelocateIDs.contains("p-last"))
+  precondition(afterRelocateIDs.first == "h-one")
 
   // 6. Live OutlineNavigatorModel (EditorSession + VisibilityState + Rust outline commands)
   let nav = OutlineNavigatorModel()
@@ -337,8 +400,29 @@ import UIKit
     ]
     let blankGap1 = BlockDropResolver.resolveDropGap(at: 25, sourceBlock: sourceBlock, in: dropDoc, logicalLength: dropDoc.length) { fullYMap[$0.location] }
     let blankGap2 = BlockDropResolver.resolveDropGap(at: 45, sourceBlock: sourceBlock, in: dropDoc, logicalLength: dropDoc.length) { fullYMap[$0.location] }
-    precondition(blankGap1?.insertionOffset == 6 && blankGap2?.insertionOffset == 7,
-      "Blank paragraphs with layout rects must resolve to distinct drop targets: got \(String(describing: blankGap1)) / \(String(describing: blankGap2))")
+    precondition(blankGap1 != nil && blankGap1 == blankGap2 && blankGap1?.insertionOffset == 8,
+      "Blank lines must collapse to one insertion gap before the following block: got \(String(describing: blankGap1)) / \(String(describing: blankGap2))")
+
+    // Semantic drop resolution anchors to node IDs rather than raw text offsets.
+    let semanticBlocks = [
+      BlockDropResolver.SemanticBlock(nodeID: "alpha", range: NSRange(location: 0, length: 6), isEmpty: false),
+      BlockDropResolver.SemanticBlock(nodeID: "blank", range: NSRange(location: 6, length: 3), isEmpty: true),
+      BlockDropResolver.SemanticBlock(nodeID: "beta", range: NSRange(location: 9, length: 5), isEmpty: false),
+    ]
+    let semanticRects: [String: CGRect] = [
+      "alpha": CGRect(x: 0, y: 0, width: 400, height: 20),
+      "beta": CGRect(x: 0, y: 60, width: 400, height: 20),
+    ]
+    let semanticGap = BlockDropResolver.resolveSemanticDropGap(
+      at: 35, sourceNodeID: nil, blocks: semanticBlocks, rectForNode: { semanticRects[$0] })
+    precondition(semanticGap?.targetNodeID == "beta" && semanticGap?.placement == .before,
+      "Semantic drop must target the following non-empty node: got \(String(describing: semanticGap))")
+    let semanticAfter = BlockDropResolver.resolveSemanticDropGap(
+      at: 110, sourceNodeID: "alpha", blocks: semanticBlocks, rectForNode: { semanticRects[$0] })
+    precondition(semanticAfter?.targetNodeID == "beta" && semanticAfter?.placement == .after)
+    let semanticNoOp = BlockDropResolver.resolveSemanticDropGap(
+      at: 10, sourceNodeID: "alpha", blocks: semanticBlocks, rectForNode: { semanticRects[$0] })
+    precondition(semanticNoOp == nil, "Adjacent gap around source node must be a no-op")
 
     // 3. Callout Enter-Enter exit & Backspace re-entry (BlockCommands — Linear Clip 3 parity)
     let bodyAttrs = HaruDocumentTypography.defaultTypingAttributes(base: NSFont.systemFont(ofSize: 15))
@@ -395,12 +479,19 @@ import UIKit
 
     // 5. BlockSchema (V3 Section 9.1 roles & capabilities) & BlockSelection
     precondition(BlockSchema.spec(for: .paragraph).editingRole == .textFlow)
-    precondition(!BlockSchema.spec(for: .paragraph).capabilities.repositionable)
-    precondition(!BlockSchema.spec(for: .heading).capabilities.repositionable)
+    precondition(BlockSchema.spec(for: .paragraph).capabilities.moveUnit == .node)
+    precondition(BlockSchema.spec(for: .heading).capabilities.moveUnit == .outlineSection)
     precondition(BlockSchema.spec(for: .heading).capabilities.collapsible)
-    precondition(BlockSchema.spec(for: .quote).editingRole == .editableContainer && BlockSchema.spec(for: .quote).exitsOnDoubleReturn)
-    precondition(BlockSchema.spec(for: .table).editingRole == .interactiveObject && BlockSchema.spec(for: .table).isContainer)
-    precondition(BlockSchema.spec(for: .media).capabilities.repositionable)
+    precondition(BlockSchema.spec(for: .list).capabilities.moveUnit == .subtree)
+    precondition(BlockSchema.spec(for: .quote).editingRole == .editableContainer
+      && BlockSchema.spec(for: .quote).exitsOnDoubleReturn
+      && BlockSchema.spec(for: .quote).capabilities.moveUnit == .subtree)
+    precondition(BlockSchema.spec(for: .table).editingRole == .interactiveObject
+      && BlockSchema.spec(for: .table).isContainer
+      && BlockSchema.spec(for: .table).capabilities.moveUnit == .node)
+    precondition(BlockSchema.spec(for: .media).capabilities.moveUnit == .node)
+    precondition(BlockSchema.isHandleEligible(kind: .paragraph, text: "Text", isEditable: true))
+    precondition(!BlockSchema.isHandleEligible(kind: .paragraph, text: "   ", isEditable: true))
     let nodeSel = BlockSelection.resolve(selection: NSRange(location: 17, length: 1), in: searchStorage)
     precondition(nodeSel == .node(range: NSRange(location: 17, length: 1), kind: .media))
     editor.loadRich("First\nSecond\nThird", runs: [], embeds: [])
@@ -408,7 +499,185 @@ import UIKit
     precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "Second\nThird\nFirst",
       "Expected 'Second\\nThird\\nFirst', got '\(HaruBlockSentinel.logicalString(of: editor.textStorage!))'")
 
-    print("PASS block model: 0pt trailing shift, Hangul IME, single-gap drag/drop, callout exit/re-entry, unified block search, V3 schema roles")
+    // 6. Contextual hover handle: nonempty paragraphs, wrapped paragraphs, headings,
+    // list subtrees, code blocks; suppressed on empty/whitespace-only paragraphs;
+    // fixed single overlay, zero layout shift and untouched selection.
+    do {
+      editor.frame = NSRect(x: 0, y: 0, width: 420, height: 340)
+      editor.textContainer?.size = CGSize(width: 420, height: CGFloat.greatestFiniteMagnitude)
+      let docText = "Alpha\n\n   \nBeta\nHeading\nHeading body\nNext\nEnd"
+      let ns = docText as NSString
+      let headingRange = ns.range(of: "Heading")
+      let nextHeadingRange = ns.range(of: "Next")
+      let wrapped = String(repeating: "Wrapped paragraph text that spans several visual lines. ", count: 4)
+      editor.loadRich(docText, runs: [
+        RichRun(kind: "heading", start: headingRange.location, length: headingRange.length, value: "1"),
+        RichRun(kind: "heading", start: nextHeadingRange.location, length: nextHeadingRange.length, value: "1"),
+      ], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 2, length: 0))
+      let frameBefore = editor.frame
+      let layoutBefore = editor.layoutRevision
+      let selectionBefore = editor.selectedRange()
+
+      func point(onLineAt offset: Int) -> NSPoint? {
+        guard let box = editor.blockBounds(for: NSRange(location: offset, length: 1), ensureLayout: true) else {
+          return editor.caretSelectionRect(for: NSRange(location: offset, length: 0)).map {
+            NSPoint(x: $0.midX, y: $0.midY)
+          }
+        }
+        return NSPoint(x: box.midX, y: box.midY)
+      }
+
+      // Nonempty paragraph: one handle, correct native move range.
+      let alphaRange = ns.range(of: "Alpha")
+      if let point = point(onLineAt: alphaRange.location) {
+        editor.updateMoveHandle(at: point)
+        precondition(editor.contextualMoveHandleFrame != nil, "Nonempty paragraph must show a handle")
+        precondition(editor.contextualMoveRange == NSRange(location: 0, length: 6))
+        if case .node = editor.contextualMoveSource {} else {
+          preconditionFailure("Paragraph must use MoveUnit.node source")
+        }
+        // Hovering the handle itself keeps it reachable.
+        editor.updateMoveHandle(at: NSPoint(x: editor.contextualMoveHandleFrame!.midX, y: editor.contextualMoveHandleFrame!.midY))
+        precondition(editor.contextualMoveHandleFrame != nil, "Handle must stay reachable in the gutter")
+      }
+
+      // Empty paragraph: semantic node retained, no handle.
+      let emptyLine = ns.range(of: "Alpha").location + alphaRange.length + 1 // after "Alpha\n" -> empty line
+      if let point = point(onLineAt: emptyLine) {
+        editor.updateMoveHandle(at: point)
+        precondition(editor.contextualMoveHandleFrame == nil, "Empty paragraph must not show a handle")
+      }
+      // Whitespace-only paragraph: no handle.
+      let spacesLine = ns.range(of: "   ").location
+      if let point = point(onLineAt: spacesLine) {
+        editor.updateMoveHandle(at: point)
+        precondition(editor.contextualMoveHandleFrame == nil, "Whitespace-only paragraph must not show a handle")
+      }
+
+      // Heading: section source spans Heading + Heading body, stops at next H1.
+      if let point = point(onLineAt: headingRange.location) {
+        editor.updateMoveHandle(at: point)
+        precondition(editor.contextualMoveRange?.location == headingRange.location)
+        precondition(NSMaxRange(editor.contextualMoveRange!) == nextHeadingRange.location,
+          "Heading handle must move the complete logical section")
+        if case .section = editor.contextualMoveSource {} else {
+          preconditionFailure("Heading must use MoveUnit.outlineSection source")
+        }
+      }
+
+      // Hover never changes view frame, layout revision, or selection.
+      precondition(editor.frame == frameBefore && editor.layoutRevision == layoutBefore,
+        "Hover must not change layout")
+      precondition(editor.selectedRange() == selectionBefore,
+        "Hover must not move the caret")
+      editor.updateMoveHandle(at: NSPoint(x: -50, y: -50))
+      precondition(editor.contextualMoveHandleFrame == nil, "Leaving the block hides the handle")
+
+      // Wrapped paragraph: one handle aligned to the first visual line.
+      editor.loadRich(wrapped, runs: [], embeds: [])
+      editor.setSelectedRange(NSRange(location: 1, length: 0))
+      let wrappedSelection = editor.selectedRange()
+      editor.refreshFormatting()
+      if let caret = editor.caretSelectionRect(for: NSRange(location: 0, length: 0)),
+        let point = point(onLineAt: 0)
+      {
+        editor.updateMoveHandle(at: point)
+        let frame = editor.contextualMoveHandleFrame
+        precondition(frame != nil, "Wrapped paragraph must show a handle")
+        precondition(abs(frame!.midY - caret.midY) <= 6,
+          "Handle must align to first visual line: handle=\(frame!) caret=\(caret)")
+        precondition(editor.contextualMoveRange == NSRange(location: 0, length: wrapped.utf16.count))
+      }
+
+      precondition(editor.selectedRange() == wrappedSelection, "Wrapped hover must not move the caret")
+      editor.updateMoveHandle(at: NSPoint(x: -50, y: -50))
+      precondition(editor.contextualMoveHandleFrame == nil)
+
+      // List item: handle moves item plus nested descendants.
+      let listText = "• Parent\n  • Child\n• Sibling\nBody"
+      editor.loadRich(listText, runs: [], embeds: [])
+      editor.refreshFormatting()
+      if let point = point(onLineAt: 0) {
+        editor.updateMoveHandle(at: point)
+        let nodeRange = (listText as NSString).range(of: "• Parent\n  • Child\n")
+        precondition(editor.contextualMoveRange == nodeRange,
+          "List handle must include nested descendants: got \(String(describing: editor.contextualMoveRange))")
+        if case .subtree = editor.contextualMoveSource {} else {
+          preconditionFailure("List item must use MoveUnit.subtree source")
+        }
+      }
+
+      // Code block: handle moves the complete source block even if it is empty.
+      let codeText = "fn main() {\n    println!();\n}"
+      editor.loadRich(codeText + "\nAfter", runs: [
+        RichRun(kind: "fence", start: 0, length: codeText.utf16.count, value: "rust")
+      ], embeds: [])
+      editor.refreshFormatting()
+      if let point = point(onLineAt: 0) {
+        editor.updateMoveHandle(at: point)
+        precondition(editor.contextualMoveRange?.location == 0 && (editor.contextualMoveRange?.length ?? 0) >= codeText.utf16.count,
+          "Code block handle must cover complete source: got \(String(describing: editor.contextualMoveRange))")
+        if case .node = editor.contextualMoveSource {} else {
+          preconditionFailure("Code block must use MoveUnit.node source")
+        }
+      }
+
+      // Structural range move (list subtree) is one atomic isolated transaction.
+      editor.loadRich("One\n• Parent\n  • Child\nTwo", runs: [], embeds: [])
+      editor.refreshFormatting()
+      let depthBefore = editor.editorHistory.undoDepth
+      editor.moveEmbeddedRange(NSRange(location: 4, length: 19), to: 26)
+      let logical = HaruBlockSentinel.logicalString(of: editor.textStorage!)
+      precondition(logical == "One\nTwo\n• Parent\n  • Child", "Unexpected subtree move: \(logical.debugDescription)")
+      precondition(editor.editorHistory.undoDepth == depthBefore + 1)
+      editor.undoManager?.undo()
+      precondition(HaruBlockSentinel.logicalString(of: editor.textStorage!) == "One\n• Parent\n  • Child\nTwo")
+
+      // planMoveBlock block semantics across up/down, EOF, and nested subtrees:
+      // moving down preserves the document's trailing-newline convention.
+      func plannedMove(_ text: String, source: NSRange, to destination: Int) -> String? {
+        let storage = NSMutableAttributedString(string: text)
+        guard let patch = BlockDropResolver.planMoveBlock(
+          sourceBlock: source, to: destination, in: storage,
+          logicalLength: storage.length, newlineAttributes: [:])
+        else { return nil }
+        let result = NSMutableAttributedString(attributedString: storage)
+        result.replaceCharacters(in: patch.range, with: patch.content)
+        return result.string
+      }
+      precondition(
+        plannedMove("First\nSecond\n", source: NSRange(location: 0, length: 6), to: 13) == "Second\nFirst\n",
+        "Moving down to EOF in a newline-terminated document must keep the trailing newline")
+      precondition(
+        plannedMove("First\nSecond", source: NSRange(location: 0, length: 6), to: 12) == "Second\nFirst",
+        "Moving down to EOF in a non-terminated document must not add a trailing newline")
+      precondition(
+        plannedMove("First\nSecond\n", source: NSRange(location: 6, length: 7), to: 0) == "Second\nFirst\n",
+        "Moving up must preserve the trailing newline")
+      precondition(
+        plannedMove("Alpha\nBeta", source: NSRange(location: 6, length: 4), to: 0) == "Beta\nAlpha",
+        "Moving the unterminated last block up must not introduce a trailing newline")
+      precondition(
+        plannedMove("First\n\u{fffc}\nSecond\n", source: NSRange(location: 6, length: 2), to: 15)
+          == "First\nSecond\n\u{fffc}\n",
+        "Moving an embed block down to EOF in a terminated document keeps its trailing newline")
+      precondition(
+        plannedMove("A\nB\nC\n", source: NSRange(location: 0, length: 2), to: 4) == "B\nA\nC\n",
+        "Moving down to a middle gap keeps one newline separator")
+      precondition(
+        plannedMove("A\n• P\n  • C\nZ\n", source: NSRange(location: 2, length: 10), to: 14)
+          == "A\nZ\n• P\n  • C\n",
+        "Moving a nested list subtree down to EOF must preserve the trailing newline")
+      precondition(
+        BlockDropResolver.planMoveBlock(
+          sourceBlock: NSRange(location: 0, length: 2), to: 0,
+          in: NSAttributedString(string: "A\nB\n"), logicalLength: 4, newlineAttributes: [:]) == nil,
+        "Moving onto the source itself must remain a no-op")
+    }
+
+    print("PASS block model: 0pt trailing shift, Hangul IME, single-gap drag/drop, callout exit/re-entry, unified block search, contextual handles, V3 movement capabilities")
   }
 }
 #else
@@ -417,6 +686,10 @@ import UIKit
     WindowGroup {
       Text("Editor checks").task { @MainActor in
         checkControls()
+        precondition(verifyEditorP2Probe(), "UIKit editor P2 probe failed")
+        precondition(verifyStructuralMovementProbe(), "UIKit structural movement probe failed")
+        print("PASS UIKit editor P2: block escape, callout identity, undo/redo, IME, boundary navigation")
+        print("PASS UIKit structural movement: shared block classification, handle suppression, subtree drag, single-transaction undo/redo")
         fflush(stdout)
         exit(0)
       }

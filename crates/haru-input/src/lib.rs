@@ -66,6 +66,7 @@ fn trigger(s: &str, task: bool) -> Option<(Kind, &str)> {
         }
     }
     if let Some(q) = s.strip_prefix("[[") {
+        let q = q.trim_matches('"').trim();
         return (!q.contains(']')).then_some((Reference, q));
     }
     let q = s.get(1..)?;
@@ -89,6 +90,7 @@ fn words(s: &str) -> Vec<(usize, usize)> {
     let mut result = vec![];
     let mut start = None;
     let mut quote = false;
+    let mut wiki = false;
     let mut code = haru_text::markdown::code(s).peekable();
     for (i, c) in s.char_indices() {
         while code.peek().is_some_and(|range| range.end <= i) {
@@ -99,17 +101,26 @@ fn words(s: &str) -> Vec<(usize, usize)> {
                 result.push((a, i));
             }
             quote = false;
+            wiki = false;
             continue;
         }
-        if c == '\n' || (c.is_whitespace() && !quote) {
+        if c == '\n' || (c.is_whitespace() && !quote && !wiki) {
             if let Some(a) = start.take() {
                 result.push((a, i))
             }
             quote = false;
+            wiki = false;
         } else {
+            let token_start = start.is_none();
             let a = *start.get_or_insert(i);
-            if c == '"' && (quote || matches!(&s[a..i], "#" | "~" | "@" | "/blocked:")) {
+            if c == '"' && (quote || matches!(&s[a..i], "#" | "~" | "@" | "/blocked:" | "[[")) {
                 quote = !quote
+            }
+            if token_start && s[i..].starts_with("[[") {
+                wiki = true;
+            }
+            if wiki && s[i..].starts_with("]]") {
+                wiki = false;
             }
         }
     }
@@ -420,6 +431,8 @@ pub fn analyze(d: Domain, q: &Input, now: DateTime<Utc>) -> Result<Value, haru_a
     }
     let mut edits = vec![];
     let mut fields = json!({});
+    let mut partial_fields: std::collections::HashMap<(usize, usize), Value> =
+        std::collections::HashMap::new();
     let mut tags = vec![];
     let mut dependencies = vec![];
     let task = d == Domain::Tasks;
@@ -443,10 +456,11 @@ pub fn analyze(d: Domain, q: &Input, now: DateTime<Utc>) -> Result<Value, haru_a
                 c.kind == Reference && c.domain == Domain::Tasks && key(&c.name) == norm
             });
             if let Some(c) = tasks.next().filter(|_| tasks.next().is_none()) {
-                let id = c.id.rsplit('/').next().unwrap();
+                let id = c.id.rsplit('/').next().unwrap().to_string();
                 if !dependencies.contains(&id) {
-                    dependencies.push(id)
+                    dependencies.push(id.clone())
                 }
+                partial_fields.insert((a, b), json!({"dependencies": [id]}));
                 edits.push((a, b, "dependencies"));
             }
             continue;
@@ -464,17 +478,21 @@ pub fn analyze(d: Domain, q: &Input, now: DateTime<Utc>) -> Result<Value, haru_a
                     continue;
                 };
                 fields["priority"] = json!(v);
+                partial_fields.insert((a, b), json!({"priority": v}));
                 "priority"
             }
             Tag if candidate.is_some() => {
-                let id = &candidate.unwrap().id;
+                let id = candidate.unwrap().id.clone();
                 if !tags.contains(&id) {
-                    tags.push(id)
+                    tags.push(id.clone())
                 }
+                partial_fields.insert((a, b), json!({"tagIDs": [id]}));
                 "tagIDs"
             }
             Destination if candidate.is_some() => {
-                fields["collectionID"] = json!(candidate.unwrap().id);
+                let id = candidate.unwrap().id.clone();
+                fields["collectionID"] = json!(id);
+                partial_fields.insert((a, b), json!({"collectionID": id}));
                 "collectionID"
             }
             _ => continue,
@@ -488,7 +506,25 @@ pub fn analyze(d: Domain, q: &Input, now: DateTime<Utc>) -> Result<Value, haru_a
         fields["tagIDs"] = json!(tags)
     }
     if task || search {
+        let explicit_edits = edits.len();
         time::parse(q, &words, now, search, &mut fields, &mut edits)?;
+        // Each scheduling span can be accepted on its own. Reparse just that
+        // span so partial acceptance never inherits unrelated aggregate fields.
+        for &(a, b, _) in &edits[explicit_edits..] {
+            let body = &s[a..b];
+            let mut part = q.clone();
+            part.body = body.to_string();
+            part.caret = None;
+            part.dismissed = None;
+            let mut part_fields = json!({});
+            let mut part_edits = vec![];
+            if time::parse(&part, &[(0, body.len())], now, search, &mut part_fields, &mut part_edits)
+                .is_ok()
+                && part_fields.as_object().is_some_and(|values| !values.is_empty())
+            {
+                partial_fields.insert((a, b), part_fields);
+            }
+        }
     }
     let mut title = String::new();
     let mut cursor = 0;
@@ -498,10 +534,11 @@ pub fn analyze(d: Domain, q: &Input, now: DateTime<Utc>) -> Result<Value, haru_a
         units += haru_text::utf16_len(&s[last..a]);
         last = a;
         let (start, length) = (units, haru_text::utf16_len(&s[a..b]));
-        out["spans"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"start":start,"length":length,"kind":k,"text":&s[a..b]}));
+        let mut span = json!({"start":start,"length":length,"kind":k,"text":&s[a..b]});
+        if let Some(parsed) = partial_fields.get(&(a, b)) {
+            span["fields"] = parsed.clone();
+        }
+        out["spans"].as_array_mut().unwrap().push(span);
         if a >= cursor {
             title.push_str(&s[cursor..a]);
             cursor = b;

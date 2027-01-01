@@ -414,6 +414,7 @@ final class HaruTableLayout {
 /// First-class TextKit 2 attachment representing a structured `HaruTableBlock` in `NSTextStorage`.
 @MainActor
 final class HaruTableAttachment: NSTextAttachment {
+  let tableID: UUID
   var table: HaruTableBlock { didSet { layout.restoreWidths(table.widths) } }
   var baseFont: NSFont
   var isEditable: Bool = true
@@ -428,7 +429,8 @@ final class HaruTableAttachment: NSTextAttachment {
 
   weak var hostView: HaruTableView?
 
-  init(table: HaruTableBlock, baseFont: NSFont) {
+  init(table: HaruTableBlock, baseFont: NSFont, tableID: UUID = UUID()) {
+    self.tableID = tableID
     self.table = table
     self.baseFont = baseFont
     super.init(data: nil, ofType: nil)
