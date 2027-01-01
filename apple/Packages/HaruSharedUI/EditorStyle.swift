@@ -1561,7 +1561,7 @@ extension Formatting {
     }
   }
 
-  static func styled(_ storage: NSAttributedString, selection: NSRange, action: WritingAction)
+  static func styled(_ storage: NSAttributedString, selection: NSRange, action: WritingAction, projection: EditorProjection? = nil)
     -> (NSRange, NSMutableAttributedString)? {
     if action.command == "divider" {
       let text = storage.string as NSString
@@ -1606,22 +1606,10 @@ extension Formatting {
         part.addAttribute(RichRun.key("heading"), value: String(action.marker.count - 1), range: all)
       } else if action.marker.hasPrefix("> ") {
         part.addAttribute(RichRun.key("quote"), value: action.marker == "> " ? "1" : "NOTE", range: all)
-      } else if ["- [ ] ", "• ", "1. "].contains(action.marker) {
-        let token = action.marker == "- [ ] " ? "☐ " : action.marker
-        let lines = (part.string as NSString)
-        var i = 0
-        var ranges: [NSRange] = []
-        repeat {
-          let line = lines.lineRange(for: NSRange(location: i, length: 0))
-          ranges.append(line)
-          i = NSMaxRange(line)
-        } while i < lines.length
-        for (index, line) in ranges.enumerated().reversed() {
-          let prefix = lines.range(of: #"^(?:[☐☑•]|\d+\.) "#, options: .regularExpression, range: line)
-          let old = prefix.location == NSNotFound ? NSRange(location: line.location, length: 0) : prefix
-          let next = token == "1. " ? "\(index + 1). " : token
-          part.replaceCharacters(in: old, with: lines.substring(with: old) == next ? "" : next)
-        }
+      } else if let command = ListProjection.styleCommand(for: action.marker) {
+        guard ListProjection.applyPrefixes(command, to: part, caret: 0) != nil,
+          projection?.commitListCommand(command, in: storage, at: range.location, selection: selection,
+            projected: part) != false else { return nil }
       }
     } else {
       let name = action.command == "highlight" ? "highlight" :
@@ -1641,7 +1629,7 @@ extension Formatting {
 }
 
 extension Formatting {
-  static func input(_ value: String, in storage: NSAttributedString, target: NSRange,
+  static func input(_ value: String, in storage: NSTextStorage, target: NSRange, projection: EditorProjection?,
                     replaceRich: (NSRange, NSAttributedString) -> Void,
                     setMark: (NSAttributedString.Key, String) -> Void) -> Bool {
     // Ordinary keystrokes cannot complete a shortcut. Avoid materializing
@@ -1711,37 +1699,14 @@ extension Formatting {
       replaceRich(target, NSAttributedString(string: "\n"))
       return true
     }
-    if value == "\n", prefix.location == line.location {
-      let indent = before.prefix { $0 == " " || $0 == "\t" }
-      let item = before.dropFirst(indent.count)
-      let digits = item.prefix { $0.isASCII && $0.isNumber }
-      var marker: String?
-      var markerLength = 2
-      if item.hasPrefix("☐ ") || item.hasPrefix("☑ ") { marker = "☐ " }
-      else if item.hasPrefix("• ") { marker = "• " }
-      else if !digits.isEmpty, digits.count <= 9, let number = Int(digits) {
-        let suffix = item.dropFirst(digits.count).prefix(2)
-        if suffix == ". " || suffix == ") " {
-          marker = String(number + 1) + suffix
-          markerLength += digits.count
-        }
-      }
-      if let marker {
-        if item.count == markerLength, NSMaxRange(prefix) == s.length || s.character(at: NSMaxRange(prefix)) == 10 {
-          replaceRich(prefix, NSAttributedString(string: ""))
-        } else {
-          replaceRich(target, NSAttributedString(string: "\n" + indent + marker))
-        }
-        return true
-      }
+    if value == "\n", prefix.location == line.location, let projection,
+      let patch = ListProjection.returnKey(in: storage, selection: target, projection: projection) {
+      replaceRich(patch.range, patch.content)
+      return true
     }
     if value == " " {
-      if before == "- [ ]" || before == "• [ ]" || before == "• [x]" || before == "- [x]" {
-        replaceRich(prefix, NSAttributedString(string: before.hasSuffix("[x]") ? "☑ " : "☐ "))
-        return true
-      }
-      if ["-", "*", "+"].contains(before) {
-        replaceRich(prefix, NSAttributedString(string: "• "))
+      if let projection, let marker = ListProjection.conversion(before, at: prefix.location, in: storage, projection: projection) {
+        replaceRich(prefix, NSAttributedString(string: marker))
         return true
       }
       if before == ">" || (1...6).contains(before.count) && before.allSatisfy({ $0 == "#" }) {
@@ -1899,7 +1864,7 @@ extension Formatting {
   }
 
   static func slashStyle(_ action: WritingAction, in storage: NSAttributedString,
-    trigger triggerRange: NSRange, base: EditorFont
+    trigger triggerRange: NSRange, base: EditorFont, projection: EditorProjection? = nil
   ) -> (EditorReplacement, [NSAttributedString.Key: Any]?)? {
     guard triggerRange.location >= 0, triggerRange.length >= 0,
       triggerRange.location <= storage.length - triggerRange.length else { return nil }
@@ -1954,13 +1919,12 @@ extension Formatting {
       var attrs = HaruDocumentTypography.defaultTypingAttributes(base: base)
       attrs[RichRun.key("quote")] = action.marker == "> " ? "1" : "NOTE"
       postTypingAttributes = attrs
-    } else if ["- [ ] ", "• ", "1. "].contains(action.marker) {
-      let token = action.marker == "- [ ] " ? "☐ " : action.marker
-      let partNS = part.string as NSString
-      let prefix = partNS.range(of: #"^(?:[☐☑•]|\d+\.) "#, options: .regularExpression)
-      let old = prefix.location == NSNotFound ? NSRange(location: 0, length: 0) : prefix
-      part.replaceCharacters(in: old, with: token)
-      targetCaretOffset = lineRange.location + token.utf16.count + max(0, relTrigger.location - old.length)
+    } else if let command = ListProjection.styleCommand(for: action.marker, force: true) {
+      guard let mapped = ListProjection.applyPrefixes(command, to: part, caret: relTrigger.location),
+        projection?.commitListCommand(command, in: storage, at: lineRange.location, selection: triggerRange,
+          removing: triggerRange, projected: part) != false
+      else { return nil }
+      targetCaretOffset = lineRange.location + mapped
     }
 
     let caret = min(max(0, targetCaretOffset), storage.length - lineRange.length + part.length)

@@ -297,6 +297,11 @@ enum GraphAction {
       }
       override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self, name: InteractionContext.interrupted, object: nil)
+        if let window {
+          NotificationCenter.default.addObserver(self, selector: #selector(clearSceneHover),
+            name: InteractionContext.interrupted, object: window)
+        } else { clearSceneHover() }
         NotificationCenter.default.removeObserver(
           self, name: NSWindow.didChangeScreenNotification, object: nil)
         guard let window else {
@@ -418,7 +423,11 @@ enum GraphAction {
             owner: self))
       }
       func point(_ e: NSEvent) -> CGPoint { convert(e.locationInWindow, from: nil) }
-      override func mouseMoved(with e: NSEvent) { scene?.hoverAt(point(e)) }
+      @objc private func clearSceneHover() { scene?.hoverAt(nil) }
+      override func mouseMoved(with e: NSEvent) {
+        guard window?.interaction.permits(.hover, self) == true else { return clearSceneHover() }
+        scene?.hoverAt(point(e))
+      }
       override func mouseExited(with e: NSEvent) { scene?.hoverAt(nil) }
       override func mouseDown(with e: NSEvent) {
         window?.makeFirstResponder(self)

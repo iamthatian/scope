@@ -137,6 +137,16 @@ struct SearchContinuation<Record: Entity>: View {
 #endif
 
 @MainActor class Library<Record: Entity>: ObservableObject {
+  private let editorDocuments = NSMapTable<NSUUID, EditorSession.DocumentState>.strongToWeakObjects()
+
+  func editorDocument(for id: UUID) -> EditorSession.DocumentState {
+    if let sourceLibrary { return sourceLibrary.editorDocument(for: id) }
+    if let existing = editorDocuments.object(forKey: id as NSUUID) { return existing }
+    let state = EditorSession.DocumentState()
+    editorDocuments.setObject(state, forKey: id as NSUUID)
+    return state
+  }
+
   let views: ViewPreferencesStore
   private(set) weak var sourceLibrary: Library<Record>?
   private(set) weak var secondaryLibrary: Library<Record>?

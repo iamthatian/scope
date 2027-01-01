@@ -161,6 +161,7 @@ protocol Entity: Codable, Identifiable, Equatable where ID == UUID {
   var body: String { get set }
   var richVersion: SemanticVersion? { get set }
   var richBlocks: SemanticBlocks? { get set }
+  var richDocumentV3: SemanticDocumentV3? { get set }
   var attachments: [String: AttachmentRecord]? { get set }
   var embeds: [DocumentEmbed]? { get set }
   var revision: Int { get set }
@@ -210,6 +211,7 @@ struct Todo: Pinnable {
   var body = ""
   var richVersion: SemanticVersion?
   var richBlocks: SemanticBlocks?
+  var richDocumentV3: SemanticDocumentV3?
   var attachments: [String: AttachmentRecord]?
   var embeds: [DocumentEmbed]?
   mutating func clearLegacyGroup() { project = "" }
@@ -266,6 +268,7 @@ struct Note: Pinnable, Written {
   var body = ""
   var richVersion: SemanticVersion?
   var richBlocks: SemanticBlocks?
+  var richDocumentV3: SemanticDocumentV3?
   var attachments: [String: AttachmentRecord]?
   var embeds: [DocumentEmbed]?
   mutating func clearLegacyGroup() { folder = "" }
@@ -350,6 +353,7 @@ struct Entry: Written {
   var body = ""
   var richVersion: SemanticVersion?
   var richBlocks: SemanticBlocks?
+  var richDocumentV3: SemanticDocumentV3?
   var attachments: [String: AttachmentRecord]?
   var embeds: [DocumentEmbed]?
   var trashed = false
@@ -1679,6 +1683,7 @@ extension Todo {
     body = try box.decode(type(of: body), forKey: .body)
     richVersion = try box.decodeIfPresent(SemanticVersion.self, forKey: .richVersion)
     richBlocks = try box.decodeIfPresent(SemanticBlocks.self, forKey: .richBlocks)
+    richDocumentV3 = try box.decodeIfPresent(SemanticDocumentV3.self, forKey: .richDocumentV3)
     attachments = try box.decodeIfPresent([String: AttachmentRecord].self, forKey: .attachments)
     embeds = try box.decodeIfPresent([DocumentEmbed].self, forKey: .embeds)
     project = try box.decode(type(of: project), forKey: .project)

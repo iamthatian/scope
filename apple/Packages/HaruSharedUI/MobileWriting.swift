@@ -21,6 +21,126 @@
       (delegate as? WritingSession)?.undoBridge ?? super.undoManager
     }
 
+    let gutterButton = UIButton(type: .system)
+    private(set) var moveOffset: Int?
+    private var hoveredOffset: Int?
+    var draggingBlock = false { didSet { setNeedsLayout() } }
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+      super.init(frame: frame, textContainer: textContainer)
+      // Keep a stable, permanent leading gutter so the insertion affordance
+      // never covers editable text or changes the line layout when it appears.
+      var insets = textContainerInset
+      insets.left = max(insets.left, 28)
+      textContainerInset = insets
+      var configuration = UIButton.Configuration.plain()
+      configuration.image = UIImage(systemName: "plus")
+      configuration.baseForegroundColor = .secondaryLabel
+      configuration.background.backgroundColor = .secondarySystemBackground
+      configuration.cornerStyle = .capsule
+      gutterButton.configuration = configuration
+      gutterButton.accessibilityLabel = "Insert block"
+      gutterButton.addTarget(self, action: #selector(insertFromGutter), for: .touchUpInside)
+      gutterButton.alpha = 0
+      addSubview(gutterButton)
+      registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitPreferredContentSizeCategory.self,
+        UITraitAccessibilityContrast.self]) { (view: BodyTextView, _: UITraitCollection) in
+        guard view.window != nil, let session = view.delegate as? WritingSession else { return }
+        view.style(source: session.source)
+        view.setNeedsLayout()
+      }
+      addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(gutterHover(_:))))
+    }
+
+    func installBlockDragging(_ session: WritingSession) {
+      let drag = UIDragInteraction(delegate: session)
+      drag.isEnabled = true
+      gutterButton.addInteraction(drag)
+      addInteraction(UIDropInteraction(delegate: session))
+    }
+
+    @objc private func gutterHover(_ gesture: UIHoverGestureRecognizer) {
+      guard !draggingBlock else { return }
+      let point = gesture.location(in: self)
+      if gesture.state == .began || gesture.state == .changed {
+        if gutterButton.alpha > 0 && gutterButton.frame.contains(point) { return }
+        hoveredOffset = closestPosition(to: point).map { offset(from: beginningOfDocument, to: $0) }
+      } else {
+        hoveredOffset = nil
+      }
+      updateGutter()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func showGutterControl(_ button: UIButton, _ visible: Bool) {
+      button.isUserInteractionEnabled = visible
+      let alpha: CGFloat = visible ? 1 : 0
+      guard button.alpha != alpha else { return }
+      if UIAccessibility.isReduceMotionEnabled {
+        button.alpha = alpha
+      } else {
+        UIView.animate(withDuration: 0.1, delay: 0,
+          options: [.beginFromCurrentState, .allowUserInteraction]) { button.alpha = alpha }
+      }
+    }
+
+    @objc private func insertFromGutter() {
+      guard moveOffset == nil, markedTextRange == nil, let session = delegate as? WritingSession else { return }
+      session.perform(.insert)
+    }
+
+    private func updateGutter() {
+      let range = selectedRange
+      let logicalLength = HaruBlockSentinel.logicalLength(of: textStorage)
+      guard isEditable, markedTextRange == nil, (delegate as? WritingSession)?.source == false,
+        window?.isKeyWindow == true, textContainerInset.left >= 26, bounds.width >= 28,
+        range.location <= logicalLength else {
+        moveOffset = nil
+        hoveredOffset = nil
+        showGutterControl(gutterButton, false)
+        return
+      }
+      guard !draggingBlock else { return }
+      let text = textStorage.mutableString
+      func nonemptyLine(_ offset: Int) -> Int? {
+        guard offset <= logicalLength else { return nil }
+        let line = text.lineRange(for: NSRange(location: offset, length: 0))
+        let length = min(NSMaxRange(line), logicalLength) - line.location
+        guard length > 0, !text.substring(with: NSRange(location: line.location, length: length))
+          .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return line.location
+      }
+      let hover = hoveredOffset.flatMap(nonemptyLine)
+      let target = hover ?? nonemptyLine(range.location)
+      guard hover != nil || (isFirstResponder && range.length == 0),
+        let caret = position(from: beginningOfDocument, offset: target ?? range.location) else {
+        moveOffset = nil
+        showGutterControl(gutterButton, false)
+        return
+      }
+      let frame = CGRect(x: textContainerInset.left - 26, y: caretRect(for: caret).midY - 12,
+        width: 24, height: 24)
+      let move = target != nil
+      moveOffset = target
+      let motion = !UIAccessibility.isReduceMotionEnabled && gutterButton.alpha > 0
+      if gutterButton.frame != frame {
+        UIView.animate(withDuration: motion && !isDragging && !isDecelerating ? 0.14 : 0,
+          delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+          self.gutterButton.frame = frame
+        }
+      }
+      let label = move ? "Move block" : "Insert block"
+      if gutterButton.accessibilityLabel != label {
+        gutterButton.accessibilityLabel = label
+        UIView.transition(with: gutterButton, duration: motion ? 0.12 : 0,
+          options: [.transitionCrossDissolve, .beginFromCurrentState, .allowUserInteraction]) {
+          self.gutterButton.configuration?.image = UIImage(systemName: move ? "line.3.horizontal" : "plus")
+        }
+      }
+      showGutterControl(gutterButton, true)
+    }
+
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
       if markedTextRange == nil, isEditable, presses.count == 1, let key = presses.first?.key,
         let session = delegate as? WritingSession, !session.source {
@@ -48,9 +168,19 @@
           }
         }
         if key.keyCode == .keyboardTab, mods.isEmpty || mods == .shift {
-          if let patch = EditorKeyboard.tab(in: textStorage, selection: selectedRange, backwards: mods == .shift,
-            acceptSuggestion: { session.suggestions.handle(.accept) }) {
+          let backwards = mods == .shift
+          var acceptedSuggestion = false
+          if let patch = EditorKeyboard.tab(in: textStorage, selection: selectedRange, backwards: backwards,
+            projection: projection, acceptSuggestion: {
+              acceptedSuggestion = session.suggestions.handle(.accept)
+              return acceptedSuggestion
+            }) {
             session.applyReplacement(self, patch)
+            return
+          }
+          if acceptedSuggestion { return }
+          if EditorKeyboard.shouldTraverseFocus(in: textStorage, selection: selectedRange, backwards: backwards) {
+            super.pressesBegan(presses, with: event)
           }
           return
         }
@@ -78,6 +208,7 @@
     }
     override func layoutSubviews() {
       super.layoutSubviews()
+      updateGutter()
       (delegate as? WritingSession)?.suggestions.present(self)
     }
     var attachImage: ((Data) -> Void)?
@@ -174,8 +305,6 @@
     }
     override var keyCommands: [UIKeyCommand]? {
       guard markedTextRange == nil else { return super.keyCommands }
-      let back = UIKeyCommand(input: "\t", modifierFlags: .shift, action: #selector(outdent))
-      back.discoverabilityTitle = "Outdent"
       let find = UIKeyCommand(input: "f", modifierFlags: [.command, .alternate], action: #selector(showWritingFindAndReplace))
       find.discoverabilityTitle = "Find and replace"
       let standard = [find] + (super.keyCommands ?? [])
@@ -190,12 +319,7 @@
         key.wantsPriorityOverSystemBehavior = true
         return key
       }
-      return commands + [back] + standard
-    }
-    @objc private func outdent() {
-      guard let session = delegate as? WritingSession, !session.source, markedTextRange == nil
-      else { return }
-      if !session.edit("back") { session.edit("outdent") }
+      return commands + standard
     }
     var restoreOnce: ((UITextView) -> Void)?
     private let renders = RenderSession()
@@ -390,11 +514,11 @@
         DiagramViewer.open(vector, from:presenter)
         return
       }
-      guard let index = checkIndex(gesture),
-        let start = position(from: beginningOfDocument, offset: index),
-        let end = position(from: start, offset: 1),
-        let range = textRange(from: start, to: end) else { return }
-      replace(range, withText: text(in: range) == "☐" ? "☑" : "☐")
+      guard let index = checkIndex(gesture), let session = delegate as? WritingSession,
+        !session.source, !session.applying,
+        let patch = ListProjection.toggle(at: index, in: textStorage, selection: selectedRange,
+          projection: projection) else { return }
+      session.applyReplacement(self, patch)
     }
 
     private var fenced = false
@@ -412,7 +536,7 @@
         else { return false }
         return firstRect(for:range).intersects(bounds)
       }, dark: traitCollection.userInterfaceStyle == .dark, font: base, width: bounds.width > 32 ? bounds.width : 340,
-                            local: inlineFile, scope: range) { [weak self] _ in
+                            local: inlineFile, scope: range, repaint: { [weak self] in self?.setNeedsDisplay() }) { [weak self] _ in
         self?.setNeedsLayout()
         self?.invalidateIntrinsicContentSize()
       }
@@ -506,28 +630,45 @@
     }
   }
 
-  @MainActor private final class WritingSession: NSObject, ObservableObject, UITextViewDelegate, UIGestureRecognizerDelegate {
+  @MainActor private final class WritingSession: NSObject, ObservableObject, UITextViewDelegate,
+    UIGestureRecognizerDelegate, UIDragInteractionDelegate, UIDropInteractionDelegate {
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
       guard let view = gestureRecognizer.view as? BodyTextView else { return false }
-      if gestureRecognizer === structuralPan {
-        return !source && view.isEditable && view.markedTextRange == nil
-      }
       return view.writingObject(gestureRecognizer) != nil || view.diagram(gestureRecognizer) != nil
         || view.checkIndex(gestureRecognizer) != nil
         || view.pointIsBelowTrailingCodeBlock(gestureRecognizer.location(in: view))
     }
-    weak var view: UITextView?
-    /// Two-finger vertical drag on touch surfaces: the direct equivalent of
-    /// hovering a paragraph handle and dragging it on macOS. Document content
-    /// stays unchanged until the drop commits one isolated history transaction.
-    weak var structuralPan: UIPanGestureRecognizer?
-    private struct StructuralDragOverlay {
-      let source: BlockDropResolver.StructuralBlock
-      let guide: UIView
-      let preview: UILabel
-      let scrollWasEnabled: Bool
+    weak var view: UITextView? {
+      didSet {
+        editorHistory.projection = (view as? BodyTextView)?.projection
+        editorHistory.replayInView = { [weak self] event, undo in
+          guard let self, let view = self.view, view.window != nil else { return nil }
+          guard view.isEditable, view.markedTextRange == nil, !self.source else { return false }
+          return self.replayHistoryEvent(event, isUndo: undo, in: view)
+        }
+      }
     }
-    private var structuralOverlay: StructuralDragOverlay?
+    private var nativeGutterGuide: UIView?
+
+    @MainActor private final class GutterDragContext {
+      weak var sourceView: BodyTextView?
+      weak var sourceSession: WritingSession?
+      let source: BlockDropResolver.StructuralBlock
+      let generation: UInt64
+
+      init(view: BodyTextView, session: WritingSession, source: BlockDropResolver.StructuralBlock) {
+        sourceView = view
+        sourceSession = session
+        self.source = source
+        generation = session.transactions.generation
+      }
+
+      func isValid(for destination: BodyTextView, session: WritingSession) -> Bool {
+        sourceView === destination && sourceSession === session && destination.isEditable
+          && destination.window?.isKeyWindow == true && destination.markedTextRange == nil && !session.source
+          && session.transactions.generation == generation
+      }
+    }
 
     @MainActor func structuralRangeRect(_ range: NSRange, in view: UITextView) -> CGRect? {
       guard let start = view.position(from: view.beginningOfDocument, offset: min(max(0, range.location), (view.text as NSString).length)) else {
@@ -548,127 +689,100 @@
       return startRect
     }
 
-    @MainActor @objc func handleStructuralPan(_ gesture: UIPanGestureRecognizer) {
-      guard let raw = gesture.view as? UITextView, let body = raw as? BodyTextView else { return }
-      handleStructuralGesture(gesture, in: body)
+    func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
+      guard let view = view as? BodyTextView, view.isEditable, !source,
+        view.markedTextRange == nil else { return [] }
+      let logicalLength = HaruBlockSentinel.logicalLength(of: view.textStorage)
+      guard logicalLength > 0,
+        let offset = view.moveOffset, offset < logicalLength,
+        let block = BlockDropResolver.structuralBlock(
+          at: offset,
+          in: view.textStorage, logicalLength: logicalLength, isEditable: true)
+      else { return [] }
+      let context = GutterDragContext(view: view, session: self, source: block)
+      view.draggingBlock = true
+      session.localContext = context
+      let item = UIDragItem(itemProvider: NSItemProvider())
+      item.localObject = context
+      return [item]
     }
 
-    @MainActor private func handleStructuralGesture(_ gesture: UIGestureRecognizer, in view: BodyTextView) {
-      guard view.isEditable, !source, view.markedTextRange == nil else {
-        endStructuralOverlay(in: view)
-        return
-      }
-      let point = gesture.location(in: view)
-      switch gesture.state {
-      case .began:
-        let logicalLength = HaruBlockSentinel.logicalLength(of: view.textStorage)
-        guard logicalLength > 0 else { return }
-        let offset: Int
-        if let position = view.closestPosition(to: point) {
-          offset = view.offset(from: view.beginningOfDocument, to: position)
-        } else {
-          offset = 0
-        }
-        guard let block = BlockDropResolver.structuralBlock(
-          at: min(max(0, offset), logicalLength - 1),
-          in: view.textStorage,
-          logicalLength: logicalLength,
-          isEditable: true
-        ) else { return }
-        let guide = UIView()
-        guide.backgroundColor = .tintColor
-        guide.layer.cornerRadius = 1.5
-        guide.isUserInteractionEnabled = false
-        guide.isHidden = true
-        view.addSubview(guide)
-        let preview = UILabel()
-        preview.numberOfLines = 2
-        preview.font = .preferredFont(forTextStyle: .callout)
-        preview.textColor = .label
-        preview.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.96)
-        preview.layer.cornerRadius = 8
-        preview.layer.masksToBounds = true
-        preview.textAlignment = .natural
-        preview.isUserInteractionEnabled = false
-        let storageText = view.textStorage
-        let contentEnd = min(NSMaxRange(block.blockRange), storageText.length)
-        preview.text = (storageText.string as NSString)
-          .substring(with: NSRange(location: block.blockRange.location, length: max(0, contentEnd - block.blockRange.location)))
-          .trimmingCharacters(in: .whitespacesAndNewlines)
-        preview.frame = CGRect(x: point.x + 12, y: point.y + 12, width: min(240, max(120, view.bounds.width - 48)), height: 40)
-        view.addSubview(preview)
-        structuralOverlay = StructuralDragOverlay(
-          source: block, guide: guide, preview: preview, scrollWasEnabled: view.isScrollEnabled)
-        view.isScrollEnabled = false
-        updateStructuralOverlay(point: point, in: view)
-      case .changed:
-        updateStructuralOverlay(point: point, in: view)
-      case .ended:
-        guard let overlay = structuralOverlay else { return }
-        let storage = view.textStorage
-        let logicalLength = HaruBlockSentinel.logicalLength(of: storage)
-        let gap = BlockDropResolver.resolveDropGap(
-          at: point.y,
-          sourceBlock: overlay.source.moveRange,
-          in: storage,
-          logicalLength: logicalLength,
-          rectForRange: { [weak self, weak view] range in
-            guard let self, let view else { return nil }
-            return self.structuralRangeRect(range, in: view)
-          }
-        )
-        let visible = view.bounds.insetBy(dx: -48, dy: -48).contains(point)
-        let source = overlay.source
-        endStructuralOverlay(in: view)
-        if let gap, visible {
-          moveStructuralRange(source.moveRange, to: gap.insertionOffset, in: view)
-        }
-      default:
-        endStructuralOverlay(in: view)
-      }
+    func dragInteraction(_ interaction: UIDragInteraction, sessionAllowsMoveOperation session: UIDragSession) -> Bool {
+      true
     }
 
-    @MainActor private func updateStructuralOverlay(point: CGPoint, in view: UITextView) {
-      guard let overlay = structuralOverlay else { return }
-      let storage = view.textStorage
-      let logicalLength = HaruBlockSentinel.logicalLength(of: storage)
+    func dragInteraction(_ interaction: UIDragInteraction, session: UIDragSession, didEndWith operation: UIDropOperation) {
+      clearNativeGutterGuide()
+      (session.localContext as? GutterDragContext)?.sourceView?.draggingBlock = false
+      session.localContext = nil
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+      session.localDragSession != nil
+        && session.items.contains { $0.localObject is GutterDragContext }
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+      guard let view = view as? BodyTextView,
+        let context = session.items.compactMap({ $0.localObject as? GutterDragContext }).first,
+        context.isValid(for: view, session: self)
+      else { clearNativeGutterGuide(); return UIDropProposal(operation: .cancel) }
+      let source = context.source
+      let point = session.location(in: view)
+      let logicalLength = HaruBlockSentinel.logicalLength(of: view.textStorage)
       let gap = BlockDropResolver.resolveDropGap(
-        at: point.y,
-        sourceBlock: overlay.source.moveRange,
-        in: storage,
+        at: point.y, sourceBlock: source.moveRange, in: view.textStorage,
         logicalLength: logicalLength,
         rectForRange: { [weak self, weak view] range in
           guard let self, let view else { return nil }
           return self.structuralRangeRect(range, in: view)
-        }
-      )
+        })
       if let gap {
-        let inset = view.textContainerInset
-        overlay.guide.isHidden = false
-        overlay.guide.frame = CGRect(
-          x: inset.left,
-          y: max(2, gap.guideY),
-          width: max(24, view.bounds.width - inset.left - inset.right),
-          height: 3
-        )
+        let guide = nativeGutterGuide ?? UIView()
+        nativeGutterGuide = guide
+        guide.backgroundColor = .tintColor
+        guide.layer.cornerRadius = 1.5
+        guide.isUserInteractionEnabled = false
+        if guide.superview == nil { view.addSubview(guide) }
+        guide.frame = CGRect(x: view.textContainerInset.left, y: max(2, gap.guideY),
+          width: max(24, view.bounds.width - view.textContainerInset.left - view.textContainerInset.right), height: 3)
+        guide.isHidden = false
       } else {
-        overlay.guide.isHidden = true
+        nativeGutterGuide?.isHidden = true
       }
-      let size = overlay.preview.sizeThatFits(CGSize(width: min(240, max(120, view.bounds.width - 48)), height: 80))
-      overlay.preview.frame = CGRect(
-        x: min(max(8, point.x + 12), max(8, view.bounds.width - size.width - 8)),
-        y: point.y + 12,
-        width: size.width,
-        height: size.height
-      )
+      return UIDropProposal(operation: gap == nil ? .cancel : .move)
     }
 
-    @MainActor private func endStructuralOverlay(in view: UITextView) {
-      guard let overlay = structuralOverlay else { return }
-      overlay.guide.removeFromSuperview()
-      overlay.preview.removeFromSuperview()
-      view.isScrollEnabled = overlay.scrollWasEnabled
-      structuralOverlay = nil
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidExit session: UIDropSession) {
+      clearNativeGutterGuide()
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnd session: UIDropSession) {
+      clearNativeGutterGuide()
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
+      guard let view = view as? BodyTextView,
+        let context = session.items.compactMap({ $0.localObject as? GutterDragContext }).first,
+        context.isValid(for: view, session: self)
+      else { clearNativeGutterGuide(); return }
+      let source = context.source
+      let point = session.location(in: view)
+      let logicalLength = HaruBlockSentinel.logicalLength(of: view.textStorage)
+      let gap = BlockDropResolver.resolveDropGap(
+        at: point.y, sourceBlock: source.moveRange, in: view.textStorage,
+        logicalLength: logicalLength,
+        rectForRange: { [weak self, weak view] range in
+          guard let self, let view else { return nil }
+          return self.structuralRangeRect(range, in: view)
+        })
+      clearNativeGutterGuide()
+      if let gap { _ = moveStructuralRange(source.moveRange, to: gap.insertionOffset, in: view) }
+    }
+
+    private func clearNativeGutterGuide() {
+      nativeGutterGuide?.removeFromSuperview()
+      nativeGutterGuide = nil
     }
 
     /// Commits one structural range move as a single isolated history transaction,
@@ -729,7 +843,7 @@
         linkBody = view.text
         insertingLink = true
       } else {
-        if let (range, part) = Formatting.styled(view.textStorage, selection: view.selectedRange, action: action) {
+        if let (range, part) = Formatting.styled(view.textStorage, selection: view.selectedRange, action: action, projection: (view as? BodyTextView)?.projection) {
           replaceRich(view, range, part, select: true, origin: .userToolbar, intent: .formatting, policy: .isolate)
         }
       }
@@ -791,7 +905,7 @@
     fileprivate func replayChanged() { transactions.replayChanged() }
 
     fileprivate func resetHistory(_ view: UITextView) {
-      editorHistory.clear()
+      editorHistory.reset()
       transactions.reset()
       pendingNativeEdit = nil
       compositionOrigin = nil
@@ -1061,7 +1175,7 @@
         if next[.foregroundColor] == nil { next[.foregroundColor] = clean[.foregroundColor] }
       case .quote:
         next.removeValue(forKey: RichRun.key("heading"))
-        let ns = (storage as? NSMutableAttributedString)?.mutableString ?? (storage.string as NSString)
+        let ns = storage.mutableString
         let startsParagraph = loc > 0 && ns.character(at: loc - 1) == 10
         let paragraphStart = startsParagraph
           ? loc
@@ -1123,7 +1237,9 @@
       }
       changed = replaySpan
       replaySpan = nil
-      let target = isUndo ? event.selectionBefore : event.selectionAfter
+      let target = editorHistory.originatedHere(event)
+        ? (isUndo ? event.selectionBefore : event.selectionAfter)
+        : SelectionBookmark(range: view.selectedRange)
       let clamped = target.clamped(to: HaruBlockSentinel.logicalLength(of: view.textStorage))
       let restored = clamped.nsRange.flatMap { range in
         NSMaxRange(range) <= view.textStorage.length ? range : nil
@@ -1411,7 +1527,11 @@
     var embedRange: NSRange?
     var embedInitialQuery = ""
     func textViewDidChangeSelection(_ textView: UITextView) {
-      let clamped = HaruBlockSentinel.clampRange(textView.selectedRange, in: textView.textStorage)
+      var clamped = HaruBlockSentinel.clampRange(textView.selectedRange, in: textView.textStorage)
+      if !source, !applying, textView.markedTextRange == nil, pendingNativeEdit == nil {
+        clamped = ListProjection.protectedSelection(clamped, previous: lastKnownSelection ?? clamped,
+          in: textView.textStorage)
+      }
       if clamped != textView.selectedRange {
         textView.selectedRange = clamped
       }
@@ -1430,22 +1550,35 @@
         suggestions.validate()
         (textView as? BodyTextView)?.tools.update(textView)
         (textView as? BodyTextView)?.updateMarkers(focused: true)
+        textView.setNeedsLayout()
       }
     }
     func textViewDidBeginEditing(_ textView: UITextView) {
       editing = true
       (textView as? BodyTextView)?.tools.update(textView)
       (textView as? BodyTextView)?.updateMarkers(focused: true)
+      textView.setNeedsLayout()
     }
     func textViewDidEndEditing(_ textView: UITextView) {
       editing = false
       suggestions.dismiss()
       (textView as? BodyTextView)?.updateMarkers(focused: false)
+      textView.setNeedsLayout()
     }
     func textView(
       _ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String
     ) -> Bool {
       guard !applying, replay == nil else { return true }
+      if !source, view.markedTextRange == nil, compositionOrigin == nil,
+        !ListProjection.permitsNativeEdit(range, in: view.textStorage) {
+        if text.isEmpty, range.length == 1, NSMaxRange(range) == view.selectedRange.location,
+          let body = view as? BodyTextView,
+          let patch = ListProjection.backspace(in: view.textStorage, selection: view.selectedRange, projection: body.projection) {
+          applyReplacement(view, patch)
+          sanitizeTypingAttributes(in: view)
+        }
+        return false
+      }
       changed = NSRange(location: range.location, length: text.utf16.count)
       if allowsHistoryRecording, view.markedTextRange == nil, compositionOrigin == nil,
         range.location != NSNotFound, NSMaxRange(range) <= view.textStorage.length
@@ -1526,7 +1659,7 @@
         }
       }
       let multiCharacter = text.utf16.count > 1
-      if Formatting.input(text, in: view.textStorage, target: range,
+      if Formatting.input(text, in: view.textStorage, target: range, projection: (view as? BodyTextView)?.projection,
         replaceRich: { range, replacement in
           if multiCharacter {
             self.replaceRich(view, range, replacement, origin: .paste, intent: .paste, policy: .isolate)
@@ -1537,7 +1670,7 @@
         setMark: { view.typingAttributes[$0] = $1 }) { return false }
       if text == "\t" {
         if let patch = EditorKeyboard.tab(in: view.textStorage, selection: range, backwards: false,
-          acceptSuggestion: { range == view.selectedRange && suggestions.handle(.accept) }) {
+          projection: (view as? BodyTextView)?.projection, acceptSuggestion: { range == view.selectedRange && suggestions.handle(.accept) }) {
           applyReplacement(view, patch)
         }
         return false
@@ -1548,6 +1681,14 @@
     @discardableResult func edit(_ command: String, target: String? = nil, label: String? = nil, copied: ((String) -> Void)? = nil)
       -> Bool
     {
+      if !source, command == "indent" || command == "outdent" {
+        guard let view = view as? BodyTextView, view.isEditable, view.markedTextRange == nil, !applying,
+          let patch = EditorKeyboard.tab(in: view.textStorage, selection: view.selectedRange,
+            backwards: command == "outdent", projection: view.projection, acceptSuggestion: { false })
+        else { return false }
+        applyReplacement(view, patch)
+        return true
+      }
       if !source, ["template","footnote","formula","row","column"].contains(command) {
         guard let view, view.markedTextRange == nil, view.isEditable, !applying,
           let (range, part) = Formatting.insertion(command, label: label, storage: view.textStorage, selection: view.selectedRange) else { return false }
@@ -1639,15 +1780,12 @@
     func makeUIView(context: Context) -> UITextView {
       HaruAttachmentViewProvider.register()
       let view = BodyTextView()
+      view.projection.bind(to: library, record: record)
+      view.isEditable = context.environment.isEnabled && view.projection.supportsEditing
       let tap = UITapGestureRecognizer(target: view, action: #selector(BodyTextView.tapCheck(_:)))
       tap.delegate = session
       view.addGestureRecognizer(tap)
-      let structuralPan = UIPanGestureRecognizer(target: session, action: #selector(WritingSession.handleStructuralPan(_:)))
-      structuralPan.minimumNumberOfTouches = 2
-      structuralPan.maximumNumberOfTouches = 2
-      structuralPan.delegate = session
-      view.addGestureRecognizer(structuralPan)
-      session.structuralPan = structuralPan
+      view.installBlockDragging(session)
       view.caretMarkers = nil
       view.backgroundColor = .clear
       view.attachImage = attachImage
@@ -1720,7 +1858,7 @@
             return
           }
           guard let (patch, attributes) = Formatting.slashStyle(style, in: view.textStorage,
-            trigger: range, base: view.font ?? .preferredFont(forTextStyle: .body)) else { return }
+            trigger: range, base: view.font ?? .preferredFont(forTextStyle: .body), projection: view.projection) else { return }
           session.applyReplacement(view, patch, origin: .slashCommand, intent: .slashCommand, policy: .isolate)
           if let attributes { view.typingAttributes = attributes }
         } else {
@@ -1808,10 +1946,18 @@
       let doc = session.document(text, runs: library.item(record)?.richRuns, embeds: embeds)
       let embeds = doc.embeds
       guard let bodyView = view as? BodyTextView else { return }
+      bodyView.projection.bind(to: library, record: record)
+      bodyView.isEditable = context.environment.isEnabled && bodyView.projection.supportsEditing
       let offset = view.contentOffset
       let installed = bodyView.projection.install(doc, in: view.textStorage, selection: view.selectedRange, prepare: {
         session.suggestions.dismiss()
         session.applying = true
+        if let ledger = bodyView.projection.sharedLedger {
+          if let before = ledger.projectedBody, before != doc.body {
+            session.editorHistory.mapThroughExternalEdit(EditorHistory.positionMap(from: before, to: doc.body))
+          }
+          ledger.projectedBody = doc.body
+        }
         session.resetHistory(view)
       }, restore: { range in
         bodyView.syncEmbeds(embeds)
@@ -2408,12 +2554,7 @@
     view.delegate = session
     session.view = view
     session.suggestions.storage = view.textStorage
-    let structuralPan = UIPanGestureRecognizer(target: session, action: #selector(WritingSession.handleStructuralPan(_:)))
-    structuralPan.minimumNumberOfTouches = 2
-    structuralPan.maximumNumberOfTouches = 2
-    structuralPan.delegate = session
-    view.addGestureRecognizer(structuralPan)
-    session.structuralPan = structuralPan
+    view.installBlockDragging(session)
     return (view, session)
   }
 #endif

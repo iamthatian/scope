@@ -72,8 +72,13 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::migrations::migrate_v1_rows(&tx, self.domain, self.table)?;
-        let count = rebuild(&tx, self.domain, self.table)?;
-        crate::migrations::reprocess_quarantined_packets(&tx, self.domain, self.table)?;
+        let count = rebuild(&tx, self.domain, self.table, self.editor_v3_enabled)?;
+        crate::migrations::reprocess_quarantined_packets(
+            &tx,
+            self.domain,
+            self.table,
+            self.editor_v3_enabled,
+        )?;
         tx.commit()?;
         self.ranked.get_mut().take();
         Ok(count)
@@ -93,6 +98,13 @@ fn compare(row: &Value, head: &Value) -> std::result::Result<(), &'static str> {
     }
     if attachments::embeds(row) != attachments::embeds(head) {
         return Err("embed positions or references");
+    }
+    if row["richVersion"] == 3 {
+        return if row["richDocumentV3"] == head["richDocumentV3"] {
+            Ok(())
+        } else {
+            Err("semantic document")
+        };
     }
     // Loro omits empty maps. Missing and empty collections are equivalent.
     for key in ["attachments", "board"] {
@@ -137,7 +149,10 @@ pub(super) fn prepare(tx: &Transaction) -> Result<()> {
         .collect::<rusqlite::Result<_>>()?;
     drop(cols);
     if !existing.iter().any(|c| c == "reason_code") {
-        tx.execute("ALTER TABLE document_recovery ADD COLUMN reason_code TEXT", [])?;
+        tx.execute(
+            "ALTER TABLE document_recovery ADD COLUMN reason_code TEXT",
+            [],
+        )?;
     }
     if !existing.iter().any(|c| c == "state") {
         tx.execute("ALTER TABLE document_recovery ADD COLUMN state TEXT", [])?;
@@ -158,18 +173,19 @@ fn project(
     id: &str,
     rev: i64,
     snapshot: Option<&[u8]>,
+    allow_v3: bool,
 ) -> std::result::Result<Value, (RecoveryReason, &'static str)> {
     let bytes = snapshot.ok_or((RecoveryReason::InvalidReplica, "Missing history"))?;
-    let doc =
-        Document::restore(Some(bytes)).map_err(|_| (RecoveryReason::InvalidReplica, "Unreadable history"))?;
-    if doc.rich_version().is_some_and(|v| v > 2) {
+    let doc = Document::restore(Some(bytes))
+        .map_err(|_| (RecoveryReason::InvalidReplica, "Unreadable history"))?;
+    if doc.rich_version().is_some_and(|v| v > 2) && !allow_v3 {
         return Err((
             RecoveryReason::RequiresNewerClient,
             "Requires newer version of Haru",
         ));
     }
     let head = doc
-        .project(domain, id, rev)
+        .project_with_v3(domain, id, rev, allow_v3)
         .map_err(|_| (RecoveryReason::InvalidReplica, "Unreadable document"))?;
     haru_model::validate(domain, &head)
         .map_err(|_| (RecoveryReason::InvalidReplica, "Invalid history projection"))?;
@@ -196,7 +212,7 @@ fn invalidate(tx: &Transaction) -> Result<()> {
 // Re-check isolated snapshots on explicit retry or a subsequent format
 // upgrade. Auto-resolve tickets when the preserved local record (including
 // migrated V1 content) is semantically equivalent to the verified replica head.
-fn retry_isolated(tx: &Transaction, domain: Domain, table: &str) -> Result<bool> {
+fn retry_isolated(tx: &Transaction, domain: Domain, table: &str, allow_v3: bool) -> Result<bool> {
     let mut query = tx.prepare(
         "SELECT r.ticket,r.entity,r.revision,r.pending_revision,r.original,r.readable,d.snapshot
         FROM document_recovery r JOIN documents d ON d.id=r.entity
@@ -219,7 +235,7 @@ fn retry_isolated(tx: &Transaction, domain: Domain, table: &str) -> Result<bool>
 
     let mut changed = false;
     for (ticket, id, rev, pending_rev, original, was_readable, snapshot) in candidates {
-        let Ok(head) = project(domain, &id, rev, Some(&snapshot)) else {
+        let Ok(head) = project(domain, &id, rev, Some(&snapshot), allow_v3) else {
             continue;
         };
         let normalized = normalize_original(domain, &original);
@@ -244,7 +260,7 @@ fn retry_isolated(tx: &Transaction, domain: Domain, table: &str) -> Result<bool>
                 "UPDATE document_recovery SET readable=1, resolved=1, state=? WHERE ticket=?",
                 params![RecoveryState::Resolved.as_str(), ticket],
             )?;
-            let _ = crate::replication::apply(tx, domain, table, &id);
+            let _ = crate::replication::apply_with_v3(tx, domain, table, &id, allow_v3);
             changed = true;
         } else if !was_readable {
             tx.execute(
@@ -271,7 +287,12 @@ fn retry_isolated(tx: &Transaction, domain: Domain, table: &str) -> Result<bool>
     Ok(changed)
 }
 
-pub(super) fn rebuild(tx: &Transaction, domain: Domain, table: &str) -> Result<usize> {
+pub(super) fn rebuild(
+    tx: &Transaction,
+    domain: Domain,
+    table: &str,
+    allow_v3: bool,
+) -> Result<usize> {
     // Enumerate IDs first. Repairing a row while scanning its table can
     // otherwise skip a neighbor or encounter the same row twice.
     let ids = tx
@@ -281,7 +302,7 @@ pub(super) fn rebuild(tx: &Transaction, domain: Domain, table: &str) -> Result<u
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut read = tx.prepare(&format!("SELECT revision,data FROM {table} WHERE id=?"))?;
-    let mut changed = retry_isolated(tx, domain, table)?;
+    let mut changed = retry_isolated(tx, domain, table, allow_v3)?;
     let mut count = 0;
     for id in ids {
         if paused(tx, &id)? {
@@ -299,7 +320,7 @@ pub(super) fn rebuild(tx: &Transaction, domain: Domain, table: &str) -> Result<u
         let row = stored
             .as_ref()
             .and_then(|s| serde_json::from_str::<Value>(&s.1).ok());
-        let head = project(domain, &id, rev, snapshot.as_deref());
+        let head = project(domain, &id, rev, snapshot.as_deref(), allow_v3);
         let (reason_code, state, reason) = match (&row, &head) {
             (_, Err((code, reason))) => (
                 *code,
@@ -428,15 +449,13 @@ impl Store {
                 let current = r.get::<_, Option<String>>(6)?;
                 let readable = r.get::<_, bool>(5)?;
                 let reason = r.get::<_, String>(3)?;
-                let reason_code = r
-                    .get::<_, Option<String>>(7)?
-                    .unwrap_or_else(|| {
-                        if readable {
-                            RecoveryReason::DivergentContent.as_str().to_owned()
-                        } else {
-                            RecoveryReason::InvalidReplica.as_str().to_owned()
-                        }
-                    });
+                let reason_code = r.get::<_, Option<String>>(7)?.unwrap_or_else(|| {
+                    if readable {
+                        RecoveryReason::DivergentContent.as_str().to_owned()
+                    } else {
+                        RecoveryReason::InvalidReplica.as_str().to_owned()
+                    }
+                });
                 let state = r
                     .get::<_, Option<String>>(8)?
                     .unwrap_or_else(|| RecoveryState::NeedsReview.as_str().to_owned());
@@ -546,7 +565,14 @@ impl Store {
             tx.query_row("SELECT snapshot FROM documents WHERE id=?", [&id], |r| {
                 r.get(0)
             })?;
-        let head = project(self.domain, &id, rev, Some(&snapshot)).map_err(|(_, e)| e)?;
+        let head = project(
+            self.domain,
+            &id,
+            rev,
+            Some(&snapshot),
+            self.editor_v3_enabled,
+        )
+        .map_err(|(_, e)| e)?;
         compare(&row, &head)?;
         tx.execute(
             "UPDATE document_recovery SET resolved=1, state=? WHERE ticket=?",
@@ -568,6 +594,7 @@ impl Store {
                 "body",
                 "richVersion",
                 "richBlocks",
+                "richDocumentV3",
                 "embeds",
                 "attachments",
                 "board",
@@ -592,7 +619,13 @@ impl Store {
             )?;
             search::update(&tx, &row)?;
         }
-        crate::replication::apply(&tx, self.domain, self.table, &id)?;
+        crate::replication::apply_with_v3(
+            &tx,
+            self.domain,
+            self.table,
+            &id,
+            self.editor_v3_enabled,
+        )?;
         invalidate(&tx)?;
         tx.commit()?;
         Ok(())

@@ -56,8 +56,13 @@ impl Store {
             return Err(haru_model::Error::Conflict("Item changed. Reopen history."));
         }
         let (snapshot,frontier):(Vec<u8>,Vec<u8>)=self.db.query_row("SELECT d.snapshot,h.frontier FROM documents d INNER JOIN history h ON d.id=h.entity WHERE h.entity=? AND h.rev=?",params![id,rev],|row|Ok((row.get(0)?,row.get(1)?)))?;
-        let past =
-            Document::restore(Some(&snapshot))?.project_at(self.domain, id, rev, &frontier)?;
+        let past = Document::restore(Some(&snapshot))?.project_at_with_v3(
+            self.domain,
+            id,
+            rev,
+            &frontier,
+            self.editor_v3_enabled,
+        )?;
         if !restore {
             let compare = |key: &str| {
                 changes(
@@ -71,7 +76,13 @@ impl Store {
         if current["trashed"] != false {
             return Err("Restore the item from Trash first".into());
         }
-        for key in ["body", "richVersion", "richBlocks", "embeds"] {
+        for key in [
+            "body",
+            "richVersion",
+            "richBlocks",
+            "richDocumentV3",
+            "embeds",
+        ] {
             if let Some(value) = past.get(key) {
                 current[key] = value.clone();
             } else {

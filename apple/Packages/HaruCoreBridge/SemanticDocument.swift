@@ -10,13 +10,32 @@ extension Entity {
     get { richBlocks?.runs }
     set {
       if let newValue { setSemanticRuns(newValue) }
+      else if richVersion == .v3 || richDocumentV3 != nil { setSemanticRuns([]) }
       else { richBlocks = nil; richVersion = nil }
     }
   }
 
   mutating func setSemanticRuns(_ runs: [RichRun], edit: EditorPositionMap? = nil) {
-    richBlocks = SemanticBlocks(body: body, runs: runs, embeds: embeds ?? [], previous: richBlocks, edit: edit)
-    richVersion = HaruEditorV3Flags.storageV3Enabled ? .v3 : .v2
+    let previous = richBlocks
+    let projected = SemanticBlocks(body: body, runs: runs, embeds: embeds ?? [], previous: previous, edit: edit)
+    let requiresV3 = richVersion == .v3 || richDocumentV3 != nil || HaruEditorV3Flags.storageV3Enabled
+    richBlocks = projected
+    guard requiresV3 else {
+      richVersion = .v2
+      return
+    }
+    if richVersion == .v3, richDocumentV3 != nil, projected == previous { return }
+    // An incomplete typed envelope is rejected by the store. Never fall back
+    // to a legacy write or reuse stale payload bytes after a conversion error.
+    richVersion = .v3
+    richDocumentV3 = nil
+    guard let encoded = try? JSONEncoder().encode(projected),
+      let blocks = try? JSONSerialization.jsonObject(with: encoded) as? [[String: Any]],
+      let payload = try? EditorSession(executor: { haruCommand(input: $0) }).callRust(
+        op: "migrateV2", payload: ["blocks": blocks]),
+      let doc = payload["doc"] as? [String: Any],
+      let typed = try? SemanticDocumentV3(validating: doc) else { return }
+    richDocumentV3 = typed
   }
 }
 

@@ -155,6 +155,14 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
   }
 
   private let table = Table()
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+    }
+    table.needsDisplay = true
+  }
+
   private let scroll = NSScrollView()
   private var model: SuggestionMenu?
 
@@ -394,7 +402,7 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
 }
 
 /// Reusable nonactivating floating completion presenter for any AppKit editor or text field.
-@MainActor final class SuggestionPresenter {
+@MainActor final class SuggestionPresenter: NSObject {
   private final class Panel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -429,7 +437,15 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
     panel = floating
   }
 
+  var onInterruption: (() -> Void)?
+
+  @objc private func interrupted(_ notification: Notification) {
+    dismiss()
+    onInterruption?()
+  }
+
   func dismiss() {
+    NotificationCenter.default.removeObserver(self, name: InteractionContext.interrupted, object: nil)
     preferredHigh = nil
     parentWindow = nil
     lastParentOrigin = nil
@@ -450,6 +466,15 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
     guard !menu.items.isEmpty, let window = view.window, let parent = window.contentView else {
       dismiss()
       return false
+    }
+    guard window.interaction.permits(.activate, view) else {
+      dismiss()
+      return false
+    }
+    if parentWindow !== window {
+      NotificationCenter.default.removeObserver(self, name: InteractionContext.interrupted, object: nil)
+      NotificationCenter.default.addObserver(self, selector: #selector(interrupted(_:)),
+        name: InteractionContext.interrupted, object: window)
     }
     let caret = parent.convert(anchorRect, from: view)
     guard parent.convert(view.visibleRect, from: view).intersects(caret.insetBy(dx: -1, dy: -1)) else {
@@ -531,6 +556,10 @@ final class SuggestionSurface: NSVisualEffectView, NSTableViewDelegate, NSTableV
 
 #else
 final class SuggestionSurface: UIView, UITableViewDataSource, UITableViewDelegate {
+  private func refreshBorder() {
+    layer.borderColor = UIColor.separator.resolvedColor(with: traitCollection).withAlphaComponent(0.35).cgColor
+  }
+
   private let table = UITableView(frame: .zero, style: .plain)
   private var model: SuggestionMenu?
 
@@ -542,7 +571,10 @@ final class SuggestionSurface: UIView, UITableViewDataSource, UITableViewDelegat
     addSubview(material)
     layer.cornerRadius = 9
     layer.borderWidth = 0.5
-    layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
+    refreshBorder()
+    registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) {
+      (surface: SuggestionSurface, _: UITraitCollection) in surface.refreshBorder()
+    }
     clipsToBounds = true
     table.backgroundColor = .clear
     table.contentInsetAdjustmentBehavior = .never

@@ -23,24 +23,25 @@ final class OutlineNavigatorModel: ObservableObject {
     @Published private(set) var narrowedTitle: String?
     @Published private(set) var lastError: String?
 
-    let session: EditorSession
-    private var lastLoadedKey: String = ""
+    private(set) var session: EditorSession
+    private(set) var nativeBlocks: SemanticBlocks?
+    private(set) var committedPayload: SemanticDocumentV3?
 
     init(executor: @escaping EditorSession.RustExecutor = { haruCommand(input: $0) }) {
         self.session = EditorSession(executor: executor)
     }
 
     /// Synchronizes the Rust V3 `EditorSession` from a live note's body/blocks.
-    func sync(noteID: String, revision: Int64, body: String, richBlocks: SemanticBlocks?) {
-        let key = "\(noteID):\(revision):\(body.utf16.count)"
-        guard key != lastLoadedKey else { return }
-        lastLoadedKey = key
+    func sync(noteID: String, revision: Int64, body: String, richBlocks: SemanticBlocks?,
+              document: EditorSession.DocumentState? = nil, typed: SemanticDocumentV3? = nil) {
+        if let document, document !== session.document {
+            session = EditorSession(document: document, executor: { haruCommand(input: $0) })
+        }
         lastError = nil
-
-        let blocksJSON = Self.v2BlockDictionaries(body: body, richBlocks: richBlocks)
         do {
-            _ = try session.loadFromV2Blocks(blocksJSON)
-            session.rebuildProjection()
+            try session.synchronizeRecord(id: noteID, revision: revision, body: body,
+                blocks: richBlocks, typed: typed)
+            nativeBlocks = session.document.sourceBlocks
             rebuildEntries()
         } catch {
             lastError = error.localizedDescription
@@ -81,10 +82,31 @@ final class OutlineNavigatorModel: ObservableObject {
     func applyOutlineCommand(_ opName: String, headingID: String) -> String? {
         lastError = nil
         do {
-            _ = try session.applyOutlineCommand([opName: headingID])
-            session.rebuildProjection()
+            guard let original = session.documentJSON, session.projectedRevision == session.revision
+            else { throw CocoaError(.coderInvalidValue) }
+            let draft = session.draftForNativeInput()
+            try draft.install(original, revision: session.revision)
+            _ = try draft.applyOutlineCommand([opName: headingID])
+            let result: String
+            let nextBlocks: SemanticBlocks?
+            if let nativeBlocks {
+                let reordered = try Self.reorder(nativeBlocks, using: draft)
+                result = reordered.blocks.map(\.text).joined()
+                nextBlocks = reordered
+            } else {
+                guard session.document.canRenderMarkdown, let text = Self.renderMarkdownBody(from: draft.documentJSON)
+                else { throw CocoaError(.coderReadCorrupt) }
+                result = text
+                nextBlocks = nil
+            }
+            guard let json = draft.documentJSON else { throw CocoaError(.coderReadCorrupt) }
+            let typed = try SemanticDocumentV3(validating: json)
+            try session.publishNativeInput(draft)
+            committedPayload = typed
+            session.document.recordProjection(body: result, blocks: nextBlocks)
+            nativeBlocks = nextBlocks
             rebuildEntries()
-            return Self.renderMarkdownBody(from: session.documentJSON)
+            return result
         } catch {
             lastError = error.localizedDescription
             return nil
@@ -102,6 +124,14 @@ final class OutlineNavigatorModel: ObservableObject {
         var result: [Entry] = []
         result.reserveCapacity(session.outline.count)
         var activeNarrowTitle: String?
+        // Jump coordinates address the full native document even when the
+        // outline is narrowed and list markers have no semantic text offsets.
+        var nativeStarts: [String: Int] = [:]
+        var position = 0
+        for block in nativeBlocks?.blocks ?? [] {
+            nativeStarts[block.id] = position
+            position += block.text.utf16.count
+        }
 
         for item in session.outline {
             let idx = item.startNodeIndex
@@ -113,7 +143,7 @@ final class OutlineNavigatorModel: ObservableObject {
             } else {
                 title = "Untitled section"
             }
-            let offset = session.projection.nativeOffset(
+            let offset = nativeStarts[item.headingID] ?? session.projection.nativeOffset(
                 for: SemanticTextPoint(nodeID: item.headingID, utf16Offset: 0)
             ) ?? 0
             let isNarrowed = session.visibility.narrowedHeadingID == item.headingID
@@ -137,52 +167,40 @@ final class OutlineNavigatorModel: ObservableObject {
         narrowedTitle = activeNarrowTitle
     }
 
-    /// Converts live `SemanticBlocks` (or plain Markdown text) into V2 block JSON for Rust `migrateV2`.
-    private static func v2BlockDictionaries(body: String, richBlocks: SemanticBlocks?) -> [[String: Any]] {
-        if let richBlocks, !richBlocks.blocks.isEmpty {
-            return richBlocks.blocks.map { block in
-                let marks: [[String: Any]] = block.marks.map { m in
-                    ["kind": m.kind, "start": m.start, "length": m.length, "value": m.value]
-                }
-                return [
-                    "id": block.id,
-                    "kind": block.kind.rawValue,
-                    "text": block.text,
-                    "marks": marks,
-                    "objects": [] as [[String: Any]],
-                ]
-            }
+    /// Outline operations reorder existing blocks or change heading levels.
+    /// Refuse lossy projections when a source block cannot be accounted for.
+    private static func reorder(_ source: SemanticBlocks, using draft: EditorSession) throws -> SemanticBlocks {
+        var remaining = [String: SemanticBlocks.Block]()
+        for block in source.blocks {
+            guard remaining.updateValue(block, forKey: block.id) == nil else { throw CocoaError(.coderReadCorrupt) }
         }
-        let lines = body.components(separatedBy: .newlines)
-        var out: [[String: Any]] = []
-        out.reserveCapacity(lines.count)
-        for (i, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("#") {
-                let hashes = trimmed.prefix { $0 == "#" }.count
-                if (1...6).contains(hashes) {
-                    let rest = String(trimmed.dropFirst(hashes)).trimmingCharacters(in: .whitespaces)
-                    if !rest.isEmpty {
-                        out.append([
-                            "id": "h-\(i)",
-                            "kind": "heading",
-                            "text": rest + "\n",
-                            "marks": [["kind": "heading", "start": 0, "length": rest.utf16.count, "value": "\(hashes)"]],
-                            "objects": [] as [[String: Any]],
-                        ])
-                        continue
-                    }
+        let levels = Dictionary(uniqueKeysWithValues: draft.outline.map { ($0.headingID, $0.level) })
+        var ordered = [SemanticBlocks.Block]()
+        for node in draft.projection.nodes {
+            guard var block = remaining.removeValue(forKey: node.nodeID) else { continue }
+            if let level = levels[node.nodeID] {
+                for i in block.marks.indices where block.marks[i].kind == "heading" {
+                    block.marks[i].value = String(level)
                 }
             }
-            out.append([
-                "id": "p-\(i)",
-                "kind": "paragraph",
-                "text": line + "\n",
-                "marks": [] as [[String: Any]],
-                "objects": [] as [[String: Any]],
-            ])
+            ordered.append(block)
         }
-        return out
+        guard remaining.isEmpty, !ordered.isEmpty else { throw CocoaError(.coderInvalidValue) }
+        let trailingBreak = source.blocks.last?.text.hasSuffix("\n") == true
+        for i in ordered.indices {
+            let needsBreak = i != ordered.count - 1 || trailingBreak
+            if needsBreak && !ordered[i].text.hasSuffix("\n") { ordered[i].text.append("\n") }
+            if !needsBreak && ordered[i].text.hasSuffix("\n") {
+                ordered[i].text.removeLast()
+                let count = ordered[i].text.utf16.count
+                ordered[i].marks = ordered[i].marks.compactMap { mark in
+                    var adjusted = mark
+                    adjusted.length = min(mark.length, count - mark.start)
+                    return adjusted.length > 0 ? adjusted : nil
+                }
+            }
+        }
+        return try JSONDecoder().decode(SemanticBlocks.self, from: JSONEncoder().encode(ordered))
     }
 
     private static func renderMarkdownBody(from documentJSON: [String: Any]?) -> String? {
@@ -218,8 +236,10 @@ struct OutlineNavigatorView: View {
     let revision: Int64
     let bodyText: String
     let richBlocks: SemanticBlocks?
+    let document: EditorSession.DocumentState
+    let typed: SemanticDocumentV3?
     var onJumpToOffset: ((Int) -> Void)? = nil
-    var onApplyBody: ((String) -> Void)? = nil
+    var onApplyBody: ((String, SemanticBlocks?, SemanticDocumentV3?) -> Void)? = nil
 
     @StateObject private var model = OutlineNavigatorModel()
 
@@ -279,7 +299,7 @@ struct OutlineNavigatorView: View {
                     .foregroundStyle(HaruColors.validationError)
             }
 
-            if HaruEditorV3Flags.storageV3Enabled {
+            if typed != nil {
                 HStack(spacing: 4) {
                     Image(systemName: "checkmark.seal.fill")
                         .font(.caption2)
@@ -291,13 +311,13 @@ struct OutlineNavigatorView: View {
             }
         }
         .onAppear {
-            model.sync(noteID: noteID, revision: revision, body: bodyText, richBlocks: richBlocks)
+            model.sync(noteID: noteID, revision: revision, body: bodyText, richBlocks: richBlocks, document: document, typed: typed)
         }
         .onChange(of: revision) {
-            model.sync(noteID: noteID, revision: revision, body: bodyText, richBlocks: richBlocks)
+            model.sync(noteID: noteID, revision: revision, body: bodyText, richBlocks: richBlocks, document: document, typed: typed)
         }
         .onChange(of: bodyText) {
-            model.sync(noteID: noteID, revision: revision, body: bodyText, richBlocks: richBlocks)
+            model.sync(noteID: noteID, revision: revision, body: bodyText, richBlocks: richBlocks, document: document, typed: typed)
         }
     }
 
@@ -350,22 +370,22 @@ struct OutlineNavigatorView: View {
             Divider()
             Button("Move section up") {
                 if let updated = model.applyOutlineCommand("MoveUp", headingID: entry.id) {
-                    onApplyBody?(updated)
+                    onApplyBody?(updated, model.nativeBlocks, model.committedPayload)
                 }
             }
             Button("Move section down") {
                 if let updated = model.applyOutlineCommand("MoveDown", headingID: entry.id) {
-                    onApplyBody?(updated)
+                    onApplyBody?(updated, model.nativeBlocks, model.committedPayload)
                 }
             }
             Button("Promote section") {
                 if let updated = model.applyOutlineCommand("Promote", headingID: entry.id) {
-                    onApplyBody?(updated)
+                    onApplyBody?(updated, model.nativeBlocks, model.committedPayload)
                 }
             }
             Button("Demote section") {
                 if let updated = model.applyOutlineCommand("Demote", headingID: entry.id) {
-                    onApplyBody?(updated)
+                    onApplyBody?(updated, model.nativeBlocks, model.committedPayload)
                 }
             }
         }

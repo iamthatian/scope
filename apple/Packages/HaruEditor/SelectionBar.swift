@@ -115,7 +115,7 @@ extension ListTextView {
       if range.length > 0, applyInlineAttributes(action, in: range) {
         return
       }
-      if let (targetRange, part) = Formatting.styled(storage, selection: range, action: action) {
+      if let (targetRange, part) = Formatting.styled(storage, selection: range, action: action, projection: projection) {
         replaceRich(targetRange, with: part, select: true, origin: .userToolbar, intent: .formatting)
       }
       return

@@ -105,9 +105,16 @@ pub(crate) fn local_change(
 
 // Deltas whose predecessors haven't arrived stay in the durable inbox. Only
 // checkpoint a fully integrated history, so restarting cannot lose dependencies.
-pub(crate) fn apply(tx: &Transaction, domain: Domain, table: &str, id: &str) -> Result<bool> {
+pub(crate) fn apply_with_v3(
+    tx: &Transaction,
+    domain: Domain,
+    table: &str,
+    id: &str,
+    allow_v3: bool,
+) -> Result<bool> {
     let doc = restore(tx, id)?;
     let was_rich = doc.is_rich();
+    let was_v3 = doc.is_v3();
     let previous = doc.frontier();
     let mut stmt = tx.prepare(
         "SELECT record,payload FROM inbox WHERE entity=? AND error IS NULL ORDER BY rowid",
@@ -138,6 +145,9 @@ pub(crate) fn apply(tx: &Transaction, domain: Domain, table: &str, id: &str) -> 
         waiting = delayed;
     }
     if applied {
+        if was_v3 && !doc.is_v3() {
+            return Err("A V3 document cannot accept legacy replica writes".into());
+        }
         let rev: i64 = tx
             .query_row(
                 &format!("SELECT revision FROM {table} WHERE id=?"),
@@ -155,7 +165,7 @@ pub(crate) fn apply(tx: &Transaction, domain: Domain, table: &str, id: &str) -> 
         } else {
             None
         };
-        let row = doc.project(domain, id, rev + 1)?;
+        let row = doc.project_with_v3(domain, id, rev + 1, allow_v3)?;
         validate(domain, &row)?;
         if row.get("kind").is_none() {
             if rev > 0 && !was_rich && row["richVersion"] == 2 {
@@ -325,7 +335,13 @@ impl Store {
                             params![id, name],
                         )?;
                         if !crate::reconciliation::paused(&tx, &id)?
-                            && apply(&tx, self.domain, self.table, &id)?
+                            && apply_with_v3(
+                                &tx,
+                                self.domain,
+                                self.table,
+                                &id,
+                                self.editor_v3_enabled,
+                            )?
                         {
                             changed = Some(id)
                         }

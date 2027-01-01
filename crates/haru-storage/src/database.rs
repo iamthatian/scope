@@ -5,6 +5,9 @@ use serde_json::Value;
 pub(crate) const SCHEMA_VERSION: i64 = 15;
 
 pub struct Store {
+    /// Explicit per-instance opt-in for semantic V3 persistence and projection.
+    /// Defaults off, even for libraries that contain V3 replication snapshots.
+    pub(crate) editor_v3_enabled: bool,
     pub(crate) recovery_only: bool,
     pub(crate) auto_complete_parent: Option<bool>,
     pub(crate) ranked: std::cell::RefCell<Option<crate::search::Ranking>>,
@@ -18,12 +21,23 @@ pub struct Store {
     pub(crate) table: &'static str,
     pub(crate) domain: Domain,
 }
-fn stored_row(data: &str) -> Result<Value> {
+fn stored_row(data: &str, allow_v3: bool) -> Result<Value> {
     let row: Value = serde_json::from_str(data)?;
-    if row.get("richRuns").is_some() || row.get("richVersion").is_some_and(|v| v != 2) {
+    if row.get("richRuns").is_some()
+        || row
+            .get("richVersion")
+            .is_some_and(|v| v != 2 && !(allow_v3 && v == 3))
+    {
         return Err("Unsupported document version".into());
     }
     Ok(row)
+}
+
+fn editor_v3_storage_requested() -> bool {
+    matches!(
+        std::env::var("HARU_EDITOR_V3_STORAGE").as_deref(),
+        Ok("1" | "true" | "TRUE")
+    )
 }
 
 // Schema 13 is the last pre-production upgrade. Every subsequent upgrade
@@ -40,8 +54,13 @@ fn finish_upgrade(
     }
     let migrated = crate::migrations::migrate_v1_rows(tx, domain, table)?;
     if previous >= 13 {
-        crate::reconciliation::rebuild(tx, domain, table)?;
-        crate::migrations::reprocess_quarantined_packets(tx, domain, table)?;
+        crate::reconciliation::rebuild(tx, domain, table, editor_v3_storage_requested())?;
+        crate::migrations::reprocess_quarantined_packets(
+            tx,
+            domain,
+            table,
+            editor_v3_storage_requested(),
+        )?;
     } else {
         if migrated > 0 {
             tx.execute_batch("DROP TABLE IF EXISTS search_text; DROP TABLE IF EXISTS search_ids;")?;
@@ -54,6 +73,16 @@ fn finish_upgrade(
 }
 
 impl Store {
+    /// Enables semantic V3 read, write, and replication for this Store instance.
+    /// The default remains disabled for compatibility with V2-only clients.
+    pub fn set_editor_v3_enabled(&mut self, enabled: bool) {
+        self.editor_v3_enabled = enabled;
+    }
+
+    pub fn editor_v3_enabled(&self) -> bool {
+        self.editor_v3_enabled
+    }
+
     pub fn set_auto_complete_parent(&mut self, enabled: Option<bool>) {
         self.auto_complete_parent = enabled;
     }
@@ -98,7 +127,7 @@ impl Store {
             [id],
             |r| r.get(0),
         )?;
-        stored_row(&data)
+        stored_row(&data, self.editor_v3_enabled)
     }
     pub fn open(path: &str, domain: Domain) -> Result<Self> {
         let checkpoint_ctx = (path != ":memory:").then(|| (std::path::Path::new(path), None));
@@ -139,6 +168,7 @@ impl Store {
             }
         };
         Ok(Self {
+            editor_v3_enabled: editor_v3_storage_requested(),
             recovery_only,
             auto_complete_parent: None,
             ranked: Default::default(),
@@ -196,9 +226,11 @@ impl Store {
             crate::replication::migrate(&tx, domain, table, peer as u64)?;
         }
         if domain == Domain::Tasks {
-            tx.execute_batch("CREATE INDEX IF NOT EXISTS task_parents
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS task_parents
                 ON tasks(json_extract(data,'$.parentID'), id)
-                WHERE json_type(data,'$.kind') IS NULL")?;
+                WHERE json_type(data,'$.kind') IS NULL",
+            )?;
             tx.execute_batch("CREATE INDEX IF NOT EXISTS task_reference_numbers
                 ON tasks(json_extract(data,'$.taskReference.namespace'), json_extract(data,'$.taskReference.number'))
                 WHERE json_extract(data,'$.taskReference.namespace') IS NOT NULL")?;
@@ -243,9 +275,14 @@ impl Store {
             Domain::Journal => 103,
         };
         self.db.pragma_update(None, "query_only", false)?;
-        if let Err(error) =
-            Self::upgrade(&mut self.db, self.domain, self.table, tag, self.peer as i64, None)
-        {
+        if let Err(error) = Self::upgrade(
+            &mut self.db,
+            self.domain,
+            self.table,
+            tag,
+            self.peer as i64,
+            None,
+        ) {
             self.db.pragma_update(None, "query_only", true)?;
             return Err(error);
         }
@@ -264,7 +301,7 @@ impl Store {
         )?;
         let mut entries = Vec::new();
         for data in query.query_map([start - 1.0, end + 1.0], |r| r.get::<_, String>(0))? {
-            entries.push(stored_row(&data?)?);
+            entries.push(stored_row(&data?, self.editor_v3_enabled)?);
         }
         Ok(entries)
     }
@@ -277,13 +314,13 @@ impl Store {
         for s in q.query_map([], |r| r.get::<_, String>(0))? {
             let data = s?;
             if self.recovery_only {
-                if let Ok(row) = stored_row(&data) {
+                if let Ok(row) = stored_row(&data, self.editor_v3_enabled) {
                     if haru_model::validate(self.domain, &row).is_ok() {
                         rows.push(row);
                     }
                 }
             } else {
-                rows.push(stored_row(&data)?);
+                rows.push(stored_row(&data, self.editor_v3_enabled)?);
             }
         }
         Ok(rows)
@@ -309,7 +346,7 @@ impl Store {
         let mut q=tx.prepare(&format!("SELECT data FROM {} WHERE id IN (SELECT entity FROM recent_changes WHERE generation>?) ORDER BY rowid",self.table))?;
         let mut rows = vec![];
         for result in q.query_map([since], |r| r.get::<_, String>(0))? {
-            let row = stored_row(&result?)?;
+            let row = stored_row(&result?, self.editor_v3_enabled)?;
             if row.get("kind").is_some()
                 || row["purged"] == true
                 || row["collectionID"]

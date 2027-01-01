@@ -351,6 +351,31 @@ extension EditorReplacement {
 }
 
 @MainActor enum EditorKeyboard {
+  /// Tab only leaves a text editor at an unambiguous edge. This keeps a caret
+  /// in the middle of prose, and any active selection, from unexpectedly
+  /// handing focus to another control.
+  static func shouldTraverseFocus(in storage: NSAttributedString, selection: NSRange,
+    backwards: Bool) -> Bool {
+    let limit = HaruBlockSentinel.logicalLength(of: storage)
+    guard selection.location >= 0, selection.length == 0,
+      selection.location <= limit else { return false }
+    if limit == 0 { return true }
+    if backwards {
+      return selection.location == 0
+        || ListProjection.at(selection.location, in: storage).map {
+          $0.preamble.location == 0 && $0.contentStart == selection.location
+        } == true
+    }
+    return selection.location == limit
+  }
+
+  static func isSlashTriggerBoundary(in text: NSString, at location: Int) -> Bool {
+    guard location > 0 else { return true }
+    guard location <= text.length else { return false }
+    let scalar = UnicodeScalar(text.character(at: location - 1))
+    return scalar.map(CharacterSet.whitespacesAndNewlines.contains) ?? false
+  }
+
   // Dividers may have several backing characters. Their visible unit is
   // one selectable block, just like the single glyph backing an image.
   static func atomicBlock(in storage: NSAttributedString, at index: Int, rich: Bool) -> NSRange? {
@@ -590,18 +615,24 @@ extension EditorReplacement {
   }
 
   static func tab(in storage: NSAttributedString, selection: NSRange, backwards: Bool,
-    acceptSuggestion: () -> Bool) -> EditorReplacement? {
+    projection: EditorProjection? = nil, acceptSuggestion: () -> Bool) -> EditorReplacement? {
     guard NSMaxRange(selection) <= storage.length else { return nil }
     let text = storage.string as NSString
     let context = RichDocument.insertionContext(in: storage, at: selection.location)
-    let list: Bool
     switch context {
     case .body, .heading, .quote:
       if !backwards { _ = acceptSuggestion() }
       return nil
     case .list:
       if !backwards, acceptSuggestion() { return nil }
-      list = true
+      let range = text.lineRange(for: selection)
+      let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
+      guard let mapped = ListProjection.applyPrefixes(backwards ? "outdent" : "indent", to: part,
+        caret: selection.location - range.location), part.length != range.length,
+        projection?.commitListCommand(backwards ? "outdent" : "indent", in: storage, at: range.location,
+          selection: selection, projected: part) != false else { return nil }
+      return EditorReplacement(range, part, select: selection.length > 0,
+        selection: selection.length == 0 ? NSRange(location: range.location + mapped, length: 0) : nil)
     case .code(let language):
       // Code, Mermaid and LaTeX own Tab independently of the suggestion menu.
       if !backwards, selection.length == 0 {
@@ -614,7 +645,6 @@ extension EditorReplacement {
         }
         return EditorReplacement(selection, NSAttributedString(string: "\t", attributes: lineAttributes))
       }
-      list = false
     }
     let range = text.lineRange(for: selection)
     let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
@@ -624,7 +654,6 @@ extension EditorReplacement {
       let start = text.lineRange(for: NSRange(location: cursor - 1, length: 0)).location
       // Reject a mixed selection before committing any indentation outside the block.
       switch (context, RichDocument.insertionContext(in: storage, at: start)) {
-      case (.list, .list): break
       case (.code(let language), .code(let other)) where language == other: break
       default: return nil
       }
@@ -633,12 +662,12 @@ extension EditorReplacement {
         var count = 0
         if text.character(at: start) == 9 { count = 1 }
         else {
-          while count < (list ? 2 : 4), start + count < cursor, text.character(at: start + count) == 32 { count += 1 }
+          while count < 4, start + count < cursor, text.character(at: start + count) == 32 { count += 1 }
         }
         part.deleteCharacters(in: NSRange(location: local, length: count))
         caret -= min(count, max(0, caret - start))
       } else {
-        let prefix = list ? "  " : "\t"
+        let prefix = "\t"
         part.replaceCharacters(in: NSRange(location: local, length: 0), with: prefix)
         if start <= caret { caret += prefix.utf16.count }
       }

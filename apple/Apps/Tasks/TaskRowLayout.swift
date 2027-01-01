@@ -13,7 +13,8 @@ enum TaskRowLayout {
 
   static func allocate(_ candidates: [Candidate], span: CGFloat, title: CGFloat,
     editing: Bool, gap: CGFloat = 8) -> [CGFloat] {
-    let protected = min(editing ? span : title, max(120, span * (editing ? 0.6 : 0.4)))
+    // Focus changes the responder, never the available property widths.
+    let protected = min(title, max(120, span * 0.4))
     var remaining = max(0, span - protected)
     var widths = Array(repeating: CGFloat.zero, count: candidates.count)
     let order = candidates.indices.sorted { candidates[$0].importance > candidates[$1].importance }

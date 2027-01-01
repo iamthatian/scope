@@ -2434,7 +2434,21 @@ private final class ListAccessory: NSView {
     tracking = area
     addTrackingArea(area)
   }
-  override func mouseEntered(with event: NSEvent) { sectionHovered = true }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    NotificationCenter.default.removeObserver(self, name: InteractionContext.interrupted, object: nil)
+    clearSectionHover()
+    if let window {
+      NotificationCenter.default.addObserver(self, selector: #selector(clearSectionHover),
+        name: InteractionContext.interrupted, object: window)
+    }
+  }
+  @objc private func clearSectionHover() {
+    if sectionHovered { sectionHovered = false }
+  }
+  override func mouseEntered(with event: NSEvent) {
+    sectionHovered = window?.interaction.permits(.hover, self) == true
+  }
   override func mouseExited(with event: NSEvent) { sectionHovered = false }
   override func draw(_ dirtyRect: NSRect) {
     let tint = boardColor(Kind.tasks.tint)

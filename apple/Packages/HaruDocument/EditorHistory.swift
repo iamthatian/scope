@@ -240,6 +240,7 @@ struct HistoryRecord {
 }
 
 struct HistoryEvent {
+  var originatingView: UUID?
   let id: UUID
   let documentID: UUID
   let origin: EditOrigin
@@ -336,17 +337,117 @@ struct EditorHistoryPolicy: Equatable, Sendable {
   }
 }
 
-// MARK: - Authoritative Editor History
+// MARK: - Replica history projection
 
-/// Single authoritative undo/redo stack for an active editing session.
-/// Shared across macOS (`ListTextView`) and iOS (`MobileWriting`).
+/// Rust owns ordering and branch invalidation. Only the platform can retain
+/// attributed fragments and live attachment references, indexed by event ID.
+private final class ReplicaHistory {
+  let id = UUID().uuidString
+  private let bridge = EditorSession(executor: { haruCommand(input: $0) })
+  private var revision: UInt64?
+
+  func openIfNeeded(documentID: UUID, document: [String: Any]?) throws {
+    guard revision == nil else { return }
+    let initial: [String: Any]
+    if let document { initial = document }
+    else {
+      // Untitled, empty and source editors do not yet have semantic blocks.
+      let block: [String: Any] = ["id": documentID.uuidString, "kind": "paragraph",
+        "text": "", "marks": [], "objects": []]
+      guard let empty = try bridge.callRust(op: "migrateV2", payload: ["blocks": [block]])["doc"] as? [String: Any]
+      else { throw CocoaError(.coderReadCorrupt) }
+      initial = empty
+    }
+    let response = try bridge.callRust(op: "sessionOpen", payload: [
+      "sessionId": id, "documentId": documentID.uuidString, "doc": initial,
+      "peerId": UInt64.random(in: 1...UInt64(Int64.max))
+    ])
+    guard let value = response["revision"] as? NSNumber else { throw CocoaError(.coderReadCorrupt) }
+    revision = value.uint64Value
+  }
+
+  func request(_ operation: String, _ fields: [String: Any] = [:]) throws -> ([UUID], [UUID]) {
+    var input = fields
+    input["sessionId"] = id
+    guard let revision else { throw CocoaError(.coderInvalidValue) }
+    input["baseRevision"] = revision
+    input["expectedRevision"] = revision
+    let response = try bridge.callRust(op: operation, payload: input)
+    guard let nextRevision = response["revision"] as? NSNumber else { throw CocoaError(.coderReadCorrupt) }
+    self.revision = nextRevision.uint64Value
+    func identifiers(_ name: String) throws -> [UUID] {
+      guard let raw = response[name] as? [String] else { throw CocoaError(.coderReadCorrupt) }
+      return try raw.map {
+        guard let id = UUID(uuidString: $0) else { throw CocoaError(.coderReadCorrupt) }
+        return id
+      }
+    }
+    return (try identifiers("undo"), Array(try identifiers("redo").reversed()))
+  }
+
+  deinit {
+    if revision != nil { _ = try? bridge.callRust(op: "sessionClose", payload: ["sessionId": id]) }
+  }
+}
+
 @MainActor final class EditorHistory {
   var policy: EditorHistoryPolicy
-  private(set) var documentID: UUID
-  private(set) var undoStack: [HistoryEvent] = []
-  private(set) var redoStack: [HistoryEvent] = []
-  private(set) var isReplaying: Bool = false
-  private(set) var totalMemoryBytes: Int = 0
+  /// One Rust session per live document. Responders and composition remain
+  /// view-local, and mounting another responder cannot reset the ledger.
+  final class Ledger {
+    fileprivate var replica = ReplicaHistory()
+    fileprivate var payloads: [UUID: HistoryEvent] = [:]
+    fileprivate var order: ([UUID], [UUID]) = ([], [])
+    fileprivate var replaying = false
+    fileprivate var bytes = 0
+    fileprivate var failure: Error?
+    var projectedBody: String?
+    fileprivate let endpoints = NSMapTable<NSUUID, EditorHistory>.strongToWeakObjects()
+  }
+  private let local = Ledger()
+  private var localDocumentID: UUID
+  private let viewID = UUID()
+  /// Return nil when detached. A mounted editor can refuse replay during IME.
+  var replayInView: ((HistoryEvent, Bool) -> Bool?)?
+  weak var projection: EditorProjection?
+  var documentID: UUID { projection?.recordID ?? localDocumentID }
+  private var ledger: Ledger { projection?.sharedLedger ?? local }
+  private var payloads: [UUID: HistoryEvent] {
+    get { ledger.payloads }
+    _modify { yield &ledger.payloads }
+  }
+  private var order: ([UUID], [UUID]) {
+    get { ledger.order }
+    set { ledger.order = newValue }
+  }
+  var lastFailure: Error? { ledger.failure }
+  func originatedHere(_ event: HistoryEvent) -> Bool { event.originatingView == viewID }
+  var undoStack: [HistoryEvent] { order.0.compactMap { payloads[$0] } }
+  var redoStack: [HistoryEvent] { order.1.compactMap { payloads[$0] } }
+
+  @discardableResult private func commit(_ op: String, _ fields: [String: Any]) -> Bool {
+    do {
+      let replica = ledger.replica
+      try replica.openIfNeeded(documentID: documentID, document: projection?.session.documentJSON)
+      let result = try replica.request(op, fields)
+      let live = Set(result.0 + result.1)
+      guard live.count == result.0.count + result.1.count,
+        live.allSatisfy({ payloads[$0] != nil }) else { throw CocoaError(.coderReadCorrupt) }
+      order = result
+      for id in Array(payloads.keys) where !live.contains(id) { payloads[id] = nil }
+      ledger.failure = nil
+      ledger.bytes = payloads.values.reduce(0) { $0 + $1.estimatedBytes }
+      return true
+    } catch {
+      // Preserve the last acknowledged projection for recovery. Never replay
+      // an unacknowledged event as if the Rust session had accepted it.
+      ledger.failure = error
+      NSLog("Editor history request %@ failed: %@", op, error.localizedDescription)
+      return false
+    }
+  }
+  var isReplaying: Bool { ledger.replaying }
+  var totalMemoryBytes: Int { ledger.bytes }
   private var explicitGroupDepth: Int = 0
   private var explicitGroupHasEvent: Bool = false
 
@@ -354,7 +455,7 @@ struct EditorHistoryPolicy: Equatable, Sendable {
   var clockNow: () -> ContinuousClock.Instant = { ContinuousClock.now }
 
   init(documentID: UUID = UUID(), policy: EditorHistoryPolicy = EditorHistoryPolicy()) {
-    self.documentID = documentID
+    self.localDocumentID = documentID
     self.policy = policy
   }
 
@@ -378,10 +479,10 @@ struct EditorHistoryPolicy: Equatable, Sendable {
     }
   }
 
-  var canUndo: Bool { !undoStack.isEmpty }
-  var canRedo: Bool { !redoStack.isEmpty }
-  var undoDepth: Int { undoStack.count }
-  var redoDepth: Int { redoStack.count }
+  var canUndo: Bool { !order.0.isEmpty }
+  var canRedo: Bool { !order.1.isEmpty }
+  var undoDepth: Int { order.0.count }
+  var redoDepth: Int { order.1.count }
 
   /// All embed/attachment IDs referenced by live undo or redo history so
   /// garbage collection does not purge assets that can still be restored.
@@ -420,90 +521,106 @@ struct EditorHistoryPolicy: Equatable, Sendable {
       selectionAfter: selectionAfter
     )
 
-    // Any new undoable local edit invalidates the redo stack.
-    if !redoStack.isEmpty {
-      for dropped in redoStack { totalMemoryBytes = max(0, totalMemoryBytes - dropped.estimatedBytes) }
-      redoStack.removeAll(keepingCapacity: true)
+    let previous = order.0.last.flatMap { payloads[$0] }
+    let merge = previous.map {
+      originatedHere($0) && (explicitGroupDepth > 0 ? explicitGroupHasEvent : policy.shouldMerge(previous: $0, incoming: record))
+    } ?? false
+    var event = HistoryEvent(from: record)
+    if merge, let previous {
+      event = previous
+      event.append(record)
     }
-
-    if explicitGroupDepth > 0 {
-      if explicitGroupHasEvent, !undoStack.isEmpty {
-        let beforeBytes = undoStack[undoStack.count - 1].estimatedBytes
-        undoStack[undoStack.count - 1].append(record)
-        // Keep the group open until `endExplicitGroup()` is called.
-        undoStack[undoStack.count - 1].isClosed = false
-        totalMemoryBytes += undoStack[undoStack.count - 1].estimatedBytes - beforeBytes
-      } else {
-        var event = HistoryEvent(from: record)
-        event.isClosed = false
-        undoStack.append(event)
-        totalMemoryBytes += event.estimatedBytes
-        explicitGroupHasEvent = true
-      }
-    } else if !undoStack.isEmpty, policy.shouldMerge(previous: undoStack[undoStack.count - 1], incoming: record) {
-      let beforeBytes = undoStack[undoStack.count - 1].estimatedBytes
-      undoStack[undoStack.count - 1].append(record)
-      totalMemoryBytes += undoStack[undoStack.count - 1].estimatedBytes - beforeBytes
-    } else {
-      let event = HistoryEvent(from: record)
-      undoStack.append(event)
-      totalMemoryBytes += event.estimatedBytes
+    if explicitGroupDepth > 0 { event.isClosed = false }
+    ledger.endpoints.setObject(self, forKey: viewID as NSUUID)
+    event.originatingView = viewID
+    payloads[event.id] = event
+    guard commit("historyRecord", ["txId": event.id.uuidString, "merge": merge]),
+      order.0.last == event.id else {
+      if merge { payloads[event.id] = previous }
+      return false
     }
-
+    if explicitGroupDepth > 0 { explicitGroupHasEvent = true }
     enforceLimits()
     return true
   }
 
-  /// Marks an explicit selection movement boundary (arrow key, mouse click) without
-  /// creating an undo event. Prevents subsequent typing from merging into the prior group.
   func noteSelectionBoundary() {
-    guard !isReplaying, !undoStack.isEmpty else { return }
-    undoStack[undoStack.count - 1].hasSelectionBoundary = true
+    guard !isReplaying, let id = order.0.last else { return }
+    payloads[id]?.hasSelectionBoundary = true
   }
 
-  /// Explicitly closes the active history group (equivalent to ProseMirror `closeHistory()`).
   func closeGroup() {
-    guard !undoStack.isEmpty else { return }
-    undoStack[undoStack.count - 1].isClosed = true
+    guard let id = order.0.last else { return }
+    payloads[id]?.isClosed = true
   }
 
-  /// Performs one atomic undo event. Calls `apply` with the event; moves the event
-  /// to `redoStack` only if `apply` succeeds.
   @discardableResult
   func performUndo(_ apply: (HistoryEvent) -> Bool) -> HistoryEvent? {
-    guard !isReplaying, let event = undoStack.last else { return nil }
-    guard event.documentID == documentID else {
-      // Never replay another document's history event.
-      clear()
-      return nil
-    }
-    isReplaying = true
-    defer { isReplaying = false }
-    guard apply(event) else { return nil }
-    _ = undoStack.popLast()
-    var closed = event
-    closed.isClosed = true
-    redoStack.append(closed)
-    return closed
+    replay(undo: true, apply)
   }
 
-  /// Performs one atomic redo event. Calls `apply` with the event; moves the event
-  /// back to `undoStack` only if `apply` succeeds.
   @discardableResult
   func performRedo(_ apply: (HistoryEvent) -> Bool) -> HistoryEvent? {
-    guard !isReplaying, let event = redoStack.last else { return nil }
-    guard event.documentID == documentID else {
-      clear()
+    replay(undo: false, apply)
+  }
+
+  private func replay(undo: Bool, _ apply: (HistoryEvent) -> Bool) -> HistoryEvent? {
+    guard !isReplaying, let id = (undo ? order.0 : order.1).last,
+      var event = payloads[id] else { return nil }
+    guard event.documentID == documentID else { clear(); return nil }
+    let owner = ledger
+    owner.replaying = true
+    defer { owner.replaying = false }
+    let fields = ["txId": id.uuidString]
+    guard commit(undo ? "historyUndo" : "historyRedo", fields) else { return nil }
+    let endpoint = event.originatingView.flatMap { owner.endpoints.object(forKey: $0 as NSUUID) }
+    let routed: Bool?
+    if let endpoint, endpoint !== self, endpoint.ledger === owner {
+      routed = endpoint.replayInView?(event, undo)
+    } else {
+      routed = nil
+    }
+    guard routed ?? apply(event) else {
+      commit(undo ? "historyRedo" : "historyUndo", fields)
       return nil
     }
-    isReplaying = true
-    defer { isReplaying = false }
-    guard apply(event) else { return nil }
-    _ = redoStack.popLast()
-    var closed = event
-    closed.isClosed = true
-    undoStack.append(closed)
-    return closed
+    event.isClosed = true
+    payloads[id] = event
+    return event
+  }
+
+  /// Single contiguous replacement map between two UTF-16 strings, aligned to
+  /// composed character boundaries so external edits never split surrogate pairs.
+  static func positionMap(from old: String, to new: String) -> EditorPositionMap {
+    let oldNS = old as NSString
+    let newNS = new as NSString
+    let oldLength = oldNS.length
+    let newLength = newNS.length
+    let minimum = min(oldLength, newLength)
+    var prefix = 0
+    while prefix < minimum, oldNS.character(at: prefix) == newNS.character(at: prefix) {
+      prefix += 1
+    }
+    var suffix = 0
+    while suffix < minimum - prefix,
+      oldNS.character(at: oldLength - 1 - suffix) == newNS.character(at: newLength - 1 - suffix)
+    {
+      suffix += 1
+    }
+    while prefix > 0 {
+      let oldAtBoundary = prefix >= oldLength
+        || oldNS.rangeOfComposedCharacterSequence(at: prefix).location == prefix
+      let newAtBoundary = prefix >= newLength
+        || newNS.rangeOfComposedCharacterSequence(at: prefix).location == prefix
+      if oldAtBoundary && newAtBoundary { break }
+      prefix -= 1
+    }
+    let removedLength = max(0, oldLength - prefix - suffix)
+    let insertedLength = max(0, newLength - prefix - suffix)
+    return EditorPositionMap(
+      removed: NSRange(location: prefix, length: removedLength),
+      insertedLength: insertedLength
+    )
   }
 
   /// Maps existing undo and redo ranges/selection bookmarks across an incoming
@@ -512,53 +629,50 @@ struct EditorHistoryPolicy: Equatable, Sendable {
   /// are dropped rather than replayed at a corrupted range.
   func mapThroughExternalEdit(_ map: EditorPositionMap) {
     closeGroup()
-    var keptUndo: [HistoryEvent] = []
-    for var event in undoStack {
+    var dropped: [String] = []
+    for (id, event) in payloads {
       if event.operations.contains(where: { $0.conflicts(with: map) }) {
-        totalMemoryBytes = max(0, totalMemoryBytes - event.estimatedBytes)
+        dropped.append(id.uuidString)
       } else {
-        event.map(through: map)
-        keptUndo.append(event)
+        payloads[id]?.map(through: map)
       }
     }
-    undoStack = keptUndo
-    var keptRedo: [HistoryEvent] = []
-    for var event in redoStack {
-      if event.operations.contains(where: { $0.conflicts(with: map) }) {
-        totalMemoryBytes = max(0, totalMemoryBytes - event.estimatedBytes)
-      } else {
-        event.map(through: map)
-        keptRedo.append(event)
-      }
-    }
-    redoStack = keptRedo
+    if !dropped.isEmpty { commit("historyDrop", ["ids": dropped]) }
   }
 
   /// Resets history when switching to a different document or performing a full reset.
   func reset(documentID newDocumentID: UUID? = nil) {
     if let newDocumentID {
-      documentID = newDocumentID
+      localDocumentID = newDocumentID
     }
-    clear()
+    if projection?.sharedLedger == nil { clear() }
+    explicitGroupDepth = 0
+    explicitGroupHasEvent = false
   }
 
   func clear() {
-    undoStack.removeAll(keepingCapacity: false)
-    redoStack.removeAll(keepingCapacity: false)
-    totalMemoryBytes = 0
+    ledger.replica = ReplicaHistory()
+    ledger.failure = nil
+    ledger.endpoints.removeAllObjects()
+    ledger.projectedBody = nil
+    payloads.removeAll()
+    order = ([], [])
+    ledger.bytes = 0
     explicitGroupDepth = 0
     explicitGroupHasEvent = false
   }
 
   private func enforceLimits() {
-    while undoStack.count > policy.maxDepth {
-      let dropped = undoStack.removeFirst()
-      totalMemoryBytes = max(0, totalMemoryBytes - dropped.estimatedBytes)
+    var bytes = totalMemoryBytes
+    var count = order.0.count
+    var dropped: [String] = []
+    for id in order.0 {
+      guard count > max(0, policy.maxDepth) || (count > 1 && bytes > policy.maxMemoryBytes) else { break }
+      bytes -= payloads[id]?.estimatedBytes ?? 0
+      count -= 1
+      dropped.append(id.uuidString)
     }
-    while undoStack.count > 1 && totalMemoryBytes > policy.maxMemoryBytes {
-      let dropped = undoStack.removeFirst()
-      totalMemoryBytes = max(0, totalMemoryBytes - dropped.estimatedBytes)
-    }
+    if !dropped.isEmpty { commit("historyDrop", ["ids": dropped]) }
   }
 }
 
@@ -606,7 +720,7 @@ struct EditorHistoryPolicy: Equatable, Sendable {
   }
 
   override func removeAllActions(withTarget target: Any) {
-    history?.clear()
+    // Native registrations are suppressed. Detaching one view cannot clear the document ledger.
   }
 
   // Intentionally swallow platform-level undo registrations so NSTextView /

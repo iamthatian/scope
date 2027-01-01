@@ -306,6 +306,8 @@
           revision: Int64(row.revision),
           bodyText: row.body,
           richBlocks: row.richBlocks,
+          document: w.editorDocument(for: row.id),
+          typed: row.richDocumentV3,
           onJumpToOffset: { offset in
             if let onJumpToOffset {
               onJumpToOffset(offset)
@@ -317,12 +319,28 @@
               )
             }
           },
-          onApplyBody: { updatedBody in
+          onApplyBody: { updatedBody, blocks, payload in
             if let onApplyBody {
               onApplyBody(updatedBody)
             } else {
               var copy = row
               copy.body = updatedBody
+              if let blocks {
+                var start = 0
+                copy.embeds = blocks.blocks.flatMap { block -> [DocumentEmbed] in
+                  defer { start += block.text.utf16.count }
+                  return block.objects.compactMap { object in
+                    object.attachment.map { DocumentEmbed(offset: start + object.offset, id: $0) }
+                  }
+                }
+                copy.richBlocks = blocks
+                if let payload, row.richVersion == .v3 || HaruEditorV3Flags.storageV3Enabled {
+                  copy.richVersion = .v3
+                  copy.richDocumentV3 = payload
+                } else {
+                  copy.setSemanticRuns(blocks.runs)
+                }
+              }
               w.save(copy)
             }
           }

@@ -46,8 +46,62 @@ import UIKit
   controls.unlink.activate()
   precondition(actions.count == 2)
   checkEditorV3()
+  #if os(macOS)
+  checkNativeV3Persistence()
+  #endif
   print("PASS native attachment layout, image reuse and relationship actions")
 }
+
+#if os(macOS)
+@MainActor private func checkNativeV3Persistence() {
+  let root = ProcessInfo.processInfo.environment["HARU_TEST_DIR"] ?? NSTemporaryDirectory()
+  let path = URL(fileURLWithPath: root).appendingPathComponent("native-v3-\(UUID().uuidString).sqlite").path
+  let previousStorage = getenv("HARU_EDITOR_V3_STORAGE").map { String(cString: $0) }
+  setenv("HARU_EDITOR_V3_STORAGE", "1", 1)
+  HaruEditorV3Flags.setStorageV3EnabledForTesting(true)
+  defer {
+    HaruEditorV3Flags.setStorageV3EnabledForTesting(nil)
+    if let previousStorage { setenv("HARU_EDITOR_V3_STORAGE", previousStorage, 1) }
+    else { unsetenv("HARU_EDITOR_V3_STORAGE") }
+  }
+
+  let editor = ListTextView(usingTextLayoutManager: true)
+  editor.isRichText = true
+  editor.loadRich("", runs: [], embeds: [])
+  editor.setSelectedRange(NSRange(location: 0, length: 0))
+  for character in "- [ ] Native checklist" {
+    editor.insertText(String(character), replacementRange: editor.selectedRange())
+  }
+  precondition(editor.string == "☐ Native checklist")
+  let snapshot = editor.projection.publication(in: editor.textStorage!)
+  var note = Note(title: "Native V3 checklist", body: snapshot.body)
+  note.revision = 1
+  note.setSemanticRuns(snapshot.runs)
+  precondition(note.richVersion == .v3 && note.richDocumentV3 != nil)
+  let payload = String(data: try! JSONEncoder().encode(note), encoding: .utf8)!
+  let context = HaruContext(domain: "Notes", path: path, index: nil, now: Date().timeIntervalSince1970)
+  _ = try! haruExecute(operation: .save(data: payload, media: nil), context: context, key: nil)
+
+  // A background worker has its own Rust thread-local store and opens the same
+  // file again, exercising persistence across a fresh connection.
+  let completed = DispatchSemaphore(value: 0)
+  let original = note
+  Thread.detachNewThread {
+    defer { completed.signal() }
+    let response = try! haruExecute(operation: .load(version: nil), context: context, key: nil)
+    let loaded = try! JSONSerialization.jsonObject(with: response) as! [String: Any]
+    let rows = loaded["rows"] as! [[String: Any]]
+    let row = rows.first { ($0["id"] as? String)?.lowercased() == original.id.uuidString.lowercased() }!
+    let restored = try! JSONDecoder().decode(Note.self, from: JSONSerialization.data(withJSONObject: row))
+    precondition(restored.body == original.body)
+    precondition(restored.richVersion == .v3 && restored.richDocumentV3 == original.richDocumentV3)
+    let nodes = try! restored.richDocumentV3!.dictionary()["nodes"] as! [[String: Any]]
+    precondition(nodes.last?["kind"] as? String == "checklist")
+  }
+  precondition(completed.wait(timeout: .now() + 15) == .success)
+  print("PASS native checklist V3 save and reopen")
+}
+#endif
 
 @MainActor private func checkEditorV3() {
   // 1. Live Rust UniFFI EditorV3 session: V2->V3 migration, outline, search & atomic replaceAll
@@ -162,7 +216,6 @@ import UIKit
   precondition(childRound.nodeID == "l-child:p" && childRound.utf16Offset == 2,
     "Deepest semantic mapping must resolve nested leaf nodes: \(childRound)")
   let parentSpan = nestedProj.subtreeRange(for: "l-parent")!
-  let childLeaf = nestedProj.node(forID: "l-child:p")!
   precondition(parentSpan.length > 0 && NSLocationInRange(childNative, parentSpan),
     "List item container span must include nested descendants")
   precondition(nestedProj.containerRange(for: "l-parent:list") == parentSpan)
@@ -204,16 +257,60 @@ import UIKit
   let promoted = nav.applyOutlineCommand("Promote", headingID: nav.entries[2].id)
   precondition(promoted != nil && promoted!.contains("# Rendering") && promoted!.contains("## TextKit"))
 
+  let richBody = "One\n☑ Keep\n  • Nested\nTwo\nTail"
+  let secondHeading = (richBody as NSString).range(of: "Two")
+  let blocks = SemanticBlocks(body: richBody, runs: [
+    RichRun(kind: "heading", start: 0, length: 3, value: "1"),
+    RichRun(kind: "heading", start: secondHeading.location, length: 3, value: "1"),
+    RichRun(kind: "bold", start: 6, length: 4, value: "1")
+  ], embeds: [], previous: nil, edit: nil)
+  nav.sync(noteID: "rich", revision: 2, body: richBody, richBlocks: blocks)
+  precondition(nav.entries.count == 2 && nav.entries[1].utf16Offset == secondHeading.location)
+  let moved = nav.applyOutlineCommand("MoveUp", headingID: nav.entries[1].id)
+  precondition(moved == "Two\nTail\nOne\n☑ Keep\n  • Nested", "Outline move lost list content: \(String(describing: moved))")
+  precondition(nav.nativeBlocks?.blocks.map(\.id) == [3, 4, 0, 1, 2].map { blocks.blocks[$0].id })
+  precondition(nav.nativeBlocks?.runs.contains { $0.kind == "bold" && $0.start == 15 } == true)
+
+  let peerOutline = OutlineNavigatorModel()
+  let revisionAfterMove = nav.session.revision
+  peerOutline.sync(noteID: "rich", revision: 2, body: richBody, richBlocks: blocks,
+    document: nav.session.document)
+  precondition(peerOutline.entries.first?.title == "Two")
+  precondition(peerOutline.nativeBlocks == nav.nativeBlocks && nav.session.revision == revisionAfterMove)
+  peerOutline.cycleGlobalVisibility()
+  precondition(nav.session.document === peerOutline.session.document)
+  precondition(nav.session !== peerOutline.session)
+
   // 7. V3 Storage Feature Flag gating `SemanticVersion` (.v2 default, .v3 when enabled)
   precondition(!HaruEditorV3Flags.storageV3Enabled)
   HaruEditorV3Flags.setStorageV3EnabledForTesting(true)
   precondition(HaruEditorV3Flags.storageV3Enabled)
   var sampleNote = Note(title: "V3 Flag Test", body: "Hello")
   sampleNote.setSemanticRuns([])
-  precondition(sampleNote.richVersion == .v3)
+  precondition(sampleNote.richVersion == .v3 && sampleNote.richDocumentV3 != nil)
+  let reopened = try! JSONDecoder().decode(Note.self, from: JSONEncoder().encode(sampleNote))
+  precondition(reopened.richDocumentV3 == sampleNote.richDocumentV3)
+  let second = EditorSession(document: session.document, executor: { haruCommand(input: $0) })
+  second.rebuildProjection()
+  try! second.adoptSelection(anchor: 0, head: 1)
+  let firstBefore = session.selection
+  try! session.adoptSelection(anchor: nativeOff, head: nativeOff)
+  precondition(firstBefore == nil && second.selection?["kind"] as? String == "text")
+  let edit: [String: Any] = ["step": "replaceText", "node_id": "p-body",
+    "start": 0, "removed_len": 0, "text": "x"]
+  try! session.dispatchStructural(steps: [edit], origin: "nativeTyping")
+  precondition(second.revision == session.revision && second.projectedRevision != session.revision)
+  precondition((try? second.dispatchStructural(steps: [edit])) == nil)
+  precondition((session.selection?["head"] as? [String: Any])?["offset"] as? Int == 6)
   HaruEditorV3Flags.setStorageV3EnabledForTesting(false)
   sampleNote.setSemanticRuns([])
-  precondition(sampleNote.richVersion == .v2)
+  precondition(sampleNote.richVersion == .v3 && sampleNote.richDocumentV3 == reopened.richDocumentV3)
+  sampleNote.body = "Edited"
+  sampleNote.setSemanticRuns([])
+  precondition(sampleNote.richVersion == .v3 && sampleNote.richDocumentV3 != reopened.richDocumentV3)
+  var legacy = Note(title: "Legacy", body: "Hello")
+  legacy.setSemanticRuns([])
+  precondition(legacy.richVersion == .v2 && legacy.richDocumentV3 == nil)
   HaruEditorV3Flags.setStorageV3EnabledForTesting(nil)
 
   print("PASS Editor V3 UniFFI session, ProjectionIndex, VisibilityState, CompositionCoordinator, ExtensionRegistry, OutlineNavigator & V3 Storage Flag")
@@ -224,7 +321,12 @@ import UIKit
   @MainActor static func main() async {
     _ = NSApplication.shared
     checkControls()
-    let window = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 500, height: 300),
+    // Match the native interaction harness. No WindowServer activation or
+    // stealing focus from the foreground application for a geometry fixture.
+    final class EditorTestWindow: NSWindow {
+      override var isKeyWindow: Bool { true }
+    }
+    let window = EditorTestWindow(contentRect: NSRect(x: -3000, y: 100, width: 500, height: 300),
       styleMask: .borderless, backing: .buffered, defer: false)
     let editor = ListTextView(usingTextLayoutManager: true)
     editor.frame = CGRect(x: 0, y: 0, width: 500, height: 180)
@@ -295,6 +397,148 @@ import UIKit
     editor.textContainer?.lineFragmentPadding = 0
     window.contentView!.addSubview(editor)
     precondition(window.makeFirstResponder(editor))
+
+    for prefix in ["☐ ", "☑ ", "• ", "123. ", "  • "] {
+      let value = NSAttributedString(string: prefix + "Body")
+      let start = prefix.utf16.count
+      for index in 0..<start {
+        precondition(!ListProjection.permitsNativeEdit(NSRange(location: index, length: 0), in: value))
+        precondition(!ListProjection.permitsNativeEdit(NSRange(location: index, length: 1), in: value))
+      }
+      precondition(ListProjection.permitsNativeEdit(NSRange(location: start, length: 0), in: value))
+      precondition(ListProjection.permitsNativeEdit(NSRange(location: 0, length: value.length), in: value))
+    }
+    let styled = NSMutableAttributedString(string: "☑ 🌱\n• Next")
+    styled.addAttribute(RichRun.key("bold"), value: "1", range: NSRange(location: 2, length: 2))
+    precondition(ListProjection.applyPrefixes("indent", to: styled, caret: 2) == 4)
+    precondition(styled.string == "  ☑ 🌱\n  • Next")
+    precondition(styled.attribute(RichRun.key("bold"), at: 4, effectiveRange: nil) as? String == "1")
+    precondition(ListProjection.applyPrefixes("outdent", to: styled, caret: 4) == 2)
+    precondition(styled.string == "☑ 🌱\n• Next")
+    let history = EditorHistory()
+    editor.loadRich("• Parent\n• Child", runs: [], embeds: [])
+    editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+    let beforeIndent = editor.projection.session.revision
+    editor.insertTab(nil)
+    precondition(editor.string == "• Parent\n  • Child" && editor.projection.session.revision == beforeIndent + 1)
+    editor.insertBacktab(nil)
+    precondition(editor.string == "• Parent\n• Child")
+    editor.loadRich("alpha", runs: [], embeds: [])
+    editor.setSelectedRange(NSRange(location: 5, length: 0))
+    editor.prefixLine("☐ ")
+    precondition(editor.string == "☐ alpha")
+    let listNodes = editor.projection.session.documentJSON?["nodes"] as? [[String: Any]]
+    precondition(listNodes?.first?["kind"] as? String == "checklist")
+    editor.prefixLine("☐ ")
+    precondition(editor.string == "alpha")
+    let bullet = WritingAction.all.first { $0.marker == "• " }!
+    for value in ["/ul", "first\n/ul", "/ul🌱"] {
+      editor.loadRich(value, runs: [], embeds: [])
+      let trigger = (value as NSString).range(of: "/ul")
+      editor.setSelectedRange(NSRange(location: NSMaxRange(trigger), length: 0))
+      let revision = editor.projection.session.revision
+      editor.executeSlashStyle(bullet, replacing: trigger)
+      precondition(editor.string == value.replacingOccurrences(of: "/ul", with: "• "),
+        "List command left slash query in \(editor.string.debugDescription)")
+      precondition(editor.projection.session.revision == revision + 1)
+      precondition(editor.selectedRange().location == trigger.location + 2)
+    }
+    let otherHistory = EditorHistory()
+    let firstProjection = EditorProjection()
+    let otherProjection = EditorProjection()
+    let shared = EditorSession.DocumentState()
+    let documentID = UUID()
+    firstProjection.bind(to: shared, record: documentID)
+    otherProjection.bind(to: shared, record: documentID)
+    history.projection = firstProjection
+    otherHistory.projection = otherProjection
+    for offset in 0..<3 {
+      let range = NSRange(location: offset, length: 0)
+      precondition(history.record(origin: .userKeyboard, intent: .structural, policy: .isolate,
+        operation: .replaceText(TextReplacementOp(range: range, removed: NSAttributedString(string: ""),
+          inserted: NSAttributedString(string: "x"))), selectionBefore: SelectionBookmark(range: range),
+        selectionAfter: SelectionBookmark(range: NSRange(location: offset + 1, length: 0))))
+    }
+    let ids = history.undoStack.map(\.id)
+    otherHistory.reset(documentID: documentID)
+    precondition(otherHistory.undoStack.map(\.id) == ids)
+    var routedToInitiator = false
+    history.replayInView = { event, undo in
+      routedToInitiator = undo && event.id == ids.last
+      return routedToInitiator
+    }
+    precondition(otherHistory.performUndo { _ in false }?.id == ids.last && routedToInitiator)
+    precondition(history.undoDepth == 2 && history.redoDepth == 1)
+    precondition(history.performRedo { history.originatedHere($0) }?.id == ids.last)
+    precondition(history.performUndo { _ in false } == nil && history.undoDepth == 3)
+    for id in ids.reversed() { precondition(history.performUndo { _ in true }?.id == id) }
+    for id in ids { precondition(history.performRedo { _ in true }?.id == id) }
+    history.clear()
+    precondition(!history.canUndo && !history.canRedo)
+
+    // Type each character, including the space that first produces a bullet.
+    editor.loadRich("", runs: [], embeds: [])
+    editor.setSelectedRange(NSRange(location: 0, length: 0))
+    for character in "- [ ] " {
+      editor.insertText(String(character), replacementRange: editor.selectedRange())
+    }
+    precondition(editor.string == "☐ ", "Typed checklist produced \(editor.string.debugDescription)")
+    editor.deleteBackward(nil)
+    precondition(editor.string.isEmpty, "Backspace left a marker in the empty composer")
+    precondition(editor.performSemanticUndo() && editor.string == "☐ ")
+    precondition(editor.performSemanticRedo() && editor.string.isEmpty)
+
+    for (prefix, marker) in [("-", "• "), ("1.", "1. "), ("- [ ]", "☐ "), ("- [x]", "☑ ")] {
+      let lead = "prior\n"
+      editor.loadRich(lead + prefix, runs: [], embeds: [])
+      editor.setSelectedRange(NSRange(location: (lead + prefix).utf16.count, length: 0))
+      editor.insertText(" ", replacementRange: editor.selectedRange())
+      let content = (lead + marker).utf16.count
+      precondition(editor.string == lead + marker, "Conversion failed for \(prefix): \(editor.string.debugDescription)")
+      precondition(editor.selectedRange() == NSRange(location: content, length: 0))
+      let storage = editor.textStorage!
+      let previous = editor.selectedRange()
+      editor.moveLeft(nil)
+      precondition(editor.selectedRange().location == 5, "Native Left entered the list preamble")
+      editor.setSelectedRange(previous)
+      editor.moveLeftAndModifySelection(nil)
+      precondition(editor.selectedRange() == previous, "Shift-Left selected a partial marker")
+      let snapshot = editor.projection.publication(in: storage)
+      var note = Note(title: "Native list", body: snapshot.body)
+      HaruEditorV3Flags.setStorageV3EnabledForTesting(true)
+      note.setSemanticRuns(snapshot.runs)
+      HaruEditorV3Flags.setStorageV3EnabledForTesting(nil)
+      let restored = try! JSONDecoder().decode(Note.self, from: JSONEncoder().encode(note))
+      let restoredNodes = try! restored.richDocumentV3!.dictionary()["nodes"] as! [[String: Any]]
+      let expectedKind = marker == "• " ? "bulletList" : (marker == "1. " ? "orderedList" : "checklist")
+      precondition(restoredNodes.last?["kind"] as? String == expectedKind)
+      precondition(restored.body == snapshot.body && restored.richDocumentV3 == note.richDocumentV3)
+      let left = NSRange(location: content - 1, length: 0)
+      precondition(ListProjection.protectedSelection(left, previous: previous, in: storage).location == 5)
+      let extend = NSRange(location: content - 1, length: 1)
+      precondition(ListProjection.protectedSelection(extend, previous: previous, in: storage) == previous)
+      if marker == "☐ " {
+        let before = editor.caretSelectionRect(for: previous)!
+        let anchor = editor.visibleRect.origin
+        precondition(editor.toggleCheck(at: lead.utf16.count))
+        let after = editor.caretSelectionRect(for: previous)!
+        precondition(editor.selectedRange() == previous && editor.visibleRect.origin == anchor)
+        precondition(abs(before.minX - after.minX) < 0.5 && abs(before.minY - after.minY) < 0.5
+          && abs(before.height - after.height) < 0.5, "Checkbox changed native caret geometry from \(before) to \(after)")
+        precondition(editor.toggleCheck(at: lead.utf16.count))
+      }
+      editor.deleteBackward(nil)
+      precondition(editor.projection.publication(in: storage).body == lead, "One Backspace must remove the whole marker")
+      precondition(editor.performSemanticUndo() && editor.string == lead + marker)
+      precondition(editor.performSemanticRedo() && editor.projection.publication(in: storage).body == lead)
+    }
+    editor.loadRich("☑ 🌱hello", runs: [], embeds: [])
+    editor.setSelectedRange(NSRange(location: 4, length: 0))
+    editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+    precondition(editor.string == "☑ 🌱\n☐ hello", "Split must reset the new checkbox")
+    precondition(editor.performSemanticUndo() && editor.string == "☑ 🌱hello")
+    precondition(editor.performSemanticRedo() && editor.string == "☑ 🌱\n☐ hello")
+    print("PASS native list conversion, protected boundaries, caret geometry, Backspace and history")
 
     // 1. Zero-shift trailing empty line (0.0 pt delta between empty trailing line, typed 'd', deleted 'd', and Hangul IME)
     let baseText = "Currently right click is our own thing.\n\n"
@@ -503,9 +747,10 @@ import UIKit
     // list subtrees, code blocks; suppressed on empty/whitespace-only paragraphs;
     // fixed single overlay, zero layout shift and untouched selection.
     do {
+      editor.unifiedGutterEnabled = true
       editor.frame = NSRect(x: 0, y: 0, width: 420, height: 340)
-      editor.textContainer?.size = CGSize(width: 420, height: CGFloat.greatestFiniteMagnitude)
-      let docText = "Alpha\n\n   \nBeta\nHeading\nHeading body\nNext\nEnd"
+      editor.textContainer?.size = CGSize(width: 420 - 56, height: CGFloat.greatestFiniteMagnitude)
+      let docText = "Alpha\n\n   \nBeta\nHeading\nHeading body\nNext\nEnd\n"
       let ns = docText as NSString
       let headingRange = ns.range(of: "Heading")
       let nextHeadingRange = ns.range(of: "Next")
@@ -534,6 +779,10 @@ import UIKit
       if let point = point(onLineAt: alphaRange.location) {
         editor.updateMoveHandle(at: point)
         precondition(editor.contextualMoveHandleFrame != nil, "Nonempty paragraph must show a handle")
+        precondition(editor.contextualGutterMode == .move)
+        precondition(editor.contextualMoveHandleFrame!.width == 24
+          && editor.contextualMoveHandleFrame!.maxX < editor.textContainerOrigin.x,
+          "Native gutter must remain outside the TextKit content lane")
         precondition(editor.contextualMoveRange == NSRange(location: 0, length: 6))
         if case .node = editor.contextualMoveSource {} else {
           preconditionFailure("Paragraph must use MoveUnit.node source")
@@ -574,6 +823,28 @@ import UIKit
         "Hover must not move the caret")
       editor.updateMoveHandle(at: NSPoint(x: -50, y: -50))
       precondition(editor.contextualMoveHandleFrame == nil, "Leaving the block hides the handle")
+
+      // The same native lane follows an empty paragraph's caret for insertion.
+      window.makeFirstResponder(editor)
+      editor.setSelectedRange(NSRange(location: emptyLine, length: 0))
+      precondition(editor.contextualGutterMode == .insert,
+        "An empty paragraph caret must show the native plus control")
+      precondition(editor.contextualMoveHandleFrame!.maxX < editor.textContainerOrigin.x,
+        "The insertion control must remain outside the TextKit content lane")
+      let insertionX = editor.contextualMoveHandleFrame!.midX
+      editor.updateMoveHandle(at: point(onLineAt: alphaRange.location)!)
+      precondition(editor.contextualGutterMode == .move && editor.contextualMoveHandleFrame?.midX == insertionX)
+      editor.updateMoveHandle(at: NSPoint(x: -50, y: -50))
+      precondition(editor.contextualGutterMode == .insert)
+      let modal = NSView()
+      let token = window.interaction.begin(modal)
+      editor.updateMoveHandle(at: point(onLineAt: alphaRange.location)!)
+      precondition(editor.contextualGutterMode == nil && editor.contextualMoveRange == nil)
+      window.interaction.didDismiss(token)
+      window.makeFirstResponder(editor)
+      editor.setSelectedRange(NSRange(location: docText.utf16.count, length: 0))
+      precondition(editor.contextualGutterMode == .insert,
+        "The final empty paragraph must retain a caret anchored insertion control")
 
       // Wrapped paragraph: one handle aligned to the first visual line.
       editor.loadRich(wrapped, runs: [], embeds: [])

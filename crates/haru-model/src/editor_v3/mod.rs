@@ -30,8 +30,8 @@ pub use selection::{
 };
 pub use slice::DocumentSlice;
 pub use transaction::{
-    EditorEngine, MapResult, MoveAnchor, OutlineStep, Step, StepMap, TableStep, Transaction,
-    TransactionOrigin, TransactionResult,
+    EditorEngine, ListKind, MapResult, MoveAnchor, OutlineStep, Step, StepMap, TableStep,
+    Transaction, TransactionOrigin, TransactionResult,
 };
 pub use v2::migrate_from_v2;
 
@@ -39,6 +39,156 @@ pub use v2::migrate_from_v2;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn semantic_list_wrap_roundtrips_history_selection_and_wire_shape() {
+        let mut engine =
+            EditorEngine::new(DocumentV3::new(vec![Node::paragraph("p1", "Keep me")])).unwrap();
+        let tx = Transaction {
+            base_revision: engine.revision,
+            steps: vec![Step::WrapInList {
+                node_id: NodeId::new("p1"),
+                list_id: NodeId::new("list1"),
+                item_id: NodeId::new("item1"),
+                content_id: NodeId::new("content1"),
+                list_kind: ListKind::Checklist,
+                start: None,
+                checked: false,
+            }],
+            selection_before: Selection::caret("p1", 0),
+            selection_after: Some(Selection::caret("content1", 0)),
+            origin: TransactionOrigin::Command,
+            history_group: None,
+        };
+        let wire = serde_json::to_value(&tx.steps[0]).unwrap();
+        assert_eq!(wire["step"], "wrapInList");
+        assert_eq!(wire["list_kind"], "checklist");
+        assert!(serde_json::from_value::<Step>(wire).is_ok());
+        let result = engine.dispatch(tx).unwrap();
+        assert_eq!(result.selection, Selection::caret("content1", 0));
+        assert!(matches!(
+            engine.doc.nodes[0].kind,
+            NodeKind::Checklist { .. }
+        ));
+        let undone = engine.undo().unwrap();
+        assert_eq!(undone.selection, Selection::caret("p1", 0));
+        assert!(matches!(
+            engine.doc.nodes[0].kind,
+            NodeKind::Paragraph { .. }
+        ));
+        engine.redo().unwrap();
+        assert!(matches!(
+            engine.doc.nodes[0].kind,
+            NodeKind::Checklist { .. }
+        ));
+    }
+
+    #[test]
+    fn checklist_split_starts_unchecked_and_preserves_utf16_selection() {
+        let doc = migrate_from_v2(&json!([
+            {"id":"one", "kind":"list", "text":"☑ 🌱hello"}
+        ]))
+        .unwrap();
+        let mut engine = EditorEngine::new(doc.clone()).unwrap();
+        let mut tx = Transaction {
+            base_revision: 0,
+            steps: vec![Step::SplitListItem {
+                item_id: NodeId::new("one"),
+                offset: 1,
+                new_item_id: NodeId::new("two"),
+                new_content_id: NodeId::new("two:p"),
+            }],
+            selection_before: Selection::caret("one:p", 2),
+            selection_after: Some(Selection::caret("two:p", 0)),
+            origin: TransactionOrigin::NativeTyping,
+            history_group: None,
+        };
+        assert!(engine.dispatch(tx.clone()).is_err());
+        assert_eq!(engine.doc, doc);
+        if let Step::SplitListItem { offset, .. } = &mut tx.steps[0] {
+            *offset = 2;
+        }
+        let result = engine.dispatch(tx).unwrap();
+        assert_eq!(result.selection, Selection::caret("two:p", 0));
+        let item = engine.doc.find_node(&NodeId::new("two")).unwrap();
+        assert!(matches!(
+            item.kind,
+            NodeKind::ListItem {
+                checked: Some(false),
+                ..
+            }
+        ));
+        assert_eq!(
+            item.children().unwrap()[0],
+            Node::paragraph("two:p", "hello")
+        );
+        engine.undo().unwrap();
+        assert_eq!(engine.doc, doc);
+    }
+
+    #[test]
+    fn unwrap_middle_item_preserves_siblings_and_undo() {
+        let before = migrate_from_v2(&json!([
+            {"id":"a", "kind":"list", "text":"1. first\n"},
+            {"id":"b", "kind":"list", "text":"2. middle\n"},
+            {"id":"c", "kind":"list", "text":"3. last"}
+        ]))
+        .unwrap();
+        let mut engine = EditorEngine::new(before.clone()).unwrap();
+        engine
+            .dispatch(Transaction {
+                base_revision: 0,
+                steps: vec![Step::UnwrapListItem {
+                    list_id: NodeId::new("a:list"),
+                    item_id: NodeId::new("b"),
+                }],
+                selection_before: Selection::caret("b:p", 0),
+                selection_after: None,
+                origin: TransactionOrigin::Command,
+                history_group: None,
+            })
+            .unwrap();
+        assert_eq!(engine.doc.nodes.len(), 3);
+        assert_eq!(engine.doc.nodes[1], Node::paragraph("b:p", "middle"));
+        assert!(matches!(
+            engine.doc.nodes[2].kind,
+            NodeKind::OrderedList { start: 3, .. }
+        ));
+        engine.undo().unwrap();
+        assert_eq!(engine.doc, before);
+    }
+
+    #[test]
+    fn checking_bullet_item_is_rejected_atomically() {
+        let bullet = Node {
+            id: NodeId::new("list"),
+            kind: NodeKind::BulletList {
+                items: vec![Node {
+                    id: NodeId::new("item"),
+                    kind: NodeKind::ListItem {
+                        checked: None,
+                        children: vec![Node::paragraph("content", "x")],
+                    },
+                }],
+            },
+        };
+        let mut engine = EditorEngine::new(DocumentV3::new(vec![bullet])).unwrap();
+        let before = engine.doc.clone();
+        let err = engine.dispatch(Transaction {
+            base_revision: 0,
+            steps: vec![Step::SetListItemChecked {
+                item_id: NodeId::new("item"),
+                checked: true,
+            }],
+            selection_before: Selection::caret("content", 0),
+            selection_after: None,
+            origin: TransactionOrigin::Command,
+            history_group: None,
+        });
+        assert!(err.is_err());
+        assert_eq!(engine.doc, before);
+        assert_eq!(engine.revision, 0);
+    }
 
     #[test]
     fn v2_to_v3_migration_preserves_identities_and_builds_nested_structure() {

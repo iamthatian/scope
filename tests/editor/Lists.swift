@@ -2,9 +2,37 @@ import AppKit
 
 @main
 struct Lists {
+  @MainActor static func makeTextKit2ListTextView(frame: NSRect) -> ListTextView {
+    let view = ListTextView(usingTextLayoutManager: true)
+    view.frame = frame
+    return view
+  }
+
   @MainActor static func main() {
     _ = NSApplication.shared
     runAuditRegressions()
+    let focusText = NSAttributedString(string: "body")
+    precondition(EditorKeyboard.shouldTraverseFocus(in: NSAttributedString(string: ""),
+      selection: NSRange(location: 0, length: 0), backwards: false))
+    precondition(EditorKeyboard.shouldTraverseFocus(in: NSAttributedString(string: ""),
+      selection: NSRange(location: 0, length: 0), backwards: true))
+    precondition(EditorKeyboard.shouldTraverseFocus(in: focusText,
+      selection: NSRange(location: 0, length: 0), backwards: true))
+    let firstListText = NSAttributedString(string: "• title")
+    precondition(EditorKeyboard.shouldTraverseFocus(in: firstListText,
+      selection: NSRange(location: 2, length: 0), backwards: true))
+    precondition(EditorKeyboard.shouldTraverseFocus(in: focusText,
+      selection: NSRange(location: 4, length: 0), backwards: false))
+    precondition(!EditorKeyboard.shouldTraverseFocus(in: focusText,
+      selection: NSRange(location: 2, length: 0), backwards: false))
+    precondition(!EditorKeyboard.shouldTraverseFocus(in: focusText,
+      selection: NSRange(location: 0, length: 1), backwards: true))
+    let slashText = "hello\nthere" as NSString
+    precondition(EditorKeyboard.isSlashTriggerBoundary(in: slashText, at: 0))
+    precondition(EditorKeyboard.isSlashTriggerBoundary(in: slashText, at: 6))
+    precondition(!EditorKeyboard.isSlashTriggerBoundary(in: slashText, at: 2))
+    precondition(EditorKeyboard.isSlashTriggerBoundary(in: "hello there" as NSString, at: 6))
+    precondition(EditorKeyboard.isSlashTriggerBoundary(in: "hello\u{00a0}there" as NSString, at: 6))
     let view = ListTextView(usingTextLayoutManager: true)
     view.isRichText = false
     view.baseFont = .systemFont(ofSize: 16)
@@ -886,7 +914,7 @@ struct Lists {
 
     // Regression 4: Cmd+V image paste validation (readablePasteboardTypes + validateUserInterfaceItem).
     do {
-      let editor = ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+      let editor = makeTextKit2ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
       editor.isEditable = true
       editor.attach = { _, _ in }
       precondition(editor.readablePasteboardTypes.contains(.png), "readablePasteboardTypes missing .png")
@@ -946,7 +974,7 @@ struct Lists {
       precondition(!plainStr.contains("\u{fffc}"), "Plain text clipboard leaked U+FFFC")
 
       // Paste into a different editor where img-1 is unavailable in destination doc, exercising importEmbed.
-      let dest = ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+      let dest = makeTextKit2ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
       dest.isEditable = true
       dest.loadRich("", runs: [], embeds: [])
       dest.makeAttachment = { id in
@@ -1004,7 +1032,7 @@ struct Lists {
 
     // Regression 6: Caret and attachment selection semantics — caret adjacent to embed must not auto-snap.
     do {
-      let editor = ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+      let editor = makeTextKit2ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
       editor.isEditable = true
       let embed = HaruEmbedAttachment(embedID: "e1", mediaKey: "k1", title: "pic.png", kindRaw: "image")
       editor.makeAttachment = { id in id == "e1" ? embed : nil }
@@ -1019,7 +1047,7 @@ struct Lists {
 
     // Regression 7: Atomic slash command on empty line establishes heading typingAttributes & single undo.
     do {
-      let editor = ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+      let editor = makeTextKit2ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
       let win = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 400, height: 200),
                          styleMask: .borderless, backing: .buffered, defer: false)
       win.contentView = editor
@@ -1045,7 +1073,11 @@ struct Lists {
       let editor = ListTextView(usingTextLayoutManager: true)
       editor.baseFont = HaruDocumentTypography.bodyFont()
       editor.isEditable = true
-      let win = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 500, height: 300),
+      final class PreviewWindow: NSWindow {
+        var acceptsHover = false
+        override var isKeyWindow: Bool { acceptsHover }
+      }
+      let win = PreviewWindow(contentRect: NSRect(x: -3000, y: 100, width: 500, height: 300),
         styleMask: .borderless, backing: .buffered, defer: false)
       win.contentView = editor
       editor.isRichText = true
@@ -1070,12 +1102,17 @@ struct Lists {
         let (preview, range) = WritingObject.read(editor.textStorage!, at: 0)!
         let previewBox = editor.previewBlockCardRect(for: range, storage: editor.textStorage!, ensureLayout: true)!
         precondition(previewBox.height >= HaruBlockLayoutMetrics.standard.emptySourceMinHeight - 1)
-        editor.updateCodeBlockHover(at: NSPoint(x: editor.bounds.midX, y: previewBox.midY))
+        let hover = NSPoint(x: editor.bounds.midX, y: previewBox.midY)
+        win.acceptsHover = false
+        editor.updateCodeBlockHover(at: hover)
         func findAction(_ view: NSView) -> NSButton? {
           if let button = view as? NSButton, button.title == (preview.diagram ? "Edit Mermaid" : "Edit LaTeX") { return button }
           for child in view.subviews { if let result = findAction(child) { return result } }
           return nil
         }
+        precondition(findAction(editor)?.isHiddenOrHasHiddenAncestor != false)
+        win.acceptsHover = true
+        editor.updateCodeBlockHover(at: hover)
         guard let button = findAction(editor), !button.isHiddenOrHasHiddenAncestor else { fatalError("Missing preview overlay \(editor.bounds) \(editor.subviews) \(editor.characterIndexForInsertion(at: NSPoint(x: editor.bounds.midX, y: previewBox.midY)))") }
         button.performClick(nil)
         let sourceCard = editor.codeBlockCardRect(for: NSRange(location: 0, length: source.utf16.count + 1), storage: editor.textStorage!, ensureLayout: true)!
@@ -1313,7 +1350,7 @@ struct Lists {
 
     // Inline commands use UTF-16 trigger offsets and preserve text on both sides.
     do {
-      let body = "🌱 Title/h2 suffix"
+      let body = "🌱 Title /h2suffix"
       let trigger = (body as NSString).range(of: "/h2")
       let picker = EditorSuggestions()
       picker.selection = { (body, NSRange(location: NSMaxRange(trigger), length: 0)) }
@@ -1374,9 +1411,94 @@ struct Lists {
       }
     }
 
+    // Tab leaves the editor only at an unambiguous document edge and follows
+    // the native key-view loop in both directions.
+    do {
+      final class FocusTarget: NSView {
+        override var acceptsFirstResponder: Bool { true }
+      }
+      let window = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 500, height: 220),
+        styleMask: .borderless, backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      let root = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 220))
+      let before = FocusTarget(frame: NSRect(x: 10, y: 10, width: 100, height: 24))
+      let editor = ListTextView(usingTextLayoutManager: true)
+      editor.frame = NSRect(x: 10, y: 50, width: 480, height: 120)
+      let after = FocusTarget(frame: NSRect(x: 10, y: 180, width: 100, height: 24))
+      editor.isEditable = true
+      editor.isRichText = true
+      editor.richEditing = true
+      editor.loadRich("body", runs: [], embeds: [])
+      root.addSubview(before)
+      root.addSubview(editor)
+      root.addSubview(after)
+      window.contentView = root
+      before.nextKeyView = editor
+      editor.nextKeyView = after
+      after.nextKeyView = before
+
+      precondition(window.makeFirstResponder(editor))
+      editor.setSelectedRange(NSRange(location: 4, length: 0))
+      editor.insertTab(nil)
+      precondition(window.firstResponder === after, "Tab at document end did not follow the native key-view loop")
+
+      precondition(window.makeFirstResponder(editor))
+      editor.setSelectedRange(NSRange(location: 0, length: 0))
+      editor.insertBacktab(nil)
+      precondition(window.firstResponder === before, "Shift-Tab at document start did not follow the native key-view loop")
+
+      precondition(window.makeFirstResponder(editor))
+      editor.setSelectedRange(NSRange(location: 2, length: 0))
+      editor.insertTab(nil)
+      precondition(window.firstResponder === editor && editor.selectedRange().location == 2,
+        "Tab in the middle of text must remain in the editor")
+      editor.setSelectedRange(NSRange(location: 0, length: 1))
+      editor.insertBacktab(nil)
+      precondition(window.firstResponder === editor && editor.selectedRange().length == 1,
+        "Shift-Tab with a selection must remain in the editor")
+      window.orderOut(nil)
+    }
+
+    // Appearance refreshes may update visual attributes and inline previews,
+    // while the document, selection and undo history remain unchanged.
+    do {
+      let window = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 420, height: 220),
+        styleMask: .borderless, backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      let editor = ListTextView(usingTextLayoutManager: true)
+      editor.frame = NSRect(x: 0, y: 0, width: 420, height: 220)
+      editor.isEditable = true
+      editor.isRichText = true
+      editor.richEditing = true
+      editor.allowsUndo = true
+      editor.baseFont = HaruDocumentTypography.bodyFont()
+      window.contentView = editor
+      editor.loadRich("Bold", runs: [RichRun(kind: "bold", start: 0, length: 4, value: "")], embeds: [])
+      editor.refreshFormatting()
+      editor.setSelectedRange(NSRange(location: 2, length: 0))
+      let beforeText = editor.string
+      let beforeRunSummary = RichDocument.runs(in: editor.textStorage!).map {
+        "\($0.kind):\($0.start):\($0.length):\($0.value)"
+      }
+      let beforeRevision = editor.documentRevision
+      let beforeUndoDepth = editor.editorHistory.undoDepth
+      let beforeSelection = editor.selectedRange()
+      editor.appearance = NSAppearance(named: .darkAqua)
+      editor.viewDidChangeEffectiveAppearance()
+      precondition(editor.string == beforeText, "Appearance refresh changed document text")
+      let afterRunSummary = RichDocument.runs(in: editor.textStorage!).map {
+        "\($0.kind):\($0.start):\($0.length):\($0.value)"
+      }
+      precondition(afterRunSummary == beforeRunSummary, "Appearance refresh changed semantic formatting")
+      precondition(editor.documentRevision == beforeRevision, "Appearance refresh advanced the document revision")
+      precondition(editor.editorHistory.undoDepth == beforeUndoDepth, "Appearance refresh added an undo event")
+      precondition(editor.selectedRange() == beforeSelection, "Appearance refresh changed the selection")
+      window.orderOut(nil)
+    }
+
     // Regression 8: In-place inline attribute mutation preserves selection and supports undo.
     do {
-      let editor = ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+      let editor = makeTextKit2ListTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
       let win = NSWindow(contentRect: NSRect(x: -3000, y: 100, width: 400, height: 200),
                          styleMask: .borderless, backing: .buffered, defer: false)
       win.contentView = editor
@@ -1409,7 +1531,7 @@ struct Lists {
         0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82
       ])
       HaruMediaPresentationCache.shared.removeAll()
-      let editor = ListTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 300))
+      let editor = makeTextKit2ListTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 300))
       editor.isEditable = true
       var makeCount = 0
       let desc = HaruEmbedDescriptor(
@@ -1840,6 +1962,8 @@ struct Lists {
         editor.textContainer?.widthTracksTextView = true
         editor.textContainer?.lineFragmentPadding = 0
         win.contentView = editor
+        precondition(editor.textLayoutManager?.textContentManager != nil,
+          "P2 fixture must attach a TextKit 2 content manager before editing")
         editor.syncTypography(base: HaruDocumentTypography.bodyFont(scale: 1.0))
         return (win, editor)
       }
@@ -2130,8 +2254,18 @@ struct Lists {
         precondition(editor.editorHistory.undoDepth == 2, "Selection boundary failed to start a new event")
         editor.undoManager?.undo()
         precondition(logical(editor) == "Alphaabc\nBeta" && editor.selectedRange() == NSRange(location: 9, length: 0))
+        let serial = editor.layoutEditSerial
         editor.undoManager?.undo()
         precondition(logical(editor) == "Alpha\nBeta" && editor.selectedRange() == NSRange(location: 5, length: 0))
+        // The event replays three character operations. Its combined span
+        // must exclude the unchanged newline used for layout invalidation.
+        let change = editor.layoutChange(since: serial)
+        precondition(change?.old == NSRange(location: 5, length: 3) && change?.new == NSRange(location: 5, length: 0),
+          "Unexpected semantic deletion span \(String(describing: change))")
+        editor.undoManager?.redo()
+        precondition(logical(editor) == "Alphaabc\nBeta" && editor.selectedRange() == NSRange(location: 8, length: 0))
+        editor.undoManager?.redo()
+        precondition(logical(editor) == "Alphaabc\nxBeta" && editor.selectedRange() == NSRange(location: 10, length: 0))
       }
 
       print("PASS P2 editor interactions: block escape undo/redo, source preview transitions, callout identity, adjacent code block identity, resize geometry, IME composition, and coalescing")

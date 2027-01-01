@@ -6,6 +6,7 @@ use super::schema::{normalize, validate};
 use super::selection::{Affinity, PositionMap, PositionTransform, Selection};
 use crate::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// ProseMirror-style position map storing `[start, old_size, new_size]` triples
 /// with O(1) inversion and deletion-side classification.
@@ -206,6 +207,31 @@ pub enum Step {
         node_id: NodeId,
         kind: NodeKind,
     },
+    /// Replace a top-level paragraph with a semantic one-item list while retaining text and marks.
+    WrapInList {
+        node_id: NodeId,
+        list_id: NodeId,
+        item_id: NodeId,
+        content_id: NodeId,
+        list_kind: ListKind,
+        #[serde(default)]
+        start: Option<u32>,
+        checked: bool,
+    },
+    UnwrapListItem {
+        list_id: NodeId,
+        item_id: NodeId,
+    },
+    SplitListItem {
+        item_id: NodeId,
+        offset: usize,
+        new_item_id: NodeId,
+        new_content_id: NodeId,
+    },
+    SetListItemChecked {
+        item_id: NodeId,
+        checked: bool,
+    },
     SplitNode {
         node_id: NodeId,
         offset: usize,
@@ -220,6 +246,23 @@ pub enum Step {
         op: TableStep,
     },
     Outline(OutlineStep),
+    /// Applies one V2 compatibility list-prefix command while reconciling the
+    /// result into the authoritative V3 tree. `blocks` must project exactly to
+    /// the current document, and `first..first+count` indexes changed blocks.
+    ReconcileListCommand {
+        command: String,
+        blocks: Value,
+        first: usize,
+        count: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ListKind {
+    Bullet,
+    Ordered,
+    Checklist,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -795,6 +838,175 @@ fn apply_step(
             node.kind = kind.clone();
             changed.push(node_id.clone());
         }
+        Step::WrapInList {
+            node_id,
+            list_id,
+            item_id,
+            content_id,
+            list_kind,
+            start,
+            checked,
+        } => {
+            let (parent, index) =
+                find_parent_and_index(&doc.nodes, node_id).ok_or("WrapInList target not found")?;
+            if parent.is_some() {
+                return Err("WrapInList currently requires a top-level paragraph".into());
+            }
+            let old = doc.nodes.get(index).ok_or("WrapInList target not found")?;
+            let NodeKind::Paragraph { content } = &old.kind else {
+                return Err("WrapInList target must be a paragraph".into());
+            };
+            let paragraph = Node {
+                id: content_id.clone(),
+                kind: NodeKind::Paragraph {
+                    content: content.clone(),
+                },
+            };
+            let item = Node {
+                id: item_id.clone(),
+                kind: NodeKind::ListItem {
+                    checked: if *list_kind == ListKind::Checklist {
+                        Some(*checked)
+                    } else {
+                        None
+                    },
+                    children: vec![paragraph],
+                },
+            };
+            let kind = match list_kind {
+                ListKind::Bullet => NodeKind::BulletList { items: vec![item] },
+                ListKind::Ordered => NodeKind::OrderedList {
+                    start: start.unwrap_or(1).max(1),
+                    items: vec![item],
+                },
+                ListKind::Checklist => NodeKind::Checklist { items: vec![item] },
+            };
+            doc.nodes[index] = Node {
+                id: list_id.clone(),
+                kind,
+            };
+            removed.push(node_id.clone());
+            changed.extend([list_id.clone(), item_id.clone(), content_id.clone()]);
+        }
+        Step::UnwrapListItem { list_id, item_id } => {
+            let (parent, index) = find_parent_and_index(&doc.nodes, list_id)
+                .ok_or("UnwrapListItem list not found")?;
+            let siblings = match parent {
+                Some(id) => find_node_mut(&mut doc.nodes, &id)
+                    .and_then(Node::children_mut)
+                    .ok_or("Invalid list parent")?,
+                None => &mut doc.nodes,
+            };
+            let list = &mut siblings[index];
+            if !matches!(
+                list.kind,
+                NodeKind::BulletList { .. }
+                    | NodeKind::OrderedList { .. }
+                    | NodeKind::Checklist { .. }
+            ) {
+                return Err("UnwrapListItem target is not a list".into());
+            }
+            let items = list.children_mut().ok_or("Missing list items")?;
+            let offset = items
+                .iter()
+                .position(|item| &item.id == item_id)
+                .ok_or("Item does not belong to list")?;
+            let tail = items.split_off(offset + 1);
+            let NodeKind::ListItem { children, .. } = items.pop().ok_or("Missing list item")?.kind
+            else {
+                return Err("Invalid list item".into());
+            };
+            let has_head = !items.is_empty();
+            let mut replacement = children;
+            removed.push(item_id.clone());
+            if !tail.is_empty() {
+                let mut suffix = list.clone();
+                if has_head {
+                    suffix.id = NodeId::new(format!("{}:list", tail[0].id.0));
+                }
+                if let NodeKind::OrderedList { start, .. } = &mut suffix.kind {
+                    *start = start.saturating_add(offset as u32 + 1);
+                }
+                *suffix.children_mut().ok_or("Invalid list suffix")? = tail;
+                replacement.push(suffix);
+            } else if !has_head {
+                removed.push(list_id.clone());
+            }
+            if has_head {
+                changed.push(list_id.clone());
+            }
+            changed.extend(replacement.iter().map(|node| node.id.clone()));
+            let first = index + usize::from(has_head);
+            siblings.splice(first..index + 1, replacement);
+        }
+        Step::SplitListItem {
+            item_id,
+            offset,
+            new_item_id,
+            new_content_id,
+        } => {
+            let (Some(parent), index) =
+                find_parent_and_index(&doc.nodes, item_id).ok_or("List item not found")?
+            else {
+                return Err("List item has no containing list".into());
+            };
+            let item = doc.find_node(item_id).ok_or("List item not found")?;
+            let NodeKind::ListItem { children, checked } = &item.kind else {
+                return Err("Split target must be a list item".into());
+            };
+            let checked = checked.map(|_| false);
+            let node_id = children.first().ok_or("Missing list paragraph")?.id.clone();
+            // Reuse the text split, including UTF-16 validation and mark splitting.
+            apply_step(
+                doc,
+                &Step::SplitNode {
+                    node_id,
+                    offset: *offset,
+                    new_node_id: new_content_id.clone(),
+                },
+                pos_map,
+                changed,
+                removed,
+            )?;
+            let items = find_node_mut(&mut doc.nodes, &parent)
+                .and_then(Node::children_mut)
+                .ok_or("Invalid list parent")?;
+            let children = items[index]
+                .children_mut()
+                .ok_or("Missing list paragraph")?;
+            let trailing = children.split_off(1);
+            items.insert(
+                index + 1,
+                Node {
+                    id: new_item_id.clone(),
+                    kind: NodeKind::ListItem {
+                        checked,
+                        children: trailing,
+                    },
+                },
+            );
+            changed.extend([parent, item_id.clone(), new_item_id.clone()]);
+        }
+        Step::SetListItemChecked { item_id, checked } => {
+            let (parent, _) =
+                find_parent_and_index(&doc.nodes, item_id).ok_or("List item not found")?;
+            let parent = parent.ok_or("List item must be inside a checklist")?;
+            let container = doc
+                .find_node(&parent)
+                .ok_or("Checklist container not found")?;
+            if !matches!(container.kind, NodeKind::Checklist { .. }) {
+                return Err("SetListItemChecked target must belong to a checklist".into());
+            }
+            let item = find_node_mut(&mut doc.nodes, item_id).ok_or("List item not found")?;
+            let NodeKind::ListItem {
+                checked: current, ..
+            } = &mut item.kind
+            else {
+                return Err("SetListItemChecked target is not a list item".into());
+            };
+            *current = Some(*checked);
+            changed.push(item_id.clone());
+        }
         Step::SplitNode {
             node_id,
             offset,
@@ -1009,8 +1221,134 @@ fn apply_step(
                 }
             }
         }
+        Step::ReconcileListCommand {
+            command,
+            blocks,
+            first,
+            count,
+        } => {
+            let source = super::v2::migrate_from_v2(blocks)?;
+            if source != *doc {
+                return Err("List command source is stale or does not match the V3 document".into());
+            }
+            let mut patched_blocks = blocks.clone();
+            let values = patched_blocks
+                .as_array_mut()
+                .ok_or("List command blocks must be an array")?;
+            let end = first.checked_add(*count).ok_or("List command range overflow")?;
+            if *count == 0 || end > values.len() {
+                return Err("List command block range is invalid".into());
+            }
+            let mut target_lines = Vec::with_capacity(*count);
+            for block in &values[*first..end] {
+                target_lines.push(
+                    block["text"]
+                        .as_str()
+                        .ok_or("List command block is missing text")?
+                        .to_owned(),
+                );
+            }
+            let patches = super::v2::plan_list_prefixes(&target_lines, command)?;
+            if patches.len() != *count {
+                return Err("List command planner returned an incomplete patch".into());
+            }
+            let is_indent = command == "indent" || command == "outdent";
+            for (index, patch) in patches.into_iter().enumerate() {
+                let block = &mut values[*first + index];
+                let text = block["text"].as_str().ok_or("List command block is missing text")?;
+                let byte_end = utf16_to_byte(text, patch.remove)?;
+                let inserted_len = patch.text.encode_utf16().count();
+                let updated_text = format!("{}{}", patch.text, &text[byte_end..]);
+                let is_list = has_list_prefix(&patch.text);
+                let old_kind = block["kind"].as_str().unwrap_or("paragraph").to_owned();
+
+                if let Some(marks) = block["marks"].as_array_mut() {
+                    marks.retain(|mark| {
+                        if is_list && !is_indent {
+                            !matches!(mark["kind"].as_str(), Some("heading" | "quote" | "fence"))
+                        } else {
+                            true
+                        }
+                    });
+                    for mark in marks.iter_mut() {
+                        let start = mark["start"].as_u64().unwrap_or(0) as usize;
+                        let length = mark["length"].as_u64().unwrap_or(0) as usize;
+                        let old_end = start.saturating_add(length);
+                        if old_end <= patch.remove {
+                            mark["length"] = 0.into();
+                            continue;
+                        }
+                        let (mapped_start, mapped_end) = if start < patch.remove {
+                            (inserted_len, inserted_len + old_end - patch.remove)
+                        } else {
+                            let delta = inserted_len as isize - patch.remove as isize;
+                            (
+                                (start as isize + delta).max(0) as usize,
+                                (old_end as isize + delta).max(0) as usize,
+                            )
+                        };
+                        mark["start"] = mapped_start.into();
+                        mark["length"] = mapped_end.saturating_sub(mapped_start).into();
+                    }
+                    marks.retain(|mark| mark["length"].as_u64().unwrap_or(0) > 0);
+                }
+                if let Some(objects) = block["objects"].as_array_mut() {
+                    for object in objects.iter_mut() {
+                        let offset = object["offset"].as_u64().unwrap_or(0) as usize;
+                        if offset < patch.remove {
+                            return Err("List command cannot replace an embedded object".into());
+                        }
+                        let delta = inserted_len as isize - patch.remove as isize;
+                        object["offset"] = ((offset as isize + delta).max(0) as usize).into();
+                    }
+                }
+                block["text"] = updated_text.into();
+                if !is_indent {
+                    block["kind"] = if is_list { "list" } else { "paragraph" }.into();
+                } else if old_kind != "list" {
+                    return Err("Indent and outdent require list blocks".into());
+                }
+                if let Some(id) = block["id"].as_str() {
+                    changed.push(NodeId::new(id));
+                    if is_list {
+                        changed.push(NodeId::new(format!("{id}:list")));
+                    }
+                }
+            }
+            let next = super::v2::migrate_from_v2(&patched_blocks)?;
+            let existing = collect_ids(&doc.nodes);
+            let resulting = collect_ids(&next.nodes);
+            removed.extend(existing.difference(&resulting).cloned());
+            *doc = next;
+        }
     }
     Ok(())
+}
+
+fn has_list_prefix(prefix: &str) -> bool {
+    let rest = prefix.trim_start_matches([' ', '\t']);
+    if ["• ", "☐ ", "☑ ", "- ", "* "]
+        .iter()
+        .any(|marker| rest.starts_with(marker))
+    {
+        return true;
+    }
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && rest[digits..].starts_with(". ")
+}
+
+fn collect_ids(nodes: &[Node]) -> std::collections::HashSet<NodeId> {
+    fn visit(nodes: &[Node], ids: &mut std::collections::HashSet<NodeId>) {
+        for node in nodes {
+            ids.insert(node.id.clone());
+            if let Some(children) = node.children() {
+                visit(children, ids);
+            }
+        }
+    }
+    let mut ids = std::collections::HashSet::new();
+    visit(nodes, &mut ids);
+    ids
 }
 
 fn find_parent_and_index(nodes: &[Node], target: &NodeId) -> Option<(Option<NodeId>, usize)> {
@@ -1048,4 +1386,133 @@ fn find_parent_and_index_in(
 /// Ensures Affinity is used and kept in scope for callers constructing TextPoints.
 pub fn default_affinity() -> Affinity {
     Affinity::Downstream
+}
+
+#[cfg(test)]
+mod list_reconcile_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn apply_list_command(
+        engine: &mut EditorEngine,
+        blocks: Value,
+        command: &str,
+        first: usize,
+        count: usize,
+        selection_after: Selection,
+    ) -> Result<TransactionResult> {
+        let selection_before = Selection::caret(engine.doc.nodes[0].id.0.clone(), 0);
+        engine.dispatch(Transaction {
+            base_revision: engine.revision,
+            steps: vec![Step::ReconcileListCommand {
+                command: command.into(),
+                blocks,
+                first,
+                count,
+            }],
+            selection_before,
+            selection_after: Some(selection_after),
+            origin: TransactionOrigin::Command,
+            history_group: None,
+        })
+    }
+
+    fn node_text(node: &Node) -> Option<&str> {
+        node.text_content().map(|content| content.text.as_str())
+    }
+
+    #[test]
+    fn checklist_command_reconciles_marks_and_ids() {
+        let blocks = json!([{
+            "id":"p1", "kind":"paragraph", "text":"Alpha",
+            "marks":[{"kind":"bold","start":0,"length":5,"value":"1"}], "objects":[]
+        }]);
+        let doc = super::super::v2::migrate_from_v2(&blocks).unwrap();
+        let mut engine = EditorEngine::new(doc).unwrap();
+        apply_list_command(
+            &mut engine,
+            blocks,
+            "checklist",
+            0,
+            1,
+            Selection::caret("p1:p", 0),
+        )
+        .unwrap();
+        let list = &engine.doc.nodes[0];
+        assert_eq!(list.id.as_str(), "p1:list");
+        let NodeKind::Checklist { items } = &list.kind else {
+            panic!("expected checklist");
+        };
+        assert_eq!(items[0].id.as_str(), "p1");
+        let paragraph = &items[0].children().unwrap()[0];
+        assert_eq!(paragraph.id.as_str(), "p1:p");
+        assert_eq!(node_text(paragraph), Some("Alpha"));
+        assert!(paragraph.text_content().unwrap().marks.iter().any(|mark| {
+            mark.kind == MarkKind::Bold && mark.start == 0 && mark.length == 5
+        }));
+    }
+
+    #[test]
+    fn indent_and_outdent_reconcile_nested_list_structure() {
+        let blocks = json!([
+            {"id":"a","kind":"list","text":"• Parent","marks":[],"objects":[]},
+            {"id":"b","kind":"list","text":"• Child","marks":[],"objects":[]}
+        ]);
+        let doc = super::super::v2::migrate_from_v2(&blocks).unwrap();
+        let mut engine = EditorEngine::new(doc).unwrap();
+        apply_list_command(
+            &mut engine,
+            blocks.clone(),
+            "indent",
+            1,
+            1,
+            Selection::caret("b:p", 0),
+        )
+        .unwrap();
+        let NodeKind::BulletList { items } = &engine.doc.nodes[0].kind else {
+            panic!("expected a bullet list");
+        };
+        let NodeKind::ListItem { children, .. } = &items[0].kind else {
+            panic!("expected parent list item");
+        };
+        assert!(matches!(children[1].kind, NodeKind::BulletList { .. }));
+
+        let nested_blocks = json!([
+            {"id":"a","kind":"list","text":"• Parent","marks":[],"objects":[]},
+            {"id":"b","kind":"list","text":"  • Child","marks":[],"objects":[]}
+        ]);
+        apply_list_command(
+            &mut engine,
+            nested_blocks,
+            "outdent",
+            1,
+            1,
+            Selection::caret("b:p", 0),
+        )
+        .unwrap();
+        let NodeKind::BulletList { items } = &engine.doc.nodes[0].kind else {
+            panic!("expected a bullet list");
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(node_text(&items[1].children().unwrap()[0]), Some("Child"));
+    }
+
+    #[test]
+    fn list_command_rejects_stale_source_without_mutating_engine() {
+        let blocks = json!([{"id":"p1","kind":"paragraph","text":"Alpha","marks":[],"objects":[]}]);
+        let doc = super::super::v2::migrate_from_v2(&blocks).unwrap();
+        let mut engine = EditorEngine::new(doc.clone()).unwrap();
+        let stale = json!([{"id":"p1","kind":"paragraph","text":"Changed","marks":[],"objects":[]}]);
+        assert!(apply_list_command(
+            &mut engine,
+            stale,
+            "bullet",
+            0,
+            1,
+            Selection::caret("p1:p", 0),
+        )
+        .is_err());
+        assert_eq!(engine.doc, doc);
+        assert_eq!(engine.revision, 0);
+    }
 }

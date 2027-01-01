@@ -8,6 +8,142 @@
 /// replacement within a pending insertion (e.g. IME composition) can be
 /// represented by one splice. Unrelated mutations require a fresh snapshot.
 @MainActor final class EditorProjection {
+  private(set) var session = EditorSession(executor: { haruCommand(input: $0) })
+  private(set) var recordID: UUID?
+  var sharedLedger: EditorHistory.Ledger? { recordID == nil ? nil : session.document.history }
+  private var blocks: SemanticBlocks?
+  private(set) var supportsEditing = true
+
+  func bind<Record: Entity>(to library: Library<Record>, record: UUID?) {
+    guard let record else {
+      supportsEditing = true
+      if recordID != nil {
+        session = EditorSession(executor: { haruCommand(input: $0) })
+        recordID = nil
+        blocks = nil
+      }
+      return
+    }
+    bind(to: library.editorDocument(for: record), record: record)
+    guard let item = library.item(record) else { return }
+    // A typed document may contain a node with no lossless native adapter.
+    // It may be read and synced, but editing the flat fallback would destroy it.
+    supportsEditing = item.richVersion != .v3 || (item.richDocumentV3 != nil && item.richBlocks != nil)
+    do {
+      try session.synchronizeRecord(id: record.uuidString, revision: Int64(item.revision), body: item.body,
+        blocks: item.richBlocks, typed: item.richDocumentV3)
+      blocks = session.document.sourceBlocks
+    } catch {
+      // Keep the previously validated document intact if a remote payload is invalid.
+      supportsEditing = false
+      return
+    }
+  }
+
+  func bind(to document: EditorSession.DocumentState, record: UUID) {
+    guard document !== session.document else { return }
+    recordID = record
+    session = EditorSession(document: document, executor: { haruCommand(input: $0) })
+    blocks = document.sourceBlocks
+    session.rebuildProjection()
+  }
+
+  /// Adopt pending native typing before a structural command. Keep actual block
+  /// identities, marks and objects while the V2 compatibility projection is live.
+  func prepareListCommand(in storage: NSTextStorage, at offset: Int, converting: Bool) throws -> (String, EditorSession) {
+    guard supportsEditing, session.projectedRevision == nil || session.projectedRevision == session.revision
+    else { throw CocoaError(.coderInvalidValue) }
+    let body = HaruBlockSentinel.logicalString(of: storage)
+    let current = SemanticBlocks(body: body, runs: runs(in: storage), embeds: embeds(in: storage),
+      previous: blocks, edit: nil)
+    let data = try JSONEncoder().encode(current)
+    guard var input = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+      throw CocoaError(.coderReadCorrupt)
+    }
+    var markers: [String: Int] = [:]
+    var cursor = 0
+    for block in current.blocks {
+      if block.kind == .list, let marker = ListProjection.at(cursor, in: storage) {
+        markers[block.id + ":p"] = marker.preamble.length
+      }
+      cursor += block.text.utf16.count
+    }
+    var start = 0
+    for (i, block) in current.blocks.enumerated() {
+      defer { start += block.text.utf16.count }
+      guard start == offset else { continue }
+      // The partially typed checkbox may already have a bullet prefix.
+      // Keep the entire trigger editable until the terminating space commits.
+      if converting { input[i]["kind"] = "paragraph" }
+      let migrated = try session.callRust(op: "migrateV2", payload: ["blocks": input])
+      guard let doc = migrated["doc"] as? [String: Any] else { throw CocoaError(.coderReadCorrupt) }
+      let draft = session.draftForNativeInput()
+      draft.markerLengths = markers
+      try draft.install(doc, revision: session.revision)
+      blocks = current
+      return (block.id, draft)
+    }
+    throw CocoaError(.coderInvalidValue)
+  }
+
+  /// Publish a command only once its native prefix patches and semantic result
+  /// have both been prepared. A slash query never becomes document content.
+  func commitListCommand(_ command: String, in source: NSAttributedString, at start: Int,
+    selection: NSRange, removing trigger: NSRange? = nil, projected part: NSAttributedString) -> Bool {
+    guard let storage = source as? NSTextStorage, supportsEditing,
+      session.projectedRevision == nil || session.projectedRevision == session.revision else { return false }
+    do {
+      let input: NSTextStorage
+      let adapter: EditorProjection
+      if let trigger {
+        input = NSTextStorage(attributedString: storage)
+        input.deleteCharacters(in: trigger)
+        adapter = EditorProjection()
+        adapter.session = session
+        adapter.blocks = blocks
+      } else {
+        input = storage
+        adapter = self
+      }
+      let (id, draft) = try adapter.prepareListCommand(in: input, at: start, converting: false)
+      guard let current = adapter.blocks, let first = current.blocks.firstIndex(where: { $0.id == id })
+      else { return false }
+      let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(current))
+      let text = part.string as NSString
+      var cursor = 0
+      var index = first
+      var original = start
+      var before: [SemanticTextPoint] = []
+      var after: [SemanticTextPoint] = []
+      let endpoints = [selection.location, trigger == nil ? NSMaxRange(selection) : selection.location]
+      repeat {
+        guard index < current.blocks.count else { return false }
+        let block = current.blocks[index]
+        let line = text.lineRange(for: NSRange(location: cursor, length: 0))
+        let oldPrefix = draft.markerLengths[block.id + ":p"] ?? 0
+        let newPrefix = ListProjection.at(cursor, in: part)?.preamble.length ?? 0
+        let end = original + block.text.utf16.count
+        let contentEnd = end - (block.text.hasSuffix("\n") ? 1 : 0)
+        while before.count < 2 && (endpoints[before.count] < end || NSMaxRange(line) == text.length) {
+          let offset = max(0, min(contentEnd, endpoints[before.count]) - original - oldPrefix)
+          before.append(SemanticTextPoint(nodeID: block.id + (oldPrefix > 0 ? ":p" : ""), utf16Offset: offset))
+          after.append(SemanticTextPoint(nodeID: block.id + (newPrefix > 0 ? ":p" : ""), utf16Offset: offset))
+        }
+        draft.markerLengths[block.id + ":p"] = newPrefix > 0 ? newPrefix : nil
+        cursor = NSMaxRange(line)
+        original = end
+        index += 1
+      } while cursor < text.length
+      try draft.dispatchStructural(steps: [["step": "reconcileListCommand", "command": command,
+        "blocks": encoded, "first": first, "count": index - first]],
+        selectionBefore: EditorSession.textSelection(anchor: before[0], head: before[1]),
+        selectionAfter: EditorSession.textSelection(anchor: after[0], head: after[1]))
+      try session.publishNativeInput(draft)
+      blocks = current
+      return true
+    } catch { return false }
+  }
+
   private weak var storage: NSTextStorage?
   private var observer: NSObjectProtocol?
   // Keep only the last large publication. The saved document already
@@ -29,6 +165,19 @@
   /// sentinel housekeeping never dirties projections, revisions, or edit maps.
   var suppressingSentinelChanges = false
 
+  #if os(macOS)
+  private var replayDeletion: NSRange?
+
+  /// TextKit needs a nonempty edited range at this boundary. Preserve the
+  /// terminator in the storage splice, but exclude it from semantic edits.
+  func deleteBeforeNewline(_ range: NSRange, in storage: NSTextStorage) {
+    let newline = storage.attributedSubstring(from: NSRange(location: NSMaxRange(range), length: 1))
+    replayDeletion = range
+    defer { replayDeletion = nil }
+    storage.replaceCharacters(in: NSRange(location: range.location, length: range.length + 1), with: newline)
+  }
+  #endif
+
   deinit {
     if let observer { NotificationCenter.default.removeObserver(observer) }
   }
@@ -47,7 +196,13 @@
         if storage.editedMask.contains(.editedCharacters) { self.publishedBody = nil }
         self.onStorageEdit?()
         guard storage.editedMask.contains(.editedCharacters) else { return }
-        let new = storage.editedRange
+        var new = storage.editedRange
+        #if os(macOS)
+        if let deletion = self.replayDeletion, storage.changeInLength == -deletion.length,
+          new == NSRange(location: deletion.location, length: 1) {
+          new.length = 0
+        }
+        #endif
         let old = NSRange(location: new.location, length: max(0, new.length - storage.changeInLength))
         if let combined = self.record(old, new), let notify = self.onCombinedCharacters {
           notify(combined.removed, combined.inserted, old, new)
@@ -219,6 +374,7 @@ extension EditorProjection {
     } else {
       body = HaruBlockSentinel.logicalString(of: storage)
     }
+    sharedLedger?.projectedBody = body
     let snapshot = Publication(body: body, embeds: embeds(in: storage), runs: runs(in: storage), edit: takeEdit())
     publishedBody = reusable ? body : nil
     return snapshot

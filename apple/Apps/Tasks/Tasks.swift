@@ -1369,6 +1369,7 @@ struct TaskDetailView: View {
           // Description & inline attachments
           TaskDetails(
             w: w, row: row, text: w.binding(row, \.body), query: w.query,
+            focusTitle: { titleFocusRequest += 1 },
             findSession: findSession
           )
           .textFieldStyle(.plain)

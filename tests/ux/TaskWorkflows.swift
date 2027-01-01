@@ -1506,7 +1506,8 @@ import SwiftUI
           let span = CGFloat(width)
           let sizes = TaskRowLayout.allocate(items, span: span, title: 5000, editing: editing)
           let used = sizes.filter { $0 > 0 }.reduce(CGFloat.zero) { $0 + $1 + 8 }
-          precondition(used <= span - min(span, max(120, span * (editing ? 0.6 : 0.4))) + 0.001)
+          precondition(used <= span - min(span, max(120, span * 0.4)) + 0.001)
+          precondition(sizes == TaskRowLayout.allocate(items, span: span, title: 5000, editing: !editing))
         }
       }
     }

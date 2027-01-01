@@ -417,7 +417,7 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
   static func install(_ storage: NSMutableAttributedString, session: RenderSession,
                       visible: @escaping @MainActor (Int) -> Bool, dark: Bool, font: EditorFont, width: CGFloat,
                       local: ((String) -> Data?)?, scope: NSRange? = nil,
-                      reflow: @escaping (NSRange) -> Void) {
+                      repaint: @escaping () -> Void, reflow: @escaping (NSRange) -> Void) {
     let all = NSRange(location: 0, length: storage.length)
     let scanRange: NSRange
     let scoped: Bool
@@ -527,6 +527,7 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
               storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { current,r,stop in
                 guard current as? ObjectAttachment === object else { return }
                 object.image = image
+                if object.bounds == bounds { stop.pointee = true; repaint(); return }
                 object.bounds = bounds
                 if blockPreview { centerPreview(storage, at: r.location, height: bounds.height) }
                 storage.addAttribute(.attachment, value: object, range: r)
@@ -553,7 +554,9 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
                 storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { current,r,stop in
                   guard current as? ObjectAttachment === object else { return }
                   object.image = image
-                  object.bounds = CGRect(origin: CGPoint(x: 0, y: -3), size: image.size)
+                  let bounds = CGRect(origin: CGPoint(x: 0, y: -3), size: image.size)
+                  if object.bounds == bounds { stop.pointee = true; repaint(); return }
+                  object.bounds = bounds
                   storage.addAttribute(.attachment, value: object, range: r)
                   stop.pointee = true
                   reflow(r)

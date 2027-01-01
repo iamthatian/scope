@@ -958,7 +958,9 @@ mod tests {
 
     #[test]
     fn document_v3_replica_roundtrip_and_v2_version_gate() {
-        use haru_model::editor_v3::{CalloutVariant, DocumentV3, Node, NodeId, NodeKind};
+        use haru_model::editor_v3::{
+            CalloutVariant, DocumentV3, Node, NodeId, NodeKind, TextContent,
+        };
         use haru_model::Domain;
 
         let v3 = DocumentV3::new(vec![
@@ -975,6 +977,23 @@ mod tests {
                 kind: NodeKind::Equation {
                     source: "E=mc^2".into(),
                     display: true,
+                },
+            },
+            Node {
+                id: NodeId::new("check-list"),
+                kind: NodeKind::Checklist {
+                    items: vec![Node {
+                        id: NodeId::new("check-item"),
+                        kind: NodeKind::ListItem {
+                            checked: Some(true),
+                            children: vec![Node {
+                                id: NodeId::new("check-text"),
+                                kind: NodeKind::Paragraph {
+                                    content: TextContent::plain("Persist this checklist"),
+                                },
+                            }],
+                        },
+                    }],
                 },
             },
         ]);
@@ -1009,6 +1028,8 @@ mod tests {
             .project_with_v3(Domain::Notes, "note-1", 2, true)
             .expect("project_with_v3(allow_v3=true) must succeed");
         assert_eq!(v3_row["richVersion"], 3);
+        assert_eq!(v3_row["richDocumentV3"]["version"], 3);
+        assert!(v3_row.get("richBlocks").is_none(), "unsupported V3 nodes retain typed reads without a lossy V2 projection");
         let edited = restored
             .edit(
                 Domain::Notes,

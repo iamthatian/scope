@@ -265,6 +265,19 @@ impl Store {
             let rows = haru_model::workflow::delete_tag(v, self.rows()?)?;
             return self.commit_checked(&rows, false, files, Some(generation));
         }
+        if v.get("richVersion") == Some(&Value::from(3)) && self.editor_v3_enabled {
+            let mut enriched = v.clone();
+            let semantic: haru_model::editor_v3::DocumentV3 =
+                serde_json::from_value(v["richDocumentV3"].clone())?;
+            enriched.as_object_mut().ok_or("Invalid entity")?.remove("richBlocks");
+            if let Some(blocks) = haru_model::editor_v3::v2::project_to_v2(
+                &semantic,
+                v["body"].as_str().ok_or("Missing body")?,
+            )? {
+                enriched["richBlocks"] = blocks;
+            }
+            return self.commit_rows(std::slice::from_ref(&enriched), false, files);
+        }
         self.commit_rows(std::slice::from_ref(v), false, files)
     }
     fn complete_steps(
@@ -1872,6 +1885,23 @@ impl Store {
             prepared = crate::identifiers::prepare(&tx, rows, importing)?;
             prepared.as_ref()
         } else { rows };
+        let materialized: Vec<Value> = rows.iter().map(|row| {
+            if row.get("richVersion") != Some(&Value::from(3)) {
+                return Ok(row.clone());
+            }
+            let semantic: haru_model::editor_v3::DocumentV3 =
+                serde_json::from_value(row["richDocumentV3"].clone())?;
+            let mut next = row.clone();
+            next.as_object_mut().ok_or("Invalid entity")?.remove("richBlocks");
+            if let Some(blocks) = haru_model::editor_v3::v2::project_to_v2(
+                &semantic,
+                row["body"].as_str().ok_or("Missing body")?,
+            )? {
+                next["richBlocks"] = blocks;
+            }
+            Ok(next)
+        }).collect::<Result<_>>()?;
+        let rows = materialized.as_slice();
         let deferred = importing || expected.is_some() && rows.iter().all(|r| r["revision"] == 1);
         if importing {
             let bound: bool =
@@ -1887,6 +1917,12 @@ impl Store {
         }
         crate::media::write(&tx, self.domain, rows, media, importing)?;
         for v in rows {
+            if v.get("richVersion") == Some(&Value::from(3)) && !self.editor_v3_enabled {
+                return Err("V3 editor storage is disabled for this library".into());
+            }
+            if self.editor_v3_enabled && v.get("richVersion") == Some(&Value::from(2)) {
+                return Err("V2 editor writes are disabled after V3 cutover".into());
+            }
             let (id, rev) = validate(self.domain, v)?;
             if let Some(origin) = &self.automation {
                 origin.check(&tx, table, self.domain, v, id, rev)?;

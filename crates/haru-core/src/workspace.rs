@@ -2,7 +2,12 @@ use haru_api::Command;
 use haru_model::{field, permitted, Domain, Result};
 use haru_storage::Store;
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, sync::{Arc, Mutex, OnceLock}};
+type NativeEditorSessions = HashMap<String, Arc<Mutex<haru_replica::editor_session::EditorSession>>>;
+static NATIVE_EDITOR_SESSIONS: OnceLock<Mutex<NativeEditorSessions>> = OnceLock::new();
+fn native_editor_sessions() -> &'static Mutex<NativeEditorSessions> {
+    NATIVE_EDITOR_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 pub(crate) fn creation_inverse(rows: &[Value]) -> Result<String> {
     Ok(serde_json::to_string(&creation_patches(rows))?)
 }
@@ -458,6 +463,64 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
     };
     let op = field(v, "op")?;
     match op {
+        "listPrefixes" => {
+            let lines: Vec<String> = serde_json::from_value(v["lines"].clone())?;
+            let patches = haru_model::editor_v3::v2::plan_list_prefixes(&lines, field(v, "command")?)?;
+            Ok(json!({"patches": patches.into_iter().map(|p| json!({"remove":p.remove,"text":p.text})).collect::<Vec<_>>()}))
+        }
+        "sessionOpen" => {
+            let session_id = field(v, "sessionId")?.to_owned();
+            if session_id.is_empty() { return Err("Empty editor session id".into()); }
+            let document_id = v["documentId"].as_str().unwrap_or(&session_id).to_owned();
+            let peer_id = v["peerId"].as_u64().unwrap_or(1);
+            let doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
+            let mut session = haru_replica::editor_session::EditorSession::with_document(document_id, peer_id, &doc)?;
+            if let Some(revision) = v["revision"].as_u64() { session.initialize_revision(revision)?; }
+            let mut state = editor_history_state(&session);
+            state["doc"] = serde_json::to_value(session.project()?)?;
+            let mut sessions = native_editor_sessions().lock().map_err(|_| "Editor session registry unavailable")?;
+            if sessions.contains_key(&session_id) { return Err("Editor session already exists".into()); }
+            sessions.insert(session_id, Arc::new(Mutex::new(session)));
+            Ok(state)
+        }
+        "sessionClose" => {
+            let removed = native_editor_sessions().lock().map_err(|_| "Editor session registry unavailable")?
+                .remove(field(v, "sessionId")?).is_some();
+            Ok(json!({"closed":removed}))
+        }
+        "historyRecord" | "historyUndo" | "historyRedo" | "historyDrop" | "historyClear" | "historyClose" => {
+            let session = native_editor_sessions().lock().map_err(|_| "Editor session registry unavailable")?
+                .get(field(v, "sessionId")?).cloned().ok_or("Unknown editor session")?;
+            let mut session = session.lock().map_err(|_| "Editor session unavailable")?;
+            let mut moved: Option<String> = None;
+            match op {
+                "historyRecord" => {
+                    let expected = v["baseRevision"].as_u64().ok_or("Missing baseRevision")?;
+                    if session.revision() != expected || expected == u64::MAX { return Err("Stale editor revision".into()); }
+                    session.history_record(field(v, "txId")?.to_owned(), v["merge"].as_bool().unwrap_or(false))?;
+                    session.advance_external_revision(expected)?;
+                }
+                "historyUndo" => {
+                    let expected = v["expectedRevision"].as_u64().ok_or("Missing expectedRevision")?;
+                    if session.revision() != expected || expected == u64::MAX { return Err("Stale editor revision".into()); }
+                    moved = Some(session.history_undo(field(v, "txId")?)?);
+                    session.advance_external_revision(expected)?;
+                }
+                "historyRedo" => {
+                    let expected = v["expectedRevision"].as_u64().ok_or("Missing expectedRevision")?;
+                    if session.revision() != expected || expected == u64::MAX { return Err("Stale editor revision".into()); }
+                    moved = Some(session.history_redo(field(v, "txId")?)?);
+                    session.advance_external_revision(expected)?;
+                }
+                "historyDrop" => { let ids: Vec<String> = serde_json::from_value(v["ids"].clone())?; session.history_drop(&ids); }
+                "historyClear" => session.history_clear(),
+                "historyClose" => session.close_history(),
+                _ => unreachable!(),
+            }
+            let mut state = editor_history_state(&session);
+            if let Some(tx_id) = moved { state["txId"] = tx_id.into(); }
+            Ok(state)
+        }
         "migrateV2" => {
             let doc = migrate_from_v2(&v["blocks"])?;
             Ok(json!({ "doc": doc }))
@@ -530,5 +593,39 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
             }))
         }
         _ => Err("Unknown editorV3 operation".into()),
+    }
+}
+
+fn editor_history_state(session: &haru_replica::editor_session::EditorSession) -> Value {
+    json!({"revision":session.revision(),"undo":session.history_ids(),"redo":session.redo_history_ids(),
+        "canUndo":!session.history_ids().is_empty(),"canRedo":!session.redo_history_ids().is_empty()})
+}
+
+#[cfg(test)]
+mod editor_session_dispatch_tests {
+    use super::*;
+    #[test]
+    fn history_dispatch_rejects_stale_revisions_without_mutation() {
+        let session_id = format!("history-dispatch-test-{}", uuid::Uuid::new_v4());
+        let document = json!({"version":3,"nodes":[{"id":"p1","kind":"paragraph","content":{"text":"Hello","marks":[]}}]});
+        let opened = dispatch_editor_v3(&json!({"op":"sessionOpen","sessionId":session_id,"documentId":"doc","peerId":1,"revision":9,"doc":document})).unwrap();
+        assert_eq!(opened["revision"], 9);
+        assert!(dispatch_editor_v3(&json!({"op":"historyRecord","sessionId":session_id,"baseRevision":8,"txId":"tx-1","merge":false})).is_err());
+        let recorded = dispatch_editor_v3(&json!({"op":"historyRecord","sessionId":session_id,"baseRevision":9,"txId":"tx-1","merge":false})).unwrap();
+        assert_eq!(recorded["revision"], 10);
+        assert_eq!(recorded["undo"], json!(["tx-1"]));
+        assert!(dispatch_editor_v3(&json!({"op":"historyUndo","sessionId":session_id,"expectedRevision":9,"txId":"tx-1"})).is_err());
+        let still_recorded = dispatch_editor_v3(&json!({"op":"historyClose","sessionId":session_id})).unwrap();
+        assert_eq!(still_recorded["undo"], json!(["tx-1"]));
+        assert_eq!(still_recorded["revision"], 10);
+        let undone = dispatch_editor_v3(&json!({"op":"historyUndo","sessionId":session_id,"expectedRevision":10,"txId":"tx-1"})).unwrap();
+        assert_eq!(undone["txId"], "tx-1");
+        assert_eq!(undone["undo"], json!([]));
+        assert_eq!(undone["redo"], json!(["tx-1"]));
+        let redone = dispatch_editor_v3(&json!({"op":"historyRedo","sessionId":session_id,"expectedRevision":11,"txId":"tx-1"})).unwrap();
+        assert_eq!(redone["revision"], 12);
+        assert_eq!(redone["undo"], json!(["tx-1"]));
+        assert_eq!(redone["redo"], json!([]));
+        assert_eq!(dispatch_editor_v3(&json!({"op":"sessionClose","sessionId":session_id})).unwrap()["closed"], true);
     }
 }

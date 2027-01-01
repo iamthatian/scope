@@ -480,11 +480,21 @@
         y: 1
       )
       .onAppear {
+        #if os(macOS)
+        draftEditor.owner.view.focusPrevious = { [weak owner = coordinator] in
+          guard let owner else { return false }
+          owner.focusTitleNonce += 1
+          return true
+        }
+        #endif
         titleCompletion.configure(library: w, excludingTaskID: nil, enableDuplicates: coordinator.draft.habitGoal == nil) { action in
           coordinator.prepareCompletionAction(action, in: w)
         }
       }
       .onDisappear {
+        #if os(macOS)
+        draftEditor.owner.view.focusPrevious = nil
+        #endif
         titleCompletion.dismiss()
       }
       .onChange(of: coordinator.draft.title) {

@@ -11,9 +11,53 @@ import Foundation
 final class EditorSession {
     typealias RustExecutor = (String) -> String
 
-    private(set) var revision: UInt64 = 0
-    private(set) var documentJSON: [String: Any]?
-    private(set) var outline: [HeadingOutlineItem] = []
+    /// One committed snapshot may be presented by several independent views.
+    final class DocumentState {
+        @MainActor lazy var history = EditorHistory.Ledger()
+        fileprivate var revision: UInt64 = 0
+        fileprivate var documentJSON: [String: Any]?
+        fileprivate var outline: [HeadingOutlineItem] = []
+        fileprivate var sourceID: String?
+        fileprivate var sourceRevision: Int64?
+        fileprivate var sourceBody: String?
+        fileprivate var sourceTyped: SemanticDocumentV3?
+        fileprivate(set) var sourceBlocks: SemanticBlocks?
+        var canRenderMarkdown: Bool { sourceBlocks == nil && sourceTyped == nil }
+
+        func recordProjection(body: String, blocks: SemanticBlocks?) {
+            sourceBody = body
+            sourceBlocks = blocks
+        }
+    }
+
+    let document: DocumentState
+    var revision: UInt64 { document.revision }
+    var documentJSON: [String: Any]? { document.documentJSON }
+    var outline: [HeadingOutlineItem] { document.outline }
+    private(set) var selection: [String: Any]?
+    private(set) var projectedRevision: UInt64?
+
+    static func textSelection(anchor: SemanticTextPoint, head: SemanticTextPoint) -> [String: Any] {
+        func point(_ value: SemanticTextPoint) -> [String: Any] {
+            ["node_id": value.nodeID, "offset": value.utf16Offset,
+             "affinity": value.affinity == .upstream ? "upstream" : "downstream"]
+        }
+        return ["kind": "text", "anchor": point(anchor), "head": point(head)]
+    }
+
+    func adoptSelection(anchor: Int, head: Int) throws {
+        guard projectedRevision == revision, anchor >= 0, head >= 0,
+              max(anchor, head) <= projection.totalUTF16Length,
+              let a = projection.semanticPoint(forNativeOffset: anchor),
+              let h = projection.semanticPoint(forNativeOffset: head) else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        selection = Self.textSelection(anchor: a, head: h)
+    }
+
+    // Native V2 compatibility storage reserves marker UTF-16 units before text.
+    // This mapping belongs to the view, never to the shared semantic document.
+    var markerLengths: [String: Int] = [:]
     var projection = ProjectionIndex()
     var composition = CompositionCoordinator()
     var visibility = VisibilityState()
@@ -22,11 +66,31 @@ final class EditorSession {
     private let executor: RustExecutor?
 
     public init(
+        document: DocumentState = DocumentState(),
         extensions: ExtensionRegistry = .haruDefaults(),
         executor: RustExecutor? = nil
     ) {
+        self.document = document
         self.extensions = extensions
         self.executor = executor
+    }
+
+    /// Native input can contain uncommitted characters. Validate those in isolation
+    /// so a failed structural command never publishes its intermediate V2 snapshot.
+    func draftForNativeInput() -> EditorSession {
+        EditorSession(extensions: extensions, executor: executor)
+    }
+
+    func publishNativeInput(_ draft: EditorSession) throws {
+        guard revision < UInt64.max, draft.revision == revision + 1,
+              draft.projectedRevision == draft.revision, let result = draft.selection,
+              let doc = draft.documentJSON else { throw CocoaError(.coderInvalidValue) }
+        document.documentJSON = doc
+        document.revision = draft.revision
+        document.outline = draft.outline
+        markerLengths = draft.markerLengths
+        selection = result
+        rebuildProjection()
     }
 
     /// Calls the Rust `editorV3` engine over UniFFI (`action: "editorV3"`).
@@ -62,6 +126,81 @@ final class EditorSession {
         return obj
     }
 
+    /// Both native views and the outline subscribe to the same record snapshot.
+    /// Loading a second view of the same revision must never roll back a command
+    /// that has already committed while the library echo is in flight.
+    func synchronizeRecord(id: String, revision incoming: Int64, body: String,
+                           blocks: SemanticBlocks?, typed: SemanticDocumentV3?) throws {
+        let sameRecord = document.sourceID == id
+        if sameRecord, let loaded = document.sourceRevision {
+            if incoming < loaded || (incoming == loaded && document.documentJSON != nil) {
+                if projectedRevision != revision { rebuildProjection() }
+                return
+            }
+            if document.sourceBody == body && document.sourceBlocks == blocks && document.sourceTyped == typed {
+                document.sourceRevision = incoming
+                if projectedRevision != revision { rebuildProjection() }
+                return
+            }
+        }
+        let next: [String: Any]
+        if let typed {
+            next = try typed.dictionary()
+        } else {
+            let input = try Self.v2BlockDictionaries(body: body, richBlocks: blocks)
+            guard let migrated = try callRust(op: "migrateV2", payload: ["blocks": input])["doc"] as? [String: Any]
+            else { throw CocoaError(.coderReadCorrupt) }
+            next = migrated
+        }
+        guard revision < UInt64.max else { throw CocoaError(.coderInvalidValue) }
+        try install(next, revision: max(documentJSON == nil ? 0 : revision + 1, UInt64(clamping: incoming)))
+        document.sourceID = id
+        document.sourceRevision = incoming
+        document.sourceTyped = typed
+        document.recordProjection(body: body, blocks: blocks)
+    }
+
+    /// Converts live `SemanticBlocks` (or plain Markdown text) into V2 block JSON for Rust `migrateV2`.
+    private static func v2BlockDictionaries(body: String, richBlocks: SemanticBlocks?) throws -> [[String: Any]] {
+        if let richBlocks, !richBlocks.blocks.isEmpty {
+            let encoded = try JSONEncoder().encode(richBlocks)
+            guard let blocks = try JSONSerialization.jsonObject(with: encoded) as? [[String: Any]] else {
+                throw CocoaError(.coderReadCorrupt)
+            }
+            return blocks
+        }
+        let lines = body.components(separatedBy: .newlines)
+        var out: [[String: Any]] = []
+        out.reserveCapacity(lines.count)
+        for (i, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") {
+                let hashes = trimmed.prefix { $0 == "#" }.count
+                if (1...6).contains(hashes) {
+                    let rest = String(trimmed.dropFirst(hashes)).trimmingCharacters(in: .whitespaces)
+                    if !rest.isEmpty {
+                        out.append([
+                            "id": "h-\(i)",
+                            "kind": "heading",
+                            "text": rest + "\n",
+                            "marks": [["kind": "heading", "start": 0, "length": rest.utf16.count, "value": "\(hashes)"]],
+                            "objects": [] as [[String: Any]],
+                        ])
+                        continue
+                    }
+                }
+            }
+            out.append([
+                "id": "p-\(i)",
+                "kind": "paragraph",
+                "text": line + "\n",
+                "marks": [] as [[String: Any]],
+                "objects": [] as [[String: Any]],
+            ])
+        }
+        return out
+    }
+
     /// Migrates V2 semantic blocks into an authoritative Rust V3 document and refreshes outline.
     @discardableResult
     public func loadFromV2Blocks(_ blocks: [[String: Any]]) throws -> [String: Any] {
@@ -73,20 +212,27 @@ final class EditorSession {
                 userInfo: [NSLocalizedDescriptionKey: "Missing doc in migrateV2 response"]
             )
         }
-        documentJSON = doc
-        revision = 0
-        try refreshOutline()
+        try install(doc)
         return doc
+    }
+
+    func install(_ doc: [String: Any], revision: UInt64 = 0) throws {
+        let index = try callRust(op: "outline", payload: ["doc": doc])
+        document.documentJSON = doc
+        document.revision = revision
+        document.outline = Self.parseOutline(index["outline"])
+        selection = nil
+        rebuildProjection()
     }
 
     /// Refreshes the derived Org-mode heading outline from the authoritative Rust V3 document.
     public func refreshOutline() throws {
         guard let doc = documentJSON else {
-            outline = []
+            document.outline = []
             return
         }
         let res = try callRust(op: "outline", payload: ["doc": doc])
-        outline = Self.parseOutline(res["outline"])
+        document.outline = Self.parseOutline(res["outline"])
     }
 
     /// Executes an outline command (`moveUp`, `moveDown`, `promote`, `demote`, `relocate`)
@@ -95,12 +241,7 @@ final class EditorSession {
     @discardableResult
     public func applyOutlineCommand(_ commandJSON: [String: Any]) throws -> [HeadingOutlineItem] {
         let step = try Self.outlineStep(from: commandJSON)
-        let res = try dispatchStructural(steps: [step], origin: "outline")
-        if let raw = res["outline"] {
-            outline = Self.parseOutline(raw)
-        } else {
-            try refreshOutline()
-        }
+        try dispatchStructural(steps: [step], origin: "outline")
         return outline
     }
 
@@ -168,7 +309,6 @@ final class EditorSession {
                 "destination": destination,
             ]
             let res = try dispatchStructural(steps: [step], origin: "outline")
-            try refreshOutline()
             return res
         }
         let step: [String: Any] = [
@@ -190,7 +330,9 @@ final class EditorSession {
     public func dispatchStructural(
         steps: [[String: Any]],
         origin: String = "command",
-        historyGroup: String? = nil
+        historyGroup: String? = nil,
+        selectionBefore: [String: Any]? = nil,
+        selectionAfter: [String: Any]? = nil
     ) throws -> [String: Any] {
         guard let doc = documentJSON else {
             throw NSError(
@@ -199,26 +341,30 @@ final class EditorSession {
                 userInfo: [NSLocalizedDescriptionKey: "No V3 document loaded"]
             )
         }
-        let tx: [String: Any] = [
-            "base_revision": revision,
-            "steps": steps,
-            "selection_before": ["kind": "all"],
-            "selection_after": NSNull(),
-            "origin": origin,
-            "history_group": historyGroup ?? NSNull(),
+        guard projectedRevision == revision, revision < UInt64.max,
+              let first = projection.nodes.first(where: { $0.isVisible }) else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        // Outline-only views have a structural boundary rather than a text caret.
+        let boundary: [String: Any] = ["kind": "boundary",
+            "position": ["node_id": first.nodeID, "side": "before"]]
+        let before = selectionBefore ?? selection ?? boundary
+        let base = revision
+        var tx: [String: Any] = [
+            "base_revision": base, "steps": steps, "selection_before": before, "origin": origin
         ]
-        let res = try callRust(
-            op: "dispatch",
-            payload: ["doc": doc, "tx": tx, "revision": revision]
-        )
-        if let nextDoc = res["doc"] as? [String: Any] {
-            documentJSON = nextDoc
+        // Omit the override when Rust should map the live selection through the steps.
+        if let selectionAfter { tx["selection_after"] = selectionAfter }
+        if let historyGroup { tx["history_group"] = historyGroup }
+        let res = try callRust(op: "dispatch", payload: ["doc": doc, "tx": tx, "revision": base])
+        guard revision == base,
+              let nextDoc = res["doc"] as? [String: Any],
+              let nextRevision = res["revision"] as? NSNumber, nextRevision.uint64Value == base + 1,
+              let result = res["selection"] as? [String: Any], result["kind"] is String else {
+            throw CocoaError(.coderReadCorrupt)
         }
-        if let nextRevision = res["revision"] as? NSNumber {
-            revision = nextRevision.uint64Value
-        } else {
-            revision += 1
-        }
+        try install(nextDoc, revision: base + 1)
+        selection = result
         return res
     }
 
@@ -307,8 +453,7 @@ final class EditorSession {
             ]
         )
         if let nextDoc = res["doc"] as? [String: Any] {
-            documentJSON = nextDoc
-            revision += 1
+            try install(nextDoc, revision: revision + 1)
         }
         return res["changedNodes"] as? [String] ?? []
     }
@@ -341,7 +486,7 @@ final class EditorSession {
                     depth: depth,
                     role: role,
                     level: level,
-                    preambleLength: 0,
+                    preambleLength: markerLengths[id] ?? 0,
                     textLength: ownTextLength,
                     postambleLength: 0,
                     isVisible: visible
@@ -378,6 +523,7 @@ final class EditorSession {
             }
         }
         projection.rebuild(from: descriptors)
+        projectedRevision = revision
     }
 
     private static func schemaKind(for typeName: String) -> SemanticBlocks.Kind? {

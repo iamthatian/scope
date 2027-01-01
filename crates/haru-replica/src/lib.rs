@@ -128,13 +128,24 @@ impl Document {
         revision: i64,
         bytes: &[u8],
     ) -> Result<Value> {
+        self.project_at_with_v3(domain, id, revision, bytes, false)
+    }
+
+    pub fn project_at_with_v3(
+        &self,
+        domain: Domain,
+        id: &str,
+        revision: i64,
+        bytes: &[u8],
+        allow_v3: bool,
+    ) -> Result<Value> {
         let frontier = loro::Frontiers::decode(bytes).map_err(haru_model::Error::replica)?;
         Self(
             self.0
                 .fork_at(&frontier)
                 .map_err(haru_model::Error::replica)?,
         )
-        .project(domain, id, revision)
+        .project_with_v3(domain, id, revision, allow_v3)
     }
     pub fn snapshot(&self) -> Result<Vec<u8>> {
         self.0
@@ -202,6 +213,11 @@ impl Document {
                 if matches!(name, "id" | "revision" | "body" | "embeds" | "attachments") {
                     return Err("Invalid field".into());
                 }
+                // V3 document structure lives in the typed `v3_doc` tree. Ignore
+                // legacy scalar copies so tree projection remains authoritative.
+                if name == "richDocumentV3" {
+                    continue;
+                }
                 if name == "lifecycle" {
                     lifecycle_blob = Some(serde_json::from_str(
                         v.as_str().ok_or("Invalid lifecycle value")?,
@@ -248,7 +264,14 @@ impl Document {
         match rich_version {
             Some(3) => {
                 row["richVersion"] = json!(3);
-                row["richDocumentV3"] = serde_json::to_value(self.read_v3()?)?;
+                let semantic = self.read_v3()?;
+                if let Some((blocks, body)) =
+                    haru_model::editor_v3::v2::project_to_v2_derived(&semantic)?
+                {
+                    row["body"] = json!(body);
+                    row["richBlocks"] = blocks;
+                }
+                row["richDocumentV3"] = serde_json::to_value(semantic)?;
             }
             Some(2) => {
                 haru_model::rich::set_runs(&mut row, inline::Runs::rich(&text));
@@ -400,6 +423,7 @@ impl Document {
                 "attachments"
                     | "embeds"
                     | "richBlocks"
+                    | "richDocumentV3"
                     | "board"
                     | "tagIDs"
                     | "dependencies"
@@ -437,6 +461,10 @@ impl Document {
                 fields.delete(key).map_err(haru_model::Error::replica)?;
             }
             if let Some(name) = key.strip_prefix("v:") {
+                if name == "richDocumentV3" {
+                    fields.delete(key).map_err(haru_model::Error::replica)?;
+                    continue;
+                }
                 if name == "lifecycle" && atomic_lifecycle {
                     continue;
                 }
@@ -450,6 +478,10 @@ impl Document {
             let v3: haru_model::editor_v3::DocumentV3 =
                 serde_json::from_value(row["richDocumentV3"].clone())?;
             haru_model::editor_v3::validate(&v3)?;
+            let _ = haru_model::editor_v3::v2::project_to_v2(
+                &v3,
+                field(row, "body")?,
+            )?;
             fields
                 .insert("v:richVersion", "3")
                 .map_err(haru_model::Error::replica)?;
@@ -510,7 +542,13 @@ impl Document {
         self.finish_change(Domain::Notes, id, &before, row["richVersion"] == 2)
     }
 
-    fn finish_change(&self, domain: Domain, id: &str, before: &loro::VersionVector, rich: bool) -> Result<Change> {
+    fn finish_change(
+        &self,
+        domain: Domain,
+        id: &str,
+        before: &loro::VersionVector,
+        rich: bool,
+    ) -> Result<Change> {
         self.0.commit();
         let delta = self
             .0
@@ -552,6 +590,46 @@ mod tests {
         let (_, delta) = unpack(domain, &key(&change.payload), &change.payload).unwrap();
         assert!(a.import(&delta).unwrap());
         assert!(a.import(&delta).unwrap());
+    }
+    #[test]
+    fn v3_document_is_replicated_only_in_typed_tree_and_preserves_body() {
+        use haru_model::editor_v3::{DocumentV3, Node, NodeId, NodeKind, TextContent};
+        let semantic = DocumentV3::new(vec![Node {
+            id: NodeId::new("list"),
+            kind: NodeKind::Checklist {
+                items: vec![Node {
+                    id: NodeId::new("item"),
+                    kind: NodeKind::ListItem {
+                        checked: Some(true),
+                        children: vec![Node {
+                            id: NodeId::new("p"),
+                            kind: NodeKind::Paragraph {
+                                content: TextContent::plain("Keep body"),
+                            },
+                        }],
+                    },
+                }],
+            },
+        }]);
+        let row = json!({"id":"v3-note","revision":2,"body":"☑ Keep body","richVersion":3,
+            "richDocumentV3":semantic});
+        let first = Document::restore(None).unwrap();
+        let change = first.edit(Domain::Notes, &row, 31).unwrap();
+        let restored = Document::restore(Some(&change.snapshot)).unwrap();
+        let fields = restored
+            .0
+            .get_map("fields")
+            .get_deep_value()
+            .to_json_value();
+        assert!(
+            fields.get("v:richDocumentV3").is_none(),
+            "typed tree is the V3 authority"
+        );
+        let projected = restored
+            .project_with_v3(Domain::Notes, "v3-note", 3, true)
+            .unwrap();
+        assert_eq!(projected["body"], "☑ Keep body");
+        assert_eq!(projected["richDocumentV3"], row["richDocumentV3"]);
     }
     #[test]
     fn v1_packets_snapshots_and_history_are_supported_and_migrated() {

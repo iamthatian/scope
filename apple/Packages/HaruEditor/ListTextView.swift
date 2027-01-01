@@ -1,62 +1,6 @@
 import AppKit
 import UniformTypeIdentifiers
 
-/// Single reusable hover-only gutter handle for structural movement. Renders six
-/// dots in a 20x24 pt hit area and never participates in text layout. Native
-/// editors position and show exactly one instance; no per-paragraph views exist.
-final class ContextualMoveHandleView: NSView {
-  static let size = NSSize(width: 20, height: 24)
-  var onBeginDrag: (() -> Void)?
-  var onCancel: (() -> Void)?
-  var isDragging = false {
-    didSet { if isDragging != oldValue { needsDisplay = true } }
-  }
-
-  override var isOpaque: Bool { false }
-  override var acceptsFirstResponder: Bool { false }
-  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-  override func draw(_ dirtyRect: NSRect) {
-    let color: NSColor = isDragging ? .controlAccentColor : .tertiaryLabelColor
-    color.setFill()
-    let dot: CGFloat = 2.2
-    let gapX: CGFloat = 4.2
-    let gapY: CGFloat = 4.2
-    let totalWidth = dot + gapX
-    let totalHeight = dot + gapY * 2
-    let left = bounds.midX - totalWidth / 2 + dot / 2
-    let top = bounds.midY - totalHeight / 2 + dot / 2
-    for row in 0..<3 {
-      for column in 0..<2 {
-        let rect = NSRect(
-          x: left + CGFloat(column) * gapX - dot / 2,
-          y: top + CGFloat(row) * gapY - dot / 2,
-          width: dot,
-          height: dot
-        )
-        NSBezierPath(ovalIn: rect).fill()
-      }
-    }
-  }
-
-  override func mouseDown(with event: NSEvent) {
-    guard !isDragging else { return }
-    onBeginDrag?()
-  }
-
-  override func mouseUp(with event: NSEvent) {
-    if !isDragging { onCancel?() }
-  }
-
-  override func resetCursorRects() {
-    addCursorRect(bounds, cursor: .openHand)
-  }
-
-  override func isAccessibilityElement() -> Bool { true }
-  override func accessibilityLabel() -> String? { "Move block" }
-  override func accessibilityRole() -> NSAccessibility.Role? { .button }
-}
-
 private struct ListMarker: Decodable {
   let indent, raw, display, next: String
 
@@ -77,9 +21,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     focusRingType = .none
     enclosingScrollView?.focusRingType = .none
     observeSemanticEdits()
+    NotificationCenter.default.removeObserver(self, name: InteractionContext.interrupted, object: nil)
     if window == nil {
       renders.cancel()
-      endMoveDrag(resetCancelled: true)
+      endMoveDrag()
       hideMoveHandle()
       stopObservingExternalViewport()
       if let obs = outlineJumpObserver {
@@ -87,6 +32,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         outlineJumpObserver = nil
       }
     } else {
+      NotificationCenter.default.addObserver(self, selector: #selector(interactionInterrupted(_:)),
+        name: InteractionContext.interrupted, object: window)
       observeExternalViewport()
       if outlineJumpObserver == nil {
         outlineJumpObserver = NotificationCenter.default.addObserver(
@@ -104,7 +51,25 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         }
       }
       if richEditing { refreshFormatting() }
+      refreshUnifiedGutter()
     }
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    moveHandleView?.needsDisplay = true
+    needsDisplay = true
+    guard window != nil, richEditing, !hasMarkedText(), let storage = textStorage, let baseFont else { return }
+    installRenderObjects(in: storage, baseFont: baseFont, range: nil)
+  }
+
+  @objc private func interactionInterrupted(_ note: Notification) {
+    hideCodeBlockOverlay()
+    if nativeMoveDrag && window?.interaction.permits(.receiveDrop, self) == true { return }
+    hoveredMoveTarget = nil
+    gutterHasTarget = false
+    moveHandleView?.cancelPress()
+    moveHandleView?.isHidden = true
   }
 
   // MARK: - Outer scroll notifications for fits-content editors
@@ -513,7 +478,16 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   var copyParagraphLink: (() -> Void)?
   private var transactions = EditorTransactions()
   /// Single authoritative semantic undo/redo history for this editing session.
-  let editorHistory = EditorHistory()
+  private(set) lazy var editorHistory: EditorHistory = {
+    let history = EditorHistory()
+    history.projection = projection
+    history.replayInView = { [weak self] event, undo in
+      guard let self, self.window != nil, let storage = self.textStorage else { return nil }
+      guard self.isEditable, !self.hasMarkedText(), !self.sourceMode else { return false }
+      return self.replayHistoryEvent(event, isUndo: undo, in: storage)
+    }
+    return history
+  }()
   private lazy var undoBridge: EditorUndoManagerBridge = {
     let bridge = EditorUndoManagerBridge()
     bridge.history = editorHistory
@@ -610,7 +584,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     }
     applying = false
 
-    let targetBookmark = isUndo ? event.selectionBefore : event.selectionAfter
+    let targetBookmark = editorHistory.originatedHere(event)
+      ? (isUndo ? event.selectionBefore : event.selectionAfter)
+      : SelectionBookmark(range: selectedRange())
     let clamped = targetBookmark.clamped(to: HaruBlockSentinel.logicalLength(of: storage))
     if let range = clamped.nsRange, NSMaxRange(range) <= storage.length {
       setSelectedRange(range)
@@ -652,7 +628,15 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         reconcileTrailingSentinel()
         return false
       }
-      storage.replaceCharacters(in: targetRange, with: replacement)
+      let end = NSMaxRange(targetRange)
+      if replacement.length == 0, targetRange.length > 0, end < storage.length,
+        storage.mutableString.character(at: end) == 10 {
+        // Keep the paragraph terminator in the edited range. A zero-length
+        // invalidation immediately before it can orphan a TextKit 2 fragment.
+        projection.deleteBeforeNewline(targetRange, in: storage)
+      } else {
+        storage.replaceCharacters(in: targetRange, with: replacement)
+      }
       let newRange = NSRange(location: targetRange.location, length: replacement.length)
       // The storage observer records the character edit (and replay span)
       // once; recording it again here would double-count the inserted length
@@ -885,7 +869,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     var start = 0, contentsEnd = 0
     text.getLineStart(&start, end: nil, contentsEnd: &contentsEnd,
       for: NSRange(location: index, length: 0))
-    return start == contentsEnd
+    return start == contentsEnd || textStorage.map { start == HaruBlockSentinel.logicalLength(of: $0) } == true
   }
 
   private func embedOnLine(at pos: Int) -> Int? {
@@ -1025,9 +1009,12 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     }
     removeTrailingSentinelIfTouchingEOF(replacementRange)
     super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+    hoveredMoveTarget = nil
+    hideUnifiedGutter(animated: false)
   }
 
   override func unmarkText() {
+    defer { refreshUnifiedGutter() }
     let origin = compositionOrigin
     let marked = markedRange()
     super.unmarkText()
@@ -1056,7 +1043,13 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     _ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool
   ) {
     let prior = selectedRange()
-    let clamped = textStorage.map { HaruBlockSentinel.clampRanges(ranges, in: $0) } ?? ranges
+    var clamped = textStorage.map { HaruBlockSentinel.clampRanges(ranges, in: $0) } ?? ranges
+    if richEditing, !sourceMode, !applying, !hasMarkedText(), pendingNativeEdit == nil,
+      let storage = textStorage {
+      clamped = clamped.map { value in
+        NSValue(range: ListProjection.protectedSelection(value.rangeValue, previous: prior, in: storage))
+      }
+    }
     super.setSelectedRanges(clamped, affinity: affinity, stillSelecting: stillSelectingFlag)
     if !applying && !editorHistory.isReplaying && !hasMarkedText() && !stillSelectingFlag && pendingNativeEdit == nil {
       let next = selectedRange()
@@ -1071,6 +1064,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     if richEditing && !stillSelectingFlag {
       sanitizeTypingAttributes()
     }
+    refreshUnifiedGutter()
   }
 
   private var savedTextBehavior: (spell: Bool, autocorr: Bool, replacement: Bool)?
@@ -1293,6 +1287,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     refreshEmbedSelection()
     selectionChanged?()
     focusChanged?(true)
+    refreshUnifiedGutter()
     return true
   }
   override func resignFirstResponder() -> Bool {
@@ -1301,6 +1296,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     refreshEmbedSelection()
     selectionChanged?()
     focusChanged?(false)
+    if hoveredMoveTarget == nil { hideUnifiedGutter(animated: false) }
     return true
   }
   private(set) var folds: [Int: Writing.Fold] = [:]
@@ -1370,45 +1366,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     }
   }
 
-  private final class MoveDragPreviewView: NSView {
-    private let imageView = NSImageView()
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    init(image: CGImage) {
-      let maxW: CGFloat = 136
-      let maxH: CGFloat = 92
-      let w = CGFloat(max(1, image.width))
-      let h = CGFloat(max(1, image.height))
-      let scale = min(maxW / w, maxH / h, 1)
-      let size = NSSize(width: max(48, round(w * scale)), height: max(36, round(h * scale)))
-      super.init(frame: NSRect(origin: .zero, size: size))
-      wantsLayer = true
-      layer?.cornerRadius = 8
-      layer?.masksToBounds = false
-      layer?.shadowColor = NSColor.black.cgColor
-      layer?.shadowOpacity = 0.24
-      layer?.shadowRadius = 10
-      layer?.shadowOffset = CGSize(width: 0, height: -4)
-
-      imageView.frame = bounds
-      imageView.autoresizingMask = [.width, .height]
-      imageView.image = NSImage(cgImage: image, size: size)
-      imageView.imageScaling = .scaleAxesIndependently
-      imageView.wantsLayer = true
-      imageView.layer?.cornerRadius = 8
-      imageView.layer?.masksToBounds = true
-      imageView.layer?.borderColor = NSColor.separatorColor.cgColor
-      imageView.layer?.borderWidth = 0.5
-      alphaValue = 0.94
-      addSubview(imageView)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
-  }
-
   private var insertionGuide: NSView?
-  private var moveDragPreview: MoveDragPreviewView?
   private enum ActiveMoveSource {
     case media(HaruEmbedAttachment)
     case structural(StructuralMoveTarget)
@@ -1424,17 +1382,32 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
   private var activeMoveSource: ActiveMoveSource?
   private var moveAutoScrollTimer: Timer?
-  private var moveEventMonitor: Any?
-  private var moveCursorPushed = false
-  private var moveDragCancelled = false
+  private var nativeMoveDrag = false
+  private var moveRevision: UInt64?
   private var lastMoveGap: BlockDropResolver.DropGap?
   private var hoveredMoveTarget: StructuralMoveTarget?
-  private var moveHandleView: ContextualMoveHandleView?
+  private var moveHandleView: EditorGutterView?
+  private var gutterHasTarget = false
+  private var gutterRefreshPending = false
+  var unifiedGutterEnabled = false {
+    didSet {
+      if unifiedGutterEnabled, textContainerInset.width < 28 {
+        textContainerInset = NSSize(width: 28, height: textContainerInset.height)
+        needsLayout = true
+      }
+      refreshUnifiedGutter()
+    }
+  }
 
   /// Frame of the visible contextual move handle, or `nil` when hidden.
   var contextualMoveHandleFrame: NSRect? {
-    guard let handle = moveHandleView, !handle.isHidden, activeMoveSource == nil else { return nil }
+    guard gutterHasTarget, let handle = moveHandleView, !handle.isHidden, activeMoveSource == nil else { return nil }
     return handle.frame
+  }
+
+  var contextualGutterMode: EditorGutterView.Mode? {
+    guard gutterHasTarget, let handle = moveHandleView, !handle.isHidden else { return nil }
+    return handle.mode
   }
 
   /// Currently hovered semantic movement source (for tests and tooling).
@@ -1504,68 +1477,30 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     return HaruDocumentScrollCoordinator.parentDocumentScrollView(for: self)
   }
 
-  private func endMoveDrag(resetCancelled: Bool) {
+  private func endMoveDrag() {
     moveAutoScrollTimer?.invalidate()
     moveAutoScrollTimer = nil
-    if let monitor = moveEventMonitor {
-      NSEvent.removeMonitor(monitor)
-      moveEventMonitor = nil
-    }
-    if moveCursorPushed {
-      NSCursor.pop()
-      moveCursorPushed = false
-    }
     insertionGuide?.removeFromSuperview()
     insertionGuide = nil
-    moveDragPreview?.removeFromSuperview()
-    moveDragPreview = nil
     activeMoveSource = nil
+    let wasNativeMoveDrag = nativeMoveDrag
+    nativeMoveDrag = false
+    moveRevision = nil
+    if wasNativeMoveDrag { window?.interaction.drag(false) }
     lastMoveGap = nil
-    moveHandleView?.isDragging = false
     moveHandleView?.isHidden = true
     hoveredMoveTarget = nil
-    if resetCancelled { moveDragCancelled = false }
   }
 
-  /// Shared drag lifecycle setup for media objects and structural content:
-  /// floating preview, single insertion guide, cursor, Escape/mouse-up monitor,
-  /// and 60 Hz auto-scroll ticks. The document is never mutated until drop.
-  private func beginMoveDrag(previewImage: CGImage?) {
-    if let image = previewImage {
-      let preview = MoveDragPreviewView(image: image)
-      addSubview(preview, positioned: .above, relativeTo: nil)
-      preview.layer?.zPosition = 9998
-      moveDragPreview = preview
-    }
+  /// Shared native drag setup for media and structural content. AppKit owns
+  /// pointer capture, preview, cancellation and drop completion.
+  private func beginMoveDrag() {
     let guide = MoveInsertionGuideView()
     guide.wantsLayer = true
     guide.isHidden = true
     addSubview(guide, positioned: .above, relativeTo: nil)
     guide.layer?.zPosition = 9999
     insertionGuide = guide
-    if !moveCursorPushed {
-      NSCursor.closedHand.push()
-      moveCursorPushed = true
-    }
-    if moveEventMonitor == nil {
-      moveEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .keyDown]) { [weak self] event in
-        if event.type == .leftMouseUp {
-          let loc = event.locationInWindow
-          MainActor.assumeIsolated {
-            self?.finishMoveDrag(windowPoint: loc)
-          }
-          return event
-        }
-        if event.type == .keyDown, event.keyCode == 53 {
-          MainActor.assumeIsolated {
-            self?.moveDragCancelled = true
-            self?.endMoveDrag(resetCancelled: false)
-          }
-          return nil
-        }
-        return event
-      }
-    }
     if moveAutoScrollTimer == nil {
       let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
         MainActor.assumeIsolated { self?.tickMoveAutoScroll() }
@@ -1580,16 +1515,55 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     moveHandleView?.isHidden = true
     hoveredMoveTarget = nil
     selectEmbed(id: embed.embedID)
-    beginMoveDrag(previewImage: image)
+    beginNativeMoveSession(image: image, event: NSApp.currentEvent, type: .media(embed))
   }
 
   /// Starts the same structural move lifecycle from the contextual hover handle.
   /// Selection, caret, and document content stay untouched until the drop commits.
-  private func startStructuralDrag(_ target: StructuralMoveTarget) {
-    guard isEditable, !hasMarkedText(), let storage = textStorage else { return }
+  private func startStructuralDrag(_ target: StructuralMoveTarget, event: NSEvent) {
+    guard isEditable, !hasMarkedText(), window?.interaction.permits(.activate, self) == true,
+      let storage = textStorage else { return }
     activeMoveSource = .structural(target)
-    moveHandleView?.isDragging = true
-    beginMoveDrag(previewImage: structuralPreviewImage(for: target.blockRange, in: storage))
+    let image = structuralPreviewImage(for: target.blockRange, in: storage)
+    beginNativeMoveSession(image: image, event: event, type: .structural(target))
+  }
+
+  private func beginNativeMoveSession(
+    image: CGImage?, event: NSEvent?, type source: ActiveMoveSource
+  ) {
+    guard let event, isEditable, !hasMarkedText(),
+      window?.interaction.permits(.beginDrag, self) == true else {
+      endMoveDrag()
+      return
+    }
+    // Acquire once. While dragging, InteractionContext only permits receiveDrop.
+    nativeMoveDrag = true
+    moveRevision = documentRevision
+    window?.interaction.drag(true)
+    beginMoveDrag()
+    let pasteboard = NSPasteboardItem()
+    let pasteboardType: NSPasteboard.PasteboardType
+    switch source {
+    case .media(let embed):
+      pasteboardType = .init("com.haru.editor.media-move")
+      pasteboard.setString(embed.embedID, forType: pasteboardType)
+    case .structural:
+      pasteboardType = .init("com.haru.editor.block-move")
+      pasteboard.setString("structural-block", forType: pasteboardType)
+    }
+    let item = NSDraggingItem(pasteboardWriter: pasteboard)
+    let size: NSSize
+    if let image {
+      let scale = min(1, 320 / CGFloat(image.width), 180 / CGFloat(image.height))
+      size = NSSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+    } else {
+      size = EditorGutterView.size
+    }
+    let origin = convert(event.locationInWindow, from: nil)
+    item.setDraggingFrame(NSRect(origin: origin, size: size),
+      contents: image.map { NSImage(cgImage: $0, size: size) } ?? NSImage(size: size))
+    let session = beginDraggingSession(with: [item], event: event, source: self)
+    session.animatesToStartingPositionsOnCancelOrFail = true
   }
 
   private func finishMoveDrag(windowPoint: CGPoint) {
@@ -1604,7 +1578,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     } else {
       inBounds = visibleRect.insetBy(dx: -48, dy: -48).contains(point)
     }
-    endMoveDrag(resetCancelled: true)
+    endMoveDrag()
     guard let gap, inBounds else { return }
     switch source {
     case .media(let embed):
@@ -1614,24 +1588,12 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     }
   }
 
-  private func positionMovePreview(at point: CGPoint) {
-    guard let preview = moveDragPreview else { return }
-    let size = preview.frame.size
-    let x = min(max(4, point.x + 12), max(4, bounds.width - size.width - 4))
-    let y = point.y + 14
-    preview.frame = NSRect(origin: NSPoint(x: x, y: y), size: size)
-  }
-
   private func tickMoveAutoScroll() {
     guard activeMoveSource != nil, let window else {
-      endMoveDrag(resetCancelled: true)
+      endMoveDrag()
       return
     }
     let windowPoint = window.mouseLocationOutsideOfEventStream
-    if (NSEvent.pressedMouseButtons & 1) == 0 {
-      finishMoveDrag(windowPoint: windowPoint)
-      return
-    }
     if let scroll = activeDocumentScrollView() {
       let clip = scroll.contentView
       let ptInClip = clip.convert(windowPoint, from: nil)
@@ -1651,7 +1613,6 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       }
     }
     let localPoint = convert(windowPoint, from: nil)
-    positionMovePreview(at: localPoint)
     updateMoveGuide(sourceBlock: currentMoveSourceBlock(), at: localPoint)
   }
 
@@ -1720,24 +1681,15 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   private func trackMove(_ embed: HaruEmbedAttachment, image: CGImage?, windowPoint: CGPoint, finished: Bool) {
-    if moveDragCancelled {
-      if finished { moveDragCancelled = false }
-      return
-    }
     guard isEditable, !hasMarkedText(), window != nil else {
-      if finished { endMoveDrag(resetCancelled: true) }
+      if finished { endMoveDrag() }
       return
     }
-    if finished {
-      finishMoveDrag(windowPoint: windowPoint)
-      return
-    }
+    guard !finished, !nativeMoveDrag else { return }
     if activeMoveSource == nil {
       startMoveDrag(for: embed, image: image)
     }
-    let point = convert(windowPoint, from: nil)
-    positionMovePreview(at: point)
-    updateMoveGuide(sourceBlock: currentMoveSourceBlock(), at: point)
+    _ = windowPoint
   }
 
   /// Internal structural range-move primitive shared by embedded objects, paragraph
@@ -1773,17 +1725,16 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   // MARK: - Contextual structural hover handle (Linear-style, single reusable overlay)
 
-  private func ensureMoveHandle() -> ContextualMoveHandleView {
+  private func ensureMoveHandle() -> EditorGutterView {
     if let existing = moveHandleView { return existing }
-    let handle = ContextualMoveHandleView(frame: .zero)
+    let handle = EditorGutterView(frame: .zero)
+    handle.onInsert = { [weak self] in self?.insertBlockAtCaret() }
     handle.wantsLayer = true
     handle.isHidden = true
-    handle.onBeginDrag = { [weak self] in
-      guard let self, let target = self.hoveredMoveTarget else { return }
-      self.startStructuralDrag(target)
-    }
-    handle.onCancel = { [weak self] in
-      self?.hideMoveHandle()
+    handle.onActivate = { [weak self] event in
+      guard let self else { return }
+      if let target = self.hoveredMoveTarget { self.startStructuralDrag(target, event: event) }
+
     }
     addSubview(handle)
     moveHandleView = handle
@@ -1792,35 +1743,110 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   private func hideMoveHandle() {
     hoveredMoveTarget = nil
-    if activeMoveSource == nil { moveHandleView?.isHidden = true }
+    refreshUnifiedGutter()
   }
 
   private func showMoveHandle(for target: StructuralMoveTarget, firstLine: NSRect) {
-    let handle = ensureMoveHandle()
-    let size = ContextualMoveHandleView.size
-    let textOrigin = textContainerOrigin.x
-    let x = min(
-      max(2, bounds.width - size.width - 2),
-      max(2, textOrigin - size.width - 2)
-    )
-    let y = min(
-      max(2, firstLine.midY - size.height / 2),
-      max(2, bounds.height - size.height - 2)
-    )
-    let frame = NSRect(origin: NSPoint(x: x, y: y), size: size)
     hoveredMoveTarget = target
-    handle.isDragging = false
-    handle.frame = frame
+    refreshUnifiedGutter(moveCenterY: firstLine.midY)
+  }
+
+  private func insertBlockAtCaret() {
+    let range = selectedRange()
+    guard isEditable, !sourceMode, !hasMarkedText(), window?.interaction.permits(.activate, self) == true,
+      range.length == 0,
+      isEmptyLine(at: range.location) else { return }
+    window?.makeFirstResponder(self)
+    insertText("/", replacementRange: range)
+  }
+
+  private func refreshUnifiedGutter(moveCenterY: CGFloat? = nil) {
+    if nativeMoveDrag, !hasMarkedText(), window?.interaction.permits(.receiveDrop, self) == true { return }
+    guard unifiedGutterEnabled, let window, isEditable, richEditing, !sourceMode, !hasMarkedText(),
+      activeMoveSource == nil, window.interaction.permits(.activate, self) else {
+      hideUnifiedGutter(animated: false)
+      return
+    }
+    let range = selectedRange()
+    let showsPlus = hoveredMoveTarget == nil && window.firstResponder === self
+      && range.length == 0 && isEmptyLine(at: range.location)
+    let caret = showsPlus ? caretSelectionRect(for: range) : nil
+    guard hoveredMoveTarget != nil || caret != nil else {
+      hideUnifiedGutter(animated: true)
+      return
+    }
+    let handle = ensureMoveHandle()
+    let targetY = hoveredMoveTarget.flatMap { target in
+      textStorage.flatMap { firstVisualLineRect(for: target.blockRange, in: $0)?.midY }
+    }
+    guard let centerY = moveCenterY ?? caret?.midY ?? targetY else {
+      hideUnifiedGutter(animated: false)
+      return
+    }
+    let size = EditorGutterView.size
+    let gutterRight = min(textContainerOrigin.x - 2, bounds.width - 2)
+    guard gutterRight >= size.width + 2 else {
+      hideUnifiedGutter(animated: false)
+      return
+    }
+    let frame = NSRect(x: gutterRight - size.width,
+      y: min(max(2, centerY - size.height / 2), max(2, bounds.height - size.height - 2)),
+      width: size.width, height: size.height)
+    let nextMode: EditorGutterView.Mode = showsPlus ? .insert : .move
+    let appearing = handle.isHidden || !gutterHasTarget
+    if handle.frame != frame {
+      if appearing || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        handle.frame = frame
+      } else {
+        NSAnimationContext.runAnimationGroup { context in
+          context.duration = 0.14
+          context.allowsImplicitAnimation = true
+          handle.animator().frame = frame
+        }
+      }
+    }
+    handle.mode = nextMode
+    gutterHasTarget = true
+    if appearing { handle.alphaValue = 0 }
     handle.isHidden = false
+    if appearing && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      NSAnimationContext.runAnimationGroup { context in
+        context.duration = 0.1
+        context.allowsImplicitAnimation = true
+        handle.animator().alphaValue = 1
+      }
+    } else {
+      handle.alphaValue = 1
+    }
     handle.needsDisplay = true
+  }
+
+  private func hideUnifiedGutter(animated: Bool) {
+    gutterHasTarget = false
+    moveHandleView?.cancelPress()
+    guard let handle = moveHandleView, !handle.isHidden else { return }
+    guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+      handle.alphaValue = 1
+      handle.isHidden = true
+      return
+    }
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = 0.1
+      context.allowsImplicitAnimation = true
+      handle.animator().alphaValue = 0
+    } completionHandler: { [weak handle] in
+      guard let handle, handle.alphaValue < 0.1 else { return }
+      handle.isHidden = true
+      handle.alphaValue = 1
+    }
   }
 
   /// Updates the single reusable hover handle from a pointer position. Showing or
   /// hiding the handle never changes text layout, selection, focus, or paragraph
   /// spacing, and blank/whitespace-only ordinary paragraphs never receive a handle.
   func updateMoveHandle(at point: NSPoint) {
-    guard isEditable, richEditing, !sourceMode, !hasMarkedText(), activeMoveSource == nil,
-      window != nil, let storage = textStorage, let layout = textLayoutManager,
+    guard unifiedGutterEnabled, isEditable, richEditing, !sourceMode, !hasMarkedText(), activeMoveSource == nil,
+      window?.interaction.permits(.hover, self) == true, let storage = textStorage, let layout = textLayoutManager,
       let manager = layout.textContentManager
     else {
       hideMoveHandle()
@@ -2236,7 +2262,19 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     guard let storage = textStorage else { return }
     if projection.onCharacters == nil {
       projection.onStorageEdit = { [weak self] in
-        self?.hideMoveHandle()
+        // didProcessEditing still runs inside TextKit's edit transaction.
+        // Invalidate the old hit target now and query fragments after it closes.
+        if let self, self.unifiedGutterEnabled, !self.nativeMoveDrag {
+          self.hoveredMoveTarget = nil
+          if self.moveHandleView?.mode == .move { self.hideUnifiedGutter(animated: false) }
+          if !self.gutterRefreshPending {
+            self.gutterRefreshPending = true
+            DispatchQueue.main.async { [weak self] in
+              self?.gutterRefreshPending = false
+              self?.refreshUnifiedGutter()
+            }
+          }
+        }
         self?.decorationSpans.removeAll(keepingCapacity: true)
         self?.pillGeometry.removeAll(keepingCapacity: true)
         self?.gutterLines = nil
@@ -2402,9 +2440,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       self.breakUndoCoalescing()
       // External/remote changes map surviving local history instead of
       // blindly clearing it; overlapping operations are dropped.
-      if let historyMap {
+      if let historyMap, self.projection.sharedLedger?.projectedBody != doc.body {
         self.editorHistory.mapThroughExternalEdit(historyMap)
       }
+      self.projection.sharedLedger?.projectedBody = doc.body
     }, restore: { [self] selection in
       // AppKit retains the previous selection's typing attributes when a
       // document is cleared. A new empty document must start unformatted.
@@ -2457,7 +2496,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       }
       return
     }
-    guard let (patch, attributes) = Formatting.slashStyle(action, in: storage, trigger: triggerRange, base: base)
+    guard let (patch, attributes) = Formatting.slashStyle(action, in: storage, trigger: triggerRange, base: base, projection: projection)
     else { return }
     applyReplacement(patch, origin: .slashCommand, intent: .slashCommand, policy: .isolate)
     if let attributes { typingAttributes = attributes }
@@ -2682,6 +2721,17 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         let dirty = (storage.mutableString as NSString).lineRange(
           for: NSRange(location: clampedLoc, length: clampedLen))
         refreshFormatting(dirty)
+        // TextKit can estimate the preceding fragment without its paragraph
+        // spacing when asked only for a collapsed selection at the end of a list.
+        // Settle the two adjacent fragments before exposing the new selection.
+        if let layout = textLayoutManager, let manager = layout.textContentManager {
+          let preceding = storage.mutableString.lineRange(for: NSRange(location: max(0, dirty.location - 1), length: 0))
+          if let start = manager.location(manager.documentRange.location, offsetBy: preceding.location),
+            let end = manager.location(manager.documentRange.location, offsetBy: NSMaxRange(dirty)),
+            let affected = NSTextRange(location: start, end: end) {
+            layout.ensureLayout(for: affected)
+          }
+        }
       } else {
         refreshFormatting()
       }
@@ -2779,7 +2829,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       }
     }
     let multiCharacter = value.utf16.count > 1
-    return Formatting.input(value, in: storage, target: range.location == NSNotFound ? selectedRange() : range,
+    return Formatting.input(value, in: storage, target: range.location == NSNotFound ? selectedRange() : range, projection: projection,
       replaceRich: { range, replacement in
         if multiCharacter {
           replaceRich(range, with: replacement, origin: .paste, intent: .paste, policy: .isolate)
@@ -2814,7 +2864,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       let historyMap = previousLogical == body
         ? nil : Self.historyPositionMap(from: previousLogical, to: body)
       breakUndoCoalescing()
-      if let historyMap { editorHistory.mapThroughExternalEdit(historyMap) }
+      if let historyMap, projection.sharedLedger?.projectedBody != body {
+        editorHistory.mapThroughExternalEdit(historyMap)
+      }
+      projection.sharedLedger?.projectedBody = body
       string = body
       bumpDocumentRevision()
       invalidateSemanticRuns()
@@ -2909,38 +2962,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
   var baseFont: NSFont?
 
-  /// Single contiguous replacement map between two UTF-16 strings, aligned to
-  /// composed character boundaries so external edits never split surrogate pairs.
   static func historyPositionMap(from old: String, to new: String) -> EditorPositionMap {
-    let oldNS = old as NSString
-    let newNS = new as NSString
-    let oldLength = oldNS.length
-    let newLength = newNS.length
-    let minimum = min(oldLength, newLength)
-    var prefix = 0
-    while prefix < minimum, oldNS.character(at: prefix) == newNS.character(at: prefix) {
-      prefix += 1
-    }
-    var suffix = 0
-    while suffix < minimum - prefix,
-      oldNS.character(at: oldLength - 1 - suffix) == newNS.character(at: newLength - 1 - suffix)
-    {
-      suffix += 1
-    }
-    while prefix > 0 {
-      let oldAtBoundary = prefix >= oldLength
-        || oldNS.rangeOfComposedCharacterSequence(at: prefix).location == prefix
-      let newAtBoundary = prefix >= newLength
-        || newNS.rangeOfComposedCharacterSequence(at: prefix).location == prefix
-      if oldAtBoundary && newAtBoundary { break }
-      prefix -= 1
-    }
-    let removedLength = max(0, oldLength - prefix - suffix)
-    let insertedLength = max(0, newLength - prefix - suffix)
-    return EditorPositionMap(
-      removed: NSRange(location: prefix, length: removedLength),
-      insertedLength: insertedLength
-    )
+    EditorHistory.positionMap(from: old, to: new)
   }
 
   /// Synchronizes `baseFont`, AppKit's default `font`, and `defaultParagraphStyle`
@@ -3027,7 +3050,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       return i >= characterIndexForInsertion(at: NSPoint(x:rect.minX,y:rect.minY)) - 1 &&
         i <= characterIndexForInsertion(at: NSPoint(x:rect.maxX,y:rect.maxY))
     }, dark: effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua, font: baseFont, width: bounds.width > 32 ? bounds.width : 520,
-                          local: inlineFile, scope: range) { [weak self] changed in
+                          local: inlineFile, scope: range, repaint: { [weak self] in self?.needsDisplay = true }) { [weak self] changed in
       guard let self else { return }
       self.invalidateLayout(for: changed)
       self.bumpLayoutRevision()
@@ -3329,7 +3352,19 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   var attach: ((Data, String) -> Void)?
   var importEmbed: ((HaruClipboardEmbed) -> HaruEmbedAttachment?)?
+  private func acceptsLocalMove(_ sender: NSDraggingInfo) -> Bool {
+    (sender.draggingSource as? ListTextView) === self && activeMoveSource != nil
+      && moveRevision == documentRevision && isEditable && !hasMarkedText()
+      && window?.interaction.permits(.receiveDrop, self) == true
+  }
+
+  private func nativeMoveType(in pasteboard: NSPasteboard) -> NSPasteboard.PasteboardType? {
+    pasteboard.availableType(from: [.init("com.haru.editor.block-move"), .init("com.haru.editor.media-move")])
+  }
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    if nativeMoveType(in: sender.draggingPasteboard) != nil {
+      return acceptsLocalMove(sender) ? .move : []
+    }
     if isEditable && attach != nil
       && sender.draggingPasteboard.availableType(from: [.fileURL]) != nil
     {
@@ -3338,6 +3373,12 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     return super.draggingEntered(sender)
   }
   override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    if nativeMoveType(in: sender.draggingPasteboard) != nil {
+      guard acceptsLocalMove(sender) else { return [] }
+      let point = convert(sender.draggingLocation, from: nil)
+      updateMoveGuide(sourceBlock: currentMoveSourceBlock(), at: point)
+      return lastMoveGap == nil ? [] : .move
+    }
     if isEditable && attach != nil
       && sender.draggingPasteboard.availableType(from: [.fileURL]) != nil
     {
@@ -3346,6 +3387,11 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     return super.draggingUpdated(sender)
   }
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    if nativeMoveType(in: sender.draggingPasteboard) != nil {
+      guard acceptsLocalMove(sender), lastMoveGap != nil else { return false }
+      finishMoveDrag(windowPoint: sender.draggingLocation)
+      return true
+    }
     if isEditable, !hasMarkedText(), let attach,
       sender.draggingPasteboard.availableType(from: [.fileURL]) != nil,
       let urls = sender.draggingPasteboard.readObjects(
@@ -3370,6 +3416,14 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       return true
     }
     return super.performDragOperation(sender)
+  }
+  override func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+    guard nativeMoveDrag else { return super.draggingSession(session, sourceOperationMaskFor: context) }
+    return context == .withinApplication ? .move : []
+  }
+  override func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+    if nativeMoveDrag { endMoveDrag() }
+    else { super.draggingSession(session, endedAt: screenPoint, operation: operation) }
   }
   static let mediaPasteboardTypes: [NSPasteboard.PasteboardType] = [
     .fileURL,
@@ -3629,6 +3683,16 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
   func prefixLine(_ prefix: String) {
     guard isEditable, !hasMarkedText() else { return }
+    if richEditing {
+      guard let command = ListProjection.styleCommand(for: prefix), let storage = textStorage else { return }
+      let range = storage.mutableString.lineRange(for: selectedRange())
+      let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
+      guard let caret = ListProjection.applyPrefixes(command, to: part, caret: selectedRange().location - range.location),
+        projection.commitListCommand(command, in: storage, at: range.location, selection: selectedRange(), projected: part)
+      else { return }
+      applyReplacement(EditorReplacement(range, part, selection: NSRange(location: range.location + caret, length: 0)))
+      return
+    }
     window?.makeFirstResponder(self)
     let s = string as NSString
     let line = s.paragraphRange(for: selectedRange())
@@ -3739,6 +3803,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     intent: EditIntent = .structural,
     policy: HistoryPolicy = .isolate
   ) {
+    if richEditing {
+      replaceRich(range, with: NSAttributedString(string: text), origin: origin, intent: intent, policy: policy)
+      return
+    }
     var proposed = (string as NSString).replacingCharacters(in: range, with: text)
     var caret = range.location + text.utf16.count
     // A deleted leading item passes its starting number to its successor.
@@ -3773,6 +3841,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   override func shouldChangeText(in range: NSRange, replacementString value: String?) -> Bool {
+    if richEditing, !sourceMode, !applying, !hasMarkedText(), replay == nil,
+      !editorHistory.isReplaying, value != nil, let storage = textStorage,
+      !ListProjection.permitsNativeEdit(range, in: storage) { return false }
     if !folds.isEmpty {
       let hidden = folds.values.contains {
         range.location < $0.end && (NSMaxRange(range) > $0.start || range.location == $0.start)
@@ -3891,9 +3962,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     guard isEditable, !hasMarkedText(), position >= 0, position < s.length else { return false }
     if richEditing {
       guard [0x2610,0x2611].contains(s.character(at: position)), !insideCode(position) else { return false }
-      let saved = selectedRange()
-      applyReplacement(EditorReplacement(NSRange(location: position, length: 1),
-        NSAttributedString(string: s.character(at: position) == 0x2610 ? "☑" : "☐"), selection: saved))
+      guard let storage = textStorage, let patch = ListProjection.toggle(at: position, in: storage,
+        selection: selectedRange(), projection: projection) else { return false }
+      applyReplacement(patch)
       return true
     }
     let start: Int
@@ -4147,7 +4218,11 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   override func mouseMoved(with event: NSEvent) {
     super.mouseMoved(with: event)
     let point = convert(event.locationInWindow, from: nil)
-    updateCodeBlockHover(at: point)
+    if window?.interaction.permits(.hover, self) == true {
+      updateCodeBlockHover(at: point)
+    } else {
+      hideCodeBlockOverlay()
+    }
     updateMoveHandle(at: point)
   }
 
@@ -4227,6 +4302,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   func updateCodeBlockHover(at point: NSPoint) {
+    guard window?.interaction.permits(.hover, self) == true else { hideCodeBlockOverlay(); return }
     guard !codeDropdown.isShown else { return }
     let trace = HaruEditorTrace.begin("updateCodeBlockHover")
     defer { trace.end() }
@@ -5246,6 +5322,12 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   override func deleteBackward(_ sender: Any?) {
+    if richEditing, !sourceMode, isEditable, singleCaret, !hasMarkedText(), let storage = textStorage,
+      let patch = ListProjection.backspace(in: storage, selection: selectedRange(), projection: projection) {
+      applyReplacement(patch)
+      sanitizeTypingAttributes()
+      return
+    }
     if !leaveQuote(onReturn: false), !deleteBlock(backwards: true) {
       removeTrailingSentinelIfTouchingEOF(selectedRange())
       activeNativeDeleteIntent = .deleteBackward
@@ -5266,13 +5348,27 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   private func handleTab(backwards: Bool) -> Bool {
     guard !sourceMode, isEditable, !hasMarkedText() else { return false }
     guard richEditing else { return !backwards && suggestionKey?(.accept) == true }
+    var acceptedSuggestion = false
     if let storage = textStorage, let patch = EditorKeyboard.tab(in: storage,
-      selection: selectedRange(), backwards: backwards, acceptSuggestion: { suggestionKey?(.accept) == true }) {
+      selection: selectedRange(), backwards: backwards, projection: projection, acceptSuggestion: {
+        acceptedSuggestion = suggestionKey?(.accept) == true
+        return acceptedSuggestion
+      }) {
       applyReplacement(patch)
+      return true
     }
-    // Consume an unmatched Tab so AppKit cannot insert a literal tab in prose.
+    if acceptedSuggestion { return true }
+    guard let storage = textStorage,
+      EditorKeyboard.shouldTraverseFocus(in: storage, selection: selectedRange(), backwards: backwards)
+    else { return true }
+    if backwards, focusPrevious?() == true { return true }
+    if backwards { window?.selectPreviousKeyView(self) }
+    else { window?.selectNextKeyView(self) }
     return true
   }
+
+  /// Optional host-level focus destination for Shift-Tab from the document start.
+  var focusPrevious: (() -> Bool)?
 
   override func insertTab(_ sender: Any?) {
     if !handleTab(backwards: false) { super.insertTab(sender) }

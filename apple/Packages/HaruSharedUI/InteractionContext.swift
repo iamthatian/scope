@@ -64,6 +64,7 @@ struct InteractionRegion {
 }
 
 @MainActor final class InteractionContext: NSObject {
+  static let interrupted = Notification.Name("HaruInteractionInterrupted")
   static let ownershipChanged = Notification.Name("HaruInteractionOwnershipChanged")
   private weak var window: NSWindow?
   private var presentations: [PresentationToken] = []
@@ -130,6 +131,7 @@ struct InteractionRegion {
     releasePress()
     help?.suspendHelp()
     if let window {
+      NotificationCenter.default.post(name: Self.interrupted, object: window)
       WindowPointerRouter.suspend(in: window)
       if window.isKeyWindow, !dragging, window.frame.contains(NSEvent.mouseLocation),
         NSCursor.current == .resizeLeftRight || NSCursor.current == .resizeUpDown {

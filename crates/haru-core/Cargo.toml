@@ -20,6 +20,7 @@ uuid.workspace = true
 chrono = "0.4.46"
 haru-model.workspace = true
 haru-storage.workspace = true
+haru-replica = { path = "../haru-replica" }
 serde_json.workspace = true
 
 [[test]]

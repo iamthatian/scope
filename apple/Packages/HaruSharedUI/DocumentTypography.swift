@@ -302,8 +302,10 @@ struct HaruBlockLayoutMetrics: Equatable {
       style.lineHeightMultiple = continuousLineHeightMultiple
       style.lineSpacing = 0
     case .listItem(let indent, _, _):
-      style.minimumLineHeight = roundToHalf(22 * s)
-      style.lineHeightMultiple = 1.18
+      style.minimumLineHeight = 0
+      style.maximumLineHeight = 0
+      style.lineHeightMultiple = continuousLineHeightMultiple
+      style.lineSpacing = 0
       let levelIndent = CGFloat(indent) * 18 * s
       style.firstLineHeadIndent = levelIndent
       style.headIndent = levelIndent + 18 * s

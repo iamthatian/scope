@@ -53,13 +53,13 @@ pub(crate) fn reprocess_quarantined_packets(
     tx: &Transaction,
     domain: Domain,
     table: &str,
+    allow_v3: bool,
 ) -> Result<usize> {
     if !tx.table_exists(None, "inbox")? {
         return Ok(0);
     }
-    let mut query = tx.prepare(
-        "SELECT record, payload FROM inbox WHERE error IS NOT NULL ORDER BY rowid",
-    )?;
+    let mut query =
+        tx.prepare("SELECT record, payload FROM inbox WHERE error IS NOT NULL ORDER BY rowid")?;
     let rows: Vec<(String, Vec<u8>)> = query
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -85,7 +85,7 @@ pub(crate) fn reprocess_quarantined_packets(
             continue;
         }
         tx.execute_batch("SAVEPOINT reprocess_packet")?;
-        match crate::replication::apply(tx, domain, table, &id) {
+        match crate::replication::apply_with_v3(tx, domain, table, &id, allow_v3) {
             Ok(changed) => {
                 tx.execute_batch("RELEASE reprocess_packet")?;
                 if changed {

@@ -1310,6 +1310,7 @@ dependencies = [
  "haru-calendar",
  "haru-input",
  "haru-model",
+ "haru-replica",
  "haru-storage",
  "rusqlite",
  "serde_json",

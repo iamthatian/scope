@@ -200,6 +200,12 @@ pub enum EditorOperation {
         key: String,
         value: String,
     },
+    /// Reconcile a schema-validated V3 engine result into this replica. The
+    /// replica performs identity-preserving incremental updates, so the
+    /// resulting Loro operations remain the single undoable history event.
+    ReplaceDocument {
+        document_json: String,
+    },
 }
 
 /// One semantic editor transaction: typed operations + history policy +
@@ -347,6 +353,12 @@ impl EditLocation {
 /// Authoritative editing session over one Loro document.
 pub struct EditorSession {
     document_id: String,
+    revision: u64,
+    /// Stable opaque IDs for platform-native history payloads. Production
+    /// clients use this ledger as the ordering authority while keeping the
+    /// native payload bytes in their local cache.
+    history_ids: Vec<String>,
+    redo_history_ids: Vec<String>,
     replica: EditorTreeReplica,
     undo: UndoManager,
     policy: EditorHistoryPolicy,
@@ -398,6 +410,9 @@ impl EditorSession {
         undo.clear();
         Self {
             document_id,
+            revision: 0,
+            history_ids: Vec::new(),
+            redo_history_ids: Vec::new(),
             replica,
             undo,
             policy,
@@ -421,6 +436,190 @@ impl EditorSession {
 
     pub fn document_id(&self) -> &str {
         &self.document_id
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Advances the document revision for a committed native transaction whose
+    /// opaque payload is retained by the platform projection layer.
+    pub fn advance_external_revision(&mut self, expected: u64) -> Result<u64> {
+        if self.revision != expected || expected == u64::MAX {
+            return Err(haru_model::Error::Invalid(format!(
+                "stale editor revision: expected {}, current {}",
+                expected, self.revision
+            )));
+        }
+        self.revision += 1;
+        Ok(self.revision)
+    }
+
+    pub fn initialize_revision(&mut self, revision: u64) -> Result<()> {
+        if self.revision != 0 || !self.history_ids.is_empty() || !self.redo_history_ids.is_empty() {
+            return Err(haru_model::Error::Invalid(
+                "editor session revision is already initialized".into(),
+            ));
+        }
+        self.revision = revision;
+        Ok(())
+    }
+
+    pub fn history_ids(&self) -> &[String] {
+        &self.history_ids
+    }
+
+    pub fn redo_history_ids(&self) -> &[String] {
+        &self.redo_history_ids
+    }
+
+    /// Records or coalesces an opaque platform payload in the authoritative
+    /// history order. A merged edit must pass the current top ID.
+    pub fn history_record(&mut self, tx_id: String, merge: bool) -> Result<()> {
+        if tx_id.is_empty() {
+            return Err(haru_model::Error::Invalid(
+                "empty history transaction id".into(),
+            ));
+        }
+        if merge {
+            let Some(top) = self.history_ids.last() else {
+                return Err(haru_model::Error::Invalid(
+                    "cannot merge into an empty history".into(),
+                ));
+            };
+            if top != &tx_id {
+                return Err(haru_model::Error::Invalid(
+                    "history merge id does not match the current top".into(),
+                ));
+            }
+        } else {
+            if self.history_ids.contains(&tx_id) || self.redo_history_ids.contains(&tx_id) {
+                return Err(haru_model::Error::Invalid(
+                    "history transaction id is already active".into(),
+                ));
+            }
+            self.history_ids.push(tx_id);
+        }
+        self.redo_history_ids.clear();
+        Ok(())
+    }
+
+    pub fn history_undo(&mut self, expected_tx_id: &str) -> Result<String> {
+        if self.history_ids.last().map(String::as_str) != Some(expected_tx_id) {
+            return Err(haru_model::Error::Invalid(
+                "stale history undo request".into(),
+            ));
+        }
+        let id = self.history_ids.pop().expect("validated history top");
+        self.redo_history_ids.insert(0, id.clone());
+        Ok(id)
+    }
+
+    pub fn history_redo(&mut self, expected_tx_id: &str) -> Result<String> {
+        if self.redo_history_ids.first().map(String::as_str) != Some(expected_tx_id) {
+            return Err(haru_model::Error::Invalid(
+                "stale history redo request".into(),
+            ));
+        }
+        let id = self.redo_history_ids.remove(0);
+        self.history_ids.push(id.clone());
+        Ok(id)
+    }
+
+    pub fn history_drop(&mut self, ids: &[String]) {
+        self.history_ids.retain(|id| !ids.contains(id));
+        self.redo_history_ids.retain(|id| !ids.contains(id));
+    }
+
+    pub fn history_clear(&mut self) {
+        self.history_ids.clear();
+        self.redo_history_ids.clear();
+    }
+
+    /// Applies a full V3 engine transaction through the persistent replica.
+    /// The engine validates and maps the semantic transaction first. Its
+    /// resulting document is then reconciled into the Loro tree under the
+    /// replica session's one undo group.
+    pub fn apply_engine_transaction(
+        &mut self,
+        tx: haru_model::editor_v3::Transaction,
+    ) -> Result<EditorUpdate> {
+        if tx.base_revision != self.revision {
+            return Err(haru_model::Error::Invalid(format!(
+                "stale editor revision: expected {}, received {}",
+                self.revision, tx.base_revision
+            )));
+        }
+        let mut engine = haru_model::editor_v3::EditorEngine::new(self.project()?)?;
+        engine.revision = self.revision;
+        let result = engine.dispatch(tx.clone())?;
+        let (before, after) = match (&tx.selection_before, &result.selection) {
+            (
+                haru_model::editor_v3::Selection::Text { anchor, head },
+                haru_model::editor_v3::Selection::Text { anchor: a, head: h },
+            ) => (
+                SelectionBookmark {
+                    node_id: anchor.node_id.0.clone(),
+                    anchor: anchor.offset,
+                    head: head.offset,
+                    affinity: match anchor.affinity {
+                        haru_model::editor_v3::Affinity::Upstream => SelectionAffinity::Upstream,
+                        haru_model::editor_v3::Affinity::Downstream => {
+                            SelectionAffinity::Downstream
+                        }
+                    },
+                },
+                SelectionBookmark {
+                    node_id: a.node_id.0.clone(),
+                    anchor: a.offset,
+                    head: h.offset,
+                    affinity: match a.affinity {
+                        haru_model::editor_v3::Affinity::Upstream => SelectionAffinity::Upstream,
+                        haru_model::editor_v3::Affinity::Downstream => {
+                            SelectionAffinity::Downstream
+                        }
+                    },
+                },
+            ),
+            _ => {
+                let first = engine.doc.nodes.first().ok_or_else(|| {
+                    haru_model::Error::Invalid("editor document has no nodes".into())
+                })?;
+                let fallback = SelectionBookmark::caret(first.id.0.clone(), 0);
+                (fallback.clone(), fallback)
+            }
+        };
+        let update = self.apply(EditorTransaction::new(
+            match tx.origin {
+                haru_model::editor_v3::TransactionOrigin::NativeTyping => EditorOrigin::Keyboard,
+                haru_model::editor_v3::TransactionOrigin::Paste => EditorOrigin::Paste,
+                haru_model::editor_v3::TransactionOrigin::Outline => EditorOrigin::Drag,
+                haru_model::editor_v3::TransactionOrigin::Undo => EditorOrigin::Keyboard,
+                haru_model::editor_v3::TransactionOrigin::Redo => EditorOrigin::Keyboard,
+                _ => EditorOrigin::Menu,
+            },
+            if tx.steps.len() == 1 {
+                match tx.steps[0] {
+                    haru_model::editor_v3::Step::ReplaceText { .. } => EditorIntent::Typing,
+                    _ => EditorIntent::Structural,
+                }
+            } else {
+                EditorIntent::Structural
+            },
+            if tx.history_group.is_some() {
+                HistoryPolicy::AppendToCurrent
+            } else {
+                HistoryPolicy::Isolate
+            },
+            vec![EditorOperation::ReplaceDocument {
+                document_json: serde_json::to_string(&engine.doc)
+                    .map_err(haru_model::Error::replica)?,
+            }],
+            before,
+            after,
+        ))?;
+        self.revision = result.revision;
+        Ok(update)
     }
 
     pub fn policy(&self) -> &EditorHistoryPolicy {
@@ -804,6 +1003,11 @@ impl EditorSession {
         for op in ops {
             match op {
                 EditorOperation::SetEntityField { .. } => {}
+                EditorOperation::ReplaceDocument { document_json } => {
+                    let document: DocumentV3 =
+                        serde_json::from_str(document_json).map_err(haru_model::Error::replica)?;
+                    haru_model::editor_v3::validate(&document)?;
+                }
                 EditorOperation::InsertText {
                     node_id,
                     offset,
@@ -907,6 +1111,11 @@ impl EditorSession {
             EditorOperation::SetEntityField { key, value } => {
                 self.replica.set_entity_field(key, value);
                 Ok(())
+            }
+            EditorOperation::ReplaceDocument { document_json } => {
+                let document: DocumentV3 =
+                    serde_json::from_str(document_json).map_err(haru_model::Error::replica)?;
+                self.replica.load_v3(&document)
             }
             EditorOperation::InsertText {
                 node_id,
@@ -1221,6 +1430,57 @@ mod tests {
             Node::paragraph("p1", "Hello"),
             Node::paragraph("p2", "World"),
         ])
+    }
+
+    #[test]
+    fn opaque_history_ids_validate_order_and_move_between_stacks() {
+        let mut session = EditorSession::with_document("doc", 1, &doc()).unwrap();
+        session.history_record("tx-1".into(), false).unwrap();
+        session.history_record("tx-1".into(), true).unwrap();
+        session.history_record("tx-2".into(), false).unwrap();
+        assert_eq!(session.history_ids(), &["tx-1", "tx-2"]);
+        assert!(session.history_undo("tx-1").is_err());
+        assert_eq!(session.history_undo("tx-2").unwrap(), "tx-2");
+        assert_eq!(session.redo_history_ids(), &["tx-2"]);
+        assert_eq!(session.history_redo("tx-2").unwrap(), "tx-2");
+        session.history_drop(&["tx-1".into()]);
+        assert_eq!(session.history_ids(), &["tx-2"]);
+        session.history_clear();
+        assert!(session.history_ids().is_empty());
+        assert!(session.redo_history_ids().is_empty());
+    }
+
+    #[test]
+    fn engine_transaction_reconciles_into_replica_with_one_revision() {
+        use haru_model::editor_v3::{Selection, Step, Transaction, TransactionOrigin};
+        let mut session = EditorSession::with_document("doc", 1, &doc()).unwrap();
+        let tx = Transaction {
+            base_revision: 0,
+            steps: vec![Step::ReplaceText {
+                node_id: haru_model::editor_v3::NodeId::new("p1"),
+                start: 5,
+                removed_len: 0,
+                text: "!".into(),
+            }],
+            selection_before: Selection::caret("p1", 5),
+            selection_after: None,
+            origin: TransactionOrigin::NativeTyping,
+            history_group: None,
+        };
+        let update = session.apply_engine_transaction(tx).unwrap();
+        assert_eq!(session.revision(), 1);
+        assert_eq!(text_of(&update.document, "p1"), "Hello!");
+        assert_eq!(session.undo_depth(), 1);
+        assert!(session
+            .apply_engine_transaction(Transaction {
+                base_revision: 0,
+                steps: vec![],
+                selection_before: Selection::caret("p1", 0),
+                selection_after: None,
+                origin: TransactionOrigin::NativeTyping,
+                history_group: None,
+            })
+            .is_err());
     }
 
     fn text_of(document: &DocumentV3, node_id: &str) -> String {

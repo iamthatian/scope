@@ -51,6 +51,7 @@ struct WritingView: NSViewRepresentable {
   let presenter: AttachmentPresenter<Row>
   func makeCoordinator() -> Coordinator { Coordinator($bodyText, library: library, record: record) }
   func makeNSView(context: Context) -> NSScrollView {
+    view.projection.bind(to: library, record: record)
     HaruAttachmentViewProvider.register()
     let scroll = WritingScrollView()
     scroll.tooltipCoordinator = context.environment.haruTooltipCoordinator
@@ -160,7 +161,9 @@ struct WritingView: NSViewRepresentable {
     view.setAccessibilityLabel(record == nil ? "Description" : (journal ? "Journal entry" : "Body"))
     view.isRichText = true
     view.importsGraphics = false
-    view.registerForDraggedTypes(view.registeredDraggedTypes + [.fileURL])
+    view.registerForDraggedTypes(view.registeredDraggedTypes + [
+      .fileURL, .init("com.haru.editor.block-move"), .init("com.haru.editor.media-move")
+    ])
     view.allowsUndo = true
     view.usesFindBar = false
     view.usesFindPanel = false
@@ -170,6 +173,7 @@ struct WritingView: NSViewRepresentable {
     view.isAutomaticDashSubstitutionEnabled = false
     view.caretMarkers = Formatting.CaretMarkers(for: library.kind)
     view.syncTypography(base: writingFont)
+    view.unifiedGutterEnabled = true
     view.textColor = .labelColor
     view.insertionPointColor = .textInsertionPointColor
     view.textContainer?.lineFragmentPadding = 0
@@ -474,6 +478,7 @@ struct WritingView: NSViewRepresentable {
     view.onMediaLayout = { [binding = $mediaRevision] in binding.wrappedValue &+= 1 }
     context.coordinator.text = $bodyText
     context.coordinator.library = library
+    view.projection.bind(to: library, record: record)
     context.coordinator.record = record
     context.coordinator.suggestions.configure(library, id: record)
     #if TASKS
@@ -512,7 +517,7 @@ struct WritingView: NSViewRepresentable {
     }
     view.linkTargets = { [weak library, record] in library?.linkTargets(excluding: record) ?? [] }
     view.linkPlaceholder = library.kind.linkPlaceholder
-    view.isEditable = context.environment.isEnabled
+    view.isEditable = context.environment.isEnabled && view.projection.supportsEditing
     let snap = resolvedSnapshot
     if context.coordinator.lastRecord != record {
       context.coordinator.lastRecord = record
@@ -891,105 +896,13 @@ struct WritingView: NSViewRepresentable {
     }
   }
 }
-  private struct WritingLineCommands: ViewModifier {
-    let owner: EditorOwner
-    let text: String
-    private final class Hover {
-      var y: CGFloat?
-      var pending: DispatchWorkItem?
-    }
-    @SwiftUI.State private var hover = Hover()
-    @SwiftUI.State private var center: CGFloat?
-    private let gutter: CGFloat = 24
-
-    func body(content: Content) -> some View {
-      content
-        .padding(.leading, gutter)
-        .overlay(alignment: .topLeading) {
-          if let center {
-            Button {
-              guard let line = line(at: center) else { return }
-              let view = owner.view
-              view.window?.makeFirstResponder(view)
-              view.setSelectedRange(line.range)
-              view.insertText("/", replacementRange: line.range)
-            } label: {
-              Image(systemName: "plus")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: gutter, height: 20)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Insert")
-            .offset(y: max(0, center - 10))
-          }
-        }
-        .onContinuousHover { phase in
-          switch phase {
-          case .active(let point): hover.y = point.y
-          case .ended: hover.y = nil
-          }
-          updateHover()
-        }
-        .onDisappear {
-          hover.y = nil
-          updateHover()
-        }
-        .onChange(of: text) { updateHover() }
-        .padding(.leading, -gutter)
-    }
-
-    // A stationary pointer receives hover events as the document scrolls.
-    // AppKit insertion hit-testing forces another TextKit viewport layout.
-    // Keep just the latest position and resolve it once scrolling settles.
-    private func updateHover() {
-      guard let y = hover.y else {
-        hover.pending?.cancel()
-        hover.pending = nil
-        if center != nil { center = nil }
-        return
-      }
-      let delay = owner.view.scrollSettleDelay
-      if delay > 0 {
-        if center != nil { center = nil }
-        guard hover.pending == nil else { return }
-        let work = DispatchWorkItem {
-          hover.pending = nil
-          updateHover()
-        }
-        hover.pending = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-        return
-      }
-      let next = line(at: y)?.center
-      if next != center { center = next }
-    }
-
-    // Hit-test in the scrolled document, including wrapped text and the final empty line.
-    private func line(at y: CGFloat) -> (range: NSRange, center: CGFloat)? {
-      let view = owner.view
-      guard view.isEditable, !view.sourceMode, !view.hasMarkedText(),
-        let window = view.window, let clip = view.enclosingScrollView?.contentView
-      else { return nil }
-      let point = view.convert(NSPoint(x: clip.bounds.minX + 1, y: clip.bounds.minY + y), from: clip)
-      let index = view.characterIndexForInsertion(at: point)
-      guard view.isEmptyLine(at: index) else { return nil }
-      let range = NSRange(location: index, length: 0)
-      let screen = view.firstRect(forCharacterRange: range, actualRange: nil)
-      let rect = view.convert(window.convertFromScreen(screen), from: nil)
-      guard rect.insetBy(dx: 0, dy: -4).minY <= point.y, point.y <= rect.maxY + 4 else { return nil }
-      return (range, view.convert(rect, to: clip).midY - clip.bounds.minY)
-    }
-
-  }
-
 #if TASKS
   struct TaskDetails: View {
     @ObservedObject var w: AppModel
     let row: Row
     @Binding var text: String
     let query: String
+    let focusTitle: () -> Void
     @StateObject private var owner: EditorOwner
 
     init(
@@ -997,12 +910,14 @@ struct WritingView: NSViewRepresentable {
       row: Row,
       text: Binding<String>,
       query: String,
+      focusTitle: @escaping () -> Void,
       findSession: DocumentFindSession? = nil
     ) {
       self.w = w
       self.row = row
       self._text = text
       self.query = query
+      self.focusTitle = focusTitle
       self._owner = StateObject(wrappedValue: EditorOwner(findSession: findSession))
     }
 
@@ -1030,7 +945,6 @@ struct WritingView: NSViewRepresentable {
             library: w, record: row.id,
             presenter: owner.presenter)
             .focusedValue(\.writingEditor, owner.view)
-            .modifier(WritingLineCommands(owner: owner, text: text))
           if !query.isEmpty && !w.filter.titleOnly {
             OccurrenceControls { owner.view.navigate(query, backward: $0) }
               .buttonStyle(.borderless)
@@ -1040,6 +954,7 @@ struct WritingView: NSViewRepresentable {
         AttachmentShelf(library: w, row: row, defaultExpanded: row.hasAnyAttachments)
       }
       .onAppear {
+        owner.view.focusPrevious = { [focusTitle] in focusTitle(); return true }
         owner.wireAttach(w, row)
         owner.wireParagraphLink(w, row)
         owner.restore(w, row)
@@ -1049,6 +964,7 @@ struct WritingView: NSViewRepresentable {
           return root.activePane === lib
         }
       }
+      .onDisappear { owner.view.focusPrevious = nil }
       .onChange(of: w.blockVisit) { owner.revealBlock(w, row) }
       .onChange(of: w.visitNumber) { if w.restoring == row.id { owner.restore(w, row) } }
       .onDisappear {
@@ -1125,7 +1041,6 @@ struct WritingView: NSViewRepresentable {
         )
         .focusedValue(\.writingEditor, owner.view)
         .frame(maxHeight: .infinity)
-        .modifier(WritingLineCommands(owner: owner, text: row.body))
         .overlay(alignment: .topTrailing) {
           if owner.findSession.isPresented {
             HaruDocumentFindBar(session: owner.findSession, tint: w.kind.tint)

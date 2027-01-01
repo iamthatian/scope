@@ -12,7 +12,16 @@ pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 pub fn validate(domain: Domain, v: &Value) -> Result<(&str, i64)> {
     let id = field(v, "id")?;
     field(v, "body")?;
-    crate::rich::runs(v)?;
+    if v.get("richVersion") == Some(&Value::from(3)) {
+        let doc: crate::editor_v3::DocumentV3 = serde_json::from_value(
+            v.get("richDocumentV3")
+                .cloned()
+                .ok_or("Missing richDocumentV3")?,
+        )?;
+        crate::editor_v3::validate(&doc)?;
+    } else {
+        crate::rich::runs(v)?;
+    }
     crate::attachments::validate(v)?;
     crate::organization::check(domain, v)?;
     if v.get("kind").is_none() {

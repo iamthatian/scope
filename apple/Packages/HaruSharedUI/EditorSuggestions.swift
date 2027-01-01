@@ -119,7 +119,13 @@ private extension InputOption {
     guard range.location != NSNotFound else { dismiss(); return }
     awaitingNaturalScan = false
     let end = range.location + replacement.utf16.count
-    if replacement == "/" || replacement == "#" || replacement == "@" || replacement == "~" || replacement == "[[" {
+    if replacement == "/" {
+      // Slash commands are paragraph affordances. Keeping this test here makes
+      // typed input and pasted single-character input share the same boundary.
+      guard isSlashBoundary(range.location) else { dismiss(); return }
+      dismiss()
+      token = Token(marker: replacement, start: range.location, end: end)
+    } else if replacement == "#" || replacement == "@" || replacement == "~" || replacement == "[[" {
       dismiss()
       token = Token(marker: replacement, start: range.location, end: end)
     } else if replacement == ":",
@@ -159,6 +165,15 @@ private extension InputOption {
     else { return true }
     let ch = text.character(at: location - 1)
     return ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 40
+  }
+
+  private func isSlashBoundary(_ location: Int) -> Bool {
+    if let storage, let item = ListProjection.at(location, in: storage),
+      item.preamble.location == 0, item.contentStart == location {
+      return true
+    }
+    guard let text = textAtCaret?()?.0 ?? selection().map({ $0.0 as NSString }) else { return true }
+    return EditorKeyboard.isSlashTriggerBoundary(in: text, at: location)
   }
 
   private var create: ((String) -> Void)?
@@ -341,11 +356,7 @@ private extension InputOption {
         show(matches: items, start: token.start, length: length, body: body, caret: caret, revision: currentRevision)
       }
     } else if token.marker == "/" {
-      let prefixStart = max(0, token.start - 256)
-      let prefix = text.substring(with: NSRange(location: prefixStart, length: token.start - prefixStart))
-      let word = prefix.reversed().prefix { !$0.isWhitespace }
-      guard !String(word.reversed()).contains(":/"), word.first != ":",
-        let (body, _) = selection() else { dismiss(); return }
+      guard let (body, _) = selection() else { dismiss(); return }
       let query = rawQuery.trimmingCharacters(in: .whitespaces).lowercased()
       let start = token.start
       let merged = slashCommands(query: query, domain: domain)
@@ -703,6 +714,7 @@ private extension InputOption {
       // for a screen rect during textDidChange can trigger another layout.
       guard let rect = caretRect() else { dismiss(); return }
       let menu = buildMenu(for: active)
+      presenter.onInterruption = { [weak self] in self?.dismiss() }
       if !presenter.present(menu, anchorRect: rect, in: view) {
         dismiss()
       }

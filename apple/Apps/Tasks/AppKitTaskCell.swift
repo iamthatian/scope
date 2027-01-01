@@ -2019,6 +2019,19 @@ struct TaskRowLayoutSnapshot: Equatable {
     return [slot]
   }
 
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    disclosureVisual = nil
+    completionVisual = nil
+    needsDisplay = true
+  }
+
+  override func viewDidChangeBackingProperties() {
+    super.viewDidChangeBackingProperties()
+    lastBackingSize = .zero
+    needsDisplay = true
+  }
+
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     guard window != nil else { return }
