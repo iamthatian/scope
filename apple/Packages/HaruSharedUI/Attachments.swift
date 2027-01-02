@@ -229,14 +229,6 @@ enum AttachmentFactory {
       transcript: record.transcript)
     embed.cacheScope = rowID.uuidString
     embed.displayFraction = min(1, max(0.1, record.displayFraction ?? 1))
-    if supplied == nil, library.item(rowID)?.trashed == false {
-      embed.onResize = { [weak library] fraction in
-        guard let library, var row = library.item(rowID), !row.trashed,
-          row.attachments?[id]?.key == record.key else { return }
-        row.attachments?[id]?.displayFraction = fraction
-        library.save(row)
-      }
-    }
     embed.onSelect = onSelect
     embed.loadData = { [weak library] in
       try? library?.file(record.key, for: rowID)

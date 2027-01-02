@@ -58,8 +58,32 @@ struct AttachmentProposal {
     measurement: AttachmentMeasurement)
 }
 
+/// TextKit may pass an internal content view. Resolve its owning editor
+/// without storing editor state on a shared or replayed attachment.
+@MainActor protocol AttachmentRendererHost: AnyObject {
+  var attachmentPreviews: Set<ExtensionRegistry.Preview> { get }
+}
+
 @MainActor
 class NativeAttachmentViewProvider: NSTextAttachmentViewProvider {
+  static func make(for kind: ExtensionRegistry.Preview, attachment: NSTextAttachment,
+                   parent: PlatformView?, container: NSTextContainer?, location: any NSTextLocation,
+                   fallback: @autoclosure () -> String,
+                   renderer: () -> NativeAttachmentViewProvider) -> NativeAttachmentViewProvider {
+    var ancestor = parent
+    while let view = ancestor, !(view is any AttachmentRendererHost) { ancestor = view.superview }
+    #if os(macOS)
+    if ancestor == nil { ancestor = container?.textView }
+    #endif
+    guard let host = ancestor as? any AttachmentRendererHost, !host.attachmentPreviews.contains(kind) else {
+      return renderer()
+    }
+    let provider = AttachmentFallbackProvider(textAttachment: attachment, parentView: parent,
+      textLayoutManager: container?.textLayoutManager, location: location)
+    provider.label = fallback()
+    return provider
+  }
+
   #if os(macOS)
   private(set) weak var editor: (any AttachmentSelectionOwner)?
   private(set) var occurrence = -1
@@ -116,6 +140,22 @@ class NativeAttachmentViewProvider: NSTextAttachmentViewProvider {
       measurement: measurement)
     #endif
     return measurement.reserved
+  }
+}
+
+/// Keep the reserved geometry and original object. No resource loader,
+/// controller, edit action or playback subscription is created for fallback.
+private final class AttachmentFallbackProvider: NativeAttachmentViewProvider {
+  var label = ""
+  override func loadView() {
+    #if os(macOS)
+    view = NSTextField(wrappingLabelWithString: label)
+    #else
+    let text = UILabel()
+    text.numberOfLines = 0
+    text.text = label
+    view = text
+    #endif
   }
 }
 

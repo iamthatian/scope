@@ -135,7 +135,94 @@ enum ExtensionRegistryTests {
         }
     }
 
+    @MainActor private final class PreviewHost: PlatformView, AttachmentRendererHost {
+        var attachmentPreviews = ExtensionRegistry.haruDefaults().previews
+    }
+
+    @MainActor static func checkAttachmentFactories() {
+        let content = NSTextContentStorage()
+        let location = content.documentRange.location
+        let full = PreviewHost(frame: .zero)
+        let reduced = PreviewHost(frame: .zero)
+        reduced.attachmentPreviews = []
+        let child = PlatformView(frame: .zero)
+        reduced.addSubview(child)
+        for kind in ["image", "entity"] {
+            let embed = HaruEmbedAttachment(embedID: "ref", title: "Report", kindRaw: kind)
+            embed.loadData = { preconditionFailure("A fallback must never load the resource") }
+            let fallback = embed.viewProvider(for: child, location: location, textContainer: nil)!
+            precondition(!(fallback is HaruAttachmentViewProvider))
+            #if os(macOS)
+            precondition((fallback.view as? NSTextField)?.stringValue == embed.title)
+            #else
+            precondition((fallback.view as? UILabel)?.text == embed.title)
+            #endif
+            precondition(embed.viewProvider(for: full, location: location, textContainer: nil) is HaruAttachmentViewProvider)
+            precondition(embed.embedID == "ref")
+        }
+        #if os(macOS)
+        let table = HaruTableAttachment(table: .empty(), baseFont: HaruDocumentTypography.bodyFont())
+        precondition(table.viewProvider(for: full, location: location, textContainer: nil) is HaruTableAttachmentViewProvider)
+        let fallback = table.viewProvider(for: reduced, location: location, textContainer: nil)!
+        precondition((fallback.view as? NSTextField)?.stringValue == table.table.toTSV())
+        #endif
+    }
+
+    @MainActor static func checkPreviewLifecycle() {
+        let standard = ExtensionRegistry.haruDefaults()
+        let disabled = ExtensionRegistry.haruDefaults(previews: [])
+        let session = RenderSession()
+        for (key, value) in [("math", "1"), ("fence", "mermaid"), ("image", "https://example.invalid/example.png")] {
+            let storage = NSTextStorage(string: "\u{fffc}\nx")
+            storage.addAttributes([RichRun.key(key): value, RichRun.key("payload"): "\"x\""],
+                                  range: NSRange(location: 0, length: 1))
+            let runs = RichDocument.runs(in: storage)
+            func install(_ registry: ExtensionRegistry, scoped: Bool = false) -> NSTextAttachment {
+                InlineObjects.install(storage, session: session, previews: registry.previews, visible: { _ in true },
+                    dark: false, font: HaruDocumentTypography.bodyFont(), width: 320, local: nil,
+                    scope: scoped ? NSRange(location: 2, length: 1) : nil,
+                    repaint: { preconditionFailure() }, reflow: { _ in preconditionFailure() })
+                precondition(storage.string == "\u{fffc}\nx" && RichDocument.runs(in: storage) == runs)
+                return storage.attribute(.attachment, at: 0, effectiveRange: nil) as! NSTextAttachment
+            }
+            let first = install(standard)
+            precondition(install(standard) === first && session.pendingCount == 1)
+            let fallback = install(disabled, scoped: true)
+            precondition(fallback !== first && fallback.image != nil && session.pendingCount == 0)
+            let restored = install(standard, scoped: true)
+            precondition(restored !== fallback && install(standard) === restored && session.pendingCount == 1)
+            session.cancel()
+            precondition(session.pendingCount == 0)
+        }
+    }
+
+    @MainActor static func checkClipboard() {
+        func paste(_ registry: ExtensionRegistry) -> NSAttributedString {
+            let result = EditorPaste.route(extensions: registry, storage: NSAttributedString(string: ""),
+                selection: NSRange(location: 0, length: 0), rich: true, plain: "**text**", uri: nil,
+                markdown: nil, native: nil, resolve: { _ in nil }, attachments: { [] }, readText: { _ in "**text**" })
+            guard case let .rich(text) = result else { preconditionFailure() }
+            return text
+        }
+        let rich = paste(.haruDefaults())
+        precondition(rich.string == "text")
+        var reduced = ExtensionRegistry.haruDefaults(markdownInput: false, previews: [])
+        precondition(paste(reduced).string == "**text**")
+        precondition(EditorTransfer(rich, codec: reduced.export).markdown.contains("**text**"))
+        reduced.register(extensionID: "override", priority: 1, paste: { _, _ in
+            RichDocument(body: "custom", runs: [], embeds: [])
+        }, export: { data in
+            guard let output = FragmentRepresentations.export(data) else { return nil }
+            return FragmentRepresentations(markdown: "custom", plain: output.plain, html: output.html, tsv: output.tsv)
+        })
+        precondition(paste(reduced).string == "custom")
+        precondition(EditorTransfer(rich, codec: reduced.export).markdown == "custom")
+    }
+
     @MainActor static func run() {
+        checkAttachmentFactories()
+        checkClipboard()
+        checkPreviewLifecycle()
         checkCapabilities()
         checkNativeRouting()
         for order in [["alpha", "beta"], ["beta", "alpha"]] {

@@ -24,7 +24,16 @@ struct EditorSelectionSnapshot {
   var geometry: (SelectionGeometry.Key, SelectionGeometry)?
   var normalizing = false
   var trackingMouse = false
-  var mouseAnchor: Int?
+  var gestureAnchor: Int?
+  func extensionAnchor(in editor: ListTextView) -> Int? {
+    guard editor.selectedRanges.count == 1, !editor.hasMarkedText() else { return nil }
+    let range = editor.selectedRange()
+    if range.length == 0 { return range.location }
+    guard let snapshot, snapshot.state.record == editor.projection.recordID,
+      snapshot.state.revision == editor.documentRevision, snapshot.state.ranges == [range]
+    else { return nil }
+    return snapshot.endpoints?.anchor
+  }
   var replayAnchor: Int?
   var trackingNative = false
   var tracking: Bool { trackingMouse || trackingNative }
@@ -59,7 +68,7 @@ struct EditorSelectionSnapshot {
       if let selection, state.ranges.count == 1, !state.composing {
         if selection.length == 0 {
           endpoints = .init(anchor: selection.location, head: selection.location)
-        } else if let anchor = replayAnchor ?? mouseAnchor, anchor == selection.location || anchor == NSMaxRange(selection) {
+        } else if let anchor = replayAnchor ?? gestureAnchor, anchor == selection.location || anchor == NSMaxRange(selection) {
           endpoints = .init(anchor: anchor, head: anchor == selection.location ? NSMaxRange(selection) : selection.location)
         } else if snapshot?.state.ranges == state.ranges, snapshot?.state.record == state.record,
           snapshot?.state.revision == state.revision {

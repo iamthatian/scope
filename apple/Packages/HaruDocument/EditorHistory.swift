@@ -453,7 +453,9 @@ final class NativeEditorReplica {
   let id = UUID().uuidString
   private lazy var bridge = EditorSession(executor: { haruCommand(input: $0) })
   private var revision: UInt64?
-  private var documentRevision: UInt64 = 0
+  private(set) var documentRevision: UInt64 = 0
+  private var replayToken: String?
+  var isOpen: Bool { revision != nil }
 
   func openIfNeeded(documentID: UUID, document: [String: Any]?) throws {
     guard revision == nil else { return }
@@ -482,7 +484,7 @@ final class NativeEditorReplica {
   }
 
   func dispatch(documentID: UUID, source: [String: Any], operation: String,
-                fields: [String: Any], needsInput: Bool) throws -> [String: Any] {
+                fields: [String: Any], needsInput: Bool, accept: (() -> Bool)? = nil) throws -> [String: Any] {
     let wasOpen = revision != nil
     try openIfNeeded(documentID: documentID, document: source)
     guard let revision, revision < UInt64.max else { throw CocoaError(.coderInvalidValue) }
@@ -491,9 +493,21 @@ final class NativeEditorReplica {
       "operationId": UUID().uuidString, "expectedDocumentRevision": documentRevision
     ]
     payload.merge(fields) { current, _ in current }
+    if accept != nil { payload["replayToken"] = replayToken }
     if wasOpen && needsInput { payload["input"] = source }
-    let response = try bridge.callRust(op: operation, payload: payload)
-    guard let next = response["sessionRevision"] as? NSNumber, next.uint64Value == revision + 1,
+    var response = try bridge.callRust(op: operation, payload: payload)
+    if let accept {
+      var finish: [String: Any] = ["sessionId": id, "expectedRevision": revision,
+        "expectedDocumentRevision": documentRevision]
+      finish["operationId"] = payload["operationId"]
+      let accepted = response["operationId"] as? String == payload["operationId"] as? String && accept()
+      finish["accepted"] = accepted
+      let receipt = try bridge.callRust(op: "sessionFinishPublication", payload: finish)
+      guard accepted else { throw CocoaError(.fileWriteUnknown) }
+      response.merge(receipt) { _, value in value }
+    }
+    guard response["operationId"] as? String == payload["operationId"] as? String,
+      let next = response["sessionRevision"] as? NSNumber, next.uint64Value == revision + 1,
       let committed = response["revision"] as? NSNumber
     else { throw CocoaError(.coderReadCorrupt) }
     self.revision = next.uint64Value
@@ -517,6 +531,8 @@ final class NativeEditorReplica {
     let response = try bridge.callRust(op: operation, payload: input)
     guard let nextRevision = response["revision"] as? NSNumber else { throw CocoaError(.coderReadCorrupt) }
     self.revision = nextRevision.uint64Value
+    if operation == "historyPrepare" { replayToken = fields["token"] as? String }
+    if operation == "historyFinish" { replayToken = nil }
     func identifiers(_ name: String) throws -> [UUID] {
       guard let raw = response[name] as? [String] else { throw CocoaError(.coderReadCorrupt) }
       return try raw.map {
@@ -649,7 +665,8 @@ final class NativeEditorReplica {
     operation: EditorOperation,
     selectionBefore: SelectionBookmark,
     selectionAfter: SelectionBookmark,
-    timestamp: ContinuousClock.Instant? = nil
+    timestamp: ContinuousClock.Instant? = nil,
+    awaitingPublication: Bool = false
   ) -> Bool {
     guard !isReplaying, editPolicy != .exclude,
       ledger.recordedDocument == nil || ledger.recordedDocument == documentID else { return false }
@@ -662,6 +679,15 @@ final class NativeEditorReplica {
       group: group, time: micros((timestamp ?? clockNow()) - ledger.epoch), interval: micros(policy.groupingInterval),
       bytes: operation.estimatedBytes,
       before: selectionBefore, after: selectionAfter, operation: StoredOperation(operation, in: cache))
+    let owner = ledger
+    if awaitingPublication, projection?.deferHistory({ [weak self] in
+      guard let self, self.ledger === owner else { return }
+      _ = self.append(record, cache: cache, operation: operation)
+    }) == true { return true }
+    return append(record, cache: cache, operation: operation)
+  }
+
+  private func append(_ record: NativeRecord, cache: NativeValues, operation: EditorOperation) -> Bool {
     do {
       let fields: [String: Any] = ["txId": UUID().uuidString, "record": try historyJSON(record)]
       guard commit("historyRecord", fields), let id = order.0.last else { return false }

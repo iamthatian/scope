@@ -2,9 +2,6 @@ import Foundation
 
 enum Writing {
   struct Fold: Decodable { let header, start, end: Int }
-  static func fold(_ body: String, caret: Int) -> Fold? {
-    run(.fold(body: body, caret: UInt32(clamping: caret)), as: Fold.self)
-  }
   struct Statistics: Decodable {
     let words, characters: Int
   }

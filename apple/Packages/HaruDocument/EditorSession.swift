@@ -29,6 +29,17 @@ final class EditorSession {
         fileprivate(set) var sourceBlocks: SemanticBlocks?
         var canRenderMarkdown: Bool { sourceBlocks == nil && sourceTyped == nil }
 
+        /// SQLite may lower the optimistic revision while preserving the
+        /// accepted text. A different draft or a later command must not be
+        /// acknowledged by this failure.
+        func realignSource<Record: Entity>(preserving row: Record, failed: Int) {
+            guard sourceID == row.id.uuidString, installedSourceRevision == revision,
+                  let loaded = sourceRevision, loaded >= Int64(failed), Int64(row.revision) < loaded,
+                  sourceBody?.utf8.elementsEqual(row.body.utf8) == true, sourceBlocks == row.richBlocks,
+                  sourceTyped == row.richDocumentV3 else { return }
+            sourceRevision = Int64(row.revision)
+        }
+
         func recordProjection(body: String, blocks: SemanticBlocks?) {
             sourceBody = body
             sourceBlocks = blocks
@@ -162,8 +173,10 @@ final class EditorSession {
         }
         guard revision < UInt64.max else { throw CocoaError(.coderInvalidValue) }
         let nextRevision = max(documentJSON == nil ? 0 : revision + 1, UInt64(clamping: incoming))
-        if sameRecord, let typed, try updateParagraph(typed, revision: nextRevision)
-            || updateParagraphRange(typed, revision: nextRevision) {
+        if sameRecord, let typed, document.installedSourceRevision == revision,
+           let previous = document.sourceTyped,
+           try updateRoots(typed, from: previous, changed: typed.changedRoots(from: previous),
+                           revision: nextRevision, allowStructural: typed.isLocalSplice) {
             document.sourceRevision = incoming
             document.installedSourceRevision = nextRevision
             document.sourceTyped = typed
@@ -187,96 +200,157 @@ final class EditorSession {
         document.recordProjection(body: body, blocks: blocks)
     }
 
-    /// A paragraph edit leaves the outline and sibling identities intact.
-    /// Convert only that node and move the following UTF-16 positions.
-    private func updateParagraph(_ next: SemanticDocumentV3, revision nextRevision: UInt64) throws -> Bool {
-        guard document.installedSourceRevision == revision, projectedRevision == revision,
-              let previous = document.sourceTyped, previous.nodes.count == next.nodes.count,
-              var nodes = documentJSON?["nodes"] as? [[String: Any]], nodes.count == next.nodes.count
-        else { return false }
-        var changed: Int?
-        for index in next.nodes.indices where previous.nodes[index] != next.nodes[index] {
-            guard changed == nil else { return false }
-            changed = index
-        }
-        guard let index = changed, case .string(let id) = next.nodes[index]["id"],
-              previous.nodes[index]["id"] == .string(id),
-              previous.nodes[index]["kind"] == .string("paragraph"),
-              next.nodes[index]["kind"] == .string("paragraph"),
-              let projected = projection.node(forID: id), projected.isVisible,
-              let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(next.nodes[index])) as? [String: Any]
-        else { return false }
-        let length = Self.ownTextLength(of: raw, typeName: "paragraph")
-        guard projection.applyTextDelta(nodeID: id, deltaUTF16: length - projected.textLength) else { return false }
-        nodes[index] = raw
-        document.documentJSON?["nodes"] = nodes
-        document.replicaNeedsInput = true
-        document.revision = nextRevision
-        projectedRevision = nextRevision
-        selection = nil
-        return true
+    func openReplica(for record: UUID) throws {
+        guard !document.replica.isOpen, let documentJSON else { return }
+        try document.replica.openIfNeeded(documentID: record, document: documentJSON)
+        document.replicaNeedsInput = false
     }
 
-    /// A coalesced local edit can split or join several top-level paragraphs.
-    /// Heading ancestry stays unchanged. Shift its root offsets and reuse the
-    /// projected descriptors of all unchanged siblings, including containers.
-    private func updateParagraphRange(_ next: SemanticDocumentV3, revision nextRevision: UInt64) throws -> Bool {
-        guard next.isLocalSplice, document.installedSourceRevision == revision, projectedRevision == revision,
-              visibility == VisibilityState(), let previous = document.sourceTyped,
-              var nodes = documentJSON?["nodes"] as? [[String: Any]], nodes.count == previous.nodes.count
-        else { return false }
-        let old = previous.nodes, new = next.nodes
-        var start = 0, end = old.count, stop = new.count
-        while start < min(end, stop), old[start] == new[start] { start += 1 }
-        while start < min(end, stop), old[end - 1] == new[stop - 1] { end -= 1; stop -= 1 }
-        if start == end || start == stop {
-            // Include a shared line to carry the trailing separator on Return.
-            if start > 0, old[start - 1]["kind"] == .string("paragraph") { start -= 1 }
-            else if end < old.count, stop < new.count { end += 1; stop += 1 }
-            else { return false }
+    // A coalesced storage revision may describe several different edits. Check
+    // both the view generation and the exact record that supplied its content.
+    func matchesSource<Record: Entity>(_ row: Record, generation: UInt64?) -> Bool {
+        document.sourceID == row.id.uuidString && generation == revision && projectedRevision == revision
+            && document.sourceRevision == Int64(row.revision)
+            && document.sourceBody?.utf8.elementsEqual(row.body.utf8) == true
+            && document.sourceBlocks == row.richBlocks && document.sourceTyped == row.richDocumentV3
+    }
+
+    /// Prepare the view projection privately. The shared generation advances
+    /// only on a matching acknowledgement from the library and session.
+    func publishProjection(_ next: SemanticDocumentV3, record: UUID, accept: @escaping () -> Bool) throws {
+        guard let doc = documentJSON, revision < UInt64.max else { throw CocoaError(.coderInvalidValue) }
+        let installed = document.installedSourceRevision == revision ? document.sourceTyped : nil
+        let previous = try installed ?? SemanticDocumentV3(validating: doc)
+        let (start, end, stop) = next.changedRoots(from: previous)
+        // A structural command already applied to the session needs only its
+        // host acknowledgement. Keep its selection and position map intact.
+        if start == end && start == stop {
+            guard accept() else { throw CocoaError(.fileWriteUnknown) }
+            return
         }
-        guard old[start..<end].allSatisfy({ $0["kind"] == .string("paragraph") }),
-              new[start..<stop].allSatisfy({ $0["kind"] == .string("paragraph") }),
-              case .string(let first) = old[start]["id"],
-              let offset = projection.nodes.firstIndex(where: { $0.nodeID == first }),
-              offset + end - start <= projection.nodes.count else { return false }
-        let removed = offset..<(offset + end - start)
-        for (root, index) in zip(start..<end, removed) {
-            let descriptor = projection.nodes[index]
-            guard descriptor.parentID == nil, descriptor.isVisible, old[root]["id"] == .string(descriptor.nodeID)
-            else { return false }
+        let draft = draftForNativeInput()
+        draft.document.revision = revision
+        draft.document.documentJSON = doc
+        draft.document.outline = outline
+        draft.visibility = visibility
+        draft.markerLengths = markerLengths
+        draft.projection = projection
+        draft.projectedRevision = projectedRevision
+        let target = revision + 1
+        // The replica validates the replacement before this draft can be published.
+        if try !draft.updateRoots(next, from: previous, changed: (start, end, stop),
+                                  revision: target, allowStructural: true) {
+            try draft.install(next.dictionary(), revision: target)
         }
-        guard let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Array(new[start..<stop])))
-            as? [[String: Any]] else { return false }
-        var descriptors = projection.nodes
-        let oldIDs = Set(descriptors[removed].map(\.nodeID))
-        var inserted = [ProjectedNode]()
-        var ids = Set<String>()
-        for (index, node) in raw.enumerated() {
-            guard let id = node["id"] as? String, ids.insert(id).inserted,
-                  oldIDs.contains(id) || projection.node(forID: id) == nil else { return false }
-            inserted.append(ProjectedNode(nodeID: id, preambleLength: markerLengths[id] ?? 0,
-                textLength: Self.ownTextLength(of: node, typeName: "paragraph"),
-                postambleLength: start + index == new.count - 1 ? 0 : 1))
+        guard let before = doc["nodes"] as? [[String: Any]],
+              let after = draft.documentJSON?["nodes"] as? [[String: Any]],
+              before.count == previous.nodes.count, after.count == next.nodes.count
+        else { throw CocoaError(.coderInvalidValue) }
+        let result = try document.replica.dispatch(documentID: record, source: doc, operation: "sessionPreparePublication",
+            fields: ["start": start, "removed": Array(before[start..<end]), "inserted": Array(after[start..<stop]),
+                     "baseRevision": revision], needsInput: document.replicaNeedsInput, accept: accept)
+        guard (result["revision"] as? NSNumber)?.uint64Value == target else { throw CocoaError(.coderReadCorrupt) }
+        document.documentJSON = draft.documentJSON
+        document.revision = target
+        document.outline = draft.outline
+        document.replicaNeedsInput = false
+        document.changeMap = result["positionMap"] is [[String: Any]]
+            ? SemanticChangeMap(response: result, revision: target) : nil
+        projection = draft.projection
+        projectedRevision = target
+        selection = selection.flatMap { lastChangeMap?.mapSelection($0, in: projection) }
+    }
+
+    func acknowledgeProjection<Record: Entity>(_ row: Record) {
+        document.sourceRevision = Int64(row.revision)
+        document.installedSourceRevision = revision
+        document.sourceTyped = row.richDocumentV3
+        document.recordProjection(body: row.body, blocks: row.richBlocks)
+    }
+
+    private func updateRoots(_ next: SemanticDocumentV3, from previous: SemanticDocumentV3,
+                             changed: (start: Int, end: Int, stop: Int), revision nextRevision: UInt64,
+                             allowStructural: Bool) throws -> Bool {
+        let (start, end, stop) = changed
+        guard projectedRevision == revision, start != end || start != stop,
+              var nodes = documentJSON?["nodes"] as? [[String: Any]], nodes.count == previous.nodes.count,
+              let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Array(next.nodes[start..<stop])))
+                as? [[String: Any]] else { return false }
+        if end != stop || !updateTextRoots(nodes[start..<end], raw) {
+            guard allowStructural,
+                  previous.nodes[start..<end].allSatisfy({ $0["kind"] != .string("heading") }),
+                  next.nodes[start..<stop].allSatisfy({ $0["kind"] != .string("heading") }),
+                  spliceProjection(previous, changed: changed, inserted: raw) else { return false }
         }
-        descriptors.replaceSubrange(removed, with: inserted)
         nodes.replaceSubrange(start..<end, with: raw)
-        let delta = stop - end
-        if delta != 0 {
-            document.outline = outline.map { item in
-                HeadingOutlineItem(headingID: item.headingID, level: item.level,
-                    startNodeIndex: item.startNodeIndex >= end ? item.startNodeIndex + delta : item.startNodeIndex,
-                    endNodeIndex: item.endNodeIndex >= end ? item.endNodeIndex + delta : item.endNodeIndex,
-                    directChildHeadingIDs: item.directChildHeadingIDs)
-            }
-        }
-        projection.rebuild(from: descriptors)
         document.documentJSON?["nodes"] = nodes
         document.replicaNeedsInput = true
         document.revision = nextRevision
         document.changeMap = nil
         projectedRevision = nextRevision
         selection = nil
+        return true
+    }
+
+    /// Same-shape text and mark edits preserve heading ancestry and native
+    /// descriptors, including the text leaves inside lists and callouts.
+    private func updateTextRoots(_ oldRoots: ArraySlice<[String: Any]>, _ newRoots: [[String: Any]]) -> Bool {
+        var updated = projection
+        func patch(_ old: [String: Any], _ new: [String: Any]) -> Bool {
+            guard let id = new["id"] as? String, old["id"] as? String == id,
+                  let kind = new["kind"] as? String, old["kind"] as? String == kind,
+                  old["level"] as? Int == new["level"] as? Int,
+                  let projected = updated.node(forID: id), projected.isVisible,
+                  projected.preambleLength == markerLengths[id, default: 0] else { return false }
+            for key in ["items", "children"] {
+                let before = old[key] as? [[String: Any]] ?? []
+                let after = new[key] as? [[String: Any]] ?? []
+                guard before.count == after.count else { return false }
+                for (a, b) in zip(before, after) where !patch(a, b) { return false }
+            }
+            let delta = Self.ownTextLength(of: new, typeName: kind) - projected.textLength
+            return delta == 0 || updated.applyTextDelta(nodeID: id, deltaUTF16: delta)
+        }
+        for (a, b) in zip(oldRoots, newRoots) where !patch(a, b) { return false }
+        projection = updated
+        return true
+    }
+
+    /// Descriptors are in preorder. The next unchanged root bounds the entire
+    /// removed forest, even for a pure insertion or a deeply nested list.
+    private func spliceProjection(_ previous: SemanticDocumentV3,
+                                  changed: (start: Int, end: Int, stop: Int), inserted: [[String: Any]]) -> Bool {
+        let (start, end, stop) = changed
+        var descriptors = projection.nodes
+        func boundary(_ root: Int) -> Int? {
+            if root == previous.nodes.count { return descriptors.count }
+            guard case .string(let id) = previous.nodes[root]["id"] else { return nil }
+            return descriptors.firstIndex { $0.parentID == nil && $0.nodeID == id }
+        }
+        guard let lower = boundary(start), let upper = boundary(end), lower <= upper else { return false }
+        let removed = Set(descriptors[lower..<upper].map(\.nodeID))
+        var replacement: [ProjectedNode] = []
+        appendRoots(inserted, to: &replacement)
+        var ids = Set<String>()
+        for node in replacement {
+            guard ids.insert(node.nodeID).inserted,
+                  removed.contains(node.nodeID) || projection.node(forID: node.nodeID) == nil else { return false }
+        }
+        descriptors.replaceSubrange(lower..<upper, with: replacement)
+        // Only top-level headings delimit sections. At an insertion before a
+        // heading, both its start and the preceding section's exclusive end move.
+        var shifted = outline
+        let delta = stop - end
+        if delta != 0 {
+            shifted = outline.map { item in
+                HeadingOutlineItem(headingID: item.headingID, level: item.level,
+                    startNodeIndex: item.startNodeIndex >= end ? item.startNodeIndex + delta : item.startNodeIndex,
+                    endNodeIndex: item.endNodeIndex >= end ? item.endNodeIndex + delta : item.endNodeIndex,
+                    directChildHeadingIDs: item.directChildHeadingIDs)
+            }
+        }
+        document.outline = shifted
+        indexDescriptors(&descriptors, rootCount: previous.nodes.count + delta)
         return true
     }
 
@@ -617,11 +691,22 @@ final class EditorSession {
             projection.rebuild(from: [])
             return
         }
-        let mask = visibility.visibleNodeMask(nodeCount: nodes.count, outline: outline)
         var descriptors: [ProjectedNode] = []
         descriptors.reserveCapacity(nodes.count)
+        appendRoots(nodes, to: &descriptors)
+        indexDescriptors(&descriptors, rootCount: nodes.count)
+        // A second window owns its endpoints. The editing window installs the
+        // accepted result after rebuilding. Never reuse a stale range across
+        // a reload or missing intermediate position maps.
+        if let previous = projectedRevision, previous != revision, let existing = selection {
+            selection = previous < revision && revision - previous == 1
+                ? lastChangeMap?.mapSelection(existing, in: projection) : nil
+        }
+        projectedRevision = revision
+    }
 
-        func append(_ raw: [String: Any], parentID: String?, depth: Int, visible: Bool) {
+    private func appendRoots(_ nodes: [[String: Any]], to descriptors: inout [ProjectedNode]) {
+        func append(_ raw: [String: Any], parentID: String?, depth: Int) {
             let id = raw["id"] as? String ?? "n-\(descriptors.count)"
             let typeName = raw["kind"] as? String ?? "paragraph"
             let schemaKind = Self.schemaKind(for: typeName)
@@ -637,8 +722,7 @@ final class EditorSession {
                     level: level,
                     preambleLength: markerLengths[id] ?? 0,
                     textLength: ownTextLength,
-                    postambleLength: 0,
-                    isVisible: visible
+                    postambleLength: 0
                 )
             )
             let children: [[String: Any]]
@@ -650,36 +734,31 @@ final class EditorSession {
                 children = []
             }
             for child in children {
-                append(child, parentID: id, depth: depth + 1, visible: visible)
+                append(child, parentID: id, depth: depth + 1)
             }
         }
 
-        for (i, node) in nodes.enumerated() {
-            let isVisible = i < mask.count ? mask[i] : true
-            append(node, parentID: nil, depth: 0, visible: isVisible)
+        for node in nodes {
+            append(node, parentID: nil, depth: 0)
         }
+    }
 
-        // Every visible leaf line owns a trailing separator newline in native
-        // storage; containers carry only their descendants' spans. Leaf lines are
-        // descriptors that are not parents of any other descriptor.
-        let parentIDs = Set(descriptors.compactMap { $0.parentID })
-        let lineIndices = descriptors.indices.filter { idx in
-            descriptors[idx].isVisible && !parentIDs.contains(descriptors[idx].nodeID)
-        }
-        if let lastLine = lineIndices.last {
-            for idx in lineIndices where idx != lastLine {
-                descriptors[idx].postambleLength = 1
+    /// Every visible leaf except the last owns a newline. A splice can transfer
+    /// that newline to an unchanged sibling across a folded or narrowed section.
+    private func indexDescriptors(_ descriptors: inout [ProjectedNode], rootCount: Int) {
+        let mask = visibility.visibleNodeMask(nodeCount: rootCount, outline: outline)
+        var root = -1
+        var lastLine: Int?
+        for i in descriptors.indices {
+            if descriptors[i].depth == 0 { root += 1 }
+            descriptors[i].isVisible = mask[root]
+            descriptors[i].postambleLength = 0
+            if mask[root], i + 1 == descriptors.count || descriptors[i + 1].depth <= descriptors[i].depth {
+                if let lastLine { descriptors[lastLine].postambleLength = 1 }
+                lastLine = i
             }
         }
         projection.rebuild(from: descriptors)
-        // A second window owns its endpoints. The editing window installs the
-        // accepted result after rebuilding. Never reuse a stale range across
-        // a reload or missing intermediate position maps.
-        if let previous = projectedRevision, previous != revision, let existing = selection {
-            selection = previous < revision && revision - previous == 1
-                ? lastChangeMap?.mapSelection(existing, in: projection) : nil
-        }
-        projectedRevision = revision
     }
 
     private static func schemaKind(for typeName: String) -> SemanticBlocks.Kind? {

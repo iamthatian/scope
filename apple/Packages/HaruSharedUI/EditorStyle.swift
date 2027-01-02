@@ -91,9 +91,6 @@ struct HaruEmbedDescriptor: Equatable, Sendable {
 
 /// Native TextKit 2 inline embed referencing a structured attachment record by ID.
 final class HaruEmbedAttachment: NSTextAttachment {
-  static let haruFileType = "public.data"
-  static var makeViewProvider:
-    ((HaruEmbedAttachment, AnyObject?, any NSTextLocation, NSTextContainer?) -> NSTextAttachmentViewProvider?)?
   let embedID: String
   var mediaKey: String
   @MainActor var videoSession: InlineVideoSession?
@@ -105,8 +102,7 @@ final class HaruEmbedAttachment: NSTextAttachment {
   var resizing = false
   var onResize: ((Double) -> Void)?
   var onResizeBegin: (() -> Void)?
-  /// Set once `ListTextView.wireMedia` wraps `onResize` for semantic history.
-  var historyWrapsResize = false
+  var updateDraftFraction: ((Double) -> Void)?
   var expanded = false
   var bookmark: WebBookmark?
   var restoreLink: ((URL, String) -> Void)?
@@ -165,23 +161,24 @@ final class HaruEmbedAttachment: NSTextAttachment {
     self.allowsTextAttachmentView = true
   }
 
-  #if os(macOS)
-    override func viewProvider(
-      for parentView: NSView?,
-      location: any NSTextLocation,
-      textContainer: NSTextContainer?
-    ) -> NSTextAttachmentViewProvider? {
-      Self.makeViewProvider?(self, parentView, location, textContainer)
+  override func viewProvider(
+    for parentView: PlatformView?,
+    location: any NSTextLocation,
+    textContainer: NSTextContainer?
+  ) -> NSTextAttachmentViewProvider? {
+    // The SDK declares this override nonisolated. Background layout
+    // cannot inspect the editor hierarchy or mount a native view.
+    guard Thread.isMainThread else { return nil }
+    var provider: NSTextAttachmentViewProvider?
+    MainActor.assumeIsolated {
+      provider = NativeAttachmentViewProvider.make(for: kindRaw == "entity" ? .entity : .media,
+        attachment: self, parent: parentView, container: textContainer, location: location, fallback: title) {
+        HaruAttachmentViewProvider(textAttachment: self, parentView: parentView,
+          textLayoutManager: textContainer?.textLayoutManager, location: location)
+      }
     }
-  #else
-    override func viewProvider(
-      for parentView: UIView?,
-      location: any NSTextLocation,
-      textContainer: NSTextContainer?
-    ) -> NSTextAttachmentViewProvider? {
-      Self.makeViewProvider?(self, parentView, location, textContainer)
-    }
-  #endif
+    return provider
+  }
 
   @available(*, unavailable)
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }

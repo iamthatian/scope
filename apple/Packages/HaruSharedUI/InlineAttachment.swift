@@ -157,19 +157,6 @@ import SwiftUI
 
 @MainActor
 final class HaruAttachmentViewProvider: NativeAttachmentViewProvider {
-  private static var registered = false
-  static func register() {
-    guard !registered else { return }
-    registered = true
-    HaruEmbedAttachment.makeViewProvider = { embed, parent, location, container in
-      HaruAttachmentViewProvider(
-        textAttachment: embed,
-        parentView: parent as? PlatformView,
-        textLayoutManager: container?.textLayoutManager,
-        location: location)
-    }
-  }
-
   #if os(iOS)
     private var host: UIHostingController<InlineAttachmentCard>?
   #endif

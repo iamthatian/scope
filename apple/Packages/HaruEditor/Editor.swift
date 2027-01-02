@@ -59,7 +59,6 @@ struct WritingView: NSViewRepresentable {
   func makeCoordinator() -> Coordinator { Coordinator($bodyText, library: library, record: record) }
   func makeNSView(context: Context) -> NSScrollView {
     view.projection.bind(to: library, record: record)
-    HaruAttachmentViewProvider.register()
     let scroll = WritingScrollView()
     scroll.tooltipCoordinator = context.environment.haruTooltipCoordinator
     scroll.toolbarTint = library.kind.tint
@@ -646,7 +645,7 @@ struct WritingView: NSViewRepresentable {
         let transaction = view.takePublication()
       {
         guard let storage = view.textStorage else { return }
-        let snapshot = view.projection.publication(in: storage)
+        let snapshot = view.projection.publicationForSave(in: storage)
         let publishedBody = snapshot.body, currentEmbeds = snapshot.embeds, publishedRuns = snapshot.runs
         view.notePublishedDocument(
           body: publishedBody, runs: publishedRuns, embeds: currentEmbeds,

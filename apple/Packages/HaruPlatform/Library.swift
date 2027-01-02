@@ -160,19 +160,56 @@ struct SearchContinuation<Record: Entity>: View {
 
   func acceptEditorPublication(_ snapshot: EditorProjection.Publication, for id: UUID) -> Bool {
     if let sourceLibrary { return sourceLibrary.acceptEditorPublication(snapshot, for: id) }
+    if let receipt = snapshot.receipt, !receipt.active || receipt.accepted { return false }
     if let base = snapshot.compositionBase {
       guard base.record == id else { return false }
       guard let current = item(id), !current.trashed, base.matches(EditorProjection.CompositionBase(current)) else {
-        compositionConflicts[id, default: []].append(snapshot)
+        compositionConflicts[id, default: []].append(snapshot.recoveryCopy)
         error = "This document changed during text input. Your edit was kept separately in this session."
         return false
       }
     }
     guard let row = item(id), !row.trashed else { return false }
-    guard updateBodyAndEmbeds(snapshot.body, embeds: snapshot.embeds, for: id, runs: snapshot.runs,
-      edit: snapshot.edit, typed: snapshot.typed, nativeBlocks: snapshot.nativeBlocks, requireTyped: true)
-    else {
-      refusedEdits[id] = (row.revision, snapshot)
+    func install() -> Bool {
+      updateBodyAndEmbeds(snapshot.body, embeds: snapshot.embeds, for: id, runs: snapshot.runs,
+        edit: snapshot.edit, typed: snapshot.typed, nativeBlocks: snapshot.nativeBlocks,
+        requireTyped: true, resizes: snapshot.receipt?.resizes ?? [])
+    }
+    if let session = snapshot.session {
+      guard session.document === editorDocument(for: id) else { return false }
+      guard !snapshot.wasConflicted, session.matchesSource(row, generation: snapshot.projectedRevision) else {
+        if snapshot.owner?.session === session { snapshot.owner?.rejectStalePublication() }
+        compositionConflicts[id, default: []].append(snapshot.recoveryCopy)
+        error = "This document changed during editing. Your edit was kept separately in this session."
+        return false
+      }
+      guard ready, canWrite(id), let typed = snapshot.typed else {
+        if snapshot.receipt == nil { refusedEdits[id] = (row.revision, snapshot.recoveryCopy) }
+        return false
+      }
+      var accepted: Record?
+      do {
+        try session.publishProjection(typed, record: id) { [self] in
+          guard install(), let next = item(id), next.richDocumentV3 == typed,
+            next.body.utf8.elementsEqual(snapshot.body.utf8), next.richBlocks == snapshot.nativeBlocks,
+            (next.embeds ?? []) == snapshot.embeds else { return false }
+          var checked = Set<String>()
+          for resize in (snapshot.receipt?.resizes ?? []).reversed() where checked.insert(resize.attachmentID).inserted {
+            guard next.attachments?[resize.attachmentID]?.displayFraction == resize.updatedFraction else { return false }
+          }
+          accepted = next
+          return true
+        }
+      } catch {
+        if snapshot.receipt == nil { refusedEdits[id] = (row.revision, snapshot.recoveryCopy) }
+        self.error = "Document edit failed. " + error.localizedDescription
+        return false
+      }
+      guard let accepted else { return false }
+      session.acknowledgeProjection(accepted)
+      snapshot.accepted()
+    } else if !install() {
+      refusedEdits[id] = (row.revision, snapshot.recoveryCopy)
       return false
     }
     refusedEdits[id] = nil
@@ -1815,10 +1852,10 @@ struct SearchContinuation<Record: Entity>: View {
   @discardableResult
   func updateBodyAndEmbeds(_ body: String, embeds: [DocumentEmbed], for id: UUID, runs: [RichRun]? = nil,
     edit: EditorPositionMap? = nil, typed: SemanticDocumentV3? = nil, nativeBlocks: SemanticBlocks? = nil,
-    requireTyped: Bool = false) -> Bool {
+    requireTyped: Bool = false, resizes: [AttachmentResizeChange] = []) -> Bool {
     if let sourceLibrary {
       return sourceLibrary.updateBodyAndEmbeds(body, embeds: embeds, for: id, runs: runs,
-        edit: edit, typed: typed, nativeBlocks: nativeBlocks, requireTyped: requireTyped)
+        edit: edit, typed: typed, nativeBlocks: nativeBlocks, requireTyped: requireTyped, resizes: resizes)
     }
     guard canWrite(id), var current = item(id), !current.trashed else { return false }
     let fallback = current
@@ -1842,6 +1879,22 @@ struct SearchContinuation<Record: Entity>: View {
     }
     var map = current.attachments ?? [:]
     var attachmentsChanged = false
+    // The compatibility writer stores width per attachment record. Refuse
+    // ambiguous placements instead of changing the other occurrence too.
+    for resize in resizes {
+      let key = resize.attachmentID
+      guard embeds.filter({ $0.id == key }).count == 1,
+        case .object(let occurrence) = resize.occurrence,
+        nativeBlocks?.blocks.contains(where: { block in
+          block.objects.contains { $0.id == occurrence && $0.attachment == key && $0.kind == .media }
+        }) == true,
+        var file = map[key], file.id == key, file.key == resize.mediaKey, file.kind.rawValue == resize.kind,
+        abs((file.displayFraction ?? 1) - resize.previousFraction) < 0.000001,
+        (0.1...1).contains(resize.updatedFraction) else { return false }
+      file.displayFraction = resize.updatedFraction
+      map[key] = file
+      attachmentsChanged = true
+    }
     // Merge newly staged attachments (atomic insertion) and restore any attachment
     // brought back by Undo (Cmd+Z) in the same document snapshot.
     for restoredID in newEmbedIDs where map[restoredID] == nil {
@@ -2409,6 +2462,7 @@ struct SearchContinuation<Record: Entity>: View {
           items[index] = preserved
           liveDraft = preserved
         }
+        editorDocuments.object(forKey: job.id as NSUUID)?.realignSource(preserving: liveDraft, failed: job.revision)
         drafts[job.id] = liveDraft
         let failure = DocumentWriteFailure(
           recordID: job.id,

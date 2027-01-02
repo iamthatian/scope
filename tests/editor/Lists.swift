@@ -96,8 +96,8 @@ struct Lists {
     reset("")
     precondition(view.performEdit("embed", target: "haru-notes://note/test", label: "Note"))
     precondition(Writing.sections(view.string).first?.parts.first?.note == "test")
-    reset("# a\nsecret\n# b", after: "#")
-    view.toggleFold()
+    reset("▾ a\nsecret\n\n▾ b", after: "▾")
+    precondition(view.toggleDisclosure(at: view.selectedRange().location))
     precondition(view.folds.count == 1)
     let manager = view.textLayoutManager!.textContentManager!
     func starts() -> [Int] {
@@ -110,20 +110,20 @@ struct Lists {
       }
       return offsets
     }
-    precondition(starts() == [0, 11], "Unexpected folded offsets \(starts())")
-    expect("# a\nsecret\n# b")
+    precondition(starts() == [0, 11, 12], "Unexpected folded offsets \(starts())")
+    expect("▾ a\nsecret\n\n▾ b")
     view.navigate("secret", first: true)
-    precondition(starts() == [0, 4, 11])
-    reset("intro\n# a\nfirst\n# b\nsecond\n# c", after: "intro\n#")
-    view.toggleFold()
+    precondition(starts() == [0, 4, 11, 12])
+    reset("intro\n▾ a\nfirst\n\n▾ b\nsecond\n\n▾ c", after: "intro\n▾")
+    precondition(view.toggleDisclosure(at: view.selectedRange().location))
     view.setSelectedRange(NSRange(location: 17, length: 0))
-    view.toggleFold()
+    precondition(view.toggleDisclosure(at: view.selectedRange().location))
     precondition(view.folds.count == 2)
     view.setSelectedRange(NSRange(location: 0, length: 0))
     type("X")
-    precondition(Set(view.folds.keys) == [7, 17])
+    precondition(Set(view.folds.keys) == [7, 18])
     view.loadProjection("Y" + view.string)
-    precondition(Set(view.folds.keys) == [8, 18])
+    precondition(Set(view.folds.keys) == [8, 19])
     view.navigate("missing", first: true)
     precondition(view.folds.count == 2)
     view.navigate("second", first: true)
@@ -286,9 +286,9 @@ struct Lists {
     view.doCommand(by: enter)
     expect("1. a\u{2028}b\n2. ")
     reset("• item")
-    view.prefixLine("1. ")
+    precondition(view.performEdit("paragraph", label: "1. "))
     expect("1. item")
-    view.prefixLine("1. ")
+    precondition(view.performEdit("paragraph", label: "1. "))
     expect("item")
     reset("-")
     view.setMarkedText(
@@ -2842,5 +2842,16 @@ extension Lists {
     editor.isEditable = false
     image.onResize?(0.4)
     precondition(image.displayFraction == 0.8 && editor.editorHistory.undoDepth == depth)
+    editor.isEditable = true
+    editor.allowsUndo = true
+    var fractions: [Double] = []
+    image.updateDraftFraction = { fractions.append($0) }
+    image.onResizeBegin?()
+    image.displayFraction = 0.4
+    image.onResize?(0.4)
+    image.onResize?(0.4)
+    precondition(fractions == [0.4] && editor.editorHistory.undoDepth == depth + 1)
+    precondition(editor.performSemanticUndo() && editor.performSemanticRedo())
+    precondition(fractions == [0.4, 0.8, 0.4])
   }
 }

@@ -313,6 +313,16 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
 
 @MainActor final class RenderSession {
   private var pending = [ObjectAttachment]()
+  private var previews: Set<ExtensionRegistry.Preview> = []
+  var pendingCount: Int { pending.filter { $0.fetch != nil }.count }
+
+  // A capability change also invalidates previews outside the current edit.
+  fileprivate func configure(_ next: Set<ExtensionRegistry.Preview>) -> Bool {
+    guard next != previews else { return false }
+    previews = next
+    return true
+  }
+
   fileprivate func update(_ next: [ObjectAttachment]) {
     let live = Set(next.map(ObjectIdentifier.init))
     for old in pending where !live.contains(ObjectIdentifier(old)) && old.fetch != nil {
@@ -414,14 +424,14 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
     storage.addAttribute(.paragraphStyle, value: style, range: line)
   }
 
-  static func install(_ storage: NSMutableAttributedString, session: RenderSession,
+  static func install(_ storage: NSMutableAttributedString, session: RenderSession, previews: Set<ExtensionRegistry.Preview>,
                       visible: @escaping @MainActor (Int) -> Bool, dark: Bool, font: EditorFont, width: CGFloat,
                       local: ((String) -> Data?)?, scope: NSRange? = nil,
                       repaint: @escaping () -> Void, reflow: @escaping (NSRange) -> Void) {
     let all = NSRange(location: 0, length: storage.length)
     let scanRange: NSRange
     let scoped: Bool
-    if let scope, scope.location >= 0, scope.length > 0, NSMaxRange(scope) <= storage.length {
+    if !session.configure(previews), let scope, scope.location >= 0, scope.length > 0, NSMaxRange(scope) <= storage.length {
       scanRange = scope
       scoped = !(scope.location == 0 && scope.length == storage.length)
     } else {
@@ -442,15 +452,17 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
         let target = attrs[RichRun.key("image")] as? String
         guard diagram || math != nil || target != nil, !(attrs[.attachment] is HaruEmbedAttachment) else { continue }
         let blockPreview = diagram || math == "2"
-        let id = "\(dark)|\(diagram)|\(target ?? "")|\(math ?? "")|\(font.pointSize)|\(maxWidth)"
+        let kind: ExtensionRegistry.Preview = diagram ? .diagram : math != nil ? .math : .image
+        let enabled = previews.contains(kind)
+        let id = "\(enabled)|\(dark)|\(diagram)|\(target ?? "")|\(math ?? "")|\(font.pointSize)|\(maxWidth)"
         if let current = attrs[.attachment] as? ObjectAttachment, current.identity == id, current.payload == raw {
           if blockPreview { centerPreview(storage, at: i, height: current.bounds.height) }
           current.index = i
-          if current.fetch != nil && (diagram || math != nil) { pending.append(current) }
+          if current.fetch != nil { pending.append(current) }
           continue
         }
         let source: String
-        if diagram { source = "" }
+        if diagram && enabled { source = "" }
         else if let value = try? JSONDecoder().decode(String.self, from: Data(raw.utf8)) { source = value }
         else { continue }
         let object = ObjectAttachment(data: nil, ofType: nil)
@@ -464,7 +476,12 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
           let scale = min(1, maxWidth/max(1, image.size.width))
           object.bounds = CGRect(x: 0, y: -descent*scale, width: image.size.width*scale, height: image.size.height*scale)
         }
-        if diagram || math != nil {
+        if !enabled {
+          // Keep the object and its exact serialized source for editing and export.
+          let label = source.prefix(96).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+          let fallback = EquationBox.glyph(label.isEmpty ? kind.rawValue : label, size: font.pointSize)
+          show(fallback.bitmap(), descent: fallback.descent + 2)
+        } else if diagram || math != nil {
           if !diagram && TikZ.recognizes(source) {
             let preview = haruExpandTex(source: source).flatMap { TikZ.render($0, size: font.pointSize) }
             object.isError = preview == nil
@@ -548,8 +565,10 @@ private final class ImageRequest: NSObject, URLSessionTaskDelegate {
             show(label.bitmap(), descent: label.descent + 2)
             if let url = URL(string: target), url.scheme?.lowercased() == "https", url.host != nil,
                url.user == nil, url.password == nil {
+              pending.append(object)
               object.fetch = Task { [weak storage, weak object] in
-                guard let data = try? await ImageRequest.read(url), !Task.isCancelled,
+                defer { object?.fetch = nil }
+                guard !Task.isCancelled, let data = try? await ImageRequest.read(url), !Task.isCancelled,
                   let storage, let object, let image = thumbnail(data, width: maxWidth) else { return }
                 storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { current,r,stop in
                   guard current as? ObjectAttachment === object else { return }

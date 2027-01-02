@@ -450,12 +450,11 @@ final class HaruTableAttachment: NSTextAttachment {
     location: any NSTextLocation,
     textContainer: NSTextContainer?
   ) -> NSTextAttachmentViewProvider? {
-    HaruTableAttachmentViewProvider(
-      textAttachment: self,
-      parentView: parentView,
-      textLayoutManager: textContainer?.textLayoutManager,
-      location: location
-    )
+    NativeAttachmentViewProvider.make(for: .table, attachment: self, parent: parentView,
+      container: textContainer, location: location, fallback: table.toTSV()) {
+      HaruTableAttachmentViewProvider(textAttachment: self, parentView: parentView,
+        textLayoutManager: textContainer?.textLayoutManager, location: location)
+    }
   }
 }
 
@@ -1337,6 +1336,7 @@ final class HaruTableView: NSView, NSTextViewDelegate, TableHistoryResponder {
     let retainedSelection = cellSelection
     let wasEditing = isEditingCell
     attachment.onCommit?(updated)
+    if attachment.table != updated { attachment.layout.restoreWidths(attachment.table.widths) }
     recomputeLayoutNow()
     activeCell = retainedCell
     cellSelection = retainedSelection

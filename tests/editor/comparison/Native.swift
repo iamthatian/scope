@@ -155,12 +155,27 @@ import AppKit
       view.undoManager?.redo()
       precondition(view.string == "a\n\u{fffc}\n\u{fffc}\nc")
     }
-    run(nil, "abcdef", 0) { view in
-      view.selectionCoordinator.mouseAnchor = 5
-      view.setSelectedRanges([NSValue(range: NSRange(location: 1, length: 4))],
-        affinity: .upstream, stillSelecting: false)
+    // A peer inserted text inside a single local insertion. Undo must
+    // preserve the peer's UTF-16 span, and redo must surround it again.
+    for grouped in [false, true] {
+      run(nil, "[]", 1) { view in
+        if grouped { type("a🌱b", in: view) }
+        else { view.insertText("a🌱b", replacementRange: view.selectedRange()) }
+        _ = view.projection.publication(in: view.textStorage!)
+        precondition(view.editorHistory.undoDepth == 1)
+        let mark = RichRun(kind: "bold", start: 2, length: 1, value: "1")
+        precondition(view.loadRich("[a한🌱b]", runs: [mark], embeds: []))
+        precondition(view.performSemanticUndo() && view.string == "[한]")
+        precondition(view.textStorage!.attribute(RichRun.key("bold"), at: 1, effectiveRange: nil) != nil)
+        precondition(view.performSemanticRedo() && view.string == "[a한🌱b]")
+        precondition(view.textStorage!.attribute(RichRun.key("bold"), at: 2, effectiveRange: nil) != nil)
+      }
+    }
+    run(nil, "abcdef", 5) { view in
+      for _ in 0..<4 {
+        view.doCommand(by: #selector(NSResponder.moveBackwardAndModifySelection(_:)))
+      }
       let original = view.historyBookmark()
-      view.selectionCoordinator.mouseAnchor = nil
       guard case .text(let anchor, let head, _) = original else { preconditionFailure() }
       precondition(anchor.offset == 5 && head.offset == 1)
       view.replaceRich(view.selectedRange(), with: NSAttributedString(string: "Z"))

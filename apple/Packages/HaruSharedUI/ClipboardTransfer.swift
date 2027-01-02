@@ -530,10 +530,11 @@ struct EditorFragmentExport: Sendable {
   let data: Data?
   let output: FragmentRepresentations?
 
-  init(text: String, runs: [RichRun], placements: [HaruClipboardEmbed]) {
+  init(text: String, runs: [RichRun], placements: [HaruClipboardEmbed],
+       codec: ExtensionRegistry.ExportCodec = ExtensionRegistry.standardExport) {
     fragment = HaruRichClipboardFragment(text: text, runs: runs, embeds: placements)
     data = try? JSONEncoder().encode(fragment)
-    output = data.flatMap(FragmentRepresentations.export)
+    output = data.flatMap(codec)
   }
 }
 
@@ -549,7 +550,8 @@ struct EditorFragmentExport: Sendable {
   let tsv: String?
   let visible: NSAttributedString
 
-  init(_ selection: NSAttributedString, prepared: EditorFragmentExport? = nil) {
+  init(_ selection: NSAttributedString, prepared: EditorFragmentExport? = nil,
+       codec: ExtensionRegistry.ExportCodec = ExtensionRegistry.standardExport) {
     let all = NSRange(location: 0, length: selection.length)
     let runs = prepared?.fragment.runs ?? RichDocument.runs(in: selection)
     var placements: [HaruClipboardEmbed] = []
@@ -569,7 +571,7 @@ struct EditorFragmentExport: Sendable {
           displayFraction: embed.displayFraction, data: bytes))
       }
     }
-    let export = prepared ?? EditorFragmentExport(text: selection.string, runs: runs, placements: placements)
+    let export = prepared ?? EditorFragmentExport(text: selection.string, runs: runs, placements: placements, codec: codec)
     fragment = export.fragment
     let data = export.data
     let output = export.output
@@ -714,10 +716,11 @@ extension HaruRichClipboardFragment {
     return importEmbed?(embed)
   }
 
-  static func richText(_ value: String, embeds: [DocumentEmbed],
+  static func richText(_ value: String, extensions: ExtensionRegistry, embeds: [DocumentEmbed],
     local: ((String) -> HaruEmbedAttachment?)?, configure: (HaruEmbedAttachment) -> Void
   ) -> NSAttributedString {
-    let document = RichDocument.pasted(value, embeds: embeds)
+    let document = extensions.paste?(value, embeds)
+      ?? RichDocument(body: value, runs: [], embeds: embeds, renderObjects: false)
     let part = document.attributed()
     for embed in document.embeds where embed.offset >= 0 && embed.offset < part.length {
       guard part.mutableString.character(at: embed.offset) == 0xfffc, canReference(embed.id),
@@ -792,7 +795,7 @@ extension HaruRichClipboardFragment {
   }
 
   static func route(
-    storage: NSAttributedString, selection: NSRange, rich: Bool,
+    extensions: ExtensionRegistry, storage: NSAttributedString, selection: NSRange, rich: Bool,
     plain: String?, uri: String?, markdown: @autoclosure () -> String?,
     native: @autoclosure () -> Data?,
     resolve: (HaruClipboardEmbed) -> HaruEmbedAttachment?,
@@ -830,7 +833,7 @@ extension HaruRichClipboardFragment {
     if !files.isEmpty { return .attachments(files) }
     guard let value = readText(selected) else { return .fallback }
     guard rich else { return .text(value) }
-    let part = richText(value, embeds: copiedEmbeds(), local: local, configure: configure)
+    let part = richText(value, extensions: extensions, embeds: copiedEmbeds(), local: local, configure: configure)
     if part.length > 0, part.string.utf16.elementsEqual(value.utf16), !value.contains("\u{fffc}") {
       var hasRuns = false
       part.enumerateAttributes(in: NSRange(location: 0, length: part.length)) { attributes, _, stop in

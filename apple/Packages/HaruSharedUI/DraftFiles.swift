@@ -49,9 +49,8 @@ struct DraftMedia: Codable, Equatable {
         owner.presenter.saveCopy(key: file.key, name: file.name, library: w, rowID: stagingID, supplied: bytes)
       }
     }
-    embed.onResize = { [weak self, weak view] fraction in
+    embed.updateDraftFraction = { [weak self] fraction in
       self?.cache[id]?.displayFraction = fraction
-      view?.didChangeText()
     }
     embed.onCrop = { [weak self, weak w] in
       guard let self, let w else { return }

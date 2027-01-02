@@ -9,7 +9,9 @@ private struct ListMarker: Decodable {
   }
 }
 
-final class ListTextView: NSTextView, NSTextContentStorageDelegate {
+final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRendererHost {
+  var attachmentPreviews: Set<ExtensionRegistry.Preview> { projection.session.extensions.previews }
+
   var nativeTextSystem: NativeTextSystem?
   let selectionCoordinator = EditorSelectionCoordinator()
   private let renders = RenderSession()
@@ -583,6 +585,18 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   private func replayHistoryEvent(_ event: HistoryEvent, isUndo: Bool, in storage: NSTextStorage) -> Bool {
     guard let steps = ReplayStep.prepare(event, undo: isUndo, in: storage, projection: projection) else { return false }
+    let prior = selectedRange()
+    let binding = projection.bindingID
+    let accepted = projection.publishReplay(steps, in: storage) {
+      applyReplay(steps, event: event, isUndo: isUndo, in: storage)
+    }
+    if !accepted, binding == projection.bindingID, NSMaxRange(prior) <= storage.length {
+      setSelectedRange(prior)
+    }
+    return accepted
+  }
+
+  private func applyReplay(_ steps: [ReplayStep], event: HistoryEvent, isUndo: Bool, in storage: NSTextStorage) -> Bool {
     replaySpan = nil
     replayPaintSpan = nil
     repaintedReplaySteps = 0
@@ -683,6 +697,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       transactions.replayChanged()
 
     case .resize(let embed, let offset, let fraction):
+      projection.stageResize(embed, at: offset, from: embed.displayFraction, to: fraction)
       embed.displayFraction = min(1, max(0.1, fraction))
       let range = NSRange(location: offset, length: 1)
       projection.invalidateEmbeds()
@@ -700,7 +715,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     previousFraction: Double,
     updatedFraction: Double
   ) {
-    guard allowsUndo, abs(updatedFraction - previousFraction) > 0.001,
+    guard allowsUndo, updatedFraction != previousFraction,
       let storage = textStorage, offset >= 0, offset < storage.length,
       storage.attribute(.attachment, at: offset, effectiveRange: nil) as? HaruEmbedAttachment === embed else { return }
     projection.bindOccurrences(in: storage)
@@ -964,7 +979,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       transactions.begin(operation.range, owner: .native, origin: .userKeyboard, intent: .composition, policy: .isolate)
       if allowsUndo, !projection.compositionConflicted {
         editorHistory.record(origin: .userKeyboard, intent: .composition, policy: .isolate,
-          operation: .replaceText(operation), selectionBefore: selection, selectionAfter: historyBookmark())
+          operation: .replaceText(operation), selectionBefore: selection, selectionAfter: historyBookmark(), awaitingPublication: true)
       }
       editedSpan = operation.insertedRange
       didChangeText()
@@ -1291,18 +1306,23 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     let at = manager.offset(from: manager.documentRange.location, to: range.location)
     return !folds.values.contains { $0.start <= at && at < $0.end }
   }
-  func toggleFold() {
-    guard !hasMarkedText(), !sourceMode, textLayoutManager?.textContentManager != nil,
-      let fold = Writing.fold(string, caret: selectedRange().location)
-    else { return }
-    toggleSection(fold)
-  }
-  private func toggleSection(_ fold: Writing.Fold) {
+  func toggleDisclosure(at index: Int) -> Bool {
+    guard !sourceMode, !hasMarkedText(), textLayoutManager?.textContentManager != nil else { return false }
+    let ns = string as NSString
+    guard index >= 0, index <= ns.length else { return false }
+    let line = ns.lineRange(for: NSRange(location: index, length: 0))
+    guard line.length >= 2, ns.character(at: line.location) == 0x25be else { return false }
+    var end = NSMaxRange(line)
+    while end < ns.length && ns.character(at: end) != 10 {
+      end = NSMaxRange(ns.lineRange(for: NSRange(location: end, length: 0)))
+    }
+    let fold = Writing.Fold(header: line.location, start: NSMaxRange(line), end: end)
     if folds.removeValue(forKey: fold.header) == nil {
       setSelectedRange(NSRange(location: fold.header, length: 0))
       folds[fold.header] = fold
     }
     refreshFolds()
+    return true
   }
   func unfold() {
     guard !folds.isEmpty else { return }
@@ -1420,6 +1440,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     guard ["image", "video", "pdf", "bookmark"].contains(embed.kindRaw) else { return }
     embed.onReflow = { [weak self, weak embed] in
       guard let embed else { return }
+      (embed.attachmentContent as? MediaPreviewContainer)?.placeCard()
       self?.requestAttachmentLayout(embed)
     }
     guard embed.kindRaw == "image" || embed.kindRaw == "video" else { return }
@@ -1427,31 +1448,23 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       guard let self, let embed else { return }
       trackMove(embed, image: image, windowPoint: windowPoint, finished: finished)
     }
-    guard !embed.historyWrapsResize else { return }
-    embed.historyWrapsResize = true
-    var gesture: (revision: UInt64, original: Double, key: String, kind: String)?
-    embed.onResizeBegin = { [weak self, weak embed] in
-      guard let self, let embed else { return }
-      gesture = (documentRevision, embed.displayFraction, embed.mediaKey, embed.kindRaw)
-    }
-    let persist = embed.onResize
-    embed.onResize = { [weak self, weak embed] fraction in
-      guard let self, let embed, let start = gesture else { return }
-      gesture = nil
-      guard isEditable, !hasMarkedText(), window?.interaction.permits(.activate, self) != false,
-        start.revision == documentRevision, start.key == embed.mediaKey, start.kind == embed.kindRaw,
-        fraction.isFinite, (0.1...1).contains(fraction),
-        let offset = attachmentOffset(embed) else {
-        embed.displayFraction = start.original
-        (embed.attachmentContent as? MediaPreviewContainer)?.placeCard()
-        requestAttachmentLayout(embed)
-        return
-      }
-      guard start.original != fraction else { return }
-      embed.displayFraction = fraction
-      recordAttachmentResize(embed: embed, offset: offset,
-        previousFraction: start.original, updatedFraction: fraction)
-      persist?(fraction)
+    guard let storage = textStorage else { return }
+    projection.wireResize(embed, in: storage, generation: { [weak self] in
+      guard let self, isEditable, !hasMarkedText(), window?.interaction.permits(.activate, self) != false else { return nil }
+      return documentRevision
+    }) { [weak self] embed, offset, old, new in
+      guard let self, !applying else { return false }
+      guard projection.publishCommand({
+        self.beginCommand(origin: .userDrag, intent: .resizeAttachment)
+        defer { self.endCommand() }
+        embed.displayFraction = new
+        self.projection.stageResize(embed, at: offset, from: old, to: new)
+        self.editedSpan = NSRange(location: offset, length: 1)
+        self.preformattedChange = true
+        self.didChangeText()
+      }) else { return false }
+      recordAttachmentResize(embed: embed, offset: offset, previousFraction: old, updatedFraction: new)
+      return true
     }
   }
 
@@ -2103,14 +2116,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   private func tableOffset(for attachment: HaruTableAttachment) -> Int? {
     guard let storage = textStorage else { return nil }
-    var found: Int?
-    storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, range, stop in
-      if (value as? HaruTableAttachment) === attachment {
-        found = range.location
-        stop.pointee = true
-      }
-    }
-    return found
+    return projection.uniqueOffset(of: attachment, in: storage)
   }
 
   private func wireTableAttachment(_ attachment: HaruTableAttachment) {
@@ -2173,13 +2179,22 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     to attachment: HaruTableAttachment,
     undoable: Bool
   ) {
-    guard isEditable, attachment.isEditable, let storage = textStorage, let offset = tableOffset(for: attachment),
-      offset < storage.length
-    else { return }
+    guard isEditable, !hasMarkedText(), !applying, attachment.isEditable, projection.canResolveOccurrences,
+      let storage = textStorage, updated != attachment.table else { return }
     projection.bindOccurrences(in: storage)
+    guard let offset = tableOffset(for: attachment),
+      storage.attribute(RichRun.key("tableHeader"), at: offset, effectiveRange: nil) != nil,
+      HaruTablePayload.table(in: storage.attribute(RichRun.key("payload"), at: offset, effectiveRange: nil)) == attachment.table
+    else { return }
     let previous = attachment.table
     let savedSelection = historyBookmark()
-    writeTablePayload(updated, to: attachment)
+    let binding = projection.bindingID
+    guard projection.publishCommand({ writeTablePayload(updated, to: attachment) }) else {
+      if binding == projection.bindingID, attachment.table == updated, tableOffset(for: attachment) == offset {
+        writeTablePayloadInternal(previous, to: attachment, at: offset, in: storage)
+      }
+      return
+    }
     if undoable && allowsUndo && previous != updated {
       editorHistory.record(
         origin: .userKeyboard,
@@ -2702,7 +2717,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
           after: afterRuns
         )),
         selectionBefore: selectionBefore,
-        selectionAfter: historyBookmark()
+        selectionAfter: historyBookmark(), awaitingPublication: true
       )
     }
     didChangeText()
@@ -2713,6 +2728,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     _ range: NSRange,
     with part: NSAttributedString,
     select: Bool = false,
+    selection: NSRange? = nil,
     origin: EditOrigin = .userKeyboard,
     intent: EditIntent = .structural,
     policy: HistoryPolicy = .isolate
@@ -2720,7 +2736,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     // AppKit may coalesce a replacement whose characters are unchanged. Capture
     // the attributed fragment explicitly so formatting-only undo is lossless.
     applyReplacement(
-      EditorReplacement(range, part, select: select),
+      EditorReplacement(range, part, select: select, selection: selection),
       origin: origin, intent: intent, policy: policy)
   }
 
@@ -2873,7 +2889,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
           inserted: patch.content, identityChange: patch.identityChange
         )),
         selectionBefore: selectionBefore,
-        selectionAfter: historyBookmark()
+        selectionAfter: historyBookmark(), awaitingPublication: true
       )
     }
     let preDidChangeRect = observer != nil ? (caretSelectionRect(for: patch.selection) ?? .zero) : .zero
@@ -3187,7 +3203,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   private func installRenderObjects(in storage: NSTextStorage, baseFont: NSFont, range: NSRange?) {
-    InlineObjects.install(storage, session: renders, visible: { [weak self] i in
+    InlineObjects.install(storage, session: renders, previews: projection.session.extensions.previews, visible: { [weak self] i in
       guard let self, window != nil else { return false }
       let rect = visibleRect
       return i >= characterIndexForInsertion(at: NSPoint(x:rect.minX,y:rect.minY)) - 1 &&
@@ -3402,7 +3418,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         self.selectedRange().length == HaruBlockSentinel.logicalLength(of: storage), !self.hasMarkedText(),
         self.lastCopy == nil || self.copyLayout != self.layoutRevision else { return }
       let range = HaruBlockSentinel.clampRange(self.selectedRange(), in: storage)
-      self.preparedCopy = EditorClipboardProvider(snapshot: HaruBlockSentinel.strip(from: storage.attributedSubstring(from: range)))
+      self.preparedCopy = EditorClipboardProvider(snapshot: HaruBlockSentinel.strip(from: storage.attributedSubstring(from: range)),
+        codec: self.projection.session.extensions.export)
     }
   }
   private var copyRevision: UInt64?
@@ -3430,8 +3447,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     preparedCopy = nil
     let snapshot = HaruBlockSentinel.strip(from: ready?.snapshot ?? storage.attributedSubstring(from: clampedRange))
     // Large partial selections can promise external formats too.
-    let provider = richEditing ? ready ?? EditorClipboardProvider(snapshot: snapshot) : nil
-    let item = provider?.item() ?? Formatting.clipboardItem(snapshot)
+    let provider = richEditing ? ready ?? EditorClipboardProvider(snapshot: snapshot, codec: projection.session.extensions.export) : nil
+    let item = provider?.item() ?? Formatting.clipboardItem(snapshot, codec: projection.session.extensions.export)
     if richEditing, !sourceMode, let data = projection.copySlice(in: storage, range: clampedRange, authorized: resources) {
       item.setData(data, forType: .init(HaruClipboardTypes.sliceID))
     }
@@ -3592,6 +3609,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       return
     }
     let result = EditorPaste.route(
+      extensions: projection.session.extensions,
       storage: storage, selection: range, rich: richEditing,
       plain: item.string(forType: .string), uri: item.string(forType: .URL),
       markdown: item.string(forType: Formatting.source) ?? item.string(forType: Formatting.standardMarkdown),
@@ -3650,7 +3668,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         pasteNativeFragment(fragment)
         return
       }
-      let part = EditorPaste.richText(value,
+      let part = EditorPaste.richText(value, extensions: projection.session.extensions,
         embeds: copiedEmbeds.map { DocumentEmbed(offset: $0.0, id: $0.1) },
         local: makeAttachment, configure: wireMedia)
       replaceRich(selectedRange(), with: part, origin: .paste, intent: .paste, policy: .isolate)
@@ -3766,29 +3784,6 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       break
     }
   }
-  func prefixLine(_ prefix: String) {
-    guard isEditable, !hasMarkedText() else { return }
-    if richEditing {
-      guard let command = ListProjection.styleCommand(for: prefix), let storage = textStorage else { return }
-      let range = storage.mutableString.lineRange(for: selectedRange())
-      let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
-      guard let caret = ListProjection.applyPrefixes(command, to: part, caret: selectedRange().location - range.location),
-        projection.commitListCommand(command, in: storage, at: range.location, selection: selectedRange(), projected: part)
-      else { return }
-      applyReplacement(EditorReplacement(range, part, selection: NSRange(location: range.location + caret, length: 0)))
-      return
-    }
-    window?.makeFirstResponder(self)
-    let s = string as NSString
-    let line = s.paragraphRange(for: selectedRange())
-    let marker = ListMarker.read(s.substring(with: line))
-    let indent = marker?.indent.utf16.count ?? 0
-    let length = marker?.raw.utf16.count ?? 0
-    replaceListText(
-      marker?.display == prefix ? "" : prefix,
-      in: NSRange(location: line.location + indent, length: length))
-  }
-
   private var singleCaret: Bool {
     isEditable && !hasMarkedText() && selectedRanges.count == 1 && selectedRange().length == 0
   }
@@ -4022,7 +4017,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       return (.userKeyboard, activeNativeDeleteIntent ?? .deleteBackward, .coalesce)
     }
     if replacement == "\n" { return (.userKeyboard, .structural, .isolate) }
-    if range.length > 0 || replacement.utf16.count > 1 {
+    // A single typed character can span multiple UTF-16 units.
+    if range.length > 0 || !replacement.dropFirst().isEmpty {
       return (.userKeyboard, .replaceSelection, .isolate)
     }
     return (.userKeyboard, .typing, .coalesce)
@@ -4050,7 +4046,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         inserted: inserted
       )),
       selectionBefore: pending.selectionBefore,
-      selectionAfter: SelectionBookmark(range: after)
+      selectionAfter: SelectionBookmark(range: after), awaitingPublication: true
     )
   }
 
@@ -5281,18 +5277,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         needsDisplay = true
         return
       }
-      if point.x <= textContainerOrigin.x + 17 {
-        let ns = string as NSString
-        let line = ns.lineRange(for: NSRange(location: min(ns.length, characterIndexForInsertion(at: point)), length: 0))
-        if line.length >= 2, ns.character(at: line.location) == 0x25be {
-          var end = NSMaxRange(line)
-          while end < ns.length && ns.character(at: end) != 10 {
-            end = NSMaxRange(ns.lineRange(for: NSRange(location: end, length: 0)))
-          }
-          toggleSection(Writing.Fold(header: line.location, start: NSMaxRange(line), end: end))
-          return
-        }
-      }
+      if point.x <= textContainerOrigin.x + 17,
+        toggleDisclosure(at: characterIndexForInsertion(at: point)) { return }
     }
     if !sourceMode, isEditable, !hasMarkedText(), presentWritingObject(at: point, clicks: event.clickCount) { return }
     if !sourceMode, let storage = textStorage, storage.length > 0 {
@@ -5350,14 +5336,15 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     {
       return
     }
-    selectionCoordinator.mouseAnchor = event.clickCount == 1 && !event.modifierFlags.contains(.shift) ? i : nil
+    selectionCoordinator.gestureAnchor = event.clickCount != 1 ? nil :
+      (event.modifierFlags.contains(.shift) ? selectionCoordinator.extensionAnchor(in: self) : i)
     selectionCoordinator.trackingMouse = true
     reconcileSelection()
     super.mouseDown(with: event)
     selectionCoordinator.trackingMouse = false
     selectionCoordinator.trackingNative = false
     reconcileSelection()
-    selectionCoordinator.mouseAnchor = nil
+    selectionCoordinator.gestureAnchor = nil
     if !hasMarkedText() {
       prepareSelectedDocument()
       if richEditing { sanitizeTypingAttributes() }
@@ -5571,6 +5558,13 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
         return
       }
     }
+    // AppKit reports sorted ranges. Retain the stationary end only for
+    // native extension commands, including movement across a line boundary.
+    let previousAnchor = selectionCoordinator.gestureAnchor
+    if NSStringFromSelector(command).hasSuffix("AndModifySelection:") {
+      selectionCoordinator.gestureAnchor = selectionCoordinator.extensionAnchor(in: self)
+    }
+    defer { selectionCoordinator.gestureAnchor = previousAnchor }
     super.doCommand(by: command)
   }
 

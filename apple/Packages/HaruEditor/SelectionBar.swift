@@ -147,7 +147,15 @@ extension ListTextView {
         return
       }
       if let (targetRange, part) = Formatting.styled(storage, selection: range, action: action, projection: projection) {
-        replaceRich(targetRange, with: part, select: true, origin: .userToolbar, intent: .formatting)
+        // A list marker changes the line prefix. Keep the caret on the same
+        // content instead of selecting the marker and the following newline.
+        var caret: NSRange?
+        if range.length == 0, action.command == "paragraph", ListProjection.styleCommand(for: action.marker) != nil {
+          let prefix = ListProjection.at(0, in: part)?.preamble.length ?? 0
+          caret = NSRange(location: max(targetRange.location + prefix, range.location + part.length - targetRange.length),
+                          length: 0)
+        }
+        replaceRich(targetRange, with: part, select: true, selection: caret, origin: .userToolbar, intent: .formatting)
       }
       return
     }

@@ -56,6 +56,23 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
   // Derived only for edited snapshots. Keep the cache out of the wire format
   // and document equality, and splice it in lockstep with the semantic roots.
   private var cachedRootIDs: [Set<String>]?
+  // Match bounded conversions to their precise input without retaining a
+  // chain of old documents. Decoded or independently edited rows cannot
+  // reuse another snapshot's changed range.
+  private final class Generation: Sendable {}
+  private var generation = Generation()
+  private var splice: (base: Generation, range: Range<Int>)?
+
+  func changedRoots(from previous: Self) -> (start: Int, end: Int, stop: Int) {
+    if generation === previous.generation { return (0, 0, 0) }
+    let range = splice.flatMap { $0.base === previous.generation ? $0.range : nil }
+    var start = range?.lowerBound ?? 0, end = range?.upperBound ?? previous.nodes.count
+    var stop = end + nodes.count - previous.nodes.count
+    while start < min(end, stop), previous.nodes[start] == nodes[start] { start += 1 }
+    while start < min(end, stop), previous.nodes[end - 1] == nodes[stop - 1] { end -= 1; stop -= 1 }
+    return (start, end, stop)
+  }
+
   // Only a successful local Rust splice populates the cache. Decoded rows
   // still require the normal session installation and validation path.
   var isLocalSplice: Bool { cachedRootIDs != nil }
@@ -131,6 +148,8 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
         let replacement = rootSourceIDs(in: delta)
         if coversAllSourceBlocks(after, in: replacement[...]) {
           var updated = document
+          updated.generation = Generation()
+          updated.splice = (document.generation, nodeRange)
           updated.nodes.replaceSubrange(nodeRange, with: delta.nodes)
           roots.replaceSubrange(nodeRange, with: replacement)
           updated.cachedRootIDs = roots

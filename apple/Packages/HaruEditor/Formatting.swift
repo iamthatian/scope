@@ -20,10 +20,12 @@ private final class EditorRTFProvider: NSObject, NSPasteboardItemDataProvider {
 private final class PendingEditorExport: @unchecked Sendable {
   private static let queue = DispatchQueue(label: "Haru.clipboard.export", qos: .userInitiated)
   private let snapshot: NSAttributedString
+  private let codec: ExtensionRegistry.ExportCodec
   private lazy var result = EditorFragmentExport(text: snapshot.string,
-    runs: RichDocument.runs(in: snapshot), placements: [])
+    runs: RichDocument.runs(in: snapshot), placements: [], codec: codec)
 
-  init(_ snapshot: NSAttributedString) {
+  init(_ snapshot: NSAttributedString, codec: @escaping ExtensionRegistry.ExportCodec) {
+    self.codec = codec
     self.snapshot = snapshot
     Self.queue.async { [weak self] in _ = self?.result }
   }
@@ -38,9 +40,11 @@ final class EditorClipboardProvider: NSObject, NSPasteboardItemDataProvider {
   let snapshot: NSAttributedString
   private let pending: PendingEditorExport?
   var hasObjects: Bool { pending == nil }
-  private lazy var export = EditorTransfer(snapshot, prepared: pending?.read())
+  private let codec: ExtensionRegistry.ExportCodec
+  private lazy var export = EditorTransfer(snapshot, prepared: pending?.read(), codec: codec)
 
-  init?(snapshot: NSAttributedString) {
+  init?(snapshot: NSAttributedString, codec: @escaping ExtensionRegistry.ExportCodec = ExtensionRegistry.standardExport) {
+    self.codec = codec
     guard snapshot.length >= 32_768 else { return nil }
     let text = snapshot.string as NSString
     var cursor = 0
@@ -64,7 +68,7 @@ final class EditorClipboardProvider: NSObject, NSPasteboardItemDataProvider {
     self.snapshot = NSAttributedString(attributedString: snapshot)
     // Keep any TextKit attachments on the main actor. External consumers
     // pay for serialization once, only when they request a representation.
-    pending = cursor == 0 ? PendingEditorExport(self.snapshot) : nil
+    pending = cursor == 0 ? PendingEditorExport(self.snapshot, codec: codec) : nil
   }
 
   func item() -> NSPasteboardItem {
@@ -113,9 +117,10 @@ extension Formatting {
     UTType(tag: vscodeTag, tagClass: UTTagClass(rawValue: "com.apple.nspboard-type"),
       conformingTo: nil)?.identifier ?? vscodeTag)
 
-  static func clipboardItem(_ selection: NSAttributedString) -> NSPasteboardItem {
+  static func clipboardItem(_ selection: NSAttributedString,
+    codec: ExtensionRegistry.ExportCodec = ExtensionRegistry.standardExport) -> NSPasteboardItem {
     let board = NSPasteboardItem()
-    let transfer = EditorTransfer(selection)
+    let transfer = EditorTransfer(selection, codec: codec)
     if let native = transfer.native { board.setData(native, forType: nativeFragmentType) }
     board.setString(transfer.markdown, forType: source)
     board.setString(transfer.markdown, forType: standardMarkdown)

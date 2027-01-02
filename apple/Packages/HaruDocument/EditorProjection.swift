@@ -12,6 +12,7 @@
   private(set) var session: EditorSession {
     didSet {
       oldValue.composition.cancelComposition()
+      pendingHistory.removeAll()
       compositionOrigin = nil
       compositionConflicted = false
       publishingBase = nil
@@ -127,6 +128,147 @@
     publish(TextReplacementOp(range: origin.range, removed: origin.removed, inserted: inserted), origin.selection)
   }
 
+  // The native delegate fires after storage mutation. Keep its candidate
+  // inverse view-local until the same snapshot has passed both Rust and the
+  // library. A rejected edit must not coalesce into a prior event or drop redo.
+  private var pendingHistory: [() -> Void] = []
+  private var usesLibrary: Bool { recordID != nil && currentBase != nil }
+
+  // Object gestures and replay can be rolled back synchronously. The host
+  // must acknowledge this exact publication before the history cursor moves.
+  final class Receipt {
+    var accepted = false
+    var active = true
+    var resizes: [AttachmentResizeChange] = []
+  }
+  private var receipt: Receipt?
+
+  func publishCommand(_ publish: () -> Void) -> Bool {
+    guard usesLibrary else { publish(); return true }
+    guard receipt == nil, !compositionConflicted, canResolveOccurrences else { return false }
+    let ticket = Receipt()
+    let binding = bindingID
+    let prior = (blocks, committedProjection)
+    receipt = ticket
+    publish()
+    receipt = nil
+    ticket.active = false
+    guard binding == bindingID else { return false }
+    if !ticket.accepted {
+      (blocks, committedProjection) = prior
+      pendingIdentity = nil
+      invalidate()
+    }
+    return ticket.accepted
+  }
+
+  func publishReplay(_ steps: [ReplayStep], in storage: NSTextStorage, apply: () -> Bool) -> Bool {
+    guard usesLibrary else { return apply() }
+    let binding = bindingID
+    // Pure object edits leave the surrounding text untouched. Only mixed
+    // or text replay needs to preserve a copy of the attributed buffer.
+    let changesText = steps.contains { step in
+      switch step {
+      case .replaceText, .setAttributes: return true
+      default: return false
+      }
+    }
+    let original = changesText ? NSAttributedString(attributedString: storage) : nil
+    var restore: [() -> Void] = []
+    for step in steps {
+      switch step {
+      case .resize(let embed, _, _):
+        let old = embed.displayFraction
+        restore.append { embed.displayFraction = old; embed.onReflow?() }
+      #if os(macOS)
+      case .table(let table, let offset, _):
+        let old = table.table
+        let attributes = changesText ? nil : storage.attributes(at: offset, effectiveRange: nil)
+        restore.append {
+          table.table = old
+          if let attributes { storage.setAttributes(attributes, range: NSRange(location: offset, length: 1)) }
+          table.hostView?.refreshLayout()
+          table.onReflow?()
+        }
+      #endif
+      default: break
+      }
+    }
+    var applied = false
+    let accepted = publishCommand { applied = apply() }
+    guard applied, accepted else {
+      if applied && binding == bindingID {
+        for reset in restore { reset() }
+        if let original { storage.setAttributedString(original) }
+        invalidate()
+      }
+      return false
+    }
+    return true
+  }
+
+  func stageResize(_ embed: HaruEmbedAttachment, at offset: Int, from old: Double, to new: Double) {
+    if let receipt {
+      receipt.resizes.append(AttachmentResizeChange(occurrence: occurrence(of: embed),
+        attachmentID: embed.embedID, kind: embed.kindRaw, mediaKey: embed.mediaKey,
+        offset: offset, previousFraction: old, updatedFraction: new))
+    } else if !usesLibrary {
+      embed.updateDraftFraction?(new)
+    }
+  }
+
+  func wireResize(_ embed: HaruEmbedAttachment, in storage: NSTextStorage,
+    generation: @escaping () -> UInt64?, commit: @escaping (HaruEmbedAttachment, Int, Double, Double) -> Bool
+  ) {
+    guard embed.kindRaw == "image" || embed.kindRaw == "video" else { return }
+    var start: (UUID, UInt64?, Double, String, String, AttachmentOccurrence)?
+    embed.onResizeBegin = { [weak self, weak embed, weak storage] in
+      guard let self, let embed, let storage else { return }
+      self.bindOccurrences(in: storage)
+      start = (self.bindingID, generation(), embed.displayFraction, embed.mediaKey, embed.kindRaw, self.occurrence(of: embed))
+    }
+    embed.onResize = { [weak self, weak embed, weak storage] fraction in
+      guard let embed, let (binding, revision, old, key, kind, occurrence) = start else { return }
+      start = nil
+      guard old != fraction else { return }
+      if let self, let storage, binding == self.bindingID, let revision, generation() == revision,
+        key == embed.mediaKey, kind == embed.kindRaw, self.canResolveOccurrences,
+        self.matches(occurrence, attachment: embed), (0.1...1).contains(fraction),
+        let offset = self.uniqueOffset(of: embed, in: storage),
+        commit(embed, offset, old, fraction) { return }
+      if embed.displayFraction == fraction { embed.displayFraction = old }
+      embed.onReflow?()
+    }
+  }
+
+  func uniqueOffset(of target: NSTextAttachment, in storage: NSTextStorage) -> Int? {
+    let identity = placements.object(forKey: target)?.id
+    var found: Int?
+    storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, range, stop in
+      guard let attachment = value as? NSTextAttachment, attachment === target ||
+        (identity.map { self.matches($0, attachment: attachment) } == true) else { return }
+      guard attachment === target, found == nil, range.length == 1,
+        storage.mutableString.character(at: range.location) == 0xfffc else {
+        found = nil
+        stop.pointee = true
+        return
+      }
+      found = range.location
+    }
+    return found
+  }
+
+  func deferHistory(_ commit: @escaping () -> Void) -> Bool {
+    guard usesLibrary else { return false }
+    pendingHistory.append(commit)
+    return true
+  }
+
+  func rejectStalePublication() {
+    compositionConflicted = true
+    refreshRecord?()
+  }
+
   var sharedLedger: EditorHistory.Ledger? { recordID == nil ? nil : session.document.history }
   private let placements = NSMapTable<NSTextAttachment, Placement>(
     keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
@@ -184,6 +326,7 @@
     do {
       try session.synchronizeRecord(id: record.uuidString, revision: Int64(item.revision), body: item.body,
         blocks: item.richBlocks, typed: item.richDocumentV3, refreshingConflict: compositionConflicted)
+      if supportsEditing { try session.openReplica(for: record) }
       blocks = library.pendingEditorDraft(for: record)?.nativeBlocks ?? session.document.sourceBlocks
     } catch {
       // Keep the previously validated document intact if a remote payload is invalid.
@@ -508,10 +651,38 @@ extension EditorProjection {
     let typed: SemanticDocumentV3?
     let nativeBlocks: SemanticBlocks
     var compositionBase: CompositionBase? = nil
+    var session: EditorSession? = nil
+    var projectedRevision: UInt64? = nil
+    weak var owner: EditorProjection?
+    var wasConflicted = false
+    var receipt: Receipt?
+    fileprivate var history: [() -> Void] = []
+
+    var recoveryCopy: Self {
+      var copy = self
+      copy.history = []
+      copy.owner = nil
+      return copy
+    }
+
+    @MainActor func accepted() {
+      guard let session else { return }
+      receipt?.accepted = true
+      session.document.history.projectedBody = body
+      for commit in history { commit() }
+    }
 
     @discardableResult @MainActor func save<Record: Entity>(to library: Library<Record>?, record: UUID) -> Bool {
       library?.acceptEditorPublication(self, for: record) ?? false
     }
+  }
+
+  func publicationForSave(in storage: NSTextStorage) -> Publication {
+    var snapshot = publication(in: storage)
+    snapshot.receipt = receipt
+    snapshot.history = pendingHistory
+    pendingHistory.removeAll()
+    return snapshot
   }
 
   func publication(in storage: NSTextStorage) -> Publication {
@@ -527,7 +698,7 @@ extension EditorProjection {
     } else {
       body = HaruBlockSentinel.logicalString(of: storage)
     }
-    if !compositionConflicted { sharedLedger?.projectedBody = body }
+    if !usesLibrary && !compositionConflicted { sharedLedger?.projectedBody = body }
     let currentRuns = runs(in: storage)
     let currentEmbeds = embeds(in: storage)
     let currentEdit = takeEdit()
@@ -545,7 +716,9 @@ extension EditorProjection {
       committedProjection = (currentBlocks, typed)
     }
     let snapshot = Publication(body: body, embeds: currentEmbeds, runs: currentRuns,
-      edit: currentEdit, typed: typed, nativeBlocks: currentBlocks, compositionBase: publishingBase)
+      edit: currentEdit, typed: typed, nativeBlocks: currentBlocks, compositionBase: publishingBase,
+      session: usesLibrary ? session : nil, projectedRevision: session.projectedRevision, owner: self,
+      wasConflicted: compositionConflicted)
     publishedBody = reusable ? body : nil
     return snapshot
   }

@@ -7,7 +7,9 @@
 
   private final class PhotoChoice: ObservableObject { @Published var photo: PhotosPickerItem? }
 
-  private final class BodyTextView: UITextView {
+  private final class BodyTextView: UITextView, AttachmentRendererHost {
+    var attachmentPreviews: Set<ExtensionRegistry.Preview> { projection.session.extensions.previews }
+
     /// Routes system undo/redo (keyboard, shake to undo, edit menu) into the
     /// single authoritative `EditorHistory` owned by the session.
     override var undoManager: UndoManager? {
@@ -314,7 +316,10 @@
     func syncEmbeds(_ embeds: [DocumentEmbed]) {
       guard markedTextRange == nil else { return }
       _ = projection.syncAttachments(embeds.map { ($0.offset, $0.id) }, in: textStorage,
-        describe: describeAttachment, make: makeAttachment)
+        describe: describeAttachment, make: makeAttachment, configure: { [weak self] embed in
+          guard let self else { return }
+          (delegate as? WritingSession)?.wireResize(embed, in: self)
+        })
     }
 
     func insertEmbed(_ attachment: HaruEmbedAttachment) {
@@ -565,7 +570,7 @@
       let range = writingFont == base ? changed : nil
       writingFont = base
       Formatting.paint(textStorage, base: base, changed: range, extensions: projection.session.extensions)
-      InlineObjects.install(textStorage, session: renders, visible: { [weak self] i in
+      InlineObjects.install(textStorage, session: renders, previews: projection.session.extensions.previews, visible: { [weak self] i in
         guard let self, window != nil, let start = position(from:beginningOfDocument,offset:i),
           let end = position(from:start,offset:1), let range = textRange(from:start,to:end)
         else { return false }
@@ -581,7 +586,7 @@
         let resources = EditorPaste.exportResources(in: textStorage, range: selectedRange, describe: describeAttachment)
       else { return false }
       let source = textStorage.attributedSubstring(from: selectedRange)
-      let transfer = EditorTransfer(source)
+      let transfer = EditorTransfer(source, codec: projection.session.extensions.export)
       let rich = transfer.visible
       var item: [String: Any] = [
         HaruClipboardTypes.markdownID: Data(transfer.markdown.utf8),
@@ -637,6 +642,7 @@
         return
       }
       let result = EditorPaste.route(
+        extensions: projection.session.extensions,
         storage: textStorage, selection: range, rich: session?.source == false,
         plain: plain, uri: uri, markdown: markdown(),
         native: board.data(forPasteboardType: HaruClipboardTypes.nativeFragmentID),
@@ -948,6 +954,38 @@
 
     private var transactions = EditorTransactions()
 
+    func wireResize(_ embed: HaruEmbedAttachment, in body: BodyTextView) {
+      guard embed.kindRaw == "image" || embed.kindRaw == "video" else { return }
+      embed.onReflow = { [weak body, weak embed] in
+        guard let body, let embed, let layout = body.textLayoutManager, let manager = layout.textContentManager,
+          let offset = body.projection.uniqueOffset(of: embed, in: body.textStorage),
+          let start = manager.location(manager.documentRange.location, offsetBy: offset),
+          let end = manager.location(start, offsetBy: 1), let range = NSTextRange(location: start, end: end)
+        else { return }
+        layout.invalidateLayout(for: range)
+        body.setNeedsLayout()
+      }
+      body.projection.wireResize(embed, in: body.textStorage, generation: { [weak self, weak body] in
+        guard let self, let body, self.view === body, body.isEditable, body.markedTextRange == nil, !self.source else { return nil }
+        return self.transactions.generation
+      }) { [weak self, weak body] embed, offset, old, new in
+        guard let self, let body, !self.applying else { return false }
+        let selection = SelectionBookmark(range: body.selectedRange)
+        guard body.projection.publishCommand({
+          self.transactions.begin(body.selectedRange, owner: .command, origin: .userDrag, intent: .resizeAttachment, policy: .isolate)
+          body.projection.stageResize(embed, at: offset, from: old, to: new)
+          embed.displayFraction = new
+          self.changed = NSRange(location: offset, length: 1)
+          self.textViewDidChange(body)
+        }) else { return false }
+        self.editorHistory.record(origin: .userDrag, intent: .resizeAttachment, policy: .isolate,
+          operation: .resizeAttachment(AttachmentResizeChange(occurrence: body.projection.occurrence(of: embed),
+            attachmentID: embed.embedID, kind: embed.kindRaw, mediaKey: embed.mediaKey, offset: offset,
+            previousFraction: old, updatedFraction: new)), selectionBefore: selection, selectionAfter: selection)
+        return true
+      }
+    }
+
     private var pendingImage: HaruPasteContext?
     private var loadingImage: Progress?
     private var loadedImages: [Data] = []
@@ -1190,6 +1228,11 @@
       }
       applying = true
       (view as? BodyTextView)?.projection.stageIdentity(patch.identityChange, at: patch.range.location, in: view.textStorage)
+      if let body = view as? BodyTextView {
+        patch.content.enumerateAttribute(.attachment, in: NSRange(location: 0, length: patch.content.length)) { value, _, _ in
+          if let embed = value as? HaruEmbedAttachment { self.wireResize(embed, in: body) }
+        }
+      }
       view.textStorage.replaceCharacters(in: patch.range, with: patch.content)
       view.selectedRange = patch.selection
       changed = patch.inserted
@@ -1204,7 +1247,7 @@
           operation: .replaceText(TextReplacementOp(
             range: patch.range, removed: removed, inserted: patch.content, identityChange: patch.identityChange)),
           selectionBefore: selectionBefore,
-          selectionAfter: after
+          selectionAfter: after, awaitingPublication: true
         )
       }
       textViewDidChange(view)
@@ -1355,6 +1398,19 @@
     private func replayHistoryEvent(_ event: HistoryEvent, isUndo: Bool, in view: UITextView) -> Bool {
       guard let body = view as? BodyTextView else { return false }
       guard let steps = ReplayStep.prepare(event, undo: isUndo, in: view.textStorage, projection: body.projection) else { return false }
+      let prior = view.selectedRange
+      let binding = body.projection.bindingID
+      let accepted = body.projection.publishReplay(steps, in: view.textStorage) {
+        applyReplay(steps, event: event, isUndo: isUndo, in: body)
+      }
+      if !accepted, binding == body.projection.bindingID, NSMaxRange(prior) <= view.textStorage.length {
+        view.selectedRange = prior
+      }
+      return accepted
+    }
+
+    private func applyReplay(_ steps: [ReplayStep], event: HistoryEvent, isUndo: Bool, in body: BodyTextView) -> Bool {
+      let view = body
       replaySpan = nil
       transactions.startSemanticReplay(
         owner: isUndo ? .undo : .redo, selection: view.selectedRange)
@@ -1412,7 +1468,9 @@
         transactions.replayChanged()
 
       case .resize(let embed, let offset, let fraction):
+        view.projection.stageResize(embed, at: offset, from: embed.displayFraction, to: fraction)
         embed.displayFraction = min(1, max(0.1, fraction))
+        embed.onReflow?()
         view.projection.invalidateEmbeds()
         replaySpan = NSRange(location: offset, length: 1)
         transactions.replayChanged()
@@ -1440,7 +1498,8 @@
         return (.userKeyboard, activeNativeDeleteIntent ?? .deleteBackward, .coalesce)
       }
       if value == "\n" { return (.userKeyboard, .structural, .isolate) }
-      if range.length > 0 || value.utf16.count > 1 {
+      // A single typed character can span multiple UTF-16 units.
+      if range.length > 0 || !value.dropFirst().isEmpty {
         return (.userKeyboard, .replaceSelection, .isolate)
       }
       return (.userKeyboard, .typing, .coalesce)
@@ -1459,7 +1518,7 @@
           lastEditSelectionAfter = view.selectedRange
           editorHistory.record(origin: .userKeyboard, intent: .composition, policy: .isolate,
             operation: .replaceText(operation), selectionBefore: selection,
-            selectionAfter: SelectionBookmark(range: view.selectedRange))
+            selectionAfter: SelectionBookmark(range: view.selectedRange), awaitingPublication: true)
         }
         changed = operation.insertedRange
         textViewDidChange(view)
@@ -1485,7 +1544,7 @@
         operation: .replaceText(TextReplacementOp(
           range: pending.range, removed: pending.removed, inserted: inserted)),
         selectionBefore: pending.selectionBefore,
-        selectionAfter: SelectionBookmark(range: after)
+        selectionAfter: SelectionBookmark(range: after), awaitingPublication: true
       )
     }
 
@@ -1559,7 +1618,7 @@
       changed = nil
       if let onSave {
         guard let body = textView as? BodyTextView else { return }
-        let snapshot = body.projection.publication(in: textView.textStorage)
+        let snapshot = body.projection.publicationForSave(in: textView.textStorage)
         onSave(snapshot)
       } else if binding?.wrappedValue != textView.text {
         binding?.wrappedValue = textView.text
@@ -1837,7 +1896,7 @@
             operation: .replaceText(TextReplacementOp(
               range: change.range, removed: removed, inserted: inserted)),
             selectionBefore: selectionBefore,
-            selectionAfter: SelectionBookmark(range: view.selectedRange))
+            selectionAfter: SelectionBookmark(range: view.selectedRange), awaitingPublication: true)
         }
         if !Writing.sameText((view.text ?? ""), old) { textViewDidChange(view) }
         else { transactions.reset() }
@@ -1876,7 +1935,6 @@
     let attachImages: ([Data]) -> Void
     let restore: (UITextView) -> Void
     func makeUIView(context: Context) -> UITextView {
-      HaruAttachmentViewProvider.register()
       let view = BodyTextView()
       view.projection.bind(to: library, record: record)
       view.isEditable = context.environment.isEnabled && view.projection.supportsEditing

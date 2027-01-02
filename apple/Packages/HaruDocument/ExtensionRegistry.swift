@@ -84,6 +84,15 @@ public struct DecorationProvider: Sendable {
 
 public struct ExtensionRegistry: Sendable {
     typealias MarkdownInputCodec = @Sendable (String, [UInt64]) -> RichDocument.Imported?
+    typealias PasteCodec = @Sendable (String, [DocumentEmbed]) -> RichDocument
+    typealias ExportCodec = @Sendable (Data) -> FragmentRepresentations?
+    static let standardExport: ExportCodec = { FragmentRepresentations.export($0) }
+    public enum Preview: String, CaseIterable, Sendable {
+        case math, diagram, image, media, entity
+        #if os(macOS)
+        case table
+        #endif
+    }
     enum CodeRenderer: Sendable { case treeSitter }
 
     private struct Registration: Sendable {
@@ -91,6 +100,9 @@ public struct ExtensionRegistry: Sendable {
         let rules: [InputRule]
         let providers: [DecorationProvider]
         let markdownInput: MarkdownInputCodec?
+        let paste: PasteCodec?
+        let export: ExportCodec?
+        let previews: Set<Preview>
         let codeRenderer: CodeRenderer?
         let priority: Int
     }
@@ -101,6 +113,10 @@ public struct ExtensionRegistry: Sendable {
     public var registeredExtensions: [String] { registrations.map(\.id) }
 
     private(set) var markdownInput: MarkdownInputCodec?
+    private(set) var paste: PasteCodec?
+    // Export remains available in read-only and reduced-feature hosts.
+    private(set) var export: ExportCodec = Self.standardExport
+    private(set) var previews = Set<Preview>()
     private(set) var codeRenderer: CodeRenderer?
 
     public init() {}
@@ -120,16 +136,21 @@ public struct ExtensionRegistry: Sendable {
     mutating func register(
         extensionID: String, priority: Int,
         inputRules: [InputRule] = [], decorationProviders: [DecorationProvider] = [],
-        markdownInput: MarkdownInputCodec? = nil, codeRenderer: CodeRenderer? = nil
+        markdownInput: MarkdownInputCodec? = nil, codeRenderer: CodeRenderer? = nil,
+        paste: PasteCodec? = nil, export: ExportCodec? = nil, previews: Set<Preview> = []
     ) -> Bool {
         guard !registrations.contains(where: { $0.id == extensionID }) else { return false }
         let index = registrations.firstIndex { $0.id > extensionID } ?? registrations.endIndex
         registrations.insert(Registration(id: extensionID, rules: inputRules, providers: decorationProviders,
-                                          markdownInput: markdownInput, codeRenderer: codeRenderer,
+                                          markdownInput: markdownInput, paste: paste, export: export,
+                                          previews: previews, codeRenderer: codeRenderer,
                                           priority: priority), at: index)
 
         let ordered = registrations.sorted { $0.priority > $1.priority }
         self.markdownInput = ordered.lazy.compactMap(\.markdownInput).first
+        self.paste = ordered.lazy.compactMap(\.paste).first
+        if let codec = ordered.lazy.compactMap(\.export).first { self.export = codec }
+        self.previews.formUnion(previews)
         self.codeRenderer = ordered.lazy.compactMap(\.codeRenderer).first
 
         // Stable priority sorting preserves extension ID order, then declaration order for ties.
@@ -179,11 +200,18 @@ public struct ExtensionRegistry: Sendable {
     /// Match the proposed line including the character that completes the rule.
     /// The importer resolves ambiguous separators (divider vs Setext vs table)
     /// using the preceding paragraph. A quote shortcut creates a plain quote.
-    public static func haruDefaults(markdownInput: Bool = true, syntaxHighlighting: Bool = true) -> ExtensionRegistry {
+    public static func haruDefaults(markdownInput: Bool = true, syntaxHighlighting: Bool = true,
+                                    previews: Set<Preview> = Set(Preview.allCases)) -> ExtensionRegistry {
         var registry = ExtensionRegistry()
+        registry.register(extensionID: "haru.clipboard.export", priority: 0,
+                          export: standardExport)
+        for kind in previews {
+            registry.register(extensionID: "haru.preview." + kind.rawValue, priority: 0, previews: [kind])
+        }
         if markdownInput {
             registry.register(extensionID: "haru.markdown.import", priority: 0,
-                              markdownInput: { RichDocument.importMarkdown($0, offsets: $1) })
+                              markdownInput: { RichDocument.importMarkdown($0, offsets: $1) },
+                              paste: { RichDocument.pasted($0, embeds: $1) })
         }
         if syntaxHighlighting {
             registry.register(extensionID: "haru.code.highlight", priority: 0, codeRenderer: .treeSitter)

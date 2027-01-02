@@ -49,6 +49,7 @@ import UIKit
   checkEditorV3()
   #if os(macOS)
   checkNativeV3Persistence()
+  checkObjectPublication()
   checkMoveIdentity()
   checkStructuralBoundaries()
   #endif
@@ -137,6 +138,66 @@ import UIKit
     check(moving: false)
     precondition(editor.performSemanticRedo())
     check(moving: true)
+  }
+}
+
+@MainActor private func checkObjectPublication() {
+  // Exercise the synchronous coordinator without writing to a user library.
+  let store = Library<Note>()
+  for table in [false, true] {
+    let editor = NativeTextSystem.makeEditor()
+    editor.isRichText = true
+    editor.isEditable = true
+    editor.allowsUndo = true
+    editor.syncTypography(base: HaruDocumentTypography.bodyFont())
+    let image = HaruEmbedAttachment(embedID: "photo", mediaKey: "key", kindRaw: "image")
+    editor.makeAttachment = { _ in image }
+    let block = HaruTableBlock.fromMarkdown("| A | B |\n| --- | --- |\n| One | Two |")!
+    var row = Note(title: "Object acceptance", body: "\u{fffc}")
+    row.revision = 1
+    if !table { row.embeds = [DocumentEmbed(offset: 0, id: image.embedID)] }
+    let runs = table ? RichDocument.runs(in: block.attributedPayload()) : []
+    try! row.setSemanticRuns(runs)
+    store.items = [row]
+    editor.projection.bind(to: store, record: row.id)
+    editor.loadRich(row.body, runs: runs, embeds: row.embeds ?? [], revision: row.revision)
+    let coordinator = WritingView.Coordinator(.constant(""), record: row.id)
+    var publications = 0
+    var allow = false
+    var sizes: [Double] = []
+    coordinator.documentChanged = { snapshot in
+      publications += 1
+      guard allow else { return }
+      if let size = snapshot.receipt?.resizes.first { sizes.append(size.updatedFraction) }
+      try! snapshot.session!.publishProjection(snapshot.typed!, record: row.id) { true }
+      snapshot.accepted()
+    }
+    editor.delegate = coordinator
+    let attachment = editor.textStorage!.attribute(.attachment, at: 0, effectiveRange: nil) as? HaruTableAttachment
+    var next = block
+    next.rows[0].cells[0] = HaruTableCell("Changed")
+    func change() {
+      if table { attachment!.onCommit?(next) }
+      else {
+        image.onResizeBegin?()
+        image.displayFraction = 0.5
+        image.onResize?(0.5)
+      }
+    }
+    func changed() -> Bool { table ? attachment!.table == next : image.displayFraction == 0.5 }
+    change()
+    precondition(!changed() && !editor.editorHistory.canUndo && publications == 1)
+    allow = true
+    change()
+    precondition(changed() && editor.editorHistory.undoDepth == 1 && publications == 2)
+    allow = false
+    precondition(!editor.performSemanticUndo() && changed() && publications == 3)
+    precondition(editor.editorHistory.undoDepth == 1 && !editor.editorHistory.canRedo)
+    allow = true
+    precondition(editor.performSemanticUndo() && !changed() && publications == 4)
+    precondition(editor.performSemanticRedo() && changed() && publications == 5)
+    if !table { precondition(sizes == [0.5, 1, 0.5]) }
+    withExtendedLifetime(coordinator) {}
   }
 }
 
@@ -262,7 +323,135 @@ import UIKit
 }
 #endif
 
+@MainActor private func checkStructuralPublication() {
+  typealias Node = [String: Any]
+  let record = UUID()
+  let first: Node = ["id": "first", "kind": "heading", "level": 1, "content": ["text": "First"]]
+  let second: Node = ["id": "second", "kind": "heading", "level": 1, "content": ["text": "Second"]]
+  let line: Node = ["id": "line", "kind": "paragraph", "content": ["text": "🌱"]]
+  let item: Node = ["id": "item", "kind": "listItem", "children": [line]]
+  let list: Node = ["id": "list", "kind": "bulletList", "items": [item]]
+  let divider: Node = ["id": "rule", "kind": "divider"]
+  let code: Node = ["id": "code", "kind": "codeBlock", "language": "swift", "source": "a\nb"]
+  func typed(_ roots: [Node]) -> SemanticDocumentV3 {
+    try! SemanticDocumentV3(validating: ["version": 3, "nodes": roots])
+  }
+  var requests = 0
+  let live = EditorSession(executor: { requests += 1; return haruCommand(input: $0) })
+  live.markerLengths = ["line": 2, "code": 1]
+  try! live.synchronizeRecord(id: record.uuidString, revision: 1, body: "", blocks: nil,
+    typed: typed([first, line, second]))
+  try! live.openReplica(for: record)
+  func publish(_ roots: [Node]) {
+    let next = typed(roots)
+    try! live.publishProjection(next, record: record) { true }
+    let fresh = EditorSession(executor: { haruCommand(input: $0) })
+    fresh.markerLengths = live.markerLengths
+    fresh.visibility = live.visibility
+    try! fresh.install(next.dictionary())
+    precondition(live.projection == fresh.projection && live.outline == fresh.outline)
+    precondition((try! SemanticDocumentV3(validating: live.documentJSON!)) == next)
+    precondition(requests == 1, "A non-heading publication rebuilt the outline")
+  }
+  publish([first, list, second])
+  publish([first, line, second])
+  publish([first, divider, second])
+  publish([first, divider, code, second])
+  publish([first, divider, code, second, list])
+  publish([first, divider, code, second])
+  live.visibility.narrow(to: "first")
+  live.rebuildProjection()
+  publish([first, divider, second])
+  live.visibility.cycleVisibility(headingID: "first", outline: live.outline)
+  live.rebuildProjection()
+  publish([first, list, divider, second])
+}
+
+@MainActor private func checkNativePublication() {
+  checkStructuralPublication()
+  var row = Note(title: "Native publication", body: "é")
+  row.revision = 9
+  try! row.setSemanticRuns([])
+  // A stale typing callback must not erase the redo branch or change
+  // the coordinates from which the next live history rebase will start.
+  do {
+    let store = Library<Note>()
+    store.items = [row]
+    let adapter = EditorProjection()
+    adapter.bind(to: store, record: row.id)
+    let history = EditorHistory(documentID: row.id)
+    history.projection = adapter
+    let point = NSRange(location: 1, length: 0)
+    func type(_ text: String, waiting: Bool) -> Bool {
+      history.record(origin: .userKeyboard, intent: .typing, policy: .coalesce,
+        operation: .replaceText(TextReplacementOp(range: point, removed: NSAttributedString(string: ""),
+          inserted: NSAttributedString(string: text))),
+        selectionBefore: SelectionBookmark(range: point),
+        selectionAfter: SelectionBookmark(range: NSRange(location: 2, length: 0)),
+        awaitingPublication: waiting)
+    }
+    precondition(type("a", waiting: false))
+    precondition(history.performUndo { _ in true } != nil)
+    adapter.sharedLedger?.projectedBody = row.body
+    precondition(type("b", waiting: true))
+    let stale = adapter.publicationForSave(in: NSTextStorage(string: "éb"))
+    var remote = row
+    remote.body = "different"
+    try! remote.setSemanticRuns([])
+    store.items = [remote]
+    precondition(!stale.save(to: store, record: row.id))
+    precondition(adapter.compositionConflicted && adapter.sharedLedger?.projectedBody == row.body)
+    precondition(!history.canUndo && history.redoDepth == 1)
+    precondition(store.conflictingEditorDrafts(for: row.id).first?.body == "éb")
+    adapter.bind(to: store, record: row.id)
+    adapter.didInstallConflictRefresh(EditorProjection.CompositionBase(remote))
+    precondition(!adapter.compositionConflicted && adapter.session.matchesSource(remote,
+      generation: adapter.session.projectedRevision))
+  }
+  let shared = EditorSession.DocumentState()
+  let live = EditorSession(document: shared, executor: { haruCommand(input: $0) })
+  try! live.synchronizeRecord(id: row.id.uuidString, revision: Int64(row.revision),
+    body: row.body, blocks: row.richBlocks, typed: row.richDocumentV3)
+  try! live.openReplica(for: row.id)
+  let second = EditorSession(document: shared, executor: { haruCommand(input: $0) })
+  second.rebuildProjection()
+  try! second.adoptSelection(anchor: 1, head: 1)
+  let start = live.revision
+  var next = row
+  next.body = "e\u{301}🌱"
+  try! next.setSemanticRuns([])
+  let typed = next.richDocumentV3!
+  precondition((try? live.publishProjection(typed, record: row.id) { false }) == nil)
+  precondition(live.revision == start && live.matchesSource(row, generation: start))
+  try! live.publishProjection(typed, record: row.id) { true }
+  live.acknowledgeProjection(next)
+  precondition(live.revision == start + 1 && shared.replica.documentRevision == live.revision)
+  precondition(!second.matchesSource(next, generation: start))
+  second.rebuildProjection()
+  precondition((second.selection?["head"] as? [String: Any])?["offset"] as? Int == 4)
+  row = next
+  try! next.setSemanticRuns([RichRun(kind: "bold", start: 2, length: 2, value: "1")])
+  let styled = next.richDocumentV3!
+  try! live.publishProjection(styled, record: row.id) { true }
+  live.acknowledgeProjection(next)
+  precondition(live.revision == start + 2 && live.lastChangeMap?.transforms.isEmpty == true)
+  precondition(!live.matchesSource(row, generation: live.revision))
+  precondition(live.matchesSource(next, generation: live.revision))
+  var failed = next
+  failed.revision -= 1
+  shared.realignSource(preserving: failed, failed: next.revision)
+  precondition(live.matchesSource(failed, generation: live.revision))
+  let id = live.projection.nodes[0].nodeID
+  let command = try! live.dispatchStructural(steps: [["step": "replaceText", "node_id": id,
+    "start": 0, "removed_len": 0, "text": "!"]])
+  let doc = try! SemanticDocumentV3(validating: command["doc"] as! [String: Any])
+  try! live.publishProjection(doc, record: row.id) { true }
+  precondition(live.revision == start + 3 && shared.replica.documentRevision == live.revision)
+  precondition((try! live.search(query: "!")).count == 1)
+}
+
 @MainActor private func checkEditorV3() {
+  checkNativePublication()
   // 1. Live Rust UniFFI EditorV3 session: V2->V3 migration, outline, search & atomic replaceAll
   do {
     let plain = EditorSession(executor: { haruCommand(input: $0) })
@@ -951,7 +1140,6 @@ import UIKit
     let table = HaruTableBlock(alignments: [.left], header: HaruTableRow(strings: ["A"]),
       rows: [HaruTableRow(strings: ["B"])])
     let tableJSON = String(decoding: try! JSONEncoder().encode(table), as: UTF8.self)
-    HaruAttachmentViewProvider.register()
     editor.makeAttachment = { id in HaruEmbedAttachment(embedID: id, title: "photo.png", kindRaw: "image") }
     editor.loadRich(body, runs: [mark("heading", "Heading"), mark("italic", "Wrapped"),
       mark("highlight", "日本語", "yellow"), code, mark("quote", "Quote"), mark("callout", "Callout", "NOTE"),
@@ -1152,11 +1340,11 @@ import UIKit
       "Outdent must restore the selected content endpoints")
     editor.loadRich("alpha", runs: [], embeds: [])
     editor.setSelectedRange(NSRange(location: 5, length: 0))
-    editor.prefixLine("☐ ")
+    editor.applyStyle(WritingAction.lists[0])
     precondition(editor.string == "☐ alpha")
     let listNodes = editor.projection.session.documentJSON?["nodes"] as? [[String: Any]]
     precondition(listNodes?.first?["kind"] as? String == "checklist")
-    editor.prefixLine("☐ ")
+    editor.applyStyle(WritingAction.lists[0])
     precondition(editor.string == "alpha")
     let bullet = WritingAction.all.first { $0.marker == "• " }!
     for value in ["/ul", "first\n/ul", "/ul🌱"] {
@@ -1690,8 +1878,8 @@ import UIKit
         editor.deleteBackward(nil)
         checkInsertionAnchor()
       }
-      for marker in ["1. ", "• ", "☐ "] {
-        editor.prefixLine(marker)
+      for action in WritingAction.lists {
+        editor.applyStyle(action)
         checkInsertionAnchor()
         let painted = storage.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as! NSParagraphStyle
         precondition(painted.headIndent > 0 && painted == editor.typingAttributes[.paragraphStyle] as? NSParagraphStyle)
