@@ -450,15 +450,19 @@ struct HaruTableBlock: Codable, Equatable, Hashable, Sendable {
     return false
   }
 
-  static func fromTSV(_ tsv: String) -> [[String]]? {
-    let lines = tsv
+  static func fromTSV(_ tsv: String, allowScalar: Bool = false) -> [[String]]? {
+    guard !tsv.isEmpty else { return nil }
+    var lines = tsv
       .replacingOccurrences(of: "\r\n", with: "\n")
+      .replacingOccurrences(of: "\r", with: "\n")
       .components(separatedBy: "\n")
-      .filter { !$0.isEmpty }
-    guard !lines.isEmpty else { return nil }
+    // Only the final record terminator is optional. Interior empty records
+    // occupy a full row, including when pasted over populated cells.
+    if lines.last == "" { lines.removeLast() }
+    guard allowScalar || lines.count > 1 || tsv.contains("\t") else { return nil }
     let grid = lines.map { $0.components(separatedBy: "\t") }
-    guard grid.contains(where: { $0.count > 1 }) || grid.count > 1 else { return nil }
-    return grid
+    let blank = Array(repeating: "", count: grid.map(\.count).max() ?? 1)
+    return grid.map { $0 == [""] ? blank : $0 }
   }
 
   private static func splitGFMRow(_ line: String) -> [String] {

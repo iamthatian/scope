@@ -46,6 +46,50 @@ import AppKit
       precondition(v.editorBoard.setString(text, forType: .string))
       if plain { v.pasteAsPlainText(nil) } else { v.paste(nil) }
     }
+    for operation in ["cut", "backspace", "forward"] {
+      let body = "1. A\n2. B\n3. C"
+      run(nil, body, 5, 5) { view in
+        let storage = view.textStorage!
+        view.loadRich(body, runs: [RichRun(kind: "bold", start: 8, length: 1, value: "1"),
+          RichRun(kind: "italic", start: 13, length: 1, value: "1")], embeds: [])
+        view.setSelectedRange(NSRange(location: 5, length: 5))
+        let before = view.projection.publication(in: storage)
+        let ids = before.nativeBlocks.blocks.map(\.id)
+        switch operation {
+        case "cut":
+          view.cut(nil)
+          let data = view.editorBoard.data(forType: NSPasteboard.PasteboardType(HaruClipboardTypes.nativeFragmentID))
+          let fragment = HaruRichClipboardFragment.decode(data)
+          precondition(fragment?.text == "2. B\n" && fragment?.runs.first?.kind == "bold")
+        case "backspace": back(view)
+        default: view.doCommand(by: #selector(NSResponder.deleteForward(_:)))
+        }
+        let after = view.projection.publication(in: storage)
+        precondition(after.body == "1. A\n2. C" && view.selectedRange() == NSRange(location: 8, length: 0))
+        precondition(after.runs.count == 1 && after.runs.first?.kind == "italic" && after.runs.first?.start == 8)
+        precondition(after.nativeBlocks.blocks.map(\.id) == [ids[0], ids[2]])
+        precondition(view.performSemanticUndo() && view.selectedRange() == NSRange(location: 5, length: 5))
+        precondition(view.projection.publication(in: storage).nativeBlocks == before.nativeBlocks)
+        precondition(view.performSemanticRedo() && view.selectedRange() == NSRange(location: 8, length: 0))
+        precondition(view.projection.publication(in: storage).nativeBlocks == after.nativeBlocks)
+      }
+    }
+    for (body, removed, result) in [
+      ("9. A\n10. B\n11. C\n1. D", "9. A\n", "9. B\n10. C\n1. D"),
+      ("1. A\n  4. B\n  5. C\n2. D", "  4. B\n", "1. A\n  4. C\n2. D"),
+      ("1. A\n  1. B\n2. C\n3. D\n  1. E", "1. A\n  1. B\n2. C\n", "1. D\n  1. E"),
+      ("1. A\n2. B\n3. C", "A\n2. B", "1. \n2. C"),
+      ("1. A\n2. B", "2. B", "1. A\n")
+    ] {
+      let selected = (body as NSString).range(of: removed)
+      run(nil, body, selected.location, selected.length) { view in
+        view.cut(nil)
+        let actual = HaruBlockSentinel.logicalString(of: view.textStorage!)
+        precondition(actual == result, "Cut \(removed.debugDescription) from \(body.debugDescription) returned \(actual.debugDescription)")
+        precondition(view.performSemanticUndo() && view.string == body && view.selectedRange() == selected)
+        precondition(view.performSemanticRedo() && HaruBlockSentinel.logicalString(of: view.textStorage!) == result)
+      }
+    }
     do {
       let shared = EditorSession.DocumentState()
       let record = UUID()
@@ -111,6 +155,18 @@ import AppKit
       view.undoManager?.redo()
       precondition(view.string == "a\n\u{fffc}\n\u{fffc}\nc")
     }
+    run(nil, "abcdef", 0) { view in
+      view.selectionCoordinator.mouseAnchor = 5
+      view.setSelectedRanges([NSValue(range: NSRange(location: 1, length: 4))],
+        affinity: .upstream, stillSelecting: false)
+      let original = view.historyBookmark()
+      view.selectionCoordinator.mouseAnchor = nil
+      guard case .text(let anchor, let head, _) = original else { preconditionFailure() }
+      precondition(anchor.offset == 5 && head.offset == 1)
+      view.replaceRich(view.selectedRange(), with: NSAttributedString(string: "Z"))
+      precondition(view.performSemanticUndo())
+      precondition(view.historyBookmark() == original)
+    }
     run(nil, "end", 3) { view in
       view.setMarkedText("한", selectedRange: NSRange(location: 1, length: 0),
         replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -134,6 +190,23 @@ import AppKit
       view.undoManager?.redo()
       precondition(view.string == "abcdebcf")
     }
+    run(nil, "One\nTwo", 0, 7) { view in
+      @MainActor func ids() -> [String] {
+        view.projection.publication(in: view.textStorage!).nativeBlocks.blocks.map(\.id)
+      }
+      let original = ids()
+      view.copy(nil)
+      let version = view.projection.session.revision
+      let malformed = Data(#"{"version":3,"slice":{}}"#.utf8)
+      precondition(view.projection.pasteSlice(malformed, in: view.textStorage!, range: view.selectedRange()) == nil)
+      precondition(view.projection.session.revision == version)
+      view.paste(nil)
+      let pasted = ids()
+      precondition(view.projection.session.revision == version + 1 && view.string == "One\nTwo")
+      precondition(Set(original).isDisjoint(with: pasted))
+      precondition(view.performSemanticUndo() && ids() == original)
+      precondition(view.performSemanticRedo() && ids() == pasted)
+    }
     run(nil, "8. Alpha\n9. Beta\n10. Gamma", 5) { view in
       @MainActor func ids() -> [String] {
         view.projection.publication(in: view.textStorage!).nativeBlocks.blocks.map(\.id)
@@ -150,6 +223,17 @@ import AppKit
       view.deleteForward(nil)
       precondition(ids() == original && view.string == "8. Alpha\n9. Beta\n10. Gamma")
       precondition(view.performSemanticUndo() && ids() == split)
+    }
+    run(nil, "• Alp\u{2028}ha\n• Beta", 7) { view in
+      enter(view)
+      precondition(view.string == "• Alp\u{2028}h\n• a\n• Beta" && view.selectedRange().location == 10)
+      precondition(view.performSemanticUndo() && view.string == "• Alp\u{2028}ha\n• Beta")
+    }
+    run(nil, "• Parent\n• Alp\u{2028}ha", 16) { view in
+      view.insertTab(nil)
+      precondition(view.string == "• Parent\n  • Alp\u{2028}ha" && view.selectedRange().location == 18)
+      view.insertBacktab(nil)
+      precondition(view.string == "• Parent\n• Alp\u{2028}ha" && view.selectedRange().location == 16)
     }
     run("L01", "1. Alpha\n2. Beta\n3. Gamma", 5, 0, nil, enter)
     run("L02", "• Alpha\n• Beta", 10, 0, nil, back)

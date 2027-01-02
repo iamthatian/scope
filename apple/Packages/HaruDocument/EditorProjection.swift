@@ -168,7 +168,7 @@
       repeat {
         guard index < current.blocks.count else { return false }
         let block = current.blocks[index]
-        let line = text.lineRange(for: NSRange(location: cursor, length: 0))
+        let line = text.paragraphRange(for: NSRange(location: cursor, length: 0))
         let oldPrefix = draft.markerLengths[block.id + ":p"] ?? 0
         let newPrefix = ListProjection.at(cursor, in: part)?.preamble.length ?? 0
         let end = original + block.text.utf16.count

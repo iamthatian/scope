@@ -92,6 +92,22 @@ struct Lists {
     expect("# a\nsecret\n# b")
     view.navigate("secret", first: true)
     precondition(starts() == [0, 4, 11])
+    reset("intro\n# a\nfirst\n# b\nsecond\n# c", after: "intro\n#")
+    view.toggleFold()
+    view.setSelectedRange(NSRange(location: 17, length: 0))
+    view.toggleFold()
+    precondition(view.folds.count == 2)
+    view.setSelectedRange(NSRange(location: 0, length: 0))
+    type("X")
+    precondition(Set(view.folds.keys) == [7, 17])
+    view.loadProjection("Y" + view.string)
+    precondition(Set(view.folds.keys) == [8, 18])
+    view.navigate("missing", first: true)
+    precondition(view.folds.count == 2)
+    view.navigate("second", first: true)
+    precondition(Set(view.folds.keys) == [8])
+    precondition(!view.shouldChangeText(in: NSRange(location: 13, length: 0), replacementString: "z"))
+    precondition(view.folds.isEmpty)
     reset("")
     precondition(view.performEdit("formula"))
     precondition(
@@ -855,10 +871,95 @@ struct Lists {
       table.frame.size.width = 320
       table.recomputeLayoutNow()
       precondition(responder is NSTextView && window.firstResponder === responder, "Resize lost cell focus")
+      checkCellEditing(table, attachment: attachment, window: window)
       window.orderOut(nil)
     }
 
     print("PASS AppKit list shortcuts, IME composition, bidi selection, native embeds and commands")
+  }
+
+  @MainActor static func checkCellEditing(
+    _ table: HaruTableView, attachment: HaruTableAttachment, window: NSWindow
+  ) {
+    let editor = window.firstResponder as! NSTextView
+    var commits = 0
+    attachment.onCommit = { [weak attachment] updated in
+      commits += 1
+      attachment?.table = updated
+    }
+    defer { attachment.onCommit = nil }
+    let middle = HaruTableCellPos(row: 1, col: 0)
+    let wrapped = String(repeating: "😅 e\u{301} abc ", count: 40)
+    table.beginEditing(cell: middle, initialText: wrapped)
+    let caret = NSRange(location: wrapped.utf16.count / 2, length: 0)
+    for arrow in [#selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:))] {
+      editor.setSelectedRange(caret)
+      editor.doCommand(by: arrow)
+      precondition(editor.string == wrapped && editor.selectedRange() != caret && commits == 0,
+        "Wrapped arrow should move inside the cell")
+    }
+    table.beginEditing(cell: middle, initialText: "😅\nsecond")
+    editor.setSelectedRange(NSRange(location: 0, length: 2))
+    editor.doCommand(by: #selector(NSResponder.moveUp(_:)))
+    precondition(editor.string == "😅\nsecond")
+    editor.setSelectedRange(NSRange(location: 2, length: 0))
+    editor.doCommand(by: #selector(NSResponder.moveUp(_:)))
+    precondition(editor.string == "A", "UTF-16 caret before newline should move to header")
+    editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
+    precondition(editor.string == "😅\nsecond")
+    let bold = RichRun.key("bold")
+    let italic = RichRun.key("italic")
+    let commandB = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+      timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "b",
+      charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11)!
+    for marked in [0, 1] {
+      table.beginEditing(cell: middle, initialText: "ab")
+      let storage = editor.textStorage!
+      let both = NSRange(location: 0, length: 2)
+      storage.addAttribute(bold, value: "1", range: NSRange(location: marked, length: 1))
+      storage.addAttribute(italic, value: "1", range: both)
+      editor.setSelectedRange(both)
+      precondition(editor.performKeyEquivalent(with: commandB))
+      for index in 0...1 {
+        precondition(storage.attribute(bold, at: index, effectiveRange: nil) != nil)
+        precondition(storage.attribute(italic, at: index, effectiveRange: nil) != nil)
+      }
+      editor.setSelectedRange(both)
+      precondition(editor.performKeyEquivalent(with: commandB))
+      for index in 0...1 {
+        precondition(storage.attribute(bold, at: index, effectiveRange: nil) == nil)
+      }
+    }
+    table.beginEditing(cell: middle, initialText: "a")
+    precondition(editor.performKeyEquivalent(with: commandB))
+    editor.insertText("b", replacementRange: editor.selectedRange())
+    precondition(editor.textStorage!.attribute(bold, at: 1, effectiveRange: nil) != nil)
+    let before = commits
+    let board = attachment.editorBoard
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    board.setString("A\tB\r\n\r\nC\tD\r\n", forType: Formatting.tsvType)
+    attachment.isEditable = false
+    editor.paste(nil)
+    precondition(editor.string == "ab" && commits == before)
+    attachment.isEditable = true
+    editor.paste(nil)
+    precondition(window.firstResponder === table && commits == before + 1)
+    precondition(attachment.table.cell(row: 2, col: 0).text.isEmpty)
+    precondition(attachment.table.cell(row: 2, col: 1).text.isEmpty)
+    precondition(attachment.table.cell(row: 3, col: 1).text == "D" && attachment.table.totalRowCount == 4)
+    board.clearContents()
+    board.setString("**X**", forType: .string)
+    table.paste(nil)
+    precondition(attachment.table.cell(row: 1, col: 0).text == "**X**" && commits == before + 2)
+    board.clearContents()
+    board.setString("1\t2\n\n3\t4\n", forType: .string)
+    table.paste(nil)
+    precondition(commits == before + 3 && attachment.table.cell(row: 3, col: 1).text == "4")
+    precondition(attachment.table.cell(row: 2, col: 1).text.isEmpty)
+    precondition(HaruTableBlock.fromTSV("A\n\nB\n") == [["A"], [""], ["B"]])
+    precondition(HaruTableBlock.fromTSV("A\n\n") == [["A"], [""]])
+    precondition(HaruTableBlock.fromTSV("A") == nil)
   }
 
   @MainActor static func runAuditRegressions() {

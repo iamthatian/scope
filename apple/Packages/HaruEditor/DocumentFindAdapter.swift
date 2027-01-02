@@ -124,7 +124,7 @@ extension ListTextView {
   func scrollSearchMatchToVisible(_ range: NSRange) {
     let docLength = (string as NSString).length
     guard range.location >= 0, NSMaxRange(range) <= docLength else { return }
-    unfold()
+    revealFold(containing: range)
 
     guard let layoutManager = textLayoutManager,
       let contentManager = layoutManager.textContentManager,

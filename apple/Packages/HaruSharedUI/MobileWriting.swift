@@ -573,6 +573,11 @@
         return super.cut(sender)
       }
       if writeSelectionToPasteboard() {
+        if let session = delegate as? WritingSession, !session.source,
+          let patch = ListProjection.deletion(in: textStorage, selection: selectedRange, projection: projection) {
+          session.applyReplacement(self, patch, origin: .cut, intent: .cut)
+          return
+        }
         (delegate as? WritingSession)?.activeCutIntent = true
         insertText("")
         (delegate as? WritingSession)?.activeCutIntent = false
@@ -821,18 +826,29 @@
       return true
     }
 
-    /// Moves the touched block one structural unit up or down (context-menu equivalent).
+    /// Bind a menu command to the original session and generation. A different
+    /// item may occupy exactly the same range after an edit.
+    func structuralMenuMove(_ block: BlockDropResolver.StructuralBlock, direction: Int,
+      in view: UITextView) -> @MainActor () -> Bool {
+      let generation = transactions.generation
+      return { [weak self, weak view] in
+        guard let self, let view, self.view === view, self.transactions.generation == generation,
+          !self.source, view.isEditable, view.markedTextRange == nil,
+          let destination = BlockDropResolver.adjacentMoveDestination(
+            for: block, direction: direction, in: view.textStorage,
+            logicalLength: HaruBlockSentinel.logicalLength(of: view.textStorage))
+        else { return false }
+        return self.moveStructuralRange(block.moveRange, to: destination, in: view)
+      }
+    }
+
     @discardableResult
-    @MainActor func moveStructuralBlock(at offset: Int, direction: Int, in view: UITextView) -> Bool {
-      let storage = view.textStorage
-      let logicalLength = HaruBlockSentinel.logicalLength(of: storage)
-      guard let block = BlockDropResolver.structuralBlock(
-        at: min(max(0, offset), max(0, logicalLength - 1)),
-        in: storage, logicalLength: logicalLength, isEditable: view.isEditable),
-        let destination = BlockDropResolver.adjacentMoveDestination(
-          for: block, direction: direction, in: storage, logicalLength: logicalLength)
+    func moveStructuralBlock(at offset: Int, direction: Int, in view: UITextView) -> Bool {
+      let logicalLength = HaruBlockSentinel.logicalLength(of: view.textStorage)
+      guard offset >= 0, offset < logicalLength,
+        let block = BlockDropResolver.structuralBlock(at: offset, in: view.textStorage, logicalLength: logicalLength)
       else { return false }
-      return moveStructuralRange(block.moveRange, to: destination, in: view)
+      return structuralMenuMove(block, direction: direction, in: view)()
     }
 
     @Published var source = false {
@@ -1015,9 +1031,8 @@
         : ns.lineRange(for: NSRange(location: caret, length: 0)).location
       guard probe < limit else { return false }
       for kind in ["fence", "quote"] {
-        var block = NSRange()
-        guard let value = storage.attribute(RichRun.key(kind), at: probe, longestEffectiveRange: &block,
-          in: NSRange(location: 0, length: limit)) as? String,
+        guard let value = storage.attribute(RichRun.key(kind), at: probe, effectiveRange: nil) as? String,
+          let block = BlockDropResolver.cardRange(at: probe, in: storage, logicalLength: limit),
           storage.attribute(RichRun.key("payload"), at: probe, effectiveRange: nil) == nil
         else { continue }
         if value == "mermaid-source" || value == "latex-source" {
@@ -1053,9 +1068,7 @@
         case .code(let language) = RichDocument.insertionContext(in: storage, at: view.selectedRange.location)
       else { return false }
       let probe = view.selectedRange.location < limit ? view.selectedRange.location : limit - 1
-      var block = NSRange()
-      guard storage.attribute(RichRun.key("fence"), at: probe, longestEffectiveRange: &block,
-        in: NSRange(location: 0, length: limit)) != nil,
+      guard let block = BlockDropResolver.cardRange(at: probe, in: storage, logicalLength: limit),
         storage.attribute(RichRun.key("payload"), at: probe, effectiveRange: nil) == nil
       else { return false }
       let base = (view as? BodyTextView)?.writingFont ?? .preferredFont(forTextStyle: .body)
@@ -1501,27 +1514,19 @@
       }
       let storage = textView.textStorage
       let logicalLength = HaruBlockSentinel.logicalLength(of: storage)
-      guard logicalLength > 0,
+      guard range.location >= 0, range.location < logicalLength,
         let block = BlockDropResolver.structuralBlock(
-          at: min(max(0, range.location), logicalLength - 1),
-          in: storage, logicalLength: logicalLength, isEditable: true)
+          at: range.location, in: storage, logicalLength: logicalLength),
+        NSMaxRange(range) <= NSMaxRange(block.moveRange)
       else { return UIMenu(children: suggestedActions) }
       var actions = suggestedActions
-      if BlockDropResolver.adjacentMoveDestination(
-        for: block, direction: -1, in: storage, logicalLength: logicalLength) != nil
-      {
-        actions.append(UIAction(title: "Move Block Up", image: UIImage(systemName: "arrow.up")) { [weak self, weak textView] _ in
-          guard let self, let textView else { return }
-          self.moveStructuralBlock(at: range.location, direction: -1, in: textView)
-        })
-      }
-      if BlockDropResolver.adjacentMoveDestination(
-        for: block, direction: 1, in: storage, logicalLength: logicalLength) != nil
-      {
-        actions.append(UIAction(title: "Move Block Down", image: UIImage(systemName: "arrow.down")) { [weak self, weak textView] _ in
-          guard let self, let textView else { return }
-          self.moveStructuralBlock(at: range.location, direction: 1, in: textView)
-        })
+      for direction in [-1, 1] {
+        guard BlockDropResolver.adjacentMoveDestination(
+          for: block, direction: direction, in: storage, logicalLength: logicalLength) != nil else { continue }
+        let title = direction < 0 ? "Move Block Up" : "Move Block Down"
+        let image = UIImage(systemName: direction < 0 ? "arrow.up" : "arrow.down")
+        let move = structuralMenuMove(block, direction: direction, in: textView)
+        actions.append(UIAction(title: title, image: image) { _ in _ = move() })
       }
       return UIMenu(children: actions)
     }
@@ -1641,6 +1646,13 @@
           applyReplacement(view, patch)
           sanitizeTypingAttributes(in: view)
         }
+        return false
+      }
+      if !source, view.isEditable, view.markedTextRange == nil, compositionOrigin == nil,
+        text.isEmpty, range.length > 0, range == view.selectedRange, let body = view as? BodyTextView,
+        let patch = ListProjection.deletion(in: view.textStorage, selection: range, projection: body.projection) {
+        applyReplacement(view, patch)
+        sanitizeTypingAttributes(in: view)
         return false
       }
       changed = NSRange(location: range.location, length: text.utf16.count)
@@ -2452,6 +2464,17 @@
       session.textViewDidChange(view)
     }
 
+    do {
+      let body = "9. A\n10. B\n11. C\n1. D"
+      let (view, session) = make(body, runs: [])
+      let target = NSRange(location: 0, length: 5)
+      view.selectedRange = target
+      send("", to: view, session: session)
+      precondition(logical(view) == "9. B\n10. C\n1. D" && view.selectedRange == NSRange(location: 3, length: 0))
+      precondition(session.performSemanticUndo() && logical(view) == body && view.selectedRange == target)
+      precondition(session.performSemanticRedo() && logical(view) == "9. B\n10. C\n1. D")
+    }
+
     // 1. Code double-Return escape, typing, and semantic undo/redo via UIKit undoManager.
     do {
       let (view, session) = make("let a = 1", runs: [
@@ -2666,6 +2689,24 @@
     }
     func logical(_ view: UITextView) -> String {
       HaruBlockSentinel.logicalString(of: view.textStorage)
+    }
+
+    do {
+      let (list, owner) = make("• Parent\n  • A\n  • B\n• Next\n• Last")
+      let child = BlockDropResolver.structuralBlock(at: 9, in: list.textStorage,
+        logicalLength: HaruBlockSentinel.logicalLength(of: list.textStorage))!
+      let move = owner.structuralMenuMove(child, direction: 1, in: list)
+      if #available(iOS 16.0, *) {
+        let menu = owner.textView(list, editMenuForTextIn: child.blockRange, suggestedActions: [])
+        precondition(menu?.children.map(\.title) == ["Move Block Down"])
+        let both = owner.textView(list, editMenuForTextIn: NSRange(location: 9, length: 12), suggestedActions: [])
+        precondition(both?.children.isEmpty == true)
+      }
+      precondition(move())
+      precondition(logical(list) == "• Parent\n  • B\n  • A\n• Next\n• Last")
+      precondition(!move(), "The stale menu must not move B in place of A")
+      precondition(!owner.moveStructuralBlock(at: 15, direction: 1, in: list))
+      precondition(owner.editorHistory.undoDepth == 1)
     }
 
     let body = "Alpha\n\n   \n• Parent\n  • Child\nHeading"

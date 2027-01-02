@@ -780,7 +780,6 @@ struct WritingView: NSViewRepresentable {
       guard let view, !view.hasMarkedText(),
         let query = library.consumeSearchMatch(for: row.id), !query.isEmpty
       else { return }
-      view.unfold()
       view.navigate(query, first: true)
     }
   }

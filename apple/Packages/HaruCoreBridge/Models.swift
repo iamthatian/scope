@@ -1297,7 +1297,7 @@ struct RichDocument: Equatable {
     if startsParagraph {
       paragraphStart = loc
     } else {
-      paragraphStart = ns.lineRange(for: NSRange(location: min(loc, length - 1), length: 0)).location
+      paragraphStart = ns.paragraphRange(for: NSRange(location: min(loc, length - 1), length: 0)).location
     }
 
     // Semantic block membership is stored per character. For an empty
@@ -1326,7 +1326,7 @@ struct RichDocument: Equatable {
     {
       return .code(language: lang)
     }
-    let line = ns.lineRange(for: NSRange(location: paragraphStart, length: 0))
+    let line = ns.paragraphRange(for: NSRange(location: paragraphStart, length: 0))
     let contentEnd = line.length > 0 && ns.character(at: NSMaxRange(line) - 1) == 10
       ? NSMaxRange(line) - 1 : NSMaxRange(line)
     if let level = (attrs[RichRun.key("heading")] as? String).flatMap(Int.init) {

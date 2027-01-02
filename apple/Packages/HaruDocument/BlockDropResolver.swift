@@ -27,6 +27,52 @@ import Foundation
     let gapIndex: Int
   }
 
+  private struct Card: Equatable {
+    let key: String
+    let value: String
+    let id: String?
+  }
+
+  private static func card(at start: Int, in storage: NSAttributedString) -> Card? {
+    let attrs = storage.attributes(at: start, effectiveRange: nil)
+    guard attrs[RichRun.key("payload")] == nil else { return nil }
+    let id = attrs[RichRun.key("blockId")] as? String
+    if let language = attrs[RichRun.key("fence")] as? String {
+      return Card(key: "fence", value: language, id: id)
+    }
+    guard let quote = attrs[RichRun.key("quote")] as? String,
+      attrs[RichRun.key("tableHeader")] == nil, attrs[RichRun.key("tableRow")] == nil else { return nil }
+    let parts = quote.split(separator: "#", maxSplits: 1)
+    let kind = parts.first.map(String.init) ?? quote
+    let callout = ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"].contains(kind)
+    return Card(key: "quote", value: callout ? kind : "", id: id ?? parts.dropFirst().first.map(String.init))
+  }
+
+  /// Compare paragraph starts, since the separator can be outside the mark.
+  /// Drag owns that separator while editing owns only the marked text.
+  static func cardRange(at offset: Int, in storage: NSAttributedString, logicalLength: Int,
+    includingSeparator: Bool = false) -> NSRange? {
+    guard offset >= 0, offset < logicalLength else { return nil }
+    let text = (storage as? NSMutableAttributedString)?.mutableString ?? (storage.string as NSString)
+    let line = logicalLineRange(at: offset, in: text, logicalLength: logicalLength)
+    guard let target = card(at: line.location, in: storage) else { return nil }
+    var start = line.location
+    var end = NSMaxRange(line)
+    while start > 0 {
+      let prev = logicalLineRange(at: start - 1, in: text, logicalLength: logicalLength)
+      guard card(at: prev.location, in: storage) == target else { break }
+      start = prev.location
+    }
+    while end < logicalLength, card(at: end, in: storage) == target {
+      end = NSMaxRange(logicalLineRange(at: end, in: text, logicalLength: logicalLength))
+    }
+    if !includingSeparator, text.character(at: end - 1) == 10,
+      storage.attribute(RichRun.key(target.key), at: end - 1, effectiveRange: nil) == nil {
+      end -= 1
+    }
+    return NSRange(location: start, length: end - start)
+  }
+
   /// Partitions `0..<logicalLength` into canonical visual blocks, grouping contiguous
   /// multi-line `quote` (callout) and `fence` (code) blocks into single units.
   static func visualBlocks(in storage: NSAttributedString, logicalLength: Int) -> [VisualBlock] {
@@ -34,9 +80,10 @@ import Foundation
     let text = (storage as? NSTextStorage)?.mutableString ?? (storage.string as NSString)
     let limit = min(logicalLength, text.length)
     var lines: [VisualBlock] = []
+    var previousCard: Card?
     var cursor = 0
     while cursor < limit {
-      let rawLine = text.lineRange(for: NSRange(location: cursor, length: 0))
+      let rawLine = text.paragraphRange(for: NSRange(location: cursor, length: 0))
       let clampedEnd = min(NSMaxRange(rawLine), limit)
       let line = NSRange(location: rawLine.location, length: max(0, clampedEnd - rawLine.location))
       guard line.length > 0 else { break }
@@ -44,31 +91,11 @@ import Foundation
       let contentLen = endsNL ? line.length - 1 : line.length
       let content = NSRange(location: line.location, length: contentLen)
       let isEmpty = contentLen == 0
-      let isAtomic: Bool
-      let container: String?
-      if !isEmpty {
-        let hasAttachment = storage.attribute(.attachment, at: line.location, effectiveRange: nil) != nil
-          && contentLen == 1
-        let hasRule = storage.attribute(RichRun.key("rule"), at: line.location, effectiveRange: nil) != nil
-        isAtomic = hasAttachment || hasRule
-        if storage.attribute(RichRun.key("fence"), at: line.location, effectiveRange: nil) != nil {
-          container = "fence"
-        } else if storage.attribute(RichRun.key("quote"), at: line.location, effectiveRange: nil) != nil {
-          container = "quote"
-        } else {
-          container = nil
-        }
-      } else {
-        isAtomic = false
-        if storage.attribute(RichRun.key("fence"), at: line.location, effectiveRange: nil) != nil {
-          container = "fence"
-        } else if storage.attribute(RichRun.key("quote"), at: line.location, effectiveRange: nil) != nil {
-          container = "quote"
-        } else {
-          container = nil
-        }
-      }
-      if let container, let last = lines.last, last.containerKey == container {
+      let hasAttachment = contentLen == 1 && storage.attribute(.attachment, at: line.location, effectiveRange: nil) != nil
+      let isAtomic = hasAttachment || (!isEmpty && storage.attribute(RichRun.key("rule"), at: line.location, effectiveRange: nil) != nil)
+      let current = card(at: line.location, in: storage)
+      let container = current?.key
+      if let current, current == previousCard, let last = lines.last {
         let merged = NSRange(
           location: last.range.location,
           length: NSMaxRange(line) - last.range.location
@@ -87,6 +114,7 @@ import Foundation
           isEmpty: isEmpty, isAtomic: isAtomic, containerKey: container
         ))
       }
+      previousCard = current
       cursor = NSMaxRange(line)
     }
     return lines
@@ -363,10 +391,10 @@ import Foundation
       if text.character(at: logicalLength - 1) == 10 {
         return NSRange(location: logicalLength, length: 0)
       }
-      let raw = text.lineRange(for: NSRange(location: logicalLength - 1, length: 0))
+      let raw = text.paragraphRange(for: NSRange(location: logicalLength - 1, length: 0))
       return NSRange(location: raw.location, length: min(NSMaxRange(raw), logicalLength) - raw.location)
     }
-    let raw = text.lineRange(for: NSRange(location: clamped, length: 0))
+    let raw = text.paragraphRange(for: NSRange(location: clamped, length: 0))
     return NSRange(location: raw.location, length: min(NSMaxRange(raw), logicalLength) - raw.location)
   }
 
@@ -476,10 +504,30 @@ import Foundation
     in storage: NSAttributedString,
     logicalLength: Int
   ) -> Int? {
-    let units = structuralUnits(in: storage, logicalLength: logicalLength)
-    guard let idx = units.firstIndex(where: { $0.blockRange == source.blockRange || NSLocationInRange(source.blockRange.location, $0.moveRange) }) else {
+    guard direction == -1 || direction == 1,
+      structuralBlock(at: source.blockRange.location, in: storage, logicalLength: logicalLength) == source
+    else { return nil }
+    let text = (storage as? NSMutableAttributedString)?.mutableString ?? (storage.string as NSString)
+    if source.kind == .list, let item = listMarkerInfo(in: source.blockRange, text: text), item.indent > 0 {
+      // A preceding sibling may end in descendants. Never walk past a
+      // shallower row or a break in the list to find another parent’s child.
+      var cursor = direction < 0 ? source.blockRange.location : NSMaxRange(source.moveRange)
+      while direction < 0 ? cursor > 0 : cursor < logicalLength {
+        let line = logicalLineRange(at: direction < 0 ? cursor - 1 : cursor, in: text, logicalLength: logicalLength)
+        guard let info = listMarkerInfo(in: line, text: text), info.indent >= item.indent else { return nil }
+        if direction < 0, info.indent > item.indent {
+          cursor = line.location
+          continue
+        }
+        guard info.indent == item.indent, info.isMarker,
+          let sibling = structuralBlock(at: line.location, in: storage, logicalLength: logicalLength),
+          sibling.kind == .list else { return nil }
+        return direction < 0 ? sibling.moveRange.location : NSMaxRange(sibling.moveRange)
+      }
       return nil
     }
+    let units = structuralUnits(in: storage, logicalLength: logicalLength)
+    guard let idx = units.firstIndex(of: source) else { return nil }
     if direction < 0 {
       guard idx > 0 else { return nil }
       return units[idx - 1].blockRange.location
@@ -513,17 +561,6 @@ import Foundation
       let len = min(max(0, range.length), logicalLength - loc)
       return NSRange(location: loc, length: len)
     }
-    func attrSpan(_ key: String) -> NSRange {
-      var span = line
-      if let attrLoc {
-        _ = storage.attribute(RichRun.key(key), at: attrLoc, longestEffectiveRange: &span,
-          in: NSRange(location: 0, length: storage.length))
-      }
-      // A container mark can stop before its final paragraph separator.
-      // Move that separator too, including when the source starts at zero.
-      return clamp(text.lineRange(for: span))
-    }
-
     var kind: SemanticBlocks.Kind
     var moveUnit: BlockSchema.MoveUnit
     var blockRange = clamp(line)
@@ -534,7 +571,7 @@ import Foundation
       storage.attribute(RichRun.key("fence"), at: attrLoc, effectiveRange: nil) != nil,
       storage.attribute(RichRun.key("payload"), at: attrLoc, effectiveRange: nil) == nil
     {
-      let span = attrSpan("fence")
+      guard let span = cardRange(at: attrLoc, in: storage, logicalLength: logicalLength, includingSeparator: true) else { return nil }
       kind = .code
       moveUnit = .node
       blockRange = span
@@ -550,7 +587,7 @@ import Foundation
     } else if let attrLoc,
       storage.attribute(RichRun.key("quote"), at: attrLoc, effectiveRange: nil) != nil
     {
-      let span = attrSpan("quote")
+      guard let span = cardRange(at: attrLoc, in: storage, logicalLength: logicalLength, includingSeparator: true) else { return nil }
       kind = .quote
       moveUnit = .subtree
       blockRange = span

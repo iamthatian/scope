@@ -403,9 +403,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     if richEditing, !hasMarkedText(), let storage = textStorage, storage.length > 0 {
       let sel = selectedRange()
       let probe = sel.location < storage.length ? sel.location : max(0, sel.location - 1)
-      if RichDocument.isCode(storage, at: probe) {
-        var blockRange = NSRange()
-        _ = storage.attribute(RichRun.key("fence"), at: probe, longestEffectiveRange: &blockRange, in: NSRange(location: 0, length: storage.length))
+      if RichDocument.isCode(storage, at: probe),
+        let blockRange = BlockDropResolver.cardRange(at: probe, in: storage, logicalLength: HaruBlockSentinel.logicalLength(of: storage)) {
         if sel != blockRange {
           setSelectedRange(blockRange)
           return
@@ -451,9 +450,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     let base = baseFont ?? font ?? HaruDocumentTypography.bodyFont()
     let bodyAttrs = HaruDocumentTypography.defaultTypingAttributes(base: base)
     for kind in ["fence", "quote"] {
-      var block = NSRange()
-      guard let value = storage.attribute(RichRun.key(kind), at: probe, longestEffectiveRange: &block,
-        in: NSRange(location: 0, length: limit)) as? String,
+      guard let value = storage.attribute(RichRun.key(kind), at: probe, effectiveRange: nil) as? String,
+        let block = BlockDropResolver.cardRange(at: probe, in: storage, logicalLength: limit),
         storage.attribute(RichRun.key("payload"), at: probe, effectiveRange: nil) == nil else { continue }
       if repeatKey { return true }
       if value == "mermaid-source" || value == "latex-source" {
@@ -600,9 +598,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     // Routing already selected the original responder or its replacement.
     let targetBookmark = isUndo ? event.selectionBefore : event.selectionAfter
     let clamped = targetBookmark.clamped(to: HaruBlockSentinel.logicalLength(of: storage))
-    if let range = clamped.nsRange, NSMaxRange(range) <= storage.length {
-      setSelectedRange(range)
-    }
+    defer { selectionCoordinator.replayAnchor = nil }
+    restoreHistorySelection(clamped)
 
     guard let state = transactions.finishSemanticReplay(serial: layoutEditSerial) else {
       replaySpan = nil
@@ -705,7 +702,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       let storage = textStorage, offset >= 0, offset < storage.length,
       storage.attribute(.attachment, at: offset, effectiveRange: nil) as? HaruEmbedAttachment === embed else { return }
     projection.bindOccurrences(in: storage)
-    let sel = SelectionBookmark(range: selectedRange())
+    let sel = historyBookmark()
     editorHistory.record(
       origin: .userDrag,
       intent: .resizeAttachment,
@@ -958,7 +955,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
           policy: .coalesce,
           operation: .replaceText(TextReplacementOp(range: origin.range, removed: origin.removed, inserted: inserted)),
           selectionBefore: origin.selectionBefore,
-          selectionAfter: SelectionBookmark(range: selectedRange())
+          selectionAfter: historyBookmark()
         )
       }
     } else {
@@ -1232,6 +1229,46 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     return true
   }
   private(set) var folds: [Int: Writing.Fold] = [:]
+  private var foldedBody: String?
+
+  /// Disclosure triangles are native lines, distinct from semantic headings.
+  /// Remap unchanged sections and reveal a changed one instead of hiding a
+  /// different paragraph at its previous offset.
+  private func reconcileFolds() {
+    guard let old = foldedBody, !folds.isEmpty, let storage = textStorage else { return }
+    let body = HaruBlockSentinel.logicalString(of: storage)
+    guard !Writing.sameText(old, body) else { return }
+    let edits = Writing.positionMaps(from: old, to: body)
+    let text = body as NSString
+    var next: [Int: Writing.Fold] = [:]
+    for var fold in folds.values {
+      var intact = true
+      for edit in edits {
+        if NSMaxRange(edit.removed) <= fold.header {
+          let delta = edit.insertedLength - edit.removed.length
+          fold = Writing.Fold(header: fold.header + delta, start: fold.start + delta, end: fold.end + delta)
+        } else if edit.removed.location < fold.end {
+          intact = false
+          break
+        }
+      }
+      guard intact, fold.end <= text.length,
+        fold.header == 0 || text.character(at: fold.header - 1) == 10 else { continue }
+      next[fold.header] = fold
+    }
+    folds = next
+    refreshFolds()
+  }
+
+  @discardableResult func revealFold(containing range: NSRange) -> Bool {
+    let previous = folds.count
+    folds = folds.filter { _, fold in
+      range.location >= fold.end || (range.location < fold.start && NSMaxRange(range) <= fold.start)
+    }
+    guard folds.count != previous else { return false }
+    refreshFolds()
+    return true
+  }
   func textContentManager(
     _ manager: NSTextContentManager, shouldEnumerate element: NSTextElement,
     options: NSTextContentManager.EnumerationOptions
@@ -1259,6 +1296,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     refreshFolds()
   }
   private func refreshFolds() {
+    foldedBody = folds.isEmpty ? nil : textStorage.map { HaruBlockSentinel.logicalString(of: $0) }
     guard let layout = textLayoutManager, let manager = layout.textContentManager else { return }
     if folds.isEmpty {
       if manager.delegate === self { manager.delegate = nil }
@@ -1266,12 +1304,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       manager.delegate = self
     }
     manager.performEditingTransaction { layout.invalidateLayout(for: manager.documentRange) }
-    let trace = HaruEditorTrace.begin("ensureLayout")
-    HaruEditorTrace.count("ensureLayout.calls")
-    HaruEditorTrace.count(
-      "ensureLayout.requestedCharacters", UInt64(textStorage?.length ?? 0))
-    layout.ensureLayout(for: manager.documentRange)
-    trace.end()
+    if let viewport = layout.textViewportLayoutController.viewportRange {
+      layout.ensureLayout(for: viewport)
+    }
     needsDisplay = true
   }
 
@@ -2151,7 +2186,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     else { return }
     projection.bindOccurrences(in: storage)
     let previous = attachment.table
-    let savedSelection = SelectionBookmark(range: selectedRange())
+    let savedSelection = historyBookmark()
     writeTablePayload(updated, to: attachment)
     if undoable && allowsUndo && previous != updated {
       editorHistory.record(
@@ -2165,7 +2200,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
           after: updated
         )),
         selectionBefore: savedSelection,
-        selectionAfter: SelectionBookmark(range: selectedRange())
+        selectionAfter: historyBookmark()
       )
     }
   }
@@ -2304,6 +2339,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   /// Clears per-record revision tracking when this view is rebound to a different record.
   func resetDocumentRevisionTracking(documentID: UUID? = nil) {
+    unfold()
     lastCopy = nil
     acceptedRevision = nil
     knownDurableRevision = nil
@@ -2507,6 +2543,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       self.breakUndoCoalescing()
       self.editorHistory.projectHistory(from: HaruBlockSentinel.logicalString(of: storage), to: doc.body)
     }, restore: { [self] selection in
+      reconcileFolds()
       // AppKit retains the previous selection's typing attributes when a
       // document is cleared. A new empty document must start unformatted.
       if storage.length == 0 {
@@ -2615,7 +2652,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       previousRuns.append(AttributeChangeOp.Span(range: subrange, value: value))
     }
     let savedSelection = selectedRange()
-    let selectionBefore = SelectionBookmark(range: savedSelection)
+    let selectionBefore = historyBookmark()
     pendingNativeEdit = nil
     beginCommand(origin: .userToolbar, intent: .formatting, policy: .isolate)
     defer { endCommand() }
@@ -2654,7 +2691,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
           after: afterRuns
         )),
         selectionBefore: selectionBefore,
-        selectionAfter: SelectionBookmark(range: selectedRange())
+        selectionAfter: historyBookmark()
       )
     }
     didChangeText()
@@ -2760,7 +2797,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     guard isEditable, !hasMarkedText(), let storage = textStorage else { return }
     let observer = caretJumpObserver
     let beforeScroll = observer != nil ? currentScrollOrigin() : .zero
-    let selectionBefore = SelectionBookmark(range: selectedRange())
+    let selectionBefore = historyBookmark()
     pendingNativeEdit = nil
     removeTrailingSentinelIfTouchingEOF(patch.range)
     guard patch.valid(in: storage) else {
@@ -2824,7 +2861,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
           inserted: patch.content, identityChange: patch.identityChange
         )),
         selectionBefore: selectionBefore,
-        selectionAfter: SelectionBookmark(range: selectedRange())
+        selectionAfter: historyBookmark()
       )
     }
     let preDidChangeRect = observer != nil ? (caretSelectionRect(for: patch.selection) ?? .zero) : .zero
@@ -2954,12 +2991,12 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     guard textChanged || embedsChanged
       || projection.needsAttachmentRefresh(embeds, in: storage, describe: describeAttachment) else { return }
     if textChanged {
-      unfold()
       removeTrailingSentinel()
       let range = Writing.project(selectedRange(), from: string, to: body)
       breakUndoCoalescing()
       editorHistory.projectHistory(from: string, to: body)
       string = body
+      reconcileFolds()
       bumpDocumentRevision()
       invalidateSemanticRuns()
       layoutEditSerial &+= 1
@@ -2976,10 +3013,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
 
   func navigate(_ query: String, backward: Bool = false, first: Bool = false) {
     guard !hasMarkedText() else { return }
-    unfold()
     let selection = selectedRange()
     let cursor = first ? 0 : (backward ? selection.location : NSMaxRange(selection))
     if let hit = Writing.occurrence(query, in: string, from: cursor, backward: backward) {
+      revealFold(containing: hit)
       setSelectedRange(hit)
       scrollRangeToVisible(hit)
       if !first { window?.makeFirstResponder(self) }
@@ -3217,6 +3254,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       requestedSelection = nil
       setSelectedRange(selection)
     }
+    reconcileFolds()
     commitPendingNativeHistory()
     let transaction = transactions.commit(selection: selectedRange(), changed: span, history: undoManager)
     unpublished = transaction
@@ -3398,25 +3436,13 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     if richEditing && range.length == logicalLen {
       applyReplacement(EditorReplacement(range, NSAttributedString(string: ""), select: false),
         removedSnapshot: lastCopy?.snapshot, origin: .cut, intent: .cut, policy: .isolate)
-    } else if richEditing, isProseCut(storage.mutableString, range) {
-      applyReplacement(EditorReplacement(range, NSAttributedString(string: ""), select: false),
-        origin: .cut, intent: .cut, policy: .isolate)
+    } else if richEditing, !sourceMode,
+      let patch = ListProjection.deletion(in: storage, selection: range, projection: projection) {
+      applyReplacement(patch, origin: .cut, intent: .cut, policy: .isolate)
+      sanitizeTypingAttributes()
     } else {
       replaceListText("", in: range, origin: .cut, intent: .cut, policy: .isolate)
     }
-  }
-  // Cutting inside a prose line cannot change sibling numbering. Keep
-  // paragraph joins, empty lines and edits that expose a marker on the
-  // normalization path, without sending the whole document for ordinary cuts.
-  private func isProseCut(_ text: NSString, _ range: NSRange) -> Bool {
-    var start = 0, end = 0
-    text.getLineStart(&start, end: nil, contentsEnd: &end, for: NSRange(location: range.location, length: 0))
-    guard NSMaxRange(range) <= end, end - start <= 4096 else { return false }
-    let line = text.substring(with: NSRange(location: start, length: end - start))
-    let after = (line as NSString).replacingCharacters(
-      in: NSRange(location: range.location - start, length: range.length), with: "")
-    return !after.trimmingCharacters(in: .whitespaces).isEmpty
-      && ListMarker.read(line) == nil && ListMarker.read(after) == nil
   }
 
   var attach: ((Data, String) -> Void)?
@@ -3692,8 +3718,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   func jumpToHeading(_ offset: Int) {
     guard !hasMarkedText(), offset >= 0, offset <= string.utf16.count else { return }
     window?.makeFirstResponder(self)
-    unfold()
     let range = NSRange(location: offset, length: 0)
+    revealFold(containing: range)
     setSelectedRange(range)
     scrollRangeToVisible(range)
   }
@@ -3818,7 +3844,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     policy: HistoryPolicy = .isolate
   ) {
     guard let change = Writing.commandChange(from: string, to: result), let storage = textStorage else { return }
-    let selectionBefore = SelectionBookmark(range: selectedRange())
+    let selectionBefore = historyBookmark()
     let removed = storage.attributedSubstring(from: change.range)
     pendingNativeEdit = nil
     beginCommand(origin: origin, intent: intent, policy: policy)
@@ -3893,13 +3919,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     if richEditing, !sourceMode, !applying, !hasMarkedText(), replay == nil,
       !editorHistory.isReplaying, value != nil, let storage = textStorage,
       !ListProjection.permitsNativeEdit(range, in: storage) { return false }
-    if !folds.isEmpty {
-      let hidden = folds.values.contains {
-        range.location < $0.end && (NSMaxRange(range) > $0.start || range.location == $0.start)
-      }
-      unfold()
-      if hidden { return false }
-    }
+    if !folds.isEmpty, revealFold(containing: range) { return false }
     if !richEditing, !sourceMode, !applying, !hasMarkedText(), undoManager?.isUndoing != true,
       undoManager?.isRedoing != true,
       let value, range.location != NSNotFound, NSMaxRange(range) <= (string as NSString).length,
@@ -3921,6 +3941,13 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     if replay == nil, !applying, !hasMarkedText(), compositionOrigin == nil, !editorHistory.isReplaying,
       range.location != NSNotFound, NSMaxRange(range) <= (textStorage?.length ?? 0)
     {
+      if richEditing, !sourceMode, isEditable, value == "", range.length > 0,
+        selectedRanges.count == 1, range == selectedRange(), let storage = textStorage,
+        let patch = ListProjection.deletion(in: storage, selection: range, projection: projection) {
+        applyReplacement(patch)
+        sanitizeTypingAttributes()
+        return false
+      }
       removeTrailingSentinelIfTouchingEOF(range)
       let style = resolveNativeEditStyle(range: range, replacement: value)
       transactions.begin(
@@ -3930,7 +3957,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       pendingNativeEdit = PendingNativeEdit(
         range: range,
         removed: textStorage?.attributedSubstring(from: range) ?? NSAttributedString(),
-        selectionBefore: SelectionBookmark(range: selectedRange()),
+        selectionBefore: historyBookmark(),
         origin: style.origin,
         intent: style.intent,
         policy: style.policy,
@@ -5560,9 +5587,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       case .code(let language) = RichDocument.insertionContext(in: storage, at: sel.location)
     else { return false }
     let probe = sel.location < limit ? sel.location : limit - 1
-    var block = NSRange()
-    guard storage.attribute(RichRun.key("fence"), at: probe, longestEffectiveRange: &block,
-      in: NSRange(location: 0, length: limit)) != nil,
+    guard let block = BlockDropResolver.cardRange(at: probe, in: storage, logicalLength: limit),
       storage.attribute(RichRun.key("payload"), at: probe, effectiveRange: nil) == nil
     else { return false }
     let ns = storage.mutableString

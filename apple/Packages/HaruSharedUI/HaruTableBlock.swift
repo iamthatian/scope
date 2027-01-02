@@ -44,14 +44,8 @@ extension HaruTableBlock {
 
     #if os(macOS)
       let ink = NSColor.labelColor
-      let linkColor = NSColor.linkColor
-      let codeBg = NSColor.labelColor.withAlphaComponent(0.06)
-      let highlightBg = NSColor.systemYellow.withAlphaComponent(0.28)
     #else
       let ink = UIColor.label
-      let linkColor = UIColor.link
-      let codeBg = UIColor.label.withAlphaComponent(0.06)
-      let highlightBg = UIColor.systemYellow.withAlphaComponent(0.28)
     #endif
 
     let baseAttrs: [NSAttributedString.Key: Any] = [
@@ -64,51 +58,63 @@ extension HaruTableBlock {
     }
 
     let result = NSMutableAttributedString(string: cell.text, attributes: baseAttrs)
+    guard !cell.runs.isEmpty else { return result }
     for run in cell.runs where run.start >= 0 && run.length > 0 && run.start <= result.length - run.length {
       let r = run.range
       result.addAttribute(RichRun.key(run.kind), value: run.value, range: r)
-      switch run.kind {
-      case "bold":
-        #if os(macOS)
-          let boldFont = NSFont.systemFont(ofSize: font.pointSize, weight: .semibold)
-        #else
-          let boldFont = UIFont.systemFont(ofSize: font.pointSize, weight: .semibold)
-        #endif
-        result.addAttribute(.font, value: boldFont, range: r)
-      case "italic":
-        #if os(macOS)
-          let cur = (result.attribute(.font, at: r.location, effectiveRange: nil) as? NSFont) ?? font
-          result.addAttribute(.font, value: NSFontManager.shared.convert(cur, toHaveTrait: .italicFontMask), range: r)
-        #else
-          let cur = (result.attribute(.font, at: r.location, effectiveRange: nil) as? UIFont) ?? font
-          if let desc = cur.fontDescriptor.withSymbolicTraits(cur.fontDescriptor.symbolicTraits.union(.traitItalic)) {
-            result.addAttribute(.font, value: UIFont(descriptor: desc, size: cur.pointSize), range: r)
-          }
-        #endif
-      case "code":
-        result.addAttributes([
-          .font: HaruDocumentTypography.inlineCodeFont(base: baseFont),
-          .backgroundColor: codeBg,
-        ], range: r)
-      case "strike":
-        result.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: r)
-      case "underline":
-        result.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: r)
-      case "highlight":
-        result.addAttribute(.backgroundColor, value: highlightBg, range: r)
-      case "url":
-        if let url = URL(string: run.value) {
-          result.addAttributes([
-            .link: url,
-            .foregroundColor: linkColor,
-            .underlineStyle: NSUnderlineStyle.single.rawValue,
-          ], range: r)
-        }
-      default:
-        break
-      }
     }
+    var styles: [(NSRange, [NSAttributedString.Key: Any])] = []
+    result.enumerateAttributes(in: NSRange(location: 0, length: result.length)) { attrs, range, _ in
+      styles.append((range, cellAttributes(attrs, isHeader: isHeader, baseFont: baseFont)))
+    }
+    for (range, attrs) in styles { result.setAttributes(attrs, range: range) }
     return result
+  }
+
+  /// Derive the presentation from all marks on each run, regardless of mark order.
+  @MainActor
+  static func cellAttributes(
+    _ attributes: [NSAttributedString.Key: Any], isHeader: Bool, baseFont: EditorFont
+  ) -> [NSAttributedString.Key: Any] {
+    var attrs = attributes
+    let code = attrs[RichRun.key("code")] != nil
+    var font = code ? HaruDocumentTypography.inlineCodeFont(base: baseFont)
+      : HaruDocumentTypography.tableFont(header: isHeader, base: baseFont)
+    if attrs[RichRun.key("bold")] != nil {
+      font = code ? .monospacedSystemFont(ofSize: font.pointSize, weight: .semibold)
+        : .systemFont(ofSize: font.pointSize, weight: .semibold)
+    }
+    if attrs[RichRun.key("italic")] != nil {
+      #if os(macOS)
+        font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+      #else
+        if let desc = font.fontDescriptor.withSymbolicTraits(font.fontDescriptor.symbolicTraits.union(.traitItalic)) {
+          font = UIFont(descriptor: desc, size: font.pointSize)
+        }
+      #endif
+    }
+    attrs[.font] = font
+    if let value = attrs[RichRun.key("url")] as? String, let url = URL(string: value) {
+      attrs[.link] = url
+      #if os(macOS)
+        attrs[.foregroundColor] = NSColor.linkColor
+      #else
+        attrs[.foregroundColor] = UIColor.link
+      #endif
+    }
+    let single = NSUnderlineStyle.single.rawValue
+    attrs[.underlineStyle] = attrs[RichRun.key("underline")] != nil || attrs[.link] != nil ? single : nil
+    attrs[.strikethroughStyle] = attrs[RichRun.key("strike")] != nil ? single : nil
+    if attrs[RichRun.key("highlight")] != nil {
+      attrs[.backgroundColor] = PlatformColor.systemYellow.withAlphaComponent(0.28)
+    } else {
+      #if os(macOS)
+        attrs[.backgroundColor] = code ? NSColor.labelColor.withAlphaComponent(0.06) : nil
+      #else
+        attrs[.backgroundColor] = code ? UIColor.label.withAlphaComponent(0.06) : nil
+      #endif
+    }
+    return attrs
   }
 
   /// Extracts a semantic `HaruTableCell` (`text` + `runs`) directly from an attributed string

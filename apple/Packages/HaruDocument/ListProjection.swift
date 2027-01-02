@@ -14,7 +14,7 @@ struct ListProjection {
   static func at(_ offset: Int, in storage: NSAttributedString) -> Self? {
     guard offset >= 0, offset <= storage.length, storage.length > 0 else { return nil }
     let text = (storage as? NSMutableAttributedString)?.mutableString ?? (storage.string as NSString)
-    let start = text.lineRange(for: NSRange(location: offset, length: 0)).location
+    let start = text.paragraphRange(for: NSRange(location: offset, length: 0)).location
     var i = start
     while i < text.length && (text.character(at: i) == 32 || text.character(at: i) == 9) { i += 1 }
     guard i < text.length else { return nil }
@@ -53,7 +53,7 @@ struct ListProjection {
       // newline would leave a structural prefix embedded in ordinary text.
       let text = storage.string as NSString
       return end == item.preamble.location && range.location ==
-        text.lineRange(for: NSRange(location: range.location, length: 0)).location
+        text.paragraphRange(for: NSRange(location: range.location, length: 0)).location
     }
     return true
   }
@@ -81,7 +81,7 @@ struct ListProjection {
     if let item = at(lower, in: storage), lower == item.preamble.location,
       upper <= item.contentStart { lower = item.contentStart; upper = item.contentStart }
     if let item = at(upper, in: storage), upper == item.preamble.location, lower < upper,
-      (storage.string as NSString).lineRange(for: NSRange(location: lower, length: 0)).location != lower {
+      (storage.string as NSString).paragraphRange(for: NSRange(location: lower, length: 0)).location != lower {
       upper = item.contentStart
     }
     return NSRange(location: lower, length: max(0, upper - lower))
@@ -134,7 +134,7 @@ struct ListProjection {
     var lines: [NSRange] = []
     var cursor = 0
     repeat {
-      let line = text.lineRange(for: NSRange(location: cursor, length: 0))
+      let line = text.paragraphRange(for: NSRange(location: cursor, length: 0))
       lines.append(line)
       cursor = NSMaxRange(line)
     } while cursor < text.length
@@ -190,25 +190,35 @@ struct ListProjection {
   /// attributed splice. The caret stays at the edit, before the renumbered tail.
   @MainActor private static func siblingPatch(_ edit: NSRange, insert: String, itemID: String,
     delta: Int, storage: NSTextStorage, draft: EditorSession) -> EditorReplacement? {
+    guard let updates = siblingUpdates(edit, itemID: itemID, delta: delta, storage: storage, draft: draft)
+    else { return nil }
+    return splice(edit, insert: insert, updates: updates, storage: storage)
+  }
+
+  @MainActor private static func siblingUpdates(_ edit: NSRange, itemID: String, delta: Int,
+    removingItems: Bool = false, storage: NSTextStorage, draft: EditorSession) -> [(NSRange, String)]? {
     guard let parent = draft.projection.node(forID: itemID)?.parentID,
       let current = draft.projection.node(forID: itemID + ":p"),
       let item = at(current.location, in: storage), item.contentStart == current.contentRange.location
     else { return nil }
-    let replacement = NSAttributedString(string: insert)
     let text = storage.mutableString
     guard let ordinal = Int(text.substring(with: item.marker).dropLast(2)) else {
-      return EditorReplacement(edit, replacement)
+      return []
     }
     let siblings = draft.projection.children(of: parent)
     guard let index = siblings.firstIndex(where: { $0.nodeID == itemID }) else { return nil }
     var updates: [(NSRange, String)] = []
+    var shift = delta
     for (distance, sibling) in siblings.dropFirst(index + 1).enumerated() {
       guard let leaf = draft.projection.node(forID: sibling.nodeID + ":p"),
         let row = at(leaf.location, in: storage), row.contentStart == leaf.contentRange.location,
         let old = Int(text.substring(with: row.marker).dropLast(2)), old == ordinal + distance + 1
       else { return nil }
-      if row.marker.location < NSMaxRange(edit) { continue }
-      let number = String(old + delta)
+      if row.marker.location < NSMaxRange(edit) {
+        if removingItems { shift -= 1 }
+        continue
+      }
+      let number = String(old + shift)
       guard number.count <= 9 else { return nil }
       let width = row.marker.length - 2 > String(old).count ? row.marker.length - 2 : item.marker.length - 2
       let padding = String(repeating: "0", count: max(0, width - number.count))
@@ -216,6 +226,12 @@ struct ListProjection {
       updates.append((row.marker, marker))
       draft.markerLengths[leaf.nodeID] = row.preamble.length + marker.utf16.count - row.marker.length
     }
+    return updates
+  }
+
+  @MainActor private static func splice(_ edit: NSRange, insert: String,
+    updates: [(NSRange, String)], storage: NSTextStorage) -> EditorReplacement {
+    let replacement = NSAttributedString(string: insert)
     guard let last = updates.last else { return EditorReplacement(edit, replacement) }
     let span = NSRange(location: edit.location, length: NSMaxRange(last.0) - edit.location)
     let result = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: span))
@@ -225,6 +241,68 @@ struct ListProjection {
     }
     result.replaceCharacters(in: NSRange(location: 0, length: edit.length), with: replacement)
     return EditorReplacement(span, result, selection: NSRange(location: edit.location + replacement.length, length: 0))
+  }
+
+  /// Count consumed prefixes per original list. Nested lists and explicit
+  /// restarts have distinct parents even when their rows are adjacent.
+  @MainActor static func deletion(in storage: NSTextStorage, selection: NSRange,
+    projection: EditorProjection) -> EditorReplacement? {
+    guard selection.length > 0, permitsNativeEdit(selection, in: storage),
+      NSMaxRange(selection) <= RichDocument.logicalLength(of: storage) else { return nil }
+    let text = storage.mutableString
+    let end = NSMaxRange(selection)
+    var start = text.paragraphRange(for: NSRange(location: selection.location, length: 0)).location
+    if start < selection.location { start = NSMaxRange(text.paragraphRange(for: NSRange(location: start, length: 0))) }
+    guard start < end else { return nil }
+    var cursor = start
+    while cursor < end, at(cursor, in: storage) == nil {
+      cursor = NSMaxRange(text.paragraphRange(for: NSRange(location: cursor, length: 0)))
+    }
+    guard cursor < end, projection.supportsEditing else { return nil }
+    let source = projection.publication(in: storage)
+    guard let typed = source.typed else { return nil }
+    let draft = projection.session.draftForNativeInput()
+    let rows = source.nativeBlocks.blocks
+    var offset = 0
+    var consumed: [String] = []
+    var anchor: String?
+    var removed: [String] = []
+    for row in rows {
+      defer { offset += row.text.utf16.count }
+      if row.kind == .list, let item = at(offset, in: storage) {
+        draft.markerLengths[row.id + ":p"] = item.preamble.length
+        if offset >= start, offset < end { consumed.append(row.id) }
+      }
+      // Retain the left paragraph for a join, or the following paragraph
+      // for a whole-row deletion. The survivor anchors the inverse on undo.
+      if offset <= selection.location { anchor = row.id }
+      if offset > selection.location, offset <= end { removed.append(row.id) }
+    }
+    guard !consumed.isEmpty, (try? draft.install(typed.dictionary())) != nil else { return nil }
+    var parents = Set<String>()
+    var updates: [(NSRange, String)] = []
+    for id in consumed {
+      guard let parent = draft.projection.node(forID: id)?.parentID else { return nil }
+      guard parents.insert(parent).inserted else { continue }
+      guard let changes = siblingUpdates(selection, itemID: id, delta: -1, removingItems: true,
+        storage: storage, draft: draft) else { return nil }
+      updates += changes
+    }
+    updates.sort { $0.0.location < $1.0.location }
+    let splice = splice(selection, insert: "", updates: updates, storage: storage)
+    let successor = at(end, in: storage)
+    var caret = selection.location
+    if let successor, successor.preamble.location == end {
+      caret += successor.preamble.length
+      if let first = updates.first, first.0 == successor.marker {
+        caret += first.1.utf16.count - first.0.length
+      }
+    }
+    var patch = EditorReplacement(splice.range, splice.content, selection: NSRange(location: caret, length: 0))
+    if let anchor, let last = removed.last {
+      patch.identityChange = .replace(removed: [anchor] + removed, inserted: [start == selection.location ? last : anchor])
+    }
+    return patch.valid(in: storage) ? patch : nil
   }
 
   @MainActor static func returnKey(in storage: NSTextStorage, selection: NSRange,
@@ -310,7 +388,7 @@ struct ListProjection {
       guard let parent = session.projection.node(forID: id)?.parentID else { return nil }
       // Leading whitespace alone does not create a parent list item.
       if session.projection.node(forID: parent)?.parentID != nil {
-        let line = storage.mutableString.lineRange(for: selection)
+        let line = storage.mutableString.paragraphRange(for: selection)
         let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: line))
         guard let caret = applyPrefixes("outdent", to: part, caret: item.preamble.length),
           projection.commitListCommand("outdent", in: storage, at: line.location, selection: selection, projected: part)

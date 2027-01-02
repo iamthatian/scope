@@ -415,6 +415,11 @@ final class HaruTableLayout {
 /// First-class TextKit 2 attachment representing a structured `HaruTableBlock` in `NSTextStorage`.
 @MainActor
 final class HaruTableAttachment: NSTextAttachment {
+  #if HARU_BENCH
+  lazy var editorBoard = NSPasteboard.withUniqueName()
+  #else
+  var editorBoard: NSPasteboard { .general }
+  #endif
   let tableID: UUID
   var table: HaruTableBlock { didSet { layout.restoreWidths(table.widths) } }
   var baseFont: NSFont
@@ -569,17 +574,56 @@ final class HaruTableRailButton: NSButton {
   }
 }
 
+@MainActor
+private enum TableClipboard {
+  static func cells(from item: NSPasteboardItem, editingText: Bool) -> [[HaruTableCell]]? {
+    if let fragment = Formatting.readNativeFragment(item), fragment.text == "\u{fffc}",
+      let table = fragment.richBlocks.blocks.first?.objects.first?.table
+    {
+      return ([table.header] + table.rows).map(\.cells)
+    }
+    if let markdown = item.string(forType: Formatting.source) ?? item.string(forType: Formatting.standardMarkdown),
+      let table = HaruTableBlock.fromMarkdown(markdown)
+    {
+      return ([table.header] + table.rows).map(\.cells)
+    }
+    if let html = item.data(forType: .html), let markdown = Formatting.markdown(html: html),
+      let table = HaruTableBlock.fromMarkdown(markdown)
+    {
+      return ([table.header] + table.rows).map(\.cells)
+    }
+    // Decode TSV directly. Converting through Markdown can drop empty rows
+    // and interpret a literal cell value as inline formatting.
+    let tsv = item.string(forType: Formatting.tsvType)
+    let plain = item.string(forType: .string)
+    if let text = tsv ?? plain, tsv != nil || text.contains("\t"),
+      let grid = HaruTableBlock.fromTSV(text, allowScalar: !editingText)
+    {
+      return grid.map { $0.map { HaruTableCell(text: $0) } }
+    }
+    // Plain multiline prose remains text while editing a cell. A grid
+    // selection accepts a vertical column or a single literal value.
+    guard !editingText else { return nil }
+    if let markdown = Formatting.read(item), let table = HaruTableBlock.fromMarkdown(markdown) {
+      return ([table.header] + table.rows).map(\.cells)
+    }
+    guard let plain else { return nil }
+    return HaruTableBlock.fromTSV(plain, allowScalar: true)?.map { $0.map { HaruTableCell(text: $0) } }
+  }
+}
+
 /// Single reusable cell text editor — never allocated per cell.
 private final class HaruTableCellEditor: NSTextView {
   var placeholderText: String?
   var onTab: ((Bool) -> Void)?            // shift
   var onReturn: ((Bool, Bool) -> Void)?   // (shift, command)
-  var onArrowCross: ((Int, Int) -> Void)? // (dRow, dCol)
+  weak var tableAttachment: HaruTableAttachment?
+  var onArrowCross: ((Int, Int) -> Bool)? // (dRow, dCol)
   var onEscape: (() -> Void)?
   var onSelectAllTable: (() -> Void)?
   var onUndoRequest: (() -> Void)?
   var onRedoRequest: (() -> Void)?
-  var onRectangularPaste: (([[String]]) -> Bool)?
+  var onRectangularPaste: (([[HaruTableCell]]) -> Bool)?
 
   override func draw(_ dirtyRect: NSRect) {
     super.draw(dirtyRect)
@@ -614,31 +658,38 @@ private final class HaruTableCellEditor: NSTextView {
       onEscape?()
       return
     case #selector(NSResponder.moveLeft(_:)):
-      if selectedRange().location == 0 && selectedRange().length == 0 {
-        onArrowCross?(0, -1)
-        return
-      }
+      if selectedRange() == NSRange(location: 0, length: 0), onArrowCross?(0, -1) == true { return }
     case #selector(NSResponder.moveRight(_:)):
-      if selectedRange().location == (string as NSString).length && selectedRange().length == 0 {
-        onArrowCross?(0, 1)
-        return
-      }
-    case #selector(NSResponder.moveUp(_:)):
-      if selectedRange().location == 0 || !string.prefix(selectedRange().location).contains("\n") {
-        onArrowCross?(-1, 0)
-        return
-      }
-    case #selector(NSResponder.moveDown(_:)):
-      let ns = string as NSString
-      let end = NSMaxRange(selectedRange())
-      if end >= ns.length || !ns.substring(from: end).contains("\n") {
-        onArrowCross?(1, 0)
-        return
-      }
+      if selectedRange() == NSRange(location: string.utf16.count, length: 0),
+        onArrowCross?(0, 1) == true { return }
+    case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:)):
+      let up = selector == #selector(NSResponder.moveUp(_:))
+      if atVisualEdge(up: up), onArrowCross?(up ? -1 : 1, 0) == true { return }
     default:
       break
     }
     super.doCommand(by: selector)
+  }
+
+  private func atVisualEdge(up: Bool) -> Bool {
+    let range = selectedRange()
+    guard selectedRanges.count == 1, range.length == 0, let storage = textStorage,
+      range.location <= storage.length else { return false }
+    let edge = up ? 0 : storage.length
+    if range.location == edge { return true }
+    guard let layout = textLayoutManager, let content = layout.textContentManager else { return false }
+    layout.ensureLayout(for: content.documentRange)
+    layout.enumerateTextLayoutFragments(
+      from: content.documentRange.endLocation, options: [.ensuresLayout, .ensuresExtraLineFragment]
+    ) { _ in false }
+    guard let row = EditorGeometry.visualLine(in: self, at: range.location, affinity: selectionAffinity),
+      let boundary = EditorGeometry.visualLine(in: self, at: edge) else { return false }
+    return row.range == boundary.range
+  }
+
+  override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+    tableAttachment?.isEditable == true &&
+      super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
   }
 
   override func selectAll(_ sender: Any?) {
@@ -651,21 +702,11 @@ private final class HaruTableCellEditor: NSTextView {
   }
 
   override func paste(_ sender: Any?) {
-    let board = NSPasteboard.general
+    guard let tableAttachment, tableAttachment.isEditable else { return }
+    let board = tableAttachment.editorBoard
     if let item = board.pasteboardItems?.first {
-      if let htmlData = item.data(forType: .html),
-        let md = Formatting.markdown(html: htmlData),
-        let parsed = HaruTableBlock.fromMarkdown(md)
-      {
-        let grid = [parsed.header.cells.map(\.markdown)] + parsed.rows.map { $0.cells.map(\.markdown) }
-        if onRectangularPaste?(grid) == true { return }
-      }
-      if let tsv = item.string(forType: Formatting.tsvType) ?? item.string(forType: .string),
-        tsv.contains("\t"),
-        let grid = HaruTableBlock.fromTSV(tsv)
-      {
-        if onRectangularPaste?(grid) == true { return }
-      }
+      if let grid = TableClipboard.cells(from: item, editingText: true),
+        onRectangularPaste?(grid) == true { return }
       // Semantic URL paste inside a table cell (over selection or standalone URL at caret).
       if let rawURL = (item.string(forType: .URL) ?? item.string(forType: .string))?
         .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -699,50 +740,25 @@ private final class HaruTableCellEditor: NSTextView {
   }
 
   private func toggleInlineRun(_ kind: String) {
-    guard let storage = textStorage else { return }
+    guard let storage = textStorage, let attachment = tableAttachment, attachment.isEditable else { return }
     let range = selectedRange()
-    guard range.length > 0, NSMaxRange(range) <= storage.length else { return }
+    guard range.location <= storage.length, NSMaxRange(range) <= storage.length else { return }
     let key = RichRun.key(kind)
-    let alreadyOn = storage.attribute(key, at: range.location, effectiveRange: nil) != nil
-    let base = font ?? NSFont.systemFont(ofSize: 13.5)
-    storage.beginEditing()
-    if alreadyOn {
-      storage.removeAttribute(key, range: range)
-      switch kind {
-      case "bold":
-        storage.addAttribute(.font, value: base, range: range)
-      case "italic":
-        let cur = (storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont) ?? base
-        storage.addAttribute(.font, value: NSFontManager.shared.convert(cur, toNotHaveTrait: .italicFontMask), range: range)
-      case "underline":
-        storage.removeAttribute(.underlineStyle, range: range)
-      case "strike":
-        storage.removeAttribute(.strikethroughStyle, range: range)
-      case "code":
-        storage.addAttribute(.font, value: base, range: range)
-        storage.removeAttribute(.backgroundColor, range: range)
-      default:
-        break
-      }
-    } else {
-      storage.addAttribute(key, value: "1", range: range)
-      switch kind {
-      case "bold":
-        storage.addAttribute(.font, value: NSFont.systemFont(ofSize: base.pointSize, weight: .semibold), range: range)
-      case "italic":
-        let cur = (storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont) ?? base
-        storage.addAttribute(.font, value: NSFontManager.shared.convert(cur, toHaveTrait: .italicFontMask), range: range)
-      case "underline":
-        storage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
-      case "strike":
-        storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range)
-      case "code":
-        storage.addAttribute(.font, value: HaruDocumentTypography.inlineCodeFont(base: base), range: range)
-        storage.addAttribute(.backgroundColor, value: NSColor.labelColor.withAlphaComponent(0.06), range: range)
-      default:
-        break
-      }
+    func toggled(_ attrs: [NSAttributedString.Key: Any], remove: Bool) -> [NSAttributedString.Key: Any] {
+      var result = attrs
+      result[key] = remove ? nil : "1"
+      return HaruTableBlock.cellAttributes(result, isHeader: placeholderText != nil, baseFont: attachment.baseFont)
     }
+    if range.length == 0 {
+      typingAttributes = toggled(typingAttributes, remove: typingAttributes[key] != nil)
+      return
+    }
+    guard shouldChangeText(in: range, replacementString: nil) else { return }
+    var runs: [(NSRange, [NSAttributedString.Key: Any])] = []
+    storage.enumerateAttributes(in: range) { attrs, part, _ in runs.append((part, attrs)) }
+    let remove = runs.allSatisfy { $0.1[key] != nil }
+    storage.beginEditing()
+    for (part, attrs) in runs { storage.setAttributes(toggled(attrs, remove: remove), range: part) }
     storage.endEditing()
     didChangeText()
   }
@@ -934,7 +950,8 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   }
 
   private func makeCellEditor() -> HaruTableCellEditor {
-    let tv = HaruTableCellEditor(frame: .zero)
+    let tv = HaruTableCellEditor(usingTextLayoutManager: true)
+    tv.tableAttachment = attachment
     tv.drawsBackground = false
     tv.isRichText = true
     tv.importsGraphics = false
@@ -947,7 +964,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     tv.delegate = self
     tv.onTab = { [weak self] shift in self?.navigateTab(backward: shift) }
     tv.onReturn = { [weak self] shift, cmd in self?.handleReturn(shift: shift, command: cmd) }
-    tv.onArrowCross = { [weak self] dr, dc in self?.navigateArrow(dRow: dr, dCol: dc) }
+    tv.onArrowCross = { [weak self] dr, dc in self?.navigateArrow(dRow: dr, dCol: dc) ?? false }
     tv.onEscape = { [weak self] in self?.exitCellEditingToSelection() }
     tv.onSelectAllTable = { [weak self] in self?.selectWholeTable() }
     tv.onUndoRequest = { [weak self] in
@@ -959,7 +976,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
       self?.attachment.onRedo?()
     }
     tv.onRectangularPaste = { [weak self] grid in
-      self?.applyRectangularPaste(grid) ?? false
+      self?.pasteCells(grid) ?? false
     }
     gridView.addSubview(tv)
     return tv
@@ -1401,22 +1418,18 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     attachment.onExitTable?(below)
   }
 
-  private func navigateArrow(dRow: Int, dCol: Int) {
-    guard let pos = activeCell else { return }
-    commitCellIfNeeded()
+  private func navigateArrow(dRow: Int, dCol: Int) -> Bool {
+    guard let pos = activeCell, attachment.isEditable else { return false }
     let nextRow = pos.row + dRow
     let nextCol = pos.col + dCol
-    if nextRow < 0 {
-      exitTable(below: false)
-      return
-    }
-    if nextRow >= attachment.table.totalRowCount {
-      exitTable(below: true)
-      return
-    }
-    if nextCol >= 0 && nextCol < attachment.table.columnCount {
+    guard (0..<attachment.table.columnCount).contains(nextCol) else { return false }
+    if !(0..<attachment.table.totalRowCount).contains(nextRow) {
+      commitCellIfNeeded()
+      exitTable(below: nextRow >= attachment.table.totalRowCount)
+    } else {
       beginEditing(cell: HaruTableCellPos(row: nextRow, col: nextCol))
     }
+    return true
   }
 
   private func exitCellEditingToSelection() {
@@ -1440,10 +1453,6 @@ final class HaruTableView: NSView, NSTextViewDelegate {
     )
     window?.makeFirstResponder(self)
     refreshLayout()
-  }
-
-  private func applyRectangularPaste(_ grid: [[String]]) -> Bool {
-    pasteCells(grid.map { $0.map { HaruTableCell($0) } })
   }
 
   private func pasteCells(_ grid: [[HaruTableCell]]) -> Bool {
@@ -1543,7 +1552,7 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   @objc func copy(_ sender: Any?) {
     guard let table = attachment.table.selected(cellSelection) else { return }
     let item = Formatting.clipboardItem(table.attributedPayload())
-    let board = NSPasteboard.general
+    let board = attachment.editorBoard
     board.clearContents()
     board.writeObjects([item])
   }
@@ -1556,22 +1565,8 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   }
 
   @objc func paste(_ sender: Any?) {
-    guard attachment.isEditable, let item = NSPasteboard.general.pasteboardItems?.first else { return }
-    if let fragment = Formatting.readNativeFragment(item), fragment.text == "\u{fffc}",
-      let table = fragment.richBlocks.blocks.first?.objects.first?.table
-    {
-      _ = pasteCells(([table.header] + table.rows).map(\.cells))
-      return
-    }
-    if let md = Formatting.read(item), let parsed = HaruTableBlock.fromMarkdown(md) {
-      _ = pasteCells(([parsed.header] + parsed.rows).map(\.cells))
-      return
-    }
-    if let tsv = item.string(forType: Formatting.tsvType) ?? item.string(forType: .string),
-      let grid = HaruTableBlock.fromTSV(tsv)
-    {
-      _ = applyRectangularPaste(grid)
-    }
+    guard attachment.isEditable, let item = attachment.editorBoard.pasteboardItems?.first else { return }
+    if let grid = TableClipboard.cells(from: item, editingText: false) { _ = pasteCells(grid) }
   }
 
   // MARK: - Contextual Row / Column / Alignment Menu
@@ -1674,12 +1669,12 @@ final class HaruTableView: NSView, NSTextViewDelegate {
   @objc private func menuAlignCenter(_ s: NSMenuItem) { commitTableMutation(attachment.table.settingAlignment(.center, forColumn: menuPos(s).col)) }
   @objc private func menuAlignRight(_ s: NSMenuItem) { commitTableMutation(attachment.table.settingAlignment(.right, forColumn: menuPos(s).col)) }
   @objc private func menuCopyMarkdown(_ s: NSMenuItem) {
-    let board = NSPasteboard.general
+    let board = attachment.editorBoard
     board.clearContents()
     board.setString(attachment.table.toMarkdown(), forType: .string)
   }
   @objc private func menuCopyTSV(_ s: NSMenuItem) {
-    let board = NSPasteboard.general
+    let board = attachment.editorBoard
     board.clearContents()
     board.setString(attachment.table.toTSV(), forType: .string)
   }

@@ -96,6 +96,11 @@ struct EditorGeometry {
   /// Never force layout from decoration or hover. At EOF the extra row
   /// belongs to the preceding fragment, even though its range is empty.
   func visualLine(at offset: Int, affinity: NSSelectionAffinity = .downstream) -> VisualLine? {
+    Self.visualLine(in: editor, at: offset, affinity: affinity)
+  }
+
+  static func visualLine(in editor: NSTextView, at offset: Int,
+    affinity: NSSelectionAffinity = .downstream) -> VisualLine? {
     guard let storage = editor.textStorage, offset >= 0, offset <= storage.length,
       let layout = editor.textLayoutManager, let manager = layout.textContentManager else { return nil }
     let probe = offset > 0 && (offset == storage.length || affinity == .upstream) ? offset - 1 : offset
@@ -115,8 +120,9 @@ struct EditorGeometry {
       ? storage.attribute(.font, at: probe, effectiveRange: nil) as? NSFont : nil
     let marker = !extra && probe < storage.length &&
       storage.attribute(Formatting.checkMarker, at: probe, effectiveRange: nil) != nil
-    guard let font = (marker ? editor.baseFont : runFont)
-      ?? editor.typingAttributes[.font] as? NSFont ?? editor.baseFont ?? editor.font
+    let baseFont = (editor as? ListTextView)?.baseFont
+    guard let font = (marker ? baseFont : runFont)
+      ?? editor.typingAttributes[.font] as? NSFont ?? baseFont ?? editor.font
     else { return nil }
     return VisualLine(row, in: fragment, origin: editor.textContainerOrigin, baseOffset: base, font: font)
   }

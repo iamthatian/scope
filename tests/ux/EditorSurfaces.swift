@@ -50,11 +50,56 @@ import UIKit
   #if os(macOS)
   checkNativeV3Persistence()
   checkMoveIdentity()
+  checkStructuralBoundaries()
   #endif
   print("PASS native attachment layout, image reuse and relationship actions")
 }
 
 #if os(macOS)
+@MainActor private func checkStructuralBoundaries() {
+  let list = NSMutableAttributedString(string: "• Parent\n  ☑ A\u{2028}a\n    • child\n  7. B\n• Next\n  • C")
+  let ns = list.string as NSString
+  let second = ns.range(of: "  7. B").location
+  let next = ns.range(of: "• Next").location
+  let a = BlockDropResolver.structuralBlock(at: 14, in: list, logicalLength: list.length)!
+  let b = BlockDropResolver.structuralBlock(at: second, in: list, logicalLength: list.length)!
+  func destination(_ item: BlockDropResolver.StructuralBlock, _ direction: Int) -> Int? {
+    BlockDropResolver.adjacentMoveDestination(for: item, direction: direction, in: list, logicalLength: list.length)
+  }
+  precondition(a.moveRange == NSRange(location: 9, length: second - 9))
+  precondition(destination(a, -1) == nil && destination(a, 1) == next)
+  precondition(destination(b, -1) == 9 && destination(b, 1) == nil)
+  let patch = BlockDropResolver.planMoveBlock(sourceBlock: a.moveRange, to: next, in: list,
+    logicalLength: list.length, newlineAttributes: [:])!
+  list.replaceCharacters(in: patch.range, with: patch.content)
+  precondition(list.string == "• Parent\n  7. B\n  ☑ A\u{2028}a\n    • child\n• Next\n  • C")
+
+  for (key, first, second, id) in [
+    ("fence", "swift", "rust", "a"), ("fence", "swift", "swift", "b"),
+    ("quote", "1", "NOTE", "a"), ("quote", "TIP", "TIP", "b"),
+  ] {
+    let cards = NSMutableAttributedString(string: "one\n\ntwo\nend")
+    let left = NSRange(location: 0, length: 5)
+    let right = NSRange(location: 5, length: 4)
+    let end = NSRange(location: 9, length: 3)
+    cards.addAttributes([RichRun.key(key): first, RichRun.key("blockId"): "a"], range: left)
+    cards.addAttributes([RichRun.key(key): second, RichRun.key("blockId"): id], range: right)
+    let anchors = BlockDropResolver.visualBlocks(in: cards, logicalLength: cards.length)
+    precondition(anchors.map(\.range) == [left, right, end])
+    precondition(BlockDropResolver.structuralBlock(at: 4, in: cards, logicalLength: cards.length)?.moveRange == left)
+    precondition(BlockDropResolver.structuralBlock(at: 5, in: cards, logicalLength: cards.length)?.moveRange == right)
+    let gap = BlockDropResolver.resolveDropGap(at: 50, sourceBlock: end, in: cards, logicalLength: cards.length) {
+      CGRect(x: 0, y: CGFloat($0.location * 10), width: 80, height: CGFloat(($0.length + 1) * 10))
+    }
+    precondition(gap?.insertionOffset == 5 && gap?.guideY == 50 && gap?.gapIndex == 1)
+    if key == "fence" {
+      guard case .replace(let exit) = EditorKeyboard.codeReturnAction(in: cards,
+        selection: NSRange(location: 4, length: 0), attributes: { _ in [:] }) else { preconditionFailure() }
+      precondition(exit.range == NSRange(location: 3, length: 2))
+    }
+  }
+}
+
 @MainActor private func checkMoveIdentity() {
   for duplicate in [false, true] {
     let editor = NativeTextSystem.makeEditor()

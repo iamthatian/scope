@@ -25,6 +25,7 @@ struct EditorSelectionSnapshot {
   var normalizing = false
   var trackingMouse = false
   var mouseAnchor: Int?
+  var replayAnchor: Int?
   var trackingNative = false
   var tracking: Bool { trackingMouse || trackingNative }
   var previewing = false
@@ -58,7 +59,7 @@ struct EditorSelectionSnapshot {
       if let selection, state.ranges.count == 1, !state.composing {
         if selection.length == 0 {
           endpoints = .init(anchor: selection.location, head: selection.location)
-        } else if let anchor = mouseAnchor, anchor == selection.location || anchor == NSMaxRange(selection) {
+        } else if let anchor = replayAnchor ?? mouseAnchor, anchor == selection.location || anchor == NSMaxRange(selection) {
           endpoints = .init(anchor: anchor, head: anchor == selection.location ? NSMaxRange(selection) : selection.location)
         } else if snapshot?.state.ranges == state.ranges, snapshot?.state.record == state.record,
           snapshot?.state.revision == state.revision {
@@ -77,4 +78,30 @@ struct EditorSelectionSnapshot {
 extension ListTextView: AttachmentSelectionOwner {
   var attachmentMembership: AttachmentMembership { selectionCoordinator.membership }
   func reconcileSelection() { selectionCoordinator.reconcile(self) }
+}
+
+extension ListTextView {
+  /// AppKit sorts selected ranges. Preserve a known gesture's anchor separately
+  /// from the upstream/downstream affinity used at a wrapped line boundary.
+  func historyBookmark() -> SelectionBookmark {
+    let range = selectedRange()
+    let affinity: SelectionAffinity = selectionAffinity == .upstream ? .upstream : .downstream
+    guard let snapshot = selectionCoordinator.snapshot,
+      snapshot.state.revision == documentRevision, snapshot.state.record == projection.recordID,
+      snapshot.state.ranges == [range], let endpoints = snapshot.endpoints
+    else { return SelectionBookmark(range: range, affinity: affinity) }
+    return .text(anchor: DocumentPosition(offset: endpoints.anchor),
+      head: DocumentPosition(offset: endpoints.head), affinity: affinity)
+  }
+
+  func restoreHistorySelection(_ bookmark: SelectionBookmark) {
+    guard let range = bookmark.nsRange, let storage = textStorage, NSMaxRange(range) <= storage.length else { return }
+    guard case .text(let anchor, _, let affinity) = bookmark else {
+      setSelectedRange(range)
+      return
+    }
+    selectionCoordinator.replayAnchor = anchor.offset
+    setSelectedRanges([NSValue(range: range)], affinity: affinity == .upstream ? .upstream : .downstream,
+      stillSelecting: false)
+  }
 }

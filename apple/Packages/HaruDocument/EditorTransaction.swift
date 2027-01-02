@@ -486,14 +486,10 @@ extension EditorReplacement {
       case .code(let language) = RichDocument.insertionContext(in: storage, at: selection.location)
     else { return nil }
     let text = (storage as? NSMutableAttributedString)?.mutableString ?? (storage.string as NSString)
-    let fenceKey = RichRun.key("fence")
 
     if allowExit, BlockSchema.spec(for: .code).exitsOnDoubleReturn, selection.length == 0, limit > 0 {
       let probe = selection.location < limit ? selection.location : limit - 1
-      var block = NSRange()
-      if storage.attribute(fenceKey, at: probe, longestEffectiveRange: &block,
-        in: NSRange(location: 0, length: limit)) != nil
-      {
+      if let block = BlockDropResolver.cardRange(at: probe, in: storage, logicalLength: limit) {
         let isSourcePreview = language == "mermaid-source" || language == "latex-source"
 
         // Subcase 1: Caret at EOF right after a fenced `\n` (empty final line at EOF).
@@ -626,15 +622,9 @@ extension EditorReplacement {
     guard location <= limit else { return false }
     let start = (storage.string as NSString).lineRange(for: NSRange(location: min(location, max(0, limit - 1)), length: 0)).location
     guard start < limit, storage.attribute(RichRun.key("payload"), at: start, effectiveRange: nil) == nil else { return false }
-    for kind in ["fence", "quote"] {
-      var block = NSRange()
-      if storage.attribute(RichRun.key(kind), at: start, longestEffectiveRange: &block,
-        in: NSRange(location: 0, length: limit)) != nil {
-        replace(exitBlock(in: storage, block: block))
-        return true
-      }
-    }
-    return false
+    guard let block = BlockDropResolver.cardRange(at: start, in: storage, logicalLength: limit) else { return false }
+    replace(exitBlock(in: storage, block: block))
+    return true
   }
 
   static func tab(in storage: NSAttributedString, selection: NSRange, backwards: Bool,
@@ -652,7 +642,8 @@ extension EditorReplacement {
       // Without its session projection we cannot commit a semantic transaction,
       // so do not let the native prefix patch become an independent edit path.
       guard let projection else { return nil }
-      let range = text.lineRange(for: selection)
+      // U+2028 wraps within a list item and owns no additional marker.
+      let range = text.paragraphRange(for: selection)
       let part = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
       let localSelection = NSRange(location: selection.location - range.location, length: selection.length)
       let mappedSelection = selection.length == 0 ? nil
