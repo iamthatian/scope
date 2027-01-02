@@ -2,6 +2,52 @@ import AppKit
 
 /// Exercise the shared adapter without touching the system pasteboard.
 @MainActor func runStructuralClipboardTests() {
+  for length in [32_767, 32_768, 32_769] {
+    let text = String(repeating: "a", count: length - 4) + "🌱\u{fffc}\u{fffc}"
+    let source = NSTextStorage(string: text)
+    let range = NSRange(location: 0, length: length)
+    let asset = HaruEmbedAttachment(embedID: "asset")
+    source.addAttribute(.attachment, value: asset, range: NSRange(location: length - 2, length: 1))
+    source.addAttribute(.attachment, value: HaruEmbedAttachment(embedID: "asset"),
+      range: NSRange(location: length - 1, length: 1))
+    let exporter = EditorProjection()
+    precondition(EditorPaste.exportResources(in: source, range: range, describe: { _ in nil }) == nil)
+    precondition(exporter.copySlice(in: source, range: range) == nil)
+    guard let resources = EditorPaste.exportResources(in: source, range: range, describe: { _ in asset.descriptor }),
+      let data = exporter.copySlice(in: source, range: range, authorized: resources)
+    else { preconditionFailure("Large media export failed at \(length)") }
+
+    let destination = NSTextStorage(string: String(repeating: "x", count: length))
+    let editor = EditorProjection()
+    let revision = editor.session.revision
+    precondition(editor.pasteSlice(data, in: destination, range: range) == nil)
+    precondition(editor.pasteSlice(data, in: destination, range: range, resolve: { _ in asset }) == nil)
+    precondition(editor.session.revision == revision)
+    guard let replacement = editor.pasteSlice(data, in: destination, range: range,
+      resolve: { HaruEmbedAttachment(embedID: $0) }) else { preconditionFailure("Media paste failed at \(length)") }
+    destination.replaceCharacters(in: replacement.range, with: replacement.content)
+    precondition(destination.string == text && editor.session.revision == revision + 1)
+    let first = destination.attribute(.attachment, at: length - 2, effectiveRange: nil) as? HaruEmbedAttachment
+    let second = destination.attribute(.attachment, at: length - 1, effectiveRange: nil) as? HaruEmbedAttachment
+    precondition(first?.embedID == "asset" && second?.embedID == "asset" && first !== second && first !== asset)
+    precondition(replacement.selection == NSRange(location: length, length: 0))
+  }
+
+  // The unsupported first block must not force a full snapshot for a word
+  // copied within the last paragraph of a large document.
+  let prefix = String(repeating: "q", count: 84_000) + "\n"
+  let long = NSTextStorage(string: prefix + "hello한🌱")
+  long.addAttribute(RichRun.key("quote"), value: "NOTE#custom", range: NSRange(location: 0, length: 84_000))
+  let word = NSRange(location: prefix.utf16.count, length: 5)
+  long.addAttribute(RichRun.key("bold"), value: "1", range: word)
+  let large = EditorProjection()
+  let end = NSRange(location: long.length, length: 0)
+  guard let fragment = large.copySlice(in: long, range: word),
+    let patch = large.pasteSlice(fragment, in: long, range: end)
+  else { preconditionFailure("Inline clipboard fit required unrelated document blocks") }
+  precondition(patch.range == end && patch.content.string == "hello")
+  precondition(RichDocument.runs(in: patch.content) == [RichRun(kind: "bold", start: 0, length: 5, value: "1")])
+
   let body = "A🌱\nCafe\u{301}"
   let all = NSRange(location: 0, length: body.utf16.count)
   for value in ["1", "NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"] {

@@ -177,9 +177,10 @@ fn splice_prose(
     } else if same
         && right.text_content().unwrap().text.is_empty()
         && right.native.is_none()
-        && nodes.last().unwrap().children().is_some()
+        && (nodes.last().unwrap().children().is_some()
+            || nodes.last().unwrap().text_content().is_some())
     {
-        // A list/container already supplies an editable trailing position.
+        // A closed prose block or container supplies its own trailing position.
         let after = end_of(nodes.last().unwrap());
         return (nodes, after);
     }

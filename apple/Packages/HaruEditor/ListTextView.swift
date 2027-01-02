@@ -2407,7 +2407,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   // SwiftUI can request a single height for a burst of replacements. Keep
-  // adjacent edits in their own coordinates so a skipped intermediate frame
+  // nearby edits in their own coordinates so a skipped intermediate frame
   // doesn't require remeasuring every table and moving the viewport.
   private var precedingEdits: [(serial: UInt64, old: NSRange, new: NSRange)] = []
 
@@ -2417,11 +2417,15 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     var cursor = layoutEditSerial - 1
     for prior in precedingEdits.reversed() where cursor > serial {
       guard prior.serial == cursor, prior.old.location == prior.new.location,
-        old.location == new.location,
-        old.location <= NSMaxRange(prior.new), prior.new.location <= NSMaxRange(old)
+        old.location == new.location
       else { return nil }
       let lastLength = old.length
+      // Formatting a selection and then pasting after a suffix leaves a
+      // gap. Include the unchanged suffix in both coordinates. Bound the
+      // extra work so unrelated edits cannot pull in a whole document.
       let span = NSUnionRange(prior.new, old)
+      guard span.length <= 4096 || (old.location <= NSMaxRange(prior.new)
+        && prior.new.location <= NSMaxRange(old)) else { return nil }
       old = NSRange(location: span.location, length: span.length - prior.new.length + prior.old.length)
       new = NSRange(location: span.location, length: span.length - lastLength + new.length)
       cursor -= 1
@@ -3394,7 +3398,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       self.preparingCopy = false
-      guard let storage = self.textStorage, self.richEditing, self.usesViewportSizing,
+      guard let storage = self.textStorage, self.richEditing, self.usesViewportSizing, self.projection.canExportSelection,
         self.selectedRange().length == HaruBlockSentinel.logicalLength(of: storage), !self.hasMarkedText(),
         self.lastCopy == nil || self.copyLayout != self.layoutRevision else { return }
       let range = HaruBlockSentinel.clampRange(self.selectedRange(), in: storage)
@@ -3414,7 +3418,9 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     let board = editorBoard
     let logicalLen = HaruBlockSentinel.logicalLength(of: storage)
     let clampedRange = HaruBlockSentinel.clampRange(range, in: storage)
-    guard clampedRange.length > 0 else { return false }
+    guard clampedRange.length > 0, projection.canExportSelection,
+      let resources = EditorPaste.exportResources(in: storage, range: clampedRange, describe: describeAttachment)
+    else { return false }
     let fullDoc = clampedRange.length == logicalLen
     // Copy followed immediately by Cut should not enqueue a second export.
     if richEditing, fullDoc, let lastCopy,
@@ -3423,11 +3429,10 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     let ready = richEditing && fullDoc ? preparedCopy : nil
     preparedCopy = nil
     let snapshot = HaruBlockSentinel.strip(from: ready?.snapshot ?? storage.attributedSubstring(from: clampedRange))
-    // Large partial selections can promise external formats too. Only a
-    // complete document can safely reuse its paragraph layout on paste.
+    // Large partial selections can promise external formats too.
     let provider = richEditing ? ready ?? EditorClipboardProvider(snapshot: snapshot) : nil
     let item = provider?.item() ?? Formatting.clipboardItem(snapshot)
-    if richEditing, !sourceMode, let data = projection.copySlice(in: storage, range: clampedRange) {
+    if richEditing, !sourceMode, let data = projection.copySlice(in: storage, range: clampedRange, authorized: resources) {
       item.setData(data, forType: .init(HaruClipboardTypes.sliceID))
     }
     board.clearContents()
@@ -3521,6 +3526,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
     var types = super.readablePasteboardTypes
     types.append(contentsOf: [
+      .init(HaruClipboardTypes.sliceID),
       Formatting.nativeFragmentType,
       Formatting.source,
       Formatting.standardMarkdown,
@@ -3572,24 +3578,6 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   override func paste(_ sender: Any?) {
     guard isEditable, !hasMarkedText(), let storage = textStorage else { return }
     let board = editorBoard
-    // Only reuse a whole document with matching typography and no adjacent
-    // paragraph. Other destinations use the normal semantic paste pipeline.
-    if richEditing, storage.length == 0, let provider = localCopy(on: board) {
-      preformattedChange = true
-      if provider.hasObjects {
-        // A table host and a diagram render task belong to one editor. Keep
-        // the painted paragraphs but rebind their objects to this storage.
-        let part = NSMutableAttributedString(attributedString: provider.snapshot)
-        part.removeAttribute(.attachment, range: NSRange(location: 0, length: part.length))
-        replaceRich(selectedRange(), with: part, origin: .paste, intent: .paste, policy: .isolate)
-        syncTables()
-        installRenderObjects(in: storage, baseFont: baseFont ?? HaruDocumentTypography.bodyFont(), range: nil)
-      } else {
-        replaceRich(selectedRange(), with: provider.snapshot, origin: .paste, intent: .paste, policy: .isolate)
-      }
-      sanitizeTypingAttributes()
-      return
-    }
     guard let item = board.pasteboardItems?.first else {
       activePasteIntent = true
       defer { activePasteIntent = false }
@@ -3598,7 +3586,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
     let range = selectedRange()
     if richEditing, !sourceMode, let data = item.data(forType: .init(HaruClipboardTypes.sliceID)),
       range.length == 0 || HaruClipboardPlanner.safePasteURL(item.string(forType: .URL) ?? item.string(forType: .string) ?? "") == nil,
-      let patch = projection.pasteSlice(data, in: storage, range: range) {
+      let patch = projection.pasteSlice(data, in: storage, range: range, resolve: makeAttachment, configure: wireMedia) {
       applyReplacement(patch, origin: .paste, intent: .paste)
       sanitizeTypingAttributes()
       return
@@ -3640,7 +3628,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
   }
 
   func pasteNativeFragment(_ fragment: HaruRichClipboardFragment) {
-    guard isEditable, !hasMarkedText(), richEditing else { return }
+    guard isEditable, !hasMarkedText(), richEditing,
+      fragment.embeds.allSatisfy({ EditorPaste.canReference($0.embedID) }) else { return }
     let part = fragment.attributed(resolve: resolveClipboardAttachment)
     replaceRich(selectedRange(), with: part, origin: .paste, intent: .paste, policy: .isolate)
     sanitizeTypingAttributes()
@@ -3707,7 +3696,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate {
       let ns = value as NSString
       for (offset, id) in copiedEmbeds {
         if offset >= 0, offset < ns.length, ns.character(at: offset) == 0xFFFC,
-          let attachment = makeAttachment?(id)
+          EditorPaste.canReference(id), let attachment = makeAttachment?(id), !attachment.isUnavailable
         {
           built.addAttribute(.attachment, value: attachment, range: NSRange(location: offset, length: 1))
         }

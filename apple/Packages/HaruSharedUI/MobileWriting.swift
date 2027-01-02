@@ -577,7 +577,9 @@
       }
     }
     private func writeSelectionToPasteboard() -> Bool {
-      guard markedTextRange == nil, selectedRange.length > 0 else { return false }
+      guard markedTextRange == nil, selectedRange.length > 0, projection.canExportSelection,
+        let resources = EditorPaste.exportResources(in: textStorage, range: selectedRange, describe: describeAttachment)
+      else { return false }
       let source = textStorage.attributedSubstring(from: selectedRange)
       let transfer = EditorTransfer(source)
       let rich = transfer.visible
@@ -589,7 +591,7 @@
       ]
       item[HaruClipboardTypes.nativeFragmentID] = transfer.native
       if (delegate as? WritingSession)?.source == false {
-        item[HaruClipboardTypes.sliceID] = projection.copySlice(in: textStorage, range: selectedRange)
+        item[HaruClipboardTypes.sliceID] = projection.copySlice(in: textStorage, range: selectedRange, authorized: resources)
       }
       if let tsv = transfer.tsv { item[HaruClipboardTypes.tsvID] = Data(tsv.utf8) }
       item[UTType.rtf.identifier] = try? rich.data(
@@ -599,14 +601,10 @@
       return true
     }
     override func copy(_ sender: Any?) {
-      if !writeSelectionToPasteboard() {
-        super.copy(sender)
-      }
+      _ = writeSelectionToPasteboard()
     }
     override func cut(_ sender: Any?) {
-      guard isEditable, markedTextRange == nil, selectedRange.length > 0 else {
-        return super.cut(sender)
-      }
+      guard isEditable, markedTextRange == nil, selectedRange.length > 0 else { return }
       if writeSelectionToPasteboard() {
         if let session = delegate as? WritingSession, !session.source,
           let patch = ListProjection.deletion(in: textStorage, selection: selectedRange, projection: projection) {
@@ -634,7 +632,7 @@
       if let session, !session.source, !session.applying, session.view === self,
         let data = board.data(forPasteboardType: HaruClipboardTypes.sliceID),
         range.length == 0 || HaruClipboardPlanner.safePasteURL(uri ?? plain ?? "") == nil,
-        let patch = projection.pasteSlice(data, in: textStorage, range: range) {
+        let patch = projection.pasteSlice(data, in: textStorage, range: range, resolve: makeAttachment) {
         session.applyReplacement(self, patch, origin: .paste, intent: .paste)
         return
       }

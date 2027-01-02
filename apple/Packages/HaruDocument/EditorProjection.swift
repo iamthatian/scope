@@ -696,15 +696,24 @@ extension EditorReplacement {
 }
 
 extension EditorProjection {
-  // Keep promised large copies lazy. Objects still require the resource-aware importer.
+  var canExportSelection: Bool {
+    #if JOURNAL
+      guard !Privacy.shared.locked else { return false }
+    #endif
+    guard let recordID, let currentBase else { return true }
+    return currentBase()?.record == recordID
+  }
+
+  // Bound the encoded fragment independently of the editor viewport threshold.
+  private static let maximumSliceBytes = 4 * 1024 * 1024
   private func transferDraft(_ storage: NSTextStorage, _ range: NSRange) throws -> (EditorSession, SemanticBlocks) {
-    guard supportsEditing, storage.length < 32_768, range.location >= 0, range.length >= 0,
+    guard supportsEditing, range.location >= 0, range.length >= 0,
       range.location <= storage.length - range.length,
       session.projectedRevision == nil || session.projectedRevision == session.revision
     else { throw CocoaError(.coderInvalidValue) }
     let body = HaruBlockSentinel.logicalString(of: storage)
-    guard !body.contains("\u{fffc}") else { throw CocoaError(.coderInvalidValue) }
-    let current = SemanticBlocks(body: body, runs: runs(in: storage), embeds: [], previous: blocks, edit: nil)
+    let current = SemanticBlocks(body: body, runs: runs(in: storage), embeds: embeds(in: storage),
+      previous: blocks, edit: nil)
     let draft = session.draftForNativeInput()
     draft.markerLengths = try transferMarkers(current, storage)
     let doc = try SemanticDocumentV3.converting(current).dictionary()
@@ -728,8 +737,10 @@ extension EditorProjection {
     var markers: [String: Int] = [:]
     var offset = 0
     for block in current.blocks {
-      guard [.paragraph, .heading, .list, .quote].contains(block.kind), block.objects.isEmpty,
-        !block.text.contains("\u{fffc}") else { throw CocoaError(.coderInvalidValue) }
+      guard [.paragraph, .heading, .list, .quote, .media].contains(block.kind),
+        block.objects.allSatisfy({ $0.kind == .media && $0.attachment != nil }),
+        block.objects.count == block.text.utf16.lazy.filter({ $0 == 0xfffc }).count
+      else { throw CocoaError(.coderInvalidValue) }
       if block.kind == .list, let marker = ListProjection.at(offset, in: storage) {
         markers[block.id + ":p"] = marker.preamble.length
       }
@@ -767,42 +778,142 @@ extension EditorProjection {
     return starts == containers
   }
 
-  func copySlice(in storage: NSTextStorage, range: NSRange) -> Data? {
-    guard range.length > 0, let (draft, _) = try? transferDraft(storage, range),
+  // Project one ordinary paragraph for small inline transfers. Its surrounding
+  // document and block identities stay in the native edit pipeline. A whole
+  // paragraph would imply Selection::All in isolation, so keep it on the
+  // structural path along with lists, objects, and multiline ranges.
+  private func inlineWindow(_ storage: NSTextStorage, _ range: NSRange) -> (NSTextStorage, NSRange)? {
+    guard storage.length >= 32_768, range.length >= 0, range.length <= 4096,
+      range.location >= 0, range.location <= storage.length - range.length else { return nil }
+    var start = 0, end = 0
+    (storage.string as NSString).getParagraphStart(&start, end: nil, contentsEnd: &end, for: range)
+    guard end >= NSMaxRange(range), start <= range.location, end - start <= 8192,
+      end - start > range.length else { return nil }
+    let part = storage.attributedSubstring(from: NSRange(location: start, length: end - start))
+    guard !part.string.contains("\n"), !part.string.contains("\u{fffc}"),
+      ListProjection.at(0, in: part) == nil,
+      !RichDocument.runs(in: part).contains(where: { ["quote", "heading", "fence", "rule", "payload"].contains($0.kind) })
+    else { return nil }
+    return (NSTextStorage(attributedString: part), NSRange(location: range.location - start, length: range.length))
+  }
+
+  func copySlice(in storage: NSTextStorage, range: NSRange, authorized: [String: String] = [:]) -> Data? {
+    guard canExportSelection, supportsEditing, range.length > 0,
+      session.projectedRevision == nil || session.projectedRevision == session.revision else { return nil }
+    if let (part, selection) = inlineWindow(storage, range) {
+      let isolated = EditorProjection()
+      return isolated.copySlice(in: part, range: selection)
+    }
+    guard let (draft, _) = try? transferDraft(storage, range),
       let doc = draft.documentJSON, let selection = draft.selection,
       let result = try? draft.callRust(op: "extractSlice", payload: ["doc": doc, "selection": selection]),
-      let slice = result["slice"] as? [String: Any], (slice["attachments"] as? [String])?.isEmpty == true,
+      let slice = result["slice"] as? [String: Any], let ids = slice["attachments"] as? [String],
+      Set(ids) == Set(authorized.keys),
       let plain = result["plainText"] as? String,
-      let data = try? JSONSerialization.data(withJSONObject: ["version": 3, "slice": slice, "plainText": plain]),
-      data.count <= 1_048_576 else { return nil }
+      let data = try? JSONSerialization.data(withJSONObject: [
+        "version": 3, "slice": slice, "plainText": plain, "resources": authorized,
+      ]),
+      data.count <= Self.maximumSliceBytes else { return nil }
     return data
   }
 
-  func pasteSlice(_ data: Data, in storage: NSTextStorage, range: NSRange) -> EditorReplacement? {
-    guard data.count <= 1_048_576, let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+  func pasteSlice(_ data: Data, in storage: NSTextStorage, range: NSRange,
+    resolve: ((String) -> HaruEmbedAttachment?)? = nil,
+    configure: (HaruEmbedAttachment) -> Void = { _ in }
+  ) -> EditorReplacement? {
+    guard supportsEditing, session.projectedRevision == nil || session.projectedRevision == session.revision,
+      data.count <= Self.maximumSliceBytes, let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
       envelope["version"] as? Int == 3, let slice = envelope["slice"] as? [String: Any],
-      let (draft, before) = try? transferDraft(storage, range), let doc = draft.documentJSON,
+      let ids = slice["attachments"] as? [String], ids.count <= 4096,
+      Set(ids).count == ids.count, ids.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1024 }) else { return nil }
+    let resources = envelope["resources"] as? [String: String] ?? [:]
+    guard Set(ids) == Set(resources.keys) else { return nil }
+    if ids.isEmpty, slice["open_start"] as? Int == 1, slice["open_end"] as? Int == 1,
+      let nodes = slice["nodes"] as? [[String: Any]], nodes.count == 1,
+      nodes[0]["kind"] as? String == "paragraph", let (part, selection) = inlineWindow(storage, range) {
+      let isolated = EditorProjection()
+      guard let local = isolated.fitSlice(slice, resources: resources, in: part, range: selection,
+        resolve: nil, configure: { _ in }, previewOnly: true), local.range == selection,
+        !local.content.string.contains("\n") else { return nil }
+      return EditorReplacement(range, local.content)
+    }
+    return fitSlice(slice, resources: resources, in: storage, range: range, resolve: resolve, configure: configure, previewOnly: false)
+  }
+
+  private func fitSlice(_ slice: [String: Any], resources: [String: String], in storage: NSTextStorage, range: NSRange,
+    resolve: ((String) -> HaruEmbedAttachment?)?, configure: (HaruEmbedAttachment) -> Void,
+    previewOnly: Bool
+  ) -> EditorReplacement? {
+    guard let (draft, before) = try? transferDraft(storage, range), let doc = draft.documentJSON,
       let selection = draft.selection else { return nil }
-    let fields: [String: Any] = ["slice": slice, "allowedResources": [String](), "editable": true,
+    // Only destination-owned attachments may be reused. A cross-record transfer
+    // falls back to the importer's byte-bearing representation.
+    var available: [String: HaruEmbedAttachment] = [:]
+    for (id, key) in resources {
+      guard let attachment = resolve?(id), attachment.embedID == id, attachment.mediaKey == key,
+        !attachment.isUnavailable, attachment.kindRaw != "entity" else { return nil }
+      available[id] = attachment
+    }
+    let fields: [String: Any] = ["slice": slice, "allowedResources": Array(resources.keys), "editable": true,
       "singleLine": false, "requireNativeProjection": true]
     // Preflight untrusted input and native representability before advancing the replica.
     let preview = fields.merging(["doc": doc, "selection": selection]) { current, _ in current }
     guard let result = try? draft.callRust(op: "replaceSlice", payload: preview),
       let body = result["body"] as? String, let projected = transferBlocks(result),
-      let head = (result["selection"] as? [String: Any])?["head"] as? [String: Any],
-      let id = head["node_id"] as? String, let offset = head["offset"] as? Int,
+      let after = result["selection"] as? [String: Any],
       let next = result["doc"] as? [String: Any], preservesQuotes(next, in: projected) else { return nil }
     let content = RichDocument(body: body, runs: projected.runs, embeds: []).attributed()
     let index = session.draftForNativeInput()
     guard let markers = try? transferMarkers(projected, content) else { return nil }
     index.markerLengths = markers
-    guard (try? index.install(next)) != nil, index.projection.totalUTF16Length == content.length,
-      let caret = index.projection.nativeOffset(for: SemanticTextPoint(nodeID: id, utf16Offset: offset))
-    else { return nil }
+    guard (try? index.install(next)) != nil, index.projection.totalUTF16Length == content.length else { return nil }
+    let caret: Int
+    if let head = after["head"] as? [String: Any], let id = head["node_id"] as? String,
+      let offset = head["offset"] as? Int,
+      let location = index.projection.nativeOffset(for: SemanticTextPoint(nodeID: id, utf16Offset: offset)) {
+      caret = location
+    } else if let position = after["position"] as? [String: Any], position["side"] as? String == "after",
+      let id = position["node_id"] as? String, let location = index.projection.decoratorPositions[id] {
+      caret = location + 1
+    } else { return nil }
     // Keep unrelated marks and history targets outside the splice. A structural
     // fit may also change sibling markers or the containing paragraph.
     let original = RichDocument(body: HaruBlockSentinel.logicalString(of: storage),
       runs: runs(in: storage), embeds: []).attributed()
+    // Preserve untouched occurrences by semantic ID, and give every pasted
+    // occurrence its own view even when multiple marks refer to one resource.
+    var existing: [String: HaruEmbedAttachment] = [:]
+    var start = 0
+    for block in before.blocks {
+      for object in block.objects {
+        let at = start + object.offset
+        guard let attachment = storage.attribute(.attachment, at: at, effectiveRange: nil) as? HaruEmbedAttachment,
+          attachment.embedID == object.attachment else { return nil }
+        existing[object.id] = attachment
+        original.addAttribute(.attachment, value: attachment, range: NSRange(location: at, length: 1))
+      }
+      start += block.text.utf16.count
+    }
+    start = 0
+    var used = Set(existing.values.map { ObjectIdentifier($0) })
+    for block in projected.blocks {
+      for object in block.objects {
+        guard let id = object.attachment else { return nil }
+        let attachment: HaruEmbedAttachment
+        if let retained = existing[object.id], retained.embedID == id {
+          attachment = retained
+        } else {
+          guard let key = resources[id], let fresh = available.removeValue(forKey: id) ?? resolve?(id),
+            fresh.embedID == id, fresh.mediaKey == key, !fresh.isUnavailable, fresh.kindRaw != "entity",
+            used.insert(ObjectIdentifier(fresh)).inserted else { return nil }
+          configure(fresh)
+          attachment = fresh
+        }
+        content.addAttribute(.attachment, value: attachment, range: NSRange(location: start + object.offset, length: 1))
+      }
+      start += block.text.utf16.count
+    }
+    guard available.isEmpty else { return nil }
     let inserted = content.length - (original.length - range.length)
     let selectionAfter = NSRange(location: caret, length: 0)
     var patch = EditorReplacement(NSRange(location: 0, length: original.length), content, selection: selectionAfter)
@@ -813,7 +924,9 @@ extension EditorProjection {
         patch = EditorReplacement(range, part, selection: selectionAfter)
       }
     }
-    guard patch.valid(in: storage), let committed = try? draft.replaceSlice(fields),
+    guard patch.valid(in: storage) else { return nil }
+    if previewOnly { return patch }
+    guard let committed = try? draft.replaceSlice(fields),
       let actual = transferBlocks(committed),
       let committedMarkers = try? transferMarkers(actual, content) else { return nil }
     draft.markerLengths = committedMarkers

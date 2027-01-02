@@ -657,6 +657,34 @@ extension HaruRichClipboardFragment {
   case handled
   case fallback
 
+  static func canReference(_ id: String) -> Bool {
+    guard let ref = EntityRef.fromEmbedID(id) else { return true }
+    let target = EntityEmbedStore.shared.snapshot(for: ref)
+    return !target.locked && !target.trashed && !target.unavailable
+  }
+
+  // Check live access before any promised or immediate representation can
+  // read bytes, titles or fallback text. Entity transfer uses its own codec.
+  static func exportResources(in storage: NSAttributedString, range: NSRange,
+    describe: ((String) -> HaruEmbedDescriptor?)?
+  ) -> [String: String]? {
+    var resources: [String: String] = [:]
+    var denied = false
+    storage.enumerateAttribute(.attachment, in: range) { value, _, stop in
+      guard let embed = value as? HaruEmbedAttachment else { return }
+      guard !embed.isUnavailable, canReference(embed.embedID),
+        let current = describe?(embed.embedID), !current.isUnavailable,
+        current.embedID == embed.embedID, current.mediaKey == embed.mediaKey || embed.kindRaw == "entity"
+      else {
+        denied = true
+        stop.pointee = true
+        return
+      }
+      if embed.kindRaw != "entity" { resources[embed.embedID] = current.mediaKey }
+    }
+    return denied ? nil : resources
+  }
+
   static func insideFence(_ text: String, at offset: Int) -> Bool {
     let ns = text as NSString
     let prefix = ns.substring(to: min(offset, ns.length))
@@ -679,7 +707,10 @@ extension HaruRichClipboardFragment {
     local: ((String) -> HaruEmbedAttachment?)?,
     importEmbed: ((HaruClipboardEmbed) -> HaruEmbedAttachment?)?
   ) -> HaruEmbedAttachment? {
-    if let existing = local?(embed.embedID), !existing.isUnavailable { return existing }
+    guard canReference(embed.embedID) else { return nil }
+    if let existing = local?(embed.embedID), !existing.isUnavailable,
+      existing.embedID == embed.embedID,
+      existing.kindRaw == "entity" || existing.mediaKey == embed.mediaKey { return existing }
     return importEmbed?(embed)
   }
 
@@ -689,8 +720,8 @@ extension HaruRichClipboardFragment {
     let document = RichDocument.pasted(value, embeds: embeds)
     let part = document.attributed()
     for embed in document.embeds where embed.offset >= 0 && embed.offset < part.length {
-      guard part.mutableString.character(at: embed.offset) == 0xfffc,
-        let attachment = local?(embed.id) else { continue }
+      guard part.mutableString.character(at: embed.offset) == 0xfffc, canReference(embed.id),
+        let attachment = local?(embed.id), !attachment.isUnavailable else { continue }
       configure(attachment)
       part.addAttribute(.attachment, value: attachment, range: NSRange(location: embed.offset, length: 1))
     }
@@ -792,6 +823,7 @@ extension HaruRichClipboardFragment {
       }
     }
     if rich, let fragment = HaruRichClipboardFragment.decode(native()) {
+      guard fragment.embeds.allSatisfy({ canReference($0.embedID) }) else { return .handled }
       return .rich(fragment.attributed(resolve: resolve))
     }
     let files = attachments()

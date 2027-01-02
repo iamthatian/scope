@@ -464,3 +464,52 @@ fn prose_paste_keeps_unselected_native_line_break() {
     assert_eq!(projected[1]["marks"][0]["start"], 2);
     assert_eq!(migrate_from_v2(&projected).unwrap(), e.doc);
 }
+
+#[test]
+fn whole_document_into_empty_prose_does_not_append_a_blank_line() {
+    let mut engine = EditorEngine::new(DocumentV3::new(vec![Node::paragraph("p", "")])).unwrap();
+    engine.selection = Selection::caret("p", 0);
+    let mut slice = snippet("last");
+    slice.open_start = 0;
+    slice.open_end = 0;
+    slice.paste_into(&mut engine).unwrap();
+    assert_eq!(engine.doc.nodes.len(), 1);
+    assert_eq!(engine.selection, end_of(&engine.doc.nodes[0]));
+}
+
+#[test]
+fn unsafe_native_terminator_refuses_paste() {
+    let mut slice = snippet("label");
+    slice.nodes[0].native = Some(NativeLayout {
+        lines: vec![NativeLine {
+            id: "source".into(),
+            prefix: String::new(),
+            marks: vec![],
+            terminator: vec![crate::rich::Run {
+                kind: "url".into(),
+                start: 0,
+                length: 1,
+                value: "javascript:bad()".into(),
+            }],
+        }],
+    });
+    assert!(slice.validate().is_err());
+}
+
+#[test]
+fn raw_payload_cannot_bypass_resource_manifest() {
+    let mut slice = snippet("\u{fffc}");
+    slice.nodes[0]
+        .text_content_mut()
+        .unwrap()
+        .marks
+        .push(InlineMark {
+            start: 0,
+            length: 1,
+            kind: MarkKind::Native {
+                name: "payload".into(),
+                value: "resource".into(),
+            },
+        });
+    assert!(slice.validate().is_err());
+}

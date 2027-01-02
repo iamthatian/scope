@@ -306,7 +306,26 @@ pub(super) fn has_extension(nodes: &[Node]) -> bool {
 
 pub(super) fn validate_urls(nodes: &[Node]) -> Result<()> {
     use crate::clipboard::is_safe_url;
+    // Occurrences and resource payloads travel only as typed objects. Raw
+    // compatibility marks would bypass the manifest and identity allocation.
+    let reserved = |name: &str| matches!(name, "payload" | "blockId" | "objectId");
     for node in nodes {
+        // Native layout marks are projected independently from semantic marks.
+        if let Some(layout) = &node.native {
+            for line in &layout.lines {
+                for run in line.marks.iter().chain(&line.terminator) {
+                    if run.length == 0
+                        || run.start.checked_add(run.length).is_none()
+                        || reserved(&run.kind)
+                    {
+                        return Err("Invalid clipboard layout mark".into());
+                    }
+                    if matches!(run.kind.as_str(), "url" | "image") && !is_safe_url(&run.value) {
+                        return Err("Unsafe clipboard layout URL".into());
+                    }
+                }
+            }
+        }
         let valid = match &node.kind {
             NodeKind::Bookmark { url, .. } => is_safe_url(url),
             NodeKind::Image {
@@ -326,6 +345,9 @@ pub(super) fn validate_urls(nodes: &[Node]) -> Result<()> {
                         object: InlineObject::Image { source: url },
                         ..
                     } => url,
+                    MarkKind::Native { name, .. } if reserved(name) => {
+                        return Err("Reserved clipboard mark".into())
+                    }
                     MarkKind::Native { name, value } if name == "url" || name == "image" => value,
                     _ => continue,
                 };

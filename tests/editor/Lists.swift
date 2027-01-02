@@ -1845,6 +1845,21 @@ struct Lists {
       precondition(editor.layoutRevision == revision + 1, "The same edit invalidated the final row twice")
     }
 
+    // One fitted measurement can cover a formatted selection and a paste
+    // beyond an untouched suffix, including a supplementary character.
+    do {
+      let editor = NativeTextSystem.makeEditor()
+      editor.syncTypography(base: HaruDocumentTypography.bodyFont())
+      editor.loadRich("hello한🌱", runs: [], embeds: [])
+      let serial = editor.layoutEditSerial
+      editor.setSelectedRange(NSRange(location: 0, length: 5))
+      editor.applyStyle(WritingAction.inline[0])
+      editor.replaceRich(NSRange(location: 8, length: 0), with: NSAttributedString(string: "hello"))
+      let change = editor.layoutChange(since: serial)
+      precondition(change?.old == NSRange(location: 0, length: 8))
+      precondition(change?.new == NSRange(location: 0, length: 13))
+    }
+
     // Local text geometry survives a scrolled host, nonzero inset and wrapping.
     do {
       let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 180, height: 90))
