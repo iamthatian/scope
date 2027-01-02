@@ -79,6 +79,22 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
   let runs: [RichRun]
   let length: Int
 
+  // Only the exact input snapshot can vouch for the untouched prefix and suffix.
+  // Tokens avoid retaining prior blocks and are excluded from value equality.
+  final class Generation: Sendable {}
+  private(set) var generation = Generation()
+  private var splice: (base: Generation, removed: Range<Int>)?
+
+  func replacedBlocks(from previous: Self) -> Range<Int>? {
+    guard let splice, splice.base === previous.generation else { return nil }
+    return splice.removed
+  }
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.generation === rhs.generation || (lhs.length == rhs.length && lhs.blocks == rhs.blocks
+      && lhs.starts == rhs.starts && lhs.runs == rhs.runs)
+  }
+
   func encode(to encoder: Encoder) throws {
     var container = encoder.singleValueContainer()
     try container.encode(blocks)
@@ -153,6 +169,9 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
   }
 
   mutating func applyIdentity(_ change: IdentityChange, at offset: Int, from previous: Self) {
+    // Structural commands can reassign IDs beyond the native character edit.
+    generation = Generation()
+    splice = nil
     let first = Self.index(at: offset, in: previous.starts)
     switch change {
     case .replace(let removed, let inserted):
@@ -237,6 +256,7 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
       let first = Self.index(at: edit.removed.location, in: previous.starts)
       let end = Self.index(at: NSMaxRange(edit.removed), in: previous.starts) + 1
       replaced = first..<end
+      splice = (previous.generation, replaced)
       lower = previous.starts[first]
       if end < old.count { upper = previous.starts[end] + ns.length - previous.length }
     }

@@ -353,10 +353,23 @@ import UIKit
     precondition((try! SemanticDocumentV3(validating: live.documentJSON!)) == next)
     precondition(requests == 1, "A non-heading publication rebuilt the outline")
   }
+  // A rejected insertion must leave the original descriptors and lookup
+  // tables intact, including the newline on the last visible leaf.
+  let initial = live.projection
+  let rejected = typed([divider, first, line, second])
+  precondition((try? live.publishProjection(rejected, record: record) { false }) == nil)
+  precondition(live.projection == initial)
+  publish([divider, first, line, second])
+  publish([first, line, second])
   publish([first, list, second])
+  publish([first, list, divider, second])
+  publish([first, divider, second])
   publish([first, line, second])
   publish([first, divider, second])
   publish([first, divider, code, second])
+  publish([first, divider, code, second, list])
+  let tail: Node = ["id": "tail", "kind": "divider"]
+  publish([first, divider, code, second, list, tail])
   publish([first, divider, code, second, list])
   publish([first, divider, code, second])
   live.visibility.narrow(to: "first")

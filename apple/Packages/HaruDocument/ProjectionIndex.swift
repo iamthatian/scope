@@ -80,6 +80,7 @@ struct ProjectedNode: Equatable, Sendable {
 struct ProjectionIndex: Equatable, Sendable {
     private(set) var nodes: [ProjectedNode] = []
     private var indexByID: [String: Int] = [:]
+    private(set) var hasHiddenNodes = false
     /// Cached native UTF-16 attachment location per interactive/atomic decorator node ID.
     private(set) var decoratorPositions: [String: Int] = [:]
 
@@ -92,11 +93,15 @@ struct ProjectionIndex: Equatable, Sendable {
 
     /// Rebuilds the entire projection index from ordered node descriptors.
     mutating func rebuild(from descriptors: [ProjectedNode]) {
+        hasHiddenNodes = false
         nodes.removeAll(keepingCapacity: true)
         indexByID.removeAll(keepingCapacity: true)
         decoratorPositions.removeAll(keepingCapacity: true)
+        nodes.reserveCapacity(descriptors.count)
+        indexByID.reserveCapacity(descriptors.count)
         var cursor = 0
         for var entry in descriptors {
+            if !entry.isVisible { hasHiddenNodes = true }
             entry.location = cursor
             let idx = nodes.count
             indexByID[entry.nodeID] = idx
@@ -105,6 +110,39 @@ struct ProjectionIndex: Equatable, Sendable {
             }
             cursor += entry.totalLength
             nodes.append(entry)
+        }
+    }
+
+    func rootIndex(forID id: String) -> Int? {
+        guard indexByID.count == nodes.count, let index = indexByID[id],
+              nodes[index].parentID == nil else { return nil }
+        return index
+    }
+
+    /// Replace whole roots in an unfolded view. Only the previous root's
+    /// last leaf can gain or lose a newline outside the replacement.
+    mutating func replaceVisibleRoots(_ range: Range<Int>, with replacement: [ProjectedNode]) {
+        for index in range {
+            let id = nodes[index].nodeID
+            indexByID.removeValue(forKey: id)
+            decoratorPositions.removeValue(forKey: id)
+        }
+        nodes.replaceSubrange(range, with: replacement)
+        let start = range.lowerBound
+        let end = start + replacement.count
+        if start > 0 { nodes[start - 1].postambleLength = start < nodes.count ? 1 : 0 }
+        var cursor = start == 0 ? 0 : nodes[start - 1].location + nodes[start - 1].totalLength
+        for i in start..<nodes.count {
+            if i < end {
+                let leaf = i + 1 == nodes.count || nodes[i + 1].depth <= nodes[i].depth
+                nodes[i].postambleLength = leaf && i + 1 < nodes.count ? 1 : 0
+            }
+            if i < end || range.count != replacement.count { indexByID[nodes[i].nodeID] = i }
+            nodes[i].location = cursor
+            if nodes[i].role == .atomicObject || nodes[i].role == .interactiveObject {
+                decoratorPositions[nodes[i].nodeID] = cursor + nodes[i].preambleLength
+            }
+            cursor += nodes[i].totalLength
         }
     }
 

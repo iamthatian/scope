@@ -985,6 +985,29 @@ struct Lists {
   }
 
   @MainActor static func runAuditRegressions() {
+    // Repeated typing can reuse a root range only on the matching branch.
+    do {
+      let base = SemanticBlocks(body: "a\nb\nc", runs: [], embeds: [], previous: nil, edit: nil)
+      func change(_ previous: SemanticBlocks, _ body: String, at offset: Int) -> SemanticBlocks {
+        SemanticBlocks(body: body, runs: [], embeds: [], previous: previous,
+          edit: EditorPositionMap(removed: NSRange(location: offset, length: 1), insertedLength: 1))
+      }
+      let first = change(base, "a\nx\nc", at: 2)
+      let typed = try! SemanticDocumentV3.converting(first, previous: base,
+        document: SemanticDocumentV3.converting(base))
+      var second = change(first, "a\ny\nc", at: 2)
+      let other = change(base, "z\nb\nc", at: 0)
+      func check(_ blocks: SemanticBlocks, against previous: SemanticBlocks, _ document: SemanticDocumentV3) {
+        let incremental = try! SemanticDocumentV3.converting(blocks, previous: previous, document: document)
+        precondition(incremental == (try! SemanticDocumentV3.converting(blocks)))
+      }
+      check(second, against: first, typed)
+      check(second, against: other, try! SemanticDocumentV3.converting(other))
+      second.applyIdentity(.replace(removed: [first.blocks[2].id], inserted: ["new-tail"]), at: 4, from: first)
+      precondition(second.blocks[2].id == "new-tail")
+      check(second, against: first, typed)
+    }
+
     // Regression 1: Table boundary preservation — never swallow following paragraphs as rows.
     do {
       let mdWithBlankLine = """

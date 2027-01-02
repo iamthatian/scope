@@ -56,6 +56,9 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
   // Derived only for edited snapshots. Keep the cache out of the wire format
   // and document equality, and splice it in lockstep with the semantic roots.
   private var cachedRootIDs: [Set<String>]?
+  // Successive keystrokes usually touch the same paragraph. Keep its proven
+  // mapping only while both the native and Rust source IDs remain unchanged.
+  private var mappedRange: (source: SemanticBlocks.Generation, blocks: Range<Int>, roots: Range<Int>)?
   // Match bounded conversions to their precise input without retaining a
   // chain of old documents. Decoded or independently edited rows cannot
   // reuse another snapshot's changed range.
@@ -112,7 +115,9 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
       func same(_ a: SemanticBlocks.Block, _ b: SemanticBlocks.Block) -> Bool {
         a == b && a.text.utf8.elementsEqual(b.text.utf8)
       }
-      var start = 0, oldEnd = old.count, newEnd = new.count
+      let replaced = projection.replacedBlocks(from: previous) ?? old.indices
+      var start = replaced.lowerBound, oldEnd = replaced.upperBound
+      var newEnd = oldEnd + new.count - old.count
       while start < min(oldEnd, newEnd), same(old[start], new[start]) { start += 1 }
       if start == oldEnd && start == newEnd { return document }
       while start < min(oldEnd, newEnd), same(old[oldEnd - 1], new[newEnd - 1]) {
@@ -140,10 +145,17 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
         if prior == (start, oldEnd, newEnd) { break }
       } while true
       let before = old[start..<oldEnd], after = new[start..<newEnd]
-      var roots = document.cachedRootIDs ?? rootSourceIDs(in: document)
+      let roots = document.cachedRootIDs ?? rootSourceIDs(in: document)
+      func affectedRoots() -> Range<Int>? {
+        if let mapped = document.mappedRange, mapped.source === previous.generation,
+          mapped.blocks == before.indices { return mapped.roots }
+        guard let range = topLevelNodeRange(for: before, in: roots),
+          !overlapsUnaffectedBlocks(range, old: old, changed: before.indices, roots: roots)
+        else { return nil }
+        return range
+      }
       if !before.isEmpty, !after.isEmpty,
-        let nodeRange = topLevelNodeRange(for: before, in: roots),
-        !overlapsUnaffectedBlocks(nodeRange, old: old, changed: start..<oldEnd, roots: roots) {
+        let nodeRange = affectedRoots() {
         let delta = try convertBlocks(Array(after), onConvertedBlockCount: onConvertedBlockCount)
         let replacement = rootSourceIDs(in: delta)
         if coversAllSourceBlocks(after, in: replacement[...]) {
@@ -151,8 +163,19 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
           updated.generation = Generation()
           updated.splice = (document.generation, nodeRange)
           updated.nodes.replaceSubrange(nodeRange, with: delta.nodes)
-          roots.replaceSubrange(nodeRange, with: replacement)
-          updated.cachedRootIDs = roots
+          updated.mappedRange = nil
+          if roots[nodeRange].elementsEqual(replacement) {
+            updated.cachedRootIDs = roots
+            if before.count == after.count, zip(before, after).allSatisfy({
+              $0.id == $1.id && $0.objects.elementsEqual($1.objects, by: { $0.id == $1.id })
+            }) {
+              updated.mappedRange = (projection.generation, after.indices, nodeRange)
+            }
+          } else {
+            var changed = roots
+            changed.replaceSubrange(nodeRange, with: replacement)
+            updated.cachedRootIDs = changed
+          }
           return updated
         }
       }

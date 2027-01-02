@@ -268,14 +268,31 @@ final class EditorSession {
         document.recordProjection(body: row.body, blocks: row.richBlocks)
     }
 
+    // Preserve unknown attributes without encoding changed roots to JSON
+    // bytes and parsing them back before the replica call.
+    private static func jsonValue(_ value: SemanticDocumentV3.Value) throws -> Any {
+        switch value {
+        case .null: return NSNull()
+        case .bool(let b): return b
+        case .integer(let n): return NSNumber(value: n)
+        case .unsigned(let n): return NSNumber(value: n)
+        case .number(let n):
+            guard n.isFinite else { throw CocoaError(.coderInvalidValue) }
+            return NSNumber(value: n)
+        case .string(let text): return text
+        case .array(let values): return try values.map(jsonValue)
+        case .object(let fields): return try fields.mapValues(jsonValue)
+        }
+    }
+
     private func updateRoots(_ next: SemanticDocumentV3, from previous: SemanticDocumentV3,
                              changed: (start: Int, end: Int, stop: Int), revision nextRevision: UInt64,
                              allowStructural: Bool) throws -> Bool {
         let (start, end, stop) = changed
         guard projectedRevision == revision, start != end || start != stop,
-              var nodes = documentJSON?["nodes"] as? [[String: Any]], nodes.count == previous.nodes.count,
-              let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Array(next.nodes[start..<stop])))
-                as? [[String: Any]] else { return false }
+              var nodes = documentJSON?["nodes"] as? [[String: Any]],
+              nodes.count == previous.nodes.count else { return false }
+        let raw = try next.nodes[start..<stop].map { try $0.mapValues(Self.jsonValue) }
         if end != stop || !updateTextRoots(nodes[start..<end], raw) {
             guard allowStructural,
                   previous.nodes[start..<end].allSatisfy({ $0["kind"] != .string("heading") }),
@@ -321,14 +338,13 @@ final class EditorSession {
     private func spliceProjection(_ previous: SemanticDocumentV3,
                                   changed: (start: Int, end: Int, stop: Int), inserted: [[String: Any]]) -> Bool {
         let (start, end, stop) = changed
-        var descriptors = projection.nodes
         func boundary(_ root: Int) -> Int? {
-            if root == previous.nodes.count { return descriptors.count }
+            if root == previous.nodes.count { return projection.nodes.count }
             guard case .string(let id) = previous.nodes[root]["id"] else { return nil }
-            return descriptors.firstIndex { $0.parentID == nil && $0.nodeID == id }
+            return projection.rootIndex(forID: id)
         }
         guard let lower = boundary(start), let upper = boundary(end), lower <= upper else { return false }
-        let removed = Set(descriptors[lower..<upper].map(\.nodeID))
+        let removed = Set(projection.nodes[lower..<upper].map(\.nodeID))
         var replacement: [ProjectedNode] = []
         appendRoots(inserted, to: &replacement)
         var ids = Set<String>()
@@ -336,7 +352,6 @@ final class EditorSession {
             guard ids.insert(node.nodeID).inserted,
                   removed.contains(node.nodeID) || projection.node(forID: node.nodeID) == nil else { return false }
         }
-        descriptors.replaceSubrange(lower..<upper, with: replacement)
         // Only top-level headings delimit sections. At an insertion before a
         // heading, both its start and the preceding section's exclusive end move.
         var shifted = outline
@@ -350,7 +365,13 @@ final class EditorSession {
             }
         }
         document.outline = shifted
-        indexDescriptors(&descriptors, rootCount: previous.nodes.count + delta)
+        if !projection.hasHiddenNodes && visibility.sectionState.isEmpty && visibility.narrowedHeadingID == nil {
+            projection.replaceVisibleRoots(lower..<upper, with: replacement)
+        } else {
+            var descriptors = projection.nodes
+            descriptors.replaceSubrange(lower..<upper, with: replacement)
+            indexDescriptors(&descriptors, rootCount: previous.nodes.count + delta)
+        }
         return true
     }
 

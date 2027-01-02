@@ -254,6 +254,11 @@ pub fn utf16_boundaries(text: &str) -> Vec<bool> {
 }
 
 pub fn validate_text_content(content: &TextContent) -> Result<()> {
+    // Only marks refer to UTF-16 positions. Unmarked siblings can remain
+    // untouched during structural validation of a large document.
+    if content.marks.is_empty() {
+        return Ok(());
+    }
     let bounds = utf16_boundaries(&content.text);
     let mut object_positions = HashSet::new();
     let mut units = None;
@@ -569,6 +574,9 @@ fn normalize_list(nodes: &mut Vec<Node>) {
 }
 
 fn normalize_text_content(content: &mut TextContent) {
+    if content.marks.is_empty() {
+        return;
+    }
     let bounds = utf16_boundaries(&content.text);
     content.marks.retain(|m| {
         m.length > 0
