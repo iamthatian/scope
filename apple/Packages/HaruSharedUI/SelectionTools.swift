@@ -1,409 +1,10 @@
-import SwiftUI
-
-struct TagActions<Record: Entity>: View {
-  @ObservedObject var library: Library<Record>
-  let rows: [Record]
-  var body: some View {
-    let tags = library.catalog.groups(.tag)
-    if !tags.isEmpty {
-      Text("Add \(library.kind.tagSingular)").font(.caption)
-      ForEach(tags) { tag in
-        HaruButton(verbatim: library.catalog.label(tag.id)) { library.organize(rows, "tag", name: tag.id) }
-      }
-      Text("Remove \(library.kind.tagSingular)").font(.caption)
-      ForEach(tags) { tag in
-        HaruButton(verbatim: library.catalog.label(tag.id)) { library.organize(rows, "untag", name: tag.id) }
-      }
-    }
-  }
-}
-struct FloatingActionButtonLabel: View {
-  let title: String
-  let systemImage: String
-  var tint: Color = .primary
-  @SwiftUI.State private var hovering = false
-
-  var body: some View {
-    #if os(macOS)
-      Label(title, systemImage: systemImage)
-        .font(.callout.weight(.medium))
-        .foregroundStyle(tint)
-        .padding(.horizontal, 10)
-        .frame(minHeight: 32)
-        .background(hovering ? HaruColors.primaryTone(opacity: 0.08) : Color.clear, in: .rect(cornerRadius: 8))
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-    #else
-      VStack(spacing: 3) {
-        Image(systemName: systemImage)
-          .font(.system(size: 16, weight: .medium))
-        Text(title)
-          .font(.caption2.weight(.medium))
-          .lineLimit(1)
-      }
-      .foregroundStyle(tint)
-      .frame(minWidth: 44, minHeight: 44)
-      .frame(maxWidth: .infinity)
-      .contentShape(Rectangle())
-    #endif
-  }
-}
-
-struct FloatingSelectionBar<PrimaryActions: View, OverflowActions: View>: View {
-  let count: Int
-  var hiddenCount: Int = 0
-  let totalCount: Int
-  let tint: Color
-  var embeddedInDock: Bool = false
-  let onSelectAll: () -> Void
-  let onClear: () -> Void
-  @ViewBuilder let primaryActions: () -> PrimaryActions
-  @ViewBuilder let overflowActions: () -> OverflowActions
-
-  private var allSelected: Bool { totalCount > 0 && count >= totalCount }
-  private var countLabel: String {
-    hiddenCount > 0 ? "\(count) selected · \(hiddenCount) hidden" : "\(count) selected"
-  }
-
-  var body: some View {
-    #if os(macOS)
-      HStack(spacing: 4) {
-        Text(countLabel)
-          .font(.callout.weight(.semibold).monospacedDigit())
-          .foregroundStyle(tint)
-          .padding(.leading, 10)
-          .padding(.trailing, 6)
-
-        Divider().frame(height: 18).opacity(0.5)
-
-        HStack(spacing: 2) {
-          primaryActions()
-          HaruActionPopover {
-            overflowActions()
-          } label: {
-            FloatingActionButtonLabel(title: "More", systemImage: "ellipsis")
-          }
-          .haruTooltip(String(localized: "More actions"))
-          .fixedSize()
-        }
-        .disabled(count == 0)
-
-        Divider().frame(height: 18).opacity(0.5)
-
-        Button(action: onClear) {
-          Image(systemName: "xmark")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .frame(width: 28, height: 28)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .haruTooltip(String(localized: "Clear selection"), shortcut: .escape)
-        .accessibilityLabel("Clear selection")
-        .padding(.trailing, 4)
-      }
-      .buttonStyle(.plain)
-      .padding(.vertical, 5)
-      .padding(.horizontal, 4)
-      #if TASKS
-      .modifier(FloatingControlSurface(cornerRadius: 14, liveMaterial: false))
-      #else
-      .floatingControlSurface(cornerRadius: 14)
-      #endif
-      .padding(.bottom, embeddedInDock ? 0 : 18)
-      .transition(.move(edge: .bottom).combined(with: .opacity))
-    #else
-      VStack(spacing: 6) {
-        HStack(spacing: 12) {
-          Text(countLabel)
-            .font(.subheadline.weight(.semibold).monospacedDigit())
-            .foregroundStyle(tint)
-          Spacer(minLength: 0)
-          HaruButton(allSelected ? "Deselect all" : "Select all", action: onSelectAll)
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(tint)
-            .frame(minHeight: 32)
-          Button(action: onClear) {
-            Image(systemName: "xmark.circle.fill")
-              .font(.title3)
-              .foregroundStyle(.secondary)
-              .frame(width: 32, height: 32)
-          }
-          .haruTooltip(String(localized: "Clear selection"))
-          .accessibilityLabel("Clear selection")
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 10)
-
-        Divider().opacity(0.4)
-
-        HStack(spacing: 4) {
-          primaryActions()
-          HaruActionPopover {
-            overflowActions()
-          } label: {
-            FloatingActionButtonLabel(title: "More", systemImage: "ellipsis")
-          }
-          .haruTooltip(String(localized: "More actions"))
-        }
-        .disabled(count == 0)
-        .padding(.horizontal, 8)
-        .padding(.bottom, 8)
-      }
-      .buttonStyle(.plain)
-      .floatingControlSurface(cornerRadius: 20)
-      .padding(.horizontal, embeddedInDock ? 0 : 14)
-      .padding(.bottom, embeddedInDock ? 0 : 12)
-      .transition(.move(edge: .bottom).combined(with: .opacity))
-    #endif
-  }
-}
-
-struct FloatingSelectionBarInset: ViewModifier {
-  let active: Bool
-  func body(content: Content) -> some View {
-    #if os(macOS)
-      content.safeAreaInset(edge: .bottom, spacing: 0) {
-        Color.clear.frame(height: active ? 76 : 0)
-      }
-    #else
-      content.safeAreaInset(edge: .bottom, spacing: 0) {
-        Color.clear.frame(height: active ? 124 : 0)
-      }
-    #endif
-  }
-}
-
-extension View {
-  func floatingSelectionBarInset(_ active: Bool) -> some View {
-    modifier(FloatingSelectionBarInset(active: active))
-  }
-}
-
-struct SuiteFloatingSelectionBar<Record: Entity>: View {
-  @ObservedObject var library: Library<Record>
-  let rows: [Record]
-  private var selected: [Record] { rows.filter { library.selection.contains($0.id) } }
-  private var allSelected: Bool { !rows.isEmpty && selected.count == rows.count }
-
-  var body: some View {
-    if library.selecting && !selected.isEmpty {
-      FloatingSelectionBar(
-        count: selected.count,
-        totalCount: rows.count,
-        tint: library.kind.tint,
-        onSelectAll: {
-          if allSelected { library.endSelection() } else { library.selectAll(rows) }
-        },
-        onClear: { library.endSelection() }
-      ) {
-        HaruActionPopover {
-          HaruButton("Unfiled") { library.organize(selected, "move") }
-          ForEach(library.catalog.groups(library.kind.primary)) { group in
-            HaruButton(verbatim: library.catalog.label(group.id)) {
-              library.organize(selected, "move", name: group.id)
-            }
-          }
-        } label: {
-          FloatingActionButtonLabel(title: "Move", systemImage: "folder")
-        }
-        .haruTooltip(String(localized: "Move"))
-        .fixedSize()
-
-        if !library.catalog.groups(.tag).isEmpty {
-          HaruActionPopover {
-            TagActions(library: library, rows: selected)
-          } label: {
-            FloatingActionButtonLabel(title: library.kind.tagPluralTitle, systemImage: "number")
-          }
-          .haruTooltip(library.kind.tagPluralTitle)
-          .fixedSize()
-        }
-
-        #if os(macOS)
-          Button {
-            library.export(only: selected)
-          } label: {
-            FloatingActionButtonLabel(title: "Export", systemImage: "square.and.arrow.up")
-          }
-          .haruTooltip(String(localized: "Export"))
-        #endif
-      } overflowActions: {
-        HaruButton(allSelected ? "Deselect all" : "Select all", systemImage: "checkmark.square") {
-          if allSelected { library.endSelection() } else { library.selectAll(rows) }
-        }
-        HaruButton("Invert selection", systemImage: "arrow.triangle.2.circlepath") {
-          library.invertSelection(rows)
-        }
-        Divider()
-        HaruButton("Move to Trash", systemImage: "trash", role: .destructive) {
-          library.organize(selected, "trash")
-        }
-      }
-    }
-  }
-}
-
-struct SelectionTools<Record: Entity>: View {
-  @ObservedObject var library: Library<Record>
-  let rows: [Record]
-  var body: some View {
-    HStack(spacing: 6) {
-      if library.selecting {
-        Button {
-          library.endSelection()
-        } label: {
-          Text("Done")
-            .font(.callout.weight(.medium))
-            .foregroundStyle(library.kind.tint)
-            .haruToolPill(active: true, tint: library.kind.tint)
-        }
-        .buttonStyle(.plain)
-        .haruTooltip(String(localized: "End selection"))
-        .accessibilityLabel("End selection")
-      } else {
-        #if !os(macOS)
-          Button {
-            library.selecting = true
-          } label: {
-            Text("Select")
-              .font(.callout)
-              .haruToolPill()
-          }
-          .buttonStyle(.plain)
-          .haruTooltip(String(localized: "Select"))
-        #endif
-      }
-    }
-  }
-}
-
-struct ChangeCommands<Record: Entity>: View {
-  @ObservedObject var library: Library<Record>
-  var body: some View {
-    if let action = library.actionName {
-      HaruButton(verbatim: "Undo " + action.capitalized) {
-        library.reverseChange()
-      }.keyboardShortcut("z", modifiers: [.command, .option])
-        .disabled(library.hasDrafts)
-    }
-    if let action = library.redoName {
-      HaruButton(verbatim: "Redo " + action.capitalized) { library.reverseChange(redo: true) }
-        .keyboardShortcut("z", modifiers: [.command, .option, .shift])
-        .disabled(library.hasDrafts)
-    }
-  }
-}
-
-/// Reusable searchable entity picker shared across Focus, Graph, and Task Inspector.
-struct HaruEntityPicker<Item: Identifiable>: View {
-  let title: String
-  let placeholder: String
-  let items: [Item]
-  let selectedID: Item.ID?
-  let label: (Item) -> String
-  var subtitle: ((Item) -> String?)? = nil
-  var icon: ((Item) -> String)? = nil
-  let onSelect: (Item) -> Void
-  @SwiftUI.State private var query = ""
-
-  private var filtered: [Item] {
-    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return items }
-    return items.filter { item in
-      label(item).localizedCaseInsensitiveContains(trimmed)
-        || (subtitle?(item)?.localizedCaseInsensitiveContains(trimmed) == true)
-    }
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      if !title.isEmpty {
-        Text(title)
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(.secondary)
-      }
-      HStack(spacing: 6) {
-        Image(systemName: "magnifyingglass")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        TextField(placeholder, text: $query)
-          .textFieldStyle(.plain)
-          .font(.callout)
-        if !query.isEmpty {
-          Button {
-            query = ""
-          } label: {
-            Image(systemName: "xmark.circle.fill")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-          }
-          .buttonStyle(.plain)
-          .haruTooltip(String(localized: "Clear search"))
-        }
-      }
-      .padding(.horizontal, 8)
-      .padding(.vertical, 6)
-      .background(HaruColors.primaryTone(opacity: 0.05), in: .rect(cornerRadius: 7))
-
-      if filtered.isEmpty {
-        Text("No matching items")
-          .font(.callout)
-          .foregroundStyle(.secondary)
-          .frame(maxWidth: .infinity, alignment: .center)
-          .padding(.vertical, 16)
-      } else {
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: 2) {
-            ForEach(filtered.prefix(60)) { item in
-              let isSelected = selectedID == item.id
-              Button {
-                onSelect(item)
-              } label: {
-                HStack(spacing: 8) {
-                  if let iconName = icon?(item) {
-                    Image(systemName: iconName)
-                      .font(.caption)
-                      .foregroundStyle(isSelected ? HaruColors.accent : .secondary)
-                      .frame(width: 14)
-                  }
-                  VStack(alignment: .leading, spacing: 1) {
-                    Text(label(item))
-                      .font(.callout)
-                      .foregroundStyle(.primary)
-                      .lineLimit(1)
-                    if let sub = subtitle?(item), !sub.isEmpty {
-                      Text(sub)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    }
-                  }
-                  Spacer(minLength: 4)
-                  if isSelected {
-                    Image(systemName: "checkmark")
-                      .font(.caption.weight(.semibold))
-                      .foregroundStyle(HaruColors.accent)
-                  }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(
-                  isSelected ? HaruColors.accent.opacity(0.1) : Color.clear,
-                  in: .rect(cornerRadius: 6)
-                )
-                .contentShape(Rectangle())
-              }
-              .buttonStyle(.plain)
-              .haruTooltip(label(item))
-            }
-          }
-        }
-        .frame(maxHeight: 220)
-      }
-    }
-  }
-}
+import Combine
+import Foundation
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
 
 enum HaruReviewPeriod: String, CaseIterable, Hashable {
   case day = "Day"
@@ -454,70 +55,421 @@ enum HaruReviewPeriod: String, CaseIterable, Hashable {
   }
 }
 
-/// Reusable period switcher & date range navigator shared across Review and insights.
-struct HaruPeriodNavigator: View {
-  @Binding var period: HaruReviewPeriod
-  @Binding var anchor: Date
-  var tint: Color = .accentColor
+#if os(macOS)
 
-  private var isCurrentPeriod: Bool {
-    period.interval(containing: anchor).contains(Date())
-  }
+  /// Native AppKit floating action bar pill used for bulk selection in Notes, Journal, and Trash.
+  final class FloatingSelectionBarView: NSView {
+    private let countLabel = NSTextField(labelWithString: "")
+    private let actionsStack = NSStackView()
+    private let clearButton = NSButton()
+    private let tint: NSColor
+    private let onClear: () -> Void
 
-  var body: some View {
-    VStack(spacing: 8) {
-      HaruSegmentedTabs(
-        items: HaruReviewPeriod.allCases.map { .init($0, title: $0.rawValue) },
-        selection: $period,
-        expand: true
-      )
-      HStack(spacing: 6) {
-        Button {
-          anchor = period.step(anchor, by: -1)
-        } label: {
-          Image(systemName: "chevron.left")
-            .font(.caption.weight(.semibold))
-            .frame(width: 24, height: 24)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-        .haruTooltip(String(localized: "Previous \(period.rawValue.lowercased())"))
+    override var isFlipped: Bool { true }
 
-        Spacer()
+    init(tint: NSColor, onClear: @escaping () -> Void) {
+      self.tint = tint
+      self.onClear = onClear
+      super.init(frame: .zero)
+      wantsLayer = true
+      layer?.cornerRadius = 14
+      layer?.cornerCurve = .continuous
+      layer?.borderWidth = 1
+      shadow = {
+        let s = NSShadow()
+        s.shadowBlurRadius = 12
+        s.shadowOffset = NSSize(width: 0, height: -2)
+        s.shadowColor = HaruColors.blackOverlay(opacity: 0.14)
+        return s
+      }()
 
-        Text(period.label(for: anchor))
-          .font(.callout.weight(.medium))
-          .foregroundStyle(.primary)
+      let row = NSStackView()
+      row.orientation = .horizontal
+      row.alignment = .centerY
+      row.spacing = 6
+      row.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(row)
+      NSLayoutConstraint.activate([
+        row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+        row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+        row.centerYAnchor.constraint(equalTo: centerYAnchor),
+      ])
 
-        if !isCurrentPeriod {
-          HaruButton("Today") {
-            anchor = Date()
-          }
-          .buttonStyle(.plain)
-          .font(.caption.weight(.medium))
-          .foregroundStyle(tint)
-          .padding(.horizontal, 6)
-          .padding(.vertical, 2)
-          .background(tint.opacity(0.12), in: Capsule())
-        }
+      countLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+      countLabel.textColor = tint
+      countLabel.setContentHuggingPriority(.required, for: .horizontal)
 
-        Spacer()
+      let sep1 = makeVerticalSeparator()
+      actionsStack.orientation = .horizontal
+      actionsStack.alignment = .centerY
+      actionsStack.spacing = 2
+      let sep2 = makeVerticalSeparator()
 
-        Button {
-          anchor = period.step(anchor, by: 1)
-        } label: {
-          Image(systemName: "chevron.right")
-            .font(.caption.weight(.semibold))
-            .frame(width: 24, height: 24)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
-        .disabled(isCurrentPeriod)
-        .opacity(isCurrentPeriod ? 0.35 : 1)
-        .haruTooltip(String(localized: "Next \(period.rawValue.lowercased())"))
+      clearButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: String(localized: "Clear selection"))
+      clearButton.isBordered = false
+      clearButton.contentTintColor = HaruColors.textSecondary
+      clearButton.toolTip = String(localized: "Clear selection")
+      clearButton.setAccessibilityLabel(String(localized: "Clear selection"))
+      clearButton.target = self
+      clearButton.action = #selector(clearTapped)
+      clearButton.widthAnchor.constraint(equalToConstant: 26).isActive = true
+      clearButton.heightAnchor.constraint(equalToConstant: 26).isActive = true
+
+      row.addArrangedSubview(countLabel)
+      row.addArrangedSubview(sep1)
+      row.addArrangedSubview(actionsStack)
+      row.addArrangedSubview(sep2)
+      row.addArrangedSubview(clearButton)
+      updateAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError("Programmatic FloatingSelectionBarView") }
+
+    private func makeVerticalSeparator() -> NSView {
+      let sep = NSView()
+      sep.wantsLayer = true
+      sep.layer?.backgroundColor = HaruColors.borderSubtle.cgColor
+      sep.widthAnchor.constraint(equalToConstant: 1).isActive = true
+      sep.heightAnchor.constraint(equalToConstant: 18).isActive = true
+      return sep
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+      super.viewDidChangeEffectiveAppearance()
+      updateAppearance()
+    }
+
+    private func updateAppearance() {
+      effectiveAppearance.performAsCurrentDrawingAppearance {
+        layer?.backgroundColor = HaruColors.surfacePopover.cgColor
+        layer?.borderColor = HaruColors.borderSubtle.cgColor
       }
     }
+
+    func setCountText(_ text: String) {
+      countLabel.stringValue = text
+    }
+
+    func setActionViews(_ views: [NSView]) {
+      actionsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+      for v in views { actionsStack.addArrangedSubview(v) }
+    }
+
+    @objc private func clearTapped() { onClear() }
   }
-}
+
+  final class SuiteFloatingSelectionBar<Record: Entity>: NSView {
+    private let library: Library<Record>
+    private let fixedRows: [Record]?
+    private var subscription: AnyCancellable?
+    private lazy var bar = FloatingSelectionBarView(tint: library.kind.tint) { [weak library] in
+      library?.endSelection()
+    }
+
+    override var isFlipped: Bool { true }
+
+    init(library: Library<Record>, rows: [Record]? = nil) {
+      self.library = library
+      self.fixedRows = rows
+      super.init(frame: .zero)
+      addSubview(bar)
+      subscription = library.objectWillChange
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in self?.refresh() }
+      refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError("Programmatic SuiteFloatingSelectionBar") }
+
+    override func layout() {
+      super.layout()
+      let desiredWidth = min(max(240, bar.fittingSize.width + 16), max(240, bounds.width - 12))
+      let barHeight: CGFloat = 42
+      bar.frame = CGRect(
+        x: round((bounds.width - desiredWidth) / 2),
+        y: round((bounds.height - barHeight) / 2),
+        width: desiredWidth,
+        height: barHeight
+      )
+    }
+
+    private var currentRows: [Record] { fixedRows ?? library.visible }
+    private var selected: [Record] { currentRows.filter { library.selection.contains($0.id) } }
+
+    func refresh() {
+      let rows = currentRows
+      let sel = selected
+      let allSelected = !rows.isEmpty && sel.count == rows.count
+      bar.setCountText(String(localized: "\(sel.count) selected"))
+
+      var controls = [NSView]()
+
+      let moveBtn = DesktopButton("folder", label: String(localized: "Move"), tint: HaruColors.textPrimary) {}
+      moveBtn.run = { [weak self, weak moveBtn] in
+        guard let self, let moveBtn else { return }
+        moveBtn.presentActions { menu in
+          let targets = self.selected
+          menu.add(String(localized: "Unfiled"), "tray") {
+            _ = self.library.organize(targets, "move")
+          }
+          for group in self.library.catalog.groups(self.library.kind.primary) {
+            menu.add(self.library.catalog.label(group.id), "folder") {
+              _ = self.library.organize(targets, "move", name: group.id)
+            }
+          }
+        }
+      }
+      controls.append(moveBtn)
+
+      if !library.catalog.groups(.tag).isEmpty {
+        let tagBtn = DesktopButton("number", label: library.kind.tagPluralTitle, tint: HaruColors.textPrimary) {}
+        tagBtn.run = { [weak self, weak tagBtn] in
+          guard let self, let tagBtn else { return }
+          tagBtn.presentActions { menu in
+            let targets = self.selected
+            for tag in self.library.catalog.groups(.tag) {
+              menu.add(String(localized: "Add \(self.library.catalog.label(tag.id))"), "plus") {
+                _ = self.library.organize(targets, "tag", name: tag.id)
+              }
+            }
+            menu.separator()
+            for tag in self.library.catalog.groups(.tag) {
+              menu.add(String(localized: "Remove \(self.library.catalog.label(tag.id))"), "minus") {
+                _ = self.library.organize(targets, "untag", name: tag.id)
+              }
+            }
+          }
+        }
+        controls.append(tagBtn)
+      }
+
+      let exportBtn = DesktopButton("square.and.arrow.up", label: String(localized: "Export"), tint: HaruColors.textPrimary) { [weak self] in
+        guard let self else { return }
+        self.library.export(only: self.selected)
+      }
+      controls.append(exportBtn)
+
+      let moreBtn = DesktopButton("ellipsis", label: String(localized: "More actions"), tint: HaruColors.textPrimary) {}
+      moreBtn.run = { [weak self, weak moreBtn] in
+        guard let self, let moreBtn else { return }
+        moreBtn.presentActions { menu in
+          let rows = self.currentRows
+          let targets = self.selected
+          menu.add(allSelected ? String(localized: "Deselect all") : String(localized: "Select all"), "checkmark.square") {
+            if allSelected { self.library.endSelection() } else { self.library.selectAll(rows) }
+          }
+          menu.add(String(localized: "Invert selection"), "arrow.triangle.2.circlepath") {
+            self.library.invertSelection(rows)
+          }
+          menu.separator()
+          menu.add(String(localized: "Move to Trash"), "trash", destructive: true) {
+            _ = self.library.organize(targets, "trash")
+          }
+        }
+      }
+      controls.append(moreBtn)
+
+      bar.setActionViews(controls)
+      needsLayout = true
+    }
+  }
+
+#else
+
+  /// Native UIKit floating action bar used for bulk selection on iOS.
+  final class FloatingSelectionBarView: UIView {
+    private let countLabel = UILabel()
+    private let selectAllButton = UIButton(type: .system)
+    private let clearButton = UIButton(type: .system)
+    private let actionsRow = UIStackView()
+    private let onSelectAll: () -> Void
+    private let onClear: () -> Void
+
+    init(tint: UIColor, onSelectAll: @escaping () -> Void, onClear: @escaping () -> Void) {
+      self.onSelectAll = onSelectAll
+      self.onClear = onClear
+      super.init(frame: .zero)
+      backgroundColor = HaruColors.surfacePopover
+      layer.cornerRadius = 18
+      layer.cornerCurve = .continuous
+      layer.borderWidth = 1
+      layer.borderColor = HaruColors.borderSubtle.cgColor
+
+      let outer = UIStackView()
+      outer.axis = .vertical
+      outer.spacing = 6
+      outer.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(outer)
+      NSLayoutConstraint.activate([
+        outer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+        outer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+        outer.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+        outer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+      ])
+
+      let topRow = UIStackView()
+      topRow.axis = .horizontal
+      topRow.alignment = .center
+      topRow.spacing = 12
+
+      countLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+      countLabel.textColor = tint
+
+      selectAllButton.tintColor = tint
+      selectAllButton.titleLabel?.font = HaruTypography.compactControlMedium
+      selectAllButton.addAction(UIAction { [weak self] _ in self?.onSelectAll() }, for: .touchUpInside)
+
+      clearButton.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
+      clearButton.tintColor = HaruColors.textSecondary
+      clearButton.accessibilityLabel = String(localized: "Clear selection")
+      clearButton.addAction(UIAction { [weak self] _ in self?.onClear() }, for: .touchUpInside)
+
+      topRow.addArrangedSubview(countLabel)
+      topRow.addArrangedSubview(UIView())
+      topRow.addArrangedSubview(selectAllButton)
+      topRow.addArrangedSubview(clearButton)
+      outer.addArrangedSubview(topRow)
+
+      let divider = UIView()
+      divider.backgroundColor = HaruColors.borderSubtle
+      divider.heightAnchor.constraint(equalToConstant: 0.5).isActive = true
+      outer.addArrangedSubview(divider)
+
+      actionsRow.axis = .horizontal
+      actionsRow.distribution = .fillEqually
+      actionsRow.spacing = 4
+      outer.addArrangedSubview(actionsRow)
+    }
+
+    required init?(coder: NSCoder) { fatalError("Programmatic FloatingSelectionBarView") }
+
+    func update(countText: String, allSelected: Bool, actions: [UIView]) {
+      countLabel.text = countText
+      selectAllButton.setTitle(
+        allSelected ? String(localized: "Deselect all") : String(localized: "Select all"),
+        for: .normal
+      )
+      actionsRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
+      for v in actions { actionsRow.addArrangedSubview(v) }
+    }
+  }
+
+  final class SuiteFloatingSelectionBar<Record: Entity>: UIView {
+    private let library: Library<Record>
+    private let fixedRows: [Record]?
+    private var subscription: AnyCancellable?
+    private lazy var bar = FloatingSelectionBarView(
+      tint: library.kind.tint,
+      onSelectAll: { [weak self] in
+        guard let self else { return }
+        let rows = self.currentRows
+        let allSelected = !rows.isEmpty && self.selected.count == rows.count
+        if allSelected { self.library.endSelection() } else { self.library.selectAll(rows) }
+      },
+      onClear: { [weak library] in library?.endSelection() }
+    )
+
+    init(library: Library<Record>, rows: [Record]? = nil) {
+      self.library = library
+      self.fixedRows = rows
+      super.init(frame: .zero)
+      bar.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(bar)
+      NSLayoutConstraint.activate([
+        bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+        bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+        bar.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+        bar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+      ])
+      subscription = library.objectWillChange
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in self?.refresh() }
+      refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError("Programmatic SuiteFloatingSelectionBar") }
+
+    private var currentRows: [Record] { fixedRows ?? library.visible }
+    private var selected: [Record] { currentRows.filter { library.selection.contains($0.id) } }
+
+    func refresh() {
+      let rows = currentRows
+      let sel = selected
+      let allSelected = !rows.isEmpty && sel.count == rows.count
+      var buttons = [UIView]()
+
+      let moveBtn = makeMenuButton(title: String(localized: "Move"), systemImage: "folder", menu: {
+        var items = [UIAction(title: String(localized: "Unfiled"), image: UIImage(systemName: "tray")) { [weak self] _ in
+          guard let self else { return }
+          _ = self.library.organize(self.selected, "move")
+        }]
+        for group in library.catalog.groups(library.kind.primary) {
+          items.append(UIAction(title: library.catalog.label(group.id), image: UIImage(systemName: "folder")) { [weak self] _ in
+            guard let self else { return }
+            _ = self.library.organize(self.selected, "move", name: group.id)
+          })
+        }
+        return UIMenu(children: items)
+      }())
+      buttons.append(moveBtn)
+
+      if !library.catalog.groups(.tag).isEmpty {
+        let tagBtn = makeMenuButton(title: library.kind.tagPluralTitle, systemImage: "number", menu: {
+          let addItems = library.catalog.groups(.tag).map { tag in
+            UIAction(title: library.catalog.label(tag.id)) { [weak self] _ in
+              guard let self else { return }
+              _ = self.library.organize(self.selected, "tag", name: tag.id)
+            }
+          }
+          let removeItems = library.catalog.groups(.tag).map { tag in
+            UIAction(title: library.catalog.label(tag.id)) { [weak self] _ in
+              guard let self else { return }
+              _ = self.library.organize(self.selected, "untag", name: tag.id)
+            }
+          }
+          return UIMenu(children: [
+            UIMenu(title: String(localized: "Add \(library.kind.tagSingular)"), children: addItems),
+            UIMenu(title: String(localized: "Remove \(library.kind.tagSingular)"), children: removeItems),
+          ])
+        }())
+        buttons.append(tagBtn)
+      }
+
+      let moreBtn = makeMenuButton(title: String(localized: "More"), systemImage: "ellipsis", menu: UIMenu(children: [
+        UIAction(
+          title: allSelected ? String(localized: "Deselect all") : String(localized: "Select all"),
+          image: UIImage(systemName: "checkmark.square")
+        ) { [weak self] _ in
+          guard let self else { return }
+          if allSelected { self.library.endSelection() } else { self.library.selectAll(self.currentRows) }
+        },
+        UIAction(title: String(localized: "Invert selection"), image: UIImage(systemName: "arrow.triangle.2.circlepath")) { [weak self] _ in
+          guard let self else { return }
+          self.library.invertSelection(self.currentRows)
+        },
+        UIAction(title: String(localized: "Move to Trash"), image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+          guard let self else { return }
+          _ = self.library.organize(self.selected, "trash")
+        },
+      ]))
+      buttons.append(moreBtn)
+
+      bar.update(countText: String(localized: "\(sel.count) selected"), allSelected: allSelected, actions: buttons)
+    }
+
+    private func makeMenuButton(title: String, systemImage: String, menu: UIMenu) -> UIButton {
+      var config = UIButton.Configuration.plain()
+      config.title = title
+      config.image = UIImage(systemName: systemImage)
+      config.imagePlacement = .top
+      config.imagePadding = 3
+      config.baseForegroundColor = HaruColors.textPrimary
+      let btn = UIButton(configuration: config)
+      btn.showsMenuAsPrimaryAction = true
+      btn.menu = menu
+      btn.heightAnchor.constraint(greaterThanOrEqualToConstant: HaruMetrics.minHitTarget).isActive = true
+      return btn
+    }
+  }
+
+#endif

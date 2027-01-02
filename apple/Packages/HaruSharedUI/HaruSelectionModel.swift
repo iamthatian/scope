@@ -1,4 +1,4 @@
-import SwiftUI
+import Foundation
 
 /// Typed, domain-identity-backed selection option shared across Haru selectors,
 /// multi-selects, option grids, reference pickers, and autocomplete surfaces.
@@ -8,7 +8,7 @@ struct HaruSelectionOption<ID: Hashable>: Identifiable {
   var subtitle: String? = nil
   var systemImage: String? = nil
   var taskPriorityGlyph: TaskPriorityGlyph? = nil
-  var color: Color? = nil
+  var color: HaruColors.Native? = nil
   var section: String? = nil
   /// Optional parent identity for browse-mode hierarchical menus.
   var parentID: ID? = nil
@@ -22,7 +22,7 @@ struct HaruSelectionOption<ID: Hashable>: Identifiable {
     subtitle: String? = nil,
     systemImage: String? = nil,
     taskPriorityGlyph: TaskPriorityGlyph? = nil,
-    color: Color? = nil,
+    color: HaruColors.Native? = nil,
     section: String? = nil,
     parentID: ID? = nil,
     keywords: [String] = [],

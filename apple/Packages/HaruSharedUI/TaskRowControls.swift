@@ -1,14 +1,29 @@
 #if TASKS
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 /// Symbol-only actions also appear in dense contexts such as the day agenda.
 struct TaskRowSymbol {
   let name: String
   let label: String
   let size: CGFloat
-  let tint: Color
+  let tint: HaruColors.Native
   var minimum = CGSize.zero
   let action: () -> Void
+  @MainActor func makeControl() -> CalendarCommandButton {
+    let button = CalendarCommandButton(label, symbol: name, invoke: action)
+    button.color(tint)
+    #if os(macOS)
+      button.image = button.image?.withSymbolConfiguration(.init(pointSize: size, weight: .regular))
+    #else
+      button.setPreferredSymbolConfiguration(.init(pointSize: size), forImageIn: .normal)
+    #endif
+    button.frame.size = CGSize(width: max(size, minimum.width), height: max(size, minimum.height))
+    return button
+  }
 }
 
 struct AgendaTitle {
@@ -23,29 +38,6 @@ struct AgendaTitle {
 
 #if os(macOS)
 import AppKit
-
-extension TaskRowSymbol: NSViewRepresentable {
-  func makeNSView(context: Context) -> RecordAction.Control {
-    let button = RecordAction.Control(frame: .zero)
-    button.target = button
-    button.action = #selector(RecordAction.Control.activate)
-    button.isBordered = false
-    button.imagePosition = .imageOnly
-    return button
-  }
-  func updateNSView(_ button: RecordAction.Control, context: Context) {
-    button.invoke = action
-    button.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-      .withSymbolConfiguration(.init(pointSize: size, weight: .regular))
-    button.contentTintColor = NSColor(tint)
-    button.isEnabled = context.environment.isEnabled
-    button.setAccessibilityLabel(label)
-  }
-  func sizeThatFits(_ proposal: ProposedViewSize, nsView: RecordAction.Control, context: Context) -> CGSize? {
-    let image = nsView.image?.alignmentRect.size ?? .zero
-    return CGSize(width: max(minimum.width, image.width), height: max(minimum.height, image.height))
-  }
-}
 
 @MainActor extension AgendaTitle {
   final class Control: NSButton {
@@ -64,7 +56,7 @@ extension TaskRowSymbol: NSViewRepresentable {
       if let badge {
         let h = ceil(badge.size().height) + 2
         let rect = CGRect(x: rtl ? 0 : bounds.width - badgeWidth, y: bounds.midY - h/2, width: badgeWidth, height: h)
-        NSColor(HaruColors.statusWaiting).withAlphaComponent(0.12).setFill()
+        HaruColors.statusWaiting.withAlphaComponent(0.12).setFill()
         NSBezierPath(roundedRect: rect, xRadius: h/2, yRadius: h/2).fill()
         badge.draw(at: CGPoint(x: rect.minX + 5, y: rect.minY + 1))
       }
@@ -84,7 +76,7 @@ extension TaskRowSymbol: NSViewRepresentable {
     button.text = NSAttributedString(string: name, attributes: [
       .font: NSFont.systemFont(ofSize: size, weight: current ? .semibold : .regular), .foregroundColor: NSColor.labelColor])
     button.badge = due ? NSAttributedString(string: badge, attributes: [
-      .font: NSFont.systemFont(ofSize: 10, weight: .semibold), .foregroundColor: NSColor(HaruColors.statusWaiting)]) : nil
+      .font: NSFont.systemFont(ofSize: 10, weight: .semibold), .foregroundColor: HaruColors.statusWaiting]) : nil
     button.needsDisplay = true
   }
   func width(_ nsView: Control) -> CGFloat {
@@ -96,27 +88,6 @@ extension TaskRowSymbol: NSViewRepresentable {
 #elseif os(iOS)
 import UIKit
 
-extension TaskRowSymbol: UIViewRepresentable {
-  func makeUIView(context: Context) -> RecordAction.Control {
-    let button = RecordAction.Control(frame: .zero)
-    button.addTarget(button, action: #selector(RecordAction.Control.activate), for: .touchUpInside)
-    return button
-  }
-  func updateUIView(_ button: RecordAction.Control, context: Context) {
-    button.invoke = action
-    button.setPreferredSymbolConfiguration(.init(pointSize: size), forImageIn: .normal)
-    button.setImage(UIImage(systemName: name), for: .normal)
-    button.imageView?.contentMode = .scaleAspectFit
-    button.tintColor = UIColor(tint)
-    button.isEnabled = context.environment.isEnabled
-    button.accessibilityLabel = label
-  }
-  func sizeThatFits(_ proposal: ProposedViewSize, uiView: RecordAction.Control, context: Context) -> CGSize? {
-    let image = uiView.currentImage?.size ?? .zero
-    return CGSize(width: max(minimum.width, image.width), height: max(minimum.height, image.height))
-  }
-}
-
 @MainActor extension AgendaTitle {
   final class Control: UIControl {
     var open: (() -> Void)?
@@ -126,7 +97,7 @@ extension TaskRowSymbol: UIViewRepresentable {
       super.init(frame: frame)
       badge.font = .systemFont(ofSize: 10, weight: .semibold)
       badge.textAlignment = .center
-      badge.textColor = UIColor(HaruColors.statusWaiting)
+      badge.textColor = HaruColors.statusWaiting
       badge.backgroundColor = badge.textColor.withAlphaComponent(0.12)
       badge.clipsToBounds = true
       addSubview(name)

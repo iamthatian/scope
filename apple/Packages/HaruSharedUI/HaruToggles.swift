@@ -1,265 +1,486 @@
-import SwiftUI
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
 
-// MARK: - HaruCheckboxStyle
+// MARK: - HaruCheckbox
 
-/// Custom `ToggleStyle` for checklist and item-selection checkboxes.
-/// Preserves native toggle semantics via `.accessibilityRepresentation`.
-struct HaruCheckboxStyle: ToggleStyle {
-  var scale: HaruControlScale = .compact
-
-  func makeBody(configuration: Configuration) -> some View {
-    HaruCheckboxBody(configuration: configuration, scale: scale)
-  }
-}
-
-private struct HaruCheckboxBody: View {
-  let configuration: ToggleStyleConfiguration
-  let scale: HaruControlScale
-
-  @SwiftUI.State private var isHovered = false
-  @Environment(\.isEnabled) private var isEnabled
-  @Environment(\.haruAccent) private var accent
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  var body: some View {
-    Button {
-      withAnimation(HaruMotion.interactive(reduceMotion: reduceMotion)) {
-        configuration.isOn.toggle()
+#if os(macOS)
+  /// Native AppKit checkbox control for checklists and item selection.
+  final class HaruCheckbox: NSButton {
+    var isOn: Bool {
+      get { state == .on }
+      set {
+        state = newValue ? .on : .off
+        refreshAppearance()
       }
-    } label: {
-      HStack(spacing: HaruMetrics.iconTextSpacing + 2) {
-        Image(systemName: configuration.isOn ? "checkmark.square.fill" : "square")
-          .font(.system(size: HaruMetrics.iconSize + 2, weight: .medium))
-          .foregroundStyle(
-            configuration.isOn
-              ? accent
-              : (isHovered ? HaruColors.textSecondary : HaruColors.textTertiary)
-          )
-          .frame(minWidth: HaruMetrics.minHitTarget, minHeight: HaruMetrics.minHitTarget)
-        configuration.label
-          .font(scale.font)
-          .foregroundStyle(HaruColors.textPrimary)
-      }
-      .frame(minHeight: scale.minHeight)
-      .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
-    .haruTooltip(configuration.isOn ? "Uncheck" : "Check")
-    .opacity(isEnabled ? 1.0 : 0.45)
-    #if os(macOS)
-      .onHover { isHovered = $0 }
-    #endif
-    .accessibilityRepresentation {
-      Toggle(isOn: configuration.$isOn) {
-        configuration.label
-      }
-      .toggleStyle(.switch)
+    var accent: NSColor = HaruColors.accent { didSet { refreshAppearance() } }
+    var onChange: ((Bool) -> Void)?
+
+    private let scale: HaruControlScale
+    private var tracking: NSTrackingArea?
+    private var isHovered = false
+
+    init(
+      title: String,
+      isOn: Bool = false,
+      scale: HaruControlScale = .compact,
+      accent: NSColor = HaruColors.accent,
+      onChange: ((Bool) -> Void)? = nil
+    ) {
+      self.scale = scale
+      self.accent = accent
+      self.onChange = onChange
+      super.init(frame: .zero)
+      setButtonType(.toggle)
+      self.title = title
+      self.state = isOn ? .on : .off
+      self.isBordered = false
+      self.imagePosition = .imageLeading
+      self.alignment = .left
+      self.target = self
+      self.action = #selector(handleToggle)
+      self.setAccessibilityRole(.checkBox)
+      self.translatesAutoresizingMaskIntoConstraints = false
+      heightAnchor.constraint(greaterThanOrEqualToConstant: scale.minHeight).isActive = true
+      refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func handleToggle() {
+      refreshAppearance()
+      onChange?(isOn)
+    }
+
+    override func updateTrackingAreas() {
+      super.updateTrackingAreas()
+      if let tracking { removeTrackingArea(tracking) }
+      let area = NSTrackingArea(
+        rect: .zero,
+        options: [.inVisibleRect, .mouseEnteredAndExited, .activeInKeyWindow],
+        owner: self,
+        userInfo: nil
+      )
+      addTrackingArea(area)
+      tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true; refreshAppearance() }
+    override func mouseExited(with event: NSEvent) { isHovered = false; refreshAppearance() }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); refreshAppearance() }
+
+    private func refreshAppearance() {
+      let symbol = isOn ? "checkmark.square.fill" : "square"
+      image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+      contentTintColor = isOn ? accent : (isHovered ? HaruColors.textSecondary : HaruColors.textTertiary)
+      toolTip = isOn ? "Uncheck" : "Check"
+      attributedTitle = NSAttributedString(
+        string: title,
+        attributes: [
+          .font: scale.font,
+          .foregroundColor: HaruColors.textPrimary,
+        ]
+      )
+      alphaValue = isEnabled ? 1.0 : 0.45
     }
   }
-}
+#else
+  /// Native UIKit checkbox control for checklists and item selection.
+  final class HaruCheckbox: UIButton {
+    var isOn: Bool {
+      didSet { refreshAppearance() }
+    }
+    var accent: UIColor = HaruColors.accent { didSet { refreshAppearance() } }
+    var onChange: ((Bool) -> Void)?
 
-extension ToggleStyle where Self == HaruCheckboxStyle {
-  static var haruCheckbox: HaruCheckboxStyle { HaruCheckboxStyle() }
+    private let scale: HaruControlScale
 
-  static func haruCheckbox(scale: HaruControlScale) -> HaruCheckboxStyle {
-    HaruCheckboxStyle(scale: scale)
+    init(
+      title: String,
+      isOn: Bool = false,
+      scale: HaruControlScale = .compact,
+      accent: UIColor = HaruColors.accent,
+      onChange: ((Bool) -> Void)? = nil
+    ) {
+      self.isOn = isOn
+      self.scale = scale
+      self.accent = accent
+      self.onChange = onChange
+      super.init(frame: .zero)
+      setTitle(title, for: .normal)
+      contentHorizontalAlignment = .leading
+      translatesAutoresizingMaskIntoConstraints = false
+      heightAnchor.constraint(greaterThanOrEqualToConstant: scale.minHeight).isActive = true
+      addAction(UIAction { [weak self] _ in
+        guard let self else { return }
+        self.isOn.toggle()
+        self.onChange?(self.isOn)
+      }, for: .touchUpInside)
+      refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func refreshAppearance() {
+      let symbol = isOn ? "checkmark.square.fill" : "square"
+      let config = UIImage.SymbolConfiguration(pointSize: HaruMetrics.iconSize + 2, weight: .medium)
+      setImage(UIImage(systemName: symbol, withConfiguration: config), for: .normal)
+      tintColor = isOn ? accent : HaruColors.textTertiary
+      titleLabel?.font = scale.font
+      setTitleColor(HaruColors.textPrimary, for: .normal)
+      accessibilityValue = isOn ? "Checked" : "Unchecked"
+      alpha = isEnabled ? 1.0 : 0.45
+    }
   }
-}
+#endif
 
 // MARK: - HaruSegmentedControl
 
-/// Token-backed segmented control for switching between a small number of peer modes.
-/// Respects Reduce Motion and Increased Contrast and adapts cleanly across macOS and iOS.
-struct HaruSegmentedControl<Option: Hashable>: View {
-  struct Segment: Identifiable {
-    let value: Option
-    let title: String
-    let systemImage: String?
-    let help: String?
-    var id: Option { value }
+#if os(macOS)
+  /// Token-backed native AppKit segmented control for switching between peer modes.
+  final class HaruSegmentedControl<Option: Hashable>: NSView {
+    struct Segment: Identifiable {
+      let value: Option
+      let title: String
+      let systemImage: String?
+      let help: String?
+      var id: Option { value }
 
-    init(_ value: Option, title: String, systemImage: String? = nil, help: String? = nil) {
-      self.value = value
-      self.title = title
-      self.systemImage = systemImage
-      self.help = help
+      init(_ value: Option, title: String, systemImage: String? = nil, help: String? = nil) {
+        self.value = value
+        self.title = title
+        self.systemImage = systemImage
+        self.help = help
+      }
     }
-  }
 
-  let segments: [Segment]
-  @Binding var selection: Option
-  var scale: HaruControlScale = .compact
-  var expand: Bool = false
-  var iconOnly = false
+    var selection: Option { didSet { refreshSegments() } }
+    var accent: NSColor = HaruColors.accent { didSet { refreshSegments() } }
+    var onSelect: (Option) -> Void
 
-  @SwiftUI.State private var hovered: Option?
-  @Namespace private var activeIndicator
-  @Environment(\.haruAccent) private var accent
-  @Environment(\.colorSchemeContrast) private var contrast
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let segments: [Segment]
+    private let scale: HaruControlScale
+    private let expand: Bool
+    private let iconOnly: Bool
+    private let stack = NSStackView()
+    private var buttons: [(Option, NSButton)] = []
 
-  var body: some View {
-    HStack(spacing: 2) {
-      ForEach(segments) { segment in
-        let active = selection == segment.value
-        let isHovered = hovered == segment.value
-        Button {
-          withAnimation(HaruMotion.selection(reduceMotion: reduceMotion)) {
-            selection = segment.value
-          }
-        } label: {
-          HStack(spacing: HaruMetrics.iconTextSpacing - 1) {
-            if let icon = segment.systemImage {
-              Image(systemName: icon)
-                .font(.system(size: HaruMetrics.iconSize - 1, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? accent : HaruColors.textSecondary)
-                .accessibilityHidden(true)
-            }
-            if !iconOnly || segment.systemImage == nil {
-              Text(segment.title)
-                .font(active ? scale.mediumFont : scale.font)
-                .foregroundStyle(active ? HaruColors.textPrimary : HaruColors.textSecondary)
-                .lineLimit(1)
-            }
-          }
-          .padding(.horizontal, iconOnly ? 4 : 10)
-          .frame(maxWidth: expand ? .infinity : nil, minHeight: max(24, scale.minHeight - 4))
-          .background {
-            if active {
-              RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
-                .fill(HaruColors.surfaceBase)
-                .shadow(color: HaruColors.blackOverlay(opacity: 0.08), radius: 2, y: 1)
-                .overlay(
-                  RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
-                    .strokeBorder(
-                      contrast == .increased ? HaruColors.borderStrong : HaruColors.borderSubtle,
-                      lineWidth: 0.75
-                    )
-                )
-                .matchedGeometryEffect(
-                  id: "haru-segment-indicator",
-                  in: activeIndicator,
-                  isSource: true
-                )
-            } else if isHovered {
-              RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
-                .fill(HaruColors.surfaceHover)
-            }
-          }
-          .contentShape(RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous))
+    init(
+      segments: [Segment],
+      selection: Option,
+      scale: HaruControlScale = .compact,
+      expand: Bool = false,
+      iconOnly: Bool = false,
+      accent: NSColor = HaruColors.accent,
+      onSelect: @escaping (Option) -> Void
+    ) {
+      self.segments = segments
+      self.selection = selection
+      self.scale = scale
+      self.expand = expand
+      self.iconOnly = iconOnly
+      self.accent = accent
+      self.onSelect = onSelect
+      super.init(frame: .zero)
+
+      wantsLayer = true
+      translatesAutoresizingMaskIntoConstraints = false
+
+      stack.orientation = .horizontal
+      stack.alignment = .centerY
+      stack.spacing = 2
+      stack.distribution = expand ? .fillEqually : .gravityAreas
+      stack.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(stack)
+
+      NSLayoutConstraint.activate([
+        stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3),
+        stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
+        stack.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+        stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
+      ])
+
+      for (index, segment) in segments.enumerated() {
+        let btn = NSButton(title: iconOnly && segment.systemImage != nil ? "" : segment.title, target: self, action: #selector(handlePress(_:)))
+        btn.tag = index
+        btn.isBordered = false
+        btn.wantsLayer = true
+        btn.toolTip = segment.help ?? segment.title
+        btn.setAccessibilityLabel(segment.title)
+        if let icon = segment.systemImage {
+          btn.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+          btn.imagePosition = (iconOnly || segment.title.isEmpty) ? .imageOnly : .imageLeading
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(segment.title)
-        .haruTooltip(segment.help ?? segment.title)
-        .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
-        #if os(macOS)
-          .onHover { hovering in
-            hovered = hovering ? segment.value : (hovered == segment.value ? nil : hovered)
-          }
-        #endif
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.heightAnchor.constraint(greaterThanOrEqualToConstant: max(24, scale.minHeight - 4)).isActive = true
+        stack.addArrangedSubview(btn)
+        buttons.append((segment.value, btn))
+      }
+
+      refreshSegments()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func handlePress(_ sender: NSButton) {
+      guard segments.indices.contains(sender.tag) else { return }
+      let next = segments[sender.tag].value
+      selection = next
+      onSelect(next)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+      super.viewDidChangeEffectiveAppearance()
+      refreshSegments()
+    }
+
+    private func refreshSegments() {
+      let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+      effectiveAppearance.performAsCurrentDrawingAppearance {
+        layer?.backgroundColor = HaruColors.surfaceInput.cgColor
+        layer?.cornerRadius = HaruMetrics.cornerRadius + 2
+        layer?.borderColor = HaruColors.borderSubtle.cgColor
+        layer?.borderWidth = 0.75
+      }
+
+      for (value, btn) in buttons {
+        let active = value == selection
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+          btn.layer?.backgroundColor = active ? HaruColors.surfaceBase.cgColor : NSColor.clear.cgColor
+          btn.layer?.cornerRadius = HaruMetrics.cornerRadius
+          btn.layer?.borderColor = active
+            ? (contrast ? HaruColors.borderStrong : HaruColors.borderSubtle).cgColor
+            : NSColor.clear.cgColor
+          btn.layer?.borderWidth = active ? 0.75 : 0
+        }
+        btn.contentTintColor = active ? accent : HaruColors.textSecondary
+        if !btn.title.isEmpty {
+          btn.attributedTitle = NSAttributedString(
+            string: btn.title,
+            attributes: [
+              .font: active ? scale.mediumFont : scale.font,
+              .foregroundColor: active ? HaruColors.textPrimary : HaruColors.textSecondary,
+            ]
+          )
+        }
+        btn.setAccessibilitySelected(active)
       }
     }
-    .padding(3)
-    .background(
-      HaruColors.surfaceInput,
-      in: RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius + 2, style: .continuous)
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius + 2, style: .continuous)
-        .strokeBorder(HaruColors.borderSubtle, lineWidth: 0.75)
-    )
   }
-}
+#else
+  /// Token-backed native UIKit segmented control for switching between peer modes.
+  final class HaruSegmentedControl<Option: Hashable>: UIView {
+    struct Segment: Identifiable {
+      let value: Option
+      let title: String
+      let systemImage: String?
+      let help: String?
+      var id: Option { value }
 
-/// A binary preference with a domain-tinted track and a single, labeled hit target.
-struct HaruSwitch: View {
-  let title: LocalizedStringResource
-  @Binding var isOn: Bool
-  var scale: HaruControlScale = .regular
-  var expand = true
-
-  var body: some View {
-    Toggle(isOn: $isOn) { Text(title) }
-      .toggleStyle(HaruSwitchStyle(scale: scale, expand: expand))
-
-  }
-}
-
-struct HaruSwitchStyle: ToggleStyle {
-  var scale: HaruControlScale = .regular
-  var expand = true
-
-  func makeBody(configuration: Configuration) -> some View {
-    HaruSwitchBody(configuration: configuration, scale: scale, expand: expand)
-  }
-}
-
-private struct HaruSwitchBody: View {
-  let configuration: ToggleStyleConfiguration
-  let scale: HaruControlScale
-  let expand: Bool
-
-  @Environment(\.haruAccent) private var accent
-  @Environment(\.isEnabled) private var enabled
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
-  @Environment(\.colorSchemeContrast) private var contrast
-  @SwiftUI.State private var hovering = false
-
-  private var height: CGFloat {
-    #if os(macOS)
-      scale == .compact ? 16 : 18
-    #else
-      scale == .compact ? 24 : 28
-    #endif
-  }
-
-  var body: some View {
-    Button {
-      configuration.isOn.toggle()
-    } label: {
-      HStack(spacing: HaruMetrics.iconTextSpacing + 2) {
-        configuration.label
-          .font(scale.font)
-          .foregroundStyle(HaruColors.textPrimary)
-          .multilineTextAlignment(.leading)
-        if expand { Spacer(minLength: 0) }
-        track
+      init(_ value: Option, title: String, systemImage: String? = nil, help: String? = nil) {
+        self.value = value
+        self.title = title
+        self.systemImage = systemImage
+        self.help = help
       }
-      .frame(minHeight: scale.minHeight)
-      .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
-    .onHover { hovering = $0 }
-    .accessibilityRepresentation {
-      Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+
+    var selection: Option { didSet { refreshSegments() } }
+    var accent: UIColor = HaruColors.accent { didSet { refreshSegments() } }
+    var onSelect: (Option) -> Void
+
+    private let segments: [Segment]
+    private let scale: HaruControlScale
+    private let iconOnly: Bool
+    private let stack = UIStackView()
+    private var buttons: [(Option, UIButton)] = []
+
+    init(
+      segments: [Segment],
+      selection: Option,
+      scale: HaruControlScale = .compact,
+      expand: Bool = false,
+      iconOnly: Bool = false,
+      accent: UIColor = HaruColors.accent,
+      onSelect: @escaping (Option) -> Void
+    ) {
+      self.segments = segments
+      self.selection = selection
+      self.scale = scale
+      self.iconOnly = iconOnly
+      self.accent = accent
+      self.onSelect = onSelect
+      super.init(frame: .zero)
+
+      backgroundColor = HaruColors.surfaceInput
+      layer.cornerRadius = HaruMetrics.cornerRadius + 2
+      layer.cornerCurve = .continuous
+      layer.borderColor = HaruColors.borderSubtle.cgColor
+      layer.borderWidth = 0.75
+      translatesAutoresizingMaskIntoConstraints = false
+
+      stack.axis = .horizontal
+      stack.alignment = .fill
+      stack.spacing = 2
+      stack.distribution = expand ? .fillEqually : .fillProportionally
+      stack.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(stack)
+
+      NSLayoutConstraint.activate([
+        stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3),
+        stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -3),
+        stack.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+        stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
+      ])
+
+      for segment in segments {
+        let btn = UIButton(type: .system)
+        if !iconOnly || segment.systemImage == nil {
+          btn.setTitle(segment.title, for: .normal)
+        }
+        if let icon = segment.systemImage {
+          let config = UIImage.SymbolConfiguration(pointSize: HaruMetrics.iconSize - 1, weight: .medium)
+          btn.setImage(UIImage(systemName: icon, withConfiguration: config), for: .normal)
+        }
+        btn.accessibilityLabel = segment.title
+        btn.layer.cornerRadius = HaruMetrics.cornerRadius
+        btn.layer.cornerCurve = .continuous
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.heightAnchor.constraint(greaterThanOrEqualToConstant: max(24, scale.minHeight - 4)).isActive = true
+        btn.addAction(UIAction { [weak self] _ in
+          self?.selection = segment.value
+          self?.onSelect(segment.value)
+        }, for: .touchUpInside)
+        stack.addArrangedSubview(btn)
+        buttons.append((segment.value, btn))
+      }
+
+      refreshSegments()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func refreshSegments() {
+      let contrast = traitCollection.accessibilityContrast == .high
+      for (value, btn) in buttons {
+        let active = value == selection
+        btn.backgroundColor = active ? HaruColors.surfaceBase : .clear
+        btn.layer.borderColor = active
+          ? (contrast ? HaruColors.borderStrong : HaruColors.borderSubtle).cgColor
+          : UIColor.clear.cgColor
+        btn.layer.borderWidth = active ? 0.75 : 0
+        btn.tintColor = active ? accent : HaruColors.textSecondary
+        btn.setTitleColor(active ? HaruColors.textPrimary : HaruColors.textSecondary, for: .normal)
+        btn.titleLabel?.font = active ? scale.mediumFont : scale.font
+        btn.isSelected = active
+      }
     }
   }
+#endif
 
-  private var track: some View {
-    Capsule()
-      .fill(configuration.isOn ? accent : HaruColors.surfacePressed)
-      .overlay {
-        Capsule().strokeBorder(
-          contrast == .increased ? HaruColors.textSecondary :
-            hovering && enabled ? accent : HaruColors.borderStrong,
-          lineWidth: HaruMetrics.borderWidth)
+// MARK: - HaruSwitch
+
+#if os(macOS)
+  /// Native AppKit binary preference row with domain-tinted switch track.
+  final class HaruSwitch: NSView {
+    var isOn: Bool {
+      get { control.state == .on }
+      set {
+        control.state = newValue ? .on : .off
+        control.refresh(animated: false)
       }
-      .overlay(alignment: configuration.isOn ? .trailing : .leading) {
-        Circle()
-          .fill(HaruColors.onDarkSurface)
-          .overlay {
-            if differentiate || contrast == .increased {
-              Image(systemName: configuration.isOn ? "checkmark" : "minus")
-                .font(.system(size: height * 0.48, weight: .bold))
-                .foregroundStyle(HaruColors.canvasInk)
-            }
-          }
-          .padding(2)
-      }
-      .frame(width: (height * 1.8).rounded(), height: height)
-      .fixedSize()
-      .animation(reduceMotion ? nil : HaruMotion.interactive(reduceMotion: false), value: configuration.isOn)
-      .animation(HaruMotion.interactive(reduceMotion: reduceMotion), value: hovering)
+    }
+    var onChange: ((Bool) -> Void)?
+
+    private let control: HaruNativeSwitch
+
+    init(
+      title: String,
+      isOn: Bool = false,
+      scale: HaruControlScale = .regular,
+      accent: NSColor = HaruColors.accent,
+      onChange: ((Bool) -> Void)? = nil
+    ) {
+      self.control = HaruNativeSwitch(label: title, accent: accent)
+      self.onChange = onChange
+      super.init(frame: .zero)
+      control.state = isOn ? .on : .off
+      control.target = self
+      control.action = #selector(handleToggle)
+      control.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(control)
+      NSLayoutConstraint.activate([
+        heightAnchor.constraint(greaterThanOrEqualToConstant: scale.minHeight),
+        control.leadingAnchor.constraint(equalTo: leadingAnchor),
+        control.trailingAnchor.constraint(equalTo: trailingAnchor),
+        control.topAnchor.constraint(equalTo: topAnchor),
+        control.bottomAnchor.constraint(equalTo: bottomAnchor),
+      ])
+      control.refresh(animated: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func handleToggle() {
+      control.refresh(animated: true)
+      onChange?(control.state == .on)
+    }
   }
-}
+#else
+  /// Native UIKit binary preference row with domain-tinted UISwitch.
+  final class HaruSwitch: UIView {
+    var isOn: Bool {
+      get { toggle.isOn }
+      set { toggle.setOn(newValue, animated: false) }
+    }
+    var onChange: ((Bool) -> Void)?
+
+    private let label = UILabel()
+    private let toggle = UISwitch()
+
+    init(
+      title: String,
+      isOn: Bool = false,
+      scale: HaruControlScale = .regular,
+      accent: UIColor = HaruColors.accent,
+      onChange: ((Bool) -> Void)? = nil
+    ) {
+      self.onChange = onChange
+      super.init(frame: .zero)
+
+      label.text = title
+      label.font = scale.font
+      label.textColor = HaruColors.textPrimary
+      label.numberOfLines = 0
+
+      toggle.isOn = isOn
+      toggle.onTintColor = accent
+      toggle.accessibilityLabel = title
+      toggle.addTarget(self, action: #selector(handleToggle), for: .valueChanged)
+
+      let row = UIStackView(arrangedSubviews: [label, toggle])
+      row.axis = .horizontal
+      row.alignment = .center
+      row.spacing = HaruMetrics.iconTextSpacing + 2
+      row.translatesAutoresizingMaskIntoConstraints = false
+
+      addSubview(row)
+      NSLayoutConstraint.activate([
+        heightAnchor.constraint(greaterThanOrEqualToConstant: scale.minHeight),
+        row.leadingAnchor.constraint(equalTo: leadingAnchor),
+        row.trailingAnchor.constraint(equalTo: trailingAnchor),
+        row.topAnchor.constraint(equalTo: topAnchor),
+        row.bottomAnchor.constraint(equalTo: bottomAnchor),
+      ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func handleToggle() {
+      onChange?(toggle.isOn)
+    }
+  }
+#endif

@@ -1,128 +1,34 @@
-import SwiftUI
-
+import Combine
+import Observation
 #if os(macOS)
-  import AppKit
+import AppKit
+
+@discardableResult @MainActor func installHaruTooltips(in window: NSWindow) -> TooltipCoordinator {
+  guard let content = window.contentView else { preconditionFailure("Install tooltips after setting window content") }
+  if let existing = content.subviews.compactMap({ $0 as? TooltipOverlay }).first { return existing.owner }
+  let overlay = TooltipOverlay(frame: content.bounds)
+  overlay.autoresizingMask = [.width, .height]
+  content.addSubview(overlay, positioned: .above, relativeTo: nil)
+  overlay.start()
+  return overlay.owner
+}
 #else
-  import UIKit
+import UIKit
+
+@discardableResult @MainActor func installHaruTooltips(in window: UIWindow) -> TooltipCoordinator {
+  if let existing = window.subviews.compactMap({ $0 as? TooltipOverlay }).first { return existing.owner }
+  let overlay = TooltipOverlay(frame: window.bounds)
+  overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+  overlay.isUserInteractionEnabled = false
+  window.addSubview(overlay)
+  overlay.start()
+  return overlay.owner
+}
 #endif
-
-/// The same transparent presentation anchor carries window-local suggestions and tooltips.
-private struct TooltipHostOverlay: View {
-  let coordinator: TooltipCoordinator
-  @Environment(\.haruCommandRegistry) private var registry
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\.colorScheme) private var scheme
-  @Environment(\.colorSchemeContrast) private var contrast
-  @Environment(\.layoutDirection) private var direction
-  #if os(iOS)
-  @Environment(\.dynamicTypeSize) private var typeSize
-  #endif
-
-  var body: some View {
-    GeometryReader { proxy in
-      let bounds = proxy.frame(in: .global)
-      let request = coordinator.phase.visibleRequest
-      let item = request?.content.resolved(using: registry ?? .shared)
-      let dark = scheme == .dark
-      let highContrast = contrast == .increased
-      let rtl = direction == .rightToLeft
-      let animate = !reduceMotion
-      #if os(iOS)
-      let _ = typeSize
-      #endif
-      PresentationAnchorView { anchor in
-        let layer: TooltipOverlay
-        if let existing = anchor.subviews.first as? TooltipOverlay {
-          layer = existing
-        } else {
-          layer = TooltipOverlay(frame: anchor.bounds)
-          #if os(macOS)
-          layer.autoresizingMask = [.width, .height]
-          #else
-          layer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-          #endif
-          anchor.addSubview(layer)
-        }
-        layer.update(coordinator: coordinator, request: request, item: item, container: bounds,
-          dark: dark, contrast: highContrast, rtl: rtl, animate: animate)
-      }
-      .frame(width: bounds.width, height: bounds.height)
-      .allowsHitTesting(false)
-      .accessibilityHidden(true)
-      .onChange(of: bounds, initial: true) { _, current in
-        coordinator.updateContainerBounds(current)
-      }
-    }
-  }
-}
-
-/// Installs a window-scoped `TooltipCoordinator` and its overlay host at a window or
-/// presentation root, coordinating dismissal with window focus, Escape key, drag sessions,
-/// and competing popovers.
-struct HaruTooltipHostModifier: ViewModifier {
-  @SwiftUI.State private var coordinator: TooltipCoordinator
-  @Environment(\.scenePhase) private var scenePhase
-  @Environment(\.haruPresentationCoordinator) private var presentationCoordinator
-
-  init(coordinator: TooltipCoordinator? = nil) {
-    _coordinator = SwiftUI.State(initialValue: coordinator ?? TooltipCoordinator())
-  }
-
-  func body(content: Content) -> some View {
-    content
-      #if os(macOS)
-        .haruKeyboardFocus()
-      #endif
-      .environment(\.haruTooltipCoordinator, coordinator)
-      .overlay {
-        TooltipHostOverlay(coordinator: coordinator)
-          .zIndex(9_500)
-      }
-      .onChange(of: scenePhase) { _, phase in
-        if phase != .active {
-          coordinator.dismiss(reason: .windowInactive)
-        }
-      }
-      .onChange(of: presentationCoordinator?.activePeerID) { _, activePeerID in
-        if activePeerID != nil {
-          coordinator.dismiss(reason: .competingPresentation)
-        }
-      }
-      .onChange(of: DragSessionCoordinator.shared.isDragging) { _, isDragging in
-        if isDragging {
-          coordinator.dismiss(reason: .dragStarted)
-        }
-      }
-      #if os(macOS)
-        .onReceive(
-          NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
-        ) { _ in
-          coordinator.dismiss(reason: .windowInactive)
-        }
-      #endif
-      .onDisappear { coordinator.dismiss(reason: .windowInactive) }
-  }
-}
-
-extension View {
-  /// Installs a window-scoped Haru tooltip host and coordinator at this window or presentation root.
-  @ViewBuilder func haruTooltipHost(_ coordinator: TooltipCoordinator? = nil) -> some View {
-    #if os(iOS)
-      if UIDevice.current.userInterfaceIdiom == .pad {
-        modifier(HaruTooltipHostModifier(coordinator: coordinator))
-      } else {
-        self
-      }
-    #else
-      modifier(HaruTooltipHostModifier(coordinator: coordinator))
-    #endif
-  }
-}
 
 #if os(macOS)
 /// Window-level registry so native AppKit views (cells, toolbars, buttons)
-/// inside a window can route hover tooltips to the same themed SwiftUI
-/// `TooltipCoordinator` instead of falling back to native `NSView.toolTip`.
+/// inside a window can route hover tooltips to the same coordinator.
 @MainActor enum HaruWindowTooltips {
   private struct Entry {
     weak var coordinator: TooltipCoordinator?
@@ -312,7 +218,77 @@ private typealias TooltipSurface = UIView
 /// Presentation is local to the registered anchor. Only the small bubble draws,
 /// and the pointer continues to reach the underlying window during fade-out.
 private final class TooltipOverlay: TooltipSurface {
+  fileprivate let owner = TooltipCoordinator()
   private weak var coordinator: TooltipCoordinator?
+  private var events = Set<AnyCancellable>()
+
+  func start() {
+    let center = NotificationCenter.default
+    #if os(macOS)
+    let inactive = NSApplication.didResignActiveNotification
+    center.publisher(for: NSWindow.didResignKeyNotification, object: window)
+      .sink { [weak owner] _ in owner?.dismiss(reason: .windowInactive) }.store(in: &events)
+    #else
+    let inactive = UIApplication.willResignActiveNotification
+    owner.eligible = { [weak self] in self?.traitCollection.userInterfaceIdiom == .pad && self?.window?.isKeyWindow == true }
+    registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self,
+      UITraitPreferredContentSizeCategory.self, UITraitLayoutDirection.self]) { (overlay: TooltipOverlay, _) in
+        overlay.render()
+      }
+    #endif
+    center.publisher(for: inactive).sink { [weak owner] _ in owner?.dismiss(reason: .windowInactive) }.store(in: &events)
+    DragSessionCoordinator.shared.objectWillChange.receive(on: DispatchQueue.main).sink { [weak owner] _ in
+      if DragSessionCoordinator.shared.isDragging { owner?.dismiss(reason: .dragStarted) }
+    }.store(in: &events)
+    observe()
+  }
+
+  private func observe() {
+    withObservationTracking {
+      _ = owner.phase
+    } onChange: { [weak self] in
+      Task { @MainActor [weak self] in self?.observe() }
+    }
+    render()
+  }
+
+  #if os(macOS)
+  override func layout() {
+    super.layout()
+    if container != bounds { render() }
+  }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    if coordinator != nil { render() }
+  }
+  #else
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    if container != bounds { render() }
+  }
+  #endif
+
+  private func render() {
+    guard window != nil else { return }
+    if owner.containerBounds != bounds { owner.updateContainerBounds(bounds) }
+    let request = owner.phase.visibleRequest
+    let content = request?.content.resolved(using: .shared)
+    #if os(macOS)
+    let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    let rtl = userInterfaceLayoutDirection == .rightToLeft
+    let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    #else
+    let dark = traitCollection.userInterfaceStyle == .dark
+    let highContrast = traitCollection.accessibilityContrast == .high
+    let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
+    let animate = !UIAccessibility.isReduceMotionEnabled
+    if request != nil { superview?.bringSubviewToFront(self) }
+    #endif
+    update(coordinator: owner, request: request, item: content, container: bounds,
+      dark: dark, contrast: highContrast, rtl: rtl, animate: animate)
+  }
+
   private var container = CGRect.zero
   private var activeID: AnyHashable?
   private var bubble: Drawing?

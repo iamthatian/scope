@@ -1,11 +1,10 @@
 #if TASKS
-  import SwiftUI
-
-
-  // Only the document reserves this space. The scroll viewport and controls span the pane.
-  extension EnvironmentValues {
-    @Entry var taskInspectorInset: CGFloat = 0
-  }
+import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
   enum TaskLayout: String, CaseIterable {
     case list = "List"
@@ -41,71 +40,6 @@
     }
   }
 
-  #if os(iOS)
-  struct TaskDisplayButton: View {
-    @ObservedObject var w: TaskList
-    @SwiftUI.State private var showing = false
-
-    var body: some View {
-      Button { showing.toggle() } label: {
-        Label("Display", systemImage: "slider.horizontal.3").labelStyle(.iconOnly)
-          .haruToolPill(active: showing, tint: Kind.tasks.tint)
-      }
-      .buttonStyle(.plain)
-      .haruTooltip(command: .display)
-      .haruAnchoredPopover(id: "tasks-display", isPresented: $showing) {
-          ViewThatFits(in: .vertical) {
-            TaskDisplayPopover(w: w).fixedSize(horizontal: false, vertical: true)
-            ScrollView { TaskDisplayPopover(w: w) }
-          }
-      }
-    }
-  }
-
-  struct TaskDisplayPopover: View {
-    @ObservedObject var w: TaskList
-
-    var body: some View {
-      let configuration = TaskDisplayConfiguration(w)
-      let segments = configuration.layouts.map { layout in
-        HaruSegmentedControl<TaskLayout>.Segment(layout, title: layout.rawValue, systemImage: layout.icon)
-      }
-      VStack(alignment: .leading, spacing: HaruMetrics.Display.sectionSpacing) {
-        HaruSegmentedControl(segments: segments, selection: $w.layout, expand: true, iconOnly: true)
-          .accessibilityElement(children: .contain)
-          .accessibilityLabel("Layout")
-        if !configuration.rows.isEmpty {
-          VStack(spacing: configuration.layout == .timeline ? 10 : HaruMetrics.Display.rowSpacing) {
-            ForEach(configuration.rows) { row in
-              switch row {
-              case .choice(let key, let label, let selection, let options):
-                HStack {
-                  Text(label).font(HaruTypography.compactControl).accessibilityHidden(true)
-                  Spacer(minLength: 8)
-                  HaruSelect(label: label, selection: selection,
-                    options: options.map { HaruSelectionOption(id: $0.action, title: $0.title) },
-                    variant: configuration.layout == .timeline ? .subtle : .inline, scale: .compact,
-                    popoverID: "tasks-display-" + key.rawValue, allowNesting: true,
-                    onSelect: { w.applyDisplay($0) })
-                }
-              case .toggle(let key, let label, let value):
-                Toggle(label, isOn: Binding(get: { value }, set: { w.applyDisplay(.toggle(key, $0)) }))
-                  .toggleStyle(HaruSwitchStyle(scale: .compact))
-              }
-            }
-          }
-        }
-        ForEach(configuration.groups, id: \.keys) { group in
-          SubtaskPropertyVisibility(title: LocalizedStringKey(group.title),
-            selection: configuration.layout == .list ? $w.listProperties : $w.boardProperties, keys: group.keys)
-        }
-      }
-      .padding(15)
-      .frame(width: 316)
-    }
-  }
-  #endif
-
   enum ReviewView: String, CaseIterable, Identifiable {
     case matrix = "Eisenhower matrix"
     case focus = "Focus"
@@ -116,167 +50,199 @@
     case dependencies = "Dependencies"
     var id: String { rawValue }
   }
-  private final class ReviewState: ObservableObject {
-    @Published var date = Date()
-    @Published var result = TaskReport()
-  }
-  #if os(iOS)
-  struct TaskLayouts<ListContent: View>: View {
-    let w: TaskList
-    let layout: TaskLayout
-    @State private var visited = Set<TaskLayout>()
-    @ViewBuilder let list: () -> ListContent
-    let navigate: (Todo) -> Void
-    @ViewBuilder private func surface<Content: View>(
-      _ mode: TaskLayout, @ViewBuilder content: () -> Content
-    ) -> some View {
-      if layout == mode || visited.contains(mode) {
-        content()
-          .opacity(layout == mode ? 1 : 0)
-          .allowsHitTesting(layout == mode)
-          .accessibilityHidden(layout != mode)
-          .animation(nil, value: layout)
-      }
-    }
-    @ViewBuilder private var contents: some View {
-        ZStack(alignment: .topLeading) {
-          surface(.list) { list() }
-          surface(.board) {
-            VStack(alignment: .leading, spacing: 12) {
-              TaskBoard(w: w, open: navigate, embedded: true)
-            }.padding(.horizontal)
-          }
-          surface(.matrix) {
-            VStack(alignment: .leading, spacing: 12) {
-              PriorityMatrix(w: w, open: navigate)
-            }.padding(.horizontal)
-          }
-        }
-    }
 
-    var body: some View {
-      contents
-      .task(id: w.rowsRevision) {
-        do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
-        await w.prepareBoard()
+final class TaskReview: TaskFormController {
+  let w: TaskList
+  let mode: ReviewView
+  private let embeddedOpen: ((Todo) -> Void)?
+  private var reportDate = Date()
+  private var subscription: AnyCancellable?
+  init(w: TaskList, mode: ReviewView, embeddedOpen: ((Todo) -> Void)? = nil) {
+    self.w = w
+    self.mode = mode
+    self.embeddedOpen = embeddedOpen
+    super.init(nibName: nil, bundle: nil)
+  }
+  required init?(coder: NSCoder) { nil }
+
+  override func loadView() {
+    let w = self.w
+    let open = embeddedOpen ?? { [weak self] row in self?.close(); w.jump(row) }
+    #if os(macOS)
+    let child: NSViewController?
+    #else
+    let child: UIViewController?
+    #endif
+    switch mode {
+    case .review:
+      super.loadView()
+      report()
+      subscription = w.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.report() }
+      child = nil
+    case .migrate: child = TickTickImport(w: w)
+    case .focus: child = TaskFocusView(w: w)
+    #if os(macOS)
+    case .timeline:
+      view = ScheduleGrid(w: w, marks: w.timelineMarks(), unscheduled: w.scheduleRows.filter { $0.scheduledStart == nil }.count, open: open)
+      child = nil
+    case .dependencies:
+      view = GraphSheet(w: w, focus: w.graphFocus, projection: w.graphFocus == nil ? .dependencies : .all)
+      child = nil
+    case .matrix:
+      view = PriorityMatrix(w: w, open: open)
+      child = nil
+    case .board:
+      let board = BoardRoot(w: w, open: open)
+      board.update(open: open, active: true, style: BoardStyle(paper: HaruColors.surfaceBase))
+      view = board
+      child = nil
+    #else
+    case .matrix: child = PriorityMatrix(w: w, open: open)
+    case .timeline: child = TaskSchedule(w: w, open: open)
+    case .dependencies: child = GraphSheet(w: w, focus: w.graphFocus, projection: w.graphFocus == nil ? .dependencies : .all)
+    case .board: child = TaskBoard(w: w, open: open, embedded: true)
+    #endif
+    }
+    if let child {
+      addChild(child)
+      view = child.view
+      #if os(iOS)
+      child.didMove(toParent: self)
+      #endif
+    }
+    preferredContentSize = CGSize(width: mode == .dependencies ? 940 : 760, height: 610)
+  }
+
+  private func report() {
+    form.clear()
+    form.label("Weekly review", heading: true)
+    form.date(reportDate) { [weak self] date in self?.reportDate = date; self?.report() }
+    form.button("Done") { [weak self] in self?.close() }
+    do {
+      let result = try TaskAccess.report(day: reportDate, visible: w.visible.map(\.id))
+      form.label("\(result.count) completions · " + Duration.seconds(result.focus).formatted(.time(pattern: .hourMinuteSecond)) + " focused")
+      form.label("Estimated work     " + formatTaskDuration(result.estimates ?? 0))
+      form.label("Time reserved     " + formatTaskDuration(Int((result.reserved ?? 0) / 60)))
+      if let ongoing = result.ongoing, ongoing > 0 { form.label("Ongoing estimates     " + formatTaskDuration(ongoing)) }
+      form.label("Focus sessions     \(result.sessionCount)")
+      form.label("Longest focus interval     " + Duration.seconds(result.longest).formatted(.time(pattern: .hourMinuteSecond)))
+      form.label("Skipped occurrences     \(result.skips)")
+      if let info = result.insights?[""] { form.append(TaskInsights(info: info)) }
+      for (name, ids) in [("Completed", result.done), ("Scheduled tasks", result.planned)] {
+        form.label(name, heading: true)
+        for id in ids {
+          if let row = w.item(id) { form.button(row.name) { [weak self] in self?.close(); self?.w.jump(row) } }
+        }
       }
-      .onChange(of: layout, initial: true) {
-        if !visited.contains(layout) { visited.insert(layout) }
+    } catch { form.label(error.localizedDescription) }
+  }
+}
+
+#if os(macOS)
+final class SessionHistory: NSScrollView {
+  private let content: SessionRows
+  init(w: TaskList) {
+    content = SessionRows(w: w)
+    super.init(frame: .zero)
+    hasVerticalScroller = true
+    drawsBackground = false
+    documentView = content
+  }
+  required init?(coder: NSCoder) { nil }
+  override func layout() {
+    super.layout()
+    content.frame.size.width = max(0, contentSize.width - 40)
+    content.frame = CGRect(x: 20, y: 0, width: content.frame.width, height: content.fittingSize.height)
+  }
+}
+#else
+final class SessionHistory: TaskFormController {
+  init(w: TaskList) {
+    super.init(nibName: nil, bundle: nil)
+    form.append(SessionRows(w: w))
+  }
+  required init?(coder: NSCoder) { nil }
+}
+
+final class TaskSchedule: UIViewController {
+  private let grid: ScheduleGrid
+  init(w: TaskList, open: @escaping (Todo) -> Void) {
+    grid = ScheduleGrid(w: w, marks: w.timelineMarks(), unscheduled: w.scheduleRows.filter { $0.scheduledStart == nil }.count, open: open)
+    super.init(nibName: nil, bundle: nil)
+  }
+  required init?(coder: NSCoder) { nil }
+  override func loadView() {
+    addChild(grid)
+    view = grid.view
+    grid.didMove(toParent: self)
+  }
+}
+
+final class TaskDisplayPopover: TaskFormController {
+  let w: TaskList
+  init(w: TaskList) {
+    self.w = w
+    super.init(nibName: nil, bundle: nil)
+    refresh()
+  }
+  required init?(coder: NSCoder) { nil }
+  private func refresh() {
+    form.clear()
+    let model = TaskDisplayConfiguration(w)
+    let segments = UISegmentedControl(items: model.layouts.map { UIImage(systemName: $0.icon) as Any })
+    segments.selectedSegmentIndex = model.layouts.firstIndex(of: model.layout) ?? 0
+    segments.addAction(UIAction { [weak self, weak segments] _ in
+      guard let segments, model.layouts.indices.contains(segments.selectedSegmentIndex) else { return }
+      self?.w.applyDisplay(.layout(model.layouts[segments.selectedSegmentIndex]))
+      self?.refresh()
+    }, for: .valueChanged)
+    form.append(segments)
+    for row in model.rows {
+      switch row {
+      case .choice(_, let name, let selection, let options):
+        form.label(name)
+        form.choice(name, options.map(\.title), index: options.firstIndex { $0.action == selection } ?? 0) { [weak self] index in
+          self?.w.applyDisplay(options[index].action)
+          self?.refresh()
+        }
+      case .toggle(let key, let title, let on):
+        form.button(title, on ? "checkmark.circle.fill" : "circle") { [weak self] in self?.w.applyDisplay(.toggle(key, !on)); self?.refresh() }
       }
-      .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-        visited = [layout]
-        w.releaseLayoutCaches()
+    }
+    for group in model.groups {
+      form.label(group.title, heading: true)
+      for key in group.keys {
+        let on = model.properties.contains(key)
+        form.button(key.title, on ? "checkmark.circle.fill" : "circle") { [weak self] in
+          self?.w.applyDisplay(.property(model.layout, key, !on)); self?.refresh()
+        }
       }
     }
   }
+}
+#endif
+
+private final class SessionRows: TaskForm {
+  private let w: TaskList
+  init(w: TaskList) {
+    self.w = w
+    super.init()
+    if groupedSessions.isEmpty { label("No recorded focus sessions") }
+    for group in groupedSessions {
+      label(group.label + "    " + formatMinutes(group.totalMinutes), heading: true)
+      for session in group.entries {
+        let start = session.start.formatted(date: .omitted, time: .shortened)
+        let end = session.end.formatted(date: .omitted, time: .shortened)
+        let title = session.title + "    " + start + " – " + end
+        if let id = session.taskID { button(title, "timer") { w.selected = id } } else { label(title) }
+      }
+    }
+  }
+  #if os(macOS)
+  required init?(coder: NSCoder) { nil }
+  #else
+  required init(coder: NSCoder) { fatalError("Programmatic history") }
   #endif
-
-  struct TaskReview: View {
-    @ObservedObject var w: TaskList
-    let mode: ReviewView
-    var matrixMargin: CGFloat = 0
-    var embeddedOpen: ((Todo) -> Void)? = nil
-    @Environment(\.dismiss) private var dismiss
-    @StateObject private var state = ReviewState()
-    var body: some View {
-      if embeddedOpen != nil {
-        content
-      } else {
-        NavigationStack {
-          content.padding().navigationTitle(mode.rawValue)
-            .toolbar { HaruButton("Done") { dismiss() } }
-        }
-        #if os(macOS)
-          .frame(
-            minWidth: 640, idealWidth: mode == .dependencies ? 940 : 760, minHeight: 440,
-            idealHeight: 610)
-        #endif
-      }
-    }
-    private var content: some View {
-      Group {
-        switch mode {
-        #if os(iOS)
-        case .matrix: PriorityMatrix(w: w, open: open, margin: matrixMargin)
-        #else
-        case .matrix: EmptyView().onAppear { dismiss(); w.layout = .matrix }
-        #endif
-        case .focus: FocusSessions(w: w)
-        case .migrate: TickTickImport(w: w)
-        case .review:
-          week.onAppear { load() }
-            .onChange(of: state.date) { load() }
-            .onChange(of: w.rowsRevision) { load() }
-            .onChange(of: w.visible.map(\.id)) { load() }
-        case .timeline:
-          TaskSchedule(w: w, open: open)
-        #if os(iOS)
-        case .board: TaskBoard(w: w, open: open)
-        #else
-        case .board: EmptyView().onAppear { dismiss(); w.layout = .board }
-        #endif
-        case .dependencies:
-          HaruGraphView(w: w, projection: w.graphFocus == nil ? .dependencies : .all,
-                        focus: w.graphFocus, embeddedOpen: embeddedOpen)
-            .id(w.graphFocus)
-        }
-      }
-    }
-    func load() {
-      guard mode == .review else { return }
-      do {
-        state.result = try TaskAccess.report(day: state.date, visible: w.visible.map(\.id))
-      } catch { w.error = error.localizedDescription }
-    }
-    func open(_ task: Todo) {
-      if let embeddedOpen {
-        embeddedOpen(task)
-        return
-      }
-      dismiss()
-      w.jump(task)
-    }
-    @ViewBuilder func row(_ id: UUID) -> some View {
-      if let task = w.item(id) {
-        RecordAction(title: task.name) { open(task) }
-      }
-    }
-    var week: some View {
-      List {
-        HaruPropertyRow(label: "Week containing", labelWidth: 120) {
-          HaruDatePicker(
-            label: "Week containing",
-            date: state.date,
-            variant: .subtle,
-            scale: .compact,
-            popoverID: "review-week-date"
-          ) { state.date = $0 }
-        }
-        Text(
-          "\(state.result.count) completions · "
-            + Duration.seconds(state.result.focus).formatted(.time(pattern: .hourMinuteSecond))
-            + " focused")
-        LabeledContent("Estimated work", value: formatTaskDuration(state.result.estimates ?? 0))
-        LabeledContent("Time reserved", value: formatTaskDuration(Int((state.result.reserved ?? 0) / 60)))
-        if let ongoing = state.result.ongoing, ongoing > 0 {
-          LabeledContent("Ongoing estimates", value: formatTaskDuration(ongoing))
-        }
-        LabeledContent("Focus sessions", value: String(state.result.sessionCount))
-        LabeledContent(
-          "Longest focus interval",
-          value: Duration.seconds(state.result.longest).formatted(.time(pattern: .hourMinuteSecond))
-        )
-        LabeledContent("Skipped occurrences", value: String(state.result.skips))
-        if let info = state.result.insights?[""] { TaskInsights(info: info) }
-        Section("Completed") { ForEach(state.result.done, id: \.self) { row($0) } }
-        Section("Scheduled tasks") { ForEach(state.result.planned, id: \.self) { row($0) } }
-      }
-    }
-  }
-
-  struct SessionHistory: View {
-    @ObservedObject var w: TaskList
-
     private struct Entry: Identifiable {
       let id: String
       let taskID: UUID?
@@ -348,71 +314,5 @@
       }
       return "\(minutes)m"
     }
-
-    var body: some View {
-      let groups = groupedSessions
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 16) {
-          if groups.isEmpty {
-            Text("No recorded focus sessions")
-              .foregroundStyle(.secondary)
-              .frame(maxWidth: .infinity, alignment: .center)
-              .padding(.top, 40)
-          }
-          ForEach(groups) { group in
-            VStack(alignment: .leading, spacing: 6) {
-              HStack {
-                Text(group.label)
-                  .font(.system(size: 13, weight: .semibold))
-                  .foregroundStyle(.primary.opacity(0.86))
-                Spacer()
-                Text(formatMinutes(group.totalMinutes))
-                  .font(.system(size: 12, weight: .medium).monospacedDigit())
-                  .foregroundStyle(.secondary)
-              }
-              .padding(.horizontal, 8)
-              ForEach(group.entries) { entry in
-                let mins = max(1, Int(entry.end.timeIntervalSince(entry.start) / 60))
-                Button {
-                  if let taskID = entry.taskID { w.selected = taskID }
-                } label: {
-                  HStack(spacing: 10) {
-                    Image(systemName: "timer")
-                      .font(.system(size: 12))
-                      .foregroundStyle(Kind.tasks.tint)
-                    VStack(alignment: .leading, spacing: 2) {
-                      Text(entry.title)
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                      if let listName = entry.listName, !listName.isEmpty {
-                        Text(listName)
-                          .font(.caption)
-                          .foregroundStyle(.secondary)
-                          .lineLimit(1)
-                      }
-                    }
-                    Spacer()
-                    Text("\(entry.start.formatted(date: .omitted, time: .shortened)) – \(entry.end.formatted(date: .omitted, time: .shortened))")
-                      .font(.caption.monospacedDigit())
-                      .foregroundStyle(.tertiary)
-                    Text(formatMinutes(mins))
-                      .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                      .foregroundStyle(.secondary)
-                      .frame(minWidth: 36, alignment: .trailing)
-                  }
-                  .padding(.horizontal, 10)
-                  .padding(.vertical, 7)
-                  .background(HaruColors.primaryTone(opacity: 0.035), in: RoundedRectangle(cornerRadius: 8))
-                }
-                .buttonStyle(.plain)
-                .disabled(entry.taskID == nil)
-              }
-            }
-          }
-        }
-        .padding(20)
-      }
-    }
-  }
+}
 #endif

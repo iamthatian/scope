@@ -1,5 +1,10 @@
 #if TASKS
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
 
 enum ScheduleZoom: Int, CaseIterable {
   case week = 8, month = 31, quarter = 92, year = 365
@@ -84,7 +89,7 @@ struct ScheduleMark: Identifiable, Equatable {
   var habitID: String?
   var group = ""
   var heading = ""
-  var tint: Color = .secondary
+  var tint: HaruColors.Native = HaruColors.textSecondary
 
   var warning: Bool {
     task?.completed == nil && task?.taskDate?.overdue() == true

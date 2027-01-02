@@ -1,48 +1,170 @@
-import SwiftUI
+import AppKit
 
-struct Product: View {
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @AppStorage("JournalSidebarWidth") private var sidebarWidth = 230.0
+final class Product: DesktopSurface {
   static let kind = Kind.journal
   static let width: CGFloat = 1140
-  @ObservedObject var w: AppModel
-  @AppStorage("JournalSidebarVisible") private var sidebarVisible = true
-  @AppStorage("JournalRightSidebarVisible") private var rightSidebarVisible = false
-  @SwiftUI.State private var rightSidebarTab: JournalRightTab = .details
-  @SwiftUI.State private var openedEntryID: UUID?
+  private let w: Diary
+  private let defaults = UserDefaults.standard
+  private var sidebarVisible: Bool { defaults.object(forKey: "JournalSidebarVisible") as? Bool ?? true }
+  private var rightVisible: Bool { defaults.bool(forKey: "JournalRightSidebarVisible") }
+  private var openedEntryID: UUID? { didSet { w.showingDetail = openedEntryID != nil } }
+  private var lastVisit: Int
+  private var lastViewport: Int
+  private var lastDraft: UUID?
+  private var lastMode: JournalViewMode
+  private var lastSearch: Int?
+  private var pane: NSView?
+  private var paneKey = ""
+  private let content = DesktopSurface(HaruColors.surfaceBase)
+  private let header = DesktopSurface()
+  private let search = HaruAppKitCollectionSearchField()
+  private lazy var sidebar = JournalSidebar(w: w) { [weak self] in self?.openedEntryID = nil }
+  private lazy var split = DesktopSplitController(sidebar: sidebar, content: content,
+    width: defaults.object(forKey: "JournalSidebarWidth") as? CGFloat ?? 230,
+    limits: 200...320, visible: sidebarVisible) { width in
+      UserDefaults.standard.set(width, forKey: "JournalSidebarWidth")
+    }
+  private lazy var timeline = JournalTimeline(w: w, open: { [weak self] in self?.open($0) })
+  private lazy var right = JournalRightSidebar(w) { [weak self] in self?.toggleDetails() }
+  private lazy var toggle = DesktopButton("sidebar.left", label: "Hide Sidebar") { [weak self] in
+    guard let self else { return }
+    self.defaults.set(!self.sidebarVisible, forKey: "JournalSidebarVisible")
+    self.refresh()
+  }
+  private lazy var back = DesktopButton("chevron.left", label: "Back") { [weak self] in
+    guard let self else { return }
+    if self.w.canGoBack { self.w.travel(back: true, in: self.w.visible) }
+    else { self.openedEntryID = nil; self.refresh() }
+  }
+  private lazy var forward = DesktopButton("chevron.right", label: "Forward") { [weak w] in
+    if let w { w.travel(back: false, in: w.visible) }
+  }
+  private lazy var find = DesktopButton("magnifyingglass", label: "Search journal") { [weak w] in w?.openPalette(.search) }
+  private lazy var create = DesktopButton("square.and.pencil", label: "New Entry") { [weak self] in
+    self?.w.create(today: true)
+    self?.openedEntryID = self?.w.selected
+  }
+  private lazy var details = DesktopButton("sidebar.right", label: "Show contextual sidebar") { [weak self] in self?.toggleDetails() }
 
-  private var sidebarTopControls: some View {
-    WindowChrome.LeadingGroup(
-      sidebarVisible: sidebarVisible,
-      onToggleSidebar: {
-        withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) { sidebarVisible.toggle() }
-      },
-      canGoBack: w.canGoBack || openedEntryID != nil,
-      canGoForward: w.canGoForward,
-      onBack: {
-        if w.canGoBack {
-          w.travel(back: true, in: w.visible)
-        } else if openedEntryID != nil {
-          openedEntryID = nil
+  init(w: AppModel) {
+    self.w = w
+    lastVisit = w.visitNumber
+    lastViewport = w.viewportRevision
+    lastDraft = w.blankPage?.id
+    lastMode = w.viewMode
+    super.init(HaruColors.surfaceBase)
+    if w.scope == .all && w.blankPage == nil && w.filter == SearchFilter() { w.history = true }
+    addSubview(split.view)
+    header.draggable = true
+    content.addSubview(header)
+    content.addSubview(right)
+    header.addSubview(search)
+    header.addSubview(create)
+    header.addSubview(details)
+    create.haruTip = .init(title: "New Entry", commandID: .newJournalEntry)
+    back.haruTip = .init(title: "Back", commandID: .navigateBack)
+    forward.haruTip = .init(title: "Forward", commandID: .navigateForward)
+    search.accentColor = Kind.journal.tint
+    search.textField.placeholderString = "Find in journal…"
+    search.onCommand = { [weak self] in self?.handleJournalViewSearch($0) ?? false }
+    search.onQueryChanged = { [weak w] in w?.viewSearchQuery = $0 }
+    search.onClose = { [weak w] in w?.closeViewSearch() }
+    refresh()
+  }
+  required init?(coder: NSCoder) { nil }
+
+  private func toggleDetails() {
+    defaults.set(!rightVisible, forKey: "JournalRightSidebarVisible")
+    refresh()
+  }
+  private func open(_ row: Entry) {
+    w.selectEntry(row)
+    openedEntryID = row.id
+  }
+  private func write(_ date: Date) {
+    w.create(on: date)
+    openedEntryID = w.selected
+  }
+  func refresh() {
+    if lastVisit != w.visitNumber {
+      lastVisit = w.visitNumber
+      openedEntryID = w.returningToList ? nil : w.selected
+    }
+    if lastMode != w.viewMode {
+      lastMode = w.viewMode
+      if w.reviewTarget == nil && !w.showingDetail { openedEntryID = nil }
+    }
+    if lastViewport != w.viewportRevision {
+      lastViewport = w.viewportRevision
+      if w.reviewTarget == nil { openedEntryID = nil }
+    }
+    if lastDraft != w.blankPage?.id {
+      lastDraft = w.blankPage?.id
+      if let lastDraft { openedEntryID = lastDraft }
+    }
+    if let target = w.reviewTarget {
+      openedEntryID = target
+      DispatchQueue.main.async { [weak w] in if w?.reviewTarget == target { w?.reviewTarget = nil } }
+    }
+    if openedEntryID != nil && w.item(openedEntryID) == nil { openedEntryID = nil }
+    let entry = openedEntryID == nil ? nil : w.item(w.selected)
+    let key = entry.map { $0.id.uuidString } ?? (w.scope == .trash ? "trash" : w.viewMode.rawValue)
+    if paneKey != key {
+      paneKey = key
+      pane?.removeFromSuperview()
+      if let entry {
+        pane = JournalEditorPane(w: w, row: entry)
+      } else if w.scope == .trash {
+        pane = HaruTrashView(library: w)
+      } else {
+        let open: (Entry) -> Void = { [weak self] in self?.open($0) }
+        switch w.viewMode {
+        case .timeline: pane = timeline
+        case .calendar: pane = JournalCalendar(w: w, open: open, write: { [weak self] in self?.write($0) })
+        case .media: pane = JournalMedia(w: w, open: open)
+        case .maps: pane = JournalMaps(w: w, open: open)
         }
-      },
-      onForward: { w.travel(back: false, in: w.visible) },
-      searchActive: w.paletteMode == .search,
-      searchLabel: String(localized: "Search journal"),
-      tint: Kind.journal.tint,
-      onSearch: { w.openPalette(.search) }
-    )
-  }
-
-  private var rightSidebarToggle: some View {
-    WindowChrome.TrailingGroup(
-      rightSidebarVisible: rightSidebarVisible,
-      onToggleRightSidebar: {
-        withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) { rightSidebarVisible.toggle() }
       }
-    )
+      if let pane { content.addSubview(pane, positioned: .below, relativeTo: header) }
+    }
+    if let entry { (pane as? JournalEditorPane)?.update(entry) }
+    (pane as? JournalTimeline)?.update()
+    right.isHidden = !rightVisible
+    if rightVisible { right.update(w.item(openedEntryID) ?? w.item(w.selected)) }
+    split.update(visible: sidebarVisible)
+    sidebar.update()
+    let parent = sidebarVisible ? sidebar.header : header
+    for button in [toggle, back, forward, find] where button.superview !== parent { parent.addSubview(button) }
+    toggle.configure("sidebar.left", label: sidebarVisible ? "Hide Sidebar" : "Show Sidebar")
+    back.isEnabled = w.canGoBack || openedEntryID != nil
+    forward.isEnabled = w.canGoForward
+    find.active = w.paletteMode == .search
+    create.isHidden = w.scope == .trash
+    details.isHidden = rightVisible
+    search.isHidden = !w.viewSearchActive || openedEntryID != nil
+    search.update(query: w.viewSearchQuery, matchCount: w.visible.count)
+    if !search.isHidden && lastSearch != w.viewSearchFocusNonce {
+      lastSearch = w.viewSearchFocusNonce
+      DispatchQueue.main.async { [weak self] in self?.search.focusAndSelectAll() }
+    }
+    needsLayout = true
   }
 
+  override func layout() {
+    super.layout()
+    split.view.frame = bounds
+    let width = max(0, content.bounds.width - (rightVisible ? 297 : 0))
+    let height = content.bounds.height
+    for (i, button) in [toggle, back, forward, find].enumerated() {
+      button.frame = CGRect(x: 76 + CGFloat(i) * 29, y: 9, width: 26, height: 26)
+    }
+    header.frame = CGRect(x: 0, y: 0, width: width, height: 44)
+    details.frame = CGRect(x: width - 42, y: 9, width: 26, height: 26)
+    create.frame = details.frame.offsetBy(dx: rightVisible ? 0 : -32, dy: 0)
+    search.frame = CGRect(x: create.frame.minX - 210, y: 8, width: 204, height: 28)
+    pane?.frame = CGRect(x: 0, y: 44, width: width, height: max(0, height - 44))
+    right.frame = CGRect(x: width + 1, y: 0, width: 296, height: height)
+  }
   private func handleJournalViewSearch(_ action: SearchAction) -> Bool {
     let rows = w.visible
     switch action {
@@ -79,417 +201,147 @@ struct Product: View {
       return false
     }
   }
-
-  var body: some View {
-    DesktopWorkspace(visible: sidebarVisible, width: $sidebarWidth, limits: 200...320) {
-        VStack(alignment: .leading, spacing: 0) {
-          HStack(spacing: 4) {
-            sidebarTopControls
-            Spacer()
-          }
-          .padding(.leading, WindowChrome.trafficLightClearance)
-          .padding(.trailing, 10)
-          .frame(height: WindowChrome.barHeight)
-          .windowDragBackground()
-
-          JournalSidebar(w: w, onSelectMode: { openedEntryID = nil })
-        }
-        .background(Paper(sidebar: true))
-    } content: {
-      HStack(spacing: 0) {
-
-      VStack(spacing: 0) {
-        // Minimal edge-anchored window chrome — no enclosing background or horizontal divider.
-        WindowChrome.EdgeRow(
-          leadingCollapsed: !sidebarVisible,
-          leading: {
-            if !sidebarVisible {
-              sidebarTopControls
-            }
-          },
-          trailing: {
-            HStack(spacing: 4) {
-              if w.viewSearchActive && openedEntryID == nil {
-                HaruCollectionSearchBar(
-                  query: $w.viewSearchQuery,
-                  matchCount: w.visible.count,
-                  focusNonce: w.viewSearchFocusNonce,
-                  placeholder: "Find in journal…",
-                  tint: Kind.journal.tint,
-                  width: 204,
-                  onCommand: { action in handleJournalViewSearch(action) },
-                  onClose: { w.closeViewSearch() }
-                )
-              }
-              if w.scope != .trash {
-                ChromeIconButton(
-                  systemImage: "square.and.pencil",
-                  label: "New Entry",
-                  command: .newJournalEntry,
-                  active: false,
-                  tint: Kind.journal.tint
-                ) {
-                  w.create(today: true)
-                  openedEntryID = w.selected
-                }
-              }
-              if !rightSidebarVisible {
-                rightSidebarToggle
-              }
-            }
-          }
-        )
-
-        Group {
-          if let entryID = openedEntryID, w.item(entryID) != nil {
-            JournalEditorPane(w: w, showNewEntryButton: false)
-          } else if w.scope == .trash {
-            HaruTrashView(library: w)
-          } else {
-            switch w.viewMode {
-            case .timeline:
-              JournalTimeline(w: w) { entry in
-                w.selectEntry(entry)
-                openedEntryID = entry.id
-              }
-            case .calendar:
-              JournalCalendar(
-                w: w,
-                open: { entry in
-                  w.selectEntry(entry)
-                  openedEntryID = entry.id
-                },
-                write: { date in
-                  w.create(on: date)
-                  openedEntryID = w.selected
-                }
-              )
-            case .media:
-              JournalMedia(w: w) { entry in
-                w.selectEntry(entry)
-                openedEntryID = entry.id
-              }
-            case .maps:
-              JournalMaps(w: w) { entry in
-                w.selectEntry(entry)
-                openedEntryID = entry.id
-              }
-            }
-          }
-        }
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .background(Paper())
-
-      if rightSidebarVisible {
-        Divider()
-        JournalRightSidebar(
-          w: w,
-          tab: $rightSidebarTab,
-          openedEntryID: $openedEntryID,
-          onClose: {
-            withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) { rightSidebarVisible = false }
-          }
-        )
-        .frame(width: 296)
-        .background(Paper(sidebar: true))
-        .transition(.move(edge: .trailing).combined(with: .opacity))
-      }
-      }
-      .animation(HaruMotion.sidebar(reduceMotion: reduceMotion), value: rightSidebarVisible)
-    }
-    .ignoresSafeArea(.container, edges: .top)
-    .onAppear {
-      if w.scope == .all && w.blankPage == nil && w.filter == SearchFilter() {
-        w.history = true
-      }
-    }
-    .onChange(of: w.visitNumber) {
-      openedEntryID = w.returningToList ? nil : w.selected
-    }
-    .onChange(of: openedEntryID) { w.showingDetail = openedEntryID != nil }
-    .onChange(of: w.viewMode) {
-      if w.reviewTarget == nil && !w.showingDetail { openedEntryID = nil }
-    }
-    .onChange(of: w.viewportRevision) {
-      if w.reviewTarget == nil { openedEntryID = nil }
-    }
-    .onChange(of: w.blankPage?.id) { _, newID in
-      if let newID { openedEntryID = newID }
-    }
-    .onChange(of: w.reviewTarget, initial: true) { _, target in
-      if let target {
-        openedEntryID = target
-        DispatchQueue.main.async {
-          if w.reviewTarget == target { w.reviewTarget = nil }
-        }
-      }
-    }
-  }
 }
 
-private enum JournalRightTab: String, CaseIterable, Hashable {
-  case details = "Details"
-  case calendar = "Calendar"
-  case insights = "Insights"
-}
+private final class JournalSidebar: DesktopSurface {
+  private let w: Diary
+  let header = DesktopSurface()
+  private let outline = SidebarOutline(items: [], spacing: 4, inset: 10)
+  private let border = DesktopSurface(HaruColors.divider)
+  private let bottom = DesktopSurface(HaruColors.divider.withAlphaComponent(0.45))
+  private var tiles = [Tile]()
+  private var footer: SidebarFooter!
 
-private struct JournalRightSidebar: View {
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @ObservedObject var w: Diary
-  @Binding var tab: JournalRightTab
-  @Binding var openedEntryID: UUID?
-  let onClose: () -> Void
-  @SwiftUI.State private var calendarDate = Date()
-
-  private var activeEntry: Entry? {
-    if let id = openedEntryID, let row = w.item(id) { return row }
-    return w.item(w.selected)
-  }
-
-  private var recentEntriesCount: Int {
-    let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
-    return w.items.filter { !$0.trashed && $0.date >= cutoff }.count
-  }
-
-  var body: some View {
-    VStack(spacing: 0) {
-      ContextHeader(
-        items: JournalRightTab.allCases.map { .init($0, title: $0.rawValue) },
-        selection: $tab,
-        onClose: onClose
-      )
-
-      ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-          switch tab {
-          case .details:
-            if let entry = activeEntry {
-              VStack(alignment: .leading, spacing: 8) {
-                Text(entry.date.formatted(date: .complete, time: .shortened))
-                  .font(.headline)
-                if let stats = Writing.statistics(entry.body) {
-                  Text("\(stats.words) words")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                if let journalID = entry.collectionID {
-                  Label(w.catalog.label(journalID), systemImage: "book.closed")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-              }
-              .padding(12)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .background(Paper(), in: .rect(cornerRadius: 10))
-              .overlay(
-                RoundedRectangle(cornerRadius: 10).stroke(HaruColors.primaryTone(opacity: 0.07), lineWidth: 1)
-              )
-            } else {
-              Text("Select a journal entry to see its details.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-          case .calendar:
-            let entryDays = Set(
-              w.items.filter { !$0.trashed }.map { Calendar.current.startOfDay(for: $0.date) }
-            )
-            HaruEmbeddedCalendar(
-              selection: $calendarDate,
-              dayDecoration: { day in
-                entryDays.contains(Calendar.current.startOfDay(for: day)) ? .dot() : nil
-              }
-            ) { next in
-              w.day = next
-              if let match = w.items.first(where: {
-                !$0.trashed && Calendar.current.isDate($0.date, inSameDayAs: next)
-              }) {
-                w.selectEntry(match)
-                openedEntryID = match.id
-              }
-            }
-          case .insights:
-            HStack(spacing: 8) {
-              VStack(alignment: .leading, spacing: 2) {
-                Text("\(w.journalCounts.total)")
-                  .font(.system(size: 24, weight: .semibold).monospacedDigit())
-                Text("Total entries")
-                  .font(.caption)
-                  .foregroundStyle(.secondary)
-              }
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .padding(10)
-              .background(HaruColors.primaryTone(opacity: 0.04), in: .rect(cornerRadius: 8))
-
-              VStack(alignment: .leading, spacing: 2) {
-                Text("\(recentEntriesCount)")
-                  .font(.system(size: 24, weight: .semibold).monospacedDigit())
-                Text("Last 30 days")
-                  .font(.caption)
-                  .foregroundStyle(.secondary)
-              }
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .padding(10)
-              .background(HaruColors.primaryTone(opacity: 0.04), in: .rect(cornerRadius: 8))
-            }
-          }
-        }
-        .padding(14)
-        .animation(HaruMotion.taskChange(reduceMotion: reduceMotion), value: tab)
-      }
+  private final class Tile: HaruTooltipNSButton {
+    let mode: JournalViewMode
+    let w: Diary
+    let choose: () -> Void
+    var active = false { didSet { needsDisplay = true; setAccessibilitySelected(active) } }
+    private var popup: NSPopover?
+    init(_ mode: JournalViewMode, _ w: Diary, choose: @escaping () -> Void) {
+      self.mode = mode
+      self.w = w
+      self.choose = choose
+      super.init(frame: .zero)
+      title = mode.rawValue
+      haruTip = .init(title: title)
+      setAccessibilityLabel(title)
+      target = self
+      action = #selector(selectMode)
     }
-  }
-}
-
-// MARK: - JournalSidebar (Arc-style 2x2 View Quadrants + Journals Collection)
-
-struct JournalSidebar: View {
-  @ObservedObject var w: Diary
-  var onSelectMode: () -> Void = {}
-  @SwiftUI.State private var renamingJournal: CollectionRecord?
-  @SwiftUI.State private var renameText = ""
-  @SwiftUI.State private var deletingJournal: CollectionRecord?
-  @SwiftUI.State private var creatingJournal = false
-  @SwiftUI.State private var newJournalName = ""
-
-  private var journals: [CollectionRecord] {
-    w.catalog.groups(.journal)
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      // Arc-style 2x2 quadrant grid for Timeline, Calendar, Media, Maps
-      LazyVGrid(
-        columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
-        spacing: 8
-      ) {
-        ForEach(JournalViewMode.allCases) { mode in
-          let active = w.scope == .all && w.viewMode == mode
-          Button {
-            w.chooseMode(mode)
-            onSelectMode()
-          } label: {
-            VStack(alignment: .leading, spacing: 6) {
-              Image(systemName: mode.icon)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(active ? HaruColors.onPrimaryAction : Kind.journal.tint)
-              Text(mode.rawValue)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(active ? HaruColors.onPrimaryAction : .primary)
-                .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 10)
-            .background(
-              active ? AnyShapeStyle(Kind.journal.stamp) : AnyShapeStyle(HaruColors.primaryTone(opacity: 0.055)),
-              in: .rect(cornerRadius: 11)
-            )
-            .overlay(
-              RoundedRectangle(cornerRadius: 11)
-                .stroke(
-                  active ? Color.clear : HaruColors.primaryTone(opacity: 0.07),
-                  lineWidth: 1)
-            )
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .haruTooltip(mode.rawValue)
-          .haruContextMenu {
-            HaruButton("Use as Default for Journals") {
-              w.chooseMode(mode)
-              w.useViewAsDefault()
-            }
-            HaruButton("Reset View to Default") { w.resetView() }
-          }
-        }
-      }
-      .padding(.horizontal, 12)
-      .padding(.top, 12)
-
-      Divider()
-        .padding(.horizontal, 12)
-
-      // Journals collection section with inline + button (scopes all four views)
-      SidebarOutline(items: journalItems, spacing: 4, inset: 10)
-
-      VStack(alignment: .leading, spacing: 2) {
-        Divider().padding(.horizontal, 12).padding(.bottom, 4).opacity(0.45)
-        SidebarFooter(String(localized: "Trash"), icon: "trash", style: .journal, tint: Kind.journal.tint,
-          selected: w.scope == .trash, drop: trashDroppedEntries) {
-          w.browse(.trash)
-          onSelectMode()
-        }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 10)
-      }
+    required init?(coder: NSCoder) { nil }
+    @objc private func selectMode() {
+      if window?.interaction.permits(.activate, self) == true { w.chooseMode(mode); choose() }
     }
-    .background(Paper(sidebar: true))
-    .alert("New Journal", isPresented: $creatingJournal) {
-      TextField("Journal name", text: $newJournalName)
-        .focusEffectDisabled()
-      Button("Create") {
-        let trimmed = newJournalName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let record = CollectionRecord(kind: .journal, name: trimmed)
-        _ = w.saveGroup(record)
-      }
-      Button("Cancel", role: .cancel) {}
+    override func mouseDown(with event: NSEvent) {
+      if event.modifierFlags.contains(.control) { rightMouseDown(with: event) }
+      else { super.mouseDown(with: event) }
     }
-    .alert("Rename Journal", isPresented: Binding(
-      get: { renamingJournal != nil },
-      set: { if !$0 { renamingJournal = nil } }
-    )) {
-      TextField("Journal name", text: $renameText)
-        .focusEffectDisabled()
-      Button("Save") {
-        if let journal = renamingJournal {
-          _ = w.renameJournal(journal, to: renameText)
-        }
-        renamingJournal = nil
-      }
-      Button("Cancel", role: .cancel) { renamingJournal = nil }
+    override func rightMouseDown(with event: NSEvent) {
+      guard window?.interaction.permits(.activate, self) == true else { return }
+      let panel = NSPopover()
+      let actions = DesktopActionMenu { [weak panel] in panel?.close() }
+      actions.add("Use as Default for Journals") { [w, mode] in w.chooseMode(mode); w.useViewAsDefault() }
+      actions.add("Reset View to Default") { [w] in w.resetView() }
+      panel.behavior = .transient
+      panel.contentViewController = actions
+      _ = actions.view
+      panel.contentSize = actions.preferredContentSize
+      popup = panel
+      panel.show(relativeTo: bounds, of: self, preferredEdge: .maxY)
     }
-    .confirmationDialog(
-      "Delete \"\(deletingJournal?.name ?? "Journal")\"?",
-      isPresented: Binding(
-        get: { deletingJournal != nil },
-        set: { if !$0 { deletingJournal = nil } }
-      ),
-      titleVisibility: .visible
-    ) {
-      Button("Delete Journal", role: .destructive) {
-        if let journal = deletingJournal {
-          _ = w.deleteJournal(journal)
-        }
-        deletingJournal = nil
-      }
-      Button("Cancel", role: .cancel) { deletingJournal = nil }
-    } message: {
-      let count = deletingJournal.map { j in
-        w.journalCounts.byJournal[j.id, default: 0]
-      } ?? 0
-      if count > 0 {
-        Text(
-          "This journal and its \(count) \(count == 1 ? "entry" : "entries") will be moved to Trash."
-        )
-      } else {
-        Text("This journal will be moved to Trash.")
-      }
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+      let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 11, yRadius: 11)
+      (active ? Kind.journal.stamp : HaruColors.primaryTone(opacity: isHighlighted ? 0.1 : 0.055)).setFill()
+      path.fill()
+      if !active { HaruColors.primaryTone(opacity: 0.07).setStroke(); path.stroke() }
+      let tint = active ? HaruColors.onPrimaryAction : Kind.journal.tint
+      let glyph = NSImage(systemSymbolName: mode.icon, accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 16, weight: .semibold).applying(.init(paletteColors: [tint])))
+      glyph?.draw(at: CGPoint(x: 11, y: 10), from: .zero, operation: .sourceOver, fraction: 1)
+      (title as NSString).draw(at: CGPoint(x: 11, y: bounds.height - 23), withAttributes: [
+        .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+        .foregroundColor: active ? HaruColors.onPrimaryAction : HaruColors.textPrimary])
     }
   }
 
+  init(w: Diary, onSelectMode: @escaping () -> Void) {
+    self.w = w
+    super.init(HaruColors.surfaceSidebar)
+    header.draggable = true
+    for view in [header, border, bottom] { addSubview(view) }
+    addSubview(outline)
+    tiles = JournalViewMode.allCases.map { Tile($0, w, choose: onSelectMode) }
+    for tile in tiles { addSubview(tile) }
+    footer = SidebarFooter("Trash", icon: "trash", style: .journal, tint: Kind.journal.tint,
+      selected: w.scope == .trash, drop: { [weak self] in self?.trashDroppedEntries($0) ?? false }) {
+        w.browse(.trash)
+        onSelectMode()
+      }
+    addSubview(footer)
+  }
+  required init?(coder: NSCoder) { nil }
+  func update() {
+    for tile in tiles { tile.active = w.scope == .all && w.viewMode == tile.mode }
+    outline.update(items: journalItems)
+    footer.update(selected: w.scope == .trash)
+  }
+  override func layout() {
+    super.layout()
+    let width = bounds.width
+    let tileWidth = max(0, (width - 32) / 2)
+    header.frame = CGRect(x: 0, y: 0, width: width, height: 44)
+    for (i, tile) in tiles.enumerated() {
+      tile.frame = CGRect(x: 12 + CGFloat(i % 2) * (tileWidth + 8), y: 56 + CGFloat(i / 2) * 66,
+        width: tileWidth, height: 58)
+    }
+    border.frame = CGRect(x: 12, y: 194, width: max(0, width - 24), height: 1)
+    outline.frame = CGRect(x: 0, y: 209, width: width, height: max(0, bounds.height - 268))
+    bottom.frame = CGRect(x: 12, y: bounds.height - 46, width: max(0, width - 24), height: 1)
+    footer.frame = CGRect(x: 10, y: bounds.height - 38, width: max(0, width - 20), height: 28)
+  }
+
+  private func edit(_ journal: CollectionRecord?) {
+    guard let window else { return }
+    let alert = NSAlert()
+    alert.messageText = journal == nil ? "New Journal" : "Rename Journal"
+    let field = NSTextField(frame: CGRect(x: 0, y: 0, width: 275, height: 24))
+    field.placeholderString = "Journal name"
+    field.stringValue = journal?.name ?? ""
+    alert.accessoryView = field
+    alert.window.initialFirstResponder = field
+    alert.addButton(withTitle: journal == nil ? "Create" : "Save")
+    alert.addButton(withTitle: "Cancel")
+    alert.beginSheetModal(for: window) { [w] result in
+      let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard result == .alertFirstButtonReturn, !name.isEmpty else { return }
+      if let journal { _ = w.renameJournal(journal, to: name) }
+      else { _ = w.saveGroup(CollectionRecord(kind: .journal, name: name)) }
+    }
+  }
+  private func delete(_ journal: CollectionRecord) {
+    guard let window else { return }
+    let count = w.journalCounts.byJournal[journal.id, default: 0]
+    let alert = NSAlert()
+    alert.messageText = "Delete “" + journal.name + "”?"
+    alert.informativeText = count == 0 ? "This journal will be moved to Trash."
+      : "This journal and its \(count) \(count == 1 ? "entry" : "entries") will be moved to Trash."
+    alert.addButton(withTitle: "Delete Journal").hasDestructiveAction = true
+    alert.addButton(withTitle: "Cancel")
+    alert.beginSheetModal(for: window) { [w] result in
+      if result == .alertFirstButtonReturn { _ = w.deleteJournal(journal) }
+    }
+  }
   private var journalItems: [SidebarItem] {
     let tint = Kind.journal.tint
     var heading = SidebarItem("heading", String(localized: "Journals"), style: .journalHeading)
-    heading.add = .init(label: String(localized: "New Journal")) {
-      newJournalName = ""
-      creatingJournal = true
-    }
+    let w = self.w
+    heading.add = .init(label: "New Journal") { [weak self] in self?.edit(nil) }
     var all = SidebarItem("all", String(localized: "All Journals"), icon: "books.vertical",
       style: .journal, tint: tint, selected: w.scope == .all && w.journalID == nil && w.namedView == nil,
       count: w.journalCounts.total) { w.selectJournal(nil) }
-    all.drop = { moveDroppedEntries($0, to: nil) }
+    all.drop = { [weak self] in self?.moveDroppedEntries($0, to: nil) ?? false }
     var items = [heading, all]
     for saved in w.catalog.groups(.search) {
       if let criteria = saved.filter {
@@ -503,19 +355,18 @@ struct JournalSidebar: View {
       items.append(SidebarItem(id, tag.name, icon: "number", style: .journal, tint: tint,
         selected: w.namedView == id) { w.openNamedView(id, criteria: SearchFilter(tag: tag.id)) })
     }
-    for group in journals {
+    for group in w.catalog.groups(.journal) {
       var entry = SidebarItem("journal." + group.id, group.name, icon: "book.closed",
         style: .journal, tint: tint, selected: w.scope == .all && w.journalID == group.id,
         count: w.journalCounts.byJournal[group.id, default: 0]) { w.selectJournal(group.id) }
-      entry.actions {
-        HaruButton("Rename…", systemImage: "pencil") {
-          renameText = group.name
-          renamingJournal = group
-        }
-        Divider()
-        HaruButton("Delete Journal…", systemImage: "trash", role: .destructive) { deletingJournal = group }
+      entry.menu = { [weak self] close in
+        let menu = DesktopActionMenu(close: close)
+        menu.add("Rename…", "pencil") { [weak self] in self?.edit(group) }
+        menu.separator()
+        menu.add("Delete Journal…", "trash", destructive: true) { [weak self] in self?.delete(group) }
+        return menu
       }
-      entry.drop = { moveDroppedEntries($0, to: group.id) }
+      entry.drop = { [weak self] in self?.moveDroppedEntries($0, to: group.id) ?? false }
       items.append(entry)
     }
     return items
@@ -555,235 +406,373 @@ struct JournalSidebar: View {
 
 // MARK: - JournalTimeline (Chronological Entry List)
 
-struct JournalTimeline: View {
-  @ObservedObject var w: Diary
-  let open: (Entry) -> Void
-
-  var body: some View {
-    let rows = w.visible
-    VStack(alignment: .leading, spacing: 10) {
-      HStack(spacing: 10) {
-        Text(w.journalID.map { w.catalog.label($0) } ?? String(localized: "Timeline"))
-          .font(.title2.bold())
-        Spacer()
-        NativeChoice(label: String(localized: "Search journal"), title: "", symbol: "magnifyingglass",
-          tint: w.paletteMode == .search ? Kind.journal.tint : .secondary, action: { w.openPalette(.search) })
-          .haruTooltip(command: .search, title: String(localized: "Search journal"))
-        if w.scope != .trash {
-          let title = String(localized: "New Entry")
-          NativeChoice(label: title, title: title, symbol: "square.and.pencil",
-            tint: Kind.journal.tint, action: { w.create(today: true) })
-            .haruTooltip(title)
-        }
-      }
-      ActiveFilters(w: w)
-
-      HStack(spacing: 8) {
-        if !w.selecting {
-          Text("\(rows.count) entries", comment: "Number of entries in the current view.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-        Spacer(minLength: 0)
-        SelectionTools(library: w, rows: rows)
-      }
-      .frame(minHeight: 24)
-
-      if rows.isEmpty {
-        ContentUnavailableView {
-          Label(
-            w.scope == .trash
-              ? (w.query.isEmpty ? "Recently Deleted is empty" : "No matching entries")
-              : (w.filter != SearchFilter() || !w.query.isEmpty ? "No matching entries" : "No entries yet"),
-            systemImage: w.scope == .trash ? "trash" : "book"
-          )
-        } actions: {
-          if w.scope == .trash {
-            HaruButton("Back to journals") { w.browse(.all) }
-          } else if w.filter != SearchFilter() || !w.query.isEmpty {
-            HaruButton("Clear filters") {
-              w.filter = SearchFilter()
-              w.searchText = ""
-              w.browse(.all)
-            }
-          } else {
-            HaruButton("New Entry") { w.create(today: true) }
-              .buttonStyle(.borderedProminent)
-          }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else {
-        LibraryRows(w: w, rows: rows, open: { entry in
-          if !NSEvent.modifierFlags.intersection([.shift, .command]).isEmpty {
-            w.choose(entry.id, in: w.visible)
-          } else {
-            if w.selecting { w.endSelection() }
-            open(entry)
-          }
-        }, actions: { AnyView(entryContextMenu(for: $0)) })
-          .floatingSelectionBarInset(w.selecting && !w.selection.isEmpty)
-      }
-    }
-    .padding(.horizontal, 24)
-    .padding(.vertical, 16)
-    .frame(maxWidth: 820)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(
-      Paper()
-        .contentShape(Rectangle())
-        .onTapGesture {
-          if w.selecting { w.endSelection() }
-        }
-    )
-    .overlay(alignment: .bottom) {
-      if w.scope != .trash {
-        SuiteFloatingSelectionBar(library: w, rows: rows)
-          .animation(.snappy(duration: 0.22), value: w.selecting)
-      }
-    }
-    .onKeyPress(.delete) {
-      guard !w.selecting, let id = w.selected, let row = w.item(id), !row.trashed else {
-        return .ignored
-      }
-      w.trash(row)
-      return .handled
-    }
+private final class JournalTimeline: DesktopSurface {
+  private let w: Diary
+  private let list: LibraryRows
+  private let filters: DesktopFilters
+  private lazy var heading = addDesktopLabel("", size: 17, weight: .bold)
+  private lazy var count = addDesktopLabel("", size: 11, color: HaruColors.textSecondary)
+  private lazy var missing = addDesktopLabel("", size: 18, weight: .semibold)
+  private lazy var find = DesktopButton("magnifyingglass", label: "Search journal") { [weak w] in w?.openPalette(.search) }
+  private lazy var create = DesktopButton("square.and.pencil", label: "New Entry", tint: Kind.journal.tint) { [weak w] in
+    w?.create(today: true)
   }
-
-  @ViewBuilder
-  private func entryContextMenu(for entry: Entry) -> some View {
-    if entry.trashed {
-      HaruButton("Restore Entry", systemImage: "arrow.uturn.backward") {
-        w.trash(entry)
+  private lazy var done = DesktopButton("", label: "Done", tint: Kind.journal.tint) { [weak w] in w?.endSelection() }
+  private lazy var selection = SuiteFloatingSelectionBar(library: w)
+  private lazy var emptyAction = DesktopButton("", label: "New Entry", tint: Kind.journal.tint) { [weak w] in
+    guard let w else { return }
+    if w.filter != SearchFilter() || !w.query.isEmpty {
+      w.filter = SearchFilter()
+      w.searchText = ""
+      w.browse(.all)
+    } else { w.create(today: true) }
+  }
+  init(w: Diary, open: @escaping (Entry) -> Void) {
+    self.w = w
+    filters = DesktopFilters(w)
+    list = LibraryRows(w: w, open: { entry in
+      if !NSEvent.modifierFlags.intersection([.shift, .command]).isEmpty { w.choose(entry.id, in: w.visible) }
+      else {
+        if w.selecting { w.endSelection() }
+        open(entry)
       }
-    } else {
-      HaruActionGroup("Move to Journal", systemImage: "folder") {
-        Button {
-          w.moveEntry(entry, to: nil)
-        } label: {
-          if entry.collectionID == nil {
-            Label("No Journal", systemImage: "checkmark")
-          } else {
-            Text("No Journal")
-          }
+    }, actions: { entry, close in
+      let menu = DesktopActionMenu(close: close)
+      if entry.trashed {
+        menu.add("Restore Entry", "arrow.uturn.backward") { w.trash(entry) }
+      } else {
+        menu.add("No Journal", "folder", selected: entry.collectionID == nil) { w.moveEntry(entry, to: nil) }
+        for group in w.catalog.groups(.journal) {
+          menu.add(group.name, "book.closed", selected: entry.collectionID == group.id) { w.moveEntry(entry, to: group.id) }
         }
-        .haruTooltip(String(localized: "No Journal"))
-        Divider()
-        ForEach(w.catalog.groups(.journal)) { group in
-          Button {
-            w.moveEntry(entry, to: group.id)
-          } label: {
-            if entry.collectionID == group.id {
-              Label(group.name, systemImage: "checkmark")
-            } else {
-              Text(group.name)
-            }
-          }
-          .haruTooltip(group.name)
-        }
+        menu.separator()
+        menu.add("Delete", "trash", destructive: true) { w.trash(entry) }
       }
-      Divider()
-      HaruButton("Delete", systemImage: "trash", role: .destructive) {
-        w.trash(entry)
-      }
-    }
+      return menu
+    })
+    super.init(HaruColors.surfaceBase)
+    for view: NSView in [list, filters, create, done, find, selection, emptyAction] { addSubview(view) }
+    create.title = "New Entry"
+    create.imagePosition = .imageLeading
+    create.font = .systemFont(ofSize: 13)
+    find.haruTip = .init(title: "Search journal", commandID: .search)
+    done.active = true
+    missing.alignment = .center
+    update()
+  }
+  required init?(coder: NSCoder) { nil }
+  override var acceptsFirstResponder: Bool { true }
+  override func mouseDown(with event: NSEvent) {
+    if w.selecting { w.endSelection() }
+    window?.makeFirstResponder(self)
+  }
+  override func deleteBackward(_ sender: Any?) {
+    if !w.selecting, let entry = w.item(w.selected), !entry.trashed { w.trash(entry) }
+  }
+  override func keyDown(with event: NSEvent) {
+    if event.keyCode == 51 && window?.interaction.permits(.keyboardCommand, self) == true { deleteBackward(self) }
+    else { super.keyDown(with: event) }
+  }
+  func update() {
+    let rows = w.visible
+    heading.stringValue = w.journalID.map { w.catalog.label($0) } ?? "Timeline"
+    find.contentTintColor = w.paletteMode == .search ? Kind.journal.tint : HaruColors.textTertiary
+    filters.update(w.activeFilterLabels)
+    count.stringValue = "\(rows.count) entries"
+    count.isHidden = w.selecting
+    done.isHidden = !w.selecting
+    selection.isHidden = !w.selecting || w.selection.isEmpty
+    list.isHidden = rows.isEmpty
+    list.update(rows: rows)
+    let filtered = w.filter != SearchFilter() || !w.query.isEmpty
+    missing.stringValue = filtered ? "No matching entries" : "No entries yet"
+    missing.isHidden = !rows.isEmpty
+    emptyAction.isHidden = !rows.isEmpty
+    emptyAction.title = filtered ? "Clear filters" : "New Entry"
+    needsLayout = true
+  }
+  override func layout() {
+    super.layout()
+    let width = max(0, min(820, bounds.width) - 48)
+    let x = (bounds.width - width) / 2
+    heading.frame = CGRect(x: x, y: 17, width: max(0, width - 144), height: 25)
+    find.frame = CGRect(x: x + width - 134, y: 15, width: 26, height: 26)
+    create.frame = CGRect(x: x + width - 104, y: 15, width: 100, height: 26)
+    filters.frame = CGRect(x: x, y: 50, width: width, height: 38)
+    let top: CGFloat = filters.isHidden ? 50 : 98
+    count.frame = CGRect(x: x, y: top + 5, width: width, height: 16)
+    done.frame = CGRect(x: x + width - 60, y: top, width: 60, height: 24)
+    list.frame = CGRect(x: x, y: top + 34, width: width, height: max(0, bounds.height - top - (selection.isHidden ? 50 : 106)))
+    missing.frame = CGRect(x: x, y: bounds.midY - 24, width: width, height: 26)
+    emptyAction.frame = CGRect(x: bounds.midX - 70, y: bounds.midY + 14, width: 140, height: 26)
+    selection.frame = CGRect(x: x, y: bounds.height - 68, width: width, height: 58)
   }
 }
 
-// MARK: - JournalEditorPane (Editable Title, Date & Time, Inline Metadata Dropdowns, Document)
+private final class JournalRightSidebar: DesktopSurface {
+  private let w: Diary
+  private let close: DesktopButton
+  private var tabs: [DesktopButton] = []
+  private var tab = 0
+  private let card = DesktopSurface(HaruColors.surfaceBase)
+  private let grid = JournalMonthPicker()
+  private var entry: Entry?
 
-struct JournalEditorPane: View {
-  @ObservedObject var w: Diary
-  var showNewEntryButton = true
-  @SwiftUI.State private var editingDate = false
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      if w.scope == .trash, let row = w.item(w.selected) {
-        ItemActions(w: w, row: row)
-      }
-
-      if let row = w.item(w.selected) {
-        let readOnly = row.trashed || w.isReadOnly(row.id)
-        DocumentRecoveryNotice(library: w, id: row.id)
-        VStack(alignment: .leading, spacing: 10) {
-          // Editable entry title + single New Entry action
-          HStack(alignment: .firstTextBaseline, spacing: 10) {
-            EntryTitleField(w: w, row: row).id(row.id).disabled(readOnly)
-
-            if showNewEntryButton && w.scope != .trash {
-              NativeChoice(label: "New Entry", title: "", symbol: "square.and.pencil",
-                tint: Kind.journal.tint, action: { w.create(today: true) })
-              .haruTooltip(String(localized: "New Entry"))
-              .accessibilityLabel("New Entry")
-            }
-          }
-
-          // Independently editable date & time
-          let dateTitle = row.date.formatted(.dateTime.weekday(.wide).month(.wide).day().year())
-            + " · " + row.date.formatted(date: .omitted, time: .shortened)
-          NativeChoice(label: String(localized: "Change entry date and time"), title: dateTitle,
-            symbol: "calendar", placeholder: true, action: { editingDate.toggle() })
-          .disabled(readOnly)
-          .haruTooltip(String(localized: "Change entry date and time"))
-          .haruAnchoredPopover(id: "journal-entry-date-\(row.id)", isPresented: $editingDate, edge: .bottom) {
-            HaruDatePickerContent(
-              selectedDate: row.date,
-              configuration: HaruDatePickerConfiguration(
-                allowsClearing: false,
-                allowsTime: true,
-                allowsNaturalLanguage: true,
-                presets: HaruDatePreset.journalPresets,
-                dismissOnSelect: false
-              ),
-              onDismiss: { editingDate = false },
-              onSelect: { date in
-                w.update(row.id) { $0.date = date }
-                w.day = date
-              }
-            )
-          }
-
-          // Compact independent metadata dropdowns (Mood, Activities, Location)
-          if row.revision > 0 || !row.body.isEmpty || row.hasCustomTitle {
-            EntryMetadataBar(w: w, row: row).id(row.id)
-          }
-        }
-        .padding(.bottom, 4)
-
-        Manuscript(w: w, row: row).id(row.id).disabled(readOnly)
-      } else if w.scope == .trash {
-        ContentUnavailableView {
-          Label(w.query.isEmpty ? "Recently Deleted is empty" : "No matching entries", systemImage: "trash")
-        } actions: {
-          HaruButton("Back to journals") { w.browse(.all) }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else {
-        ContentUnavailableView {
-          Label(
-            w.filter != SearchFilter() || !w.query.isEmpty ? "No matching entries" : "No entry selected",
-            systemImage: "book"
-          )
-        } actions: {
-          if w.filter != SearchFilter() || !w.query.isEmpty {
-            HaruButton("Clear filters") {
-              w.filter = SearchFilter()
-              w.searchText = ""
-              w.browse(.all)
-            }
-          } else {
-            HaruButton("New Entry") { w.create(today: true) }
-              .buttonStyle(.borderedProminent)
-          }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+  init(_ w: Diary, close: @escaping () -> Void) {
+    self.w = w
+    self.close = DesktopButton("sidebar.right", label: "Hide contextual sidebar", action: close)
+    super.init(HaruColors.surfaceSidebar)
+    self.close.active = true
+    addSubview(self.close)
+    card.radius = 10
+    addSubview(card)
+    addSubview(grid)
+    grid.select = { day in
+      w.day = day
+      if let match = w.items.first(where: { !$0.trashed && Calendar.current.isDate($0.date, inSameDayAs: day) }) {
+        w.selectEntry(match)
       }
     }
-    .padding(.vertical, 20)
-    .padding(.horizontal, 28)
-    .frame(maxWidth: 820)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    .background(Paper())
+    for (i, title) in ["Details", "Calendar", "Insights"].enumerated() {
+      let button = DesktopButton("", label: title) { [weak self] in
+        guard let self else { return }
+        self.tab = i
+        self.update(self.entry)
+      }
+      button.font = .systemFont(ofSize: 12, weight: .medium)
+      tabs.append(button)
+      addSubview(button)
+    }
+  }
+  required init?(coder: NSCoder) { nil }
+  override func layout() {
+    super.layout()
+    for (i, button) in tabs.enumerated() { button.frame = CGRect(x: 10 + i * 78, y: 9, width: 76, height: 26) }
+    close.frame = CGRect(x: bounds.width - 38, y: 9, width: 26, height: 26)
+    card.frame = CGRect(x: 14, y: 58, width: 268, height: tab == 2 ? 78 : 114)
+    grid.frame = CGRect(x: 14, y: 58, width: 268, height: 282)
+  }
+  func update(_ entry: Entry?) {
+    self.entry = entry
+    for (i, button) in tabs.enumerated() {
+      button.active = tab == i
+      button.contentTintColor = tab == i ? Kind.journal.tint : HaruColors.textSecondary
+    }
+    card.subviews = []
+    card.isHidden = tab == 1
+    grid.isHidden = tab != 1
+    if tab == 1 {
+      grid.marked = Set(w.items.filter { !$0.trashed }.map { Calendar.current.startOfDay(for: $0.date) })
+    } else if tab == 2 {
+      let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? Date()
+      let recent = w.items.filter { !$0.trashed && $0.date >= cutoff }.count
+      for (i, tuple) in [(w.journalCounts.total, "Total entries"), (recent, "Last 30 days")].enumerated() {
+        let number = card.addDesktopLabel(String(tuple.0), size: 24, weight: .semibold)
+        number.frame = CGRect(x: 12 + i * 132, y: 12, width: 114, height: 30)
+        let caption = card.addDesktopLabel(tuple.1, size: 11, color: HaruColors.textSecondary)
+        caption.frame = CGRect(x: 12 + i * 132, y: 46, width: 114, height: 18)
+      }
+    } else if let entry {
+      let date = card.addDesktopLabel(entry.date.formatted(date: .complete, time: .shortened), size: 13, weight: .semibold)
+      date.lineBreakMode = .byWordWrapping
+      date.maximumNumberOfLines = 2
+      date.frame = CGRect(x: 12, y: 12, width: 244, height: 36)
+      if let stats = Writing.statistics(entry.body) {
+        let count = card.addDesktopLabel("\(stats.words) words", size: 11, color: HaruColors.textSecondary)
+        count.frame = CGRect(x: 12, y: 54, width: 244, height: 18)
+      }
+      if let id = entry.collectionID {
+        let journal = card.addDesktopLabel(w.catalog.label(id), size: 11, color: HaruColors.textSecondary)
+        journal.frame = CGRect(x: 12, y: 78, width: 244, height: 18)
+      }
+    } else {
+      let hint = card.addDesktopLabel("Select a journal entry to see its details.", size: 11, color: HaruColors.textSecondary)
+      hint.frame = CGRect(x: 12, y: 12, width: 244, height: 18)
+    }
+    needsLayout = true
+  }
+}
+
+private final class JournalMonthPicker: DesktopSurface {
+  private let grid = CalendarButtons.Grid(frame: .zero)
+  private let month = NSDatePicker()
+  var selected = Date() { didSet { month.dateValue = selected; rebuild() } }
+  var marked = Set<Date>() { didSet { if marked != oldValue { rebuild() } } }
+  var select: ((Date) -> Void)?
+  init() {
+    super.init(HaruColors.surfaceBase)
+    radius = 10
+    month.datePickerElements = .yearMonth
+    month.datePickerStyle = .textFieldAndStepper
+    month.dateValue = selected
+    month.target = self
+    month.action = #selector(rebuild)
+    month.frame = CGRect(x: 8, y: 8, width: 150, height: 26)
+    addSubview(month)
+    addSubview(grid)
+    for direction in [-1, 1] {
+      let button = DesktopButton(direction == -1 ? "chevron.left" : "chevron.right",
+        label: direction == -1 ? "Previous month" : "Next month") { [weak self] in
+        guard let self, let date = Calendar.current.date(byAdding: .month, value: direction, to: self.month.dateValue) else { return }
+        self.month.dateValue = date
+        self.rebuild()
+      }
+      button.frame = CGRect(x: direction == -1 ? 196 : 226, y: 8, width: 26, height: 26)
+      addSubview(button)
+    }
+    rebuild()
+  }
+  required init?(coder: NSCoder) { nil }
+  override func layout() {
+    super.layout()
+    grid.frame = CGRect(x: 6, y: 42, width: max(0, bounds.width - 12), height: 232)
+  }
+  @objc private func rebuild() {
+    let current = CalendarMonth(date: month.dateValue)
+    let calendar = Calendar.current
+    let items = current.days(fixedWeeks: true).map { day in
+      CalendarButtons.Item(title: String(calendar.component(.day, from: day)),
+        label: day.formatted(date: .complete, time: .omitted),
+        selected: calendar.isDate(day, inSameDayAs: selected), current: calendar.isDateInToday(day),
+        outside: !current.contains(day), dots: marked.contains(calendar.startOfDay(for: day)) ? 1 : 0) { [weak self] in
+          self?.selected = day
+          self?.select?(day)
+        }
+    }
+    let model = CalendarButtons(columns: 7, height: 32, gap: 2, weekdays: current.orderedVeryShortWeekdaySymbols,
+      names: current.orderedWeekdaySymbols, items: items)
+    grid.apply(model, accent: Kind.journal.tint, fill: Kind.journal.stamp, enabled: true,
+      rightToLeft: userInterfaceLayoutDirection == .rightToLeft)
+  }
+}
+
+private final class JournalEditorPane: DesktopSurface {
+  private let w: Diary
+  private let id: UUID
+  private let editor: Manuscript
+  private let notice: NSView
+  private let title: EntryTitleField
+  private let metadata: EntryMetadataBar
+  private lazy var date = DesktopButton("calendar", label: "Change entry date and time") { [weak self] in self?.editDate() }
+  private lazy var restore = DesktopButton("", label: "Restore", tint: Kind.journal.tint) { [weak self] in
+    guard let self, let row = self.w.item(self.id) else { return }
+    self.w.trash(row)
+  }
+  init(w: Diary, row: Entry) {
+    self.w = w
+    id = row.id
+    title = EntryTitleField(w: w, row: row)
+    notice = DocumentRecoveryNotice(library: w, id: row.id)
+    editor = Manuscript(w: w, row: row)
+    metadata = EntryMetadataBar(w: w, row: row)
+    super.init(HaruColors.surfaceBase)
+    for view: NSView in [restore, title, date, metadata, notice, editor] { addSubview(view) }
+    date.imagePosition = .imageLeading
+    date.alignment = .left
+    update(row)
+  }
+  required init?(coder: NSCoder) { nil }
+  func update(_ entry: Entry) {
+    let writable = !entry.trashed && !w.isReadOnly(id)
+    title.field.isEditable = writable
+    if title.field.currentEditor() == nil { title.field.stringValue = entry.title ?? "" }
+    title.field.placeholderString = entry.date.formatted(date: .long, time: .omitted)
+    date.isEnabled = writable
+    date.title = entry.date.formatted(.dateTime.weekday(.wide).month(.wide).day().year())
+      + " · " + entry.date.formatted(date: .omitted, time: .shortened)
+    metadata.isHidden = entry.revision == 0 && entry.body.isEmpty && !entry.hasCustomTitle
+    restore.isHidden = !entry.trashed
+    needsLayout = true
+  }
+  private func editDate() {
+    guard let row = w.item(id) else { return }
+    date.present { [w, id] close in
+      JournalDateController(date: row.date, close: close) { newDate in
+        w.update(id) { $0.date = newDate }
+        w.day = newDate
+      }
+    }
+  }
+  override func layout() {
+    super.layout()
+    let width = max(0, min(bounds.width, 820) - 56)
+    let x = (bounds.width - width) / 2
+    var y: CGFloat = 20
+    if !restore.isHidden { restore.frame = CGRect(x: x, y: y, width: 84, height: 26); y += 38 }
+    let h = max(0, notice.intrinsicContentSize.height)
+    notice.frame = CGRect(x: x, y: y, width: width, height: h)
+    if h > 0 { y += h + 12 }
+    title.frame = CGRect(x: x, y: y, width: width, height: 38)
+    date.frame = CGRect(x: x, y: y + 48, width: width, height: 26)
+    y += 84
+    if !metadata.isHidden {
+      metadata.frame = CGRect(x: x, y: y, width: width, height: 32)
+      y += 42
+    }
+    editor.frame = CGRect(x: x, y: y + 6, width: width, height: max(0, bounds.height - y - 26))
+  }
+}
+
+private final class JournalDateController: NSViewController {
+  private let month = JournalMonthPicker()
+  private let time = NSDatePicker()
+  private let query = NSTextField()
+  private let close: () -> Void
+  private let commit: (Date) -> Void
+  init(date: Date, close: @escaping () -> Void, commit: @escaping (Date) -> Void) {
+    self.close = close
+    self.commit = commit
+    super.init(nibName: nil, bundle: nil)
+    month.selected = date
+    time.dateValue = date
+  }
+  required init?(coder: NSCoder) { nil }
+  override func loadView() {
+    let surface = DesktopSurface(HaruColors.surfacePopover)
+    view = surface
+    surface.frame.size = CGSize(width: 300, height: 414)
+    preferredContentSize = surface.frame.size
+    query.placeholderString = "Type a date or time…"
+    query.target = self
+    query.action = #selector(apply)
+    query.frame = CGRect(x: 12, y: 12, width: 276, height: 24)
+    surface.addSubview(query)
+    for (i, preset) in HaruDatePreset.journalPresets.enumerated() {
+      let button = DesktopButton("", label: preset.title, tint: Kind.journal.tint) { [weak self] in
+        if let day = preset.resolve(Date(), Calendar.current) {
+          self?.query.stringValue = ""
+          self?.month.selected = day
+        }
+      }
+      button.frame = CGRect(x: 12 + i * 90, y: 42, width: 86, height: 26)
+      surface.addSubview(button)
+    }
+    month.frame = CGRect(x: 12, y: 74, width: 276, height: 276)
+    month.select = { [weak self] _ in self?.query.stringValue = "" }
+    surface.addSubview(month)
+    time.datePickerElements = .hourMinute
+    time.datePickerStyle = .textFieldAndStepper
+    time.frame = CGRect(x: 12, y: 366, width: 114, height: 26)
+    surface.addSubview(time)
+    let save = NSButton(title: "Apply", target: self, action: #selector(apply))
+    save.keyEquivalent = "\r"
+    save.frame = CGRect(x: 198, y: 362, width: 90, height: 32)
+    surface.addSubview(save)
+  }
+  @objc private func apply() {
+    let calendar = Calendar.current
+    if !query.stringValue.isEmpty {
+      guard let parsed = HaruDateInputParser.parseDetailed(query.stringValue) else {
+        query.textColor = HaruColors.destructive
+        return
+      }
+      month.selected = parsed.date
+      if parsed.precision == .minute { time.dateValue = parsed.date }
+    }
+    let parts = calendar.dateComponents([.hour, .minute], from: time.dateValue)
+    if let date = calendar.date(bySettingHour: parts.hour ?? 0, minute: parts.minute ?? 0, second: 0, of: month.selected) {
+      commit(date)
+      close()
+    }
   }
 }

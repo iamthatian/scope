@@ -1,5 +1,3 @@
-import SwiftUI
-
 #if os(macOS)
   import AppKit
 
@@ -201,7 +199,7 @@ import SwiftUI
       }
 
       /// Compose a pre-rendered upright CGImage (for example from
-      /// `ImageRenderer`) into a drag image with the same padding, shadow and
+      /// `CGImage`) into a drag image with the same padding, shadow and
       /// surface treatment as `snapshot`.
       static func compose(
         cgImage: CGImage,
@@ -225,44 +223,6 @@ import SwiftUI
         return output
       }
 
-      /// Render a SwiftUI mirror of an item at its measured logical size.
-      static func render<Content: View>(
-        _ content: Content,
-        size: CGSize,
-        padding: CGFloat = 0,
-        cornerRadius: CGFloat = 0,
-        surface: NSColor? = nil,
-        outline: NSColor? = nil,
-        shadow: Bool = false,
-        scale: CGFloat? = nil,
-        colorScheme: ColorScheme? = nil,
-        appearance: NSAppearance? = nil
-      ) -> NSImage? {
-        guard size.width > 0.5, size.height > 0.5 else { return nil }
-        let scale = normalizedScale(scale ?? NSScreen.main?.backingScaleFactor ?? 2)
-        let appearance = appearance ?? NSAppearance.currentDrawing()
-        var output: NSImage?
-        appearance.performAsCurrentDrawingAppearance {
-          let rendered: AnyView
-          if let colorScheme {
-            rendered = AnyView(content.frame(width: size.width, height: size.height)
-              .environment(\.colorScheme, colorScheme))
-          } else {
-            rendered = AnyView(content.frame(width: size.width, height: size.height))
-          }
-          let renderer = ImageRenderer(content: rendered)
-          renderer.scale = scale
-          guard let cg = renderer.cgImage else { return }
-          output = composeImage(cgImage: cg, sourceSize: size, padding: padding,
-            cornerRadius: cornerRadius, surface: surface, outline: outline, shadow: shadow,
-            scale: scale)
-        }
-        return output
-      }
-
-      /// The vertical size a drag preview occupies for a source row/card and
-      /// the standard shadow gutter. Destinations use the source's own point
-      /// height, never the preview bitmap's padded height.
       static func normalizedScale(_ scale: CGFloat) -> CGFloat {
         min(max(scale, 1), 3)
       }

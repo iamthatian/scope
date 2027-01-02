@@ -1,5 +1,10 @@
 import LocalAuthentication
-import SwiftUI
+import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 @MainActor final class Privacy: ObservableObject {
   static let shared = Privacy()
@@ -96,181 +101,416 @@ import SwiftUI
     } catch { if context === auth { message = error.localizedDescription } }
   }
 }
-struct PrivacyGate<Content: View>: View {
-  @ObservedObject private var privacy = Privacy.shared
-  @Environment(\.scenePhase) private var phase
-  @ViewBuilder let content: () -> Content
-  var body: some View {
-    Group {
-      if privacy.locked {
-        VStack(spacing: 18) {
-          Image(systemName: "lock.fill").font(.largeTitle)
-          #if JOURNAL
-            if privacy.verifier != nil { AlternateUnlock(create: false).frame(maxWidth: 280) }
-          #endif
-          HaruButton("Unlock Journal") { Task { await privacy.authenticate() } }.buttonStyle(.haru(.primary, scale: .compact))
-          if let error = privacy.message { Text(error).font(HaruTypography.supporting).foregroundStyle(HaruColors.textSecondary) }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else {
-        content()
-      }
-    }
-    .onChange(of: phase) {
-      #if os(macOS)
-        if phase == .background || (phase == .inactive && !privacy.authenticating) {
-          privacy.lock()
-        }
-      #else
-        if phase == .background { privacy.lock() }
-      #endif
-    }
-    #if os(iOS)
-      .privacySensitive(privacy.enabled)
-      .overlay {
-        if privacy.enabled && phase != .active {
-          Color(uiColor: .systemBackground).ignoresSafeArea()
-        }
-      }
+
+#if os(macOS)
+final class PrivacyGate: NSView {
+  private let privacy = Privacy.shared
+  private let lock = NSImageView()
+  private let pass = NSSecureTextField()
+  private lazy var unlock = NSButton(title: "Unlock Journal", target: self, action: #selector(authenticate))
+  private lazy var alternate = NSButton(title: "Use passphrase", target: self, action: #selector(verify))
+  private let message = NSTextField(wrappingLabelWithString: "")
+  private var changes: AnyCancellable?
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    lock.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Journal locked")?
+      .withSymbolConfiguration(.init(pointSize: 28, weight: .medium))
+    pass.placeholderString = "Journal passphrase"
+    pass.target = self
+    pass.action = #selector(verify)
+    message.textColor = HaruColors.textSecondary
+    message.alignment = .center
+    for view: NSView in [lock, pass, alternate, unlock, message] { addSubview(view) }
+    changes = privacy.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.update() }
+    update()
+  }
+  required init?(coder: NSCoder) { nil }
+  private func update() {
+    #if JOURNAL
+      pass.isHidden = privacy.verifier == nil
+      alternate.isHidden = pass.isHidden
+      alternate.isEnabled = !privacy.checking
+    #else
+      pass.isHidden = true
+      alternate.isHidden = true
+    #endif
+    message.stringValue = privacy.message ?? ""
+    needsLayout = true
+  }
+  override func layout() {
+    super.layout()
+    let x = bounds.midX, y = bounds.midY
+    lock.frame = CGRect(x: x - 20, y: y + 80, width: 40, height: 40)
+    pass.frame = CGRect(x: x - 140, y: y + 38, width: 280, height: 24)
+    alternate.frame = CGRect(x: x - 110, y: y - 8, width: 220, height: 32)
+    unlock.frame = CGRect(x: x - 110, y: y - 54, width: 220, height: 32)
+    message.frame = CGRect(x: x - 170, y: y - 118, width: 340, height: 52)
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    HaruColors.surfaceBase.setFill()
+    bounds.fill()
+  }
+  @objc private func authenticate() { Task { await privacy.authenticate() } }
+  @objc private func verify() {
+    #if JOURNAL
+      let password = pass.stringValue
+      guard password.count >= 12 else { return }
+      pass.stringValue = ""
+      Task { await privacy.check(password, create: false) }
     #endif
   }
 }
+#endif
+
 #if JOURNAL
-  private struct AlternateUnlock: View {
-    let create: Bool
-    @ObservedObject var privacy = Privacy.shared
-    @SecretState private var password = ""
-    @SecretState private var confirmation = ""
-    var body: some View {
-      HaruSecureField(
-        title: create ? "Separate passphrase (12+ characters)" : "Journal passphrase",
-        text: $password,
-        variant: .form,
-        allowReveal: false
-      )
-      if create {
-        HaruSecureField(
-          title: "Confirm passphrase",
-          text: $confirmation,
-          variant: .form,
-          allowReveal: false
-        )
-      }
-      HaruButton(create ? "Set alternate passphrase" : "Use passphrase") {
-        let pass = password
-        password = ""
-        confirmation = ""
-        Task { await privacy.check(pass, create: create) }
-      }.buttonStyle(.haru(.secondary, scale: .compact, isPending: privacy.checking)).disabled(privacy.checking || password.count < 12 || (create && password != confirmation))
+struct PrivateDraft: Identifiable {
+  let id = UUID()
+  var encrypted: Data?
+}
+
+private let lockDescription = "Require device authentication when returning to Journal on this device. This hides the interface. It does not change how entries or backups are encrypted."
+private let passDescription = "An optional separate passphrase can also unlock this device. Device authentication remains available."
+private let secretDescription = "Only this attachment is encrypted. Keep your passphrase. There is no recovery. Dates and the rest of the entry remain visible."
+private let secretFailure = "Could not open or save private text. Check the passphrase, storage and 1 MiB limit."
+
+#if os(macOS)
+final class JournalLockSettings: NSStackView, NSTextFieldDelegate {
+  private let privacy = Privacy.shared
+  private let pass = NSSecureTextField()
+  private let repeatPass = NSSecureTextField()
+  private let message = NSTextField(wrappingLabelWithString: "")
+  private let details = NSTextField(wrappingLabelWithString: passDescription)
+  private lazy var toggle = NSButton(title: "Enable lock", target: self, action: #selector(toggleLock))
+  private lazy var lock = NSButton(title: "Lock Journal", target: self, action: #selector(lockNow))
+  private lazy var action = NSButton(title: "Set alternate passphrase", target: self, action: #selector(setPassphrase))
+  private var changes: AnyCancellable?
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    orientation = .vertical
+    alignment = .leading
+    spacing = 10
+    let title = NSTextField(labelWithString: "Journal lock")
+    title.font = .preferredFont(forTextStyle: .headline)
+    let description = NSTextField(wrappingLabelWithString: lockDescription)
+    for field in [description, details] {
+      field.font = HaruTypography.supporting
+      field.textColor = HaruColors.textSecondary
+      field.preferredMaxLayoutWidth = 430
+    }
+    message.textColor = HaruColors.destructive
+    pass.placeholderString = "Separate passphrase (12+ characters)"
+    repeatPass.placeholderString = "Confirm passphrase"
+    for field in [pass, repeatPass] {
+      field.delegate = self
+      field.widthAnchor.constraint(equalToConstant: 280).isActive = true
+    }
+    for view: NSView in [title, description, toggle, lock, details, pass, repeatPass, action, message] { addArrangedSubview(view) }
+    changes = privacy.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.update() }
+    update()
+  }
+  required init?(coder: NSCoder) { nil }
+  private func update() {
+    toggle.title = privacy.enabled ? "Disable lock" : "Enable lock"
+    lock.isHidden = !privacy.enabled
+    action.isHidden = lock.isHidden
+    details.isHidden = lock.isHidden
+    pass.isHidden = !privacy.enabled || privacy.verifier != nil
+    repeatPass.isHidden = pass.isHidden
+    action.title = privacy.verifier == nil ? "Set alternate passphrase" : "Remove alternate passphrase"
+    action.contentTintColor = privacy.verifier == nil ? nil : HaruColors.destructive
+    action.isEnabled = !privacy.checking && (privacy.verifier != nil ||
+      pass.stringValue.count >= 12 && pass.stringValue == repeatPass.stringValue)
+    message.stringValue = privacy.message ?? ""
+    message.isHidden = message.stringValue.isEmpty
+  }
+  func controlTextDidChange(_ notification: Notification) { update() }
+  @objc private func lockNow() { privacy.lock() }
+  @objc private func toggleLock() { Task { await privacy.authenticate(toggle: true) } }
+  @objc private func setPassphrase() {
+    if privacy.verifier != nil { privacy.clearPassphrase(); return }
+    let password = pass.stringValue
+    guard password.count >= 12, password == repeatPass.stringValue else { return }
+    pass.stringValue = ""
+    repeatPass.stringValue = ""
+    Task { await privacy.check(password, create: true) }
+  }
+}
+
+final class PrivateEditor: NSViewController, NSTextFieldDelegate, NSTextViewDelegate {
+  private let draft: PrivateDraft
+  private let insert: (Data) throws -> Void
+  private let pass = NSSecureTextField()
+  private let confirmation = NSSecureTextField()
+  private let body = NSTextView()
+  private let scroll = NSScrollView()
+  private let message = NSTextField(wrappingLabelWithString: "")
+  private lazy var action = NSButton(title: draft.encrypted == nil ? "Encrypt and attach" : "Decrypt", target: self, action: #selector(run))
+  private var busy = false
+  private var revealed = false
+  init(draft: PrivateDraft, insert: @escaping (Data) throws -> Void) {
+    self.draft = draft
+    self.insert = insert
+    super.init(nibName: nil, bundle: nil)
+  }
+  required init?(coder: NSCoder) { nil }
+  override func loadView() {
+    view = DesktopSurface(HaruColors.surfaceBase)
+    preferredContentSize = CGSize(width: 430, height: 440)
+    view.frame.size = preferredContentSize
+    let title = view.addDesktopLabel("Private text", size: 15, weight: .semibold)
+    title.frame = CGRect(x: 18, y: 16, width: 394, height: 22)
+    let caption = NSTextField(wrappingLabelWithString: secretDescription)
+    caption.font = .preferredFont(forTextStyle: .caption1)
+    caption.frame = CGRect(x: 18, y: 42, width: 394, height: 44)
+    scroll.frame = CGRect(x: 18, y: 88, width: 394, height: 130)
+    scroll.hasVerticalScroller = true
+    scroll.borderType = .bezelBorder
+    body.frame = scroll.contentView.bounds
+    body.autoresizingMask = .width
+    body.textContainer?.widthTracksTextView = true
+    body.isEditable = draft.encrypted == nil
+    body.isRichText = false
+    body.font = .preferredFont(forTextStyle: .body)
+    body.setAccessibilityLabel("Secret note")
+    body.isAutomaticSpellingCorrectionEnabled = false
+    body.isContinuousSpellCheckingEnabled = false
+    body.delegate = self
+    scroll.documentView = body
+    pass.placeholderString = "Passphrase"
+    confirmation.placeholderString = "Confirm passphrase (12+ characters)"
+    pass.delegate = self
+    confirmation.delegate = self
+    confirmation.frame = CGRect(x: 18, y: 270, width: 394, height: 24)
+    message.textColor = HaruColors.validationError
+    message.frame = CGRect(x: 18, y: 344, width: 394, height: 40)
+    let close = NSButton(title: "Close", target: self, action: #selector(finish))
+    close.frame = CGRect(x: 12, y: 390, width: 94, height: 32)
+    for subview: NSView in [caption, scroll, pass, confirmation, action, message, close] { view.addSubview(subview) }
+    update()
+  }
+  func controlTextDidChange(_ notification: Notification) { update() }
+  func textDidChange(_ notification: Notification) { update() }
+  private func update() {
+    let create = draft.encrypted == nil
+    scroll.isHidden = !create && !revealed
+    pass.isHidden = revealed
+    action.isHidden = revealed
+    confirmation.isHidden = !create
+    pass.frame = CGRect(x: 18, y: create ? 232 : 90, width: 394, height: 24)
+    action.frame = CGRect(x: 12, y: create ? 304 : 126, width: 178, height: 32)
+    action.isEnabled = !busy && !pass.stringValue.isEmpty && (!create ||
+      (!body.string.isEmpty && pass.stringValue.count >= 12 && pass.stringValue == confirmation.stringValue))
+  }
+  @objc private func finish() {
+    if let window = view.window, let parent = window.sheetParent { parent.endSheet(window) }
+    else { dismiss(nil) }
+  }
+  override func viewDidDisappear() {
+    super.viewDidDisappear()
+    body.string = ""
+    pass.stringValue = ""
+    confirmation.stringValue = ""
+  }
+  @objc private func run() {
+    guard action.isEnabled else { return }
+    busy = true
+    update()
+    let password = pass.stringValue, text = body.string
+    Task {
+      defer { busy = false; update() }
+      do {
+        if let data = draft.encrypted {
+          let plain = try await Task.detached { try PrivateText.open(data, password: password) }.value
+          guard view.window != nil, !Privacy.shared.locked else { return }
+          body.string = plain
+          pass.stringValue = ""
+          message.stringValue = ""
+          revealed = true
+        } else {
+          let data = try await Task.detached { try PrivateText.seal(text, password: password) }.value
+          guard view.window != nil, !Privacy.shared.locked else { return }
+          try insert(data)
+          finish()
+        }
+      } catch { message.stringValue = secretFailure }
     }
   }
-  struct JournalLockSettings: View {
-    @ObservedObject var privacy = Privacy.shared
-    var body: some View {
-      SettingsSection(title: "Journal lock") {
-        Text(
-          "Require device authentication when returning to Journal on this device. This hides the interface. It does not change how entries or backups are encrypted."
-        ).font(HaruTypography.supporting).foregroundStyle(HaruColors.textSecondary)
-        HaruButton(privacy.enabled ? "Disable lock" : "Enable lock") {
-          Task { await privacy.authenticate(toggle: true) }
+}
+#else
+final class JournalLockSettings: UIStackView {
+  private let privacy = Privacy.shared
+  private let pass = UITextField()
+  private let confirm = UITextField()
+  private let toggle = UIButton(type: .system)
+  private let lock = UIButton(type: .system)
+  private let action = UIButton(type: .system)
+  private let details = UILabel()
+  private let message = UILabel()
+  private var changes: AnyCancellable?
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    axis = .vertical
+    spacing = 12
+    let title = UILabel()
+    title.text = "Journal lock"
+    title.font = .preferredFont(forTextStyle: .headline)
+    let description = UILabel()
+    description.text = lockDescription
+    details.text = passDescription
+    for label in [description, details, message] {
+      label.numberOfLines = 0
+      label.font = .preferredFont(forTextStyle: .subheadline)
+      label.textColor = HaruColors.textSecondary
+    }
+    message.textColor = HaruColors.destructive
+    pass.placeholder = "Separate passphrase (12+ characters)"
+    confirm.placeholder = "Confirm passphrase"
+    for field in [pass, confirm] {
+      field.isSecureTextEntry = true
+      field.borderStyle = .roundedRect
+      field.addTarget(self, action: #selector(update), for: .editingChanged)
+    }
+    toggle.addAction(UIAction { _ in Task { await Privacy.shared.authenticate(toggle: true) } }, for: .touchUpInside)
+    lock.setTitle("Lock Journal", for: .normal)
+    lock.addAction(UIAction { _ in Privacy.shared.lock() }, for: .touchUpInside)
+    action.addAction(UIAction { [weak self] _ in
+      guard let self else { return }
+      if self.privacy.verifier != nil { self.privacy.clearPassphrase(); return }
+      let password = self.pass.text ?? ""
+      self.pass.text = ""
+      self.confirm.text = ""
+      Task { await Privacy.shared.check(password, create: true) }
+    }, for: .touchUpInside)
+    for view: UIView in [title, description, toggle, lock, details, pass, confirm, action, message] { addArrangedSubview(view) }
+    changes = privacy.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.update() }
+    update()
+  }
+  required init(coder: NSCoder) { fatalError("Programmatic journal lock") }
+  @objc private func update() {
+    toggle.setTitle(privacy.enabled ? "Disable lock" : "Enable lock", for: .normal)
+    lock.isHidden = !privacy.enabled
+    action.isHidden = lock.isHidden
+    details.isHidden = lock.isHidden
+    pass.isHidden = !privacy.enabled || privacy.verifier != nil
+    confirm.isHidden = pass.isHidden
+    action.setTitle(privacy.verifier == nil ? "Set alternate passphrase" : "Remove alternate passphrase", for: .normal)
+    action.tintColor = privacy.verifier == nil ? Kind.journal.tint : HaruColors.destructive
+    action.isEnabled = !privacy.checking && (privacy.verifier != nil ||
+      (pass.text ?? "").count >= 12 && pass.text == confirm.text)
+    message.text = privacy.message
+    message.isHidden = privacy.message == nil
+  }
+}
+
+final class PrivateEditor: UIViewController, UITextViewDelegate {
+  private let draft: PrivateDraft
+  private let insert: (Data) throws -> Void
+  private let pass = UITextField()
+  private let confirm = UITextField()
+  private let body = UITextView()
+  private let message = UILabel()
+  private let action = UIButton(type: .system)
+  private var busy = false
+  private var revealed = false
+  init(draft: PrivateDraft, insert: @escaping (Data) throws -> Void) {
+    self.draft = draft
+    self.insert = insert
+    super.init(nibName: nil, bundle: nil)
+    isModalInPresentation = true
+  }
+  required init?(coder: NSCoder) { nil }
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = HaruColors.surfaceBase
+    let scroll = UIScrollView()
+    scroll.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(scroll)
+    let title = UILabel()
+    title.text = "Private text"
+    title.font = .preferredFont(forTextStyle: .headline)
+    let caption = UILabel()
+    caption.text = secretDescription
+    caption.font = .preferredFont(forTextStyle: .caption1)
+    caption.numberOfLines = 0
+    body.font = .preferredFont(forTextStyle: .body)
+    body.backgroundColor = HaruColors.surfaceSidebar
+    body.layer.cornerRadius = 8
+    body.isEditable = draft.encrypted == nil
+    body.accessibilityLabel = "Secret note"
+    body.delegate = self
+    body.autocorrectionType = .no
+    body.spellCheckingType = .no
+    pass.placeholder = "Passphrase"
+    confirm.placeholder = "Confirm passphrase (12+ characters)"
+    for field in [pass, confirm] {
+      field.borderStyle = .roundedRect
+      field.isSecureTextEntry = true
+      field.addTarget(self, action: #selector(update), for: .editingChanged)
+    }
+    message.textColor = HaruColors.validationError
+    message.numberOfLines = 0
+    action.setTitle(draft.encrypted == nil ? "Encrypt and attach" : "Decrypt", for: .normal)
+    action.addTarget(self, action: #selector(run), for: .touchUpInside)
+    let close = UIButton(type: .system, primaryAction: UIAction(title: "Close") { [weak self] _ in self?.dismiss(animated: true) })
+    let stack = UIStackView(arrangedSubviews: [title, caption, body, pass, confirm, action, message, close])
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    stack.axis = .vertical
+    stack.spacing = 14
+    scroll.addSubview(stack)
+    let height = body.heightAnchor.constraint(equalToConstant: 150)
+    height.priority = .defaultHigh
+    NSLayoutConstraint.activate([height,
+      scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+      scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      scroll.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+      stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 20),
+      stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -20),
+      stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 20),
+      stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -20),
+      stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40)])
+    update()
+  }
+  func textViewDidChange(_ textView: UITextView) { update() }
+  @objc private func update() {
+    let create = draft.encrypted == nil
+    body.isHidden = !create && !revealed
+    pass.isHidden = revealed
+    action.isHidden = revealed
+    confirm.isHidden = !create
+    let password = pass.text ?? ""
+    action.isEnabled = !busy && !password.isEmpty && (!create ||
+      (!body.text.isEmpty && password.count >= 12 && password == confirm.text))
+  }
+  override func viewDidDisappear(_ animated: Bool) {
+    super.viewDidDisappear(animated)
+    body.text = ""
+    pass.text = ""
+    confirm.text = ""
+  }
+  @objc private func run() {
+    guard action.isEnabled else { return }
+    busy = true
+    update()
+    let password = pass.text ?? "", text = body.text ?? ""
+    Task {
+      defer { busy = false; update() }
+      do {
+        if let data = draft.encrypted {
+          let plain = try await Task.detached { try PrivateText.open(data, password: password) }.value
+          guard view.window != nil, !Privacy.shared.locked else { return }
+          body.text = plain
+          pass.text = ""
+          message.text = nil
+          revealed = true
+        } else {
+          let data = try await Task.detached { try PrivateText.seal(text, password: password) }.value
+          guard view.window != nil, !Privacy.shared.locked else { return }
+          try insert(data)
+          dismiss(animated: true)
         }
-        if privacy.enabled {
-          HaruButton("Lock Journal") { privacy.lock() }
-          Text(
-            "An optional separate passphrase can also unlock this device. Device authentication remains available."
-          ).font(HaruTypography.supporting).foregroundStyle(HaruColors.textSecondary)
-          if privacy.verifier == nil {
-            AlternateUnlock(create: true)
-          } else {
-            HaruButton("Remove alternate passphrase", role: .destructive) { privacy.clearPassphrase() }
-          }
-        }
-        if let message = privacy.message { Text(message).foregroundStyle(HaruColors.destructive) }
-      }
+      } catch { message.text = secretFailure }
     }
   }
-  struct PrivateDraft: Identifiable {
-    let id = UUID()
-    var encrypted: Data?
-  }
-  private typealias SecretState<Value> = SwiftUI.State<Value>
-  struct PrivateEditor: View {
-    let draft: PrivateDraft
-    let insert: (Data) throws -> Void
-    @Environment(\.dismiss) private var dismiss
-    @SecretState private var password = ""
-    @SecretState private var repeatPassword = ""
-    @SecretState private var text = ""
-    @SecretState private var busy = false
-    @SecretState private var message: String?
-    @SecretState private var active = true
-    var body: some View {
-      VStack(alignment: .leading, spacing: 14) {
-        Text("Private text").font(.headline)
-        Text(
-          "Only this attachment is encrypted. Keep your passphrase. There is no recovery. Dates and the rest of the entry remain visible."
-        ).font(.caption)
-        if draft.encrypted == nil || !text.isEmpty {
-          HaruTextArea(
-            title: "Secret note",
-            text: $text,
-            variant: .form,
-            minHeight: 130
-          )
-          .disabled(draft.encrypted != nil)
-          .autocorrectionDisabled()
-        }
-        if draft.encrypted == nil || text.isEmpty {
-          HaruSecureField(title: "Passphrase", text: $password, variant: .form)
-          if draft.encrypted == nil {
-            HaruSecureField(
-              title: "Confirm passphrase (12+ characters)",
-              text: $repeatPassword,
-              variant: .form
-            )
-          }
-          HaruButton(draft.encrypted == nil ? "Encrypt and attach" : "Decrypt") { run() }
-            .disabled(
-              busy || password.isEmpty
-                || (draft.encrypted == nil
-                  && (text.isEmpty || password.count < 12 || password != repeatPassword))
-            )
-        }
-        if let message { Text(message).foregroundStyle(HaruColors.validationError) }
-        HaruButton("Close") { dismiss() }
-      }.padding().frame(idealWidth: 430, idealHeight: 440).interactiveDismissDisabled()
-        .onDisappear {
-          active = false
-          text = ""
-          password = ""
-          repeatPassword = ""
-        }
-    }
-    func run() {
-      busy = true
-      let pass = password
-      let body = text
-      Task {
-        defer { busy = false }
-        do {
-          if let data = draft.encrypted {
-            let plain = try await Task.detached { try PrivateText.open(data, password: pass) }.value
-            if active {
-              text = plain
-              password = ""
-              message = nil
-            }
-          } else {
-            let data = try await Task.detached { try PrivateText.seal(body, password: pass) }.value
-            if active {
-              try insert(data)
-              dismiss()
-            }
-          }
-        } catch {
-          message =
-            "Could not open or save private text. Check the passphrase, storage and 1 MiB limit."
-        }
-      }
-    }
-  }
+}
+#endif
 #endif

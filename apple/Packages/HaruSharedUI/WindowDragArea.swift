@@ -1,6 +1,5 @@
 #if os(macOS)
 import AppKit
-import SwiftUI
 
 /// Only an empty piece of chrome may begin a window drag. Enabling background
 /// dragging for the entire window would take gestures away from the workspace.
@@ -20,14 +19,5 @@ class WindowDragArea: NSView {
     default: window.performZoom(nil)
     }
   }
-}
-
-private struct HeaderBackground: NSViewRepresentable {
-  func makeNSView(context: Context) -> WindowDragArea { WindowDragArea() }
-  func updateNSView(_ view: WindowDragArea, context: Context) {}
-}
-
-extension View {
-  func windowDragBackground() -> some View { background(HeaderBackground()) }
 }
 #endif

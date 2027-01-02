@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import SwiftUI
+import Observation
 
 /// Snapshot of a pending or visible tooltip presentation request.
 struct TooltipRequest: Equatable {
@@ -377,16 +377,5 @@ final class TooltipCoordinator {
         self.dismiss(reason: .pointerExit)
       }
     }
-  }
-}
-
-private struct TooltipCoordinatorKey: EnvironmentKey {
-  static let defaultValue: TooltipCoordinator? = nil
-}
-
-extension EnvironmentValues {
-  var haruTooltipCoordinator: TooltipCoordinator? {
-    get { self[TooltipCoordinatorKey.self] }
-    set { self[TooltipCoordinatorKey.self] = newValue }
   }
 }

@@ -1,4 +1,11 @@
-import SwiftUI
+import CoreGraphics
+import Foundation
+#if os(macOS)
+import AppKit
+import QuartzCore
+#else
+import UIKit
+#endif
 
 struct GraphMemory: Codable {
   var camera: GraphCamera?
@@ -14,11 +21,15 @@ enum GraphAction {
   case save
 }
 
-@MainActor final class GraphInteraction: ObservableObject {
+@MainActor final class GraphInteraction {
   #if os(macOS)
     weak var surface: GraphPointer.Surface?
     private var reportedSelection = Set<String>()
   #endif
+  var onRedraw: (() -> Void)?
+  var onSelectionChange: ((Set<String>) -> Void)?
+  private var lastNotifiedSelection = Set<String>()
+
   var geometry = GraphGeometry(GraphLayout())
   var layout: GraphLayout { geometry.layout }
   var size = CGSize.zero
@@ -55,19 +66,29 @@ enum GraphAction {
     guard case .link(let key, let input) = gesture, let r = layout.boxes[key] else { return nil }
     return (CGPoint(x: input ? r.minX : r.maxX, y: r.midY), camera.world(cursor))
   }
+
+  func notifyChange() {
+    if lastNotifiedSelection != selection {
+      lastNotifiedSelection = selection
+      onSelectionChange?(selection)
+    }
+    onRedraw?()
+  }
+
   func redraw() {
     overview = camera.scale < (overview ? 0.37 : 0.31)
     #if os(macOS)
       if let surface, surface.accelerated {
         surface.requestFrame()
-        // Keep camera and drag events out of SwiftUI. Details and accessibility
+        // Keep camera and drag events out of fallback redraws. Details and accessibility
         // only need selection changes. The optional map follows the camera.
         if reportedSelection == selection && !surface.minimap { return }
         reportedSelection = selection
       }
     #endif
-    objectWillChange.send()
+    notifyChange()
   }
+
   func fit() {
     let r = layout.bounds
     guard !r.isNull else { return }
@@ -75,6 +96,7 @@ enum GraphAction {
     camera.center(CGPoint(x: r.midX, y: r.midY), at: midpoint)
     redraw()
   }
+
   func locate(_ key: String) {
     guard let r = layout.boxes[key] else { return }
     selection = [key]
@@ -83,6 +105,7 @@ enum GraphAction {
     camera.center(CGPoint(x: r.midX, y: r.midY), at: midpoint)
     redraw()
   }
+
   func hit(_ point: CGPoint, padding: CGFloat = 0) -> String? {
     GraphTrace.measure("Hit test") {
       let p = camera.world(point)
@@ -104,6 +127,7 @@ enum GraphAction {
       }
     }
   }
+
   func hoverAt(_ point: CGPoint?) {
     let key = point.flatMap { hit($0, padding: 8) }
     if hover != key {
@@ -111,6 +135,7 @@ enum GraphAction {
       redraw()
     }
   }
+
   func begin(_ point: CGPoint, shift: Bool = false, pan: Bool = false) {
     movedNodes = false
     start = point
@@ -157,6 +182,7 @@ enum GraphAction {
     }
     redraw()
   }
+
   func drag(_ point: CGPoint) {
     cursor = point
     let dx = point.x - start.x
@@ -166,17 +192,20 @@ enum GraphAction {
       guard hypot(dx, dy) > 2 || movedNodes else { return }
       movedNodes = true
       geometry.move(origins, by: CGPoint(x: dx / camera.scale, y: dy / camera.scale))
-    case .pan(let offset): camera.offset = CGPoint(x: offset.x + dx, y: offset.y + dy)
+    case .pan(let offset):
+      camera.offset = CGPoint(x: offset.x + dx, y: offset.y + dy)
     case .marquee(let prior):
       let r = marquee!
       let region = CGRect(
         origin: camera.world(r.origin),
         size: CGSize(width: r.width / camera.scale, height: r.height / camera.scale))
       selection = prior.union(layout.keys.filter { layout.boxes[$0]!.intersects(region) })
-    default: break
+    default:
+      break
     }
     redraw()
   }
+
   func finish(
     _ point: CGPoint, shift: Bool = false, pan: Bool = false, action: (GraphAction) -> Void
   ) {
@@ -203,25 +232,31 @@ enum GraphAction {
         }
         if !shift, let key = hit(start) { selection = [key] }
       }
-    default: break
+    default:
+      break
     }
     redraw()
   }
+
   func cancel() {
     switch gesture {
     case .move(let origins):
       geometry.move(origins, by: .zero)
       refine()
-    case .pan(let offset): camera.offset = offset
-    case .marquee(let prior): selection = prior
+    case .pan(let offset):
+      camera.offset = offset
+    case .marquee(let prior):
+      selection = prior
     case nil:
       selection = []
       edge = nil
-    default: break
+    default:
+      break
     }
     gesture = nil
     redraw()
   }
+
   func refine() {
     refinement?.cancel()
     let version = revision
@@ -233,6 +268,7 @@ enum GraphAction {
       redraw()
     }
   }
+
   func navigate(_ dx: CGFloat, _ dy: CGFloat) {
     guard let key = selection.sorted().first, let origin = layout.boxes[key] else {
       if let first = layout.keys.first { locate(first) }
@@ -255,26 +291,7 @@ enum GraphAction {
 }
 
 #if os(macOS)
-  struct GraphPointer: NSViewRepresentable {
-    let scene: GraphInteraction
-    let action: (GraphAction) -> Void
-    let tint: Color
-    let minimap: Bool
-    @Environment(\.colorScheme) private var scheme
-    func makeNSView(context: Context) -> Surface { Surface() }
-    func updateNSView(_ view: Surface, context: Context) {
-      view.scene = scene
-      view.action = action
-      scene.surface = view
-      view.minimap = minimap
-      view.setStyle(
-        scheme == .dark,
-        NSColor(tint).usingColorSpace(.sRGB) ?? NSColor(HaruColors.accent))
-      #if GRAPH_PROFILE
-        GraphAppProfile.shared.surface = view
-      #endif
-    }
-
+  enum GraphPointer {
     final class Surface: NSView, CAMetalDisplayLinkDelegate {
       private var clock: CAMetalDisplayLink?
       weak var scene: GraphInteraction?
@@ -286,8 +303,35 @@ enum GraphAction {
       private var pending = false
       private var settlingFrames = 0
       private var dark = false
-      private var tint = NSColor(HaruColors.accent)
+      private var tint: NSColor = HaruColors.accent
+      private var rawTint: NSColor = HaruColors.accent
       var accelerated: Bool { renderer != nil }
+
+      init(
+        scene: GraphInteraction,
+        action: @escaping (GraphAction) -> Void,
+        tint: NSColor,
+        minimap: Bool
+      ) {
+        self.scene = scene
+        self.action = action
+        self.minimap = minimap
+        self.rawTint = tint
+        super.init(frame: .zero)
+        scene.surface = self
+        refreshAppearanceStyle()
+        #if GRAPH_PROFILE
+          GraphAppProfile.shared.surface = self
+        #endif
+      }
+
+      required init?(coder: NSCoder) { nil }
+
+      func update(tint: NSColor, minimap: Bool) {
+        self.minimap = minimap
+        self.rawTint = tint
+        refreshAppearanceStyle()
+      }
 
       func setStyle(_ dark: Bool, _ tint: NSColor) {
         guard self.dark != dark || self.tint != tint else { return }
@@ -295,13 +339,32 @@ enum GraphAction {
         self.tint = tint
         requestFrame()
       }
+
+      private func refreshAppearanceStyle() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        var resolved = HaruColors.accent
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+          resolved = rawTint.usingColorSpace(.sRGB) ?? HaruColors.accent
+        }
+        setStyle(isDark, resolved)
+      }
+
+      override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearanceStyle()
+      }
+
       override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        NotificationCenter.default.removeObserver(self, name: InteractionContext.interrupted, object: nil)
+        NotificationCenter.default.removeObserver(
+          self, name: InteractionContext.interrupted, object: nil)
         if let window {
-          NotificationCenter.default.addObserver(self, selector: #selector(clearSceneHover),
+          NotificationCenter.default.addObserver(
+            self, selector: #selector(clearSceneHover),
             name: InteractionContext.interrupted, object: window)
-        } else { clearSceneHover() }
+        } else {
+          clearSceneHover()
+        }
         NotificationCenter.default.removeObserver(
           self, name: NSWindow.didChangeScreenNotification, object: nil)
         guard let window else {
@@ -310,7 +373,8 @@ enum GraphAction {
           pending = false
           return
         }
-        // Offscreen NSHostingView.cacheDisplay snapshots omit drawable layers.
+        refreshAppearanceStyle()
+        // Offscreen cacheDisplay snapshots omit drawable layers.
         #if !HARU_BENCH
           if !attempted {
             attempted = true
@@ -321,7 +385,7 @@ enum GraphAction {
             wantsLayer = true
             layer?.addSublayer(metal.layer)
             renderer = metal
-            DispatchQueue.main.async { [weak self] in self?.scene?.objectWillChange.send() }
+            DispatchQueue.main.async { [weak self] in self?.scene?.notifyChange() }
           }
           if let renderer, clock == nil {
             let driver = CAMetalDisplayLink(metalLayer: renderer.layer)
@@ -352,10 +416,12 @@ enum GraphAction {
         super.layout()
         requestFrame()
       }
+
       override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         requestFrame()
       }
+
       func requestFrame() {
         guard let clock, let renderer, let window, !bounds.isEmpty else { return }
         let scale = window.backingScaleFactor
@@ -368,12 +434,14 @@ enum GraphAction {
         pending = true
         if clock.isPaused { clock.isPaused = false }
       }
+
       #if GRAPH_PROFILE
         func profileRate(_ range: CAFrameRateRange) {
           clock?.preferredFrameRateRange = range
           clock?.isPaused = false
         }
       #endif
+
       // Pull the latest camera and geometry once a drawable is ready. Event
       // callbacks never wait for a free texture or queue obsolete frames.
       func metalDisplayLink(
@@ -404,15 +472,17 @@ enum GraphAction {
           clock = nil
           renderer.layer.removeFromSuperlayer()
           self.renderer = nil
-          scene.objectWillChange.send()
+          scene.notifyChange()
         }
       }
+
       override var isFlipped: Bool { true }
       override var acceptsFirstResponder: Bool { true }
       override func resignFirstResponder() -> Bool {
         space = false
         return super.resignFirstResponder()
       }
+
       override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingAreas.forEach(removeTrackingArea)
@@ -422,6 +492,7 @@ enum GraphAction {
             options: [.activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
             owner: self))
       }
+
       func point(_ e: NSEvent) -> CGPoint { convert(e.locationInWindow, from: nil) }
       @objc private func clearSceneHover() { scene?.hoverAt(nil) }
       override func mouseMoved(with e: NSEvent) {

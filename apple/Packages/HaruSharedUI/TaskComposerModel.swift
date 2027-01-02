@@ -1,6 +1,11 @@
 #if TASKS
   import Foundation
-  import SwiftUI
+  import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
   // MARK: - Domain Bridge Models (Rust haru-model::composer)
 

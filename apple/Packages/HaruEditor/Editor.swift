@@ -1,4 +1,5 @@
-import SwiftUI
+import AppKit
+import Combine
 import UniformTypeIdentifiers
 
 struct DocumentSnapshot: Equatable {
@@ -8,10 +9,9 @@ struct DocumentSnapshot: Equatable {
   let revision: Int
 }
 
-struct WritingView: NSViewRepresentable {
+class WritingView: WritingScrollView {
   let view: ListTextView
-  @State private var mediaRevision = 0
-  @Binding var bodyText: String
+  private var bodyText: String
   var embeds: [DocumentEmbed] = []
   var snapshot: DocumentSnapshot? = nil
   let focus: Bool
@@ -25,7 +25,7 @@ struct WritingView: NSViewRepresentable {
   var onAttachFile: (() -> Void)? = nil
   var onRecordAudio: (() -> Void)? = nil
   var onDraw: (() -> Void)? = nil
-  @AppStorage("HaruEditorScale") private var scale = 1.0
+  private var scale: Double { UserDefaults.standard.object(forKey: "HaruEditorScale") as? Double ?? 1 }
   var draftRuns: [RichRun]?
   private var writingFont: NSFont {
     let baseSize = journal ? HaruDocumentTypography.journalBodySize : HaruDocumentTypography.bodySize
@@ -56,13 +56,58 @@ struct WritingView: NSViewRepresentable {
   let library: AppModel
   let record: UUID?
   let presenter: AttachmentPresenter<Row>
-  func makeCoordinator() -> Coordinator { Coordinator($bodyText, library: library, record: record) }
-  func makeNSView(context: Context) -> NSScrollView {
+  private let coordinator: Coordinator
+  private var settings: AnyCancellable?
+  private var previousScale: Double?
+  private var scheduled = false
+
+  init(view: ListTextView, bodyText: String, embeds: [DocumentEmbed] = [], snapshot: DocumentSnapshot? = nil,
+    focus: Bool = false, fitsContent: Bool = false, journal: Bool = false,
+    placeholder: String = "", query: String = "", makeEmbed: ((String) -> HaruEmbedAttachment?)? = nil,
+    documentChanged: ((String, [DocumentEmbed]) -> Void)? = nil,
+    onTextDidChange: ((String, UInt64) -> Void)? = nil, onAttachFile: (() -> Void)? = nil,
+    onRecordAudio: (() -> Void)? = nil, onDraw: (() -> Void)? = nil, draftRuns: [RichRun]? = nil,
+    library: AppModel, record: UUID?, presenter: AttachmentPresenter<Row>
+  ) {
+    self.view = view
+    self.bodyText = bodyText
+    self.embeds = embeds
+    self.snapshot = snapshot
+    self.focus = focus
+    self.fitsContent = fitsContent
+    self.journal = journal
+    self.placeholder = placeholder
+    self.query = query
+    self.makeEmbed = makeEmbed
+    self.documentChanged = documentChanged
+    self.onTextDidChange = onTextDidChange
+    self.onAttachFile = onAttachFile
+    self.onRecordAudio = onRecordAudio
+    self.onDraw = onDraw
+    self.draftRuns = draftRuns
+    self.library = library
+    self.record = record
+    self.presenter = presenter
+    coordinator = Coordinator(library: library, record: record)
+    super.init(frame: .zero)
+    previousScale = scale
+    settings = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+      .receive(on: DispatchQueue.main).sink { [weak self] _ in
+        guard let self, self.previousScale != self.scale else { return }
+        self.previousScale = self.scale
+        self.refresh()
+        self.invalidateMeasurement()
+      }
+    configure()
+    refresh()
+  }
+  required init?(coder: NSCoder) { nil }
+
+  private func configure() {
     view.projection.bind(to: library, record: record)
-    let scroll = WritingScrollView()
-    scroll.tooltipCoordinator = context.environment.haruTooltipCoordinator
-    scroll.toolbarTint = NSColor(library.kind.tint)
-    let suggestions = context.coordinator.suggestions
+    let scroll = self
+    toolbarTint = library.kind.tint
+    let suggestions = coordinator.suggestions
     suggestions.storage = view.textStorage
     suggestions.textAtCaret = { [weak view] in
       guard let view, view.window?.firstResponder === view, !view.hasMarkedText(),
@@ -117,16 +162,16 @@ struct WritingView: NSViewRepresentable {
         let part = WritingObject.dateMention(source) else { return }
       view.replaceRich(range, with: part)
     }
-    suggestions.attachFileRequest = { [weak view] range in
+    suggestions.attachFileRequest = { [weak view, weak self] range in
       guard let view, let storage = view.textStorage, NSMaxRange(range) <= storage.length else { return }
       // Preserve the trigger token until insertion succeeds so canceling never deletes typed input.
       view.setSelectedRange(range)
-      onAttachFile?()
+      self?.onAttachFile?()
     }
-    suggestions.recordAudioRequest = { [weak view] range in
+    suggestions.recordAudioRequest = { [weak view, weak self] range in
       guard let view, let storage = view.textStorage, NSMaxRange(range) <= storage.length else { return }
       view.setSelectedRange(range)
-      onRecordAudio?()
+      self?.onRecordAudio?()
     }
     if onAttachFile == nil { suggestions.attachFileRequest = nil }
     if onRecordAudio == nil { suggestions.recordAudioRequest = nil }
@@ -138,27 +183,8 @@ struct WritingView: NSViewRepresentable {
       suggestions?.validate()
       scroll?.refreshSelection()
     }
-    context.coordinator.documentChanged = documentChanged.map { callback in
-      { snapshot in callback(snapshot.body, snapshot.embeds) }
-    }
-    context.coordinator.onTextDidChange = onTextDidChange
-    view.placeholder = placeholder.isEmpty ? nil : placeholder
-    view.inlineFile = { [weak library, record] target in
-      guard let library, let record else { return nil }
-      return InlineObjects.file(target, library: library, record: record)
-    }
-    view.makeAttachment = makeEmbed ?? { [weak view, weak library, weak presenter, record] id in
-      guard let library, let presenter, let record else { return nil }
-      return AttachmentFactory.makeEmbed(
-        id: id, library: library, rowID: record, presenter: presenter,
-        onSelect: { [weak view] in view?.selectEmbed(id: id) })
-    }
-    view.describeAttachment = makeEmbed != nil ? nil : { [weak library, record] id in
-      guard let library, let record else { return nil }
-      return AttachmentFactory.descriptor(id: id, library: library, rowID: record)
-    }
-    view.linkTargets = { [weak library, record] in library?.linkTargets(excluding: record) ?? [] }
-    view.linkPlaceholder = library.kind.linkPlaceholder
+    wireDocument()
+    view.onMediaLayout = { [weak self] in self?.invalidateMeasurement() }
     scroll.drawsBackground = false
     scroll.hasVerticalScroller = !fitsContent
     view.setAccessibilityLabel(record == nil ? "Description" : (journal ? "Journal entry" : "Body"))
@@ -187,18 +213,34 @@ struct WritingView: NSViewRepresentable {
       width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
     let initialSnapshot = resolvedSnapshot
     view.resetDocumentRevisionTracking()
-    context.coordinator.lastRecord = record
     view.loadRich(
       initialSnapshot.body, runs: initialSnapshot.runs, embeds: initialSnapshot.embeds,
       revision: record == nil ? nil : initialSnapshot.revision,
       durableRevision: record.map { library.durableRevision(for: $0) })
     view.baseFont = view.baseFont ?? view.font ?? HaruDocumentTypography.bodyFont()
     view.refreshFormatting()
-    view.delegate = context.coordinator
+    view.delegate = coordinator
     scroll.documentView = view
-    if focus { DispatchQueue.main.async { view.window?.makeFirstResponder(view) } }
-    return scroll
+    if focus { DispatchQueue.main.async { [weak view] in if let view { view.window?.makeFirstResponder(view) } } }
   }
+
+  private func invalidateMeasurement() {
+    guard fitsContent, !scheduled else { return }
+    scheduled = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.scheduled = false
+      self.invalidateIntrinsicContentSize()
+      self.superview?.needsLayout = true
+      self.superview?.invalidateIntrinsicContentSize()
+    }
+  }
+
+  override var intrinsicContentSize: NSSize {
+    guard let measured = measure(width: bounds.width) else { return super.intrinsicContentSize }
+    return NSSize(width: NSView.noIntrinsicMetric, height: measured.height)
+  }
+
   struct HeightFragment: Equatable {
     let start: Int
     let end: Int
@@ -212,10 +254,8 @@ struct WritingView: NSViewRepresentable {
     let textLength: Int
   }
 
-  func sizeThatFits(
-    _ proposal: ProposedViewSize, nsView: NSScrollView, context: Context
-  ) -> CGSize? {
-    guard fitsContent, let width = proposal.width, width.isFinite, width > 0,
+  func measure(width: CGFloat) -> CGSize? {
+    guard fitsContent, width.isFinite, width > 0,
       let container = view.textContainer, let layout = view.textLayoutManager
     else { return nil }
 
@@ -224,16 +264,15 @@ struct WritingView: NSViewRepresentable {
     HaruEditorTrace.count("sizeThatFits.calls")
 
     // Pure scrolling, hover and selection must not force a full-document measurement.
-    let backingScale = nsView.window?.backingScaleFactor ?? 2
+    let backingScale = window?.backingScaleFactor ?? 2
     let key = Coordinator.LayoutKey(
       widthInPixels: Int((width * backingScale).rounded()),
       fontHalfPoints: Int((writingFont.pointSize * 2).rounded())
     )
-    let coordinator = context.coordinator
     let inset = view.textContainerInset
     let lineWidth = max(1, width - 2 * inset.width)
     // Cached measurements are keyed by width, but the shared TextContainer
-    // still has to follow the latest proposal when SwiftUI revisits an older
+    // still has to follow the latest viewport when revisiting an older
     // cached width during a drag-resize.
     let currentWidthMatches = container.size.width.isFinite
       && abs(container.size.width - lineWidth) * backingScale < 0.5
@@ -494,26 +533,18 @@ struct WritingView: NSViewRepresentable {
       fragments: fragments, textLength: textLength)
   }
 
-  func updateNSView(_ scroll: NSScrollView, context: Context) {
-    // The old record owns both the ongoing composition and its save callback.
-    // Finish it before changing the binding, replica, revision or history.
-    if view.hasMarkedText() || view.projection.session.composition.isComposing {
-      guard context.coordinator.record != record else {
-        view.projection.deferCompositionRefresh()
-        return
-      }
-      view.finishCompositionForHandoff()
-      guard !view.hasMarkedText(), !view.projection.session.composition.isComposing else { return }
-    }
-    _ = mediaRevision
-    view.onMediaLayout = { [binding = $mediaRevision] in binding.wrappedValue &+= 1 }
-    context.coordinator.text = $bodyText
-    context.coordinator.library = library
-    view.projection.bind(to: library, record: record)
-    context.coordinator.record = record
-    context.coordinator.suggestions.configure(library, id: record)
+  func update(bodyText: String, embeds: [DocumentEmbed] = [], draftRuns: [RichRun]? = nil) {
+    self.bodyText = bodyText
+    self.embeds = embeds
+    self.draftRuns = draftRuns
+    snapshot = nil
+    refresh()
+  }
+
+  private func wireDocument() {
+    coordinator.suggestions.configure(library, id: record)
     #if TASKS
-      let commands = context.coordinator.suggestions
+      let commands = coordinator.suggestions
       commands.extraCommands = []
       if let onDraw { commands.extraCommands.append(("draw", "Draw", onDraw)) }
       if let record {
@@ -527,10 +558,15 @@ struct WritingView: NSViewRepresentable {
         }))
       }
     #endif
-    context.coordinator.documentChanged = documentChanged.map { callback in
+    coordinator.documentChanged = documentChanged.map { callback in
       { snapshot in callback(snapshot.body, snapshot.embeds) }
     }
-    context.coordinator.onTextDidChange = onTextDidChange
+    coordinator.onTextDidChange = { [weak self] text, generation in
+      guard let self else { return }
+      self.bodyText = text
+      self.onTextDidChange?(text, generation)
+      self.invalidateMeasurement()
+    }
     view.placeholder = placeholder.isEmpty ? nil : placeholder
     view.inlineFile = { [weak library, record] target in
       guard let library, let record else { return nil }
@@ -548,25 +584,28 @@ struct WritingView: NSViewRepresentable {
     }
     view.linkTargets = { [weak library, record] in library?.linkTargets(excluding: record) ?? [] }
     view.linkPlaceholder = library.kind.linkPlaceholder
-    view.isEditable = context.environment.isEnabled && view.projection.supportsEditing
-    let snap = resolvedSnapshot
-    let recordChanged = context.coordinator.lastRecord != record
-    let previousAcceptedRevision = view.acceptedRevision
-    if recordChanged {
-      context.coordinator.lastRecord = record
-      context.coordinator.lastHandledWriteFailure = nil
-      view.resetDocumentRevisionTracking()
+  }
+
+  func refresh() {
+    if view.hasMarkedText() || view.projection.session.composition.isComposing {
+      view.projection.deferCompositionRefresh()
+      return
     }
+    wireDocument()
+    let writable = record.map { !library.isReadOnly($0) && library.item($0)?.trashed == false } ?? true
+    view.isEditable = writable && view.projection.supportsEditing
+    let snap = resolvedSnapshot
+    let previousAcceptedRevision = view.acceptedRevision
     if let record,
       let failure = library.lastWriteFailure,
       failure.recordID == record,
-      failure != context.coordinator.lastHandledWriteFailure,
+      failure != coordinator.lastHandledWriteFailure,
       snap.revision == failure.durableRevision
     {
-      context.coordinator.lastHandledWriteFailure = failure
+      coordinator.lastHandledWriteFailure = failure
       view.realignAfterWriteFailure(attemptedRevision: failure.attemptedRevision, durableRevision: failure.durableRevision)
     }
-    if !view.isEditable { context.coordinator.suggestions.dismiss() }
+    if !view.isEditable { coordinator.suggestions.dismiss() }
     if !view.hasMarkedText(),
       view.baseFont != writingFont || (!view.richEditing && view.font != writingFont)
     {
@@ -580,11 +619,12 @@ struct WritingView: NSViewRepresentable {
       durableRevision: record.map { library.durableRevision(for: $0) })
     view.reconcileSelection()
     if accepted && view.documentRevision != previousRevision {
-      context.coordinator.suggestions.dismiss()
+      coordinator.suggestions.dismiss()
+      invalidateMeasurement()
     }
     // Remote loads bypass textDidChange. Commands already validate the live
-    // snapshot. Publish refreshed highlights after the SwiftUI update.
-    if recordChanged || previousAcceptedRevision != view.acceptedRevision || previousRevision != view.documentRevision,
+    // snapshot. Publish refreshed highlights after loading.
+    if previousAcceptedRevision != view.acceptedRevision || previousRevision != view.documentRevision,
       let onTextDidChange
     {
       DispatchQueue.main.async { [weak view] in
@@ -592,59 +632,60 @@ struct WritingView: NSViewRepresentable {
         onTextDidChange(view.string, view.documentRevision)
       }
     }
-    if context.coordinator.lastQuery != query && !view.hasMarkedText() {
-      context.coordinator.lastQuery = query
+    if coordinator.lastQuery != query && !view.hasMarkedText() {
+      coordinator.lastQuery = query
       view.navigate(query, first: true)
     }
   }
-  static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
-    (scroll.documentView as? ListTextView)?.finishCompositionForHandoff()
-    coordinator.suggestions.dismiss()
-    (scroll.documentView as? ListTextView)?.linkPopover?.close()
+  override func viewWillMove(toWindow next: NSWindow?) {
+    if window != nil && next !== window {
+      view.finishCompositionForHandoff()
+      coordinator.suggestions.dismiss()
+      view.linkPopover?.close()
+    }
+    super.viewWillMove(toWindow: next)
   }
-    @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
-      struct LayoutKey: Hashable {
-        let widthInPixels: Int
-        let fontHalfPoints: Int
+
+  @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+    struct LayoutKey: Hashable {
+      let widthInPixels: Int
+      let fontHalfPoints: Int
+    }
+    struct Measurement {
+      let measurement: WritingView.HeightMeasurement
+      let documentRevision: UInt64
+      let layoutRevision: UInt64
+      let editSerial: UInt64
+      var lastUse: UInt64
+    }
+    let suggestions = EditorSuggestions()
+    var lastQuery = ""
+    var measuredHeights: [LayoutKey: Measurement] = [:]
+    private var measurementTick: UInt64 = 0
+    func touchMeasurement(_ key: LayoutKey) {
+      measurementTick &+= 1
+      measuredHeights[key]?.lastUse = measurementTick
+    }
+    func storeMeasurement(
+      _ measurement: WritingView.HeightMeasurement, for key: LayoutKey,
+      documentRevision: UInt64, layoutRevision: UInt64, editSerial: UInt64
+    ) {
+      measurementTick &+= 1
+      measuredHeights[key] = Measurement(
+        measurement: measurement, documentRevision: documentRevision,
+        layoutRevision: layoutRevision, editSerial: editSerial, lastUse: measurementTick)
+      while measuredHeights.count > 16,
+        let victim = measuredHeights.min(by: { $0.value.lastUse < $1.value.lastUse })?.key
+      {
+        measuredHeights.removeValue(forKey: victim)
       }
-      struct Measurement {
-        let measurement: WritingView.HeightMeasurement
-        let documentRevision: UInt64
-        let layoutRevision: UInt64
-        let editSerial: UInt64
-        var lastUse: UInt64
-      }
-      let suggestions = EditorSuggestions()
-      var lastQuery = ""
-      var measuredHeights: [LayoutKey: Measurement] = [:]
-      private var measurementTick: UInt64 = 0
-      func touchMeasurement(_ key: LayoutKey) {
-        measurementTick &+= 1
-        measuredHeights[key]?.lastUse = measurementTick
-      }
-      func storeMeasurement(
-        _ measurement: WritingView.HeightMeasurement, for key: LayoutKey,
-        documentRevision: UInt64, layoutRevision: UInt64, editSerial: UInt64
-      ) {
-        measurementTick &+= 1
-        measuredHeights[key] = Measurement(
-          measurement: measurement, documentRevision: documentRevision,
-          layoutRevision: layoutRevision, editSerial: editSerial, lastUse: measurementTick)
-        while measuredHeights.count > 16,
-          let victim = measuredHeights.min(by: { $0.value.lastUse < $1.value.lastUse })?.key
-        {
-          measuredHeights.removeValue(forKey: victim)
-        }
-      }
+    }
     var documentChanged: ((EditorProjection.Publication) -> Void)?
     var onTextDidChange: ((String, UInt64) -> Void)?
-    var text: Binding<String>
     weak var library: AppModel?
     var record: UUID?
-    var lastRecord: UUID?
     var lastHandledWriteFailure: AppModel.DocumentWriteFailure?
-    init(_ text: Binding<String>, library: AppModel? = nil, record: UUID? = nil) {
-      self.text = text
+    init(library: AppModel? = nil, record: UUID? = nil) {
       self.library = library
       self.record = record
     }
@@ -671,8 +712,6 @@ struct WritingView: NSViewRepresentable {
           if snapshot.save(to: library, record: record), let rev = library.item(record)?.revision {
             view.notePublishedRevision(rev, durableRevision: library.durableRevision(for: record))
           }
-        } else {
-          text.wrappedValue = publishedBody
         }
         onTextDidChange?(publishedBody, transaction.generation)
       }
@@ -683,7 +722,6 @@ struct WritingView: NSViewRepresentable {
 
 @MainActor final class EditorOwner: ObservableObject {
   @Published var focused = false
-  @Published var pickingFile = false
   @Published var recordingAudio = false
   #if TASKS
   func insertBoard() {
@@ -914,236 +952,284 @@ struct WritingView: NSViewRepresentable {
     }
   }
 }
-#if TASKS
-  struct TaskDetails: View {
-    @ObservedObject var w: AppModel
-    let row: Row
-    @Binding var text: String
-    let query: String
-    let focusTitle: () -> Void
-    @StateObject private var owner: EditorOwner
 
-    init(
-      w: AppModel,
-      row: Row,
-      text: Binding<String>,
-      query: String,
-      focusTitle: @escaping () -> Void,
-      findSession: DocumentFindSession? = nil
-    ) {
-      self.w = w
-      self.row = row
-      self._text = text
-      self.query = query
-      self.focusTitle = focusTitle
-      self._owner = StateObject(wrappedValue: EditorOwner(findSession: findSession))
-    }
+/// Each mounted document owns its text system, history and find session. The
+/// scroll view is fitted to the text in Tasks and owns scrolling elsewhere.
+class DocumentPane: NSView {
+  override var isFlipped: Bool { true }
+  let owner: EditorOwner
+  let writing: WritingView
+  let w: AppModel
+  private let id: UUID
+  private let shelf: NSView
+  private let findBar = DocumentFindView()
+  private let secondary: Bool
+  private var subscriptions = Set<AnyCancellable>()
+  private var lastVisit: Int
+  private var lastBlock: AppModel.BlockVisit?
+  private var lastMatch: AppModel.SearchMatchVisit?
+  private var query: String
+  private var scheduled = false
+  private let previous = HaruTooltipNSButton(frame: .zero)
+  private let next = HaruTooltipNSButton(frame: .zero)
+  #if !TASKS
+    private let words = HaruTooltipNSButton(frame: .zero)
+    private let onFocus: () -> Void
+    #if NOTES
+      private let titleField: TaskTitleField
+    #endif
+  #endif
 
-    var body: some View {
-      let current = w.item(row.id) ?? row
-      let snapshot = DocumentSnapshot(
-        body: current.body,
-        runs: current.richRuns,
-        embeds: current.embeds ?? [],
-        revision: current.revision
-      )
-      VStack(alignment: .leading, spacing: 10) {
-        HStack(alignment: .top, spacing: 8) {
-          WritingView(
-            view: owner.view, bodyText: $text, embeds: snapshot.embeds, snapshot: snapshot,
-            focus: false,
-            fitsContent: true, placeholder: "Add details…",
-            query: w.filter.titleOnly ? "" : query,
-            onTextDidChange: { text, rev in
-              owner.findSession.documentDidChange(text: text, revision: rev)
-            },
-            onAttachFile: { owner.pickFiles(w, multiple: true) },
-            onRecordAudio: { owner.recordingAudio = true },
-            onDraw: { owner.insertBoard() },
-            library: w, record: row.id,
-            presenter: owner.presenter)
-          if !query.isEmpty && !w.filter.titleOnly {
-            OccurrenceControls { owner.view.navigate(query, backward: $0) }
-              .buttonStyle(.borderless)
-          }
-        }
-
-        AttachmentShelf(library: w, row: row, defaultExpanded: row.hasAnyAttachments)
-      }
-      .onAppear {
-        owner.view.focusPrevious = { [focusTitle] in focusTitle(); return true }
-        owner.wireAttach(w, row)
-        owner.wireParagraphLink(w, row)
-        owner.restore(w, row)
-        owner.registerSearch(library: w) { [weak lib = w] in
-          guard let lib else { return false }
-          let root = (lib.sourceLibrary as? TaskList) ?? lib
-          return root.activePane === lib
-        }
-      }
-      .onDisappear { owner.view.focusPrevious = nil }
-      .onChange(of: w.blockVisit) { owner.revealBlock(w, row) }
-      .onChange(of: w.visitNumber) { if w.restoring == row.id { owner.restore(w, row) } }
-      .onDisappear {
-        owner.unregisterSearch()
-        owner.remember(w, row)
-      }
-      .sheet(isPresented: $owner.recordingAudio) {
-        VStack(alignment: .leading, spacing: 12) {
-          VoiceAttachment { data, transcript in
-            try w.appendRecording(data, to: row.id, transcript: transcript)
-            owner.recordingAudio = false
-          }
-          HStack {
-            Spacer()
-            HaruButton("Close") { owner.recordingAudio = false }
-          }
-        }
-        .padding(20)
-        .frame(minWidth: 320).haruTooltipHost()
-      }
-      .attachmentPresenter(owner.presenter, library: w, rowID: row.id)
-    }
-  }
-#else
-  struct Manuscript: View {
-    @ObservedObject var w: AppModel
-    let row: Row
-    @StateObject private var owner = EditorOwner()
-    @SwiftUI.State private var titleFocused = false
-    var secondary = false
-    var onFocus: (() -> Void)?
-    var journal: Bool { w.kind == .journal }
-    private var prompt: String {
+  init(w: AppModel, row: Row, secondary: Bool, query: String, findSession: DocumentFindSession?,
+    focusTitle: (() -> Void)?, onFocus: @escaping () -> Void
+  ) {
+    self.w = w
+    self.secondary = secondary
+    self.id = row.id
+    self.query = query
+    lastVisit = w.visitNumber
+    lastBlock = w.blockVisit
+    lastMatch = w.searchMatchVisit
+    let owner = EditorOwner(findSession: findSession)
+    self.owner = owner
+    let prompt: String
+    var draw: (() -> Void)?
+    #if TASKS
+      prompt = "Add details…"
+      draw = { [weak owner] in owner?.insertBoard() }
+      if let focusTitle { owner.view.focusPrevious = { focusTitle(); return true } }
+      shelf = AttachmentShelf(library: w, row: row, defaultExpanded: row.hasAnyAttachments)
+    #else
+      self.onFocus = onFocus
       #if JOURNAL
-        return Calendar.current.isDateInToday(row.date)
-          ? "What stayed with you today?" : "What do you remember?"
+        prompt = Calendar.current.isDateInToday(row.date) ? "What stayed with you today?" : "What do you remember?"
       #else
-        return "Start writing…"
+        prompt = "Start writing…"
+        titleField = TaskTitleField(value: row.title, placeholder: "Add title",
+          size: NSFont.preferredFont(forTextStyle: .largeTitle).pointSize, bold: true, label: "Add title") { [weak w] title in
+            w?.update(row.id) { $0.title = title }
+          }
+        titleField.submit = { [weak owner] in if let view = owner?.view { view.window?.makeFirstResponder(view) } }
+      #endif
+      shelf = AttachmentShelf(library: w, row: row, defaultExpanded: false, onEmbed: { [weak owner, weak w] file in
+        guard let owner, let w, owner.view.isEditable else { return }
+        let view = owner.view
+        let embed = AttachmentFactory.makeEmbed(id: file.id, library: w, rowID: row.id, presenter: owner.presenter,
+          onSelect: { [weak view] in view?.selectEmbed(id: file.id) })
+        view.insertEmbed(embed)
+      })
+    #endif
+    writing = WritingView(view: owner.view, bodyText: row.body, fitsContent: w.kind == .tasks,
+      journal: w.kind == .journal, placeholder: prompt, query: w.filter.titleOnly ? "" : query,
+      onTextDidChange: { [weak owner] text, revision in
+        owner?.findSession.documentDidChange(text: text, revision: revision)
+      }, onAttachFile: { [weak owner, weak w] in
+        if let w { owner?.pickFiles(w, multiple: w.kind == .tasks) }
+      }, onRecordAudio: { [weak owner] in owner?.recordingAudio = true }, onDraw: draw,
+      library: w, record: row.id, presenter: owner.presenter)
+    super.init(frame: .zero)
+    addSubview(writing)
+    addSubview(shelf)
+    addSubview(findBar)
+    findBar.isHidden = true
+    for button in [previous, next] {
+      let backwards = button === previous
+      let label = backwards ? "Previous match" : "Next match"
+      button.image = NSImage(systemSymbolName: backwards ? "chevron.up" : "chevron.down", accessibilityDescription: label)
+      button.haruTip = HaruTooltipContent(title: label)
+      button.target = self
+      button.action = #selector(occurrence(_:))
+      addSubview(button)
+    }
+    #if !TASKS
+      words.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+      words.contentTintColor = HaruColors.textSecondary
+      words.alignment = .right
+      addSubview(words)
+      owner.$focused.filter { $0 }.sink { _ in onFocus() }.store(in: &subscriptions)
+      #if NOTES
+        addSubview(titleField)
+        NotificationCenter.default.publisher(for: NSControl.textDidBeginEditingNotification, object: titleField.field)
+          .sink { _ in onFocus() }.store(in: &subscriptions)
+      #endif
+    #endif
+    w.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &subscriptions)
+    owner.findSession.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+      self?.updateFind()
+    }.store(in: &subscriptions)
+    owner.$recordingAudio.removeDuplicates().filter { $0 }.receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in self?.record() }.store(in: &subscriptions)
+    owner.wireAttach(w, row)
+    owner.wireParagraphLink(w, row)
+    owner.presenter.install(in: self, library: w, rowID: row.id)
+    refresh()
+  }
+  required init?(coder: NSCoder) { nil }
+
+  override func viewWillMove(toWindow next: NSWindow?) {
+    if window != nil && next !== window {
+      owner.view.finishCompositionForHandoff()
+      owner.unregisterSearch()
+      if let row = w.item(id) { owner.remember(w, row) }
+    }
+    super.viewWillMove(toWindow: next)
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    guard window != nil, let row = w.item(id) else { return }
+    owner.restore(w, row)
+    owner.registerSearch(library: w) { [weak self] in
+      guard let self else { return false }
+      #if TASKS
+        return ((self.w.sourceLibrary as? TaskList) ?? self.w).activePane === self.w
+      #elseif JOURNAL
+        return true
+      #else
+        if self.w.viewSearchActive && !self.owner.findSession.isPresented { return false }
+        if !self.secondary && (self.w.hiddenIndex || self.w.focusMode) { return true }
+        if let responder = self.window?.firstResponder as? NSView {
+          if responder.isDescendant(of: self) || responder === self.owner.view { return true }
+          if self.titleField.field.currentEditor() === responder { return true }
+          if !self.secondary && responder is NSTextView { return true }
+        }
+        return !self.secondary && self.w.splitID == nil && !self.w.viewSearchActive
       #endif
     }
-    var body: some View {
-      let current = w.item(row.id) ?? row
-      let snapshot = DocumentSnapshot(
-        body: current.body,
-        runs: current.richRuns,
-        embeds: current.embeds ?? [],
-        revision: current.revision
-      )
-      VStack(alignment: .leading, spacing: 18) {
-        #if NOTES
-          TaskTitleField(
-            text: .init(
-              get: { (w.item(row.id) ?? row).title },
-              set: { title in w.update(row.id) { $0.title = title } }),
-            editing: $titleFocused,
-            size: NSFont.preferredFont(forTextStyle: .largeTitle).pointSize, completed: false,
-            placeholder: "Add title", accessibilityTitle: "Add title", bold: true,
-            submit: { owner.view.window?.makeFirstResponder(owner.view) })
-        #endif
-        WritingView(
-          view: owner.view,
-          bodyText: .init(
-            get: { (w.item(row.id) ?? row).body },
-            set: { w.replacePlainText($0, for: row.id) }),
-          embeds: snapshot.embeds,
-          snapshot: snapshot,
-          focus: w.focusBody == row.id,
-          journal: journal, placeholder: prompt,
-          query: w.filter.titleOnly ? "" : w.query,
-          onTextDidChange: { text, rev in
-            owner.findSession.documentDidChange(text: text, revision: rev)
-          },
-          onAttachFile: { owner.pickFiles(w, multiple: false) },
-          onRecordAudio: { owner.recordingAudio = true },
-          library: w, record: row.id,
-          presenter: owner.presenter
-        )
-        .frame(maxHeight: .infinity)
-        .overlay(alignment: .topTrailing) {
-          if owner.findSession.isPresented {
-            HaruDocumentFindBar(session: owner.findSession, tint: w.kind.tint)
-              .padding(.top, 4)
-              .padding(.trailing, 4)
-              .transition(.opacity)
-          }
-        }
-        if (!w.query.isEmpty && !w.filter.titleOnly) || !row.body.isEmpty {
-          HStack(spacing: 12) {
-            if !w.query.isEmpty && !w.filter.titleOnly {
-              OccurrenceControls { owner.view.navigate(w.query, backward: $0) }
-            }
-            Spacer(minLength: 0)
-            if !row.body.isEmpty, let stats = Writing.statistics(row.body) {
-              Text(stats.words == 1 ? "1 word" : "\(stats.words) words")
-                .font(.caption)
-                .monospacedDigit()
-                .haruTooltip(String(localized: "\(stats.characters) characters"))
-            }
-          }
-          .frame(minHeight: 22)
-          .foregroundStyle(.secondary)
-          .buttonStyle(.plain)
-        }
-        AttachmentShelf(library: w, row: row) { att in
-          let textView = owner.view
-          let embed = AttachmentFactory.makeEmbed(
-            id: att.id, library: w, rowID: row.id, presenter: owner.presenter,
-            onSelect: { [weak textView] in textView?.selectEmbed(id: att.id) })
-          textView.insertEmbed(embed)
-        }
-      }.disabled(row.trashed)
-        .onChange(of: titleFocused) { if titleFocused { onFocus?() } }
-        .onChange(of: owner.focused) { if owner.focused { onFocus?() } }
-        .onChange(of: w.blockVisit) { owner.revealBlock(w, row) }
-        .onChange(of: w.searchMatchVisit) { owner.revealSearchMatch(w, row) }
-        .onChange(of: w.visitNumber) { if w.restoring == row.id { owner.restore(w, row) } }
-        .onDisappear {
-          owner.unregisterSearch()
-          owner.remember(w, row)
-        }
-        .onAppear {
-          owner.wireAttach(w, row)
-          owner.wireParagraphLink(w, row)
-          owner.restore(w, row)
-          owner.registerSearch(library: w) { [weak view = owner.view, weak lib = w] in
-            guard let view, let lib, let window = view.window else { return false }
-            #if JOURNAL
-              return true
-            #else
-              // In Notes, if the note list is visible and user is focused in the list/collection
-              // (or collection search is already active), let ⌘F filter the note list.
-              // When the editor or title has focus (or list is hidden), ⌘F opens Document Find.
-              if lib.viewSearchActive && !owner.findSession.isPresented { return false }
-              if !secondary && (lib.hiddenIndex || lib.focusMode) { return true }
-              if let responder = window.firstResponder as? NSView {
-                if responder === view || responder.isDescendant(of: view) { return true }
-                if !secondary && responder is NSTextView { return true }
-              }
-              return !secondary && lib.splitID == nil && !lib.viewSearchActive
-            #endif
-          }
-          if w.focusTitle == row.id {
-            titleFocused = true
-            w.focusTitle = nil
-          }
-          if w.focusBody == row.id { w.focusBody = nil }
-        }
-        .sheet(isPresented: $owner.recordingAudio) {
-          VStack(alignment: .leading, spacing: 12) {
-            VoiceAttachment { data, transcript in
-              try w.appendRecording(data, to: row.id, transcript: transcript)
-              owner.recordingAudio = false
-            }
-            HStack {
-              Spacer()
-              HaruButton("Close") { owner.recordingAudio = false }
-            }
-          }
-          .padding(20)
-          .frame(minWidth: 320).haruTooltipHost()
-        }
-        .attachmentPresenter(owner.presenter, library: w, rowID: row.id)
+    schedule()
+  }
+
+  private func schedule() {
+    guard !scheduled else { return }
+    scheduled = true
+    DispatchQueue.main.async { [weak self] in
+      self?.scheduled = false
+      self?.refresh()
     }
   }
+
+  func refresh() {
+    guard let row = w.item(id) else { owner.view.isEditable = false; return }
+    #if !TASKS
+      query = w.query
+    #endif
+    writing.query = w.filter.titleOnly ? "" : query
+    writing.refresh()
+    previous.isHidden = writing.query.isEmpty
+    next.isHidden = previous.isHidden
+    #if !TASKS
+      #if NOTES
+        titleField.field.isEditable = owner.view.isEditable
+        if titleField.field.currentEditor() == nil && titleField.field.stringValue != row.title {
+          titleField.field.stringValue = row.title
+        }
+        if let window, w.focusTitle == id && !secondary {
+          window.makeFirstResponder(titleField.field)
+          w.focusTitle = nil
+        }
+      #else
+        owner.view.placeholder = Calendar.current.isDateInToday(row.date) ? "What stayed with you today?" : "What do you remember?"
+      #endif
+      if let window, w.focusBody == id && !secondary {
+        window.makeFirstResponder(owner.view)
+        w.focusBody = nil
+      }
+      if !row.body.isEmpty, let stats = Writing.statistics(row.body) {
+        words.title = stats.words == 1 ? "1 word" : "\(stats.words) words"
+        words.haruTip = HaruTooltipContent(title: "\(stats.characters) characters")
+        words.isHidden = false
+      } else { words.isHidden = true }
+    #endif
+    if lastBlock != w.blockVisit { lastBlock = w.blockVisit; owner.revealBlock(w, row) }
+    if lastMatch != w.searchMatchVisit { lastMatch = w.searchMatchVisit; owner.revealSearchMatch(w, row) }
+    if lastVisit != w.visitNumber {
+      lastVisit = w.visitNumber
+      if w.restoring == id { owner.restore(w, row) }
+    }
+    updateFind()
+    needsLayout = true
+    invalidateIntrinsicContentSize()
+  }
+
+  private func updateFind() {
+    findBar.isHidden = !owner.findSession.isPresented
+    if !findBar.isHidden { findBar.update(owner.findSession, tint: w.kind.tint) }
+    needsLayout = true
+  }
+  @objc private func occurrence(_ sender: NSButton) {
+    owner.view.navigate(writing.query, backward: sender === previous)
+  }
+  private func record() {
+    guard let window, window.attachedSheet == nil else { owner.recordingAudio = false; return }
+    let controller = VoiceAttachment(onSave: { [weak self] bytes, transcript in
+      guard let self else { return }
+      try self.w.appendRecording(bytes, to: self.id, transcript: transcript)
+      self.owner.recordingAudio = false
+    })
+    let panel = NSWindow(contentViewController: controller)
+    panel.isReleasedWhenClosed = false
+    installHaruTooltips(in: panel)
+    window.beginSheet(panel) { [weak self] _ in self?.owner.recordingAudio = false }
+  }
+  private var shelfHeight: CGFloat { max(0, shelf.intrinsicContentSize.height) }
+  override var intrinsicContentSize: NSSize {
+    #if TASKS
+    let width = max(1, bounds.width - (previous.isHidden ? 0 : 60))
+    let height = writing.measure(width: width)?.height ?? 24
+    return NSSize(width: NSView.noIntrinsicMetric, height: height + (shelfHeight > 0 ? 10 + shelfHeight : 0))
+    #else
+    return super.intrinsicContentSize
+    #endif
+  }
+
+  override func layout() {
+    super.layout()
+    let width = bounds.width
+    let height = bounds.height
+    let shelfHeight = self.shelfHeight
+    shelf.frame = CGRect(x: 0, y: height - shelfHeight, width: width, height: shelfHeight)
+    #if TASKS
+      let leading = max(0, width - (previous.isHidden ? 0 : 60))
+      previous.frame = CGRect(x: leading + 8, y: 0, width: 24, height: 24)
+      next.frame = previous.frame.offsetBy(dx: 26, dy: 0)
+      writing.frame = CGRect(x: 0, y: 0, width: leading, height: max(0, height - (shelfHeight > 0 ? shelfHeight + 10 : 0)))
+    #else
+      var y: CGFloat = 0
+      #if NOTES
+        let titleHeight = max(30, titleField.intrinsicContentSize.height)
+        titleField.frame = CGRect(x: 0, y: 0, width: width, height: titleHeight)
+        y += titleHeight + 18
+      #endif
+      var end = height - (shelfHeight > 0 ? shelfHeight + 18 : 0)
+      if !previous.isHidden || !words.isHidden {
+        previous.frame = CGRect(x: 0, y: end - 22, width: 24, height: 22)
+        next.frame = previous.frame.offsetBy(dx: 26, dy: 0)
+        words.frame = CGRect(x: width - 116, y: end - 22, width: 116, height: 22)
+        end -= 40
+      }
+      writing.frame = CGRect(x: 0, y: y, width: width, height: max(0, end - y))
+    #endif
+    if !findBar.isHidden {
+      let size = findBar.measure(max(1, min(320, width - 8)))
+      findBar.frame = CGRect(origin: CGPoint(x: width - size.width - 4, y: writing.frame.minY + 4), size: size)
+    }
+  }
+}
+
+#if TASKS
+final class TaskDetails: DocumentPane {
+  init(w: TaskList, row: Todo, query: String = "", focusTitle: @escaping () -> Void,
+    findSession: DocumentFindSession? = nil
+  ) {
+    super.init(w: w, row: row, secondary: false, query: query, findSession: findSession, focusTitle: focusTitle, onFocus: {})
+  }
+  required init?(coder: NSCoder) { nil }
+}
+#else
+final class Manuscript: DocumentPane {
+  init(w: AppModel, row: Row, secondary: Bool = false, onFocus: @escaping () -> Void = {}) {
+    super.init(w: w, row: row, secondary: secondary, query: w.query, findSession: nil, focusTitle: nil, onFocus: onFocus)
+  }
+  required init?(coder: NSCoder) { nil }
+}
 #endif

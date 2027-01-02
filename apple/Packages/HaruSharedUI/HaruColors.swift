@@ -1,10 +1,5 @@
-import SwiftUI
-
 #if os(macOS)
   import AppKit
-  #if TASKS
-    func boardColor(_ color: Color) -> NSColor { NSColor(color) }
-  #endif
 #else
   import UIKit
 #endif
@@ -14,17 +9,29 @@ import SwiftUI
 /// without hardcoding mode checks inside individual controls.
 enum HaruColors {
   /// Neutral ink and paper used by exported sketches and renderer masks.
-  static var canvasInk: Color { .black }
-  static var canvasPaper: Color { .white }
+  static var canvasInk: Native { .black }
+  static var canvasPaper: Native { .white }
 
   /// Adaptive neutral fills and strokes based on the platform's primary text color.
-  static func primaryTone(opacity: Double) -> Color { Color.primary.opacity(opacity) }
+  static func primaryTone(opacity: Double) -> Native {
+    #if os(macOS)
+      NSColor.labelColor.withAlphaComponent(opacity * NSColor.labelColor.alphaComponent)
+    #else
+      UIColor.label.withAlphaComponent(opacity)
+    #endif
+  }
 
   /// Adaptive supporting text and neutral accents.
-  static func secondaryTone(opacity: Double) -> Color { Color.secondary.opacity(opacity) }
+  static func secondaryTone(opacity: Double) -> Native {
+    #if os(macOS)
+      NSColor.secondaryLabelColor.withAlphaComponent(opacity * NSColor.secondaryLabelColor.alphaComponent)
+    #else
+      UIColor.secondaryLabel.withAlphaComponent(opacity * UIColor.secondaryLabel.cgColor.alpha)
+    #endif
+  }
 
   /// Black overlay or shadow tint at a component-selected opacity.
-  static func blackOverlay(opacity: Double) -> Color { Color.black.opacity(opacity) }
+  static func blackOverlay(opacity: Double) -> Native { .black.withAlphaComponent(opacity) }
 
   // MARK: - Dynamic Color Helper
 
@@ -42,29 +49,18 @@ enum HaruColors {
     }
   #endif
 
-  private static func dynamic(light: Native, dark: Native) -> Color {
-    Color(adaptive(light: light, dark: dark))
-  }
-
   private typealias Components = (CGFloat, CGFloat, CGFloat, CGFloat)
 
-  private static func adaptive(light: Components, dark: Components) -> Native {
-    func native(_ rgba: Components) -> Native {
+  private static func native(_ rgba: Components) -> Native {
       #if os(macOS)
       NSColor(srgbRed: rgba.0, green: rgba.1, blue: rgba.2, alpha: rgba.3)
       #else
       UIColor(red: rgba.0, green: rgba.1, blue: rgba.2, alpha: rgba.3)
       #endif
-    }
+  }
+
+  private static func adaptive(light: Components, dark: Components) -> Native {
     return adaptive(light: native(light), dark: native(dark))
-  }
-
-  private static func dynamic(light: Components, dark: Components) -> Color {
-    Color(adaptive(light: light, dark: dark))
-  }
-
-  static func dynamicHex(light: UInt32, dark: UInt32, alpha: CGFloat = 1) -> Color {
-    Color(nativeHex(light: light, dark: dark, alpha: alpha))
   }
 
   static func nativeHex(light: UInt32, dark: UInt32, alpha: CGFloat = 1) -> Native {
@@ -82,14 +78,14 @@ enum HaruColors {
   // MARK: - Text
 
   /// Entered values and primary content.
-  static var textPrimary: Color {
+  static var textPrimary: Native {
     #if os(macOS)
-      dynamic(
+      adaptive(
         light: NSColor(srgbRed: 0x16 / 255.0, green: 0x17 / 255.0, blue: 0x19 / 255.0, alpha: 1),
         dark: .labelColor
       )
     #else
-      dynamic(
+      adaptive(
         light: UIColor(red: 0x16 / 255.0, green: 0x17 / 255.0, blue: 0x19 / 255.0, alpha: 1),
         dark: .label
       )
@@ -97,14 +93,14 @@ enum HaruColors {
   }
 
   /// Labels and supporting information.
-  static var textSecondary: Color {
+  static var textSecondary: Native {
     #if os(macOS)
-      dynamic(
+      adaptive(
         light: NSColor(srgbRed: 0x65 / 255.0, green: 0x6A / 255.0, blue: 0x71 / 255.0, alpha: 1),
         dark: .secondaryLabelColor
       )
     #else
-      dynamic(
+      adaptive(
         light: UIColor(red: 0x65 / 255.0, green: 0x6A / 255.0, blue: 0x71 / 255.0, alpha: 1),
         dark: .secondaryLabel
       )
@@ -112,14 +108,14 @@ enum HaruColors {
   }
 
   /// Placeholders and inactive metadata.
-  static var textTertiary: Color {
+  static var textTertiary: Native {
     #if os(macOS)
-      dynamic(
+      adaptive(
         light: NSColor(srgbRed: 0x73 / 255.0, green: 0x77 / 255.0, blue: 0x7D / 255.0, alpha: 1),
         dark: NSColor(white: 1.0, alpha: 0.48)
       )
     #else
-      dynamic(
+      adaptive(
         light: UIColor(red: 0x73 / 255.0, green: 0x77 / 255.0, blue: 0x7D / 255.0, alpha: 1),
         dark: UIColor(white: 1.0, alpha: 0.48)
       )
@@ -127,14 +123,14 @@ enum HaruColors {
   }
 
   /// Low-weight decorative controls (disclosure chevrons, subtle chrome glyphs, resting handles).
-  static var decorativeControl: Color {
+  static var decorativeControl: Native {
     #if os(macOS)
-      dynamic(
+      adaptive(
         light: NSColor(srgbRed: 0x8B / 255.0, green: 0x90 / 255.0, blue: 0x98 / 255.0, alpha: 1),
         dark: NSColor(white: 1.0, alpha: 0.46)
       )
     #else
-      dynamic(
+      adaptive(
         light: UIColor(red: 0x8B / 255.0, green: 0x90 / 255.0, blue: 0x98 / 255.0, alpha: 1),
         dark: UIColor(white: 1.0, alpha: 0.46)
       )
@@ -144,129 +140,129 @@ enum HaruColors {
   // MARK: - Surfaces
 
   /// Primary document/content background (matches Paper).
-  static var surfaceBase: Color {
+  static var surfaceBase: Native {
     #if os(macOS)
-      dynamic(
+      adaptive(
         light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1),
         dark: NSColor(srgbRed: 0x1E / 255.0, green: 0x1F / 255.0, blue: 0x22 / 255.0, alpha: 1)
       )
     #else
-      Color(uiColor: .systemBackground)
+      .systemBackground
     #endif
   }
 
   /// Sidebar and secondary container background.
-  static var surfaceSidebar: Color {
+  static var surfaceSidebar: Native {
     #if os(macOS)
-      dynamic(
+      adaptive(
         light: NSColor(srgbRed: 0xF9 / 255.0, green: 0xF9 / 255.0, blue: 0xF9 / 255.0, alpha: 1),
         dark: NSColor(srgbRed: 0x25 / 255.0, green: 0x26 / 255.0, blue: 0x29 / 255.0, alpha: 1)
       )
     #else
-      Color(uiColor: .secondarySystemBackground)
+      .secondarySystemBackground
     #endif
   }
 
   /// Gentle secondary surface (calendar strips, recessed panels, tinted sections).
-  static var surfaceSecondary: Color {
+  static var surfaceSecondary: Native {
     #if os(macOS)
-      dynamic(
+      adaptive(
         light: NSColor(srgbRed: 0xF5 / 255.0, green: 0xF7 / 255.0, blue: 0xF9 / 255.0, alpha: 1),
         dark: NSColor(srgbRed: 0x25 / 255.0, green: 0x26 / 255.0, blue: 0x29 / 255.0, alpha: 1)
       )
     #else
-      Color(uiColor: .secondarySystemBackground)
+      .secondarySystemBackground
     #endif
   }
 
   /// Elevated solid surface for movable objects such as board cards.
-  static var surfaceCard: Color {
+  static var surfaceCard: Native {
     #if os(macOS)
-      dynamic(
+      adaptive(
         light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1),
         dark: NSColor(srgbRed: 0x2A / 255.0, green: 0x2C / 255.0, blue: 0x30 / 255.0, alpha: 1)
       )
     #else
-      Color(uiColor: .secondarySystemGroupedBackground)
+      .secondarySystemGroupedBackground
     #endif
   }
 
   /// Raised selection on a lightly tinted segmented track.
-  static var segmentSelection: Color { dynamicHex(light: 0xFFFFFF, dark: 0x505155) }
+  static var segmentSelection: Native { nativeHex(light: 0xFFFFFF, dark: 0x505155) }
 
   /// Subtle filled input background (search, quick capture, popovers, compact editors).
-  static var surfaceInput: Color {
-    dynamic(
+  static var surfaceInput: Native {
+    adaptive(
       light: (0xF5 / 255.0, 0xF7 / 255.0, 0xF9 / 255.0, 1.0),
       dark: (1.0, 1.0, 1.0, 0.068)
     )
   }
 
   /// Pointer hover highlight on inline controls, triggers, and option rows.
-  static var surfaceHover: Color {
-    dynamic(
+  static var surfaceHover: Native {
+    adaptive(
       light: (0xF1 / 255.0, 0xF2 / 255.0, 0xF4 / 255.0, 1.0),
       dark: (0x30 / 255.0, 0x32 / 255.0, 0x37 / 255.0, 0.85)
     )
   }
 
   /// Active press surface.
-  static var surfacePressed: Color {
-    dynamic(
+  static var surfacePressed: Native {
+    adaptive(
       light: (0xE7 / 255.0, 0xE9 / 255.0, 0xED / 255.0, 1.0),
       dark: (1.0, 1.0, 1.0, 0.13)
     )
   }
 
   /// Neutral selected option, segment, or highlighted row surface.
-  static var surfaceSelected: Color {
-    dynamic(
+  static var surfaceSelected: Native {
+    adaptive(
       light: (0xE1 / 255.0, 0xE3 / 255.0, 0xE7 / 255.0, 1.0),
       dark: (1.0, 1.0, 1.0, 0.12)
     )
   }
 
   /// Transient selection surface (popovers, dropdown menus, contextual editors).
-  static var surfacePopover: Color {
+  static var surfacePopover: Native {
     #if os(macOS)
-      dynamic(
+      adaptive(
         light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.99),
         dark: NSColor(srgbRed: 0.155, green: 0.158, blue: 0.165, alpha: 0.985)
       )
     #else
-      Color(uiColor: .secondarySystemBackground)
+      .secondarySystemBackground
     #endif
   }
 
   // MARK: - Borders & Focus
 
   /// Form outlines and subtle separators.
-  static var borderSubtle: Color {
+  static var borderSubtle: Native {
     #if os(macOS)
-      dynamic(
+      adaptive(
         light: NSColor(srgbRed: 0xF0 / 255.0, green: 0xF0 / 255.0, blue: 0xF2 / 255.0, alpha: 1),
         dark: NSColor(white: 1.0, alpha: 0.12)
       )
     #else
-      Color(uiColor: .separator)
+      .separator
     #endif
   }
 
   /// Higher-contrast border for hovered form fields and Increased Contrast mode.
-  static var borderStrong: Color {
-    dynamic(
+  static var borderStrong: Native {
+    adaptive(
       light: (0xD8 / 255.0, 0xDB / 255.0, 0xE0 / 255.0, 1.0),
       dark: (1.0, 1.0, 1.0, 0.26)
     )
   }
 
   /// Keyboard focus ring for a given accent.
-  static func focusRing(accent: Color = Self.accent) -> Color {
-    accent.opacity(0.62)
+  static func focusRing(accent: Native = Self.accent) -> Native {
+    accent.withAlphaComponent(0.62)
   }
 
   /// Default keyboard focus ring.
-  static var focusRing: Color {
+  static var focusRing: Native {
     focusRing(accent: accent)
   }
 
@@ -274,109 +270,87 @@ enum HaruColors {
 
   /// Shared interactive accent for selection, controls, and navigation.
   static let nativeAccent = nativeHex(light: 0x5193ED, dark: 0xB8BAB8)
-  static let accent = Color(nativeAccent)
+  static let accent = nativeAccent
 
   /// Ink-safe fill for primary actions with white labels (stronger contrast variant of accent in light mode).
-  static var primaryAction: Color {
-    dynamicHex(light: 0x306EC4, dark: 0x666966)
+  static var primaryAction: Native {
+    nativeHex(light: 0x306EC4, dark: 0x666966)
   }
 
   /// Domain accents and stamp fills remain defined here so each app shares the same palette source.
-  static func domainStamp(for kind: Kind) -> Color {
+  static func domainStamp(for kind: Kind) -> Native {
     switch kind {
     case .tasks: primaryAction
-    case .notes: Color(red: 0.18, green: 0.36, blue: 0.78)
-    case .journal: Color(red: 0.73, green: 0.25, blue: 0.30)
+    case .notes: native((0.18, 0.36, 0.78, 1))
+    case .journal: native((0.73, 0.25, 0.30, 1))
     }
   }
 
-  static func domainAccent(for kind: Kind) -> Color {
+  static func domainAccent(for kind: Kind) -> Native {
     switch kind {
     case .tasks: accent
     case .notes:
-      dynamic(
+      adaptive(
         light: (0.18, 0.36, 0.78, 1),
         dark: (0.65, 0.77, 0.95, 1)
       )
     case .journal:
-      dynamic(
+      adaptive(
         light: (0.73, 0.25, 0.30, 1),
         dark: (1, 0.64, 0.52, 1)
       )
     }
   }
 
-  #if os(macOS)
-    static func domainEditorColor(for kind: Kind) -> NSColor {
-      let day = NSColor(domainStamp(for: kind))
-      let night: NSColor
-      switch kind {
-      case .tasks: night = NSColor(primaryAction)
-      case .notes: night = NSColor(srgbRed: 0.65, green: 0.77, blue: 0.95, alpha: 1)
-      case .journal: night = NSColor(srgbRed: 1, green: 0.64, blue: 0.52, alpha: 1)
-      }
-      return NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? night : day
-      }
-    }
-  #else
-    static func domainEditorColor(for kind: Kind) -> UIColor {
-      let day = UIColor(domainStamp(for: kind))
-      let night: UIColor
-      switch kind {
-      case .tasks: night = UIColor(primaryAction)
-      case .notes: night = UIColor(red: 0.65, green: 0.77, blue: 0.95, alpha: 1)
-      case .journal: night = UIColor(red: 1, green: 0.64, blue: 0.52, alpha: 1)
-      }
-      return UIColor { $0.userInterfaceStyle == .dark ? night : day }
-    }
-  #endif
+  static func domainEditorColor(for kind: Kind) -> Native {
+    kind == .tasks ? primaryAction : domainAccent(for: kind)
+  }
 
   /// Foreground for primary action buttons.
-  static var onPrimaryAction: Color { .white }
+  static var onPrimaryAction: Native { .white }
 
   /// Text and glyphs rendered over dark overlay surfaces.
-  static var onDarkSurface: Color { .white }
+  static var onDarkSurface: Native { .white }
 
   /// Secondary glyphs rendered over dark overlay surfaces.
-  static var onDarkSurfaceSecondary: Color { Color.white.opacity(0.88) }
+  static var onDarkSurfaceSecondary: Native { .white.withAlphaComponent(0.88) }
 
   /// Tertiary text and strokes rendered over dark media surfaces.
-  static var onDarkSurfaceMuted: Color { Color.white.opacity(0.62) }
-  static var onDarkSurfaceSubtleText: Color { Color.white.opacity(0.60) }
-  static var onDarkSurfaceStrongText: Color { Color.white.opacity(0.85) }
-  static var onDarkSurfaceFullText: Color { Color.white.opacity(0.90) }
-  static var onDarkSurfaceIcon: Color { Color.white.opacity(0.92) }
-  static var onDarkSurfaceBorder: Color { Color.white.opacity(0.14) }
+  static var onDarkSurfaceMuted: Native { .white.withAlphaComponent(0.62) }
+  static var onDarkSurfaceSubtleText: Native { .white.withAlphaComponent(0.60) }
+  static var onDarkSurfaceStrongText: Native { .white.withAlphaComponent(0.85) }
+  static var onDarkSurfaceFullText: Native { .white.withAlphaComponent(0.90) }
+  static var onDarkSurfaceIcon: Native { .white.withAlphaComponent(0.92) }
+  static var onDarkSurfaceBorder: Native { .white.withAlphaComponent(0.14) }
 
   /// Translucent controls rendered over dark media surfaces.
-  static var darkSurfaceControl: Color { Color.white.opacity(0.10) }
+  static var darkSurfaceControl: Native { .white.withAlphaComponent(0.10) }
 
   /// Crop guides and borders rendered over media.
-  static var mediaGuide: Color { Color.white.opacity(0.32) }
+  static var mediaGuide: Native { .white.withAlphaComponent(0.32) }
 
   /// Dimmed backing used by image preview and crop overlays.
-  static var mediaBackdrop: Color { Color.black.opacity(0.94) }
-  static var mediaCropBackdrop: Color { Color.black.opacity(0.55) }
-  static var mediaToastSurface: Color { Color.black.opacity(0.82) }
+  static var mediaBackdrop: Native { .black.withAlphaComponent(0.94) }
+  static var mediaCropBackdrop: Native { .black.withAlphaComponent(0.55) }
+  static var mediaToastSurface: Native { .black.withAlphaComponent(0.82) }
 
   /// Ink-safe accent background for white foreground text (e.g., primary buttons).
-  static func primaryFill(for kind: Kind) -> Color { kind.stamp }
+  static func primaryFill(for kind: Kind) -> Native { kind.stamp }
 
   /// Destructive operations.
-  static var destructive: Color {
-    dynamic(
+  static var destructive: Native {
+    adaptive(
       light: (0.78, 0.18, 0.20, 1.0),
       dark: (1.0, 0.41, 0.38, 1.0)
     )
   }
 
   /// Invalid input feedback.
-  static var validationError: Color { destructive }
+  static var validationError: Native { destructive }
 
   /// Non-blocking warnings.
-  static var validationWarning: Color {
-    dynamic(
+  static var validationWarning: Native {
+    adaptive(
       light: (0.76, 0.45, 0.05, 1.0),
       dark: (1.0, 0.68, 0.25, 1.0)
     )
@@ -385,21 +359,21 @@ enum HaruColors {
   // MARK: - Stationery Data Palette
 
   /// Cohesive warm, solid stationery data colors (adaptive across light and dark appearances).
-  static var dataCornflower: Color {
-    dynamic(
+  static var dataCornflower: Native {
+    adaptive(
       light: (0.23, 0.43, 0.78, 1.0),
       dark: (0x83 / 255.0, 0xA9 / 255.0, 0xE9 / 255.0, 1.0)
     )
   }
 
-  static var dataLavender: Color {
-    dynamic(
+  static var dataLavender: Native {
+    adaptive(
       light: (0.45, 0.34, 0.72, 1.0),
       dark: (0xB9 / 255.0, 0xA0 / 255.0, 0xE8 / 255.0, 1.0)
     )
   }
 
-  static var dataSage: Color { Color(nativeDone) }
+  static var dataSage: Native { nativeDone }
   static var nativeDone: Native {
     adaptive(
       light: (0.24, 0.54, 0.35, 1.0),
@@ -407,7 +381,7 @@ enum HaruColors {
     )
   }
 
-  static var dataCoral: Color { Color(nativeOverdue) }
+  static var dataCoral: Native { nativeOverdue }
   static var nativeOverdue: Native {
     adaptive(
       light: (0.79, 0.28, 0.27, 1.0),
@@ -415,14 +389,14 @@ enum HaruColors {
     )
   }
 
-  static var dataButter: Color {
-    dynamic(
+  static var dataButter: Native {
+    adaptive(
       light: (0.72, 0.52, 0.10, 1.0),
       dark: (0xEA / 255.0, 0xC5 / 255.0, 0x6F / 255.0, 1.0)
     )
   }
 
-  static var dataApricot: Color { Color(nativeBlocked) }
+  static var dataApricot: Native { nativeBlocked }
   static var nativeBlocked: Native {
     adaptive(
       light: (0.77, 0.42, 0.18, 1.0),
@@ -430,103 +404,109 @@ enum HaruColors {
     )
   }
 
-  static var dataRose: Color {
-    dynamic(
+  static var dataRose: Native {
+    adaptive(
       light: (0.72, 0.31, 0.44, 1.0),
       dark: (0xE5 / 255.0, 0xA0 / 255.0, 0xB4 / 255.0, 1.0)
     )
   }
 
-  static var dataSeaGlass: Color {
-    dynamic(
+  static var dataSeaGlass: Native {
+    adaptive(
       light: (0.18, 0.53, 0.50, 1.0),
       dark: (0x86 / 255.0, 0xC9 / 255.0, 0xC4 / 255.0, 1.0)
     )
   }
 
-  static var dataIndigo: Color {
-    dynamic(
+  static var dataIndigo: Native {
+    adaptive(
       light: (0.31, 0.37, 0.76, 1.0),
       dark: (0x9B / 255.0, 0xA6 / 255.0, 0xEA / 255.0, 1.0)
     )
   }
 
   /// Independent semantic tokens for workflow, dependency, schedule, and priority.
-  static var statusActive: Color { dataCornflower }
-  static var statusWaiting: Color { dataApricot }
-  static var statusBlocked: Color { dataApricot }
-  static var statusDone: Color { dataSage }
-  static var statusOverdue: Color { dataCoral }
-  static var statusNeutral: Color { .secondary }
-  static var priorityHigh: Color { dataCoral }
-  static var priorityMedium: Color { dataButter }
-  static var priorityLow: Color { dataCornflower }
-  static var recording: Color { dataCoral }
+  static var statusActive: Native { dataCornflower }
+  static var statusWaiting: Native { dataApricot }
+  static var statusBlocked: Native { dataApricot }
+  static var statusDone: Native { dataSage }
+  static var statusOverdue: Native { dataCoral }
+  static var statusNeutral: Native {
+    #if os(macOS)
+      .secondaryLabelColor
+    #else
+      .secondaryLabel
+    #endif
+  }
+  static var priorityHigh: Native { dataCoral }
+  static var priorityMedium: Native { dataButter }
+  static var priorityLow: Native { dataCornflower }
+  static var recording: Native { dataCoral }
 
   // MARK: - Navigation Destination Palette
 
   /// Dedicated adaptive colors for built-in sidebar destinations (separate from semantic and user palettes).
-  static var navInbox: Color { dynamicHex(light: 0x28A3DB, dark: 0x75BDF0) }
-  static var navToday: Color { dynamicHex(light: 0xF2C200, dark: 0xF2CF5E) }
-  static var navUpcoming: Color { dynamicHex(light: 0x3BA89A, dark: 0x7BCAC2) }
-  static var navCalendar: Color { dynamicHex(light: 0xE85B63, dark: 0xEF7D82) }
-  static var navAllTasks: Color { dynamicHex(light: 0x8C939E, dark: 0x9EA3AD) }
-  static var navProjects: Color { dynamicHex(light: 0x9C84E6, dark: 0xB6A6EA) }
-  static var navHabits: Color { dynamicHex(light: 0x49B66D, dark: 0x7AC994) }
-  static var navHistory: Color { dynamicHex(light: 0xA98A6E, dark: 0xB99E85) }
-  static var navTrash: Color { dynamicHex(light: 0x8C939E, dark: 0x9EA3AD) }
+  static var navInbox: Native { nativeHex(light: 0x28A3DB, dark: 0x75BDF0) }
+  static var navToday: Native { nativeHex(light: 0xF2C200, dark: 0xF2CF5E) }
+  static var navUpcoming: Native { nativeHex(light: 0x3BA89A, dark: 0x7BCAC2) }
+  static var navCalendar: Native { nativeHex(light: 0xE85B63, dark: 0xEF7D82) }
+  static var navAllTasks: Native { nativeHex(light: 0x8C939E, dark: 0x9EA3AD) }
+  static var navProjects: Native { nativeHex(light: 0x9C84E6, dark: 0xB6A6EA) }
+  static var navHabits: Native { nativeHex(light: 0x49B66D, dark: 0x7AC994) }
+  static var navHistory: Native { nativeHex(light: 0xA98A6E, dark: 0xB99E85) }
+  static var navTrash: Native { nativeHex(light: 0x8C939E, dark: 0x9EA3AD) }
 
   /// Named data colors for labels, lists, stages, and note ink.
-  static func namedColor(_ name: String) -> Color? {
+  static func namedColor(_ name: String) -> Native? {
     HaruPaletteColor(rawValue: name.lowercased())?.color
   }
 
   /// Shared divider line color.
-  static var divider: Color {
+  static var divider: Native {
     #if os(macOS)
-      dynamic(
+      adaptive(
         light: NSColor(srgbRed: 0xF0 / 255.0, green: 0xF0 / 255.0, blue: 0xF2 / 255.0, alpha: 1),
         dark: .separatorColor
       )
     #else
-      Color(uiColor: .separator)
+      .separator
     #endif
   }
 
-  static var surfaceKeycap: Color {
+  static var surfaceKeycap: Native {
     #if os(macOS)
-      dynamic(
+      adaptive(
         light: (0xF1 / 255.0, 0xF2 / 255.0, 0xF4 / 255.0, 1.0),
         dark: (1, 1, 1, 0.085)
       )
     #else
-      Color(uiColor: .tertiarySystemFill)
+      .tertiarySystemFill
     #endif
   }
 
-  static var toastCard: Color {
-    dynamic(
+  static var toastCard: Native {
+    adaptive(
       light: (1.0, 1.0, 1.0, 0.99),
       dark: (0.155, 0.158, 0.165, 0.985)
     )
   }
 
-  static var toastNotice: Color {
-    dynamic(
+  static var toastNotice: Native {
+    adaptive(
       light: (0xF5 / 255.0, 0xF7 / 255.0, 0xF9 / 255.0, 1.0),
       dark: (0.145, 0.148, 0.155, 1)
     )
   }
 
-  static var toastPill: Color {
-    dynamic(
+  static var toastPill: Native {
+    adaptive(
       light: (0xF5 / 255.0, 0xF7 / 255.0, 0xF9 / 255.0, 0.96),
       dark: (0.175, 0.178, 0.188, 0.96)
     )
   }
 
-  static var graphSurface: Color {
-    dynamic(light: (1, 1, 1, 1), dark: (0.165, 0.165, 0.165, 1))
+  static var graphSurface: Native {
+    adaptive(light: (1, 1, 1, 1), dark: (0.165, 0.165, 0.165, 1))
   }
 }
 
@@ -572,7 +552,7 @@ enum HaruPaletteColor: String, CaseIterable, Identifiable {
   }
 
   /// Adaptive solid color calibrated for both light and dark Scope surfaces.
-  var color: Color { Color(nativeColor) }
+  var color: HaruColors.Native { nativeColor }
   var nativeColor: HaruColors.Native {
     switch self {
     case .red: HaruColors.nativeHex(light: 0xEF5760, dark: 0xED7779)
@@ -603,58 +583,8 @@ enum HaruPaletteColor: String, CaseIterable, Identifiable {
   }
 
   /// Solid icon tint for filled list/project/tag glyphs.
-  var iconTint: Color { color }
+  var iconTint: HaruColors.Native { color }
 
   /// Subtle tinted background for active pills, badges, and highlights.
-  var subtleBackground: Color { color.opacity(0.14) }
-}
-
-// MARK: - Environment Accent & Domain Propagation
-
-private struct HaruAccentKey: EnvironmentKey {
-  static let defaultValue: Color = HaruColors.accent
-}
-
-private struct HaruPrimaryFillKey: EnvironmentKey {
-  static let defaultValue: Color = HaruColors.primaryAction
-}
-
-extension EnvironmentValues {
-  /// Semantic interactive accent for the current Haru app (Tasks, Notes, or Journal).
-  var haruAccent: Color {
-    get { self[HaruAccentKey.self] }
-    set { self[HaruAccentKey.self] = newValue }
-  }
-
-  /// High-contrast fill behind white text on primary action buttons.
-  var haruPrimaryFill: Color {
-    get { self[HaruPrimaryFillKey.self] }
-    set { self[HaruPrimaryFillKey.self] = newValue }
-  }
-}
-
-extension View {
-  #if os(macOS)
-    func haruKeyboardFocus() -> some View {
-      #if NOTES
-        haruKeyboardFocus(accent: Kind.notes.tint) { $0.window?.interaction.permits(.keyboardFocus, $0) == true }
-      #elseif JOURNAL
-        haruKeyboardFocus(accent: Kind.journal.tint) { $0.window?.interaction.permits(.keyboardFocus, $0) == true }
-      #else
-        haruKeyboardFocus(accent: Kind.tasks.tint) { $0.window?.interaction.permits(.keyboardFocus, $0) == true }
-      #endif
-    }
-  #endif
-
-  /// Configures the semantic accent tokens for a Haru app subtree.
-  func haruDomainTheme(_ kind: Kind) -> some View {
-    environment(\.haruAccent, kind.tint)
-      .environment(\.haruPrimaryFill, kind.stamp)
-  }
-}
-
-struct HaruDivider: View {
-  var body: some View {
-    HaruSemantic.divider.frame(height: HaruMetrics.borderWidth).accessibilityHidden(true)
-  }
+  var subtleBackground: HaruColors.Native { color.withAlphaComponent(0.14) }
 }

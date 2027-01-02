@@ -27,7 +27,7 @@ final class HaruNativeSwitch: NSButton {
     knob.cornerRadius = 6
     mark.alignmentMode = .center
     mark.fontSize = 9
-    mark.foregroundColor = NSColor(HaruColors.canvasInk).cgColor
+    mark.foregroundColor = HaruColors.canvasInk.cgColor
     knob.addSublayer(mark)
     track.addSublayer(knob)
     layer?.addSublayer(track)
@@ -58,7 +58,7 @@ final class HaruNativeSwitch: NSButton {
     let style = NSMutableParagraphStyle()
     style.alignment = alignment
     style.lineBreakMode = .byTruncatingTail
-    let attrs: [NSAttributedString.Key: Any] = [.font: font!, .foregroundColor: NSColor(HaruColors.textPrimary), .paragraphStyle: style]
+    let attrs: [NSAttributedString.Key: Any] = [.font: font!, .foregroundColor: HaruColors.textPrimary, .paragraphStyle: style]
     let height = ceil((title as NSString).size(withAttributes: attrs).height)
     (title as NSString).draw(in: CGRect(x: text.minX, y: round(text.midY - height / 2), width: text.width, height: height),
       withAttributes: attrs)
@@ -78,9 +78,9 @@ final class HaruNativeSwitch: NSButton {
     mark.isHidden = !contrast && !NSWorkspace.shared.accessibilityDisplayShouldDifferentiateWithoutColor
     mark.string = on ? "✓" : "−"
     effectiveAppearance.performAsCurrentDrawingAppearance {
-      track.backgroundColor = (on ? accent : NSColor(HaruColors.surfacePressed)).cgColor
-      track.borderColor = (contrast ? NSColor(HaruColors.textSecondary) : hovered ? accent : NSColor(HaruColors.borderStrong)).cgColor
-      knob.backgroundColor = NSColor(HaruColors.onDarkSurface).cgColor
+      track.backgroundColor = (on ? accent : HaruColors.surfacePressed).cgColor
+      track.borderColor = (contrast ? HaruColors.textSecondary : hovered ? accent : HaruColors.borderStrong).cgColor
+      knob.backgroundColor = HaruColors.onDarkSurface.cgColor
     }
     if animated && start != knob.position && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
       let motion = CABasicAnimation(keyPath: "position")
@@ -102,7 +102,7 @@ final class HaruNativePropertyChip: NSButton {
     effectiveAppearance.performAsCurrentDrawingAppearance {
       guard let layer else { return }
       let selected = state == .on
-      let color = selected ? NSColor(HaruColors.surfaceSelected) : NSColor.clear
+      let color = selected ? HaruColors.surfaceSelected : NSColor.clear
       if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
         let fade = CABasicAnimation(keyPath: "backgroundColor")
         fade.fromValue = layer.presentation()?.backgroundColor ?? layer.backgroundColor
@@ -110,10 +110,10 @@ final class HaruNativePropertyChip: NSButton {
         layer.add(fade, forKey: "selection")
       }
       layer.backgroundColor = color.cgColor
-      layer.borderColor = selected ? NSColor.clear.cgColor : NSColor(HaruColors.borderSubtle).cgColor
+      layer.borderColor = selected ? NSColor.clear.cgColor : HaruColors.borderSubtle.cgColor
       attributedTitle = NSAttributedString(string: title, attributes: [
         .font: font ?? NSFont.systemFont(ofSize: HaruTypography.compactControlSize),
-        .foregroundColor: NSColor(selected ? HaruColors.textPrimary : HaruColors.textSecondary)
+        .foregroundColor: selected ? HaruColors.textPrimary : HaruColors.textSecondary
       ])
     }
   }

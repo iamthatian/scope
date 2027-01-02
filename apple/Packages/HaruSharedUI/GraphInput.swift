@@ -1,16 +1,30 @@
-import SwiftUI
+import CoreGraphics
+import Foundation
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 #if os(iOS)
-import UIKit
 
-struct GraphTouch: UIViewRepresentable {
-  let scene: GraphInteraction
-  let action: (GraphAction) -> Void
-
-  final class Surface: UIView {
-    var graph: GraphTouch?
+enum GraphTouch {
+  final class Surface: UIView, UIContextMenuInteractionDelegate {
+    weak var scene: GraphInteraction?
+    var action: (GraphAction) -> Void = { _ in }
     private var scale: CGFloat?
     private var anchor = CGPoint.zero
+
+    init(scene: GraphInteraction, action: @escaping (GraphAction) -> Void) {
+      self.scene = scene
+      self.action = action
+      super.init(frame: .zero)
+      backgroundColor = .clear
+      isOpaque = false
+      install()
+    }
+
+    required init?(coder: NSCoder) { nil }
 
     func install() {
       let pan = UIPanGestureRecognizer(target: self, action: #selector(moveNode))
@@ -23,34 +37,49 @@ struct GraphTouch: UIViewRepresentable {
       single.require(toFail: double)
       addGestureRecognizer(single)
       addGestureRecognizer(double)
+      addInteraction(UIContextMenuInteraction(delegate: self))
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+      super.willMove(toWindow: newWindow)
+      if newWindow == nil, let scene, scene.dragging {
+        scene.cancel()
+      }
     }
 
     @objc private func tap(_ gesture: UITapGestureRecognizer) {
-      guard let graph else { return }
+      guard let scene else { return }
       let point = gesture.location(in: self)
-      graph.scene.begin(point)
-      graph.scene.finish(point, action: graph.action)
+      scene.begin(point)
+      scene.finish(point, action: action)
     }
+
     @objc private func open(_ gesture: UITapGestureRecognizer) {
-      guard let graph, let key = graph.scene.hit(gesture.location(in: self)) else { return }
-      graph.action(.open(key))
+      guard let scene, let key = scene.hit(gesture.location(in: self)) else { return }
+      action(.open(key))
     }
+
     @objc private func moveNode(_ gesture: UIPanGestureRecognizer) {
-      guard let graph, scale == nil else { return }
+      guard let scene, scale == nil else { return }
       let point = gesture.location(in: self)
       switch gesture.state {
       case .began:
         let delta = gesture.translation(in: self)
-        graph.scene.begin(CGPoint(x: point.x - delta.x, y: point.y - delta.y))
-        graph.scene.drag(point)
-      case .changed: graph.scene.drag(point)
-      case .ended: graph.scene.finish(point, action: graph.action)
-      case .cancelled, .failed: if graph.scene.dragging { graph.scene.cancel() }
-      default: break
+        scene.begin(CGPoint(x: point.x - delta.x, y: point.y - delta.y))
+        scene.drag(point)
+      case .changed:
+        scene.drag(point)
+      case .ended:
+        scene.finish(point, action: action)
+      case .cancelled, .failed:
+        if scene.dragging { scene.cancel() }
+      default:
+        break
       }
     }
+
     @objc private func zoom(_ gesture: UIPinchGestureRecognizer) {
-      guard let scene = graph?.scene else { return }
+      guard let scene else { return }
       if gesture.state == .began {
         if scene.dragging { scene.cancel() }
         scale = scene.camera.scale
@@ -62,50 +91,65 @@ struct GraphTouch: UIViewRepresentable {
       scene.redraw()
       if cancelled || gesture.state == .ended { self.scale = nil }
     }
-  }
-  func makeUIView(context: Context) -> Surface {
-    let view = Surface()
-    view.install()
-    return view
-  }
-  func updateUIView(_ view: Surface, context: Context) { view.graph = self }
-  static func dismantleUIView(_ view: Surface, coordinator: ()) {
-    if let scene = view.graph?.scene, scene.dragging { scene.cancel() }
-    view.graph = nil
+
+    func contextMenuInteraction(
+      _ interaction: UIContextMenuInteraction,
+      configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+      guard let scene else { return nil }
+      let key = scene.hit(location) ?? scene.selection.first
+      guard let key else { return nil }
+      let anchorPoint = scene.hit(location) != nil ? location : scene.midpoint
+      return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+        UIMenu(children: [
+          UIAction(title: String(localized: "Task actions")) { [weak self] _ in
+            self?.action(.menu(key, anchorPoint))
+          }
+        ])
+      }
+    }
   }
 }
 #endif
 
-struct GraphMapInput {
-  let move: (CGPoint) -> Void
-}
-
-#if os(macOS)
-import AppKit
-extension GraphMapInput: NSViewRepresentable {
+enum GraphMapInput {
+  #if os(macOS)
   final class Surface: NSView {
     var move: ((CGPoint) -> Void)?
+
+    init(move: ((CGPoint) -> Void)? = nil) {
+      self.move = move
+      super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
     override var isFlipped: Bool { true }
     override func mouseDown(with event: NSEvent) { move?(convert(event.locationInWindow, from: nil)) }
     override func mouseDragged(with event: NSEvent) { mouseDown(with: event) }
   }
-  func makeNSView(context: Context) -> Surface { Surface() }
-  func updateNSView(_ view: Surface, context: Context) { view.move = move }
-}
-#else
-extension GraphMapInput: UIViewRepresentable {
+  #else
   final class Surface: UIControl {
     var move: ((CGPoint) -> Void)?
+
+    init(move: ((CGPoint) -> Void)? = nil) {
+      self.move = move
+      super.init(frame: .zero)
+      backgroundColor = .clear
+      isOpaque = false
+    }
+
+    required init?(coder: NSCoder) { nil }
+
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
       move?(touch.location(in: self))
       return true
     }
+
     override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
       move?(touch.location(in: self))
       return true
     }
   }
-  func makeUIView(context: Context) -> Surface { Surface() }
-  func updateUIView(_ view: Surface, context: Context) { view.move = move }
+  #endif
 }
-#endif

@@ -1,4 +1,3 @@
-  import SwiftUI
   #if os(macOS)
     import AppKit
   #else
@@ -26,12 +25,12 @@
       }
     }
 
-    var color: Color {
+    var color: HaruColors.Native {
       switch self {
       case .high: HaruColors.priorityHigh
       case .medium: HaruColors.priorityMedium
       case .low: HaruColors.priorityLow
-      case .none: .secondary
+      case .none: HaruColors.statusNeutral
       }
     }
 
@@ -41,7 +40,7 @@
         format.opaque = false
         let image = UIGraphicsImageRenderer(size: CGSize(width: size, height: size), format: format).image { context in
           context.cgContext.setFillColor(UIColor.label.cgColor)
-          context.cgContext.addPath(path(in: CGRect(origin: .zero, size: CGSize(width: size, height: size))).cgPath)
+          context.cgContext.addPath(path(in: CGRect(origin: .zero, size: CGSize(width: size, height: size))))
           context.cgContext.fillPath()
         }
         return image.withRenderingMode(.alwaysTemplate)
@@ -51,23 +50,23 @@
     #if os(macOS)
       var nsColor: NSColor {
         switch self {
-        case .high: NSColor(HaruColors.priorityHigh)
-        case .medium: NSColor(HaruColors.priorityMedium)
-        case .low: NSColor(HaruColors.priorityLow)
+        case .high: HaruColors.priorityHigh
+        case .medium: HaruColors.priorityMedium
+        case .low: HaruColors.priorityLow
         case .none: NSColor.secondaryLabelColor.withAlphaComponent(0.55)
         }
       }
     #endif
 
-    /// Return the stroke outline so SwiftUI and native fill-based renderers
+    /// Return the stroke outline so all native fill-based renderers
     /// share the same 12 pt artwork, even inside a larger menu icon column.
-    func path(in rect: CGRect) -> Path {
+    func path(in rect: CGRect) -> CGPath {
       let scale = min(1, min(rect.width, rect.height) / 12)
-      guard scale > 0 else { return Path() }
+      guard scale > 0 else { return CGMutablePath() }
       func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
         CGPoint(x: rect.midX + x * scale, y: rect.midY + y * scale)
       }
-      var path = Path()
+      let path = CGMutablePath()
       func chevron(tip: CGFloat, ends: CGFloat) {
         path.move(to: point(-4, ends))
         path.addLine(to: point(0, tip))
@@ -87,26 +86,7 @@
         path.move(to: point(1.5, 0))
         path.addLine(to: point(3.75, 0))
       }
-      return path.strokedPath(StrokeStyle(lineWidth: 1.5 * scale, lineCap: .round, lineJoin: .round))
-    }
-  }
-
-  struct TaskPriorityGlyphShape: Shape {
-    let glyph: TaskPriorityGlyph
-
-    func path(in rect: CGRect) -> Path { glyph.path(in: rect) }
-  }
-
-  struct TaskPriorityGlyphView: View {
-    let glyph: TaskPriorityGlyph
-    var size: CGFloat = 12
-    var tint: Color? = nil
-
-    var body: some View {
-      TaskPriorityGlyphShape(glyph: glyph)
-        .fill(tint ?? glyph.color)
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
+      return path.copy(strokingWithWidth: 1.5 * scale, lineCap: .round, lineJoin: .round, miterLimit: 10)
     }
   }
 
@@ -160,7 +140,7 @@
     let isCanceled: Bool
     let interaction: TaskStateInteraction
     let symbol: String
-    let tint: Color
+    let tint: HaruColors.Native
     let accessibilityLabel: String
     let accessibilityHint: String
     let tooltip: String
@@ -196,13 +176,13 @@
           stage: stage,
           defaultActiveStage: defaultOpen ?? stage
         )
-        let tint: Color
+        let tint: HaruColors.Native
         if completed {
           tint = HaruColors.statusDone
         } else if canceled {
           tint = HaruColors.statusNeutral
         } else if stage.id == defaultOpen?.id && stage.category == "ready" {
-          tint = .secondary
+          tint = HaruColors.statusNeutral
         } else {
           tint = stage.tint
         }
@@ -224,9 +204,9 @@
       }
 
       let glyph: TaskLifecycleGlyph = completed ? .completed : (canceled ? .canceled : .checkbox)
-      let tint: Color = completed
+      let tint: HaruColors.Native = completed
         ? HaruColors.statusDone
-        : (canceled ? HaruColors.statusNeutral : .secondary)
+        : (canceled ? HaruColors.statusNeutral : HaruColors.statusNeutral)
       let actionLabel = completed || canceled
         ? String(localized: "Reopen task")
         : String(localized: "Complete task")
@@ -246,292 +226,6 @@
         accessibilityHint: actionLabel,
         tooltip: actionLabel
       )
-    }
-  }
-
-  /// Unified SwiftUI circular task state control.
-  /// - Regular tasks: left-click toggles completion with tactile ring/fill/scale states
-  ///   (never previewing a completed checkmark on hover).
-  /// - Workflow tasks: left-click ALWAYS opens the workflow status picker in every state.
-  struct TaskStateControl: View {
-    @ObservedObject var w: TaskList
-    let row: Todo
-    var size: CGFloat = 15
-    var hitTarget: CGFloat = 24
-    var interactive: Bool = true
-    var disabled: Bool = false
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @SwiftUI.State private var hovered = false
-    @SwiftUI.State private var pressed = false
-    @SwiftUI.State private var settleScale: CGFloat = 1.0
-    @SwiftUI.State private var showingPicker = false
-
-    private var presentation: TaskStatePresentation {
-      w.statePresentation(for: row)
-    }
-
-    private var isRegularCircular: Bool {
-      !presentation.isWorkflow && !presentation.isCanceled
-    }
-
-    private var activeTint: Color {
-      if presentation.isCompleted {
-        return HaruColors.statusDone
-      }
-      if presentation.isCanceled {
-        return HaruColors.secondaryTone(opacity: 0.7)
-      }
-      if presentation.isWorkflow {
-        if hovered && interactive && !disabled {
-          return presentation.tint == .secondary ? Kind.tasks.tint : presentation.tint
-        }
-        return presentation.tint
-      }
-      return (hovered && interactive && !disabled)
-        ? Kind.tasks.tint
-        : HaruColors.secondaryTone(opacity: 0.48)
-    }
-
-    private var hoverFillColor: Color {
-      guard hovered && interactive && !disabled && !presentation.isCompleted && !presentation.isCanceled else {
-        return .clear
-      }
-      return (presentation.isWorkflow && presentation.tint != .secondary ? presentation.tint : Kind.tasks.tint)
-        .opacity(0.14)
-    }
-
-    private var currentScale: CGFloat {
-      guard !reduceMotion else { return 1.0 }
-      if pressed && interactive && !disabled { return 0.88 }
-      return settleScale
-    }
-
-    @ViewBuilder
-    private func glyphBody(for current: TaskStatePresentation) -> some View {
-      if isRegularCircular {
-        ZStack {
-          Circle()
-            .fill(current.isCompleted ? HaruColors.statusDone : hoverFillColor)
-            .scaleEffect(current.isCompleted ? 1.0 : (hovered ? 1.0 : 0.7))
-          Circle()
-            .strokeBorder(activeTint, lineWidth: max(1.35, size * 0.1))
-          if current.isCompleted {
-            Image(systemName: "checkmark")
-              .font(.system(size: max(8, size * 0.56), weight: .bold))
-              .foregroundStyle(Color.white)
-              .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
-          }
-        }
-        .frame(width: size, height: size)
-      } else {
-        ZStack {
-          if hovered && interactive && !disabled && !current.isCompleted && !current.isCanceled {
-            Circle()
-              .fill(hoverFillColor)
-              .frame(width: size + 2, height: size + 2)
-          }
-          Image(systemName: current.symbol)
-            .font(.system(size: size, weight: current.isCompleted ? .semibold : .regular))
-            .foregroundStyle(activeTint)
-        }
-      }
-    }
-
-    var body: some View {
-      let current = presentation
-      let button = Button {
-        guard interactive && !disabled && !row.trashed else { return }
-        switch current.interaction {
-        case .toggleCompletion:
-          w.toggle(row)
-        case .selectWorkflowStatus:
-          showingPicker = true
-        }
-      } label: {
-        glyphBody(for: current)
-          .scaleEffect(currentScale)
-          .frame(width: hitTarget, height: hitTarget)
-          .contentShape(Rectangle())
-          .animation(reduceMotion ? nil : .easeOut(duration: hovered ? 0.10 : 0.12), value: hovered)
-          .animation(reduceMotion ? nil : .easeOut(duration: 0.07), value: pressed)
-          .animation(reduceMotion ? nil : .easeOut(duration: current.isCompleted ? 0.18 : 0.14), value: current.isCompleted)
-      }
-      .buttonStyle(.plain)
-      .disabled(!interactive || disabled || row.trashed)
-      .onHover { hovered = $0 }
-      .simultaneousGesture(
-        DragGesture(minimumDistance: 0)
-          .onChanged { _ in
-            guard interactive && !disabled && !row.trashed else { return }
-            if !pressed { pressed = true }
-          }
-          .onEnded { _ in
-            if pressed { pressed = false }
-          }
-      )
-      .onChange(of: current.isCompleted) { _, nowCompleted in
-        guard !reduceMotion, nowCompleted else {
-          settleScale = 1.0
-          return
-        }
-        withAnimation(.easeOut(duration: 0.09)) {
-          settleScale = 1.06
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
-          withAnimation(.easeOut(duration: 0.09)) {
-            settleScale = 1.0
-          }
-        }
-      }
-      .accessibilityLabel(current.accessibilityLabel)
-      .accessibilityHint(current.accessibilityHint)
-      .haruTooltip(interactive && !row.trashed ? current.tooltip : "")
-
-      button.haruAnchoredPopover(
-        id: "task-status-picker-\(row.id.uuidString)",
-        isPresented: $showingPicker,
-        edge: .bottom
-      ) {
-        TaskStatusPickerPopover(
-          stages: w.availableStages(for: row),
-          currentStageID: current.stage?.id,
-          onSelect: { stage in
-            showingPicker = false
-            if current.stage?.id != stage.id {
-              w.change([row], "stage", .stage(stage))
-            }
-          },
-          onDismiss: {
-            showingPicker = false
-          }
-        )
-      }
-    }
-  }
-
-  /// Keyboard-accessible workflow status picker popover using the canonical stage
-  /// glyph renderer, trailing checkmark on the current status, initial focus on
-  /// the current status, arrow navigation, type-to-select, and Escape dismissal.
-  struct TaskStatusPickerPopover: View {
-    let stages: [Stage]
-    let currentStageID: String?
-    let onSelect: (Stage) -> Void
-    let onDismiss: () -> Void
-
-    @SwiftUI.State private var highlightedIndex: Int = 0
-    @SwiftUI.State private var typeBuffer: String = ""
-    @SwiftUI.State private var lastTypeTime: Date = .distantPast
-    @FocusState private var isFocused: Bool
-
-    var body: some View {
-      VStack(alignment: .leading, spacing: 2) {
-        Text("Change status…")
-          .font(.caption.weight(.medium))
-          .foregroundStyle(.secondary)
-          .padding(.horizontal, 10)
-          .padding(.top, 6)
-          .padding(.bottom, 4)
-
-        ForEach(Array(stages.enumerated()), id: \.element.id) { index, stage in
-          let isCurrent = stage.id == currentStageID
-          let isHighlighted = index == highlightedIndex
-          Button {
-            onSelect(stage)
-          } label: {
-            HStack(spacing: 8) {
-              Image(systemName: stage.symbol)
-                .font(.system(size: 13, weight: stage.category == "done" ? .semibold : .regular))
-                .foregroundStyle(stage.category == "ready" && stage.id == "ready" ? Color.secondary : stage.tint)
-                .frame(width: 16, alignment: .center)
-              Text(stage.name)
-                .font(.system(size: 13))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-              Spacer(minLength: 12)
-              if isCurrent {
-                Image(systemName: "checkmark")
-                  .font(.system(size: 11, weight: .semibold))
-                  .foregroundStyle(Kind.tasks.tint)
-              }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-              RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(isHighlighted ? HaruColors.surfaceHover : .clear)
-            )
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .onHover { inside in
-            if inside { highlightedIndex = index }
-          }
-          .accessibilityLabel(isCurrent ? String(localized: "\(stage.name), current status") : stage.name)
-        }
-
-        #if os(macOS)
-        Divider()
-          .padding(.vertical, 4)
-        HStack(spacing: 10) {
-          Text("↑ ↓ Navigate")
-          Text("↵ Apply")
-          Text("Esc Close")
-        }
-        .font(.system(size: 10.5))
-        .foregroundStyle(.tertiary)
-        .padding(.horizontal, 10)
-        .padding(.bottom, 6)
-        #endif
-      }
-      .padding(6)
-      .frame(minWidth: 210)
-      .focusable()
-      .focused($isFocused)
-      .onAppear {
-        if let currentStageID, let idx = stages.firstIndex(where: { $0.id == currentStageID }) {
-          highlightedIndex = idx
-        } else {
-          highlightedIndex = 0
-        }
-        isFocused = true
-      }
-      #if os(macOS)
-      .onKeyPress(.upArrow) {
-        guard !stages.isEmpty else { return .ignored }
-        highlightedIndex = (highlightedIndex - 1 + stages.count) % stages.count
-        return .handled
-      }
-      .onKeyPress(.downArrow) {
-        guard !stages.isEmpty else { return .ignored }
-        highlightedIndex = (highlightedIndex + 1) % stages.count
-        return .handled
-      }
-      .onKeyPress(.return) {
-        guard stages.indices.contains(highlightedIndex) else { return .ignored }
-        onSelect(stages[highlightedIndex])
-        return .handled
-      }
-      .onKeyPress(.escape) {
-        onDismiss()
-        return .handled
-      }
-      .onKeyPress(characters: .alphanumerics) { press in
-        let now = Date()
-        if now.timeIntervalSince(lastTypeTime) > 0.7 {
-          typeBuffer = ""
-        }
-        lastTypeTime = now
-        typeBuffer += press.characters.lowercased()
-        if let idx = stages.firstIndex(where: { $0.name.lowercased().hasPrefix(typeBuffer) })
-          ?? stages.firstIndex(where: { $0.name.lowercased().contains(typeBuffer) })
-        {
-          highlightedIndex = idx
-          return .handled
-        }
-        return .ignored
-      }
-      #endif
     }
   }
 
@@ -598,7 +292,7 @@
     }
 
     #if os(iOS)
-      static func uiImage(size: CGFloat = 12, color: UIColor = UIColor(HaruColors.statusBlocked)) -> UIImage {
+      static func uiImage(size: CGFloat = 12, color: UIColor = HaruColors.statusBlocked) -> UIImage {
         let format = UIGraphicsImageRendererFormat.default()
         format.opaque = false
         return UIGraphicsImageRenderer(size: CGSize(width: size, height: size), format: format).image { ctx in
@@ -699,7 +393,7 @@
         let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
           guard let context = NSGraphicsContext.current?.cgContext else { return false }
           context.setFillColor(glyph.nsColor.cgColor)
-          context.addPath(glyph.path(in: rect).cgPath)
+          context.addPath(glyph.path(in: rect))
           context.fillPath()
           return true
         }
@@ -708,7 +402,7 @@
         return image
       }
 
-      static func blocked(size: CGFloat = 12, tint: NSColor = NSColor(HaruColors.statusBlocked), dark: Bool = false) -> NSImage {
+      static func blocked(size: CGFloat = 12, tint: NSColor = HaruColors.statusBlocked, dark: Bool = false) -> NSImage {
         let key = "blocked-\(Int(size * 10))-\(dark ? 1 : 0)-\(tint.hash)"
         if let cached = cache[key] { return cached }
         let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in

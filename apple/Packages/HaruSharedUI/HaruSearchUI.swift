@@ -1,4 +1,4 @@
-import SwiftUI
+import Foundation
 #if os(macOS)
   import AppKit
 
@@ -102,69 +102,6 @@ import SwiftUI
     }
   }
 
-  /// SwiftUI wrapper around `HaruSearchNSTextField`.
-  struct HaruSearchInputField: NSViewRepresentable {
-    @Binding var text: String
-    var placeholder: String
-    var focusNonce: Int
-    var onFocusChanged: ((Bool) -> Void)? = nil
-    var onCommand: (SearchAction) -> Bool
-
-    func makeCoordinator() -> Coordinator {
-      Coordinator(self)
-    }
-
-    func makeNSView(context: Context) -> HaruSearchNSTextField {
-      let field = HaruSearchNSTextField()
-      field.placeholderString = placeholder
-      field.stringValue = text
-      field.setAccessibilityLabel(placeholder)
-      field.onTextChanged = { newValue in
-        if context.coordinator.parent.text != newValue {
-          context.coordinator.parent.text = newValue
-        }
-      }
-      field.onFocusChanged = { focused in
-        context.coordinator.parent.onFocusChanged?(focused)
-      }
-      field.onCommand = { action in
-        context.coordinator.parent.onCommand(action)
-      }
-      context.coordinator.lastFocusNonce = focusNonce
-      DispatchQueue.main.async {
-        field.focusAndSelectAll()
-      }
-      return field
-    }
-
-    func updateNSView(_ nsView: HaruSearchNSTextField, context: Context) {
-      context.coordinator.parent = self
-      if nsView.placeholderString != placeholder {
-        nsView.placeholderString = placeholder
-      }
-      let editor = nsView.currentEditor() as? NSTextView
-      let composing = editor?.hasMarkedText() == true
-      if !composing && nsView.stringValue != text {
-        nsView.stringValue = text
-      }
-      if context.coordinator.lastFocusNonce != focusNonce {
-        context.coordinator.lastFocusNonce = focusNonce
-        DispatchQueue.main.async {
-          nsView.focusAndSelectAll()
-        }
-      }
-    }
-
-    final class Coordinator {
-      var parent: HaruSearchInputField
-      var lastFocusNonce: Int = -1
-
-      init(_ parent: HaruSearchInputField) {
-        self.parent = parent
-      }
-    }
-  }
-
   // MARK: - VoiceOver Throttled Announcement
 
   @MainActor
@@ -193,21 +130,8 @@ import SwiftUI
 
   // MARK: - Document Find Bar (Pane-Anchored, Minimal)
 
-  /// The pane supplies the anchor. AppKit keeps both field editors mounted as
+  /// Native AppKit document find & replace bar. Keeps both field editors mounted as
   /// matches, validation and replacement availability change.
-  struct HaruDocumentFindBar: NSViewRepresentable {
-    @ObservedObject var session: DocumentFindSession
-    var tint: Color = .accentColor
-
-    func makeNSView(context: Context) -> DocumentFindView { DocumentFindView() }
-    func updateNSView(_ view: DocumentFindView, context: Context) {
-      view.update(session, tint: NSColor(tint))
-    }
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: DocumentFindView, context: Context) -> CGSize? {
-      nsView.measure(min(320, proposal.width ?? 320))
-    }
-  }
-
   final class DocumentFindView: NSView {
     override var isFlipped: Bool { true }
     private weak var session: DocumentFindSession?
@@ -290,22 +214,42 @@ import SwiftUI
     @objc private func showOptions() {
       query.menu?.popUp(positioning: nil, at: NSPoint(x: 0, y: 0), in: options)
     }
+    @objc private func toggleCaseSensitive() {
+      session?.options.caseSensitive.toggle()
+      session?.optionsChanged()
+    }
+    @objc private func toggleWholeWord() {
+      session?.options.wholeWord.toggle()
+      session?.optionsChanged()
+    }
+    @objc private func toggleRegularExpression() {
+      session?.options.regularExpression.toggle()
+      session?.optionsChanged()
+    }
+    @objc private func toggleReplaceField() {
+      session?.toggleReplace()
+    }
 
     private func menu(_ session: DocumentFindSession) -> NSMenu {
-      func option(_ name: String, _ key: WritableKeyPath<SearchOptions, Bool>) -> NativeChoice.Item {
-        .init(title: name, checked: session.options[keyPath: key]) { [weak session] in
-          session?.options[keyPath: key].toggle()
-          session?.optionsChanged()
-        }
+      let menu = NSMenu(title: "Find")
+      menu.autoenablesItems = false
+      func addOption(_ title: String, checked: Bool, action: Selector) {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.state = checked ? .on : .off
+        menu.addItem(item)
       }
-      var items = [option(String(localized: "Match Case"), \.caseSensitive),
-                   option(String(localized: "Whole Word"), \.wholeWord),
-                   option(String(localized: "Regular Expression"), \.regularExpression)]
+      addOption(String(localized: "Match Case"), checked: session.options.caseSensitive, action: #selector(toggleCaseSensitive))
+      addOption(String(localized: "Whole Word"), checked: session.options.wholeWord, action: #selector(toggleWholeWord))
+      addOption(String(localized: "Regular Expression"), checked: session.options.regularExpression, action: #selector(toggleRegularExpression))
       if session.canReplace {
+        menu.addItem(.separator())
         let title = session.isReplacePresented ? String(localized: "Hide Replace") : String(localized: "Find and Replace…")
-        items.append(.init(title: title) { [weak session] in session?.toggleReplace() })
+        let item = NSMenuItem(title: title, action: #selector(toggleReplaceField), keyEquivalent: "")
+        item.target = self
+        menu.addItem(item)
       }
-      return NativeChoice(label: "Find", title: "", items: items).makeMenu()
+      return menu
     }
 
     func update(_ model: DocumentFindSession, tint: NSColor) {
@@ -384,71 +328,10 @@ import SwiftUI
     }
   }
 
-  // MARK: - Collection Find Bar (SwiftUI Header-Embedded, Linear-Style)
+  // MARK: - Collection Find Bar (AppKit Header-Embedded for TaskToolbar / Notes / Journal)
 
-  /// Minimal header-embedded collection filter bar for SwiftUI views (Notes list, Journal, Tasks secondary views).
-  struct HaruCollectionSearchBar: View {
-    @Binding var query: String
-    let matchCount: Int
-    let focusNonce: Int
-    var placeholder: String = "Find in view…"
-    var tint: Color = .accentColor
-    var width: CGFloat = 204
-    let onCommand: (SearchAction) -> Bool
-    let onClose: () -> Void
-
-    @SwiftUI.State private var isFocused = false
-
-    var body: some View {
-      HStack(spacing: 4) {
-        Image(systemName: "magnifyingglass")
-          .font(.system(size: 12.5, weight: .medium))
-          .foregroundStyle(isFocused ? HaruColors.textSecondary : HaruColors.textTertiary)
-          .padding(.leading, 7)
-          .accessibilityHidden(true)
-
-        HaruSearchInputField(
-          text: $query,
-          placeholder: placeholder,
-          focusNonce: focusNonce,
-          onFocusChanged: { isFocused = $0 },
-          onCommand: onCommand
-        )
-        .frame(maxWidth: .infinity)
-
-        if !query.isEmpty {
-          Text(verbatim: String(matchCount))
-            .font(.system(size: 11.5, weight: .regular).monospacedDigit())
-            .foregroundStyle(HaruColors.textTertiary)
-            .frame(minWidth: 22, alignment: .trailing)
-            .accessibilityLabel("\(matchCount) matches")
-        }
-
-        NativeChoice(label: "Close Find", title: "", symbol: "xmark", action: onClose)
-          .frame(width: 24, height: 24)
-        .accessibilityLabel("Close Find")
-        .haruTooltip("Close Find")
-        .padding(.trailing, 2)
-      }
-      .frame(width: width, height: 28)
-      .background(
-        HaruColors.surfaceInput,
-        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-      )
-      .overlay(
-        RoundedRectangle(cornerRadius: 7, style: .continuous)
-          .strokeBorder(
-            isFocused ? tint.opacity(0.55) : HaruColors.primaryTone(opacity: 0.12),
-            lineWidth: isFocused ? 1.25 : 1
-          )
-      )
-    }
-  }
-
-  // MARK: - Collection Find Bar (AppKit Header-Embedded for TaskToolbar)
-
-  /// Native AppKit inline search control embedded directly in `TaskToolbar` when Find-in-View
-  /// is active in Tasks List, Board, or Matrix.
+  /// Native AppKit inline search control embedded directly in toolbars when Find-in-View
+  /// is active in Notes, Journal, or Tasks List, Board, and Matrix.
   final class HaruAppKitCollectionSearchField: NSView {
     let textField = HaruSearchNSTextField()
     private let iconView = NSImageView()

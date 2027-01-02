@@ -3,6 +3,8 @@ import Foundation
 import ImageIO
 #if os(macOS)
   import AppKit
+#elseif os(iOS)
+  import UIKit
 #endif
 import UniformTypeIdentifiers
 
@@ -128,6 +130,9 @@ private actor SearchWorker {
 #endif
 
 @MainActor class Library<Record: Entity>: ObservableObject {
+  #if os(iOS)
+    weak var presentationController: UIViewController?
+  #endif
   private let editorDocuments = NSMapTable<NSUUID, EditorSession.DocumentState>.strongToWeakObjects()
 
   // A refused publication never acquires the revision of the last accepted
@@ -1415,6 +1420,9 @@ private actor SearchWorker {
     }
   }
   var filtersLocally: Bool { false }
+  /// Rows shown by the main list under the active search and filters.
+  /// App models override this with their own ranking and section rules.
+  var visible: [Record] { items.filter { !$0.trashed } }
   func refreshSearch() {
     pendingSearch?.cancel()
     pendingSearch = nil

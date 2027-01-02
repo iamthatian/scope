@@ -1,5 +1,10 @@
 #if TASKS
-  import SwiftUI
+  import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
   struct TaskSection: Identifiable {
     let day: Date?
@@ -396,22 +401,6 @@
     var summary: String { row.taskDate?.label ?? "" }
   }
 
-  struct TaskSummary: View {
-    let row: Todo
-    let scope: Scope
-    var sectionDate: Date? = nil
-    var body: some View {
-      let dates = TaskDates(row: row, scope: scope, sectionDate: sectionDate)
-      let overdue = dates.overdue
-      let text = dates.summary
-      if !text.isEmpty {
-        Text(text).font(.callout)
-          .foregroundStyle(overdue ? HaruColors.statusOverdue : .secondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-    }
-  }
-
   struct CalendarEventDropPayload: Equatable {
     let title: String
     let start: Date?
@@ -446,42 +435,6 @@
       let duration = components.queryItems?.first(where: { $0.name == "duration" })?.value
         .flatMap(Int.init)
       return CalendarEventDropPayload(title: title, start: start, duration: duration)
-    }
-  }
-
-  struct TaskDragPreview: View {
-    let title: String
-    var count: Int = 1
-    var icon: String = "circle"
-    var tint: Color = Kind.tasks.tint
-
-    var body: some View {
-      HStack(spacing: 7) {
-        Image(systemName: icon)
-          .font(.system(size: 12, weight: .semibold))
-          .foregroundStyle(tint)
-        Text(title)
-          .font(.system(size: 12.5, weight: .medium))
-          .foregroundStyle(.primary)
-          .lineLimit(1)
-          .frame(maxWidth: 240, alignment: .leading)
-        if count > 1 {
-          Text("+\(count - 1)")
-            .font(.system(size: 11, weight: .semibold).monospacedDigit())
-            .foregroundStyle(HaruColors.onPrimaryAction)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(tint, in: Capsule())
-        }
-      }
-      .padding(.horizontal, 10)
-      .padding(.vertical, 6)
-      .background(.regularMaterial, in: .rect(cornerRadius: 8))
-      .overlay(
-        RoundedRectangle(cornerRadius: 8)
-          .stroke(tint.opacity(0.35), lineWidth: 1)
-      )
-      .shadow(color: HaruColors.blackOverlay(opacity: 0.14), radius: 6, y: 2)
     }
   }
 

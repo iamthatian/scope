@@ -1,5 +1,10 @@
 #if TASKS
-import SwiftUI
+import Foundation
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 struct HabitProgress: Identifiable {
   let record: CollectionRecord
@@ -219,75 +224,558 @@ private extension Date {
   }
 }
 
-struct HabitListControl: View {
-  let catalog: Catalog
-  @Binding var selection: String?
+#if os(macOS)
+final class HabitListControl: NSView {
+  private let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+  private var ids: [String] = []
+  private let onChange: (String?) -> Void
 
-  var body: some View {
+  init(catalog: Catalog, selection: String?, onChange: @escaping (String?) -> Void) {
+    self.onChange = onChange
+    super.init(frame: .zero)
+    popup.font = HaruTypography.compactControl
+    popup.setAccessibilityLabel(String(localized: "List"))
+    popup.target = self
+    popup.action = #selector(selected)
+    popup.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(popup)
+    NSLayoutConstraint.activate([
+      popup.leadingAnchor.constraint(equalTo: leadingAnchor),
+      popup.trailingAnchor.constraint(equalTo: trailingAnchor),
+      popup.topAnchor.constraint(equalTo: topAnchor),
+      popup.bottomAnchor.constraint(equalTo: bottomAnchor),
+      heightAnchor.constraint(greaterThanOrEqualToConstant: HaruMetrics.compactControlHeight),
+    ])
+    update(catalog: catalog, selection: selection)
+  }
+  required init?(coder: NSCoder) { nil }
+
+  func update(catalog: Catalog, selection: String?) {
     let lists = catalog.groups(.project)
-    let options = [HaruSelectionOption(id: "", title: String(localized: "No list"))]
-      + lists.map { HaruSelectionOption(id: $0.id, title: catalog.label($0.id)) }
-    HaruSelect(label: "List", selection: selection ?? "", options: options,
-      searchable: lists.count > 8, allowNesting: true) { selection = $0.isEmpty ? nil : $0 }
+    ids = [""] + lists.map(\.id)
+    let titles = [String(localized: "No list")] + lists.map { catalog.label($0.id) }
+    popup.removeAllItems()
+    popup.addItems(withTitles: titles)
+    let target = selection ?? ""
+    if let index = ids.firstIndex(of: target) { popup.selectItem(at: index) }
+  }
+
+  @objc private func selected() {
+    let index = popup.indexOfSelectedItem
+    guard ids.indices.contains(index) else { return }
+    let value = ids[index]
+    onChange(value.isEmpty ? nil : value)
   }
 }
 
-struct HabitGoalControl: View {
-  @Binding var goal: HabitGoal
-  var creating = false
-  var onCommit: (() -> Void)?
-  @SwiftUI.State private var open = false
-  @SwiftUI.State private var popoverID = UUID().uuidString
+final class HabitGoalControl: NSView, NSPopoverDelegate {
+  private var goal: HabitGoal
+  private let creating: Bool
+  private let onChange: ((HabitGoal) -> Void)?
+  private let onCommit: ((HabitGoal) -> Void)?
+  private let button: BoardButton
+  private var popover: NSPopover?
 
-  var body: some View {
-    NativeChoice(label: "Schedule", title: goal.label, symbol: creating ? "repeat" : nil, action: { open.toggle() })
-    .onChange(of: open) { if !open { onCommit?() } }
-    .haruAnchoredPopover(id: "habit-goal-\(popoverID)", isPresented: $open) {
-      VStack(alignment: .leading, spacing: 14) {
-        if creating {
-          HaruDatePicker(label: "Start date", date: HabitGoal.localDate(goal.from)) {
-            goal.from = HabitGoal.dayKey($0)
-          }
-        }
-        HaruSelect(label: "Schedule", selection: goal.schedule, options: [
-          HaruSelectionOption(id: .daily, title: String(localized: "Daily")),
-          HaruSelectionOption(id: .weekdays, title: String(localized: "Specific days")),
-          HaruSelectionOption(id: .weekly, title: String(localized: "Weekly goal")),
-        ], expand: true, allowNesting: true) { schedule in
-          guard goal.schedule != schedule else { return }
-          goal.schedule = schedule
-          goal.weekdays = goal.schedule == .weekdays ? [Calendar.current.component(.weekday, from: Date())] : []
-        }
-        if goal.schedule == .weekdays {
-          let calendar = Calendar.current
-          HStack {
-            ForEach(0..<7, id: \.self) { offset in
-              let day = (calendar.firstWeekday - 1 + offset) % 7 + 1
-              let chosen = goal.weekdays.contains(day)
-              Button(calendar.veryShortWeekdaySymbols[day - 1]) {
-                if chosen {
-                  if goal.weekdays.count > 1 { goal.weekdays.removeAll { $0 == day } }
-                } else { goal.weekdays.append(day) }
-              }
-              .buttonStyle(.bordered).tint(chosen ? Kind.tasks.tint : .secondary)
-              .accessibilityLabel(calendar.weekdaySymbols[day - 1])
-              .accessibilityAddTraits(chosen ? .isSelected : [])
-            }
-          }
-        }
-        HStack {
-          Text("Target")
-          HabitTargetField(value: $goal.target).frame(width: 72)
-          HaruSelect(label: "Unit", selection: goal.unit, options: [
-            HaruSelectionOption(id: .count, title: String(localized: "Check-ins")),
-            HaruSelectionOption(id: .minutes, title: String(localized: "Minutes")),
-          ], allowNesting: true) { goal.unit = $0 }
-        }
-        NativeChoice(label: "Done", title: "Done", action: { open = false }).frame(maxWidth: .infinity, alignment: .trailing)
-      }.environment(\.nativeInspectorControls, true).padding().frame(width: 280)
+  init(goal: HabitGoal, creating: Bool = false, onChange: ((HabitGoal) -> Void)? = nil, onCommit: ((HabitGoal) -> Void)? = nil) {
+    self.goal = goal
+    self.creating = creating
+    self.onChange = onChange
+    self.onCommit = onCommit
+    self.button = BoardButton(goal.label, symbol: creating ? "repeat" : nil) {}
+    super.init(frame: .zero)
+    button.font = HaruTypography.compactControl
+    button.contentTintColor = HaruColors.textPrimary
+    button.setAccessibilityLabel(String(localized: "Schedule"))
+    button.click = { [weak self] in self?.togglePopover() }
+    button.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(button)
+    NSLayoutConstraint.activate([
+      button.leadingAnchor.constraint(equalTo: leadingAnchor),
+      button.trailingAnchor.constraint(equalTo: trailingAnchor),
+      button.topAnchor.constraint(equalTo: topAnchor),
+      button.bottomAnchor.constraint(equalTo: bottomAnchor),
+      heightAnchor.constraint(greaterThanOrEqualToConstant: HaruMetrics.compactControlHeight),
+    ])
+  }
+  required init?(coder: NSCoder) { nil }
+
+  func update(_ next: HabitGoal) {
+    goal = next
+    button.title = goal.label
+  }
+
+  private func togglePopover() {
+    if let popover, popover.isShown {
+      popover.close()
+      return
+    }
+    let controller = HabitGoalEditorController(goal: goal, creating: creating, onUpdate: { [weak self] updated in
+      guard let self else { return }
+      self.goal = updated
+      self.button.title = updated.label
+      self.onChange?(updated)
+    }, onDone: { [weak self] in
+      self?.popover?.close()
+    })
+    let popup = NSPopover()
+    popup.behavior = .transient
+    popup.delegate = self
+    popup.contentViewController = controller
+    popup.contentSize = controller.preferredContentSize
+    popover = popup
+    popup.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
+  }
+
+  func popoverDidClose(_ notification: Notification) {
+    if notification.object as? NSPopover === popover {
+      popover = nil
+      onCommit?(goal)
     }
   }
 }
+
+private final class HabitGoalEditorController: NSViewController, NSTextFieldDelegate {
+  private var goal: HabitGoal
+  private let creating: Bool
+  private let onUpdate: (HabitGoal) -> Void
+  private let onDone: () -> Void
+  private let stack = NSStackView()
+  private let weekdayRow = NSStackView()
+  private var weekdayButtons: [(day: Int, button: NSButton)] = []
+  private let targetField = NSTextField()
+  private let schedulePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+  private let unitPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+  private let schedules: [HabitGoal.Schedule] = [.daily, .weekdays, .weekly]
+  private let units: [HabitGoal.Unit] = [.count, .minutes]
+
+  init(goal: HabitGoal, creating: Bool, onUpdate: @escaping (HabitGoal) -> Void, onDone: @escaping () -> Void) {
+    self.goal = goal
+    self.creating = creating
+    self.onUpdate = onUpdate
+    self.onDone = onDone
+    super.init(nibName: nil, bundle: nil)
+    preferredContentSize = CGSize(width: 280, height: creating ? 260 : 216)
+  }
+  required init?(coder: NSCoder) { nil }
+
+  override func loadView() {
+    let root = DesktopSurface(HaruColors.surfacePopover)
+    root.frame = CGRect(origin: .zero, size: preferredContentSize)
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 12
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    root.addSubview(stack)
+    NSLayoutConstraint.activate([
+      stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+      stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+      stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
+      stack.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -16),
+    ])
+
+    if creating {
+      let startRow = NSStackView()
+      startRow.orientation = .horizontal
+      startRow.spacing = 8
+      let startLabel = NSTextField(labelWithString: String(localized: "Start date"))
+      startLabel.font = HaruTypography.propertyLabel
+      startLabel.textColor = HaruColors.textSecondary
+      let picker = NSDatePicker()
+      picker.datePickerElements = .yearMonthDay
+      picker.datePickerStyle = .textFieldAndStepper
+      picker.dateValue = HabitGoal.localDate(goal.from) ?? Date()
+      picker.target = self
+      picker.action = #selector(startChanged(_:))
+      startRow.addArrangedSubview(startLabel)
+      startRow.addArrangedSubview(picker)
+      stack.addArrangedSubview(startRow)
+    }
+
+    schedulePopup.addItems(withTitles: [
+      String(localized: "Daily"),
+      String(localized: "Specific days"),
+      String(localized: "Weekly goal"),
+    ])
+    schedulePopup.setAccessibilityLabel(String(localized: "Schedule"))
+    schedulePopup.selectItem(at: schedules.firstIndex(of: goal.schedule) ?? 0)
+    schedulePopup.target = self
+    schedulePopup.action = #selector(scheduleChanged)
+    stack.addArrangedSubview(schedulePopup)
+    schedulePopup.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+    weekdayRow.orientation = .horizontal
+    weekdayRow.spacing = 4
+    let calendar = Calendar.current
+    for offset in 0..<7 {
+      let day = (calendar.firstWeekday - 1 + offset) % 7 + 1
+      let btn = NSButton(title: calendar.veryShortWeekdaySymbols[day - 1], target: self, action: #selector(toggleWeekday(_:)))
+      btn.tag = day
+      btn.bezelStyle = .rounded
+      btn.setButtonType(.pushOnPushOff)
+      btn.setAccessibilityLabel(calendar.weekdaySymbols[day - 1])
+      weekdayButtons.append((day, btn))
+      weekdayRow.addArrangedSubview(btn)
+    }
+    stack.addArrangedSubview(weekdayRow)
+
+    let targetRow = NSStackView()
+    targetRow.orientation = .horizontal
+    targetRow.alignment = .centerY
+    targetRow.spacing = 8
+    let targetLabel = NSTextField(labelWithString: String(localized: "Target"))
+    targetLabel.font = HaruTypography.propertyLabel
+    targetLabel.textColor = HaruColors.textPrimary
+    targetField.stringValue = goal.target.formatted(.number.grouping(.never))
+    targetField.placeholderString = String(localized: "Target")
+    targetField.bezelStyle = .roundedBezel
+    targetField.font = HaruTypography.input
+    targetField.delegate = self
+    targetField.widthAnchor.constraint(equalToConstant: 72).isActive = true
+    unitPopup.addItems(withTitles: [String(localized: "Check-ins"), String(localized: "Minutes")])
+    unitPopup.setAccessibilityLabel(String(localized: "Unit"))
+    unitPopup.selectItem(at: units.firstIndex(of: goal.unit) ?? 0)
+    unitPopup.target = self
+    unitPopup.action = #selector(unitChanged)
+    targetRow.addArrangedSubview(targetLabel)
+    targetRow.addArrangedSubview(targetField)
+    targetRow.addArrangedSubview(unitPopup)
+    stack.addArrangedSubview(targetRow)
+
+    let done = NSButton(title: String(localized: "Done"), target: self, action: #selector(doneTapped))
+    done.bezelStyle = .rounded
+    done.keyEquivalent = "\r"
+    let footer = NSStackView(views: [NSView(), done])
+    footer.orientation = .horizontal
+    stack.addArrangedSubview(footer)
+    footer.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+    refreshWeekdays()
+    view = root
+  }
+
+  private func refreshWeekdays() {
+    weekdayRow.isHidden = goal.schedule != .weekdays
+    for (day, btn) in weekdayButtons {
+      let chosen = goal.weekdays.contains(day)
+      btn.state = chosen ? .on : .off
+      btn.bezelColor = chosen ? HaruColors.nativeAccent : nil
+    }
+  }
+
+  @objc private func startChanged(_ sender: NSDatePicker) {
+    goal.from = HabitGoal.dayKey(sender.dateValue)
+    onUpdate(goal)
+  }
+
+  @objc private func scheduleChanged() {
+    let idx = schedulePopup.indexOfSelectedItem
+    guard schedules.indices.contains(idx) else { return }
+    let schedule = schedules[idx]
+    guard goal.schedule != schedule else { return }
+    goal.schedule = schedule
+    goal.weekdays = schedule == .weekdays ? [Calendar.current.component(.weekday, from: Date())] : []
+    refreshWeekdays()
+    onUpdate(goal)
+  }
+
+  @objc private func toggleWeekday(_ sender: NSButton) {
+    let day = sender.tag
+    if goal.weekdays.contains(day) {
+      if goal.weekdays.count > 1 { goal.weekdays.removeAll { $0 == day } }
+    } else {
+      goal.weekdays.append(day)
+    }
+    refreshWeekdays()
+    onUpdate(goal)
+  }
+
+  func controlTextDidChange(_ notification: Notification) {
+    if let number = try? Int(targetField.stringValue, format: .number.grouping(.never), lenient: false) {
+      goal.target = min(99999, max(1, number))
+      onUpdate(goal)
+    }
+  }
+
+  @objc private func unitChanged() {
+    let idx = unitPopup.indexOfSelectedItem
+    guard units.indices.contains(idx) else { return }
+    goal.unit = units[idx]
+    onUpdate(goal)
+  }
+
+  @objc private func doneTapped() { onDone() }
+}
+#else
+final class HabitListControl: UIView {
+  private let button = UIButton(type: .system)
+  private let onChange: (String?) -> Void
+
+  init(catalog: Catalog, selection: String?, onChange: @escaping (String?) -> Void) {
+    self.onChange = onChange
+    super.init(frame: .zero)
+    button.accessibilityLabel = String(localized: "List")
+    button.showsMenuAsPrimaryAction = true
+    button.changesSelectionAsPrimaryAction = true
+    button.contentHorizontalAlignment = .leading
+    button.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(button)
+    NSLayoutConstraint.activate([
+      button.leadingAnchor.constraint(equalTo: leadingAnchor),
+      button.trailingAnchor.constraint(equalTo: trailingAnchor),
+      button.topAnchor.constraint(equalTo: topAnchor),
+      button.bottomAnchor.constraint(equalTo: bottomAnchor),
+      heightAnchor.constraint(greaterThanOrEqualToConstant: HaruMetrics.minHitTarget),
+    ])
+    update(catalog: catalog, selection: selection)
+  }
+  required init?(coder: NSCoder) { nil }
+
+  func update(catalog: Catalog, selection: String?) {
+    let lists = catalog.groups(.project)
+    let current = selection ?? ""
+    var actions = [UIAction(title: String(localized: "No list"), state: current.isEmpty ? .on : .off) { [weak self] _ in
+      self?.onChange(nil)
+    }]
+    for list in lists {
+      let id = list.id
+      actions.append(UIAction(title: catalog.label(id), state: current == id ? .on : .off) { [weak self] _ in
+        self?.onChange(id)
+      })
+    }
+    button.menu = UIMenu(children: actions)
+  }
+}
+
+final class HabitGoalControl: UIView {
+  private var goal: HabitGoal
+  private let creating: Bool
+  private let onChange: ((HabitGoal) -> Void)?
+  private let onCommit: ((HabitGoal) -> Void)?
+  private let button = UIButton(type: .system)
+
+  init(goal: HabitGoal, creating: Bool = false, onChange: ((HabitGoal) -> Void)? = nil, onCommit: ((HabitGoal) -> Void)? = nil) {
+    self.goal = goal
+    self.creating = creating
+    self.onChange = onChange
+    self.onCommit = onCommit
+    super.init(frame: .zero)
+    var config = UIButton.Configuration.plain()
+    config.title = goal.label
+    if creating { config.image = UIImage(systemName: "repeat"); config.imagePadding = 6 }
+    config.baseForegroundColor = HaruColors.textPrimary
+    button.configuration = config
+    button.contentHorizontalAlignment = .leading
+    button.accessibilityLabel = String(localized: "Schedule")
+    button.addTarget(self, action: #selector(presentEditor), for: .touchUpInside)
+    button.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(button)
+    NSLayoutConstraint.activate([
+      button.leadingAnchor.constraint(equalTo: leadingAnchor),
+      button.trailingAnchor.constraint(equalTo: trailingAnchor),
+      button.topAnchor.constraint(equalTo: topAnchor),
+      button.bottomAnchor.constraint(equalTo: bottomAnchor),
+      heightAnchor.constraint(greaterThanOrEqualToConstant: HaruMetrics.minHitTarget),
+    ])
+  }
+  required init?(coder: NSCoder) { nil }
+
+  func update(_ next: HabitGoal) {
+    goal = next
+    var config = button.configuration ?? .plain()
+    config.title = goal.label
+    button.configuration = config
+  }
+
+  @objc private func presentEditor() {
+    var next: UIResponder? = self
+    while let responder = next, !(responder is UIViewController) { next = responder.next }
+    guard let parent = next as? UIViewController, parent.presentedViewController == nil else { return }
+    let editor = HabitGoalEditorController(goal: goal, creating: creating, onUpdate: { [weak self] updated in
+      guard let self else { return }
+      self.update(updated)
+      self.onChange?(updated)
+    }, onCommit: { [weak self] finalGoal in
+      guard let self else { return }
+      self.update(finalGoal)
+      self.onCommit?(finalGoal)
+    })
+    editor.popoverPresentationController?.sourceView = button
+    editor.popoverPresentationController?.sourceRect = button.bounds
+    parent.present(editor, animated: true)
+  }
+}
+
+private final class HabitGoalEditorController: UIViewController, UIPopoverPresentationControllerDelegate {
+  private var goal: HabitGoal
+  private let creating: Bool
+  private let onUpdate: (HabitGoal) -> Void
+  private let onCommit: (HabitGoal) -> Void
+  private let weekdayRow = UIStackView()
+  private var weekdayButtons: [(day: Int, button: UIButton)] = []
+  private let targetField = UITextField()
+  private let scheduleButton = UIButton(type: .system)
+  private let unitButton = UIButton(type: .system)
+  private let schedules: [(HabitGoal.Schedule, String)] = [
+    (.daily, String(localized: "Daily")),
+    (.weekdays, String(localized: "Specific days")),
+    (.weekly, String(localized: "Weekly goal")),
+  ]
+  private let units: [(HabitGoal.Unit, String)] = [
+    (.count, String(localized: "Check-ins")),
+    (.minutes, String(localized: "Minutes")),
+  ]
+
+  init(goal: HabitGoal, creating: Bool, onUpdate: @escaping (HabitGoal) -> Void, onCommit: @escaping (HabitGoal) -> Void) {
+    self.goal = goal
+    self.creating = creating
+    self.onUpdate = onUpdate
+    self.onCommit = onCommit
+    super.init(nibName: nil, bundle: nil)
+    modalPresentationStyle = .popover
+    popoverPresentationController?.delegate = self
+  }
+  required init?(coder: NSCoder) { nil }
+
+  func adaptivePresentationStyle(for controller: UIPresentationController, traitCollection: UITraitCollection) -> UIModalPresentationStyle { .none }
+
+  override func viewDidDisappear(_ animated: Bool) {
+    super.viewDidDisappear(animated)
+    if isBeingDismissed { onCommit(goal) }
+  }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = HaruColors.surfacePopover
+    let stack = UIStackView()
+    stack.axis = .vertical
+    stack.spacing = 12
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(stack)
+    NSLayoutConstraint.activate([
+      stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 16),
+      stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+      stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+    ])
+
+    if creating {
+      let picker = UIDatePicker()
+      picker.datePickerMode = .date
+      picker.date = HabitGoal.localDate(goal.from) ?? Date()
+      picker.addAction(UIAction { [weak self, weak picker] _ in
+        guard let self, let picker else { return }
+        self.goal.from = HabitGoal.dayKey(picker.date)
+        self.onUpdate(self.goal)
+      }, for: .valueChanged)
+      stack.addArrangedSubview(picker)
+    }
+
+    scheduleButton.showsMenuAsPrimaryAction = true
+    scheduleButton.changesSelectionAsPrimaryAction = true
+    scheduleButton.accessibilityLabel = String(localized: "Schedule")
+    rebuildScheduleMenu()
+    stack.addArrangedSubview(scheduleButton)
+
+    weekdayRow.axis = .horizontal
+    weekdayRow.distribution = .fillEqually
+    weekdayRow.spacing = 4
+    let calendar = Calendar.current
+    for offset in 0..<7 {
+      let day = (calendar.firstWeekday - 1 + offset) % 7 + 1
+      let btn = UIButton(type: .system)
+      btn.tag = day
+      btn.setTitle(calendar.veryShortWeekdaySymbols[day - 1], for: .normal)
+      btn.accessibilityLabel = calendar.weekdaySymbols[day - 1]
+      btn.layer.cornerRadius = 6
+      btn.addTarget(self, action: #selector(toggleWeekday(_:)), for: .touchUpInside)
+      weekdayButtons.append((day, btn))
+      weekdayRow.addArrangedSubview(btn)
+    }
+    stack.addArrangedSubview(weekdayRow)
+
+    let targetLabel = UILabel()
+    targetLabel.text = String(localized: "Target")
+    targetLabel.font = HaruTypography.propertyLabel
+    targetLabel.textColor = HaruColors.textPrimary
+    targetField.text = goal.target.formatted(.number.grouping(.never))
+    targetField.placeholder = String(localized: "Target")
+    targetField.keyboardType = .numberPad
+    targetField.borderStyle = .roundedRect
+    targetField.widthAnchor.constraint(equalToConstant: 72).isActive = true
+    targetField.addTarget(self, action: #selector(targetChanged), for: .editingChanged)
+    unitButton.showsMenuAsPrimaryAction = true
+    unitButton.changesSelectionAsPrimaryAction = true
+    unitButton.accessibilityLabel = String(localized: "Unit")
+    rebuildUnitMenu()
+    let targetRow = UIStackView(arrangedSubviews: [targetLabel, targetField, unitButton])
+    targetRow.axis = .horizontal
+    targetRow.alignment = .center
+    targetRow.spacing = 8
+    stack.addArrangedSubview(targetRow)
+
+    let done = UIButton(type: .system)
+    done.setTitle(String(localized: "Done"), for: .normal)
+    done.addAction(UIAction { [weak self] _ in self?.dismiss(animated: true) }, for: .touchUpInside)
+    let footer = UIStackView(arrangedSubviews: [UIView(), done])
+    footer.axis = .horizontal
+    stack.addArrangedSubview(footer)
+
+    refreshWeekdays()
+    let size = stack.systemLayoutSizeFitting(CGSize(width: 248, height: 0),
+      withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
+    preferredContentSize = CGSize(width: 280, height: size.height + 32)
+  }
+
+  private func rebuildScheduleMenu() {
+    scheduleButton.menu = UIMenu(children: schedules.map { schedule, title in
+      UIAction(title: title, state: goal.schedule == schedule ? .on : .off) { [weak self] _ in
+        guard let self, self.goal.schedule != schedule else { return }
+        self.goal.schedule = schedule
+        self.goal.weekdays = schedule == .weekdays ? [Calendar.current.component(.weekday, from: Date())] : []
+        self.refreshWeekdays()
+        self.onUpdate(self.goal)
+      }
+    })
+  }
+
+  private func rebuildUnitMenu() {
+    unitButton.menu = UIMenu(children: units.map { unit, title in
+      UIAction(title: title, state: goal.unit == unit ? .on : .off) { [weak self] _ in
+        guard let self else { return }
+        self.goal.unit = unit
+        self.onUpdate(self.goal)
+      }
+    })
+  }
+
+  private func refreshWeekdays() {
+    weekdayRow.isHidden = goal.schedule != .weekdays
+    for (day, btn) in weekdayButtons {
+      let chosen = goal.weekdays.contains(day)
+      btn.backgroundColor = chosen ? HaruColors.accent.withAlphaComponent(0.2) : HaruColors.surfaceInput
+      btn.setTitleColor(chosen ? HaruColors.accent : HaruColors.textSecondary, for: .normal)
+      btn.accessibilityTraits = chosen ? [.button, .selected] : .button
+    }
+  }
+
+  @objc private func toggleWeekday(_ sender: UIButton) {
+    let day = sender.tag
+    if goal.weekdays.contains(day) {
+      if goal.weekdays.count > 1 { goal.weekdays.removeAll { $0 == day } }
+    } else {
+      goal.weekdays.append(day)
+    }
+    refreshWeekdays()
+    onUpdate(goal)
+  }
+
+  @objc private func targetChanged() {
+    if let number = try? Int(targetField.text ?? "", format: .number.grouping(.never), lenient: false) {
+      goal.target = min(99999, max(1, number))
+      onUpdate(goal)
+    }
+  }
+}
+#endif
 
 extension HabitGoal {
   static func localDate(_ key: String) -> Date? {

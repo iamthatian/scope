@@ -1,5 +1,10 @@
 #if TASKS
-  import SwiftUI
+  import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
   // MARK: - Task Row Geometry
 
@@ -368,142 +373,6 @@
         isNestingIntoTarget: false,
         resolvedIndentLevel: targetDepth
       )
-    }
-  }
-
-  // MARK: - Faithful Drag Previews
-
-  /// Row-faithful task drag preview that preserves the task's completion indicator,
-  /// title, priority tint, and compact metadata while clamping wide rows cleanly.
-  struct TaskRowDragPreview: View {
-    let row: Todo
-    var count: Int = 1
-    var width: CGFloat? = nil
-
-    private var isCompleted: Bool { row.completed != nil }
-    private var isCanceled: Bool { row.canceled != nil }
-
-    private var circleColor: Color {
-      if isCompleted { return Kind.tasks.tint }
-      if isCanceled { return .secondary }
-      return .secondary
-    }
-
-    private var maxPreviewWidth: CGFloat {
-      if let width {
-        return min(max(width, 180), 300)
-      }
-      return 280
-    }
-
-    var body: some View {
-      HStack(spacing: 8) {
-        if let priority = row.priority {
-          TaskPriorityGlyphView(glyph: TaskPriorityGlyph(priority: priority), size: 12)
-            .frame(width: 18)
-        }
-        Image(
-          systemName: isCanceled
-            ? "xmark.circle"
-            : isCompleted ? "checkmark.circle.fill" : "circle"
-        )
-        .font(.system(size: 14, weight: .medium))
-        .foregroundStyle(circleColor)
-
-        Text(row.name)
-          .font(.system(size: 13.5, weight: .medium))
-          .foregroundStyle(isCompleted || isCanceled || row.title.isEmpty ? .secondary : .primary)
-          .strikethrough(isCompleted || isCanceled, color: .secondary)
-          .lineLimit(1)
-
-        if let duration = row.estimate {
-          Text("\(duration)m")
-            .font(.system(size: 11, weight: .medium).monospacedDigit())
-            .foregroundStyle(.secondary)
-        }
-
-        if count > 1 {
-          Text("\(count)")
-            .font(.system(size: 11, weight: .semibold).monospacedDigit())
-            .foregroundStyle(HaruColors.onPrimaryAction)
-            .padding(.horizontal, 6.5)
-            .padding(.vertical, 2)
-            .background(Kind.tasks.tint, in: Capsule())
-        }
-      }
-      .padding(.horizontal, 11)
-      .padding(.vertical, 7)
-      .frame(minWidth: 120, maxWidth: maxPreviewWidth, alignment: .leading)
-      .fixedSize(horizontal: true, vertical: true)
-      .background(Paper(), in: .rect(cornerRadius: DragDropTuning.previewCornerRadius))
-      .overlay(
-        RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
-          .stroke(HaruColors.primaryTone(opacity: 0.14), lineWidth: 0.8)
-      )
-      .background {
-        if count > 1 {
-          RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
-            .fill(Paper(sidebar: true))
-            .overlay(
-              RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
-                .stroke(HaruColors.primaryTone(opacity: 0.1), lineWidth: 0.75)
-            )
-            .offset(x: 4, y: 4)
-            .opacity(0.85)
-        }
-      }
-      .shadow(color: HaruColors.blackOverlay(opacity: 0.22), radius: 8, y: 3)
-      .padding(10)
-    }
-  }
-
-  /// Faithful calendar event drag preview preserving calendar accent color,
-  /// title, and time/duration identity.
-  struct CalendarEventDragPreview: View {
-    let title: String
-    let timeText: String?
-    let durationMinutes: Int?
-    let tint: Color
-
-    var body: some View {
-      HStack(spacing: 8) {
-        RoundedRectangle(cornerRadius: 1.5)
-          .fill(tint)
-          .frame(width: 3, height: 24)
-
-        VStack(alignment: .leading, spacing: 1) {
-          Text(title)
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-          if let timeText {
-            HStack(spacing: 5) {
-              Text(timeText)
-              if let durationMinutes {
-                Text("· \(durationMinutes)m")
-              }
-            }
-            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-            .foregroundStyle(.secondary)
-          }
-        }
-        Spacer(minLength: 4)
-      }
-      .padding(.horizontal, 9)
-      .padding(.vertical, 6)
-      .frame(width: 220, alignment: .leading)
-      .background {
-        ZStack {
-          Paper()
-          tint.opacity(0.12)
-        }
-      }
-      .clipShape(.rect(cornerRadius: DragDropTuning.previewCornerRadius))
-      .overlay(
-        RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
-          .stroke(tint.opacity(0.4), lineWidth: 0.9)
-      )
-      .shadow(color: HaruColors.blackOverlay(opacity: 0.16), radius: 8, y: 3)
     }
   }
 

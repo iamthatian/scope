@@ -1,6 +1,6 @@
 import Foundation
 #if os(iOS)
-import SwiftUI
+  import UIKit
 #endif
 
 extension Kind {
@@ -49,29 +49,43 @@ extension Library {
 }
 
 #if os(iOS)
-struct LinkPickerView: View {
-  let targets: [LinkTarget]
-  var placeholder: String = "Search or paste URL…"
-  let onInsert: (_ target: String, _ label: String?) -> Void
-  let onCancel: () -> Void
+@MainActor
+final class LinkPickerView: UIViewController, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate {
+  private let targets: [LinkTarget]
+  private let placeholderText: String
+  private let onInsert: (_ target: String, _ label: String?) -> Void
+  private let onCancel: () -> Void
 
-  @State private var query = ""
-  @FocusState private var focused: Bool
-
-  private enum Choice: Identifiable {
+  private enum Choice {
     case url(String)
     case item(LinkTarget)
-
-    var id: String {
-      switch self {
-      case .url(let address): return "url:" + address
-      case .item(let target): return "item:" + target.id
-      }
-    }
   }
 
+  private let searchIcon = UIImageView()
+  private let searchField = UITextField()
+  private let tableView = UITableView(frame: .zero, style: .plain)
+  private let emptyStack = UIStackView()
+  private let emptyTitle = UILabel()
+  private let emptySubtitle = UILabel()
+  private var choices: [Choice] = []
+
+  init(
+    targets: [LinkTarget],
+    placeholder: String = "Search or paste URL…",
+    onInsert: @escaping (_ target: String, _ label: String?) -> Void,
+    onCancel: @escaping () -> Void
+  ) {
+    self.targets = targets
+    self.placeholderText = placeholder
+    self.onInsert = onInsert
+    self.onCancel = onCancel
+    super.init(nibName: nil, bundle: nil)
+  }
+
+  required init?(coder: NSCoder) { nil }
+
   private var trimmed: String {
-    query.trimmingCharacters(in: .whitespacesAndNewlines)
+    (searchField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   private var looksLikeURL: Bool {
@@ -88,132 +102,150 @@ struct LinkPickerView: View {
       || lower.hasPrefix("haru-file:")
   }
 
-  private var filteredTargets: [LinkTarget] {
-    guard !trimmed.isEmpty else { return Array(targets.prefix(50)) }
-    let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
-    var prefixMatches: [LinkTarget] = []
-    var otherMatches: [LinkTarget] = []
-    for target in targets {
-      let matchesAll = tokens.allSatisfy { token in
-        target.name.localizedCaseInsensitiveContains(token)
-          || target.subtitle.localizedCaseInsensitiveContains(token)
-      }
-      guard matchesAll else { continue }
-      if target.name.localizedCaseInsensitiveHasPrefix(trimmed) {
-        prefixMatches.append(target)
-      } else {
-        otherMatches.append(target)
-      }
-    }
-    return Array((prefixMatches + otherMatches).prefix(50))
-  }
-
-  private var choices: [Choice] {
+  private func recomputeChoices() {
     var list: [Choice] = []
     if looksLikeURL { list.append(.url(trimmed)) }
-    list.append(contentsOf: filteredTargets.map(Choice.item))
-    return list
+    let filtered: [LinkTarget]
+    if trimmed.isEmpty {
+      filtered = Array(targets.prefix(50))
+    } else {
+      let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+      var prefixMatches: [LinkTarget] = []
+      var otherMatches: [LinkTarget] = []
+      for target in targets {
+        let matchesAll = tokens.allSatisfy { token in
+          target.name.localizedCaseInsensitiveContains(token)
+            || target.subtitle.localizedCaseInsensitiveContains(token)
+        }
+        guard matchesAll else { continue }
+        if target.name.localizedCaseInsensitiveHasPrefix(trimmed) {
+          prefixMatches.append(target)
+        } else {
+          otherMatches.append(target)
+        }
+      }
+      filtered = Array((prefixMatches + otherMatches).prefix(50))
+    }
+    list.append(contentsOf: filtered.map(Choice.item))
+    choices = list
+    searchIcon.image = UIImage(systemName: looksLikeURL ? "globe" : "magnifyingglass")
+    emptyTitle.text = trimmed.isEmpty
+      ? String(localized: "No linkable items yet.")
+      : String(localized: "No matching items.")
+    emptyStack.isHidden = !choices.isEmpty
+    tableView.isHidden = choices.isEmpty
+    tableView.reloadData()
   }
 
-  var body: some View {
-    VStack(spacing: 0) {
-      HStack(spacing: 8) {
-        Image(systemName: looksLikeURL ? "globe" : "magnifyingglass")
-          .foregroundStyle(.secondary)
-        TextField(placeholder, text: $query)
-          .textFieldStyle(.plain)
-          .focused($focused)
-          .textInputAutocapitalization(.never)
-          .autocorrectionDisabled()
-          .onSubmit { commit(0) }
-        if !query.isEmpty {
-          Button {
-            query = ""
-          } label: {
-            Image(systemName: "xmark.circle.fill")
-              .foregroundStyle(.secondary)
-          }
-          .buttonStyle(.plain)
-          .haruTooltip(String(localized: "Clear"))
-          .accessibilityLabel("Clear")
-        }
-      }
-      .padding(.horizontal, 12)
-      .padding(.vertical, 10)
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = HaruColors.surfaceBase
 
-      Divider()
+    let searchRow = UIView()
+    searchRow.translatesAutoresizingMaskIntoConstraints = false
 
-      let currentChoices = choices
-      if currentChoices.isEmpty {
-        VStack(spacing: 6) {
-          Text(trimmed.isEmpty ? "No linkable items yet." : "No matching items.")
-            .font(.callout.weight(.medium))
-          Text("Enter a full URL (https://…) to insert a web link.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity, minHeight: 100)
-        .padding(16)
-      } else {
-        ScrollView {
-          LazyVStack(spacing: 2) {
-            ForEach(currentChoices.indices, id: \.self) { index in
-              let choice = currentChoices[index]
-              let isSelected = index == 0
-              Button {
-                commitChoice(choice)
-              } label: {
-                row(for: choice, selected: isSelected)
-              }
-              .buttonStyle(.plain)
-              .haruTooltip(String(localized: "Insert link"))
-              .id(index)
-            }
-          }
-          .padding(6)
-        }
-      }
-    }
-    .onAppear { focused = true }
+    searchIcon.image = UIImage(systemName: "magnifyingglass")
+    searchIcon.tintColor = HaruColors.textSecondary
+    searchIcon.contentMode = .scaleAspectFit
+    searchIcon.translatesAutoresizingMaskIntoConstraints = false
+
+    searchField.placeholder = placeholderText
+    searchField.font = .preferredFont(forTextStyle: .body)
+    searchField.textColor = HaruColors.textPrimary
+    searchField.autocapitalizationType = .none
+    searchField.autocorrectionType = .no
+    searchField.returnKeyType = .done
+    searchField.clearButtonMode = .whileEditing
+    searchField.delegate = self
+    searchField.addTarget(self, action: #selector(queryChanged), for: .editingChanged)
+    searchField.translatesAutoresizingMaskIntoConstraints = false
+
+    searchRow.addSubview(searchIcon)
+    searchRow.addSubview(searchField)
+
+    let divider = UIView()
+    divider.backgroundColor = HaruColors.divider
+    divider.translatesAutoresizingMaskIntoConstraints = false
+
+    tableView.backgroundColor = .clear
+    tableView.separatorStyle = .none
+    tableView.keyboardDismissMode = .onDrag
+    tableView.dataSource = self
+    tableView.delegate = self
+    tableView.register(LinkChoiceCell.self, forCellReuseIdentifier: LinkChoiceCell.reuseID)
+    tableView.translatesAutoresizingMaskIntoConstraints = false
+
+    emptyStack.axis = .vertical
+    emptyStack.alignment = .center
+    emptyStack.spacing = 6
+    emptyStack.translatesAutoresizingMaskIntoConstraints = false
+
+    emptyTitle.font = .preferredFont(forTextStyle: .callout)
+    emptyTitle.textColor = HaruColors.textPrimary
+    emptySubtitle.text = String(localized: "Enter a full URL (https://…) to insert a web link.")
+    emptySubtitle.font = .preferredFont(forTextStyle: .caption1)
+    emptySubtitle.textColor = HaruColors.textSecondary
+    emptySubtitle.textAlignment = .center
+    emptySubtitle.numberOfLines = 0
+    emptyStack.addArrangedSubview(emptyTitle)
+    emptyStack.addArrangedSubview(emptySubtitle)
+
+    view.addSubview(searchRow)
+    view.addSubview(divider)
+    view.addSubview(tableView)
+    view.addSubview(emptyStack)
+
+    NSLayoutConstraint.activate([
+      searchRow.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+      searchRow.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      searchRow.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+      searchIcon.leadingAnchor.constraint(equalTo: searchRow.leadingAnchor, constant: 12),
+      searchIcon.centerYAnchor.constraint(equalTo: searchRow.centerYAnchor),
+      searchIcon.widthAnchor.constraint(equalToConstant: 20),
+      searchIcon.heightAnchor.constraint(equalToConstant: 20),
+
+      searchField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 8),
+      searchField.trailingAnchor.constraint(equalTo: searchRow.trailingAnchor, constant: -12),
+      searchField.topAnchor.constraint(equalTo: searchRow.topAnchor, constant: 10),
+      searchField.bottomAnchor.constraint(equalTo: searchRow.bottomAnchor, constant: -10),
+      searchField.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
+
+      divider.topAnchor.constraint(equalTo: searchRow.bottomAnchor),
+      divider.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      divider.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      divider.heightAnchor.constraint(equalToConstant: 1.0 / max(1, traitCollection.displayScale)),
+
+      tableView.topAnchor.constraint(equalTo: divider.bottomAnchor),
+      tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+      emptyStack.topAnchor.constraint(equalTo: divider.bottomAnchor, constant: 32),
+      emptyStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+      emptyStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+    ])
+
+    recomputeChoices()
   }
 
-  @ViewBuilder
-  private func row(for choice: Choice, selected: Bool) -> some View {
-    HStack(spacing: 10) {
-      switch choice {
-      case .url(let address):
-        Image(systemName: "link")
-          .frame(width: 20)
-          .foregroundStyle(.tint)
-        VStack(alignment: .leading, spacing: 1) {
-          Text("Insert URL").font(.callout.weight(.medium))
-          Text(address).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-        }
-      case .item(let target):
-        Image(systemName: target.symbol)
-          .frame(width: 20)
-          .foregroundStyle(.tint)
-        Text(target.name)
-          .font(.callout)
-          .lineLimit(1)
-        Spacer(minLength: 6)
-        Text(target.subtitle)
-          .font(.caption)
-          .foregroundStyle(.secondary)
-      }
-      Spacer(minLength: 0)
-    }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 7)
-    .contentShape(Rectangle())
-    .background(.tint.opacity(selected ? 0.16 : 0), in: .rect(cornerRadius: 7))
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    searchField.becomeFirstResponder()
+  }
+
+  @objc private func queryChanged() {
+    recomputeChoices()
+  }
+
+  func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+    commit(0)
+    return true
   }
 
   private func commit(_ index: Int) {
-    let current = choices
-    if current.indices.contains(index) {
-      commitChoice(current[index])
+    if choices.indices.contains(index) {
+      commitChoice(choices[index])
     } else if !trimmed.isEmpty {
       onInsert(trimmed, nil)
     }
@@ -226,6 +258,99 @@ struct LinkPickerView: View {
     case .item(let target):
       onInsert(target.id, target.name)
     }
+  }
+
+  func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+    choices.count
+  }
+
+  func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+    let cell = tableView.dequeueReusableCell(withIdentifier: LinkChoiceCell.reuseID, for: indexPath) as! LinkChoiceCell
+    let choice = choices[indexPath.row]
+    let highlighted = indexPath.row == 0
+    switch choice {
+    case .url(let address):
+      cell.configure(symbol: "link", title: String(localized: "Insert URL"), subtitle: address, trailingSubtitle: false, highlighted: highlighted)
+    case .item(let target):
+      cell.configure(symbol: target.symbol, title: target.name, subtitle: target.subtitle, trailingSubtitle: true, highlighted: highlighted)
+    }
+    return cell
+  }
+
+  func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+    tableView.deselectRow(at: indexPath, animated: true)
+    commit(indexPath.row)
+  }
+}
+
+private final class LinkChoiceCell: UITableViewCell {
+  static let reuseID = "LinkChoiceCell"
+  private let card = UIView()
+  private let iconView = UIImageView()
+  private let titleLabel = UILabel()
+  private let subtitleLabel = UILabel()
+  private let textStack = UIStackView()
+  private let rowStack = UIStackView()
+
+  override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+    super.init(style: style, reuseIdentifier: reuseIdentifier)
+    backgroundColor = .clear
+    selectionStyle = .none
+
+    card.layer.cornerRadius = 7
+    card.translatesAutoresizingMaskIntoConstraints = false
+    contentView.addSubview(card)
+
+    iconView.contentMode = .scaleAspectFit
+    iconView.tintColor = HaruColors.accent
+    iconView.setContentHuggingPriority(.required, for: .horizontal)
+    iconView.widthAnchor.constraint(equalToConstant: 20).isActive = true
+
+    titleLabel.font = .preferredFont(forTextStyle: .callout)
+    titleLabel.textColor = HaruColors.textPrimary
+    titleLabel.lineBreakMode = .byTruncatingTail
+
+    subtitleLabel.font = .preferredFont(forTextStyle: .caption1)
+    subtitleLabel.textColor = HaruColors.textSecondary
+    subtitleLabel.lineBreakMode = .byTruncatingTail
+
+    textStack.axis = .vertical
+    textStack.spacing = 1
+    textStack.addArrangedSubview(titleLabel)
+    textStack.addArrangedSubview(subtitleLabel)
+
+    rowStack.axis = .horizontal
+    rowStack.alignment = .center
+    rowStack.spacing = 10
+    rowStack.translatesAutoresizingMaskIntoConstraints = false
+    rowStack.addArrangedSubview(iconView)
+    rowStack.addArrangedSubview(textStack)
+    card.addSubview(rowStack)
+
+    NSLayoutConstraint.activate([
+      card.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2),
+      card.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -2),
+      card.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 6),
+      card.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -6),
+
+      rowStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 7),
+      rowStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -7),
+      rowStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+      rowStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+    ])
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  func configure(symbol: String, title: String, subtitle: String, trailingSubtitle: Bool, highlighted: Bool) {
+    iconView.image = UIImage(systemName: symbol)
+    titleLabel.text = title
+    subtitleLabel.text = subtitle
+    textStack.axis = trailingSubtitle ? .horizontal : .vertical
+    textStack.spacing = trailingSubtitle ? 6 : 1
+    subtitleLabel.setContentHuggingPriority(trailingSubtitle ? .required : .defaultLow, for: .horizontal)
+    card.backgroundColor = highlighted ? HaruColors.accent.withAlphaComponent(0.16) : .clear
+    accessibilityLabel = title
   }
 }
 #endif

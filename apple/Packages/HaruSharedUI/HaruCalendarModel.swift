@@ -1,5 +1,10 @@
 import Foundation
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
 
 // MARK: - CalendarMonth
 
@@ -111,7 +116,7 @@ struct CalendarMonth: Equatable, Sendable {
 /// The calendar component itself never queries domain stores.
 enum CalendarDayDecoration: Equatable {
   /// A single subtle indicator dot (e.g. a journal entry exists on this day).
-  case dot(color: Color? = nil)
+  case dot(color: HaruColors.Native? = nil)
   /// Up to 3 subtle workload dots reflecting scheduled item density.
   case workload(Int)
 
@@ -127,7 +132,7 @@ enum CalendarDayDecoration: Equatable {
     }
   }
 
-  var customColor: Color? {
+  var customColor: HaruColors.Native? {
     switch self {
     case .dot(let color):
       return color

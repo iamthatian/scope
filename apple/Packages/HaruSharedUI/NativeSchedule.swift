@@ -1,5 +1,10 @@
 #if TASKS
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
 #if os(macOS)
 import AppKit
 private typealias ScheduleColor = NSColor
@@ -14,44 +19,11 @@ private typealias SchedulePath = UIBezierPath
 typealias ScheduleSurface = UIView
 #endif
 
-struct ScheduleStatus: View {
-  @ObservedObject var w: TaskList
-  let task: Todo
-
-  var choice: NativeChoice {
-    let state = w.statePresentation(for: task)
-    let workflow = state.interaction == .selectWorkflowStatus
-    let choices = workflow ? w.availableStages(for: task).map { stage in
-      NativeChoice.Item(title: stage.name, symbol: stage.symbol, tint: stage.tint,
-                        checked: stage.id == state.stage?.id) {
-        if stage.id != state.stage?.id { w.change([task], "stage", .stage(stage)) }
-      }
-    } : []
-    return NativeChoice(label: state.accessibilityLabel, title: "", symbol: state.symbol,
-      tint: state.tint, items: choices, action: workflow ? nil : { w.toggle(task) })
-  }
-
-  var body: some View {
-    let state = w.statePresentation(for: task)
-    choice
-      .frame(width: target, height: target)
-      .disabled(task.trashed || Privacy.shared.locked)
-      .accessibilityHint(state.accessibilityHint)
-      .haruTooltip(state.tooltip)
-  }
-
-  #if os(macOS)
-  private let target: CGFloat = 20
-  #else
-  private let target: CGFloat = 32
-  #endif
-}
-
 // The tracking surface and drag handles stay in the schedule coordinate
 // space. A mark owns its fill, end indicators and clipped title in one view.
 struct NativeMark {
   let title: String
-  let tint: Color
+  let tint: HaruColors.Native
   let selected: Bool
   let hovered: Bool
   let closed: Bool
@@ -94,20 +66,20 @@ final class ScheduleMarkView: ScheduleSurface {
   }
 
   private func icon(_ name: String, x: CGFloat) {
-    let color: Color = name == "flag.fill" ? HaruColors.statusWaiting : .primary
+    let color: HaruColors.Native = name == "flag.fill" ? HaruColors.statusWaiting : HaruColors.textPrimary
     let rect = box(x, 13, 13)
     #if os(macOS)
     NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-      .withSymbolConfiguration(.init(paletteColors: [NSColor(color)]))?
+      .withSymbolConfiguration(.init(paletteColors: [color]))?
       .draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     #else
-    UIImage(systemName: name)?.withTintColor(UIColor(color), renderingMode: .alwaysOriginal).draw(in: rect)
+    UIImage(systemName: name)?.withTintColor(color, renderingMode: .alwaysOriginal).draw(in: rect)
     #endif
   }
 
   override func draw(_ dirtyRect: CGRect) {
     guard let mark else { return }
-    let color = ScheduleColor(mark.tint)
+    let color = mark.tint
     let highlight = mark.hovered || mark.selected
     if highlight {
       color.withAlphaComponent(0.08).setFill()
@@ -118,7 +90,7 @@ final class ScheduleMarkView: ScheduleSurface {
       pill(box(0, min(bounds.width, max(4, width)), bounds.height)).fill()
     }
     if mark.selected {
-      ScheduleColor(Kind.tasks.tint).withAlphaComponent(0.7).setStroke()
+      Kind.tasks.tint.withAlphaComponent(0.7).setStroke()
       pill(bounds.insetBy(dx: 0.5, dy: 0.5)).stroke()
     }
     var start: CGFloat = 8
@@ -133,28 +105,10 @@ final class ScheduleMarkView: ScheduleSurface {
     style.alignment = rtl ? .right : .left
     let text = NSAttributedString(string: mark.title, attributes: [
       .font: ScheduleFont.systemFont(ofSize: 13, weight: .medium),
-      .foregroundColor: ScheduleColor(Color.primary), .paragraphStyle: style,
+      .foregroundColor: HaruColors.textPrimary, .paragraphStyle: style,
       .strikethroughStyle: mark.closed ? NSUnderlineStyle.single.rawValue : 0
     ])
     text.draw(in: box(start, end - start, ceil(text.size().height)))
   }
 }
-
-#if os(macOS)
-extension NativeMark: NSViewRepresentable {
-  func makeNSView(context: Context) -> ScheduleMarkView { ScheduleMarkView() }
-  func updateNSView(_ view: ScheduleMarkView, context: Context) { view.mark = self }
-}
-#else
-extension NativeMark: UIViewRepresentable {
-  func makeUIView(context: Context) -> ScheduleMarkView {
-    let view = ScheduleMarkView()
-    view.isOpaque = false
-    view.isUserInteractionEnabled = false
-    view.contentMode = .redraw
-    return view
-  }
-  func updateUIView(_ view: ScheduleMarkView, context: Context) { view.mark = self }
-}
-#endif
 #endif

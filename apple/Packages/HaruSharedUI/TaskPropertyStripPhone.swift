@@ -1,5 +1,4 @@
 #if TASKS && os(iOS)
-  import SwiftUI
   import UIKit
 
   @MainActor struct PhonePropertyStrip {
@@ -13,7 +12,7 @@
       let text: String?
       let icon: String?
       var glyph: TaskPriorityGlyph? = nil
-      let tint: Color
+      let tint: UIColor
       var caption = false
     }
 
@@ -41,19 +40,19 @@
           items.append(
             Item(
               key: .parent, title: title, value: nil, text: title, icon: "arrow.turn.down.right",
-              tint: .secondary, caption: true))
+              tint: .secondaryLabel, caption: true))
         }
         for detail in TaskRowDetail.resolve(row, properties: properties, grouping: w.filter.grouping, history: w.isHistory) {
           items.append(Item(key: .secondary, title: detail.key.title, value: detail.value,
-            text: detail.value, icon: detail.icon, tint: .secondary, caption: true))
+            text: detail.value, icon: detail.icon, tint: .secondaryLabel, caption: true))
         }
         if properties.contains(.recurrence), row.recurrence != nil {
           items.append(Item(key: .secondary, title: TaskPropertyKey.recurrence.title, value: nil,
-            text: nil, icon: "repeat", tint: .secondary, caption: true))
+            text: nil, icon: "repeat", tint: .secondaryLabel, caption: true))
         }
         if properties.contains(.reminder), row.reminder != nil || row.placeAlert != nil {
           items.append(Item(key: .secondary, title: TaskPropertyKey.reminder.title, value: nil,
-            text: nil, icon: row.placeAlert == nil ? "bell" : "location", tint: .secondary, caption: true))
+            text: nil, icon: row.placeAlert == nil ? "bell" : "location", tint: .secondaryLabel, caption: true))
         }
         if properties.contains(.created), let date = row.created {
           let short = Calendar.current.isDate(date, equalTo: .now, toGranularity: .year)
@@ -64,7 +63,7 @@
           items.append(
             Item(
               key: .created, title: date.formatted(date: .long, time: .shortened), value: nil,
-              text: String(localized: "Created \(day)"), icon: nil, tint: .secondary, caption: true)
+              text: String(localized: "Created \(day)"), icon: nil, tint: .secondaryLabel, caption: true)
           )
         }
       }
@@ -75,7 +74,7 @@
             title: expanded
               ? String(localized: "Hide empty properties") : String(localized: "Add property"),
             value: nil, text: nil, icon: expanded ? "minus" : "plus",
-            tint: expanded ? Kind.tasks.tint : .secondary))
+            tint: expanded ? Kind.tasks.tint : .secondaryLabel))
       }
       return items
     }
@@ -221,7 +220,7 @@
         accessibilityValue = next.value
         accessibilityTraits = next.caption ? .staticText : .button
         if next.key == .blocked && next.text == TaskAvailability.blocked.title {
-          symbol = TaskBlockedGlyph.uiImage(size: 13, color: UIColor(next.tint))
+          symbol = TaskBlockedGlyph.uiImage(size: 13, color: next.tint)
         } else if let glyph = next.glyph {
           symbol = glyph.image(size: 14)
         } else {
@@ -231,10 +230,10 @@
         }
         let color: UIColor = if next.key == .labels {
           UIColor { traits in
-            UIColor(LabelAppearance.ink(next.tint, dark: traits.userInterfaceStyle == .dark,
-              contrast: traits.accessibilityContrast == .high))
+            LabelAppearance.ink(next.tint, dark: traits.userInterfaceStyle == .dark,
+              contrast: traits.accessibilityContrast == .high)
           }
-        } else { next.caption ? UIColor(next.tint) : .secondaryLabel }
+        } else { next.caption ? next.tint : .secondaryLabel }
         text = next.text.map {
           NSAttributedString(string: $0, attributes: [.font: type, .foregroundColor: color])
         }
@@ -288,17 +287,17 @@
 
       private func paint(_ item: Item, in bounds: CGRect) {
         if item.key == .labels {
-          UIColor(item.tint).withAlphaComponent(LabelAppearance.opacity(
+          item.tint.withAlphaComponent(LabelAppearance.opacity(
             dark: traitCollection.userInterfaceStyle == .dark, active: isHighlighted || hovering)).setFill()
           UIBezierPath(roundedRect: bounds, cornerRadius: 5).fill()
         } else if !item.caption {
           let capsule = UIBezierPath(
             roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), cornerRadius: bounds.height / 2)
           if isSelected || isHighlighted || hovering {
-            UIColor(HaruColors.primaryTone(opacity: 0.09)).setFill()
+            HaruColors.primaryTone(opacity: 0.09).setFill()
             capsule.fill()
           }
-          UIColor(HaruColors.primaryTone(opacity: 0.12)).setStroke()
+          HaruColors.primaryTone(opacity: 0.12).setStroke()
           capsule.stroke()
         }
         let inset: CGFloat = item.caption ? 0 : 6
@@ -309,7 +308,7 @@
             text == nil
             ? (bounds.width - symbol.size.width) / 2
             : rtl ? bounds.width - inset - symbol.size.width : inset
-          symbol.withTintColor(UIColor(item.tint), renderingMode: .alwaysOriginal)
+          symbol.withTintColor(item.tint, renderingMode: .alwaysOriginal)
             .draw(at: CGPoint(x: x, y: (bounds.height - symbol.size.height) / 2))
           start += symbol.size.width + (item.caption ? 8 : 4)
         }
@@ -425,7 +424,7 @@
         for level in [3, 2, 1, 0] {
           let glyph = TaskPriorityGlyph(priority: level)
           choices.append(Choice(title: glyph.title, symbol: level == 0 ? "flag.slash" : "flag.fill",
-            tint: UIColor(glyph.color), selected: (row.priority ?? 0) == level) { [weak self] in
+            tint: glyph.color, selected: (row.priority ?? 0) == level) { [weak self] in
             self?.commit { w, current in w.change([current], "priority", level == 0 ? nil : .number(level)) }
           })
         }
@@ -464,7 +463,7 @@
           ([option.title] + option.keywords).contains(where: { $0.localizedCaseInsensitiveContains(query) }) {
           let target = option.id == "__inbox__" ? nil : option.id
           choices.append(Choice(title: option.parentID == nil ? option.title : w.catalog.label(option.id),
-            symbol: option.systemImage, tint: option.color.map { UIColor($0) }, selected: target == row.collectionID) { [weak self] in
+            symbol: option.systemImage, tint: option.color, selected: target == row.collectionID) { [weak self] in
             self?.commit { w, current in if target != current.collectionID { w.assign(current, to: target) } }
           })
         }
@@ -477,7 +476,7 @@
             self?.reload()
           })
           for color in TagColor.quick {
-            choices.append(Choice(title: color.label, symbol: "circle.fill", tint: UIColor(color.swiftUIColor)) { [weak self] in
+            choices.append(Choice(title: color.label, symbol: "circle.fill", tint: color.paletteColor.color) { [weak self] in
               self?.create(creating, color: color)
             })
           }
@@ -486,7 +485,7 @@
           for tag in labels where query.isEmpty || tag.name.localizedCaseInsensitiveContains(query)
             || w.catalog.label(tag.id).localizedCaseInsensitiveContains(query) {
             choices.append(Choice(title: w.catalog.label(tag.id), symbol: tag.color == nil ? "tag" : "circle.fill",
-              tint: TagColor.resolved(tag.color).map { UIColor($0) }, selected: row.tagIDs?.contains(tag.id) == true) { [weak self] in
+              tint: TagColor.resolved(tag.color), selected: row.tagIDs?.contains(tag.id) == true) { [weak self] in
               self?.toggle(tag)
             })
           }

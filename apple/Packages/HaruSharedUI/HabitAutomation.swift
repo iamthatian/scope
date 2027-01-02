@@ -1,30 +1,110 @@
 #if TASKS
 import AppIntents
-import SwiftUI
+import Foundation
+#if os(macOS)
+import AppKit
 
-struct HabitActivityPicker: View {
-  @ObservedObject var w: TaskList
-  let id: String
-  @AppStorage private var source: String
+final class HabitActivityPicker: NSView {
+  private let w: TaskList
+  private let id: String
+  private let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+  private let values: [(id: String, title: String)] = [
+    ("", String(localized: "Manual")),
+    (Kind.notes.rawValue, String(localized: "New note")),
+    (Kind.journal.rawValue, String(localized: "New journal entry")),
+  ]
+
   init(w: TaskList, id: String) {
     self.w = w
     self.id = id
-    _source = AppStorage(wrappedValue: "", "HabitSource." + id)
-  }
-  var body: some View {
-    HaruSelect(label: "Check in on this device", selection: source, options: [
-      HaruSelectionOption(id: "", title: String(localized: "Manual")),
-      HaruSelectionOption(id: Kind.notes.rawValue, title: String(localized: "New note")),
-      HaruSelectionOption(id: Kind.journal.rawValue, title: String(localized: "New journal entry"))
-    ]) { value in
-      guard source != value else { return }
-      source = value
-      UserDefaults.standard.set(HabitGoal.dayKey(.now), forKey: "HabitSourceStart." + id)
-      UserDefaults.standard.removeObject(forKey: "HabitSourceLast." + id)
-      w.refreshHabitWidget()
+    super.init(frame: .zero)
+    popup.addItems(withTitles: values.map(\.title))
+    popup.font = HaruTypography.compactControl
+    popup.setAccessibilityLabel(String(localized: "Check in on this device"))
+    let current = UserDefaults.standard.string(forKey: "HabitSource." + id) ?? ""
+    if let index = values.firstIndex(where: { $0.id == current }) {
+      popup.selectItem(at: index)
     }
+    popup.target = self
+    popup.action = #selector(changed)
+    popup.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(popup)
+    NSLayoutConstraint.activate([
+      popup.leadingAnchor.constraint(equalTo: leadingAnchor),
+      popup.trailingAnchor.constraint(equalTo: trailingAnchor),
+      popup.topAnchor.constraint(equalTo: topAnchor),
+      popup.bottomAnchor.constraint(equalTo: bottomAnchor),
+      heightAnchor.constraint(greaterThanOrEqualToConstant: HaruMetrics.compactControlHeight),
+    ])
+  }
+  required init?(coder: NSCoder) { nil }
+
+  @objc private func changed() {
+    let index = popup.indexOfSelectedItem
+    guard values.indices.contains(index) else { return }
+    let value = values[index].id
+    let current = UserDefaults.standard.string(forKey: "HabitSource." + id) ?? ""
+    guard current != value else { return }
+    UserDefaults.standard.set(value, forKey: "HabitSource." + id)
+    UserDefaults.standard.set(HabitGoal.dayKey(.now), forKey: "HabitSourceStart." + id)
+    UserDefaults.standard.removeObject(forKey: "HabitSourceLast." + id)
+    w.refreshHabitWidget()
   }
 }
+#else
+import UIKit
+
+final class HabitActivityPicker: UIView {
+  private let w: TaskList
+  private let id: String
+  private let button = UIButton(type: .system)
+  private let values: [(id: String, title: String)] = [
+    ("", String(localized: "Manual")),
+    (Kind.notes.rawValue, String(localized: "New note")),
+    (Kind.journal.rawValue, String(localized: "New journal entry")),
+  ]
+
+  init(w: TaskList, id: String) {
+    self.w = w
+    self.id = id
+    super.init(frame: .zero)
+    button.accessibilityLabel = String(localized: "Check in on this device")
+    button.showsMenuAsPrimaryAction = true
+    button.changesSelectionAsPrimaryAction = true
+    button.contentHorizontalAlignment = .leading
+    button.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(button)
+    NSLayoutConstraint.activate([
+      button.leadingAnchor.constraint(equalTo: leadingAnchor),
+      button.trailingAnchor.constraint(equalTo: trailingAnchor),
+      button.topAnchor.constraint(equalTo: topAnchor),
+      button.bottomAnchor.constraint(equalTo: bottomAnchor),
+      heightAnchor.constraint(greaterThanOrEqualToConstant: HaruMetrics.minHitTarget),
+    ])
+    rebuildMenu()
+  }
+  required init?(coder: NSCoder) { nil }
+
+  private func rebuildMenu() {
+    let current = UserDefaults.standard.string(forKey: "HabitSource." + id) ?? ""
+    button.menu = UIMenu(children: values.map { option in
+      UIAction(title: option.title, state: option.id == current ? .on : .off) { [weak self] _ in
+        self?.select(option.id)
+      }
+    })
+  }
+
+  private func select(_ value: String) {
+    let current = UserDefaults.standard.string(forKey: "HabitSource." + id) ?? ""
+    guard current != value else { return }
+    UserDefaults.standard.set(value, forKey: "HabitSource." + id)
+    UserDefaults.standard.set(HabitGoal.dayKey(.now), forKey: "HabitSourceStart." + id)
+    UserDefaults.standard.removeObject(forKey: "HabitSourceLast." + id)
+    rebuildMenu()
+    w.refreshHabitWidget()
+  }
+}
+#endif
 
 extension TaskList {
   func applyHabitActivity(_ events: HabitActivitySource, preferences: UserDefaults = .standard, now: Date = Date()) {

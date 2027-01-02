@@ -1,4 +1,4 @@
-import SwiftUI
+import QuartzCore
 
 /// Platform-appropriate sizing, spacing, and corner-radius tokens for Haru controls.
 enum HaruMetrics {
@@ -227,37 +227,42 @@ enum HaruMetrics {
 
 /// Shared motion curves that respect Reduce Motion.
 enum HaruMotion {
-  static func sidebar(reduceMotion: Bool) -> Animation? {
-    reduceMotion ? nil : .easeInOut(duration: 0.2)
+  private static func timed(_ duration: CFTimeInterval, _ curve: CAMediaTimingFunctionName) -> CABasicAnimation {
+    let animation = CABasicAnimation()
+    animation.duration = duration
+    animation.timingFunction = CAMediaTimingFunction(name: curve)
+    return animation
   }
 
-  static func taskFeedback(reduceMotion: Bool) -> Animation? {
-    reduceMotion ? nil : .easeOut(duration: 0.09)
+  private static func spring(_ duration: CFTimeInterval, bounce: CGFloat) -> CASpringAnimation {
+    let animation = CASpringAnimation(perceptualDuration: duration, bounce: bounce)
+    animation.duration = animation.settlingDuration
+    return animation
   }
 
-  static func taskChange(reduceMotion: Bool) -> Animation? {
-    reduceMotion ? nil : .smooth(duration: 0.16)
+  static func sidebar(reduceMotion: Bool) -> CABasicAnimation? {
+    reduceMotion ? nil : timed(0.2, .easeInEaseOut)
   }
 
-  static func interactive(reduceMotion: Bool) -> Animation {
-    reduceMotion ? .easeOut(duration: 0.08) : .easeOut(duration: 0.14)
+  static func taskFeedback(reduceMotion: Bool) -> CABasicAnimation? {
+    reduceMotion ? nil : timed(0.09, .easeOut)
   }
 
-  static func selection(reduceMotion: Bool) -> Animation {
-    reduceMotion ? .easeInOut(duration: 0.12) : .snappy(duration: 0.18)
+  static func taskChange(reduceMotion: Bool) -> CABasicAnimation? {
+    reduceMotion ? nil : spring(0.16, bounce: 0)
+  }
+
+  static func interactive(reduceMotion: Bool) -> CABasicAnimation {
+    timed(reduceMotion ? 0.08 : 0.14, .easeOut)
+  }
+
+  static func selection(reduceMotion: Bool) -> CABasicAnimation {
+    reduceMotion ? timed(0.12, .easeInEaseOut) : spring(0.18, bounce: 0.15)
   }
 }
 
 #if HARU_BENCH
   @MainActor enum SidebarLayoutProbe {
     static var frames = [String: CGRect]()
-  }
-
-  extension View {
-    func sidebarFrame(_ key: String) -> some View {
-      onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
-        SidebarLayoutProbe.frames[key] = $0
-      }
-    }
   }
 #endif

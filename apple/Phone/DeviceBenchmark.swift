@@ -1,13 +1,12 @@
 #if DEBUG
-  import SwiftUI
+  import Combine
   import UIKit
   import UserNotifications
 
   // Launched only with a disposable store by the Benchmark schemes.
-  struct DeviceBenchmark: View {
-    @ViewState private var report = "Preparing synthetic library…"
-    @ViewState private var started = false
-    @ViewState private var exercise: AppModel?
+  final class DeviceBenchmark: UIViewController {
+    private let output = UITextView()
+    private var report = "Preparing synthetic library…" { didSet { output.text = report } }
     private func receipt(_ result: String) {
       guard Storage.benchmarkRoot != nil,
         let run = UUID(uuidString: ProcessInfo.processInfo.environment["HARU_DEVICE_RUN"] ?? "")
@@ -16,26 +15,18 @@
       try? Data(result.utf8).write(to: url, options: .atomic)
     }
 
-    var body: some View {
-      Group {
-        if let exercise {
-          DeviceEditorCheck(w: exercise) { status in
-            report += "\n\n" + status
-            #if HARU_ACCEPTANCE && targetEnvironment(simulator)
-              Acceptance.finish(report)
-            #endif
-            receipt(report)
-            print(report)
-            self.exercise = nil
-          }
-        } else {
-          ScrollView {
-            Text(report).font(.body.monospacedDigit()).padding().textSelection(.enabled)
-          }
-        }
-      }.task {
-        guard !started, Storage.benchmarkRoot != nil else { return }
-        started = true
+    override func viewDidLoad() {
+      super.viewDidLoad()
+      output.isEditable = false
+      output.isSelectable = true
+      output.font = .monospacedDigitSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .body).pointSize, weight: .regular)
+      output.textContainerInset = .init(top: 16, left: 16, bottom: 16, right: 16)
+      output.text = report
+      output.frame = view.bounds
+      output.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      view.addSubview(output)
+      Task { [self] in
+        guard Storage.benchmarkRoot != nil else { return }
         do {
           #if HARU_ACCEPTANCE && targetEnvironment(simulator) && !TASKS
             if ProcessInfo.processInfo.environment["HARU_MEDIA_ONLY"] == "1",
@@ -72,7 +63,18 @@
           #if HARU_ACCEPTANCE && targetEnvironment(simulator)
             report += "\n" + (try await Acceptance.check())
           #endif
-          exercise = w
+          let editor = DeviceEditorCheck(w: w) { [weak self] status in
+            guard let self else { return }
+            report += "\n\n" + status
+            #if HARU_ACCEPTANCE && targetEnvironment(simulator)
+              Acceptance.finish(report)
+            #endif
+            receipt(report)
+            print(report)
+            dismiss(animated: false)
+          }
+          editor.modalPresentationStyle = .fullScreen
+          present(editor, animated: false)
         } catch {
           report = error.localizedDescription
           #if HARU_ACCEPTANCE && targetEnvironment(simulator)
@@ -85,20 +87,33 @@
     }
   }
 
-  private struct DeviceEditorCheck: View {
-    @ObservedObject var w: AppModel
+  private final class DeviceEditorCheck: UINavigationController {
+    let w: AppModel
     let finish: (String) -> Void
-    var body: some View {
-      NavigationStack {
-        if let id = w.selected { PhoneDetail(w: w, id: id) { w.selected = $0 }.id(id) }
-      }
+    private var subscription: AnyCancellable?
+    init(w: AppModel, finish: @escaping (String) -> Void) {
+      self.w = w
+      self.finish = finish
+      super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { nil }
+    override func viewDidLoad() {
+      super.viewDidLoad()
       #if HARU_ACCEPTANCE
-        .dynamicTypeSize(.accessibility5)
+        traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
       #else
-        .dynamicTypeSize(.accessibility2)
+        traitOverrides.preferredContentSizeCategory = .accessibilityLarge
       #endif
-      .environment(\.layoutDirection, .rightToLeft)
-      .task { await verify() }
+      traitOverrides.layoutDirection = .rightToLeft
+      view.semanticContentAttribute = .forceRightToLeft
+      showSelection()
+      subscription = w.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.showSelection() }
+      Task { await verify() }
+    }
+    private func showSelection() {
+      guard let id = w.selected, (topViewController as? PhoneDetail)?.id != id else { return }
+      let page = PhoneDetail(w: w, id: id) { [w] in w.selected = $0 }
+      setViewControllers([page], animated: false)
     }
 
     private func editor(in view: UIView) -> UITextView? {

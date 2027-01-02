@@ -18,7 +18,7 @@ struct BoardStyle: Equatable {
   var isEnabled = true
   var inspectorInset: CGFloat = 0
   var paper = NSColor.textBackgroundColor
-  var cardSurface = boardColor(HaruColors.surfaceCard)
+  var cardSurface = HaruColors.surfaceCard
 }
 
 @MainActor final class BoardRoot: NSView, BoardOperations {
@@ -84,7 +84,7 @@ struct BoardStyle: Equatable {
     super.init(frame: .zero)
     wantsLayer = true
     addSubview(strip)
-    error.textColor = boardColor(HaruColors.validationError)
+    error.textColor = HaruColors.validationError
     error.font = .systemFont(ofSize: 12)
     error.isHidden = true
     addSubview(error)

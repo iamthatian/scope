@@ -1,5 +1,5 @@
+import Combine
 import Foundation
-import SwiftUI
 #if os(macOS)
   import AppKit
 #endif

@@ -1,5 +1,4 @@
 #if TASKS
-import SwiftUI
 import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
@@ -33,8 +32,7 @@ enum CalendarTransfer {
   #endif
 }
 
-// Mark the exact SwiftUI drop rectangles without inserting
-// another hosting controller into each cell or intercepting taps and scrolling.
+// Mark native drop rectangles without intercepting taps or wheel gestures.
 @MainActor final class Regions {
   static let shared = Regions()
   let markers = NSHashTable<MarkerView>.weakObjects()
@@ -141,6 +139,10 @@ struct Region {
   }
   @MainActor func make() -> Marker {
     let marker = Marker()
+    marker.handler = handler
+    #if os(iOS)
+      marker.isUserInteractionEnabled = false
+    #endif
     marker.dueOnly = dueOnly
     marker.savedMove = savedMove
     Regions.shared.markers.add(marker)
@@ -149,14 +151,13 @@ struct Region {
 }
 
 #if os(macOS)
-extension Region: NSViewRepresentable {
-  func makeNSView(context: Context) -> Marker { make() }
-  func updateNSView(_ view: Marker, context: Context) { view.savedMove = savedMove; view.handler = handler }
-}
-struct Receiver<Content: View>: NSViewRepresentable {
-  let content: Content
-  final class Surface: NSView {
-    let host = NSHostingView(rootView: AnyView(EmptyView()))
+final class CalendarDragSurface: NSView {
+    override var isFlipped: Bool { true }
+    override init(frame: CGRect) {
+      super.init(frame: frame)
+      registerForDraggedTypes([.string, .URL])
+    }
+    required init?(coder: NSCoder) { nil }
     override func wantsPeriodicDraggingUpdates() -> Bool { true }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -165,7 +166,7 @@ struct Receiver<Content: View>: NSViewRepresentable {
         return []
       }
       let point = convert(sender.draggingLocation, from: nil)
-      if let scroll = host.hitTest(point)?.enclosingScrollView,
+      if let scroll = hitTest(convert(point, to: superview))?.enclosingScrollView,
          scroll.isDescendant(of: self) {
         scroll.dragAutoscroll(for: sender.draggingLocation)
       }
@@ -194,23 +195,14 @@ struct Receiver<Content: View>: NSViewRepresentable {
       return regions.track(point, in: self, commit: true, external: strings)
     }
   }
-  func makeNSView(context: Context) -> Surface {
-    let root = Surface()
-    root.registerForDraggedTypes([.string, .URL])
-    root.host.frame = root.bounds
-    root.host.autoresizingMask = [.width, .height]
-    root.addSubview(root.host)
-    return root
-  }
-  func updateNSView(_ root: Surface, context: Context) { root.host.rootView = AnyView(content.environment(\.self, context.environment)) }
-}
 #else
-extension Region: UIViewRepresentable {
-  func makeUIView(context: Context) -> Marker { let v = make(); v.isUserInteractionEnabled = false; return v }
-  func updateUIView(_ view: Marker, context: Context) { view.savedMove = savedMove; view.handler = handler }
-}
-struct Receiver<Content: View>: UIViewControllerRepresentable {
-  let content: Content
+final class CalendarDragSurface: UIView {
+  private let receiver = Delegate()
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    addInteraction(UIDropInteraction(delegate: receiver))
+  }
+  required init?(coder: NSCoder) { nil }
   final class Delegate: NSObject, UIDropInteractionDelegate {
     func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
       session.canLoadObjects(ofClass: NSString.self) || session.canLoadObjects(ofClass: NSURL.self)
@@ -243,70 +235,6 @@ struct Receiver<Content: View>: UIViewControllerRepresentable {
       }
     }
   }
-  func makeCoordinator() -> Delegate { Delegate() }
-  func makeUIViewController(context: Context) -> UIHostingController<Content> {
-    let host = UIHostingController(rootView: content)
-    host.view.addInteraction(UIDropInteraction(delegate: context.coordinator))
-    return host
-  }
-  func updateUIViewController(_ host: UIHostingController<Content>, context: Context) { host.rootView = content }
 }
 #endif
-
-extension View {
-  @MainActor func calendarDragSurface() -> some View {
-    CalendarDragSurface { self }
-  }
-
-  @MainActor @ViewBuilder func calendarStringDrop(bottomInset: CGFloat = 0, savedMove: SavedMove? = nil, _ action: @escaping ([String], CGPoint) -> Bool,
-      isTargeted: @escaping (Bool) -> Void = { _ in }) -> some View {
-    if CalendarDragSurfaceMode.enabled {
-      background(Region(handler: SpatialStringDropDelegate(onEntered: { _ in isTargeted(true) },
-        onUpdated: { _ in .move }, onExited: { isTargeted(false) }, onPerform: action), savedMove: savedMove)
-        .padding(.bottom, -bottomInset))
-    } else { haruStringDrop(action, isTargeted: isTargeted) }
-  }
-
-  @MainActor @ViewBuilder func calendarHourlyDrop(of types: [UTType], delegate: SpatialStringDropDelegate) -> some View {
-    if CalendarDragSurfaceMode.enabled { background(Region(handler: delegate)) }
-    else { onDrop(of: types, delegate: delegate) }
-  }
-
-  @MainActor @ViewBuilder func savedViewReorder(_ id: String, name: String, session: SavedMove,
-      order: [String], move: @escaping (String) -> Bool) -> some View {
-    if CalendarDragSurfaceMode.enabled {
-      sourceDragSource(payload: { id }, onBegin: { _ in
-          session.begin(id, order: order)
-        }, onEnd: { _ in
-          session.end()
-        }, preview: { _ in Text(name) })
-        .modifier(SavedRow(id: id, move: session))
-        .calendarStringDrop(savedMove: session, { ids, _ in
-          guard let source = session.source, ids == [source], session.target == id else { return false }
-          session.end()
-          return source != id && move(source)
-        }, isTargeted: { session.hover(id, over: $0) })
-    } else {
-      draggable(id).dropDestination(for: String.self) { ids, _ in return ids.first.map(move) ?? false }
-    }
-  }
-}
-
-@MainActor enum CalendarDragSurfaceMode {
-  #if HARU_DRAG_LAB
-  static var enabled: Bool { LabMode.native }
-  #else
-  static let enabled = true
-  #endif
-}
-
-struct CalendarDragSurface<Content: View>: View {
-  @SwiftUI.State private var owner = CalendarDragCanvas()
-  @ViewBuilder var content: () -> Content
-
-  var body: some View {
-    Receiver(content: content().environment(\.calendarDragCanvas, CalendarDragSurfaceMode.enabled ? owner : nil))
-      .overlay { DragLayer(owner: owner) }
-  }
-}
 #endif

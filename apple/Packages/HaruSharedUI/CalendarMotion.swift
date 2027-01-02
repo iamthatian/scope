@@ -1,23 +1,27 @@
 #if TASKS
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 // Keep the grid origin fixed. An overlapping group shares the space to the
 // right of the time ruler, including while a block is being previewed.
-struct HourColumns: Layout {
-  struct Interval: LayoutValueKey {
-    static let defaultValue: CGRect? = nil
-  }
-
-  struct Identity: LayoutValueKey {
-    static let defaultValue: String? = nil
-  }
-
+enum HourColumns {
   // Owned by one calendar panel. Remember only actual overlaps from the
   // last placement, never a measurement pass or a saved calendar record.
   final class History {
     var previous: [String: Int] = [:]
   }
-  let history: History
+
+  struct Item {
+    let view: ScheduleSurface
+    let y: CGFloat
+    let height: CGFloat
+    let key: Int
+    let id: String?
+    let hidden: Bool
+  }
 
   static func columns(_ intervals: [CGRect], ids: [String?] = [], history: History? = nil)
     -> [(index: Int, count: Int)] {
@@ -68,205 +72,400 @@ struct HourColumns: Layout {
     return result
   }
 
-  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    proposal.replacingUnspecifiedDimensions(by: CGSize(width: 300, height: 24 * 52))
-  }
-
-  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-    let rects = subviews.map { $0[Interval.self] ?? .null }
-    let lanes = Self.columns(rects, ids: subviews.map { $0[Identity.self] }, history: history)
-    for i in subviews.indices {
-      let rect = rects[i]
-      guard !rect.isNull else {
-        subviews[i].place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
-        continue
-      }
-      let lane = lanes[i]
+  @MainActor static func layout(items: [Item], in bounds: CGRect, history: History?, rtl: Bool = false) {
+    let rects = items.map { item -> CGRect in
+      item.hidden ? .null : CGRect(x: CGFloat(item.key), y: item.y, width: 1, height: item.height)
+    }
+    let lanes = columns(rects, ids: items.map(\.id), history: history)
+    for (index, item) in items.enumerated() {
+      let rect = rects[index]
+      #if os(macOS)
+      item.view.alphaValue = item.hidden ? 0 : 1
+      #else
+      item.view.alpha = item.hidden ? 0 : 1
+      item.view.isUserInteractionEnabled = !item.hidden
+      #endif
+      guard !rect.isNull else { continue }
+      let lane = lanes[index]
       let pitch = max(0, bounds.width - 42) / CGFloat(lane.count)
-      let origin = CGPoint(x: bounds.minX + 42 + pitch * CGFloat(lane.index), y: bounds.minY + rect.minY)
-      subviews[i].place(at: origin, proposal: ProposedViewSize(width: max(0, pitch - 4), height: rect.height))
+      let width = max(0, pitch - 4)
+      let x = rtl
+        ? bounds.maxX - 42 - pitch * CGFloat(lane.index) - width
+        : bounds.minX + 42 + pitch * CGFloat(lane.index)
+      item.view.frame = CGRect(x: x, y: bounds.minY + rect.minY, width: width, height: rect.height)
     }
   }
 }
 
-extension View {
-  @MainActor @ViewBuilder func hourPosition(_ y: CGFloat, _ height: CGFloat, key: Int, id: String? = nil, hidden: Bool = false) -> some View {
-    if CalendarDragSurfaceMode.enabled {
-      opacity(hidden ? 0 : 1).allowsHitTesting(!hidden)
-        .layoutValue(key: HourColumns.Identity.self, value: id)
-        .layoutValue(key: HourColumns.Interval.self,
-          value: hidden ? nil : CGRect(x: CGFloat(key), y: y, width: 1, height: height))
-    } else {
-      padding(.leading, 42).padding(.trailing, 4).offset(y: y)
-    }
-  }
-
-  @MainActor @ViewBuilder func calendarLanding(_ enabled: Bool, id: UUID, moving: Bool = false, spacing: CGFloat = 0) -> some View {
-    if CalendarDragSurfaceMode.enabled {
-      modifier(LandingRow(id: id, enabled: enabled, moving: moving, spacing: spacing))
-    } else { self }
-  }
-}
-
-private struct LandingRow: ViewModifier {
-  let id: UUID
-  let enabled: Bool
-  let moving: Bool
-  let spacing: CGFloat
-  @ObservedObject private var landing = LandingVisibility.shared
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  func body(content: Content) -> some View {
-    // Keep the native drag source alive while reclaiming its entire stack pitch.
-    let collapsed = moving && !enabled && !landing.returning.contains(id.uuidString)
-    let hidden = enabled || moving || landing.ids.contains(id.uuidString)
-    content.opacity(hidden ? 0 : 1)
-      .animation(nil, value: hidden)
-      .accessibilityHidden(hidden)
-      .overlay { if enabled { CalendarSlot() } }
-      .padding(.bottom, spacing)
-      .frame(height: collapsed ? 0 : nil)
-      .clipped()
-      .modifier(RowDisplacement())
-      .transition(.identity)
-  }
-}
-
-// Measure outside the visual offset so movement never changes the next
-// measurement. The native target immediately occupies the new layout slot.
-private struct RowDisplacement: ViewModifier {
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @SwiftUI.State private var initialY: CGFloat?
-  @SwiftUI.State private var displacement: CGFloat = 0
-
-  func body(content: Content) -> some View {
-    content
-      .modifier(AnimatedShift(target: displacement, animatableData: displacement))
-      .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: displacement)
-      .frame(maxWidth: .infinity, alignment: .leading)
-
-      .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("calendarRows")).minY } action: { y in
-        if let initialY { displacement = y - initialY }
-        else { initialY = y }
-      }
-  }
-}
-
-private struct AnimatedShift: ViewModifier, Animatable {
-  let target: CGFloat
-  var animatableData: CGFloat
-  func body(content: Content) -> some View {
-    content.offset(y: animatableData - target).transaction { $0.animation = nil }
-  }
-}
-
-struct CalendarSlot: View {
-  var body: some View {
-    RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
-      .fill(Kind.tasks.tint.opacity(0.075))
-      .background(Landing())
-      .allowsHitTesting(false)
-      .accessibilityHidden(true)
-      .transaction { $0.disablesAnimations = true; $0.animation = nil }
-  }
-}
-
-struct Landing {
-  @MainActor func make() -> MarkerView {
+/// Native marker registered with Regions.shared.landings for smooth drag-card settlement.
+enum Landing {
+  @MainActor static func make() -> MarkerView {
     let view = Region.Marker()
+    #if os(iOS)
+    view.isUserInteractionEnabled = false
+    #endif
     Regions.shared.landings.add(view)
     return view
   }
 }
-#if os(macOS)
-extension Landing: NSViewRepresentable {
-  func makeNSView(context: Context) -> NSView { make() }
-  func updateNSView(_ view: NSView, context: Context) {}
+
+/// Native rounded landing placeholder shown when a drop targets a calendar row.
+@MainActor final class CalendarSlotView: ScheduleSurface {
+  private let marker = Landing.make()
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    addSubview(marker)
+    #if os(macOS)
+    wantsLayer = true
+    layer?.cornerRadius = DragDropTuning.previewCornerRadius
+    layer?.backgroundColor = Kind.tasks.tint.withAlphaComponent(0.075).cgColor
+    setAccessibilityElement(false)
+    #else
+    isUserInteractionEnabled = false
+    isAccessibilityElement = false
+    layer.cornerRadius = DragDropTuning.previewCornerRadius
+    backgroundColor = Kind.tasks.tint.withAlphaComponent(0.075)
+    #endif
+  }
+  required init?(coder: NSCoder) { nil }
+
+  #if os(macOS)
+  override var isFlipped: Bool { true }
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  override func layout() { super.layout(); marker.frame = bounds }
+  #else
+  override func layoutSubviews() { super.layoutSubviews(); marker.frame = bounds }
+  #endif
 }
-#else
-extension Landing: UIViewRepresentable {
-  func makeUIView(context: Context) -> UIView { let view = make(); view.isUserInteractionEnabled = false; return view }
-  func updateUIView(_ view: UIView, context: Context) {}
+
+/// Native row container that collapses moving sources and displays a CalendarSlotView landing gap.
+@MainActor final class CalendarLandingRow: ScheduleSurface {
+  let id: UUID
+  let content: ScheduleSurface
+  private let slotView = CalendarSlotView(frame: .zero)
+  private var enabled = false
+  private var moving = false
+  var contentHeight: CGFloat
+  var spacing: CGFloat
+
+  init(id: UUID, content: ScheduleSurface, height: CGFloat, spacing: CGFloat = 0) {
+    self.id = id
+    self.content = content
+    self.contentHeight = height
+    self.spacing = spacing
+    super.init(frame: .zero)
+    addSubview(content)
+    addSubview(slotView)
+    slotView.isHidden = true
+    #if os(macOS)
+    wantsLayer = true
+    #else
+    clipsToBounds = true
+    #endif
+  }
+  required init?(coder: NSCoder) { nil }
+
+  var effectiveHeight: CGFloat {
+    let collapsed = moving && !enabled && !LandingVisibility.shared.returning.contains(id.uuidString)
+    return collapsed ? 0 : contentHeight + spacing
+  }
+
+  func update(enabled: Bool, moving: Bool) {
+    self.enabled = enabled
+    self.moving = moving
+    let hidden = enabled || moving || LandingVisibility.shared.ids.contains(id.uuidString)
+    #if os(macOS)
+    content.alphaValue = hidden ? 0 : 1
+    content.setAccessibilityElement(!hidden)
+    #else
+    content.alpha = hidden ? 0 : 1
+    content.isAccessibilityElement = !hidden
+    #endif
+    slotView.isHidden = !enabled
+  }
+
+  #if os(macOS)
+  override var isFlipped: Bool { true }
+  override func layout() {
+    super.layout()
+    let h = max(0, bounds.height - spacing)
+    content.frame = CGRect(x: 0, y: 0, width: bounds.width, height: h)
+    slotView.frame = content.frame
+  }
+  #else
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    let h = max(0, bounds.height - spacing)
+    content.frame = CGRect(x: 0, y: 0, width: bounds.width, height: h)
+    slotView.frame = content.frame
+  }
+  #endif
+}
+
+/// Native drag source container for calendar tasks, events, and habits.
+@MainActor final class CalendarDragItemView: ScheduleSurface {
+  let content: ScheduleSurface
+  var payload: () -> String
+  var onBegin: (CGSize) -> Void
+  var onEnd: (Bool) -> Void
+  var contextMenuProvider: (() -> AnyObject?)?
+
+  #if os(macOS)
+  private var downEvent: NSEvent?
+  private var didDrag = false
+  override var isFlipped: Bool { true }
+  #else
+  private var dragSource: NativeDragSource?
+  #endif
+
+  init(content: ScheduleSurface, payload: @escaping () -> String,
+       onBegin: @escaping (CGSize) -> Void, onEnd: @escaping (Bool) -> Void) {
+    self.content = content
+    self.payload = payload
+    self.onBegin = onBegin
+    self.onEnd = onEnd
+    super.init(frame: .zero)
+    addSubview(content)
+    #if os(iOS)
+    dragSource = NativeDragSource(
+      view: self,
+      enabled: true,
+      payload: payload,
+      onBegin: { [weak self] in
+        guard let self else { return }
+        self.onBegin(self.bounds.size)
+        if let root = self.window {
+          DragCard.shared.begin(source: self, canvas: root)
+        }
+      },
+      onEnd: onEnd
+    )
+    #endif
+  }
+  required init?(coder: NSCoder) { nil }
+
+  #if os(macOS)
+  override func layout() {
+    super.layout()
+    content.frame = bounds
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    downEvent = event
+    didDrag = false
+    super.mouseDown(with: event)
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    guard let down = downEvent, !didDrag else { super.mouseDragged(with: event); return }
+    let p0 = convert(down.locationInWindow, from: nil)
+    let p1 = convert(event.locationInWindow, from: nil)
+    guard hypot(p1.x - p0.x, p1.y - p0.y) >= 4 else { return }
+    didDrag = true
+    let text = payload()
+    guard !text.isEmpty else { return }
+    onBegin(bounds.size)
+    let coordinator = DragSessionCoordinator.shared
+    coordinator.localPayload = text
+    coordinator.beginDragging()
+    if let root = window?.contentView {
+      DragCard.shared.begin(source: self, canvas: root)
+      DragCard.shared.capture(bounds, in: self, at: p0)
+    }
+    let pbItem = NSPasteboardItem()
+    pbItem.setString(text, forType: .string)
+    let item = NSDraggingItem(pasteboardWriter: pbItem)
+    let preview = NativeDragPreview.snapshot(of: self, padding: 0, cornerRadius: 6, shadow: false)
+    item.setDraggingFrame(bounds, contents: DragCard.shared.isLifting ? nil : preview)
+    beginDraggingSession(with: [item], event: down, source: self)
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? {
+    (contextMenuProvider?() as? NSMenu) ?? super.menu(for: event)
+  }
+  #else
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    content.frame = bounds
+  }
+  #endif
+}
+
+#if os(macOS)
+extension CalendarDragItemView: NSDraggingSource {
+  func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+    context == .withinApplication ? [.move, .copy] : .copy
+  }
+
+  func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
+    DragCard.shared.move(screen: screenPoint)
+  }
+
+  func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+    let committed = operation != []
+    DragCard.shared.end(committed: committed)
+    onEnd(committed)
+  }
 }
 #endif
 
-// Date-only rows have their own local order. A drag here has no schedule payload.
-struct DueRows: View {
-  let tasks: [Todo]
-  let row: (Todo) -> AnyView
-  @SwiftUI.State private var order: [UUID] = []
-  @SwiftUI.State private var hover: [UUID]?
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+/// Date-only rows have their own local order. A drag here has no schedule payload.
+@MainActor final class DueRowsView: ScheduleSurface {
+  private var tasks: [Todo] = []
+  private var order: [UUID] = []
+  private var hover: [UUID]?
+  private var rowBuilder: ((Todo) -> ScheduleSurface)?
+  private var rowHeight: CGFloat = 28
+  private let spacing: CGFloat = 4
+  private var rowViews: [CalendarLandingRow] = []
+  private var dropMarker: Region.Marker?
 
-  var body: some View {
-    let ids = tasks.map(\.id)
-    let base = order.filter(ids.contains) + ids.filter { !order.contains($0) }
-    let displayed = hover ?? base
-    // Match the original untimed stack so the 00:00 origin never moves.
-    let spacing: CGFloat = 4
-    VStack(spacing: spacing) {
-      ForEach(displayed, id: \.self) { id in
-        if let task = tasks.first(where: { $0.id == id }) {
-          row(task)
-            .calendarLanding(hover != nil && Regions.shared.dueID == id, id: id)
-        }
-      }
-    }
-    .frame(maxWidth: .infinity)
-    .coordinateSpace(name: "calendarRows")
-    .background(Region(handler: SpatialStringDropDelegate(
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    let marker = Region(handler: SpatialStringDropDelegate(
       onEntered: { _ in },
-      onUpdated: { point in
-        guard let id = Regions.shared.dueID, base.contains(id) else { return .forbidden }
+      onUpdated: { [weak self] point in
+        guard let self else { return .forbidden }
+        let base = self.baseOrder()
+        guard let id = Regions.shared.dueID, base.contains(id), !base.isEmpty else { return .forbidden }
         var next = base.filter { $0 != id }
-        guard let height = Regions.shared.current?.bounds.height, height > 0 else { return .forbidden }
-        let pitch = (height + spacing) / CGFloat(base.count)
-        let slot = Int((point.y + spacing / 2) / pitch)
+        let height = self.bounds.height
+        guard height > 0 else { return .forbidden }
+        let pitch = (height + self.spacing) / CGFloat(base.count)
+        let slot = Int((point.y + self.spacing / 2) / pitch)
         next.insert(id, at: min(next.count, max(0, slot)))
-        if hover != next { hover = next }
+        if self.hover != next {
+          self.hover = next
+          self.rebuildRows()
+        }
         return .move
-      }, onExited: { hover = nil },
-      onPerform: { _, _ in
-        guard let hover else { return false }
-        order = hover
+      },
+      onExited: { [weak self] in
+        guard let self else { return }
+        if self.hover != nil {
+          self.hover = nil
+          self.rebuildRows()
+        }
+      },
+      onPerform: { [weak self] _, _ in
+        guard let self, let hover = self.hover else { return false }
+        self.order = hover
+        self.hover = nil
+        self.rebuildRows()
         return true
-      }), dueOnly: true))
-  }
-}
-
-extension View {
-  @MainActor @ViewBuilder func calendarDateAction(_ task: Todo, in w: TaskList) -> some View {
-    #if os(iOS)
-    if CalendarDragSurfaceMode.enabled {
-      // A context menu competes with UIDragInteraction for the same long press.
-      overlay(alignment: .trailing) {
-        CalendarDateButton(task: task, w: w)
       }
-    } else {
-      haruContextMenu { Button("Due date") { w.present(.schedule, [task]) } }
-    }
-    #else
-    haruContextMenu { Button("Due date") { w.present(.schedule, [task]) } }
-    #endif
+    ), dueOnly: true).make()
+    dropMarker = marker
+    addSubview(marker)
   }
+  required init?(coder: NSCoder) { nil }
+
+  private func baseOrder() -> [UUID] {
+    let ids = tasks.map(\.id)
+    return order.filter(ids.contains) + ids.filter { !order.contains($0) }
+  }
+
+  func configure(tasks: [Todo], rowHeight: CGFloat, makeRow: @escaping (Todo) -> ScheduleSurface) {
+    self.tasks = tasks
+    self.rowHeight = rowHeight
+    self.rowBuilder = makeRow
+    rebuildRows()
+  }
+
+  var totalHeight: CGFloat {
+    let displayed = hover ?? baseOrder()
+    guard !displayed.isEmpty else { return 0 }
+    return CGFloat(displayed.count) * rowHeight + CGFloat(max(0, displayed.count - 1)) * spacing
+  }
+
+  private func rebuildRows() {
+    rowViews.forEach { $0.removeFromSuperview() }
+    rowViews.removeAll()
+    guard let rowBuilder else { return }
+    let displayed = hover ?? baseOrder()
+    for (idx, id) in displayed.enumerated() {
+      guard let task = tasks.first(where: { $0.id == id }) else { continue }
+      let content = rowBuilder(task)
+      let landing = CalendarLandingRow(
+        id: id,
+        content: content,
+        height: rowHeight,
+        spacing: idx == displayed.count - 1 ? 0 : spacing
+      )
+      landing.update(enabled: hover != nil && Regions.shared.dueID == id, moving: false)
+      addSubview(landing)
+      rowViews.append(landing)
+    }
+    arrange()
+  }
+
+  private func arrange() {
+    dropMarker?.frame = bounds
+    var y: CGFloat = 0
+    for row in rowViews {
+      let h = row.effectiveHeight
+      row.frame = CGRect(x: 0, y: y, width: bounds.width, height: h)
+      y += h
+    }
+  }
+
+  #if os(macOS)
+  override var isFlipped: Bool { true }
+  override func layout() { super.layout(); arrange() }
+  #else
+  override func layoutSubviews() { super.layoutSubviews(); arrange() }
+  #endif
 }
 
 #if os(iOS)
-private struct CalendarDateButton: View {
-  let task: Todo
-  let w: TaskList
-  @SwiftUI.State private var showing = false
-  var body: some View {
-    TaskRowSymbol(name: "calendar", label: "Due date", size: 13, tint: .secondary,
-      minimum: CGSize(width: 32, height: 28)) { showing = true }
-      .popover(isPresented: $showing) {
-        TaskDateEditor(task.taskDate) { value in
-          showing = false
-          if let current = w.item(task.id) {
-            _ = w.change([current], "schedule", value.map(TaskValue.taskDate))
-          }
-        }.padding()
+/// Native trailing due-date trigger button for iOS calendar agenda rows (avoids competing with UIDragInteraction).
+@MainActor final class CalendarDateActionButton: ScheduleSurface {
+  private let task: Todo
+  private let w: TaskList
+  private lazy var button: CalendarCommandButton = TaskRowSymbol(
+    name: "calendar",
+    label: String(localized: "Due date"),
+    size: 13,
+    tint: HaruColors.textSecondary,
+    minimum: CGSize(width: 32, height: 28)
+  ) { [weak self] in
+    self?.presentEditor()
+  }.makeControl()
+
+  init(task: Todo, w: TaskList) {
+    self.task = task
+    self.w = w
+    super.init(frame: CGRect(x: 0, y: 0, width: 32, height: 28))
+    addSubview(button)
+  }
+  required init?(coder: NSCoder) { nil }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    button.frame = bounds
+  }
+
+  private func presentEditor() {
+    let controller = TaskFormController()
+    let editor = TaskDateEditor(task.taskDate) { [weak self, weak controller] value in
+      controller?.dismiss(animated: true)
+      if let self, let current = self.w.item(self.task.id) {
+        _ = self.w.change([current], "schedule", value.map(TaskValue.taskDate))
       }
+    }
+    controller.form.append(editor)
+    controller.modalPresentationStyle = .popover
+    var responder: UIResponder? = next
+    while let current = responder {
+      if let vc = current as? UIViewController {
+        controller.popoverPresentationController?.sourceView = self
+        controller.popoverPresentationController?.sourceRect = bounds
+        vc.present(controller, animated: true)
+        return
+      }
+      responder = current.next
+    }
   }
 }
 #endif

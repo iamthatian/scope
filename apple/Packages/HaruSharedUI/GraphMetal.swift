@@ -2,7 +2,6 @@
   import AppKit
   import Metal
   import QuartzCore
-  import SwiftUI
 
   // A frame is a single ordered stream of quads. All distances entering the shader
   // are screen points, including line thickness and the signed distance AA fringe.
@@ -219,7 +218,7 @@
             in: CGRect(x: 0, y: 4, width: min(254, width), height: 16),
             withAttributes: [
               .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-              .foregroundColor: NSColor(HaruColors.onDarkSurface), .paragraphStyle: style,
+              .foregroundColor: HaruColors.onDarkSurface, .paragraphStyle: style,
             ])
         }
         NSGraphicsContext.restoreGraphicsState()
@@ -260,15 +259,15 @@
       let neutral = V(ink, ink, ink, 0.6)
       let fill: V = dark ? V(0.165, 0.165, 0.165, 1) : V(1, 1, 1, 1)
       let rgb =
-        tint.usingColorSpace(.sRGB) ?? NSColor(HaruColors.accent)
+        tint.usingColorSpace(.sRGB) ?? HaruColors.accent
       let accent = V(
         Float(rgb.redComponent), Float(rgb.greenComponent), Float(rgb.blueComponent), 1)
       let text = V(ink, ink, ink, 1)
       let drawingAppearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-      func semanticVector(_ color: Color) -> V {
+      func semanticVector(_ color: NSColor) -> V {
         var out = neutral
         let resolve = {
-          if let srgb = NSColor(color).usingColorSpace(.sRGB) {
+          if let srgb = color.usingColorSpace(.sRGB) {
             out = V(
               Float(srgb.redComponent), Float(srgb.greenComponent), Float(srgb.blueComponent),
               Float(srgb.alphaComponent))

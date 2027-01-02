@@ -1,131 +1,395 @@
-import SwiftUI
+import Combine
+import Foundation
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
 
-struct SearchActions<Record: Entity>: View {
-  @ObservedObject var w: Library<Record>
-  let onDismiss: () -> Void
+// MARK: - SearchActions (Filter Popover)
 
-  var body: some View {
-    #if TASKS
-      if let tasks = w as? TaskList {
-        TaskFilterPopover(w: tasks, onDismiss: onDismiss)
-      } else {
-        genericFilters
-      }
-    #else
-      genericFilters
-    #endif
-  }
+#if os(macOS)
+  @MainActor
+  final class SearchActions<Record: Entity>: NSViewController {
+    private let w: Library<Record>
+    private let onDismiss: () -> Void
+    private let stack = NSStackView()
+    private var subscription: AnyCancellable?
 
-  private var genericFilters: some View {
-    TaskViewport {
-      VStack(alignment: .leading, spacing: 10) {
-        filterControls
-        if w.filter != SearchFilter() {
-          NativePanel("Clear filters") { w.clearViewFilters() }
+    init(w: Library<Record>, onDismiss: @escaping () -> Void) {
+      self.w = w
+      self.onDismiss = onDismiss
+      super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func loadView() {
+      let height = min(480, 190 + CGFloat(w.catalog.groups(.search).count) * 48)
+      preferredContentSize = CGSize(width: 280, height: height)
+      let root = DesktopSurface(HaruColors.surfacePopover)
+      root.frame = CGRect(origin: .zero, size: preferredContentSize)
+      view = root
+
+      let scroll = NSScrollView()
+      scroll.drawsBackground = false
+      scroll.hasVerticalScroller = true
+      scroll.autohidesScrollers = true
+      scroll.translatesAutoresizingMaskIntoConstraints = false
+      root.addSubview(scroll)
+
+      stack.orientation = .vertical
+      stack.alignment = .leading
+      stack.spacing = 8
+      stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+      stack.translatesAutoresizingMaskIntoConstraints = false
+      scroll.documentView = stack
+
+      NSLayoutConstraint.activate([
+        scroll.topAnchor.constraint(equalTo: root.topAnchor),
+        scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+        scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+        scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+        stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+        stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+        stack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
+      ])
+
+      rebuild()
+      subscription = w.objectWillChange
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _ in self?.rebuild() }
+    }
+
+    private func rebuild() {
+      stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+      let tags = w.catalog.groups(.tag)
+      if !tags.isEmpty {
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.addItem(withTitle: "Any \(w.kind.tagSingular)")
+        var selectedIndex = 0
+        for (i, tag) in tags.enumerated() {
+          popup.addItem(withTitle: w.catalog.label(tag.id))
+          if w.filter.tag == tag.id { selectedIndex = i + 1 }
         }
+        popup.selectItem(at: selectedIndex)
+        popup.target = self
+        popup.action = #selector(tagSelected(_:))
+        addFullWidth(popup)
+        addSeparator()
       }
-      .buttonStyle(.haru(.ghost, expand: true))
-      .labelStyle(.titleAndIcon)
-      .padding(12)
-    }
-    .environment(\.nativeInspectorControls, true)
-    .frame(width: 280, height: min(480, 190 + CGFloat(w.catalog.groups(.search).count) * 48))
-  }
 
-  @ViewBuilder private var filterControls: some View {
-    let tags = w.catalog.groups(.tag)
-    if !tags.isEmpty {
-      HaruSelect<String?>(
-        label: w.kind.tagTitle, selection: w.filter.tag,
-        options: [.init(id: nil, title: "Any \(w.kind.tagSingular)")]
-          + tags.map { .init(id: $0.id, title: w.catalog.label($0.id)) },
-        searchable: tags.count > 10, expand: true, allowNesting: true
-      ) { w.filter.tag = $0 }
-      Divider()
-    }
-    NativePanel([
-      .flag(w.kind == .journal ? "Favorites only" : "Pinned only", $w.filter.starred),
-      .flag("With attachments", $w.filter.filesOnly)
-    ])
-    Divider()
-    if w.filter.advanced || w.filter.tag != nil || w.filter.rule != nil || w.filter.grouping != nil
-    {
-      NativePanel("Save as view…") {
-        let suggestedName = w.filter.tag.map { w.catalog.label($0) } ?? "Filtered view"
-        onDismiss()
-        w.editingSearch = CollectionRecord(kind: .search, filter: w.filter, name: suggestedName)
+      let starTitle = w.kind == .journal ? "Favorites only" : "Pinned only"
+      let starCheck = NSButton(checkboxWithTitle: starTitle, target: self, action: #selector(toggleStarred(_:)))
+      starCheck.state = w.filter.starred ? .on : .off
+      stack.addArrangedSubview(starCheck)
+
+      let filesCheck = NSButton(checkboxWithTitle: "With attachments", target: self, action: #selector(toggleFiles(_:)))
+      filesCheck.state = w.filter.filesOnly ? .on : .off
+      stack.addArrangedSubview(filesCheck)
+
+      addSeparator()
+
+      if w.filter.advanced || w.filter.tag != nil || w.filter.rule != nil || w.filter.grouping != nil {
+        addActionButton("Save as view…", action: #selector(saveAsView))
+      }
+      addActionButton("All filters…", action: #selector(allFilters))
+
+      let searches = w.catalog.groups(.search)
+      if !searches.isEmpty {
+        addSeparator()
+        let heading = NSTextField(labelWithString: "Saved views")
+        heading.font = HaruTypography.sectionCaption
+        heading.textColor = HaruColors.textSecondary
+        stack.addArrangedSubview(heading)
+
+        for (index, record) in searches.enumerated() {
+          let symbol = record.filter?.favorite == true ? "star.fill" : "line.3.horizontal.decrease.circle"
+          let btn = NSButton(title: record.name, image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage(), target: self, action: #selector(openSavedSearch(_:)))
+          btn.tag = index
+          btn.isBordered = false
+          btn.alignment = .left
+          btn.imagePosition = .imageLeading
+          btn.font = HaruTypography.compactControl
+          addFullWidth(btn, height: HaruMetrics.compactControlHeight)
+        }
+
+        let editPopup = NSPopUpButton(frame: .zero, pullsDown: true)
+        editPopup.addItem(withTitle: "Edit saved views")
+        for record in searches { editPopup.addItem(withTitle: record.name) }
+        editPopup.target = self
+        editPopup.action = #selector(editSavedSearch(_:))
+        addFullWidth(editPopup)
+      }
+
+      if w.filter != SearchFilter() {
+        addSeparator()
+        addActionButton("Clear filters", action: #selector(clearFilters))
       }
     }
-    NativePanel("All filters…") {
+
+    private func addFullWidth(_ subview: NSView, height: CGFloat? = nil) {
+      stack.addArrangedSubview(subview)
+      subview.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
+      if let height { subview.heightAnchor.constraint(equalToConstant: height).isActive = true }
+    }
+
+    private func addSeparator() {
+      let sep = NSBox()
+      sep.boxType = .separator
+      addFullWidth(sep)
+    }
+
+    private func addActionButton(_ title: String, action: Selector) {
+      let button = NSButton(title: title, target: self, action: action)
+      button.isBordered = false
+      button.alignment = .left
+      button.font = HaruTypography.compactControl
+      addFullWidth(button, height: HaruMetrics.compactControlHeight)
+    }
+
+    @objc private func tagSelected(_ sender: NSPopUpButton) {
+      let tags = w.catalog.groups(.tag)
+      let idx = sender.indexOfSelectedItem
+      w.filter.tag = idx > 0 && idx - 1 < tags.count ? tags[idx - 1].id : nil
+    }
+
+    @objc private func toggleStarred(_ sender: NSButton) {
+      w.filter.starred = sender.state == .on
+    }
+
+    @objc private func toggleFiles(_ sender: NSButton) {
+      w.filter.filesOnly = sender.state == .on
+    }
+
+    @objc private func saveAsView() {
+      let suggestedName = w.filter.tag.map { w.catalog.label($0) } ?? "Filtered view"
+      onDismiss()
+      w.editingSearch = CollectionRecord(kind: .search, filter: w.filter, name: suggestedName)
+    }
+
+    @objc private func allFilters() {
       onDismiss()
       w.editingSearch = CollectionRecord(kind: .search, filter: w.filter, name: "")
     }
-    let searches = w.catalog.groups(.search)
-    if !searches.isEmpty {
-      Section("Saved views") {
-        ForEach(searches) { record in
-          NativeChoice(label: record.name, title: record.name,
-            symbol: record.filter?.favorite == true ? "star.fill" : "line.3.horizontal.decrease.circle",
-            expand: true, action: {
-              guard let filter = record.filter else { return }
-              w.openNamedView("search." + record.id, criteria: filter)
-            })
-        }
-        HaruSelect<String>(
-          label: "Edit saved views", selection: nil,
-          options: searches.map { .init(id: $0.id, title: $0.name) },
-          placeholder: "Edit saved views", expand: true, allowNesting: true
-        ) { id in
-          onDismiss()
-          w.editingSearch = searches.first { $0.id == id }
-        }
-      }
+
+    @objc private func openSavedSearch(_ sender: NSButton) {
+      let searches = w.catalog.groups(.search)
+      guard searches.indices.contains(sender.tag), let filter = searches[sender.tag].filter else { return }
+      w.openNamedView("search." + searches[sender.tag].id, criteria: filter)
+      onDismiss()
+    }
+
+    @objc private func editSavedSearch(_ sender: NSPopUpButton) {
+      let searches = w.catalog.groups(.search)
+      let idx = sender.indexOfSelectedItem - 1
+      guard searches.indices.contains(idx) else { return }
+      let record = searches[idx]
+      onDismiss()
+      w.editingSearch = record
+    }
+
+    @objc private func clearFilters() {
+      w.clearViewFilters()
     }
   }
-}
+
+#elseif os(iOS)
+  @MainActor
+  final class SearchActions<Record: Entity>: UIViewController {
+    private let w: Library<Record>
+    private let onDismiss: () -> Void
+    private let stack = UIStackView()
+    private var subscription: AnyCancellable?
+
+    init(w: Library<Record>, onDismiss: @escaping () -> Void) {
+      self.w = w
+      self.onDismiss = onDismiss
+      super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidLoad() {
+      super.viewDidLoad()
+      view.backgroundColor = HaruColors.surfacePopover
+      let height = min(480, 220 + CGFloat(w.catalog.groups(.search).count) * 48)
+      preferredContentSize = CGSize(width: 280, height: height)
+
+      let scroll = UIScrollView()
+      scroll.translatesAutoresizingMaskIntoConstraints = false
+      view.addSubview(scroll)
+
+      stack.axis = .vertical
+      stack.spacing = 10
+      stack.alignment = .fill
+      stack.translatesAutoresizingMaskIntoConstraints = false
+      scroll.addSubview(stack)
+
+      NSLayoutConstraint.activate([
+        scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+        scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+        scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+        stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 12),
+        stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 12),
+        stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -12),
+        stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -12),
+        stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -24)
+      ])
+
+      rebuild()
+      subscription = w.objectWillChange
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _ in self?.rebuild() }
+    }
+
+    private func rebuild() {
+      stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+      let tags = w.catalog.groups(.tag)
+      if !tags.isEmpty {
+        let button = UIButton(type: .system)
+        var config = UIButton.Configuration.gray()
+        config.title = w.filter.tag.map { w.catalog.label($0) } ?? "Any \(w.kind.tagSingular)"
+        config.indicator = .popup
+        button.configuration = config
+        button.contentHorizontalAlignment = .leading
+        button.showsMenuAsPrimaryAction = true
+        var actions = [
+          UIAction(title: "Any \(w.kind.tagSingular)", state: w.filter.tag == nil ? .on : .off) { [weak self] _ in
+            self?.w.filter.tag = nil
+          }
+        ]
+        for tag in tags {
+          let id = tag.id
+          actions.append(
+            UIAction(title: w.catalog.label(id), state: w.filter.tag == id ? .on : .off) { [weak self] _ in
+              self?.w.filter.tag = id
+            }
+          )
+        }
+        button.menu = UIMenu(title: w.kind.tagTitle, children: actions)
+        stack.addArrangedSubview(button)
+        addSeparator()
+      }
+
+      let starTitle = w.kind == .journal ? "Favorites only" : "Pinned only"
+      stack.addArrangedSubview(switchRow(starTitle, isOn: w.filter.starred) { [weak self] on in
+        self?.w.filter.starred = on
+      })
+      stack.addArrangedSubview(switchRow("With attachments", isOn: w.filter.filesOnly) { [weak self] on in
+        self?.w.filter.filesOnly = on
+      })
+
+      addSeparator()
+
+      if w.filter.advanced || w.filter.tag != nil || w.filter.rule != nil || w.filter.grouping != nil {
+        stack.addArrangedSubview(actionButton("Save as view…", symbol: "bookmark") { [weak self] in
+          guard let self else { return }
+          let suggestedName = self.w.filter.tag.map { self.w.catalog.label($0) } ?? "Filtered view"
+          self.onDismiss()
+          self.w.editingSearch = CollectionRecord(kind: .search, filter: self.w.filter, name: suggestedName)
+        })
+      }
+
+      stack.addArrangedSubview(actionButton("All filters…", symbol: "line.3.horizontal.decrease") { [weak self] in
+        guard let self else { return }
+        self.onDismiss()
+        self.w.editingSearch = CollectionRecord(kind: .search, filter: self.w.filter, name: "")
+      })
+
+      let searches = w.catalog.groups(.search)
+      if !searches.isEmpty {
+        addSeparator()
+        let heading = UILabel()
+        heading.text = "Saved views"
+        heading.font = HaruTypography.sectionCaption
+        heading.adjustsFontForContentSizeCategory = true
+        heading.textColor = HaruColors.textSecondary
+        stack.addArrangedSubview(heading)
+
+        for record in searches {
+          let symbol = record.filter?.favorite == true ? "star.fill" : "line.3.horizontal.decrease.circle"
+          stack.addArrangedSubview(actionButton(record.name, symbol: symbol) { [weak self] in
+            guard let self, let filter = record.filter else { return }
+            self.w.openNamedView("search." + record.id, criteria: filter)
+            self.onDismiss()
+          })
+        }
+
+        let editButton = UIButton(type: .system)
+        var editConfig = UIButton.Configuration.plain()
+        editConfig.title = "Edit saved views"
+        editConfig.indicator = .popup
+        editConfig.baseForegroundColor = HaruColors.textSecondary
+        editButton.configuration = editConfig
+        editButton.contentHorizontalAlignment = .leading
+        editButton.showsMenuAsPrimaryAction = true
+        editButton.menu = UIMenu(children: searches.map { record in
+          UIAction(title: record.name) { [weak self] _ in
+            guard let self else { return }
+            self.onDismiss()
+            self.w.editingSearch = record
+          }
+        })
+        stack.addArrangedSubview(editButton)
+      }
+
+      if w.filter != SearchFilter() {
+        addSeparator()
+        stack.addArrangedSubview(actionButton("Clear filters", symbol: "xmark.circle") { [weak self] in
+          self?.w.clearViewFilters()
+        })
+      }
+    }
+
+    private func addSeparator() {
+      let sep = UIView()
+      sep.backgroundColor = .separator
+      sep.heightAnchor.constraint(equalToConstant: 1.0 / UIScreen.main.scale).isActive = true
+      stack.addArrangedSubview(sep)
+    }
+
+    private func switchRow(_ title: String, isOn: Bool, changed: @escaping (Bool) -> Void) -> UIView {
+      let row = UIStackView()
+      row.axis = .horizontal
+      row.alignment = .center
+      row.spacing = 8
+      let label = UILabel()
+      label.text = title
+      label.font = HaruTypography.compactControl
+      label.adjustsFontForContentSizeCategory = true
+      label.textColor = HaruColors.textPrimary
+      let toggle = UISwitch()
+      toggle.isOn = isOn
+      toggle.addAction(UIAction { [weak toggle] _ in
+        if let toggle { changed(toggle.isOn) }
+      }, for: .valueChanged)
+      row.addArrangedSubview(label)
+      row.addArrangedSubview(toggle)
+      return row
+    }
+
+    private func actionButton(_ title: String, symbol: String? = nil, run: @escaping () -> Void) -> UIButton {
+      var config = UIButton.Configuration.plain()
+      config.title = title
+      config.image = symbol.flatMap { UIImage(systemName: $0) }
+      config.imagePadding = 8
+      config.baseForegroundColor = HaruColors.textPrimary
+      let button = UIButton(configuration: config, primaryAction: UIAction { _ in run() })
+      button.contentHorizontalAlignment = .leading
+      button.heightAnchor.constraint(greaterThanOrEqualToConstant: HaruMetrics.compactControlHeight).isActive = true
+      return button
+    }
+  }
+#endif
+
+// MARK: - Tasks Filter Options, Popover & View Strip
 
 #if TASKS
-  struct TaskFilterButton: View {
-    @ObservedObject var w: TaskList
-    @Binding var showFilterPopover: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-      let conditions = w.filterConditions
-      let summary = conditions.map(\.label).joined(separator: " · ")
-      let active = !conditions.isEmpty || showFilterPopover
-      Button {
-        showFilterPopover.toggle()
-      } label: {
-        HStack(spacing: 4) {
-          Image(systemName: "line.3.horizontal.decrease.circle")
-            .font(.system(size: 15))
-          if !conditions.isEmpty {
-            Text(verbatim: String(conditions.count))
-              .font(.system(size: 11, weight: .medium).monospacedDigit())
-              .transition(.opacity)
-          }
-        }
-        .foregroundStyle(active ? Kind.tasks.tint : Color.secondary)
-        .frame(width: 46, height: 28)
-        .background(Kind.tasks.tint.opacity(active ? 0.10 : 0), in: .rect(cornerRadius: 7))
-        .contentShape(Rectangle())
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: active)
-      }
-      .accessibilityLabel("Filters")
-      .accessibilityValue(Text(verbatim: summary))
-      .haruTooltip("Filters", description: summary.isEmpty ? nil : summary)
-      .buttonStyle(.plain)
-      .fixedSize()
-      .haruAnchoredPopover(
-        id: "tasks-filter-popover",
-        isPresented: $showFilterPopover
-      ) {
-        TaskFilterPopover(w: w) { showFilterPopover = false }
-      }
-    }
-  }
-
   @MainActor struct TaskFilterOptions {
     let w: TaskList
     struct Option: Identifiable {
@@ -179,320 +443,885 @@ struct SearchActions<Record: Entity>: View {
     }
   }
 
-  struct TaskFilterPopover: View {
-    @ObservedObject var w: TaskList
-    var onDismiss: (() -> Void)? = nil
-    @SwiftUI.State private var category: String?
-    @SwiftUI.State private var search = ""
-    @Environment(\.dismiss) private var dismiss
-
-    private typealias Option = TaskFilterOptions.Option
-    private var choices: TaskFilterOptions { TaskFilterOptions(w: w) }
-    private var categories: [Option] { choices.categories }
-
-    private func back() {
-      if category == nil { close() }
-      else { category = nil; search = "" }
-    }
-
-    private func close() {
-      if let onDismiss { onDismiss() } else { dismiss() }
-    }
-
-    private func select(_ option: Option) {
-      if let rule = option.rule {
-        w.toggleFilterValue(rule)
-      } else if ["starred", "filesOnly"].contains(option.id) {
-        w.replaceCondition(option.id)
-      } else {
-        category = option.id
-        search = ""
-      }
-    }
-
-    private func edit(_ id: String) {
-      if ["blocked", "blocking", "waiting", "available"].contains(id) { category = "dependencies" }
-      else if categories.contains(where: { $0.id == id }) { category = id }
-      else { advanced() }
-      search = ""
-    }
-
-    private func advanced() {
-      close()
-      w.editingSearch = CollectionRecord(kind: .search, filter: w.filter.criteriaOnly, name: "")
-    }
-
-    var body: some View {
-      let options = (category.map(choices.values) ?? categories).filter {
-        search.isEmpty || $0.title.localizedStandardContains(search)
-      }
-      let conditions = w.filterConditions
-      let conditionRows = category == nil ? min(3, conditions.count) : 0
-      let fixedRows = category == nil ? 2 + conditionRows : 1
-      let separators = category == nil ? (conditionRows > 0 ? 2 : 1) : 0
-      let available = HaruMetrics.Menu.listHeight - CGFloat(fixedRows) * HaruMetrics.Menu.rowHeight
-        - CGFloat(separators) * HaruMetrics.borderWidth - CGFloat(1 + 2 * separators) * HaruMetrics.Menu.searchGap
-      return VStack(alignment: .leading, spacing: HaruMetrics.Menu.searchGap) {
-        HStack {
-          if category != nil {
-            HaruButton("Back", systemImage: "chevron.left", action: back).labelStyle(.iconOnly)
-          }
-          Text(categories.first { $0.id == category }?.title ?? "Filters").font(.headline)
-          Spacer()
-          Button("Clear all") { w.clearFilterCriteria(); category = nil; search = "" }
-            .disabled(!w.hasActiveFilter)
-        }.padding(.horizontal, HaruMetrics.Menu.rowInset).frame(height: HaruMetrics.Menu.rowHeight)
-        if category == nil && !conditions.isEmpty {
-          ScrollView {
-            VStack(spacing: 0) {
-              ForEach(conditions) { condition in
-                HStack {
-                  NativeChoice(label: condition.label, title: condition.label, expand: true,
-                    action: { edit(condition.id) }).haruTooltip(condition.label)
-                  NativeChoice(label: "Remove \(condition.label)", title: "", symbol: "xmark",
-                    action: { w.replaceCondition(condition.id) }).frame(width: 28)
-                }.padding(.horizontal, HaruMetrics.Menu.rowInset).frame(height: HaruMetrics.Menu.rowHeight)
-              }
-            }
-          }.frame(height: CGFloat(conditionRows) * HaruMetrics.Menu.rowHeight)
-          Divider()
-        }
-        let results = options.map { option in
-          PickerResults.Result(id: option.id, title: option.title, detail: nil,
-            icon: choices.isSelected(option, conditions) ? "checkmark" : category == nil ? "chevron.right" : nil,
-            taskPriorityGlyph: category == "priority" ? TaskPriorityGlyph(priority: Int(option.rule?.value ?? "")) : nil)
-        }
-        PickerResults(results: results, placeholder: category == nil ? "Add filter" : "Search values",
-          empty: "No results", query: $search, escape: back, compact: true,
-          listHeight: min(max(HaruMetrics.Menu.rowHeight, available),
-            CGFloat(results.count) * HaruMetrics.Menu.rowHeight)) { id in
-            if let option = options.first(where: { $0.id == id }) { select(option) }
-          }.id(category)
-        if category == nil {
-          Divider()
-          HStack {
-            Button("Advanced…", action: advanced)
-            Spacer()
-            if conditions.count > 1 {
-              Text("\(conditions.count) conditions · Match all").foregroundStyle(.secondary)
-            }
-          }.padding(.horizontal, HaruMetrics.Menu.rowInset).frame(height: HaruMetrics.Menu.rowHeight)
-        }
-      }
-      .buttonStyle(.plain)
-      .font(HaruTypography.compactControl)
-      .padding(HaruMetrics.Menu.padding)
-      .frame(width: HaruMetrics.Menu.width)
-      .fixedSize(horizontal: false, vertical: true)
-      #if os(macOS)
-        .onExitCommand(perform: back)
-      #endif
-    }
-  }
-
-  private struct ViewNameForm: View {
-    @ObservedObject var w: TaskList
-    var editing: CollectionRecord? = nil
-    let close: () -> Void
-    @SwiftUI.State private var name = ""
-
-    var body: some View {
-      VStack(alignment: .leading, spacing: 10) {
-        Text(editing == nil ? "Save view" : "Rename view").font(.headline)
-        if editing == nil {
-          Text("Save the current configuration in \(w.viewDestination).")
-            .foregroundStyle(.secondary)
-        }
-        PopoverField(text: $name, placeholder: "View name", submit: commit)
-        if let error = w.error { Text(error).foregroundStyle(HaruColors.validationError) }
-        HStack {
-          Spacer()
-          Button("Cancel", action: close).keyboardShortcut(.cancelAction)
-          Button(editing == nil ? "Save view" : "Rename", action: commit)
-            .keyboardShortcut(.defaultAction)
-            .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-      }
-      .padding(14)
-      .frame(width: 300)
-      .onAppear { name = editing?.name ?? "" }
-    }
-
-    private func commit() {
-      let success = editing.map { w.renameView($0, to: name) } ?? w.saveView(named: name)
-      if success { close() }
-    }
-  }
-
-  private struct SavedViewSurface<Rows: View>: View {
-    let order: [String]
-    @ViewBuilder let rows: (SavedMove) -> Rows
-    @SwiftUI.State private var session = SavedMove()
-
-    var body: some View {
-      Group {
-        if order.isEmpty { rows(session) }
-        else { CalendarDragSurface { rows(session) } }
-      }
-        .onChange(of: order) { session.end() }
-        .onDisappear { session.end() }
-    }
-  }
-
   enum TaskHeaderMetrics {
     static let navigation: CGFloat = 44
     static let strip: CGFloat = 32
   }
 
-  struct TaskViewStrip: View {
-    private enum Tab: Hashable {
-      case overview
-      case tasks(TaskList.ViewIdentity)
+  #if os(iOS)
+    @MainActor
+    final class TaskFilterPopover: UIViewController, UITextFieldDelegate {
+      private let w: TaskList
+      private let onDismiss: (() -> Void)?
+      private var category: String?
+      private var search = ""
+      private var revision = 0
+      private var selection = PaletteSelectionState()
+      private var subscription: AnyCancellable?
+
+      private let backButton = UIButton(type: .system)
+      private let titleLabel = UILabel()
+      private let clearButton = UIButton(type: .system)
+      private let conditionsStack = UIStackView()
+      private let conditionsDivider = UIView()
+      private let searchField = UITextField()
+      private let table = PaletteTable()
+      private let emptyLabel = UILabel()
+      private let footerDivider = UIView()
+      private let footerStack = UIStackView()
+      private let advancedButton = UIButton(type: .system)
+      private let summaryLabel = UILabel()
+
+      private typealias Option = TaskFilterOptions.Option
+      private var choices: TaskFilterOptions { TaskFilterOptions(w: w) }
+
+      init(w: TaskList, onDismiss: (() -> Void)? = nil) {
+        self.w = w
+        self.onDismiss = onDismiss
+        super.init(nibName: nil, bundle: nil)
+      }
+
+      required init?(coder: NSCoder) { nil }
+
+      override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = HaruColors.surfacePopover
+        preferredContentSize = CGSize(width: 320, height: 420)
+
+        let root = UIStackView()
+        root.axis = .vertical
+        root.spacing = 6
+        root.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(root)
+
+        let header = UIStackView()
+        header.axis = .horizontal
+        header.alignment = .center
+        header.spacing = 8
+
+        backButton.setImage(UIImage(systemName: "chevron.left"), for: .normal)
+        backButton.accessibilityLabel = String(localized: "Back")
+        backButton.addTarget(self, action: #selector(backTapped), for: .touchUpInside)
+
+        titleLabel.font = HaruTypography.controlMedium
+        titleLabel.adjustsFontForContentSizeCategory = true
+        titleLabel.textColor = HaruColors.textPrimary
+
+        clearButton.setTitle("Clear all", for: .normal)
+        clearButton.titleLabel?.font = HaruTypography.compactControl
+        clearButton.addTarget(self, action: #selector(clearAllTapped), for: .touchUpInside)
+
+        let spacer = UIView()
+        header.addArrangedSubview(backButton)
+        header.addArrangedSubview(titleLabel)
+        header.addArrangedSubview(spacer)
+        header.addArrangedSubview(clearButton)
+        header.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
+        root.addArrangedSubview(header)
+
+        conditionsStack.axis = .vertical
+        conditionsStack.spacing = 2
+        root.addArrangedSubview(conditionsStack)
+
+        conditionsDivider.backgroundColor = .separator
+        conditionsDivider.heightAnchor.constraint(equalToConstant: 1.0 / UIScreen.main.scale).isActive = true
+        root.addArrangedSubview(conditionsDivider)
+
+        searchField.borderStyle = .roundedRect
+        searchField.font = HaruTypography.input
+        searchField.adjustsFontForContentSizeCategory = true
+        searchField.clearButtonMode = .whileEditing
+        searchField.delegate = self
+        searchField.addTarget(self, action: #selector(searchChanged), for: .editingChanged)
+        searchField.heightAnchor.constraint(greaterThanOrEqualToConstant: 38).isActive = true
+        root.addArrangedSubview(searchField)
+
+        emptyLabel.text = "No results"
+        emptyLabel.font = HaruTypography.supporting
+        emptyLabel.textColor = HaruColors.textTertiary
+        emptyLabel.textAlignment = .center
+        root.addArrangedSubview(emptyLabel)
+
+        table.activate = { [weak self] item in self?.selectByID(item.id) }
+        root.addArrangedSubview(table)
+
+        footerDivider.backgroundColor = .separator
+        footerDivider.heightAnchor.constraint(equalToConstant: 1.0 / UIScreen.main.scale).isActive = true
+        root.addArrangedSubview(footerDivider)
+
+        footerStack.axis = .horizontal
+        footerStack.alignment = .center
+        advancedButton.setTitle("Advanced…", for: .normal)
+        advancedButton.titleLabel?.font = HaruTypography.compactControl
+        advancedButton.addTarget(self, action: #selector(advancedTapped), for: .touchUpInside)
+        summaryLabel.font = HaruTypography.supporting
+        summaryLabel.textColor = HaruColors.textSecondary
+        summaryLabel.textAlignment = .right
+        footerStack.addArrangedSubview(advancedButton)
+        footerStack.addArrangedSubview(UIView())
+        footerStack.addArrangedSubview(summaryLabel)
+        footerStack.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
+        root.addArrangedSubview(footerStack)
+
+        let safe = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+          root.topAnchor.constraint(equalTo: safe.topAnchor, constant: 10),
+          root.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 12),
+          root.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -12),
+          root.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -10)
+        ])
+
+        reload()
+        subscription = w.$filter
+          .dropFirst()
+          .receive(on: RunLoop.main)
+          .sink { [weak self] _ in self?.reload() }
+      }
+
+      private func close() {
+        if let onDismiss { onDismiss() } else { dismiss(animated: true) }
+      }
+
+      @objc private func backTapped() {
+        if category == nil { close() }
+        else {
+          category = nil
+          search = ""
+          searchField.text = ""
+          reload()
+        }
+      }
+
+      @objc private func clearAllTapped() {
+        w.clearFilterCriteria()
+        category = nil
+        search = ""
+        searchField.text = ""
+        reload()
+      }
+
+      @objc private func advancedTapped() {
+        close()
+        w.editingSearch = CollectionRecord(kind: .search, filter: w.filter.criteriaOnly, name: "")
+      }
+
+      @objc private func searchChanged() {
+        guard searchField.markedTextRange == nil else { return }
+        search = searchField.text ?? ""
+        reload()
+      }
+
+      private var currentOptions: [Option] {
+        (category.map(choices.values) ?? choices.categories).filter {
+          search.isEmpty || $0.title.localizedStandardContains(search)
+        }
+      }
+
+      private func selectByID(_ id: String) {
+        guard let option = currentOptions.first(where: { $0.id == id }) else { return }
+        if let rule = option.rule {
+          w.toggleFilterValue(rule)
+        } else if ["starred", "filesOnly"].contains(option.id) {
+          w.replaceCondition(option.id)
+        } else {
+          category = option.id
+          search = ""
+          searchField.text = ""
+        }
+        reload()
+      }
+
+      private func editCondition(_ id: String) {
+        if ["blocked", "blocking", "waiting", "available"].contains(id) { category = "dependencies" }
+        else if choices.categories.contains(where: { $0.id == id }) { category = id }
+        else { advancedTapped(); return }
+        search = ""
+        searchField.text = ""
+        reload()
+      }
+
+      private func reload() {
+        revision &+= 1
+        let conditions = w.filterConditions
+        backButton.isHidden = category == nil
+        titleLabel.text = choices.categories.first { $0.id == category }?.title ?? "Filters"
+        clearButton.isEnabled = w.hasActiveFilter
+        searchField.placeholder = category == nil ? "Add filter" : "Search values"
+
+        conditionsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let showConditions = category == nil && !conditions.isEmpty
+        conditionsStack.isHidden = !showConditions
+        conditionsDivider.isHidden = !showConditions
+        if showConditions {
+          for condition in conditions.prefix(3) {
+            let row = UIStackView()
+            row.axis = .horizontal
+            row.alignment = .center
+            row.spacing = 6
+            let labelBtn = UIButton(type: .system)
+            labelBtn.setTitle(condition.label, for: .normal)
+            labelBtn.titleLabel?.font = HaruTypography.compactControl
+            labelBtn.contentHorizontalAlignment = .leading
+            labelBtn.addAction(UIAction { [weak self] _ in self?.editCondition(condition.id) }, for: .touchUpInside)
+            let removeBtn = UIButton(type: .system)
+            removeBtn.setImage(UIImage(systemName: "xmark"), for: .normal)
+            removeBtn.accessibilityLabel = "Remove \(condition.label)"
+            removeBtn.widthAnchor.constraint(equalToConstant: 32).isActive = true
+            removeBtn.addAction(UIAction { [weak self] _ in self?.w.replaceCondition(condition.id) }, for: .touchUpInside)
+            row.addArrangedSubview(labelBtn)
+            row.addArrangedSubview(removeBtn)
+            conditionsStack.addArrangedSubview(row)
+          }
+        }
+
+        let options = currentOptions
+        let items = options.map { option in
+          PaletteItem(
+            id: option.id,
+            title: option.title,
+            icon: choices.isSelected(option, conditions) ? "checkmark" : (category == nil ? "chevron.right" : nil),
+            taskPriorityGlyph: category == "priority" ? TaskPriorityGlyph(priority: Int(option.rule?.value ?? "")) : nil,
+            action: .execute { [weak self] in self?.selectByID(option.id) }
+          )
+        }
+        emptyLabel.isHidden = !items.isEmpty
+        table.isHidden = items.isEmpty
+        if !items.isEmpty {
+          table.update(sections: [PaletteSection(id: "options", title: "", items: items)], revision: revision)
+        }
+
+        footerDivider.isHidden = category != nil
+        footerStack.isHidden = category != nil
+        summaryLabel.text = conditions.count > 1 ? "\(conditions.count) conditions · Match all" : ""
+      }
     }
+  #endif
 
-    private var selectedTab: Tab { w.showingOverview ? .overview : .tasks(w.activeView) }
+  // MARK: - TaskViewStrip (macOS NSView & iOS UIView)
 
-    @ObservedObject var w: TaskList
-    @SwiftUI.State private var naming = false
-    @SwiftUI.State private var editing: CollectionRecord?
-    @SwiftUI.State private var conflict: CollectionRecord?
-    @SwiftUI.State private var deleting: CollectionRecord?
+  #if os(macOS)
+    @MainActor
+    final class TaskViewStrip: NSView {
+      override var isFlipped: Bool { true }
+      private let w: TaskList
+      private let scroll = NSScrollView()
+      private let pillsStack = NSStackView()
+      private let actionsStack = NSStackView()
+      private var subscription: AnyCancellable?
 
-    var body: some View {
-      let records = w.savedViews
-      let order = records.map(\.id)
-      HStack(spacing: 6) {
-        SavedViewSurface(order: order) { reorder in
-          ScrollViewReader { proxy in
-            ScrollView(.horizontal) {
-              HStack(spacing: 4) {
-                if w.hasProjectOverview {
-                  pill(.overview, String(localized: "Overview"))
-                    .haruContextMenu { beside(.overview) }
-                }
-                pill(.tasks(.defaultView), w.hasProjectOverview ? String(localized: "Tasks") : String(localized: "Default"))
-                  .contextMenu {
-                    beside(.view(.defaultView))
-                    if selectedTab == .tasks(.defaultView) {
-                      Button("Save as new view…") { naming = true }
-                      Button("Use as default for similar views") { w.useViewAsDefault() }
-                      Button("Reset to default") { w.resetView() }
-                    }
-                  }
-                ForEach(records) { record in
-                  pill(.tasks(.saved(record.id)), record.name)
-                    .haruContextMenu { beside(.view(.saved(record.id))); actions(record) }
-                    .savedViewReorder(record.id, name: record.name, session: reorder, order: order) {
-                      w.moveView($0, to: record.id)
-                    }
-                }
-                ForEach(w.temporaryViews, id: \.self) { identity in
-                  pill(.tasks(identity), String(localized: "Untitled"), temporary: true)
-                    .haruContextMenu { beside(.view(identity)) }
-                }
-                Button(action: w.createTemporaryView) {
-                  Image(systemName: "plus").frame(width: 26, height: 26).contentShape(Rectangle())
-                }.accessibilityLabel("New view").haruTooltip("New view")
-              }
+      private final class ViewPillButton: NSButton {
+        var onTap: (() -> Void)?
+        var contextMenuBuilder: (() -> NSMenu?)?
+        var isSelectedPill = false { didSet { needsDisplay = true } }
+        var isModifiedPill = false { didSet { needsDisplay = true } }
+
+        override init(frame frameRect: NSRect) {
+          super.init(frame: frameRect)
+          isBordered = false
+          font = HaruTypography.compactControl
+          target = self
+          action = #selector(handleClick)
+          wantsLayer = true
+          layer?.cornerRadius = 13.5
+        }
+        required init?(coder: NSCoder) { nil }
+
+        @objc private func handleClick() { onTap?() }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+          contextMenuBuilder?()
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+          if isSelectedPill {
+            HaruColors.primaryTone(opacity: 0.1).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+          }
+          super.draw(dirtyRect)
+          if isModifiedPill {
+            HaruColors.textSecondary.setFill()
+            let dot = CGRect(x: bounds.width - 10, y: (bounds.height - 5) / 2, width: 5, height: 5)
+            NSBezierPath(ovalIn: dot).fill()
+          }
+        }
+      }
+
+      init(w: TaskList) {
+        self.w = w
+        super.init(frame: CGRect(x: 0, y: 0, width: 400, height: TaskHeaderMetrics.strip))
+
+        scroll.drawsBackground = false
+        scroll.hasHorizontalScroller = false
+        scroll.hasVerticalScroller = false
+        scroll.documentView = pillsStack
+        addSubview(scroll)
+
+        pillsStack.orientation = .horizontal
+        pillsStack.alignment = .centerY
+        pillsStack.spacing = 4
+
+        actionsStack.orientation = .horizontal
+        actionsStack.alignment = .centerY
+        actionsStack.spacing = 6
+        addSubview(actionsStack)
+
+        reload()
+        subscription = w.objectWillChange
+          .receive(on: RunLoop.main)
+          .sink { [weak self] _ in self?.reload() }
+      }
+
+      required init?(coder: NSCoder) { nil }
+
+      override func layout() {
+        super.layout()
+        let actionsSize = actionsStack.fittingSize
+        let actionsW = actionsStack.arrangedSubviews.isEmpty ? 0 : actionsSize.width
+        actionsStack.frame = CGRect(x: bounds.width - actionsW, y: 0, width: actionsW, height: bounds.height)
+        let scrollW = max(0, bounds.width - actionsW - (actionsW > 0 ? 6 : 0))
+        scroll.frame = CGRect(x: 0, y: 0, width: scrollW, height: bounds.height)
+        let pillsW = max(scrollW, pillsStack.fittingSize.width)
+        pillsStack.frame = CGRect(x: 0, y: 0, width: pillsW, height: bounds.height)
+      }
+
+      private func reload() {
+        pillsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        actionsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+        if w.hasProjectOverview {
+          addPill(
+            title: String(localized: "Overview"),
+            selected: w.showingOverview,
+            modified: false,
+            temporary: false,
+            tap: { [weak self] in self?.w.openProjectOverview() },
+            menu: { [weak self] in self?.makeBesideMenu(.overview) }
+          )
+        }
+
+        let defaultSelected = !w.showingOverview && w.activeView == .defaultView
+        addPill(
+          title: w.hasProjectOverview ? String(localized: "Tasks") : String(localized: "Default"),
+          selected: defaultSelected,
+          modified: w.modified(.defaultView),
+          temporary: false,
+          tap: { [weak self] in self?.w.activateView(.defaultView) },
+          menu: { [weak self] in self?.makeDefaultMenu(selected: defaultSelected) }
+        )
+
+        for record in w.savedViews {
+          let identity = TaskList.ViewIdentity.saved(record.id)
+          let selected = !w.showingOverview && w.activeView == identity
+          addPill(
+            title: record.name,
+            selected: selected,
+            modified: w.modified(identity),
+            temporary: false,
+            tap: { [weak self] in self?.w.activateView(identity) },
+            menu: { [weak self] in self?.makeSavedMenu(record, selected: selected) }
+          )
+        }
+
+        for identity in w.temporaryViews {
+          let selected = !w.showingOverview && w.activeView == identity
+          addPill(
+            title: String(localized: "Untitled"),
+            selected: selected,
+            modified: w.modified(identity),
+            temporary: true,
+            tap: { [weak self] in self?.w.activateView(identity) },
+            menu: { [weak self] in self?.makeBesideMenu(.view(identity)) }
+          )
+        }
+
+        let plus = HaruTooltipNSButton(frame: CGRect(x: 0, y: 0, width: 26, height: 26))
+        plus.isBordered = false
+        plus.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "New view")
+        plus.target = self
+        plus.action = #selector(createTemporaryView)
+        plus.setAccessibilityLabel("New view")
+        plus.haruTip = HaruTooltipContent(title: String(localized: "New view"))
+        plus.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        plus.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        pillsStack.addArrangedSubview(plus)
+
+        if !w.showingOverview {
+          if case .temporary = w.activeView {
+            addConfigButton("Discard", action: #selector(discardTemporary))
+            addConfigButton("Save view…", action: #selector(saveNewView))
+          } else if w.viewModified || w.viewConflict {
+            addConfigButton("Revert", action: #selector(revertView))
+            let saveTitle = w.activeView == .defaultView && w.hasActiveFilter ? "Save as…" : "Save"
+            addConfigButton(saveTitle, action: #selector(saveCurrentView))
+          }
+        }
+        needsLayout = true
+      }
+
+      private func addPill(
+        title: String,
+        selected: Bool,
+        modified: Bool,
+        temporary: Bool,
+        tap: @escaping () -> Void,
+        menu: @escaping () -> NSMenu?
+      ) {
+        let btn = ViewPillButton()
+        if temporary {
+          let italic = NSFontManager.shared.convert(HaruTypography.compactControl, toHaveTrait: .italicFontMask)
+          btn.attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [.font: italic, .foregroundColor: HaruColors.textPrimary]
+          )
+        } else {
+          btn.title = title
+          btn.contentTintColor = HaruColors.textPrimary
+        }
+        btn.isSelectedPill = selected
+        btn.isModifiedPill = modified
+        btn.onTap = tap
+        btn.contextMenuBuilder = menu
+        btn.setAccessibilitySelected(selected)
+        let extra = modified ? 28.0 : 20.0
+        let width = ceil((title as NSString).size(withAttributes: [.font: HaruTypography.compactControl]).width) + extra
+        btn.widthAnchor.constraint(equalToConstant: width).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: 27).isActive = true
+        pillsStack.addArrangedSubview(btn)
+      }
+
+      private func addConfigButton(_ title: String, action: Selector) {
+        let btn = NSButton(title: title, target: self, action: action)
+        btn.isBordered = false
+        btn.font = HaruTypography.compactControl
+        btn.contentTintColor = HaruColors.textSecondary
+        actionsStack.addArrangedSubview(btn)
+      }
+
+      private func makeBesideMenu(_ destination: TaskList.Beside) -> NSMenu? {
+        guard w.canOpenBeside else { return nil }
+        let menu = NSMenu()
+        let item = NSMenuItem(title: "Open beside", action: #selector(openBesideMenuItem(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = destination
+        menu.addItem(item)
+        return menu
+      }
+
+      private func makeDefaultMenu(selected: Bool) -> NSMenu? {
+        let menu = NSMenu()
+        if w.canOpenBeside {
+          let item = NSMenuItem(title: "Open beside", action: #selector(openBesideMenuItem(_:)), keyEquivalent: "")
+          item.target = self
+          item.representedObject = TaskList.Beside.view(.defaultView)
+          menu.addItem(item)
+        }
+        if selected {
+          let save = NSMenuItem(title: "Save as new view…", action: #selector(saveNewView), keyEquivalent: "")
+          save.target = self
+          menu.addItem(save)
+          let useDefault = NSMenuItem(title: "Use as default for similar views", action: #selector(useAsDefault), keyEquivalent: "")
+          useDefault.target = self
+          menu.addItem(useDefault)
+          let reset = NSMenuItem(title: "Reset to default", action: #selector(resetToDefault), keyEquivalent: "")
+          reset.target = self
+          menu.addItem(reset)
+        }
+        return menu.items.isEmpty ? nil : menu
+      }
+
+      private func makeSavedMenu(_ record: CollectionRecord, selected: Bool) -> NSMenu {
+        let menu = NSMenu()
+        if w.canOpenBeside {
+          let item = NSMenuItem(title: "Open beside", action: #selector(openBesideMenuItem(_:)), keyEquivalent: "")
+          item.target = self
+          item.representedObject = TaskList.Beside.view(.saved(record.id))
+          menu.addItem(item)
+        }
+        let rename = NSMenuItem(title: "Rename…", action: #selector(renameMenuItem(_:)), keyEquivalent: "")
+        rename.target = self
+        rename.representedObject = record
+        menu.addItem(rename)
+
+        let dup = NSMenuItem(title: "Duplicate", action: #selector(duplicateMenuItem(_:)), keyEquivalent: "")
+        dup.target = self
+        dup.representedObject = record
+        menu.addItem(dup)
+
+        if selected {
+          let saveNew = NSMenuItem(title: "Save as new view…", action: #selector(saveNewView), keyEquivalent: "")
+          saveNew.target = self
+          menu.addItem(saveNew)
+          if w.viewModified {
+            let revert = NSMenuItem(title: "Revert changes", action: #selector(revertView), keyEquivalent: "")
+            revert.target = self
+            menu.addItem(revert)
+          }
+        }
+        menu.addItem(.separator())
+        let del = NSMenuItem(title: "Delete view", action: #selector(deleteMenuItem(_:)), keyEquivalent: "")
+        del.target = self
+        del.representedObject = record
+        menu.addItem(del)
+        return menu
+      }
+
+      @objc private func createTemporaryView() { w.createTemporaryView() }
+      @objc private func discardTemporary() { w.discardTemporaryView() }
+      @objc private func revertView() { w.revertView() }
+      @objc private func useAsDefault() { w.useViewAsDefault() }
+      @objc private func resetToDefault() { w.resetView() }
+      @objc private func saveNewView() { promptViewName(editing: nil) }
+
+      @objc private func saveCurrentView() {
+        if let record = w.selectedView {
+          if w.viewConflict { presentConflict(record) }
+          else { _ = w.saveView(named: record.name, updating: record) }
+        } else if w.hasActiveFilter {
+          promptViewName(editing: nil)
+        } else {
+          w.saveDefaultView()
+        }
+      }
+
+      @objc private func openBesideMenuItem(_ sender: NSMenuItem) {
+        if let dest = sender.representedObject as? TaskList.Beside { w.openBeside(dest) }
+      }
+      @objc private func renameMenuItem(_ sender: NSMenuItem) {
+        if let record = sender.representedObject as? CollectionRecord { promptViewName(editing: record) }
+      }
+      @objc private func duplicateMenuItem(_ sender: NSMenuItem) {
+        if let record = sender.representedObject as? CollectionRecord { w.duplicateView(record) }
+      }
+      @objc private func deleteMenuItem(_ sender: NSMenuItem) {
+        if let record = sender.representedObject as? CollectionRecord { confirmDelete(record) }
+      }
+
+      private func promptViewName(editing: CollectionRecord?) {
+        let alert = NSAlert()
+        alert.messageText = editing == nil ? "Save view" : "Rename view"
+        if editing == nil {
+          alert.informativeText = "Save the current configuration in \(w.viewDestination)."
+        }
+        let field = NSTextField(frame: CGRect(x: 0, y: 0, width: 260, height: 24))
+        field.placeholderString = "View name"
+        field.stringValue = editing?.name ?? ""
+        alert.accessoryView = field
+        alert.addButton(withTitle: editing == nil ? "Save view" : "Rename")
+        alert.addButton(withTitle: "Cancel")
+        if let window {
+          alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if let editing { _ = self.w.renameView(editing, to: trimmed) }
+            else { _ = self.w.saveView(named: trimmed) }
+          }
+        }
+      }
+
+      private func presentConflict(_ record: CollectionRecord) {
+        let alert = NSAlert()
+        alert.messageText = "This view changed on another device"
+        alert.addButton(withTitle: "Save as new view…")
+        alert.addButton(withTitle: "Use incoming version")
+        alert.addButton(withTitle: "Replace incoming version")
+        alert.addButton(withTitle: "Cancel")
+        if let window {
+          alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            switch response {
+            case .alertFirstButtonReturn: self.promptViewName(editing: nil)
+            case .alertSecondButtonReturn: self.w.revertView()
+            case .alertThirdButtonReturn: _ = self.w.saveView(named: record.name, updating: record, overwrite: true)
+            default: break
             }
-            .scrollIndicators(.hidden)
-            .buttonStyle(.plain)
-            .font(HaruTypography.compactControl)
-            .lineLimit(1)
-            .onChange(of: selectedTab, initial: true) { _, id in proxy.scrollTo(id) }
-            .onChange(of: w.canSaveView) { proxy.scrollTo(selectedTab) }
-            .onChange(of: order) { proxy.scrollTo(selectedTab) }
           }
         }
-        if !w.showingOverview { configurationActions }
       }
-      .font(HaruTypography.compactControl)
-      .buttonStyle(.plain)
-      .lineLimit(1)
-      .frame(height: TaskHeaderMetrics.strip)
-      .onChange(of: selectedTab) { naming = false; conflict = nil }
-      .haruAnchoredPopover(id: "tasks-view-name", isPresented: $naming) {
-        ViewNameForm(w: w, editing: editing) { naming = false }
-      }
-      .onChange(of: naming) { if !naming { editing = nil } }
-      .onChange(of: w.viewKey) { naming = false }
-      .confirmationDialog("This view changed on another device", isPresented: present($conflict),
-        titleVisibility: .visible, presenting: conflict) { record in
-          Button("Save as new view…") { naming = true }
-          Button("Use incoming version") { w.revertView() }
-          Button("Replace incoming version", role: .destructive) {
-            w.saveView(named: record.name, updating: record, overwrite: true)
+
+      private func confirmDelete(_ record: CollectionRecord) {
+        let alert = NSAlert()
+        alert.messageText = "Delete view and discard its changes?"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Delete view")
+        alert.addButton(withTitle: "Cancel")
+        if let window {
+          alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            self.w.deleteView(record)
           }
         }
-      .confirmationDialog("Delete view and discard its changes?", isPresented: present($deleting),
-        titleVisibility: .visible, presenting: deleting) { record in
-          Button("Delete view", role: .destructive) { w.deleteView(record) }
-        }
-    }
-
-    @ViewBuilder private var configurationActions: some View {
-      if case .temporary = w.activeView {
-        Button("Discard", action: w.discardTemporaryView)
-        Button("Save view…") { naming = true }
-      } else if w.viewModified || w.viewConflict {
-        Button("Revert", action: w.revertView)
-        Button(w.activeView == .defaultView && w.hasActiveFilter ? "Save as…" : "Save") {
-          if let record = w.selectedView {
-            if w.viewConflict { conflict = record }
-            else { w.saveView(named: record.name, updating: record) }
-          } else if w.hasActiveFilter { naming = true }
-          else { w.saveDefaultView() }
-        }
       }
     }
 
-    private func present(_ record: Binding<CollectionRecord?>) -> Binding<Bool> {
-      Binding(get: { record.wrappedValue != nil }, set: { if !$0 { record.wrappedValue = nil } })
-    }
+  #elseif os(iOS)
+    @MainActor
+    final class TaskViewStrip: UIView {
+      private let w: TaskList
+      private let scroll = UIScrollView()
+      private let pillsStack = UIStackView()
+      private let actionsStack = UIStackView()
+      private var subscription: AnyCancellable?
 
-    private func pill(_ tab: Tab, _ name: String, temporary: Bool = false) -> some View {
-      let selected = tab == selectedTab
-      let modified: Bool
-      switch tab {
-      case .overview: modified = false
-      case .tasks(let identity): modified = w.modified(identity)
+      init(w: TaskList) {
+        self.w = w
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: TaskHeaderMetrics.strip).isActive = true
+
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.alignment = .center
+        row.spacing = 6
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.showsVerticalScrollIndicator = false
+        pillsStack.axis = .horizontal
+        pillsStack.alignment = .center
+        pillsStack.spacing = 4
+        pillsStack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(pillsStack)
+
+        actionsStack.axis = .horizontal
+        actionsStack.alignment = .center
+        actionsStack.spacing = 6
+        actionsStack.setContentHuggingPriority(.required, for: .horizontal)
+
+        row.addArrangedSubview(scroll)
+        row.addArrangedSubview(actionsStack)
+
+        NSLayoutConstraint.activate([
+          row.topAnchor.constraint(equalTo: topAnchor),
+          row.leadingAnchor.constraint(equalTo: leadingAnchor),
+          row.trailingAnchor.constraint(equalTo: trailingAnchor),
+          row.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+          pillsStack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+          pillsStack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+          pillsStack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+          pillsStack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+          pillsStack.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor)
+        ])
+
+        reload()
+        subscription = w.objectWillChange
+          .receive(on: RunLoop.main)
+          .sink { [weak self] _ in self?.reload() }
       }
-      return Button {
-        switch tab {
-        case .overview: w.openProjectOverview()
-        case .tasks(let identity): w.activateView(identity)
+
+      required init?(coder: NSCoder) { nil }
+
+      private var presenter: UIViewController? {
+        var next: UIResponder? = self
+        while let current = next {
+          if let vc = current as? UIViewController { return vc }
+          next = current.next
         }
-      } label: {
-        HStack(spacing: 5) {
-          Text(verbatim: name).italic(temporary)
-          if modified { Circle().frame(width: 5, height: 5) }
+        return nil
+      }
+
+      private func reload() {
+        pillsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        actionsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+        if w.hasProjectOverview {
+          addPill(
+            title: String(localized: "Overview"),
+            selected: w.showingOverview,
+            modified: false,
+            temporary: false,
+            tap: { [weak self] in self?.w.openProjectOverview() },
+            menu: nil
+          )
         }
-        .padding(.horizontal, 10).frame(height: 27)
-        .background(HaruColors.primaryTone(opacity: selected ? 0.1 : 0), in: Capsule())
-        .contentShape(Capsule())
-      }
-      .accessibilityAddTraits(selected ? .isSelected : [])
-      .accessibilityValue(modified ? Text("Unsaved changes") : Text(""))
-      .id(tab)
-    }
 
-    @ViewBuilder private func beside(_ destination: TaskList.Beside) -> some View {
-      #if os(macOS)
-      if w.canOpenBeside { Button("Open beside") { w.openBeside(destination) } }
-      #endif
-    }
+        let defaultSelected = !w.showingOverview && w.activeView == .defaultView
+        addPill(
+          title: w.hasProjectOverview ? String(localized: "Tasks") : String(localized: "Default"),
+          selected: defaultSelected,
+          modified: w.modified(.defaultView),
+          temporary: false,
+          tap: { [weak self] in self?.w.activateView(.defaultView) },
+          menu: defaultSelected ? UIMenu(children: [
+            UIAction(title: "Save as new view…") { [weak self] _ in self?.promptViewName(editing: nil) },
+            UIAction(title: "Use as default for similar views") { [weak self] _ in self?.w.useViewAsDefault() },
+            UIAction(title: "Reset to default") { [weak self] _ in self?.w.resetView() }
+          ]) : nil
+        )
 
-    @ViewBuilder private func actions(_ record: CollectionRecord) -> some View {
-      Button("Rename…") { editing = record; naming = true }
-      Button("Duplicate") { w.duplicateView(record) }
-      if selectedTab == .tasks(.saved(record.id)) {
-        Button("Save as new view…") { naming = true }
-        if w.viewModified { Button("Revert changes", action: w.revertView) }
+        for record in w.savedViews {
+          let identity = TaskList.ViewIdentity.saved(record.id)
+          let selected = !w.showingOverview && w.activeView == identity
+          var items: [UIAction] = [
+            UIAction(title: "Rename…") { [weak self] _ in self?.promptViewName(editing: record) },
+            UIAction(title: "Duplicate") { [weak self] _ in self?.w.duplicateView(record) }
+          ]
+          if selected {
+            items.append(UIAction(title: "Save as new view…") { [weak self] _ in self?.promptViewName(editing: nil) })
+            if w.viewModified {
+              items.append(UIAction(title: "Revert changes") { [weak self] _ in self?.w.revertView() })
+            }
+          }
+          items.append(UIAction(title: "Delete view", attributes: .destructive) { [weak self] _ in
+            self?.confirmDelete(record)
+          })
+          addPill(
+            title: record.name,
+            selected: selected,
+            modified: w.modified(identity),
+            temporary: false,
+            tap: { [weak self] in self?.w.activateView(identity) },
+            menu: UIMenu(children: items)
+          )
+        }
+
+        for identity in w.temporaryViews {
+          let selected = !w.showingOverview && w.activeView == identity
+          addPill(
+            title: String(localized: "Untitled"),
+            selected: selected,
+            modified: w.modified(identity),
+            temporary: true,
+            tap: { [weak self] in self?.w.activateView(identity) },
+            menu: nil
+          )
+        }
+
+        let plus = UIButton(type: .system)
+        plus.setImage(UIImage(systemName: "plus"), for: .normal)
+        plus.tintColor = HaruColors.textSecondary
+        plus.accessibilityLabel = "New view"
+        plus.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        plus.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        plus.addAction(UIAction { [weak self] _ in self?.w.createTemporaryView() }, for: .touchUpInside)
+        pillsStack.addArrangedSubview(plus)
+
+        if !w.showingOverview {
+          if case .temporary = w.activeView {
+            addAction("Discard") { [weak self] in self?.w.discardTemporaryView() }
+            addAction("Save view…") { [weak self] in self?.promptViewName(editing: nil) }
+          } else if w.viewModified || w.viewConflict {
+            addAction("Revert") { [weak self] in self?.w.revertView() }
+            let title = w.activeView == .defaultView && w.hasActiveFilter ? "Save as…" : "Save"
+            addAction(title) { [weak self] in self?.saveCurrentView() }
+          }
+        }
       }
-      Button("Delete view", role: .destructive) { deleting = record }
+
+      private func addPill(
+        title: String,
+        selected: Bool,
+        modified: Bool,
+        temporary: Bool,
+        tap: @escaping () -> Void,
+        menu: UIMenu?
+      ) {
+        var config = UIButton.Configuration.plain()
+        config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+        config.title = modified ? "\(title) •" : title
+        config.baseForegroundColor = HaruColors.textPrimary
+        config.background.backgroundColor = selected ? HaruColors.primaryTone(opacity: 0.1) : .clear
+        config.background.cornerRadius = 13.5
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+          var out = incoming
+          let base = HaruTypography.compactControl
+          if temporary, let italicDesc = base.fontDescriptor.withSymbolicTraits(.traitItalic) {
+            out.font = UIFont(descriptor: italicDesc, size: base.pointSize)
+          } else {
+            out.font = base
+          }
+          return out
+        }
+        let button = UIButton(configuration: config, primaryAction: UIAction { _ in tap() })
+        button.menu = menu
+        button.accessibilityTraits = selected ? [.button, .selected] : [.button]
+        button.accessibilityValue = modified ? String(localized: "Unsaved changes") : nil
+        pillsStack.addArrangedSubview(button)
+      }
+
+      private func addAction(_ title: String, run: @escaping () -> Void) {
+        let btn = UIButton(type: .system)
+        btn.setTitle(title, for: .normal)
+        btn.titleLabel?.font = HaruTypography.compactControl
+        btn.addAction(UIAction { _ in run() }, for: .touchUpInside)
+        actionsStack.addArrangedSubview(btn)
+      }
+
+      private func saveCurrentView() {
+        if let record = w.selectedView {
+          if w.viewConflict { presentConflict(record) }
+          else { _ = w.saveView(named: record.name, updating: record) }
+        } else if w.hasActiveFilter {
+          promptViewName(editing: nil)
+        } else {
+          w.saveDefaultView()
+        }
+      }
+
+      private func promptViewName(editing: CollectionRecord?) {
+        guard let presenter else { return }
+        let alert = UIAlertController(
+          title: editing == nil ? "Save view" : "Rename view",
+          message: editing == nil ? "Save the current configuration in \(w.viewDestination)." : nil,
+          preferredStyle: .alert
+        )
+        alert.addTextField { field in
+          field.placeholder = "View name"
+          field.text = editing?.name ?? ""
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: editing == nil ? "Save view" : "Rename", style: .default) { [weak self, weak alert] _ in
+          guard let self, let text = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !text.isEmpty
+          else { return }
+          if let editing { _ = self.w.renameView(editing, to: text) }
+          else { _ = self.w.saveView(named: text) }
+        })
+        presenter.present(alert, animated: true)
+      }
+
+      private func presentConflict(_ record: CollectionRecord) {
+        guard let presenter else { return }
+        let alert = UIAlertController(
+          title: "This view changed on another device",
+          message: nil,
+          preferredStyle: .actionSheet
+        )
+        alert.addAction(UIAlertAction(title: "Save as new view…", style: .default) { [weak self] _ in
+          self?.promptViewName(editing: nil)
+        })
+        alert.addAction(UIAlertAction(title: "Use incoming version", style: .default) { [weak self] _ in
+          self?.w.revertView()
+        })
+        alert.addAction(UIAlertAction(title: "Replace incoming version", style: .destructive) { [weak self] _ in
+          _ = self?.w.saveView(named: record.name, updating: record, overwrite: true)
+        })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.popoverPresentationController?.sourceView = self
+        presenter.present(alert, animated: true)
+      }
+
+      private func confirmDelete(_ record: CollectionRecord) {
+        guard let presenter else { return }
+        let alert = UIAlertController(
+          title: "Delete view and discard its changes?",
+          message: nil,
+          preferredStyle: .actionSheet
+        )
+        alert.addAction(UIAlertAction(title: "Delete view", style: .destructive) { [weak self] _ in
+          self?.w.deleteView(record)
+        })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.popoverPresentationController?.sourceView = self
+        presenter.present(alert, animated: true)
+      }
     }
-  }
+  #endif
 #endif
+
+// MARK: - Active Filter Labels
 
 extension Library {
   var activeFilterLabels: [String] {
@@ -519,42 +1348,3 @@ extension Library {
     return result
   }
 }
-
-struct ActiveFilters<Record: Entity>: View {
-  @ObservedObject var w: Library<Record>
-  var body: some View {
-    let labels = w.activeFilterLabels
-    if !labels.isEmpty {
-      HStack {
-        Button {
-          w.editingSearch = CollectionRecord(kind: .search, filter: w.filter, name: "")
-        } label: {
-          Label(labels.joined(separator: " · "), systemImage: "line.3.horizontal.decrease")
-            .lineLimit(2).multilineTextAlignment(.leading)
-        }
-        .haruTooltip(String(localized: "Edit filters"), description: labels.joined(separator: " · ")).accessibilityHint("Edit filters")
-        Spacer(minLength: 2)
-        HaruButton("Clear filters", systemImage: "xmark.circle.fill") {
-          w.clearViewFilters()
-        }.labelStyle(.iconOnly)
-      }.buttonStyle(.plain).font(.callout).foregroundStyle(w.kind.tint)
-        .padding(.horizontal, 10).padding(.vertical, 7)
-        .background(w.kind.tint.opacity(0.08), in: .rect(cornerRadius: 9))
-    }
-  }
-}
-
-#if TASKS
-  struct TaskFilterEmptyState: View {
-    @ObservedObject var w: TaskList
-
-    var body: some View {
-      VStack(spacing: 8) {
-        Text("No matching tasks").font(.title3.weight(.medium))
-        Text("No tasks match the current filters.").foregroundStyle(.secondary)
-        HaruButton("Clear filters") { w.clearFilterCriteria() }
-          .buttonStyle(.haru(.secondary, scale: .compact))
-      }
-    }
-  }
-#endif

@@ -279,7 +279,7 @@ extension ListTextView {
 }
 
 // Keep the palette outside the document so it never affects line layout or selection.
-final class WritingScrollView: NSScrollView {
+class WritingScrollView: NSScrollView {
   weak var tooltipCoordinator: TooltipCoordinator?
   var toolbarTint: NSColor = .controlAccentColor
   weak var suggestions: EditorSuggestions?

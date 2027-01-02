@@ -1,4 +1,4 @@
-import SwiftUI
+import Foundation
 #if os(macOS)
   import AppKit
 #endif

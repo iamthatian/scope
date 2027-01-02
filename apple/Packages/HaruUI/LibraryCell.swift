@@ -1,9 +1,7 @@
 #if os(macOS) && (NOTES || JOURNAL)
 import AppKit
-import SwiftUI
 
-/// One native face serves both table rows and gallery tiles. Reuse does not
-/// construct a hosting graph. Only an open menu builds its action content.
+/// One native face serves both table rows and gallery tiles.
 @MainActor final class LibraryCell: NSTableCellView, InteractionIdentity, HoverTarget, NSDraggingSource, NSPopoverDelegate {
   enum Content: Equatable {
     case heading(String), record(Row), continuation
@@ -28,7 +26,7 @@ import SwiftUI
   }
 
   private struct Style: Equatable {
-    let scheme: ColorScheme
+    let scheme: NSAppearance.Name
     let locale: Locale
     let rtl: Bool
     let bold: Bool
@@ -53,10 +51,10 @@ import SwiftUI
   override var wantsUpdateLayer: Bool { true }
   var measured: ((CGFloat) -> Void)?
   private weak var library: AppModel?
-  private var environment = EnvironmentValues()
+  typealias Actions = (Row, @escaping () -> Void) -> NSViewController
   private let tipID = UUID()
   private var open: ((Row) -> Void)?
-  private var actions: ((Row) -> AnyView)?
+  private var actions: Actions?
   private(set) var panel: NSPopover?
   var interactionID: AnyHashable? { value?.row?.id }
   private var value: Content?
@@ -87,8 +85,8 @@ import SwiftUI
     private var load: Task<Void, Never>?
   #endif
 
-  func configure(_ content: Content, _ w: AppModel, _ env: EnvironmentValues, width: CGFloat,
-    open: ((Row) -> Void)? = nil, actions: ((Row) -> AnyView)? = nil) {
+  func configure(_ content: Content, _ w: AppModel, width: CGFloat,
+    open: ((Row) -> Void)? = nil, actions: Actions? = nil) {
     if value == nil {
       wantsLayer = true
       layerContentsRedrawPolicy = .onSetNeedsDisplay
@@ -98,7 +96,6 @@ import SwiftUI
     let id = content.row?.id
     if value?.row?.id != id || library !== w { reset() }
     library = w
-    environment = env
     self.open = open
     self.actions = actions
     let selection = w.selecting
@@ -108,8 +105,8 @@ import SwiftUI
     #else
       let group = ""
     #endif
-    let next = Style(scheme: env.colorScheme, locale: env.locale, rtl: env.layoutDirection == .rightToLeft,
-      bold: env.legibilityWeight == .bold, scale: env.displayScale, selecting: selection,
+    let next = Style(scheme: effectiveAppearance.name, locale: .current, rtl: userInterfaceLayoutDirection == .rightToLeft,
+      bold: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast, scale: window?.backingScaleFactor ?? 2, selecting: selection,
       selected: id.map { selection ? w.selection.contains($0) : w.selected == $0 } ?? false,
       loading: w.searchLoading, query: w.query, group: group, catalog: w.catalogRevision,
       excerpt: match?.0, match: match?.1)
@@ -117,6 +114,11 @@ import SwiftUI
     style = next
     value = content
     arrange(width)
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    if let value, let library { configure(value, library, width: width, open: open, actions: actions) }
   }
 
   override func setFrameSize(_ size: NSSize) {
@@ -161,7 +163,7 @@ import SwiftUI
         progress = indicator
       } else {
         accessibilityText = String(localized: "Show more results")
-        label(accessibilityText, x: 0, y: 12, size: 13, color: NSColor(library.kind.tint), centered: true)
+        label(accessibilityText, x: 0, y: 12, size: 13, color: library.kind.tint, centered: true)
       }
     #if NOTES
       case .record(let row), .card(let row):
@@ -236,7 +238,7 @@ import SwiftUI
         x += 23
       }
       if row.pinned {
-        symbol("pin.fill", in: CGRect(x: x, y: inset, width: 14, height: 16), size: 13, color: gallery ? .labelColor : NSColor(Kind.notes.tint))
+        symbol("pin.fill", in: CGRect(x: x, y: inset, width: 14, height: 16), size: 13, color: gallery ? .labelColor : Kind.notes.tint)
         x += 20
       }
       handle = label(row.name, x: x, y: inset, maxWidth: end - x, size: 13, weight: .bold, lines: 2)
@@ -267,10 +269,10 @@ import SwiftUI
       if style.selecting {
         checkbox = CGRect(x: x, y: 14, width: 18, height: 18)
         symbol(style.selected ? "checkmark.square.fill" : "square", in: checkbox, size: 15,
-          color: style.selected ? NSColor(Kind.journal.tint) : .secondaryLabelColor)
+          color: style.selected ? Kind.journal.tint : .secondaryLabelColor)
         x += 27.5
       }
-      let dateColor = Calendar.current.isDateInToday(row.date) ? NSColor(Kind.journal.tint) : .secondaryLabelColor
+      let dateColor = Calendar.current.isDateInToday(row.date) ? Kind.journal.tint : .secondaryLabelColor
       let weekday = label(row.date.formatted(.dateTime.weekday(.abbreviated)), x: x, y: 12, maxWidth: 32,
         size: 10, weight: .semibold, color: dateColor, centered: true)
       let day = label(row.date.formatted(.dateTime.day()), x: x, y: weekday.maxY + 2, maxWidth: 32,
@@ -303,7 +305,7 @@ import SwiftUI
       if !moods.isEmpty || place != nil {
         y += 5
         for mood in moods.prefix(2) where x + 12 < end {
-          let rect = label(mood.mood, x: x + 6, y: y + 2, maxWidth: end - x - 12, size: 10, weight: .medium, color: NSColor(Kind.journal.tint))
+          let rect = label(mood.mood, x: x + 6, y: y + 2, maxWidth: end - x - 12, size: 10, weight: .medium, color: Kind.journal.tint)
           pills.append(rect.insetBy(dx: -6, dy: -2))
           x = rect.maxX + 12
         }
@@ -366,28 +368,27 @@ import SwiftUI
     #endif
     func fill(_ rect: CGRect, _ radius: CGFloat, _ color: NSColor) {
       color.setFill()
-      let shape = RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: rect)
-      NSBezierPath(cgPath: shape.cgPath).fill()
+      NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
     }
     if value.row != nil {
       #if NOTES
         if value.gallery {
-          if hovered { fill(bodyRect, 8, NSColor(Color.primary.opacity(0.045))) }
-          fill(bodyRect, 10, NSColor(style.selected ? Kind.notes.tint.opacity(0.16) : HaruColors.secondaryTone(opacity: 0.08)))
+          if hovered { fill(bodyRect, 8, NSColor.labelColor.withAlphaComponent(0.045)) }
+          fill(bodyRect, 10, style.selected ? Kind.notes.tint.withAlphaComponent(0.16) : HaruColors.secondaryTone(opacity: 0.08))
         } else if style.selected || hovered {
-          fill(bodyRect, 8, NSColor(style.selected ? HaruColors.surfaceSelected : HaruColors.primaryTone(opacity: 0.06)))
+          fill(bodyRect, 8, style.selected ? HaruColors.surfaceSelected : HaruColors.primaryTone(opacity: 0.06))
         }
       #else
-        if hovered { fill(bodyRect, 8, NSColor(Color.primary.opacity(0.045))) }
-        fill(bodyRect, 10, NSColor(HaruColors.surfaceSidebar))
-        NSColor(style.selecting && style.selected ? Kind.journal.tint.opacity(0.55) : HaruColors.primaryTone(opacity: 0.07)).setStroke()
+        if hovered { fill(bodyRect, 8, NSColor.labelColor.withAlphaComponent(0.045)) }
+        fill(bodyRect, 10, HaruColors.surfaceSidebar)
+        (style.selecting && style.selected ? Kind.journal.tint.withAlphaComponent(0.55) : HaruColors.primaryTone(opacity: 0.07)).setStroke()
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: bodyRect).addClip()
-        NSBezierPath(cgPath: RoundedRectangle(cornerRadius: 10).path(in: bodyRect).cgPath).stroke()
+        NSBezierPath(roundedRect: bodyRect, xRadius: 10, yRadius: 10).stroke()
         NSGraphicsContext.restoreGraphicsState()
         for var rect in pills {
           if style.rtl { rect.origin.x = width - rect.maxX }
-          fill(rect, rect.height / 2, NSColor(Kind.journal.tint.opacity(0.12)))
+          fill(rect, rect.height / 2, Kind.journal.tint.withAlphaComponent(0.12))
         }
         if thumbnailKey != nil {
           if let image = thumbnail, image.size.width > 0, image.size.height > 0 {
@@ -397,7 +398,7 @@ import SwiftUI
             NSBezierPath(roundedRect: thumbnailRect, xRadius: 7, yRadius: 7).addClip()
             image.draw(in: thumbnailRect, from: source, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             NSGraphicsContext.restoreGraphicsState()
-          } else { fill(thumbnailRect, 7, NSColor(HaruColors.primaryTone(opacity: 0.06))) }
+          } else { fill(thumbnailRect, 7, HaruColors.primaryTone(opacity: 0.06)) }
         }
       #endif
     }
@@ -421,7 +422,7 @@ import SwiftUI
   private func reset() {
     window?.interaction.releasePress(self)
     clearHover()
-    environment.haruTooltipCoordinator?.invalidateTrigger(id: tipID)
+    haruInvalidateTooltip(id: tipID)
     panel?.close()
     panel = nil
     press = nil
@@ -440,7 +441,7 @@ import SwiftUI
       window.interaction.releasePress(self)
       WindowPointerRouter.detach(self, from: window)
       clearHover()
-      environment.haruTooltipCoordinator?.invalidateTrigger(id: tipID)
+      haruInvalidateTooltip(id: tipID)
       panel?.close()
       press = nil
       layer?.contents = nil
@@ -486,24 +487,24 @@ import SwiftUI
 
   func movePointer(to point: CGPoint) {
     let local = convert(point, from: nil)
-    guard let row = value?.row, environment.isEnabled, bodyRect.contains(local) else { clearHover(); return }
+    guard let row = value?.row, window?.interaction.permits(.hover, self) == true, bodyRect.contains(local) else { clearHover(); return }
     let check = checkbox.contains(local)
     guard !hovered || onCheckbox != check else { return }
     hovered = true
     onCheckbox = check
     needsDisplay = true
     guard !check, let title = labels.first, title.text.size().width > title.rect.width else {
-      haruExitTooltip(id: tipID, coordinator: environment.haruTooltipCoordinator)
+      haruExitTooltip(id: tipID)
       return
     }
     _ = haruRequestTooltip(id: tipID, content: HaruTooltipContent(title: row.name),
-      in: title.rect, coordinator: environment.haruTooltipCoordinator)
+      in: title.rect)
   }
 
   func clearHover() {
     if hovered {
       hovered = false
-      haruExitTooltip(id: tipID, coordinator: environment.haruTooltipCoordinator)
+      haruExitTooltip(id: tipID)
       needsDisplay = true
     }
   }
@@ -511,22 +512,18 @@ import SwiftUI
   override func rightMouseDown(with event: NSEvent) { showMenu(at: convert(event.locationInWindow, from: nil)) }
 
   private func showMenu(at point: CGPoint) {
-    guard let row = value?.row, let actions, environment.isEnabled, window != nil else { return }
+    guard let row = value?.row, let actions, window?.interaction.permits(.activate, self) == true else { return }
     clearHover()
-    environment.haruTooltipCoordinator?.invalidateTrigger(id: tipID)
+    haruInvalidateTooltip(id: tipID)
     panel?.close()
     let popover = NSPopover()
     popover.behavior = .transient
     popover.animates = false
     popover.delegate = self
-    let root = HaruActionList(close: { [weak popover] in popover?.close() }) { actions(row) }
-      .background(HaruColors.surfacePopover)
-      .haruTooltipHost()
-      .environment(\.self, environment)
-    let controller = NSHostingController(rootView: root)
-    controller.sizingOptions = [.preferredContentSize]
+    let controller = actions(row) { [weak popover] in popover?.close() }
     popover.contentViewController = controller
-    popover.contentSize = controller.view.fittingSize
+    _ = controller.view
+    popover.contentSize = controller.preferredContentSize
     panel = popover
     popover.show(relativeTo: CGRect(origin: point, size: CGSize(width: 1, height: 1)), of: self, preferredEdge: .maxY)
   }
@@ -536,7 +533,7 @@ import SwiftUI
   }
 
   private func activate(_ check: Bool) {
-    guard let library, environment.isEnabled else { return }
+    guard let library, window?.interaction.permits(.activate, self) == true else { return }
     if let row = value?.row {
       if check && !checkbox.isEmpty { library.toggleSelection(row.id, in: library.visible) }
       else { open?(row) }
@@ -607,7 +604,7 @@ import SwiftUI
       let element = CellAction()
       element.setAccessibilityParent(self)
       element.setAccessibilityRole(check ? .checkBox : (enabled ? .button : NSAccessibility.Role(rawValue: "AXHeading")))
-      element.setAccessibilityEnabled(environment.isEnabled)
+      element.setAccessibilityEnabled(library?.ready == true)
       if check { element.setAccessibilityValue(style.selected) }
       else if id != nil { element.setAccessibilitySelected(style.selected) }
       element.setAccessibilityLabel(check ? checkLabel : accessibilityText)
@@ -648,7 +645,7 @@ import SwiftUI
   }
 
   func makeReferenceItem() -> NSDraggingItem? {
-    guard let row = value?.row, window != nil, environment.isEnabled else { return nil }
+    guard let row = value?.row, window?.interaction.permits(.beginDrag, self) == true else { return nil }
     #if NOTES
       let source = bodyRect.intersection(bounds)
     #else

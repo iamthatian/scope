@@ -1,20 +1,417 @@
-import SwiftUI
+import AppKit
+import Combine
 
-struct Product: View {
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @AppStorage("NotesSidebarWidth") private var sidebarWidth = 194.0
-  @Environment(\.openWindow) private var openWindow
-  private typealias PaneState<Value> = SwiftUI.State<Value>
-  @PaneState private var activePane: UUID?
+final class Product: DesktopSurface {
   static let kind = Kind.notes
-  @AppStorage("NotesLibraryVisible") private var libraryVisible = true
-  @PaneState private var compactLibrary = false
-  @PaneState private var creatingFolder = false
-  @PaneState private var renamingFolderID: String?
-  @PaneState private var deletingFolder: CollectionRecord?
   static let width: CGFloat = 1190
-  @ObservedObject var w: AppModel
+  private let w: AppModel
+  private let defaults = UserDefaults.standard
+  private var sidebarWidth: CGFloat { defaults.object(forKey: "NotesSidebarWidth") as? CGFloat ?? 194 }
+  private var libraryVisible: Bool { defaults.object(forKey: "NotesLibraryVisible") as? Bool ?? true }
+  private var room: Bool { bounds.width >= (w.splitID == nil ? 945 : 1140) + sidebarWidth - 194 }
+  private var showLibrary: Bool { !w.focusMode && room && libraryVisible }
+  private var creatingFolder = false
+  private var renamingFolderID: String?
+  private var compact: NSWindow?
+  private var compactSidebar: Navigation?
+  private let sidebar = Navigation()
+  private let content = DesktopSurface(HaruColors.surfaceBase)
+  private lazy var split = DesktopSplitController(sidebar: sidebar, content: content, width: sidebarWidth,
+    limits: 194...284, visible: libraryVisible) { [weak self] width in
+      self?.defaults.set(width, forKey: "NotesSidebarWidth")
+      self?.needsLayout = true
+    }
+  private let index = DesktopSurface(HaruColors.surfaceSidebar)
+  private let indexBorder = DesktopSurface(HaruColors.divider)
+  private let bottomBorder = DesktopSurface(HaruColors.divider)
+  private lazy var heading = index.addDesktopLabel("", size: 15, weight: .bold)
+  private lazy var count = index.addDesktopLabel("", size: 13, color: HaruColors.textSecondary)
+  private lazy var filters = DesktopFilters(w)
+  private let search = HaruAppKitCollectionSearchField()
+  private var lastSearch: Int?
+  private lazy var display = DesktopButton("list.bullet", label: "Display options") { [weak self] in self?.showOptions() }
+  private lazy var create = DesktopButton("square.and.pencil", label: "New note", tint: Kind.notes.tint) { [weak w] in w?.create() }
+  private lazy var list = LibraryRows(w: w, open: { [weak w] note in
+    if let w { w.choose(note.id, in: w.visible) }
+  }, actions: Self.rowActions(w))
+  private lazy var gallery = LibraryGallery(w: w, actions: Self.rowActions(w))
+  private lazy var selection = SuiteFloatingSelectionBar(library: w)
+  private let header = DesktopSurface()
+  private let document = DesktopSurface(HaruColors.surfaceBase)
+  private var editor: NSView?
+  private var board: NSViewController?
+  private var inspector: NoteInspector?
+  private var inspectingID: UUID?
+  private var lastSelection: UUID?
+  private var currentDocument = ""
+  private var splitEditor: NoteSplit?
+  private lazy var sidebarButton = DesktopButton("sidebar.left", label: "Show Sidebar") { [weak self] in self?.toggleLibrary() }
+  private lazy var back = DesktopButton("chevron.left", label: "Back") { [weak w] in
+    if let w { w.travel(back: true, in: w.visible) }
+  }
+  private lazy var forward = DesktopButton("chevron.right", label: "Forward") { [weak w] in
+    if let w { w.travel(back: false, in: w.visible) }
+  }
+  private lazy var find = DesktopButton("magnifyingglass", label: "Search notes") { [weak w] in w?.openPalette(.search) }
+  private lazy var toggleList = DesktopButton("list.bullet", label: "Toggle note list") { [weak w] in w?.hiddenIndex.toggle() }
+  private lazy var focus = DesktopButton("arrow.up.left.and.arrow.down.right", label: "Focus") { [weak w] in w?.focusMode.toggle() }
+  private lazy var canvas = DesktopButton("", label: "Whiteboard", tint: Kind.notes.tint) { [weak w] in
+    if let w, let id = w.selected { w.toggleBoard(id) }
+  }
+  private lazy var divide = DesktopButton("rectangle.split.2x1", label: "Split editor") { [weak w] in w?.toggleSplit() }
+  private lazy var actions: DesktopButton = DesktopButton("ellipsis.circle", label: "Actions") { [weak self] in
+    guard let self, let row = self.w.item(self.w.selected) else { return }
+    Self.noteActions(self.actions, self.w, row)
+  }
+  private lazy var info = DesktopButton("sidebar.right", label: "Show note details") { [weak w] in
+    if let w { w.inspecting = w.item(w.selected) }
+  }
 
+  init(w: AppModel) {
+    self.w = w
+    lastSelection = w.selected
+    super.init(HaruColors.surfaceBase)
+    addSubview(split.view)
+    content.addSubview(index)
+    content.addSubview(document)
+    content.addSubview(header)
+    header.draggable = true
+    index.draggable = true
+    for button in [sidebarButton, back, forward, find, toggleList, focus, canvas, divide, actions, info] {
+      header.addSubview(button)
+    }
+    back.haruTip = .init(title: "Back", commandID: .navigateBack)
+    forward.haruTip = .init(title: "Forward", commandID: .navigateForward)
+    create.haruTip = .init(title: "New note", commandID: .newNote)
+    for child: NSView in [search, display, create, filters, indexBorder, bottomBorder, selection] { index.addSubview(child) }
+    search.accentColor = Kind.notes.tint
+    search.textField.placeholderString = "Find in notes…"
+    search.onCommand = { [weak self] action in
+      guard let self else { return false }
+      return self.handleNotesViewSearch(action, rows: self.w.visible)
+    }
+    search.onQueryChanged = { [weak w] in w?.viewSearchQuery = $0 }
+    search.onClose = { [weak w] in w?.closeViewSearch() }
+    configureSidebar(sidebar)
+    refresh()
+  }
+  required init?(coder: NSCoder) { nil }
+
+  private final class Navigation: DesktopSurface {
+    let outline = SidebarOutline(items: [], spacing: 3)
+    let header = DesktopSurface()
+    let divider = DesktopSurface(HaruColors.divider)
+    var footer: SidebarFooter!
+    init() {
+      super.init(HaruColors.surfaceSidebar)
+      header.draggable = true
+      addSubview(header)
+      addSubview(outline)
+      addSubview(divider)
+    }
+    required init?(coder: NSCoder) { nil }
+    override func layout() {
+      super.layout()
+      let width = max(0, bounds.width - 28)
+      header.frame = CGRect(x: 0, y: 0, width: bounds.width, height: 44)
+      outline.frame = CGRect(x: 14, y: 52, width: width, height: max(0, bounds.height - 112))
+      divider.frame = CGRect(x: 14, y: bounds.height - 52, width: width, height: 1)
+      footer.frame = CGRect(x: 14, y: bounds.height - 45, width: width, height: 31)
+    }
+  }
+
+  private func configureSidebar(_ navigation: Navigation) {
+    let toggle = DesktopButton("sidebar.left", label: "Hide Sidebar") { [weak self] in self?.toggleLibrary() }
+    let search = DesktopButton("magnifyingglass", label: "Search notes") { [weak self] in
+      self?.dismissCompact()
+      self?.w.openPalette(.search)
+    }
+    toggle.frame = CGRect(x: navigation === sidebar ? 76 : 14, y: 9, width: 26, height: 26)
+    search.frame = toggle.frame.offsetBy(dx: 30, dy: 0)
+    navigation.header.addSubview(toggle)
+    navigation.header.addSubview(search)
+    let footer = SidebarFooter("Trash", icon: "trash", style: .note, tint: Kind.notes.tint,
+      selected: w.scope == .trash, drop: { [weak self] in self?.trashDroppedNotes($0) ?? false }) { [weak self] in
+        self?.dismissCompact()
+        self?.browse(.trash)
+      }
+    navigation.footer = footer
+    navigation.addSubview(footer)
+    navigation.outline.update(items: libraryItems)
+  }
+
+  private func dismissCompact() {
+    if let compact { compact.sheetParent?.endSheet(compact) }
+  }
+
+  private func toggleLibrary() {
+    if compact != nil { dismissCompact(); return }
+    if room {
+      defaults.set(!libraryVisible, forKey: "NotesLibraryVisible")
+      needsLayout = true
+      return
+    }
+    guard let window else { return }
+    let navigation = Navigation()
+    configureSidebar(navigation)
+    let panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 194, height: 490),
+      styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    panel.contentView = navigation
+    panel.isReleasedWhenClosed = false
+    installHaruTooltips(in: panel)
+    compact = panel
+    compactSidebar = navigation
+    window.beginSheet(panel) { [weak self] _ in self?.compact = nil; self?.compactSidebar = nil }
+  }
+
+  func refresh() {
+    if lastSelection != w.selected {
+      lastSelection = w.selected
+      if w.inspecting != nil { w.inspecting = w.item(w.selected).flatMap { $0.revision > 0 && !$0.trashed ? $0 : nil } }
+    }
+    sidebar.outline.update(items: libraryItems)
+    compactSidebar?.outline.update(items: libraryItems)
+    sidebar.footer.update(selected: w.scope == .trash)
+    let rows = w.visible
+    heading.stringValue = containerTitle
+    heading.isHidden = w.viewSearchActive
+    search.isHidden = !w.viewSearchActive
+    display.isHidden = w.viewSearchActive
+    display.configure(w.gallery ? "square.grid.2x2" : "list.bullet", label: "Display options")
+    search.update(query: w.viewSearchQuery, matchCount: rows.count)
+    if w.viewSearchActive && lastSearch != w.viewSearchFocusNonce {
+      lastSearch = w.viewSearchFocusNonce
+      DispatchQueue.main.async { [weak self] in self?.search.focusAndSelectAll() }
+    }
+    filters.update(w.activeFilterLabels)
+    count.stringValue = "\(rows.count) notes"
+    if w.gallery {
+      list.removeFromSuperview()
+      if gallery.superview == nil { index.addSubview(gallery, positioned: .below, relativeTo: selection) }
+      gallery.update(rows: rows)
+    } else {
+      gallery.removeFromSuperview()
+      if list.superview == nil { index.addSubview(list, positioned: .below, relativeTo: selection) }
+      list.update(rows: rows)
+    }
+    selection.isHidden = !w.selecting || w.selection.isEmpty
+    back.isEnabled = w.canGoBack
+    forward.isEnabled = w.canGoForward
+    toggleList.active = !w.hiddenIndex
+    toggleList.contentTintColor = toggleList.active ? Kind.notes.tint : HaruColors.textSecondary
+    focus.configure(w.focusMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+      label: w.focusMode ? "Exit focus" : "Focus on note", tint: w.focusMode ? Kind.notes.tint : HaruColors.textSecondary)
+    focus.active = w.focusMode
+    let row = w.item(w.selected)
+    let boardShown = row.map { w.showsBoard($0.id) } == true
+    canvas.title = boardShown ? "Note" : "Whiteboard"
+    canvas.setAccessibilityLabel(canvas.title)
+    canvas.haruTip = .init(title: canvas.title)
+    canvas.image = NSImage(systemSymbolName: boardShown ? "note.text" : "rectangle.on.rectangle.angled", accessibilityDescription: nil)
+    canvas.imagePosition = .imageLeading
+    divide.configure("rectangle.split.2x1", label: w.splitID == nil ? "Split editor" : "Close split")
+    actions.configure("ellipsis.circle", label: "Actions for " + (row?.name ?? "note"))
+    let inspected = w.focusMode ? nil : w.item(w.inspecting?.id).flatMap { $0.trashed ? nil : $0 }
+    if inspected?.id != inspectingID {
+      inspector?.removeFromSuperview()
+      inspectingID = inspected?.id
+      inspector = inspected.map { NoteInspector(w: w, row: $0, onClose: { [weak w] in w?.inspecting = nil }) }
+      if let inspector { content.addSubview(inspector) }
+    }
+    updateDocument(row)
+    needsLayout = true
+  }
+
+  private func updateDocument(_ row: Note?) {
+    let left = w.item(w.splitID).flatMap { $0.trashed ? nil : $0 }
+    let canvas = row.map { w.showsBoard($0.id) && $0.revision > 0 && !w.focusMode } == true
+    let key = w.scope == .trash ? "trash" : left.map { "split.\($0.id)" }
+      ?? row.map { "\($0.id).\(canvas)" } ?? "empty.\(w.emptyTitle).\(w.filter != SearchFilter())"
+    guard key != currentDocument else { splitEditor?.update(row); return }
+    currentDocument = key
+    editor?.removeFromSuperview()
+    splitEditor = nil
+    board = nil
+    if w.scope == .trash {
+      editor = HaruTrashView(library: w)
+    } else if let left {
+      let split = NoteSplit(w, left: left)
+      split.update(row)
+      splitEditor = split
+      editor = split
+    } else if let row {
+      if canvas {
+        let controller = NoteBoard(w: w, id: row.id, embedded: true)
+        board = controller
+        editor = controller.view
+      } else {
+        editor = NoteBody(w, row: row)
+      }
+    } else {
+      let empty = DesktopSurface()
+      let title = empty.addDesktopLabel(w.emptyTitle, size: 18, weight: .semibold)
+      let clear = w.filter != SearchFilter()
+      let action = DesktopButton("", label: clear ? "Clear filters" : "New note   ⌘N", tint: Kind.notes.tint) { [weak w] in
+        if clear { w?.clearViewFilters() } else { w?.create() }
+      }
+      empty.frame.size = CGSize(width: 320, height: 120)
+      empty.addSubview(action)
+      title.alignment = .center
+      title.frame = CGRect(x: 0, y: 28, width: 320, height: 26)
+      action.frame = CGRect(x: 0, y: 66, width: 320, height: 26)
+      editor = empty
+    }
+    if let editor { document.addSubview(editor) }
+  }
+
+  override func cancelOperation(_ sender: Any?) {
+    if w.splitID != nil { w.toggleSplit() } else { super.cancelOperation(sender) }
+  }
+
+  override func layout() {
+    super.layout()
+    split.view.frame = bounds
+    split.update(visible: showLibrary)
+    let width = content.bounds.width
+    let height = content.bounds.height
+    let showIndex = !w.focusMode && w.scope != .trash && !w.hiddenIndex && (w.splitID == nil || bounds.width >= 920)
+    index.isHidden = !showIndex
+    let start: CGFloat = !showIndex ? 0 : w.gallery && room ? 347 : room ? 259 : 245
+    let side: CGFloat = inspector == nil ? 0 : 296
+    index.frame = CGRect(x: 0, y: 0, width: start, height: height)
+    let iw = max(0, start - 29)
+    let top: CGFloat = showLibrary ? 18 : 46
+    heading.frame = CGRect(x: 14, y: top + 3, width: max(0, iw - 70), height: 21)
+    display.frame = CGRect(x: start - 80, y: top, width: 26, height: 26)
+    create.frame = display.frame.offsetBy(dx: 34, dy: 0)
+    search.frame = CGRect(x: 14, y: top, width: max(0, iw - 34), height: 27)
+    filters.frame = CGRect(x: 14, y: top + 36, width: iw, height: 38)
+    let y = top + (filters.isHidden ? 36 : 84)
+    let viewport: NSScrollView = w.gallery ? gallery : list
+    viewport.frame = CGRect(x: 14, y: y, width: iw, height: max(0, height - y - (selection.isHidden ? 57 : 105)))
+    indexBorder.frame = CGRect(x: start - 1, y: 0, width: 1, height: height)
+    bottomBorder.frame = CGRect(x: 14, y: height - 46, width: iw, height: 1)
+    count.frame = CGRect(x: 14, y: height - 36, width: iw, height: 18)
+    selection.frame = CGRect(x: 6, y: height - 66, width: max(0, start - 12), height: 58)
+    inspector?.frame = CGRect(x: width - side, y: 0, width: side, height: height)
+    let mainWidth = max(0, width - side - start)
+    header.frame = CGRect(x: start, y: 0, width: mainWidth, height: 44)
+    layoutHeader(width: mainWidth, inset: start == 0 && !showLibrary ? 76 : 16)
+    document.frame = CGRect(x: start, y: 44, width: mainWidth, height: max(0, height - 44))
+    if editor is NoteBody {
+      let bodyWidth = min(w.wide ? mainWidth : 680, max(0, mainWidth - 88))
+      editor?.frame = CGRect(x: (mainWidth - bodyWidth) / 2, y: 28, width: bodyWidth, height: max(0, height - 96))
+    } else if currentDocument.hasPrefix("empty") {
+      editor?.frame.origin = CGPoint(x: (mainWidth - 320) / 2, y: document.bounds.midY - 60)
+    } else {
+      let inset: CGFloat = splitEditor == nil ? 0 : 12
+      editor?.frame = CGRect(x: 0, y: inset, width: mainWidth, height: max(0, document.bounds.height - inset))
+    }
+  }
+
+  private func layoutHeader(width: CGFloat, inset: CGFloat) {
+    let row = w.item(w.selected)
+    let saved = (row?.revision ?? 0) > 0
+    let live = saved && row?.trashed == false
+    let single = w.splitID == nil
+    var x = inset, right = width - 12
+    for button in [sidebarButton, back, forward, find, toggleList, focus] {
+      button.isHidden = (w.focusMode && button !== focus) || (showLibrary && (button === sidebarButton || button === find))
+      if !button.isHidden {
+        button.frame = CGRect(x: x, y: 9, width: 26, height: 26)
+        x += 28
+      }
+    }
+    info.isHidden = w.focusMode || !single || !live || inspector != nil
+    actions.isHidden = w.focusMode || !single || !saved
+    divide.isHidden = w.focusMode || (single && !live)
+    for button in [info, actions, divide] where !button.isHidden {
+      right -= 30
+      button.frame = CGRect(x: right, y: 9, width: 26, height: 26)
+    }
+    canvas.isHidden = w.focusMode || !live || !single
+    if !canvas.isHidden {
+      let iconOnly = right - x < 122
+      canvas.imagePosition = iconOnly ? .imageOnly : .imageLeading
+      canvas.frame = CGRect(x: x + 5, y: 9, width: iconOnly ? 26 : 108, height: 26)
+    }
+  }
+
+  private func showOptions() {
+    let w = self.w
+    display.presentActions { menu in
+      menu.add("List", "list.bullet", selected: !w.gallery) { w.gallery = false }
+      menu.add("Gallery", "square.grid.2x2", selected: w.gallery) { w.gallery = true }
+      menu.separator()
+      for (id, title, symbol) in [
+        ("recent", "Recently edited", "clock"), ("oldest", "Oldest first", "clock.arrow.circlepath"),
+        ("title", "Title", "textformat.abc"), ("manual", "Manual", "line.3.horizontal")
+      ] { menu.add(title, symbol, selected: w.sort == id) { w.sort = id } }
+      menu.separator()
+      menu.add("Use as Default for Notes") { w.useViewAsDefault() }
+      menu.add("Reset View to Default") { w.resetView() }
+    }
+  }
+
+  private static func rowActions(_ w: Notebook) -> LibraryCell.Actions {
+    { row, close in
+      let menu = DesktopActionMenu(close: close)
+      let targets = w.selecting && w.selection.contains(row.id) ? w.visible.filter { w.selection.contains($0.id) } : [row]
+      if row.trashed {
+        menu.add("Restore", "arrow.uturn.left") {
+          if targets.count > 1 { w.organize(targets, "restore") } else { w.trash(row) }
+        }
+        return menu
+      }
+      if targets.count == 1 {
+        menu.add(row.pinned ? "Unpin" : "Pin", "pin") { w.update(row.id) { $0.pinned.toggle() } }
+      }
+      menu.add("Move to Unfiled", "folder") { w.organize(targets, "move") }
+      for folder in w.folderRecords {
+        menu.add("Move to " + w.catalog.label(folder.id), "folder") { w.organize(targets, "move", name: folder.id) }
+      }
+      if targets.count == 1 {
+        menu.separator()
+        menu.add("Move up", "arrow.up") { w.move(row, -1) }
+        menu.add("Move down", "arrow.down") { w.move(row, 1) }
+      }
+      menu.separator()
+      menu.add("Move to Trash", "trash", destructive: true) {
+        if targets.count > 1 { w.organize(targets, "trash") } else { w.trash(row) }
+      }
+      return menu
+    }
+  }
+
+  fileprivate static func noteActions(_ button: DesktopButton, _ w: Notebook, _ row: Note) {
+    button.presentActions { menu in
+      menu.add("Open in new window", "macwindow.badge.plus") { (NSApp.delegate as? Delegate)?.showNote(row.id) }
+      if row.trashed {
+        menu.add("Restore", "arrow.uturn.left") { w.trash(row) }
+        return
+      }
+      if w.splitID != nil { menu.add("Note details", "info.circle") { w.inspecting = row } }
+      menu.add(row.pinned ? "Unpin" : "Pin", "pin") { w.update(row.id) { $0.pinned.toggle() } }
+      menu.separator()
+      menu.organize(w, row: row)
+      menu.separator()
+      menu.add("Move “" + row.name + "” to Trash", "trash", destructive: true) { w.trash(row) }
+    }
+  }
+
+  private func delete(_ folder: CollectionRecord) {
+    guard let window else { return }
+    let alert = NSAlert()
+    alert.messageText = "Delete “" + folder.name + "”?"
+    let n = w.items.filter { !$0.trashed && $0.collectionID == folder.id }.count
+    alert.informativeText = n == 0 ? "This folder will be moved to Trash."
+      : "This folder and its \(n) \(n == 1 ? "note" : "notes") will be moved to Trash."
+    alert.addButton(withTitle: "Delete Folder").hasDestructiveAction = true
+    alert.addButton(withTitle: "Cancel")
+    alert.beginSheetModal(for: window) { [weak w] result in
+      if result == .alertFirstButtonReturn { _ = w?.deleteFolder(folder) }
+    }
+  }
   private var containerTitle: String {
     if w.scope == .trash { return String(localized: "Trash") }
     if w.filter.starred { return "Pinned" }
@@ -22,355 +419,6 @@ struct Product: View {
     return w.group.isEmpty ? String(localized: "All Notes") : w.catalog.label(w.group)
   }
 
-  @ViewBuilder private func noteMenu(_ row: Note) -> some View {
-    let targets =
-      (w.selecting && w.selection.contains(row.id))
-      ? w.visible.filter { w.selection.contains($0.id) }
-      : [row]
-    if row.trashed {
-      HaruButton("Restore", systemImage: "arrow.uturn.left") {
-        if targets.count > 1 {
-          w.organize(targets, "restore")
-        } else {
-          w.trash(row)
-        }
-      }
-    } else {
-      if targets.count == 1 {
-        HaruButton(row.pinned ? "Unpin" : "Pin", systemImage: "pin") {
-          w.update(row.id) { $0.pinned.toggle() }
-        }
-      }
-      HaruActionGroup("Move to Folder", systemImage: "folder") {
-        HaruButton("Unfiled") { w.organize(targets, "move") }
-        ForEach(w.folderRecords) { folder in
-          HaruButton(verbatim: w.catalog.label(folder.id)) {
-            w.organize(targets, "move", name: folder.id)
-          }
-        }
-      }
-      if targets.count == 1 {
-        Divider()
-        HaruButton("Move up") { w.move(row, -1) }
-        HaruButton("Move down") { w.move(row, 1) }
-      }
-      Divider()
-      HaruButton("Move to Trash", systemImage: "trash", role: .destructive) {
-        if targets.count > 1 {
-          w.organize(targets, "trash")
-        } else {
-          w.trash(row)
-        }
-      }
-    }
-  }
-
-  var body: some View {
-    GeometryReader { geometry in
-      let room = geometry.size.width >= (w.splitID == nil ? 945 : 1140) + sidebarWidth - 194
-      DesktopWorkspace(visible: !w.focusMode && room && libraryVisible,
-                       width: $sidebarWidth, limits: 194...284) {
-        libraryColumn
-      } content: {
-        HStack(spacing: 0) {
-        if !w.focusMode && w.scope != .trash && !w.hiddenIndex
-          && (w.splitID == nil || geometry.size.width >= 920)
-        {
-          let rows = w.visible
-          VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-              if w.viewSearchActive {
-                HaruCollectionSearchBar(
-                  query: $w.viewSearchQuery,
-                  matchCount: rows.count,
-                  focusNonce: w.viewSearchFocusNonce,
-                  placeholder: "Find in notes…",
-                  tint: Kind.notes.tint,
-                  width: w.gallery && room ? 240 : 186,
-                  onCommand: { action in handleNotesViewSearch(action, rows: rows) },
-                  onClose: { w.closeViewSearch() }
-                )
-              } else {
-                Text(containerTitle)
-                  .font(.title3.bold())
-                  .lineLimit(1)
-              }
-              Spacer(minLength: 4)
-
-              if !w.viewSearchActive {
-                NoteViewMenu(w: w)
-              }
-
-              if w.scope == .all {
-                Button {
-                  w.create()
-                } label: {
-                  Image(systemName: "square.and.pencil")
-                    .font(.callout)
-                    .foregroundStyle(Kind.notes.tint)
-                    .haruToolPill(tint: Kind.notes.tint)
-                }.buttonStyle(.plain).haruTooltip(command: .newNote, title: String(localized: "New note")).accessibilityLabel("New note")
-              }
-            }
-            ActiveFilters(w: w)
-            Group {
-              if w.gallery {
-                LibraryGallery(w: w, rows: rows, actions: { AnyView(noteMenu($0)) })
-              } else {
-                LibraryRows(w: w, rows: rows, open: { w.choose($0.id, in: w.visible) },
-                  actions: { AnyView(noteMenu($0)) })
-              }
-            }
-            .floatingSelectionBarInset(w.selecting && !w.selection.isEmpty)
-            Divider()
-            HStack {
-              Text("\(rows.count) notes", comment: "Number of notes in the current view.").foregroundStyle(.secondary)
-              Spacer()
-            }
-          }.padding(.horizontal, 14).padding(.vertical, 18).frame(width: w.gallery && room ? 346 : room ? 258 : 244)
-            .background(
-              Paper(sidebar: true)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                  if w.selecting { w.endSelection() }
-                }
-            )
-            .overlay(alignment: .bottom) {
-              if w.scope != .trash {
-                SuiteFloatingSelectionBar(library: w, rows: rows)
-                  .animation(.snappy(duration: 0.22), value: w.selecting)
-              }
-            }
-          Divider()
-        }
-        VStack(spacing: 0) {
-          WindowChrome.EdgeRow(
-            leadingCollapsed: w.focusMode || !(room && libraryVisible),
-            leading: {
-              HStack(spacing: 2) {
-                if !w.focusMode {
-                  if !(room && libraryVisible) {
-                    WindowChrome.LeadingGroup(
-                      sidebarVisible: false,
-                      onToggleSidebar: {
-                        if room {
-                          withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) { libraryVisible.toggle() }
-                        } else {
-                          compactLibrary = true
-                        }
-                      },
-                      canGoBack: w.canGoBack,
-                      canGoForward: w.canGoForward,
-                      onBack: { w.travel(back: true, in: w.visible) },
-                      onForward: { w.travel(back: false, in: w.visible) },
-                      searchActive: w.paletteMode == .search,
-                      searchLabel: String(localized: "Search notes"),
-                      tint: Kind.notes.tint,
-                      onSearch: { w.openPalette(.search) }
-                    )
-                  } else {
-                    HStack(spacing: 0) {
-                      ChromeIconButton(
-                        systemImage: "chevron.left",
-                        label: "Back",
-                        command: .navigateBack,
-                        disabled: !w.canGoBack,
-                        fontSize: 11.5,
-                        weight: .semibold
-                      ) {
-                        w.travel(back: true, in: w.visible)
-                      }
-                      ChromeIconButton(
-                        systemImage: "chevron.right",
-                        label: "Forward",
-                        command: .navigateForward,
-                        disabled: !w.canGoForward,
-                        fontSize: 11.5,
-                        weight: .semibold
-                      ) {
-                        w.travel(back: false, in: w.visible)
-                      }
-                    }
-                  }
-
-                  ChromeIconButton(
-                    systemImage: "list.bullet",
-                    label: "Toggle note list",
-                    helpText: "Toggle note list",
-                    active: !w.hiddenIndex,
-                    tint: Kind.notes.tint
-                  ) {
-                    w.hiddenIndex.toggle()
-                  }
-                }
-
-                ChromeIconButton(
-                  systemImage: w.focusMode
-                    ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                  label: w.focusMode ? "Exit focus" : "Focus",
-                  helpText: w.focusMode ? "Exit focus" : "Focus on note",
-                  active: w.focusMode,
-                  tint: Kind.notes.tint
-                ) {
-                  w.focusMode.toggle()
-                }
-              }
-            },
-            center: {
-              if !w.focusMode, let row = w.item(w.selected), w.splitID == nil,
-                row.revision > 0 && !row.trashed
-              {
-                Button {
-                  w.toggleBoard(row.id)
-                } label: {
-                  Label(w.showsBoard(row.id) ? "Note" : "Whiteboard", systemImage: w.showsBoard(row.id) ? "note.text" : "rectangle.on.rectangle.angled")
-                    .font(.callout)
-                    .foregroundStyle(Kind.notes.tint)
-                    .haruToolPill(tint: Kind.notes.tint)
-                }
-                .haruTooltip(w.showsBoard(row.id) ? "Note" : "Whiteboard")
-                .buttonStyle(.plain)
-              }
-            },
-            trailing: {
-              HStack(spacing: 4) {
-                if !w.focusMode, let row = w.item(w.selected), w.splitID == nil, row.revision > 0 {
-                  if !row.trashed {
-                    ChromeIconButton(
-                      systemImage: "rectangle.split.2x1",
-                      label: "Split editor",
-                      helpText: "Open another note alongside this one"
-                    ) {
-                      w.toggleSplit()
-                    }
-                  }
-                  actions(row)
-                  if !row.trashed && w.inspecting == nil {
-                    WindowChrome.TrailingGroup(
-                      rightSidebarVisible: false,
-                      onToggleRightSidebar: {
-                        withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) {
-                          w.inspecting = row
-                        }
-                      }
-                    )
-                  }
-                } else if !w.focusMode, w.splitID != nil {
-                  HaruButton("Close split", systemImage: "rectangle.split.2x1") {
-                    w.toggleSplit()
-                  }
-                  .buttonStyle(.plain)
-                  .keyboardShortcut(.cancelAction)
-                  .haruToolPill()
-                }
-              }
-            }
-          )
-          .buttonStyle(.plain)
-          .foregroundStyle(.secondary)
-          if w.scope == .trash {
-            HaruTrashView(library: w)
-          } else if let left = w.item(w.splitID), !left.trashed {
-            HSplitView {
-              pane(left, secondary: true)
-              if let right = w.item(w.selected), right.id != left.id {
-                pane(right, secondary: false)
-              } else {
-                SplitPicker(w: w, excluding: left.id).frame(minWidth: 300)
-              }
-            }.padding(.top, 12)
-          } else if let row = w.item(w.selected) {
-            if w.showsBoard(row.id) && row.revision > 0 && !w.focusMode {
-              NoteBoard(w: w, id: row.id, embedded: true).id(row.id)
-            } else {
-              VStack(alignment: .leading, spacing: 12) {
-                DocumentRecoveryNotice(library: w, id: row.id)
-                Manuscript(w: w, row: row).id(row.id)
-                  .disabled(w.isReadOnly(row.id))
-              }
-              .frame(maxWidth: w.wide ? .infinity : 680)
-              .padding(.horizontal, 44).padding(.top, 28).padding(.bottom, 24)
-            }
-          } else {
-            ContentUnavailableView {
-              Label(
-                w.emptyTitle,
-                systemImage: w.scope == .trash ? "trash" : "square.and.pencil")
-            } actions: {
-              if w.filter != SearchFilter() {
-                HaruButton("Clear filters") { w.clearViewFilters() }
-              } else if w.scope != .all {
-                HaruButton("Back to all notes") { w.browse() }
-              } else {
-                Button { w.create() } label: {
-                  HStack { Text("New note"); HaruShortcutLabel(.newNote, compact: true) }
-                }.haruTooltip(command: .newNote, title: String(localized: "New note"))
-              }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-          }
-        }.frame(maxWidth: .infinity).background(Paper())
-        if !w.focusMode, let inspected = w.inspecting, let live = w.item(inspected.id), !live.trashed {
-          Divider()
-          NoteInspector(w: w, row: live, onClose: {
-            withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) { w.inspecting = nil }
-          })
-          .id(live.id)
-          .frame(width: 296)
-          .background(Paper(sidebar: true))
-          .transition(.move(edge: .trailing).combined(with: .opacity))
-        }
-        }
-        .animation(HaruMotion.sidebar(reduceMotion: reduceMotion), value: w.inspecting != nil && !w.focusMode)
-        .animation(HaruMotion.sidebar(reduceMotion: reduceMotion), value: w.hiddenIndex)
-      }
-    }
-    .ignoresSafeArea(.container, edges: .top)
-    .sheet(isPresented: $compactLibrary) { libraryColumn.frame(width: 194, height: 490).haruTooltipHost() }
-    .sheet(item: $w.openBoardTarget) { NoteBoard(w: w, id: $0.id).haruTooltipHost() }
-    .sheet(
-      isPresented: Binding(
-        get: { w.openGraphTarget != nil },
-        set: { if !$0 { w.openGraphTarget = nil } }
-      )
-    ) {
-      if let target = w.openGraphTarget {
-        GraphSheet(w: w, focus: target, projection: .backlinks).haruTooltipHost()
-      }
-    }
-    .confirmationDialog(
-      "Delete “\(deletingFolder?.name ?? "Folder")”?",
-      isPresented: Binding(
-        get: { deletingFolder != nil },
-        set: { if !$0 { deletingFolder = nil } }
-      ),
-      titleVisibility: .visible
-    ) {
-      Button("Delete Folder", role: .destructive) {
-        if let folder = deletingFolder {
-          _ = w.deleteFolder(folder)
-        }
-        deletingFolder = nil
-      }
-      Button("Cancel", role: .cancel) { deletingFolder = nil }
-    } message: {
-      let count = deletingFolder.map { f in
-        w.items.filter { !$0.trashed && $0.collectionID == f.id }.count
-      } ?? 0
-      if count > 0 {
-        Text(
-          "This folder and its \(count) \(count == 1 ? "note" : "notes") will be moved to Trash."
-        )
-      } else {
-        Text("This folder will be moved to Trash.")
-      }
-    }
-    .onChange(of: w.splitID) { activePane = nil }.onChange(of: w.selected) {
-      activePane = w.selected
-      if w.inspecting != nil {
-        w.inspecting = w.item(w.selected).flatMap { $0.revision > 0 && !$0.trashed ? $0 : nil }
-      }
-    }
-  }
   private func handleNotesViewSearch(_ action: SearchAction, rows: [Note]) -> Bool {
     switch action {
     case .next:
@@ -432,94 +480,70 @@ struct Product: View {
     }
     return w.organizeDrop(rows, "move", name: folderID)
   }
-  private var libraryColumn: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 4) {
-        WindowChrome.LeadingGroup(
-          sidebarVisible: true,
-          onToggleSidebar: {
-            withAnimation(HaruMotion.sidebar(reduceMotion: reduceMotion)) {
-              if compactLibrary { compactLibrary = false } else { libraryVisible.toggle() }
-            }
-          },
-          searchActive: w.paletteMode == .search,
-          searchLabel: String(localized: "Search notes"),
-          tint: Kind.notes.tint,
-          onSearch: { w.openPalette(.search) }
-        )
-        Spacer()
-      }
-      .padding(.leading, compactLibrary ? 0 : WindowChrome.trafficLightClearance - 14)
-      .frame(height: WindowChrome.barHeight)
-      .windowDragBackground()
 
-      SidebarOutline(items: libraryItems, spacing: 3)
-      VStack(alignment: .leading, spacing: 2) {
-        Divider().padding(.bottom, 4).opacity(0.45)
-        SidebarFooter(String(localized: "Trash"), icon: "trash", style: .note, tint: Kind.notes.tint,
-          selected: w.scope == .trash, drop: trashDroppedNotes) {
-          compactLibrary = false
-          browse(.trash)
-        }
-      }
-    }.padding([.horizontal, .bottom], 14).background(Paper(sidebar: true))
-  }
   private var libraryItems: [SidebarItem] {
+    let w = self.w
     func link(_ id: String, _ title: String, _ icon: String, selected: Bool = false,
       action: @escaping () -> Void
     ) -> SidebarItem {
-      SidebarItem(id, title, icon: icon, style: .note, tint: Kind.notes.tint, selected: selected) {
-        compactLibrary = false
+      SidebarItem(id, title, icon: icon, style: .note, tint: Kind.notes.tint, selected: selected) { [weak self] in
+        self?.dismissCompact()
         w.hiddenIndex = false
         action()
       }
     }
-    var all = link("all", String(localized: "All Notes"), "note.text",
-      selected: w.scope == .all && w.group.isEmpty && w.filter == SearchFilter()) { browse() }
-    all.drop = { moveDroppedNotes($0, to: nil) }
-    var folders = SidebarItem("folders", String(localized: "Folders"), style: .caption, height: 34)
-    folders.add = .init(label: String(localized: "New folder")) {
-      renamingFolderID = nil
-      withAnimation(HaruMotion.taskChange(reduceMotion: reduceMotion)) { creatingFolder = true }
+    var all = link("all", "All Notes", "note.text",
+      selected: w.scope == .all && w.group.isEmpty && w.filter == SearchFilter()) { [weak self] in self?.browse() }
+    all.drop = { [weak self] in self?.moveDroppedNotes($0, to: nil) ?? false }
+    var folders = SidebarItem("folders", "Folders", style: .caption, height: 34)
+    folders.add = .init(label: "New folder") { [weak self] in
+      self?.renamingFolderID = nil
+      self?.creatingFolder = true
+      self?.refresh()
     }
     var items = [
       all,
-      link("pinned", String(localized: "Pinned"), "pin", selected: w.namedView == "pinned") {
-        browse(filter: SearchFilter(starred: true))
+      link("pinned", "Pinned", "pin", selected: w.namedView == "pinned") { [weak self] in
+        self?.browse(filter: SearchFilter(starred: true))
       },
-      link("files", String(localized: "Attachments"), "paperclip") { w.filesVisible = true },
+      link("files", "Attachments", "paperclip") { w.filesVisible = true },
       folders,
     ]
     if creatingFolder {
       var field = SidebarItem("newFolder", "", icon: "folder", style: .note, tint: Kind.notes.tint)
-      field.editor = .init(initial: "", placeholder: String(localized: "Folder name")) { text in
-        creatingFolder = false
+      field.editor = .init(initial: "", placeholder: "Folder name") { [weak self] text in
+        self?.creatingFolder = false
+        defer { self?.refresh() }
         guard let title = text?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
           let created = w.createFolder(named: title) else { return }
-        browse(folder: created.id)
+        self?.browse(folder: created.id)
       }
       items.append(field)
     }
     for folder in w.folderRecords {
       var item = link("folder." + folder.id, w.catalog.label(folder.id), "folder", selected: w.group == folder.id) {
-        browse(folder: folder.id)
+        [weak self] in self?.browse(folder: folder.id)
       }
       if renamingFolderID == folder.id {
-        item.editor = .init(initial: folder.name, placeholder: String(localized: "Folder name")) { text in
-          if renamingFolderID == folder.id { renamingFolderID = nil }
+        item.editor = .init(initial: folder.name, placeholder: "Folder name") { [weak self] text in
+          self?.renamingFolderID = nil
+          defer { self?.refresh() }
           guard let title = text?.trimmingCharacters(in: .whitespacesAndNewlines),
             !title.isEmpty, title != folder.name else { return }
           _ = w.renameFolder(folder, to: title)
         }
       } else {
-        item.drop = { moveDroppedNotes($0, to: folder.id) }
-        item.actions {
-          HaruButton("Rename", systemImage: "pencil") {
-            creatingFolder = false
-            renamingFolderID = folder.id
+        item.drop = { [weak self] in self?.moveDroppedNotes($0, to: folder.id) ?? false }
+        item.menu = { [weak self] close in
+          let menu = DesktopActionMenu(close: close)
+          menu.add("Rename", "pencil") { [weak self] in
+            self?.creatingFolder = false
+            self?.renamingFolderID = folder.id
+            self?.refresh()
           }
-          Divider()
-          HaruButton("Delete Folder", systemImage: "trash", role: .destructive) { deletingFolder = folder }
+          menu.separator()
+          menu.add("Delete Folder", "trash", destructive: true) { [weak self] in self?.delete(folder) }
+          return menu
         }
       }
       items.append(item)
@@ -530,7 +554,7 @@ struct Product: View {
       for tag in tags {
         let id = "tag." + tag.id
         items.append(link(id, tag.name, "number", selected: w.namedView == id) {
-          browse(filter: SearchFilter(tag: tag.id))
+          [weak self] in self?.browse(filter: SearchFilter(tag: tag.id))
         })
       }
     }
@@ -565,131 +589,214 @@ struct Product: View {
     guard !targets.isEmpty else { return false }
     return w.organizeDrop(targets, "trash")
   }
-  private func pane(_ row: Note, secondary: Bool) -> some View {
-    VStack(spacing: 14) {
-      HStack {
-        if row.revision > 0 {
-          Organize(w: w, row: row)
-          Spacer()
-          actions(row)
-        }
-      }.foregroundStyle(.secondary)
-      DocumentRecoveryNotice(library: w, id: row.id)
-      Manuscript(w: w, row: row, secondary: secondary, onFocus: { activePane = row.id }).id(row.id)
-        .disabled(w.isReadOnly(row.id))
-    }.padding(16).frame(minWidth: 310)
-      .overlay(alignment: .top) {
-        Rectangle().fill(Kind.notes.tint).frame(height: 2)
-          .opacity((activePane ?? w.selected) == row.id ? 1 : 0)
-      }
-  }
+}
 
-  private func actions(_ row: Note) -> some View {
-    HaruActionPopover {
-      Text(row.name)
-      HaruButton("Open in new window", systemImage: "macwindow.badge.plus") {
-        openWindow(value: row.id)
-      }
-      if row.trashed {
-        HaruButton("Restore", systemImage: "arrow.uturn.left") { w.trash(row) }
-      } else {
-        if row.revision > 0 { Organize(w: w, row: row) }
-        if w.splitID != nil {
-          HaruButton("Note details", systemImage: "info.circle") { w.inspecting = row }
-        }
-        HaruButton(row.pinned ? "Unpin" : "Pin", systemImage: "pin") {
-          w.update(row.id) { $0.pinned.toggle() }
-        }
-        Divider()
-        HaruButton("Move “\(row.name)” to Trash", role: .destructive) { w.trash(row) }
-      }
-    } label: {
-      Label("Actions for " + row.name, systemImage: "ellipsis.circle")
-        .labelStyle(.iconOnly)
-        .font(.callout)
-        .haruToolPill()
-    }.fixedSize().haruTooltip(
-      "Actions for " + row.name)
+private final class NoteBody: DesktopSurface {
+  private let editor: Manuscript
+  private let notice: NSView
+  init(_ w: Notebook, row: Note, secondary: Bool = false, onFocus: @escaping () -> Void = {}) {
+    editor = Manuscript(w: w, row: row, secondary: secondary, onFocus: onFocus)
+    notice = DocumentRecoveryNotice(library: w, id: row.id)
+    super.init(HaruColors.surfaceBase)
+    addSubview(editor)
+    addSubview(notice)
+  }
+  required init?(coder: NSCoder) { nil }
+  override func layout() {
+    super.layout()
+    let height = max(0, notice.intrinsicContentSize.height)
+    notice.frame = CGRect(x: 0, y: 0, width: bounds.width, height: height)
+    let y = height == 0 ? 0 : height + 12
+    editor.frame = CGRect(x: 0, y: y, width: bounds.width, height: max(0, bounds.height - y))
   }
 }
 
-struct NoteViewCommands: View {
-  @ObservedObject var w: Notebook
-  var body: some View {
-    HaruButton(w.hiddenIndex ? "Show Sidebar" : "Hide Sidebar") { w.hiddenIndex.toggle() }
-      .keyboardShortcut("s", modifiers: [.command, .control])
-    HaruButton(w.splitID == nil ? "Split Editor" : "Close Split") { w.toggleSplit() }
-      .disabled(w.splitID == nil && ((w.item(w.selected)?.revision ?? 0) == 0 || w.scope == .trash))
-    HaruButton(w.wide ? "Use Reading Width" : "Use Full Width") { w.wide.toggle() }
-      .disabled(w.splitID != nil)
+private final class NoteSplit: NSSplitView {
+  private let w: Notebook
+  private let leftID: UUID
+  private var rightID: UUID?
+  private var activeID: UUID? { didSet { updateFocus() } }
+  init(_ w: Notebook, left: Note) {
+    self.w = w
+    leftID = left.id
+    super.init(frame: .zero)
+    isVertical = true
+    dividerStyle = .thin
+    addArrangedSubview(pane(left, secondary: true))
+  }
+  required init?(coder: NSCoder) { nil }
+  private func updateFocus() {
+    for case let pane as Pane in arrangedSubviews { pane.line.isHidden = pane.id != activeID }
+  }
+  private func pane(_ row: Note, secondary: Bool) -> Pane {
+    let view = Pane(w, row: row, secondary: secondary) { [weak self] in self?.activeID = row.id }
+    view.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
+    return view
+  }
+  func update(_ row: Note?) {
+    let note = row.flatMap { $0.id == leftID ? nil : $0 }
+    guard rightID != note?.id || arrangedSubviews.count == 1 else { return }
+    if arrangedSubviews.count == 2 { arrangedSubviews[1].removeFromSuperview() }
+    rightID = note?.id
+    if let note { addArrangedSubview(pane(note, secondary: false)) }
+    else { addArrangedSubview(SplitPicker(w, excluding: leftID)) }
+    activeID = note?.id ?? leftID
+    adjustSubviews()
+  }
+  private final class Pane: DesktopSurface {
+    let id: UUID
+    let line = DesktopSurface(Kind.notes.tint)
+    private let more = DesktopButton("ellipsis.circle", label: "Actions") {}
+    private let folder = DesktopButton("", label: "Organize") {}
+    private let body: NoteBody
+    init(_ w: Notebook, row: Note, secondary: Bool, focus: @escaping () -> Void) {
+      id = row.id
+      body = NoteBody(w, row: row, secondary: secondary, onFocus: focus)
+      super.init(HaruColors.surfaceBase)
+      for view: NSView in [line, more, folder, body] { addSubview(view) }
+      more.run = { [weak more] in
+        if let more, let current = w.item(row.id) { Product.noteActions(more, w, current) }
+      }
+      folder.run = { [weak folder] in
+        if let current = w.item(row.id) { folder?.presentActions { $0.organize(w, row: current) } }
+      }
+      more.isHidden = row.revision == 0
+      folder.isHidden = more.isHidden
+      folder.title = row.collectionID.map { w.catalog.label($0) } ?? "Organize"
+    }
+    required init?(coder: NSCoder) { nil }
+    override func layout() {
+      super.layout()
+      line.frame = CGRect(x: 0, y: 0, width: bounds.width, height: 2)
+      folder.frame = CGRect(x: 16, y: 16, width: min(180, max(0, bounds.width - 68)), height: 26)
+      more.frame = CGRect(x: bounds.width - 42, y: 16, width: 26, height: 26)
+      body.frame = CGRect(x: 16, y: 56, width: max(0, bounds.width - 32), height: max(0, bounds.height - 72))
+    }
   }
 }
 
-private struct SplitPicker: View {
-  @ObservedObject var w: Notebook
-  let excluding: UUID
-  private typealias PickerState<Value> = SwiftUI.State<Value>
-  @PickerState private var query = ""
-  @FocusState private var searching: Bool
-  var body: some View {
-    let choices = w.visible.filter {
-      $0.id != excluding && !$0.trashed
-        && (query.isEmpty || $0.name.localizedStandardContains(query)
-          || $0.body.localizedStandardContains(query))
+private final class SplitPicker: DesktopSurface, NSSearchFieldDelegate, NSTableViewDelegate, NSTableViewDataSource {
+  private let w: Notebook
+  private let excluded: UUID
+  private let search = NSSearchField()
+  private let table = NSTableView()
+  private let scroll = NSScrollView()
+  private lazy var heading = addDesktopLabel("Choose another note", size: 17, weight: .bold)
+  private lazy var empty = addDesktopLabel("No other notes in this view", size: 13, color: .secondaryLabelColor)
+  private lazy var create = DesktopButton("", label: "Create note", tint: Kind.notes.tint) { [weak w] in w?.create() }
+  private var choices = [Note]()
+  init(_ w: Notebook, excluding: UUID) {
+    self.w = w
+    excluded = excluding
+    super.init(HaruColors.surfaceBase)
+    search.delegate = self
+    search.target = self
+    search.action = #selector(submit)
+    search.sendsWholeSearchString = true
+    search.placeholderString = "Find a note"
+    table.addTableColumn(NSTableColumn(identifier: .init("note")))
+    table.headerView = nil
+    table.rowHeight = 36
+    table.style = .plain
+    table.delegate = self
+    table.dataSource = self
+    table.target = self
+    table.action = #selector(choose)
+    table.backgroundColor = .clear
+    scroll.drawsBackground = false
+    scroll.documentView = table
+    scroll.hasVerticalScroller = true
+    for view: NSView in [search, scroll, create] { addSubview(view) }
+    reload()
+  }
+  required init?(coder: NSCoder) { nil }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    DispatchQueue.main.async { [weak self] in if let self { self.window?.makeFirstResponder(self.search) } }
+  }
+  override func layout() {
+    super.layout()
+    let width = max(0, bounds.width - 44)
+    heading.frame = CGRect(x: 22, y: 22, width: width, height: 24)
+    search.frame = CGRect(x: 22, y: 62, width: width, height: 26)
+    scroll.frame = CGRect(x: 22, y: 104, width: width, height: max(0, bounds.height - 126))
+    empty.frame = CGRect(x: 22, y: 104, width: width, height: 22)
+    create.frame = CGRect(x: 22, y: 138, width: 100, height: 26)
+  }
+  private func reload() {
+    let query = search.stringValue
+    choices = w.visible.filter { $0.id != excluded && !$0.trashed && (query.isEmpty
+        || $0.name.localizedStandardContains(query) || $0.body.localizedStandardContains(query)) }
+    empty.isHidden = !choices.isEmpty
+    create.isHidden = !choices.isEmpty
+    scroll.isHidden = choices.isEmpty
+    table.reloadData()
+  }
+  func controlTextDidChange(_ notification: Notification) { reload() }
+  @objc private func submit() { if let row = choices.first, !search.stringValue.isEmpty { w.selected = row.id } }
+  @objc private func choose() { if choices.indices.contains(table.clickedRow) { w.selected = choices[table.clickedRow].id } }
+  func numberOfRows(in tableView: NSTableView) -> Int { choices.count }
+  func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+    let name = choices[row].name
+    let button = DesktopButton("doc.text", label: name) { [weak self] in
+      guard let self, self.choices.indices.contains(row) else { return }
+      self.w.selected = self.choices[row].id
     }
-    VStack(alignment: .leading, spacing: 16) {
-      Text("Choose another note").font(.title2.bold())
-      TextField("Find a note", text: $query).textFieldStyle(.roundedBorder).focused($searching)
-        .focusEffectDisabled()
-        .onSubmit { if let first = choices.first { w.selected = first.id } }
-      if choices.isEmpty {
-        Text("No other notes in this view").foregroundStyle(.secondary)
-        HaruButton("Create note") { w.create() }
-      }
-      ScrollView {
-        LazyVStack(alignment: .leading) {
-          ForEach(choices) { note in
-            RecordAction(title: note.name, lines: 2, symbol: "doc.text") {
-              w.selected = note.id
-            }
-            .padding(.vertical, 7)
-            .haruTooltip(note.name)
-          }
-        }
-      }
-    }.padding(22).onAppear { searching = true }
+    button.title = name
+    button.imagePosition = .imageLeading
+    button.alignment = .left
+    button.lineBreakMode = .byTruncatingTail
+    return button
   }
 }
 
-struct NoteWindow: View {
-  @ObservedObject var w: AppModel
-  let id: UUID?
-  @Environment(\.controlActiveState) private var controlActiveState
-  @SwiftUI.State private var windowFeedback = FeedbackCenter()
-  var body: some View {
-    VStack {
-      if let row = w.item(id) {
-        DocumentRecoveryNotice(library: w, id: row.id)
-        Manuscript(w: w, row: row, secondary: true).id(row.id).navigationTitle(row.name)
-          .disabled(w.isReadOnly(row.id))
-      } else {
-        Text("This note is unavailable.")
+final class NoteWindow: DesktopSurface {
+  private let w: Notebook
+  private let id: UUID
+  private let feedback = FeedbackCenter()
+  private var body: NoteBody?
+  private var changes: AnyCancellable?
+  private lazy var missing = addDesktopLabel("This note is unavailable.", size: 13)
+  init(w: AppModel, id: UUID) {
+    self.w = w
+    self.id = id
+    super.init(HaruColors.surfaceBase)
+    changes = w.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refresh() }
+  }
+  required init?(coder: NSCoder) { nil }
+  override func viewWillMove(toWindow next: NSWindow?) {
+    if let window {
+      NotificationCenter.default.removeObserver(self, name: nil, object: window)
+      resign()
+    }
+    super.viewWillMove(toWindow: next)
+  }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    guard let window else { return }
+    NotificationCenter.default.addObserver(self, selector: #selector(enter), name: NSWindow.didBecomeKeyNotification, object: window)
+    NotificationCenter.default.addObserver(self, selector: #selector(resign), name: NSWindow.didResignKeyNotification, object: window)
+    installHaruTooltips(in: window)
+    installHaruFeedback(feedback, in: window) { 0 }
+    refresh()
+  }
+  @objc private func enter() { w.feedback.setActiveWindowCenter(feedback) }
+  @objc private func resign() { w.feedback.clearActiveWindowCenter(feedback) }
+  private func refresh() {
+    if let row = w.item(id) {
+      if body == nil {
+        let note = NoteBody(w, row: row, secondary: true)
+        addSubview(note, positioned: .below, relativeTo: nil)
+        body = note
       }
-    }
-    .padding(24)
-    .frame(minWidth: 480, minHeight: 400)
-    .environment(windowFeedback)
-    .haruFeedbackHost(windowFeedback)
-    .haruTooltipHost()
-    .onChange(of: controlActiveState, initial: true) { _, state in
-      if state == .key {
-        w.feedback.setActiveWindowCenter(windowFeedback)
-      } else {
-        w.feedback.clearActiveWindowCenter(windowFeedback)
-      }
-    }
-    .onDisappear {
-      w.feedback.clearActiveWindowCenter(windowFeedback)
-    }
+      window?.title = row.name
+    } else { body?.removeFromSuperview(); body = nil }
+    missing.isHidden = body != nil
+    needsLayout = true
+  }
+  override func layout() {
+    super.layout()
+    body?.frame = bounds.insetBy(dx: 24, dy: 24)
+    missing.frame = CGRect(x: 24, y: 24, width: bounds.width - 48, height: 24)
   }
 }

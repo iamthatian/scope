@@ -1,12 +1,18 @@
-import SwiftUI
+import Foundation
 
-// MARK: - HaruColorSwatch & HaruColorPicker
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
 
-/// Semantic palette color entry stored by stable string identifier rather than SwiftUI `Color`.
+// MARK: - HaruColorSwatch
+
+/// Semantic palette color entry stored by stable string identifier.
 struct HaruColorSwatch: Identifiable, Hashable {
   let id: String
   let title: String
-  let color: Color
+  let color: HaruColors.Native
 
   static let defaultPalette: [HaruColorSwatch] = HaruPaletteColor.allCases.map {
     HaruColorSwatch(id: $0.rawValue, title: $0.localizedName, color: $0.color)
@@ -18,107 +24,304 @@ struct HaruColorSwatch: Identifiable, Hashable {
   }
 }
 
-/// Curated palette selector with optional native `ColorPicker` escape hatch.
-struct HaruColorPicker: View {
-  let label: String
-  let selectedID: String?
-  var palette: [HaruColorSwatch] = HaruColorSwatch.defaultPalette
-  var placeholder: String = "Default"
-  var variant: HaruInputVariant = .inline
-  var scale: HaruControlScale = .compact
-  var allowCustomColor: Bool = false
-  var popoverID: String? = nil
-  var onClear: (() -> Void)? = nil
-  let onSelect: (String) -> Void
-  var onSelectCustomColor: ((Color) -> Void)? = nil
+// MARK: - HaruColorPicker
 
-  @SwiftUI.State private var isPresented = false
-  @SwiftUI.State private var customColor: Color = .accentColor
-  @SwiftUI.State private var fallbackID = UUID().uuidString
+#if os(macOS)
+  /// Native AppKit curated palette selector with popover swatch grid and optional reset.
+  final class HaruColorPicker: NSView {
+    var selectedID: String? { didSet { refreshTrigger() } }
+    var palette: [HaruColorSwatch] { didSet { refreshTrigger() } }
+    var onSelect: (String) -> Void
+    var onClear: (() -> Void)?
 
-  private var selectedSwatch: HaruColorSwatch? {
-    HaruColorSwatch.resolve(selectedID, in: palette)
-  }
+    private let label: String
+    private let placeholder: String
+    private let variant: HaruInputVariant
+    private let scale: HaruControlScale
+    private let trigger: HaruSelectionTrigger
+    private var popover: NSPopover?
 
-  var body: some View {
-    Button {
-      isPresented.toggle()
-    } label: {
-      HaruSelectionTrigger(
-        accessibilityTitle: label,
-        valueTitle: selectedSwatch?.title ?? placeholder,
-        isPlaceholder: selectedSwatch == nil,
-        dotColor: selectedSwatch?.color ?? HaruColors.textTertiary,
-        variant: variant,
-        scale: scale,
-        isActive: isPresented
-      )
-    }
-    .buttonStyle(.plain)
-    .haruTooltip(label, description: selectedSwatch?.title)
-    .haruAnchoredPopover(
-      id: popoverID ?? fallbackID,
-      isPresented: $isPresented
+    init(
+      label: String,
+      selectedID: String?,
+      palette: [HaruColorSwatch] = HaruColorSwatch.defaultPalette,
+      placeholder: String = "Default",
+      variant: HaruInputVariant = .inline,
+      scale: HaruControlScale = .compact,
+      onClear: (() -> Void)? = nil,
+      onSelect: @escaping (String) -> Void
     ) {
-      VStack(alignment: .leading, spacing: 10) {
-        let cols = Array(repeating: GridItem(.fixed(28), spacing: 8), count: 6)
-        LazyVGrid(columns: cols, spacing: 8) {
-          ForEach(palette) { swatch in
-            let selected = swatch.id == selectedID
-            Button {
-              onSelect(swatch.id)
-              isPresented = false
-            } label: {
-              ZStack {
-                Circle()
-                  .fill(swatch.color)
-                  .frame(width: 22, height: 22)
-                if selected {
-                  Image(systemName: "checkmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(HaruColors.onPrimaryAction)
-                }
-              }
-              .frame(width: 28, height: 28)
-              .overlay {
-                if selected {
-                  Circle()
-                    .strokeBorder(swatch.color.opacity(0.6), lineWidth: 2)
-                }
-              }
-            }
-            .buttonStyle(.plain)
-            .haruTooltip(swatch.title)
-            .accessibilityLabel(swatch.title)
-            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-          }
-        }
+      self.label = label
+      self.selectedID = selectedID
+      self.palette = palette
+      self.placeholder = placeholder
+      self.variant = variant
+      self.scale = scale
+      self.onClear = onClear
+      self.onSelect = onSelect
+      self.trigger = HaruSelectionTrigger(
+        accessibilityTitle: label,
+        valueTitle: placeholder,
+        isPlaceholder: true,
+        variant: variant,
+        scale: scale
+      )
+      super.init(frame: .zero)
+      trigger.onPress = { [weak self] in self?.togglePopover() }
+      trigger.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(trigger)
+      NSLayoutConstraint.activate([
+        trigger.leadingAnchor.constraint(equalTo: leadingAnchor),
+        trigger.trailingAnchor.constraint(equalTo: trailingAnchor),
+        trigger.topAnchor.constraint(equalTo: topAnchor),
+        trigger.bottomAnchor.constraint(equalTo: bottomAnchor),
+      ])
+      refreshTrigger()
+    }
 
-        if allowCustomColor {
-          Divider().overlay(HaruColors.borderSubtle)
-          ColorPicker("Custom color…", selection: $customColor, supportsOpacity: false)
-            .font(HaruTypography.compactControl)
-            .onChange(of: customColor) { _, newColor in
-              onSelectCustomColor?(newColor)
-            }
-        }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-        if let onClear, selectedID != nil {
-          Divider().overlay(HaruColors.borderSubtle)
-          HaruButton("Reset color") {
-            onClear()
-            isPresented = false
-          }
-          .buttonStyle(.haru(.ghost, scale: .compact))
+    private func refreshTrigger() {
+      let swatch = HaruColorSwatch.resolve(selectedID, in: palette)
+      trigger.valueTitle = swatch?.title ?? placeholder
+      trigger.isPlaceholder = swatch == nil
+      trigger.dotColor = swatch?.color ?? HaruColors.textTertiary
+      trigger.isActive = popover?.isShown ?? false
+    }
+
+    private func togglePopover() {
+      if let popover, popover.isShown {
+        popover.close()
+        self.popover = nil
+        refreshTrigger()
+        return
+      }
+      let vc = NSViewController()
+      vc.view = makePopoverContent()
+      let pop = NSPopover()
+      pop.behavior = .transient
+      pop.contentViewController = vc
+      pop.show(relativeTo: trigger.bounds, of: trigger, preferredEdge: .maxY)
+      popover = pop
+      refreshTrigger()
+    }
+
+    private func makePopoverContent() -> NSView {
+      let root = NSStackView()
+      root.orientation = .vertical
+      root.alignment = .leading
+      root.spacing = 10
+      root.translatesAutoresizingMaskIntoConstraints = false
+
+      var rows: [[NSView]] = []
+      var currentRow: [NSView] = []
+      for swatch in palette {
+        let selected = swatch.id == selectedID
+        let btn = NSButton(title: "", target: nil, action: nil)
+        btn.isBordered = false
+        btn.wantsLayer = true
+        btn.toolTip = swatch.title
+        btn.setAccessibilityLabel(swatch.title)
+        btn.layer?.cornerRadius = 11
+        btn.layer?.backgroundColor = swatch.color.cgColor
+        if selected {
+          btn.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)
+          btn.contentTintColor = HaruColors.onPrimaryAction
+          btn.layer?.borderWidth = 2
+          btn.layer?.borderColor = swatch.color.withAlphaComponent(0.6).cgColor
+        }
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+          btn.widthAnchor.constraint(equalToConstant: 24),
+          btn.heightAnchor.constraint(equalToConstant: 24),
+        ])
+        let wrapper = HaruSwatchTarget { [weak self] in
+          self?.selectedID = swatch.id
+          self?.onSelect(swatch.id)
+          self?.popover?.close()
+          self?.popover = nil
+          self?.refreshTrigger()
+        }
+        btn.target = wrapper
+        btn.action = #selector(HaruSwatchTarget.fire)
+        objc_setAssociatedObject(btn, &HaruSwatchTarget.key, wrapper, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        currentRow.append(btn)
+        if currentRow.count == 6 {
+          rows.append(currentRow)
+          currentRow = []
         }
       }
-      .padding(HaruMetrics.popoverPadding + 6)
-      .frame(width: 232)
+      if !currentRow.isEmpty { rows.append(currentRow) }
+
+      let grid = NSGridView(views: rows)
+      grid.rowSpacing = 8
+      grid.columnSpacing = 8
+      root.addArrangedSubview(grid)
+
+      if let onClear, selectedID != nil {
+        let reset = HaruButton("Reset color", variant: .ghost, scale: .compact) { [weak self] in
+          onClear()
+          self?.popover?.close()
+          self?.popover = nil
+          self?.refreshTrigger()
+        }
+        root.addArrangedSubview(reset)
+      }
+
+      let container = NSView()
+      container.addSubview(root)
+      let pad = HaruMetrics.popoverPadding + 6
+      NSLayoutConstraint.activate([
+        container.widthAnchor.constraint(equalToConstant: 232),
+        root.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: pad),
+        root.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -pad),
+        root.topAnchor.constraint(equalTo: container.topAnchor, constant: pad),
+        root.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -pad),
+      ])
+      return container
     }
   }
-}
 
-// MARK: - HaruIconRegistry & HaruIconPicker
+  private final class HaruSwatchTarget: NSObject {
+    static var key: UInt8 = 0
+    let action: () -> Void
+    init(_ action: @escaping () -> Void) { self.action = action }
+    @objc func fire() { action() }
+  }
+#else
+  /// Native UIKit curated palette selector with presented swatch grid and optional reset.
+  final class HaruColorPicker: UIView {
+    var selectedID: String? { didSet { refreshTrigger() } }
+    var palette: [HaruColorSwatch] { didSet { refreshTrigger() } }
+    var onSelect: (String) -> Void
+    var onClear: (() -> Void)?
+
+    private let label: String
+    private let placeholder: String
+    private let trigger: HaruSelectionTrigger
+
+    init(
+      label: String,
+      selectedID: String?,
+      palette: [HaruColorSwatch] = HaruColorSwatch.defaultPalette,
+      placeholder: String = "Default",
+      variant: HaruInputVariant = .inline,
+      scale: HaruControlScale = .compact,
+      onClear: (() -> Void)? = nil,
+      onSelect: @escaping (String) -> Void
+    ) {
+      self.label = label
+      self.selectedID = selectedID
+      self.palette = palette
+      self.placeholder = placeholder
+      self.onClear = onClear
+      self.onSelect = onSelect
+      self.trigger = HaruSelectionTrigger(
+        accessibilityTitle: label,
+        valueTitle: placeholder,
+        isPlaceholder: true,
+        variant: variant,
+        scale: scale
+      )
+      super.init(frame: .zero)
+      trigger.onPress = { [weak self] in self?.presentSheet() }
+      trigger.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(trigger)
+      NSLayoutConstraint.activate([
+        trigger.leadingAnchor.constraint(equalTo: leadingAnchor),
+        trigger.trailingAnchor.constraint(equalTo: trailingAnchor),
+        trigger.topAnchor.constraint(equalTo: topAnchor),
+        trigger.bottomAnchor.constraint(equalTo: bottomAnchor),
+      ])
+      refreshTrigger()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func refreshTrigger() {
+      let swatch = HaruColorSwatch.resolve(selectedID, in: palette)
+      trigger.valueTitle = swatch?.title ?? placeholder
+      trigger.isPlaceholder = swatch == nil
+      trigger.dotColor = swatch?.color ?? HaruColors.textTertiary
+    }
+
+    private func presentSheet() {
+      guard let presenter = nearestViewController() else { return }
+      let sheet = UIViewController()
+      sheet.view.backgroundColor = HaruColors.surfacePopover
+
+      let root = UIStackView()
+      root.axis = .vertical
+      root.spacing = 12
+      root.translatesAutoresizingMaskIntoConstraints = false
+
+      var rowStack = UIStackView()
+      rowStack.axis = .horizontal
+      rowStack.spacing = 10
+      rowStack.distribution = .equalSpacing
+      for (index, swatch) in palette.enumerated() {
+        let selected = swatch.id == selectedID
+        let btn = UIButton(type: .system)
+        btn.backgroundColor = swatch.color
+        btn.layer.cornerRadius = 16
+        btn.accessibilityLabel = swatch.title
+        if selected {
+          btn.setImage(UIImage(systemName: "checkmark"), for: .normal)
+          btn.tintColor = HaruColors.onPrimaryAction
+        }
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+          btn.widthAnchor.constraint(equalToConstant: 32),
+          btn.heightAnchor.constraint(equalToConstant: 32),
+        ])
+        btn.addAction(UIAction { [weak self, weak sheet] _ in
+          self?.selectedID = swatch.id
+          self?.onSelect(swatch.id)
+          sheet?.dismiss(animated: true)
+        }, for: .touchUpInside)
+        rowStack.addArrangedSubview(btn)
+        if (index + 1) % 6 == 0 || index == palette.count - 1 {
+          root.addArrangedSubview(rowStack)
+          rowStack = UIStackView()
+          rowStack.axis = .horizontal
+          rowStack.spacing = 10
+          rowStack.distribution = .equalSpacing
+        }
+      }
+
+      if let onClear, selectedID != nil {
+        let reset = HaruButton("Reset color", variant: .ghost, scale: .compact) { [weak sheet] in
+          onClear()
+          sheet?.dismiss(animated: true)
+        }
+        root.addArrangedSubview(reset)
+      }
+
+      sheet.view.addSubview(root)
+      NSLayoutConstraint.activate([
+        root.leadingAnchor.constraint(equalTo: sheet.view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+        root.trailingAnchor.constraint(equalTo: sheet.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+        root.topAnchor.constraint(equalTo: sheet.view.safeAreaLayoutGuide.topAnchor, constant: 16),
+      ])
+      sheet.modalPresentationStyle = .pageSheet
+      if let detent = sheet.sheetPresentationController {
+        detent.detents = [.medium()]
+      }
+      presenter.present(sheet, animated: true)
+    }
+
+    private func nearestViewController() -> UIViewController? {
+      var responder: UIResponder? = next
+      while let current = responder {
+        if let vc = current as? UIViewController { return vc }
+        responder = current.next
+      }
+      return nil
+    }
+  }
+#endif
+
+// MARK: - HaruIconRegistry
 
 /// Curated semantic icon entry mapped to an SF Symbol on Apple platforms.
 struct HaruIconOption: Identifiable, Hashable, Sendable {
@@ -167,123 +370,6 @@ enum HaruIconRegistry {
       icon.title.localizedStandardContains(trimmed)
         || icon.category.localizedStandardContains(trimmed)
         || icon.keywords.contains { $0.localizedStandardContains(trimmed) }
-    }
-  }
-}
-
-/// Searchable icon grid picker with optional recents and remove action.
-struct HaruIconPicker: View {
-  let label: String
-  let selectedID: String?
-  var icons: [HaruIconOption] = HaruIconRegistry.all
-  var recentIDs: [String] = []
-  var placeholder: String = "Choose icon"
-  var variant: HaruInputVariant = .inline
-  var scale: HaruControlScale = .compact
-  var popoverID: String? = nil
-  var onRemove: (() -> Void)? = nil
-  let onSelect: (String) -> Void
-
-  @SwiftUI.State private var isPresented = false
-  @SwiftUI.State private var query = ""
-  @SwiftUI.State private var fallbackID = UUID().uuidString
-  @Environment(\.haruAccent) private var accent
-
-  private var selectedIcon: HaruIconOption? {
-    HaruIconRegistry.resolve(selectedID)
-  }
-
-  private var filteredIcons: [HaruIconOption] {
-    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.isEmpty && !recentIDs.isEmpty {
-      let recentSet = Set(recentIDs)
-      let recents = recentIDs.compactMap { id in icons.first(where: { $0.id == id }) }
-      let rest = icons.filter { !recentSet.contains($0.id) }
-      return recents + rest
-    }
-    return HaruIconRegistry.search(trimmed, in: icons)
-  }
-
-  var body: some View {
-    Button {
-      query = ""
-      isPresented.toggle()
-    } label: {
-      HaruSelectionTrigger(
-        accessibilityTitle: label,
-        valueTitle: selectedIcon?.title ?? placeholder,
-        isPlaceholder: selectedIcon == nil,
-        systemImage: selectedIcon?.systemImage ?? "app.dashed",
-        iconColor: selectedIcon == nil ? HaruColors.textTertiary : accent,
-        variant: variant,
-        scale: scale,
-        isActive: isPresented
-      )
-    }
-    .buttonStyle(.plain)
-    .haruTooltip(label, description: selectedIcon?.title)
-    .haruAnchoredPopover(
-      id: popoverID ?? fallbackID,
-      isPresented: $isPresented
-    ) {
-      VStack(alignment: .leading, spacing: 8) {
-        HaruSearchField(
-          text: $query,
-          placeholder: "Search icons…",
-          variant: .subtle,
-          scale: .compact,
-          autoFocus: true,
-          onEscape: { isPresented = false }
-        )
-
-        if filteredIcons.isEmpty {
-          Text("No matching icons")
-            .font(HaruTypography.supporting)
-            .foregroundStyle(HaruColors.textTertiary)
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.vertical, 14)
-        } else {
-          ScrollView {
-            let cols = Array(repeating: GridItem(.flexible(), spacing: 6), count: 6)
-            LazyVGrid(columns: cols, spacing: 6) {
-              ForEach(filteredIcons) { icon in
-                let selected = icon.id == selectedID || icon.systemImage == selectedID
-                Button {
-                  onSelect(icon.id)
-                  isPresented = false
-                } label: {
-                  Image(systemName: icon.systemImage)
-                    .font(.system(size: HaruMetrics.iconSize + 2, weight: .medium))
-                    .foregroundStyle(selected ? accent : HaruColors.textPrimary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 32)
-                    .background(
-                      selected ? accent.opacity(0.14) : HaruColors.surfaceInput,
-                      in: RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
-                    )
-                }
-                .buttonStyle(.plain)
-                .haruTooltip(icon.title)
-                .accessibilityLabel(icon.title)
-                .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-              }
-            }
-          }
-          .frame(maxHeight: 200)
-          .fixedSize(horizontal: false, vertical: true)
-        }
-
-        if let onRemove, selectedID != nil {
-          Divider().overlay(HaruColors.borderSubtle)
-          HaruButton("Remove icon") {
-            onRemove()
-            isPresented = false
-          }
-          .buttonStyle(.haru(.ghost, scale: .compact))
-        }
-      }
-      .padding(HaruMetrics.popoverPadding + 4)
-      .frame(width: 264)
     }
   }
 }

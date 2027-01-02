@@ -1,4 +1,5 @@
-import SwiftUI
+import Foundation
+import Combine
 
 enum Scope { case all, trash }
 @MainActor final class Notebook: Library<Note> {
@@ -168,7 +169,7 @@ enum Scope { case all, trash }
     }
     return true
   }
-  var visible: [Note] {
+  override var visible: [Note] {
     if let visibleCache { return visibleCache }
     let tag = filter.descendants == true ? nil : filter.tag
     let pinnedOnly = filtersLocally

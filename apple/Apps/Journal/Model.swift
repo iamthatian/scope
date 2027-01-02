@@ -1,4 +1,5 @@
-import SwiftUI
+import Foundation
+import Combine
 
 enum Scope { case all, trash }
 
@@ -118,7 +119,7 @@ enum JournalViewMode: String, CaseIterable, Identifiable {
     mediaCache = nil
   }
 
-  var visible: [Entry] {
+  override var visible: [Entry] {
     let calendar = Calendar.current
     if let visibleCache, visibleCache.calendar == calendar { return visibleCache.rows }
     let base = history && scope != .trash ? scopedEntries

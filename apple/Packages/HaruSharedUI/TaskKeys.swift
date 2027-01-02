@@ -3,8 +3,9 @@
   import AppKit
   typealias TaskModifiers = NSEvent.ModifierFlags
   #else
-  import SwiftUI
-  typealias TaskModifiers = EventModifiers
+  import UIKit
+  typealias TaskModifiers = UIKeyModifierFlags
+  private extension UIKeyModifierFlags { static var option: Self { .alternate } }
   #endif
   extension TaskList {
     private func activeKeyTargets(in list: [Todo], index: Int?) -> [Todo] {
@@ -22,8 +23,21 @@
       return handleTaskKey(character, event.charactersIgnoringModifiers ?? "", flags)
     }
     #else
-    func handleKey(_ key: KeyPress) -> KeyPress.Result {
-      handleTaskKey(key.key.character, key.characters, key.modifiers) ? .handled : .ignored
+    func handleKey(_ key: UIKey) -> Bool {
+      let characters = key.charactersIgnoringModifiers
+      let input: Character
+      switch key.keyCode {
+      case .keyboardUpArrow: input = "\u{f700}"
+      case .keyboardDownArrow: input = "\u{f701}"
+      case .keyboardLeftArrow: input = "\u{f702}"
+      case .keyboardRightArrow: input = "\u{f703}"
+      case .keyboardEscape: input = "\u{1b}"
+      case .keyboardDeleteOrBackspace: input = "\u{7f}"
+      default:
+        guard let first = characters.first else { return false }
+        input = first
+      }
+      return handleTaskKey(input, characters, key.modifierFlags.intersection([.command, .control, .alternate, .shift]))
     }
     #endif
     func handleTaskKey(_ input: Character, _ characters: String,

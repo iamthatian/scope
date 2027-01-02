@@ -1,9 +1,8 @@
 #if os(iOS) && TASKS
 import UIKit
-import SwiftUI
 
 /// The tracker, history and agenda share the same name, drag and check-in controls.
-struct PhoneHabitRow: UIViewRepresentable {
+@MainActor struct PhoneHabitRow {
   private enum Content {
     case tracker([HabitProgress?], goal: String?)
     case history(date: Date?, amount: String)
@@ -40,17 +39,10 @@ struct PhoneHabitRow: UIViewRepresentable {
     content = .agenda(progress)
   }
 
-  func makeUIView(context: Context) -> Row { Row() }
-  func updateUIView(_ view: Row, context: Context) {
-    view.bind(self, enabled: context.environment.isEnabled)
-  }
-  static func dismantleUIView(_ view: Row, coordinator: ()) { view.detach() }
-  func sizeThatFits(_ proposal: ProposedViewSize, uiView: Row, context: Context) -> CGSize? {
-    guard let width = proposal.width else { return nil }
-    let height: CGFloat
-    if case .history = content { height = max(30, UIFont.preferredFont(forTextStyle: .body).lineHeight) }
-    else { height = 34 }
-    return CGSize(width: width, height: height)
+  func makeRow() -> Row {
+    let row = Row()
+    row.bind(self, enabled: true)
+    return row
   }
 
   final class Row: UIView, UIDragInteractionDelegate, UIEditMenuInteractionDelegate {
@@ -98,6 +90,13 @@ struct PhoneHabitRow: UIViewRepresentable {
       addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover(_:))))
     }
     required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: CGSize {
+      let height: CGFloat
+      if case .history = value?.content { height = max(30, UIFont.preferredFont(forTextStyle: .body).lineHeight) }
+      else { height = 34 }
+      return CGSize(width: UIView.noIntrinsicMetric, height: height)
+    }
 
     func detach() {
       actions.dismissMenu()
@@ -179,7 +178,7 @@ struct PhoneHabitRow: UIViewRepresentable {
         button.setTitle(numeric ? progress.amount.formatted() : nil, for: .normal)
         button.titleLabel?.font = .monospacedDigitSystemFont(
           ofSize: UIFont.preferredFont(forTextStyle: .caption1).pointSize, weight: .regular)
-        button.tintColor = checked ? UIColor(Kind.tasks.tint) : .secondaryLabel
+        button.tintColor = checked ? Kind.tasks.tint : .secondaryLabel
         button.setTitleColor(button.tintColor, for: .normal)
         button.accessibilityTraits = .button
         button.isEnabled = !future && progress.record.habit?.paused != true
@@ -261,7 +260,7 @@ struct PhoneHabitRow: UIViewRepresentable {
     @objc private func hover(_ gesture: UIHoverGestureRecognizer) {
       guard let value else { return }
       if case .history = value.content { return }
-      if gesture.state == .began { backgroundColor = UIColor(HaruColors.primaryTone(opacity: 0.03)) }
+      if gesture.state == .began { backgroundColor = HaruColors.primaryTone(opacity: 0.03) }
       if gesture.state == .ended || gesture.state == .cancelled { backgroundColor = .clear }
     }
     @objc private func menu(_ gesture: UIGestureRecognizer) {

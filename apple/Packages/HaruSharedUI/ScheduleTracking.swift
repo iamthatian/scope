@@ -1,5 +1,10 @@
 #if TASKS
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
 
 struct SchedulePointer {
   let startLocation: CGPoint
@@ -14,7 +19,7 @@ struct ScheduleTracking {
   enum Mode { case body, horizontal, vertical }
   var mode: Mode = .body
   var enabled = true
-  var insertionTint: Color? = nil
+  var insertionTint: HaruColors.Native? = nil
   var tap: ((CGPoint) -> Void)?
   var open: (() -> Void)?
   let drag: (SchedulePointer, Bool) -> Void
@@ -22,7 +27,7 @@ struct ScheduleTracking {
 
 #if os(macOS)
 import AppKit
-extension ScheduleTracking: NSViewRepresentable {
+extension ScheduleTracking {
   final class Surface: NSView {
     var model: ScheduleTracking? { didSet { refreshHint() } }
     fileprivate(set) var indicator: Hint?
@@ -96,12 +101,10 @@ extension ScheduleTracking: NSViewRepresentable {
       else { model.tap?(convert(event.locationInWindow, from: nil)) }
     }
   }
-  func makeNSView(context: Context) -> Surface { Surface() }
-  func updateNSView(_ view: Surface, context: Context) { view.model = self }
 }
 #else
 import UIKit
-extension ScheduleTracking: UIViewRepresentable {
+extension ScheduleTracking {
   final class Surface: UIView {
     var model: ScheduleTracking? { didSet { refreshHint() } }
     fileprivate(set) var indicator: Hint?
@@ -121,6 +124,7 @@ extension ScheduleTracking: UIViewRepresentable {
     override func didMoveToWindow() { super.didMoveToWindow(); indicate(nil) }
     private var start: CGPoint?
     func install(_ value: ScheduleTracking) {
+      model = value
       if value.tap != nil {
         let single = UITapGestureRecognizer(target: self, action: #selector(selectPoint))
         addGestureRecognizer(single)
@@ -162,17 +166,6 @@ extension ScheduleTracking: UIViewRepresentable {
       model.drag(.init(startLocation: start, location: p, cancelled: cancel), ended)
     }
   }
-  func makeUIView(context: Context) -> Surface {
-    let view = Surface()
-    view.install(self)
-    return view
-  }
-  func updateUIView(_ view: Surface, context: Context) {
-    view.model = self
-    for recognizer in view.gestureRecognizers ?? [] where !(recognizer is UITapGestureRecognizer) {
-      if recognizer.isEnabled != enabled { recognizer.isEnabled = enabled }
-    }
-  }
 }
 #endif
 
@@ -184,9 +177,9 @@ extension ScheduleTracking.Surface {
         }
         if indicator == nil { installIndicator() }
         #if os(macOS)
-        indicator?.contentTintColor = NSColor(tint)
+        indicator?.contentTintColor = tint
         #else
-        indicator?.tintColor = UIColor(tint)
+        indicator?.tintColor = tint
         #endif
     }
 
@@ -199,5 +192,19 @@ extension ScheduleTracking.Surface {
       indicator.frame = CGRect(x: location.x - 8, y: location.y - 8, width: 16, height: 16)
       indicator.isHidden = false
     }
+}
+#endif
+
+#if TASKS
+@MainActor extension ScheduleTracking {
+  func mount(_ surface: Surface) {
+    #if os(iOS)
+      if surface.model == nil { surface.install(self) }
+      for recognizer in surface.gestureRecognizers ?? [] where !(recognizer is UITapGestureRecognizer) {
+        if recognizer.isEnabled != enabled { recognizer.isEnabled = enabled }
+      }
+    #endif
+    surface.model = self
+  }
 }
 #endif

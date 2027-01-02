@@ -1,6 +1,6 @@
 import AppKit
 import Combine
-import SwiftUI
+
 
 enum TaskRowMode: Equatable, Sendable {
   case active
@@ -388,7 +388,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       parts[i].hint = title
       parts[i].enabled = show || selecting
       parts[i].icon = show ? icon(selected ? "checkmark.square.fill" : "square", TaskRowMetrics.selectionGlyph,
-        selected ? boardColor(Kind.tasks.tint) : .secondaryLabelColor) : nil
+        selected ? Kind.tasks.tint : .secondaryLabelColor) : nil
       parts[i].alpha = selected ? 1 : NSColor.secondaryLabelColor.alphaComponent
       parts[i].appearance = .glyph
       parts[i].interaction = .selection
@@ -400,19 +400,19 @@ struct TaskRowLayoutSnapshot: Equatable {
       let symbol: String = presentation.symbol
       let tint: NSColor
       if presentation.isCompleted {
-        tint = boardColor(HaruColors.statusDone)
+        tint = HaruColors.statusDone
       } else if presentation.isCanceled {
-        tint = boardColor(HaruColors.secondaryTone(opacity: 0.7))
+        tint = HaruColors.secondaryTone(opacity: 0.7)
       } else if presentation.isWorkflow {
-        let base = presentation.tint == .secondary
-          ? boardColor(isHot ? Kind.tasks.tint : HaruColors.secondaryTone(opacity: 0.56))
-          : boardColor(presentation.tint)
+        let base = presentation.tint == .secondaryLabelColor
+          ? isHot ? Kind.tasks.tint : HaruColors.secondaryTone(opacity: 0.56)
+          : presentation.tint
         tint = base
       } else {
         // Animate/tint only when the pointer is over the control itself, never row hover.
         tint = isHot
-          ? boardColor(Kind.tasks.tint)
-          : boardColor(HaruColors.secondaryTone(opacity: 0.48))
+          ? Kind.tasks.tint
+          : HaruColors.secondaryTone(opacity: 0.48)
       }
       parts[i].icon = icon(symbol, TaskRowMetrics.completionGlyph, tint)
       parts[i].appearance = .glyph
@@ -502,7 +502,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     }
     if row.trashed {
       suffixPart(.restore, String(localized: "Restore"), nil,
-        text(String(localized: "Restore"), 13, color: boardColor(Kind.tasks.tint)))
+        text(String(localized: "Restore"), 13, color: Kind.tasks.tint))
       suffix[suffix.count - 1].interaction = .command
       suffix[suffix.count - 1].hint = String(localized: "Restore")
     } else {
@@ -510,8 +510,8 @@ struct TaskRowLayoutSnapshot: Equatable {
         let seconds = max(0, Int((row.focusPausedAt ?? Date()).timeIntervalSince(start)))
         let value = seconds >= 3600 ? String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
           : String(format: "%d:%02d", seconds / 60, seconds % 60)
-        suffixPart(.focus, value, icon("timer", 10, boardColor(Kind.tasks.tint)),
-          text(value, 11.5, color: boardColor(Kind.tasks.tint), digits: true))
+        suffixPart(.focus, value, icon("timer", 10, Kind.tasks.tint),
+          text(value, 11.5, color: Kind.tasks.tint, digits: true))
       }
       if properties.contains(.reminder), row.reminder != nil || row.placeAlert != nil {
         suffixPart(.reminder, String(localized: "Reminder"), icon(row.placeAlert == nil ? "bell" : "location", 10.5, .tertiaryLabelColor), nil,
@@ -561,7 +561,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     }
     let availability = properties.contains(.blocked) ? w.availability(for: row) : nil
     if let availability {
-      let tint = boardColor(availability == .blocked ? HaruColors.statusBlocked : HaruColors.statusWaiting)
+      let tint = availability == .blocked ? HaruColors.statusBlocked : HaruColors.statusWaiting
       let label = text(availability.title, 11, color: tint)
       let image = availability == .blocked
         ? TaskGlyphImages.blocked(size: 11.5, tint: tint, dark: style.scheme)
@@ -626,7 +626,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     var group = TaskRowLayout.Labels(count: 0, names: [], overflow: [])
     if count > 0 {
       func tag(_ name: String, _ tint: NSColor?, index: Int) -> Part {
-        let ink = tint.map { boardColor(LabelAppearance.ink(Color(nsColor: $0), dark: style.scheme, contrast: style.contrast)) }
+        let ink = tint.map { LabelAppearance.ink($0, dark: style.scheme, contrast: style.contrast) }
         let label = text(name, 11, color: ink ?? .secondaryLabelColor)
         let size = measuredWidth(icon: nil, label: label, iconGap: 0, horizontalPadding: 6, maxWidth: 112)
         return Part(target: .label(index), frame: rect(0, size, 18), name: name, label: label,
@@ -638,7 +638,7 @@ struct TaskRowLayoutSnapshot: Equatable {
         labelCache = (w.catalogRevision, row.id, row.revision, ids, w.labelPrefix(for: row))
       }
       for label in labelCache?.labels ?? [] {
-        tags.append(tag(label.name, label.tint.map(boardColor), index: tags.count))
+        tags.append(tag(label.name, label.tint, index: tags.count))
       }
       for k in 0...tags.count where k < count {
         counters.append(tag("+\(count - k)", nil, index: k))
@@ -1061,9 +1061,9 @@ struct TaskRowLayoutSnapshot: Equatable {
     symbolLayer.frame = base.bounds
     symbolLayer.contentsScale = style.scale
 
-    let accentColor = boardColor(Kind.tasks.tint)
-    let doneColor = boardColor(HaruColors.statusDone)
-    let neutralRingColor = boardColor(HaruColors.secondaryTone(opacity: 0.48))
+    let accentColor = Kind.tasks.tint
+    let doneColor = HaruColors.statusDone
+    let neutralRingColor = HaruColors.secondaryTone(opacity: 0.48)
     let hoverFillColor = accentColor.withAlphaComponent(0.14)
 
     let targetRingColor: CGColor
@@ -1090,7 +1090,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       symbolLayer.isHidden = false
       let wfHoverFill: CGColor
       if isHot && !presentation.isCompleted && !presentation.isCanceled {
-        let tint = presentation.tint == .secondary ? accentColor : boardColor(presentation.tint)
+        let tint = presentation.tint == .secondaryLabelColor ? accentColor : presentation.tint
         wfHoverFill = tint.withAlphaComponent(0.14).cgColor
       } else {
         wfHoverFill = NSColor.clear.cgColor
@@ -1272,7 +1272,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     guard style != nil, let context = NSGraphicsContext.current?.cgContext else { return }
     let rect = rowHighlightRect
     let path = selected ? selectionPath(rect) : CGPath(roundedRect: rect, cornerWidth: 7, cornerHeight: 7, transform: nil)
-    let tint = boardColor(Kind.tasks.tint)
+    let tint = Kind.tasks.tint
     if selected || state?.highlighted == true || (hovered && !excludingControls) {
       let fill = selected ? tint.withAlphaComponent(0.10)
         : NSColor.labelColor.withAlphaComponent(state?.highlighted == true ? 0.045 : 0.03)
@@ -1401,7 +1401,7 @@ struct TaskRowLayoutSnapshot: Equatable {
       let box = CGRect(x: r.midX - side / 2, y: r.midY - side / 2, width: side, height: side)
       context.saveGState()
       context.setFillColor((part.glyphTint ?? .secondaryLabelColor).cgColor)
-      context.addPath(glyph.path(in: box).cgPath)
+      context.addPath(glyph.path(in: box))
       context.fillPath()
       context.restoreGState()
       return
@@ -2017,7 +2017,7 @@ struct TaskRowLayoutSnapshot: Equatable {
     pendingSubtreeDrag = nil
     let rect = snapshotContentRect()
     if let image = NativeDragPreview.snapshot(of: self, rect: rect, padding: 10, cornerRadius: 7,
-      surface: boardColor(HaruColors.surfaceBase),
+      surface: HaruColors.surfaceBase,
       outline: NSColor.labelColor.withAlphaComponent(0.08), shadow: true) {
       return image
     }

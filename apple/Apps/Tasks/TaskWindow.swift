@@ -2,7 +2,7 @@
 import AppKit
 import Combine
 import Observation
-import SwiftUI
+
 
 @MainActor protocol TaskFocusAnchor: InteractionIdentity {
   var focusTaskID: UUID? { get }
@@ -17,14 +17,14 @@ extension TaskList {
   }
 }
 
-/// The workspace owns chrome even when SwiftUI supplies the renderer.
+/// The workspace owns chrome and coordinates native renderers.
 final class TaskWindowContent: NSView {
   let workspace: TaskList
   private let chrome: NSView
   // Keep the semantic color stable across updates. Recreating the dynamic
   // NSColor makes an unchanged style compare unequal and repaints every card.
-  private let paper = boardColor(HaruColors.surfaceBase)
-  private let cardSurface = boardColor(HaruColors.surfaceCard)
+  private let paper = HaruColors.surfaceBase
+  private let cardSurface = HaruColors.surfaceCard
   private var panes: [ObjectIdentifier: Pane] = [:]
   private let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
   override var isFlipped: Bool { true }
@@ -113,7 +113,7 @@ final class TaskWindowContent: NSView {
     pane.owner = owner
     pane.bounds = rect
     refresh(w)
-    // The native task surface lives underneath the SwiftUI split view.
+    // The native task surface lives underneath the split view.
     // Match its slide without rerunning list layout for intermediate widths.
     if w === workspace, let surface, surface === pane.current,
       abs(previous.minX - rect.minX) > 1, !inLiveResize,
@@ -280,8 +280,10 @@ final class TaskWindowContent: NSView {
     return super.hitTest(point)
   }
 
-  // SwiftUI-only surfaces (including task documents) have no native table
+  // Non-collection surfaces (including task documents) have no native table
   // in the pane dictionary. Track their actual hosting rectangles too.
+  weak var primaryDetail: TaskDetailView?
+  weak var secondaryDetail: TaskDetailView?
   weak var leftHost: NSView?
   weak var rightHost: NSView?
   func activatePane(at point: CGPoint) {
@@ -309,7 +311,7 @@ final class TaskWindowContent: NSView {
     }
   }
 
-  // Resolve once when opening the command. Offscreen and SwiftUI-only tasks use the pane fallback.
+  // Resolve once when opening the command. Offscreen and Non-collection tasks use the pane fallback.
   func focusAnchor(for id: UUID, in w: TaskList) -> CGPoint? {
     guard let pane = panes[ObjectIdentifier(w)], let surface = pane.current else { return nil }
     func find(in view: NSView) -> CGPoint? {
@@ -326,17 +328,19 @@ final class TaskWindowContent: NSView {
     return find(in: surface)
   }
 
-  let commands = NSHashTable<TaskCommandAnchor.HostView>.weakObjects()
-
   func handleKey(_ event: NSEvent) -> Bool {
     guard let window, window.interaction.allowsCommand(event), !Privacy.shared.locked else { return false }
     let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
-    if !event.isARepeat {
-      for anchor in commands.allObjects where anchor.window === window && !anchor.isHiddenOrHasHiddenAncestor {
-        if anchor.handle?(event, modifiers) == true { return true }
+    let w = workspace.activePane
+    if !event.isARepeat && modifiers == [.command, .control] {
+      switch event.charactersIgnoringModifiers?.lowercased() {
+      case "c": w.openCalendar(); return true
+      case "f": w.requestFocus(); return true
+      case "i": w.accessoryVisible.toggle(); return true
+      default: break
       }
     }
-    let w = workspace.activePane
+    if let detail = (w === workspace ? primaryDetail : secondaryDetail), detail.window === window { return detail.handle(event) }
     guard let pane = panes[ObjectIdentifier(w)], pane.toolbar?.isHidden == false || pane.mode != nil, w.ownsKeyboard,
       w.panel == nil, w.editingRowID == nil, !w.searchActive else { return false }
     if [36, 48, 49].contains(event.keyCode),
@@ -346,18 +350,6 @@ final class TaskWindowContent: NSView {
   }
 
 
-}
-
-struct TaskPaneBounds: NSViewRepresentable {
-  let model: TaskList
-  final class Marker: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-  }
-  func makeNSView(context: Context) -> Marker { Marker() }
-  func updateNSView(_ view: Marker, context: Context) {
-    if model.sourceLibrary == nil { model.taskWindow?.leftHost = view }
-    else { model.taskWindow?.rightHost = view }
-  }
 }
 
 class TaskWindow: HaruPointerWindow {

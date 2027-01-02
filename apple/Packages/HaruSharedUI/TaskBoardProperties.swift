@@ -1,5 +1,10 @@
 #if TASKS
-  import SwiftUI
+  import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
   enum TaskLinePriority: Int {
     case created, parent, secondary, add, effort, estimate, milestone, labels, project, priority, status, blocked, date
@@ -36,7 +41,7 @@
 
   struct TaskLabelPresentation {
     let name: String
-    let tint: Color?
+    let tint: HaruColors.Native?
   }
 
   extension TaskList {
@@ -84,7 +89,7 @@
           priorityGlyph: TaskPriorityGlyph(priority: priority),
           tint: priority == 3 ? HaruColors.priorityHigh
             : priority == 2 ? HaruColors.priorityMedium
-            : priority == 1 ? HaruColors.priorityLow : .secondary
+            : priority == 1 ? HaruColors.priorityLow : .secondaryLabel
         )
         .rank(priority == 0 ? .secondary : .priority))
       }
@@ -129,20 +134,20 @@
         $0.trashed == true || $0.removed == true || $0.archived == true ? nil : $0
       }
       return PropertyControl(title: TaskPropertyKey.project.title,
-        icon: list?.listIconName ?? "tray", value: row.collectionID.map { w.catalog.label($0) } ?? String(localized: "Inbox"), tint: list?.listTintColor ?? .secondary)
+        icon: list?.listIconName ?? "tray", value: row.collectionID.map { w.catalog.label($0) } ?? String(localized: "Inbox"), tint: list?.listTintColor ?? .secondaryLabel)
     }
 
     private func labelsProperty(_ label: TaskLabelPresentation?, hidden: Int = 0) -> PropertyControl {
       return PropertyControl(
         title: TaskPropertyKey.labels.title, icon: label == nil ? (hidden > 0 ? "" : "tag") : "circle.fill",
-        value: label?.name ?? (hidden > 0 ? "+\(hidden)" : nil), tint: label?.tint ?? .secondary
+        value: label?.name ?? (hidden > 0 ? "+\(hidden)" : nil), tint: label?.tint ?? .secondaryLabel
       )
     }
 
     private func dateProperty() -> PropertyControl {
       let overdue = row.completed == nil && row.canceled == nil && row.taskDate?.overdue() == true
       return PropertyControl(title: TaskPropertyKey.date.title, icon: "calendar",
-        value: row.taskDate?.label, tint: overdue ? HaruColors.statusOverdue : .secondary
+        value: row.taskDate?.label, tint: overdue ? HaruColors.statusOverdue : .secondaryLabel
       )
     }
   }
@@ -161,10 +166,10 @@
     let value: String?
     let iconOnlyWhenEmpty: Bool
     var priorityGlyph: TaskPriorityGlyph? = nil
-    let tint: Color
+    let tint: HaruColors.Native
     init(title: String, icon: String, value: String?, iconOnlyWhenEmpty: Bool = false,
       priorityGlyph: TaskPriorityGlyph? = nil,
-      tint: Color = .secondary) {
+      tint: HaruColors.Native = .secondaryLabel) {
       self.title = title
       self.icon = icon
       self.value = value
@@ -175,49 +180,5 @@
   }
 
   #endif
-
-  // Keep the control in the layout and accessibility tree. The native
-  // tooltip region is needed only after first entry, including exit grace.
-  #if os(macOS)
-    private struct TaskHoverTip: ViewModifier {
-      let title: () -> String
-      let detail: String?
-      let hover: (Bool) -> Void
-      @Environment(\.haruTooltipCoordinator) private var coordinator
-      @SwiftUI.State private var registered = false
-
-      func body(content: Content) -> some View {
-        if coordinator == nil {
-          content.haruTooltip(title(), description: detail).onHover(perform: hover)
-        } else {
-          content
-            .onHover { inside in
-              hover(inside)
-              if inside && !registered { registered = true }
-            }
-            .background {
-              if registered {
-                Color.clear
-                  .haruTooltip(title(), description: detail)
-                  .environment(\.replayTooltipEntry, true)
-                  .allowsHitTesting(false)
-                  .accessibilityHidden(true)
-              }
-            }
-        }
-      }
-    }
-  #endif
-
-  extension View {
-    @ViewBuilder func taskHoverTip(_ title: @autoclosure @escaping () -> String,
-      description: String? = nil, hover: @escaping (Bool) -> Void = { _ in }) -> some View {
-      #if os(macOS)
-        modifier(TaskHoverTip(title: title, detail: description, hover: hover))
-      #else
-        onHover(perform: hover).haruTooltip(title(), description: description)
-      #endif
-    }
-  }
 
 #endif

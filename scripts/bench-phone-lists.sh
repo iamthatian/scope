@@ -30,16 +30,10 @@ if [[ "$product" == Notes && "${HARU_NOTE_DRAG:-0}" == 1 ]]; then
 fi
 mkdir "$app"
 
-# Mount just the list while retaining the actual PhoneHome state and observation.
-# Keep this in a temporary copy so it works against pre-migration sources too.
-python3 - "$dir/Fixture.swift" "$app" "$product" "$id" <<'PY'
+python3 - "$app" "$product" "$id" <<'PY'
 from pathlib import Path
 import plistlib, sys
-fixture, app, name, identifier = sys.argv[1:]
-source = Path("apple/Phone/Phone.swift").read_text().replace("@main struct HaruPhone", "struct HaruPhone")
-start = source.index("  var body: some View {", source.index("struct PhoneHome: View {"))
-source = source[:start] + "  var body: some View { itemList }\n  private " + source[start:].lstrip().replace("var body:", "var originalBody:", 1)
-Path(fixture).write_text(source + "\n" + Path("tests/ux/PhoneListBenchmark.swift").read_text())
+app, name, identifier = sys.argv[1:]
 Path(app, "Info.plist").write_bytes(plistlib.dumps(dict(
     CFBundleIdentifier=identifier, CFBundleExecutable=name, CFBundleName=name, CFBundlePackageType="APPL",
     CFBundleShortVersionString="1.0", CFBundleVersion="1", MinimumOSVersion="17.0", UIDeviceFamily=[1,2],
@@ -57,7 +51,7 @@ xcrun swiftc -O -whole-module-optimization -num-threads 2 -parse-as-library \
   "${flags[@]}" -D ${product:u} -D HARU_BENCH -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
   -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
   build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift \
-  apple/Apps/$product/Model.swift "${sources[@]:#apple/Phone/Phone.swift}" "$dir/Fixture.swift" \
+  apple/Apps/$product/Model.swift "${sources[@]}" -D HARU_LIST_BENCH tests/ux/PhoneListBenchmark.swift \
   target/$triple/release/libharu_ffi.a -lsqlite3 -o "$app/$product"
 codesign -s - -f "$app"
 

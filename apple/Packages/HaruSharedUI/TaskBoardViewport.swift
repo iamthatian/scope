@@ -609,7 +609,7 @@ private final class BoardDocument: NSView {
       CATransaction.begin()
       CATransaction.setDisableActions(true)
       effectiveAppearance.performAsCurrentDrawingAppearance {
-        shape.fillColor = boardColor(HaruColors.surfaceCard).cgColor
+        shape.fillColor = HaruColors.surfaceCard.cgColor
         shape.strokeColor = NSColor.labelColor.withAlphaComponent(cardHovered ? 0.18 : 0.08).cgColor
         hoverShape.fillColor = cardHovered ? NSColor.labelColor.withAlphaComponent(0.03).cgColor : nil
       }
@@ -879,7 +879,7 @@ private final class BoardDocument: NSView {
         .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular), .foregroundColor: NSColor.secondaryLabelColor])
       let symbol = value.rows.stage.flatMap { stage in
         NSImage(systemSymbolName: stage.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(
-          NSImage.SymbolConfiguration(pointSize: 13, weight: .regular).applying(.init(paletteColors: [boardColor(stage.tint)])))
+          NSImage.SymbolConfiguration(pointSize: 13, weight: .regular).applying(.init(paletteColors: [stage.tint])))
       }
       let leading = symbol.map { $0.alignmentRect.width + 8 } ?? 0
       let scale = environment.displayScale

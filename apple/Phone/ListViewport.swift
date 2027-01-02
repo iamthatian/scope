@@ -1,9 +1,8 @@
-import SwiftUI
 import UIKit
 
 /// UIKit owns the scrolling, reuse, swipes and the point-in-time navigation
 /// checkpoint. Build the app-specific controls only for displayed cells.
-struct PhoneListViewport: UIViewRepresentable {
+@MainActor struct PhoneListViewport {
   enum ID: Hashable {
     case heading, empty, continuation
     #if TASKS
@@ -43,10 +42,7 @@ struct PhoneListViewport: UIViewRepresentable {
   let open: (UUID) -> Void
   let headingVisibility: (Bool) -> Void
 
-  func makeCoordinator() -> Coordinator { Coordinator() }
-
-  func makeUIView(context: Context) -> UICollectionView {
-    let source = context.coordinator
+  func makeCollection(source: Coordinator) -> UICollectionView {
     let collection = UICollectionView(frame: .zero, collectionViewLayout: source.layout(gallery))
     collection.backgroundColor = .clear
     collection.alwaysBounceVertical = true
@@ -99,11 +95,6 @@ struct PhoneListViewport: UIViewRepresentable {
       return cell
     }
     return collection
-  }
-
-  func updateUIView(_ collection: UICollectionView, context: Context) {
-    context.coordinator.update(collection, self, enabled: context.environment.isEnabled,
-      tooltip: context.environment.haruTooltipCoordinator)
   }
 
   @MainActor final class Coordinator: NSObject, UICollectionViewDelegate {
@@ -187,7 +178,7 @@ struct PhoneListViewport: UIViewRepresentable {
         done(true)
       }
       action.image = UIImage(systemName: leading ? "checkmark.square" : (row.trashed ? "arrow.uturn.backward" : "trash"))
-      action.backgroundColor = UIColor(leading ? library.kind.tint : (row.trashed ? HaruColors.statusDone : HaruColors.destructive))
+      action.backgroundColor = leading ? library.kind.tint : (row.trashed ? HaruColors.statusDone : HaruColors.destructive)
       let config = UISwipeActionsConfiguration(actions: [action])
       config.performsFirstActionWithFullSwipe = leading
       return config

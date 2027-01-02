@@ -1,4 +1,9 @@
-import SwiftUI
+import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 import UniformTypeIdentifiers
 
 // MARK: - Interaction Tuning Targets
@@ -8,9 +13,7 @@ enum DragDropTuning {
   static let pickupDuration: Double = 0.12
   static let displacementSpringResponse: Double = 0.18
   static let displacementSpringDamping: Double = 0.92
-  static let displacementSpring: Animation = .spring(response: 0.18, dampingFraction: 0.92)
   static let insertionHysteresis: CGFloat = 5
-  static let settlementSpring: Animation = .spring(response: 0.20, dampingFraction: 0.90)
   static let settlementDuration = 0.20
   static let previewCornerRadius: CGFloat = 7
   static let indentStep: CGFloat = 20
@@ -548,44 +551,7 @@ final class DragSessionCoordinator: ObservableObject {
   }
 }
 
-// MARK: - Standardized Visual Primitives
-
-/// Animated insertion gap that opens physical space between rows or cards,
-/// accompanied by a restrained leading accent indicator aligned to the destination hierarchy.
-struct DropInsertionGapView: View {
-  var indentLevel: Int = 0
-  var leadingBase: CGFloat = 18
-  var height: CGFloat = 28
-  var tint: Color = Kind.tasks.tint
-  var isNestedChild: Bool = false
-
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  var body: some View {
-    let leading = leadingBase + CGFloat(max(0, indentLevel)) * DragDropTuning.indentStep
-    RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
-      .fill(tint.opacity(isNestedChild ? 0.11 : 0.075))
-      .overlay {
-        if isNestedChild {
-          RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
-            .stroke(tint.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
-        } else {
-          RoundedRectangle(cornerRadius: DragDropTuning.previewCornerRadius)
-            .stroke(tint.opacity(0.28), lineWidth: 0.75)
-        }
-      }
-      .frame(height: height)
-      .padding(.leading, leading)
-      .padding(.trailing, 16)
-      .allowsHitTesting(false)
-      .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98, anchor: .center)))
-  }
-}
-
-/// DropDelegate wrapper that continuously reports pointer coordinates (`dropUpdated`)
-/// so views can compute spatial proposals (before/after, task destinations, time slots)
-/// rather than relying on SwiftUI's boolean `isTargeted`.
-struct SpatialStringDropDelegate: DropDelegate {
+struct SpatialStringDropDelegate {
   let onEntered: (CGPoint) -> Void
   let onUpdated: (CGPoint) -> DropProposalResult
   let onExited: () -> Void
@@ -595,37 +561,6 @@ struct SpatialStringDropDelegate: DropDelegate {
     case move
     case copy
     case forbidden
-  }
-
-  func validateDrop(info: DropInfo) -> Bool {
-    info.hasItemsConforming(to: [.plainText, .utf8PlainText, .text, .url])
-  }
-
-  func dropEntered(info: DropInfo) {
-    onEntered(info.location)
-  }
-
-  func dropUpdated(info: DropInfo) -> SwiftUI.DropProposal? {
-    switch onUpdated(info.location) {
-    case .move: return SwiftUI.DropProposal(operation: .move)
-    case .copy: return SwiftUI.DropProposal(operation: .copy)
-    case .forbidden: return SwiftUI.DropProposal(operation: .forbidden)
-    }
-  }
-
-  func dropExited(info: DropInfo) {
-    onExited()
-  }
-
-  func performDrop(info: DropInfo) -> Bool {
-    if let payload = DragSessionCoordinator.shared.localPayload {
-      return onPerform([payload], info.location)
-    }
-    let providers = info.itemProviders(for: [.plainText, .utf8PlainText, .text, .url])
-    guard !providers.isEmpty else { return false }
-    let location = info.location
-    Self.load(providers) { strings in _ = onPerform(strings, location) }
-    return true
   }
 
   static func load(_ providers: [NSItemProvider], preferURLs: Bool = false,
@@ -677,7 +612,7 @@ struct SpatialStringDropDelegate: DropDelegate {
       let direct: Bool
       var isEnabled: () -> Bool
       var payload: () -> String
-      var preview: @MainActor () -> NSImage
+      var preview: @MainActor () -> NSImage?
       /// Optional real row/card view used for pointer-relative pickup geometry
       /// when the preview is larger than the hit-test anchor (for example a
       /// matrix label whose preview is the whole row).
@@ -689,36 +624,12 @@ struct SpatialStringDropDelegate: DropDelegate {
       var onBegin: () -> Void
       var onEnd: (Bool) -> Void
 
-      convenience init(view: NSView, direct: Bool = false, isEnabled: @escaping () -> Bool,
-        payload: @escaping () -> String, preview: @escaping () -> AnyView,
-        nativePreview: (@MainActor () -> NSImage?)? = nil,
-        sourceView: (() -> NSView?)? = nil,
-        sourceContentRect: (() -> CGRect?)? = nil,
-        onBegin: @escaping () -> Void, onEnd: @escaping (Bool) -> Void) {
-        self.init(view: view, direct: direct, isEnabled: isEnabled, payload: payload,
-          nativePreview: { [weak view] in
-            if let snapshot = nativePreview?() { return snapshot }
-            let scale = view?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-            var image = NSImage(size: NSSize(width: 220, height: 36))
-            let appearance = view?.effectiveAppearance ?? NSApp.effectiveAppearance
-            appearance.performAsCurrentDrawingAppearance {
-              let renderer = ImageRenderer(content: preview())
-              renderer.scale = scale
-              if let cg = renderer.cgImage {
-                image = NSImage(cgImage: cg,
-                  size: NSSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale))
-              }
-            }
-            return image
-          }, sourceView: sourceView, sourceContentRect: sourceContentRect, onBegin: onBegin, onEnd: onEnd)
-      }
-
       init(
         view: NSView,
-        direct: Bool,
+        direct: Bool = false,
         isEnabled: @escaping () -> Bool,
         payload: @escaping () -> String,
-        nativePreview: @escaping @MainActor () -> NSImage,
+        nativePreview: @escaping @MainActor () -> NSImage?,
         sourceView: (() -> NSView?)? = nil,
         sourceContentRect: (() -> CGRect?)? = nil,
         onBegin: @escaping () -> Void,
@@ -829,10 +740,11 @@ struct SpatialStringDropDelegate: DropDelegate {
           !anchorView.isHiddenOrHasHiddenAncestor, entry.isEnabled() else { return event }
         let text = entry.payload()
         guard !text.isEmpty else { return event }
+        guard let preview = entry.preview() else { return event }
 
         startDrag(
           text: text,
-          preview: entry.preview(),
+          preview: preview,
           anchorView: anchorView,
           sourceView: entry.sourceView?() ?? anchorView,
           sourceContentRect: entry.sourceContentRect?(),
@@ -1171,299 +1083,4 @@ struct SpatialStringDropDelegate: DropDelegate {
     }
   }
 
-  private final class MacDragAnchorNSView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-  }
-
-  private struct MacDragAnchorRepresentable: NSViewRepresentable {
-    let isEnabled: () -> Bool
-    let payload: () -> String
-    let preview: () -> AnyView
-    let onBegin: () -> Void
-    let onEnd: (Bool) -> Void
-
-    func makeNSView(context: Context) -> MacDragAnchorNSView {
-      let view = MacDragAnchorNSView(frame: .zero)
-      let entry = MacDragController.Entry(
-        view: view,
-        isEnabled: isEnabled,
-        payload: payload,
-        preview: preview,
-        onBegin: onBegin,
-        onEnd: onEnd
-      )
-      MacDragController.shared.register(entry, for: view)
-      return view
-    }
-
-    func updateNSView(_ nsView: MacDragAnchorNSView, context: Context) {
-      let entry = MacDragController.Entry(
-        view: nsView,
-        isEnabled: isEnabled,
-        payload: payload,
-        preview: preview,
-        onBegin: onBegin,
-        onEnd: onEnd
-      )
-      MacDragController.shared.register(entry, for: nsView)
-    }
-
-    static func dismantleNSView(_ nsView: MacDragAnchorNSView, coordinator: ()) {
-      MacDragController.shared.unregister(for: nsView)
-    }
-  }
-  private struct HaruDraggableModifier<Preview: View>: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    let enabled: Bool
-    let payload: () -> String
-    let onBegin: () -> Void
-    let onEnd: (Bool) -> Void
-    let preview: () -> Preview
-
-    func body(content: Content) -> some View {
-      #if os(macOS)
-        content.background(
-          MacDragAnchorRepresentable(
-            isEnabled: { enabled },
-            payload: payload,
-            preview: { AnyView(preview().environment(\.colorScheme, colorScheme)) },
-            onBegin: onBegin,
-            onEnd: onEnd
-          )
-        )
-      #else
-        if enabled {
-          content.draggable(payload()) {
-            preview().onAppear { onBegin() }
-          }
-        } else {
-          content
-        }
-      #endif
-    }
-  }
 #endif
-
-#if os(iOS)
-  import UIKit
-
-  /// Native UIKit drag host for iOS and iPadOS. Uses `UIDragInteraction` so
-  /// `onBegin` and `onEnd(committed)` fire reliably for successful drops,
-  /// cancellations, drops outside Haru, and rejected destinations, while the
-  /// lifting preview renders the live source view at full size.
-  private struct IOSDragSourceHost<Content: View>: UIViewRepresentable {
-    let enabled: Bool
-    let payload: () -> String
-    let onBegin: () -> Void
-    let onEnd: (Bool) -> Void
-    let content: Content
-
-    final class Coordinator: NSObject, UIDragInteractionDelegate {
-      var enabled: Bool
-      var payload: () -> String
-      var onBegin: () -> Void
-      var onEnd: (Bool) -> Void
-      var hostingController: UIHostingController<Content>?
-      var dragInteraction: UIDragInteraction?
-      private var activeTokens: [ObjectIdentifier: UInt64] = [:]
-
-      init(enabled: Bool, payload: @escaping () -> String,
-        onBegin: @escaping () -> Void, onEnd: @escaping (Bool) -> Void) {
-        self.enabled = enabled
-        self.payload = payload
-        self.onBegin = onBegin
-        self.onEnd = onEnd
-      }
-
-      #if TASKS
-      func dragInteraction(_ interaction: UIDragInteraction, sessionDidMove session: UIDragSession) {
-        if let window = interaction.view?.window {
-          DragCard.shared.move(windowPoint: session.location(in: window))
-        }
-      }
-      #endif
-
-      func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
-        guard enabled else { return [] }
-        let text = payload()
-        guard !text.isEmpty else { return [] }
-        let coordinator = DragSessionCoordinator.shared
-        onBegin()
-        #if TASKS
-        if let view = interaction.view {
-          DragCard.shared.capture(view.bounds, in: view, at: session.location(in: view))
-        }
-        #endif
-        let token = coordinator.session
-        activeTokens[ObjectIdentifier(session)] = token
-        coordinator.localPayload = text
-        coordinator.beginDragging()
-        let item = UIDragItem(itemProvider: NSItemProvider(object: text as NSString))
-        item.localObject = text
-        return [item]
-      }
-
-      func dragInteraction(_ interaction: UIDragInteraction,
-        previewForLifting item: UIDragItem, session: UIDragSession) -> UITargetedDragPreview? {
-        guard let view = interaction.view, view.window != nil,
-          view.bounds.width > 1, view.bounds.height > 1 else { return nil }
-        #if TASKS
-        if DragCard.shared.isLifting {
-          let proxy = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-          let config = UIDragPreviewParameters()
-          config.backgroundColor = .clear
-          config.shadowPath = UIBezierPath()
-          return UITargetedDragPreview(view: proxy, parameters: config,
-            target: UIDragPreviewTarget(container: view, center: session.location(in: view)))
-        }
-        #endif
-        let parameters = UIDragPreviewParameters()
-        parameters.backgroundColor = .clear
-        parameters.visiblePath = UIBezierPath(
-          roundedRect: view.bounds,
-          cornerRadius: DragDropTuning.previewCornerRadius
-        )
-        return UITargetedDragPreview(view: view, parameters: parameters)
-      }
-
-      func dragInteraction(_ interaction: UIDragInteraction,
-        sessionAllowsMoveOperation session: UIDragSession) -> Bool {
-        true
-      }
-
-      #if TASKS
-      func dragInteraction(_ interaction: UIDragInteraction,
-        session: UIDragSession, willEndWith operation: UIDropOperation) {
-        if DragCard.shared.isLifting && (operation == .cancel || operation == .forbidden) {
-          endSession(session, committed: false)
-        }
-      }
-      #endif
-
-      func dragInteraction(_ interaction: UIDragInteraction,
-        session: UIDragSession, didEndWith operation: UIDropOperation) {
-        endSession(session, committed: operation != .cancel)
-      }
-
-      private func endSession(_ session: UIDragSession, committed: Bool) {
-        let key = ObjectIdentifier(session)
-        guard let token = activeTokens.removeValue(forKey: key) else { return }
-        let coordinator = DragSessionCoordinator.shared
-        #if TASKS
-        DragCard.shared.endSession(token, committed: committed)
-        #endif
-        guard coordinator.session == token else { return }
-        coordinator.localPayload = nil
-        onEnd(committed)
-      }
-    }
-
-    func makeCoordinator() -> Coordinator {
-      Coordinator(enabled: enabled, payload: payload, onBegin: onBegin, onEnd: onEnd)
-    }
-
-    func makeUIView(context: Context) -> UIView {
-      let host = UIHostingController(rootView: content)
-      host.view.backgroundColor = .clear
-      host.sizingOptions = .intrinsicContentSize
-      context.coordinator.hostingController = host
-      let interaction = UIDragInteraction(delegate: context.coordinator)
-      interaction.isEnabled = enabled
-      host.view.addInteraction(interaction)
-      context.coordinator.dragInteraction = interaction
-      return host.view
-    }
-
-    func updateUIView(_ uiView: UIView, context: Context) {
-      context.coordinator.enabled = enabled
-      context.coordinator.payload = payload
-      context.coordinator.onBegin = onBegin
-      context.coordinator.onEnd = onEnd
-      context.coordinator.hostingController?.rootView = content
-      context.coordinator.dragInteraction?.isEnabled = enabled
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIView, context: Context) -> CGSize? {
-      guard let host = context.coordinator.hostingController else { return nil }
-      let target = CGSize(
-        width: proposal.width ?? UIView.layoutFittingExpandedSize.width,
-        height: proposal.height ?? UIView.layoutFittingExpandedSize.height
-      )
-      return host.sizeThatFits(in: target)
-    }
-  }
-#endif
-
-extension View {
-  // Local AppKit drags already carry their string. External drops still
-  // request their item providers synchronously inside performDrop.
-  @ViewBuilder
-  func haruStringDrop(_ action: @escaping ([String], CGPoint) -> Bool,
-    isTargeted: @escaping (Bool) -> Void = { _ in }) -> some View {
-    #if os(macOS)
-      haruSpatialStringDrop(action, isTargeted: isTargeted)
-    #else
-      dropDestination(for: String.self, action: action, isTargeted: isTargeted)
-    #endif
-  }
-
-  // Keep the target mounted while UIKit loads a board drop's provider.
-  // Clear its preview in the same update as the reorder.
-  func haruSpatialStringDrop(_ action: @escaping ([String], CGPoint) -> Bool,
-    isTargeted: @escaping (Bool) -> Void,
-    validate: (() -> Bool)? = nil) -> some View {
-    onDrop(of: [.plainText, .utf8PlainText, .text, .url], delegate: SpatialStringDropDelegate(
-      onEntered: { _ in isTargeted(true) },
-      onUpdated: { _ in
-        if let validate, !validate() {
-          isTargeted(false)
-          return .forbidden
-        }
-        return DragSessionCoordinator.shared.localPayload == nil ? .copy : .move
-      },
-      onExited: { isTargeted(false) },
-      onPerform: { values, point in
-        isTargeted(false)
-        return action(values, point)
-      }))
-  }
-
-  /// Cross-platform drag source modifier:
-  /// - On macOS, uses AppKit's `NSDraggingSession` so the floating preview anchors directly
-  ///   to the cursor regardless of row width, with guaranteed begin/end lifecycle callbacks.
-  /// - On iOS, uses `UIDragInteraction` so `onBegin` and `onEnd` fire reliably on drop,
-  ///   cancel, or rejection with full-size touch-native lift previews.
-  @ViewBuilder
-  func haruDraggable<Preview: View>(
-    enabled: Bool = true,
-    payload: @escaping () -> String,
-    onBegin: @escaping () -> Void = {},
-    onEnd: @escaping (Bool) -> Void = { _ in },
-    @ViewBuilder preview: @escaping () -> Preview
-  ) -> some View {
-    #if os(macOS)
-      self.modifier(
-        HaruDraggableModifier(
-          enabled: enabled,
-          payload: payload,
-          onBegin: onBegin,
-          onEnd: onEnd,
-          preview: preview
-        )
-      )
-    #else
-      if enabled {
-        IOSDragSourceHost(
-          enabled: enabled,
-          payload: payload,
-          onBegin: onBegin,
-          onEnd: onEnd,
-          content: self
-        )
-      } else {
-        self
-      }
-    #endif
-  }
-}
-

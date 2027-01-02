@@ -1,25 +1,91 @@
 #if TASKS
-import SwiftUI
+import Foundation
 import WidgetKit
+#if os(macOS)
+import AppKit
 
-struct HabitWidgetPreference: View {
-  @ObservedObject var w: TaskList
-  let id: String
-  @AppStorage private var visible: Bool
+final class HabitWidgetPreference: NSView {
+  private let w: TaskList
+  private let id: String
+  private let toggle: HaruNativeSwitch
+
   init(w: TaskList, id: String) {
     self.w = w
     self.id = id
-    _visible = AppStorage(wrappedValue: false, "HabitWidget." + id)
+    self.toggle = HaruNativeSwitch(label: String(localized: "Show in widget"), accent: HaruColors.nativeAccent)
+    super.init(frame: .zero)
+    let visible = UserDefaults.standard.bool(forKey: "HabitWidget." + id)
+    toggle.state = visible ? .on : .off
+    toggle.setAccessibilityValue(visible ? "On" : "Off")
+    toggle.target = self
+    toggle.action = #selector(toggled)
+    toggle.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(toggle)
+    NSLayoutConstraint.activate([
+      toggle.leadingAnchor.constraint(equalTo: leadingAnchor),
+      toggle.trailingAnchor.constraint(equalTo: trailingAnchor),
+      toggle.topAnchor.constraint(equalTo: topAnchor),
+      toggle.bottomAnchor.constraint(equalTo: bottomAnchor),
+      heightAnchor.constraint(greaterThanOrEqualToConstant: HaruMetrics.compactControlHeight),
+    ])
   }
-  var body: some View {
-    Button {
-      visible.toggle()
-      w.refreshHabitWidget()
-    } label: {
-      Label("Show in widget", systemImage: visible ? "checkmark.circle.fill" : "circle")
-    }.buttonStyle(.plain).accessibilityValue(visible ? "On" : "Off")
+  required init?(coder: NSCoder) { nil }
+
+  @objc private func toggled() {
+    let visible = toggle.state == .on
+    UserDefaults.standard.set(visible, forKey: "HabitWidget." + id)
+    toggle.setAccessibilityValue(visible ? "On" : "Off")
+    toggle.refresh(animated: true)
+    w.refreshHabitWidget()
   }
 }
+#else
+import UIKit
+
+final class HabitWidgetPreference: UIView {
+  private let w: TaskList
+  private let id: String
+  private let label = UILabel()
+  private let toggle = UISwitch()
+
+  init(w: TaskList, id: String) {
+    self.w = w
+    self.id = id
+    super.init(frame: .zero)
+    let visible = UserDefaults.standard.bool(forKey: "HabitWidget." + id)
+    label.text = String(localized: "Show in widget")
+    label.font = HaruTypography.input
+    label.adjustsFontForContentSizeCategory = true
+    label.textColor = HaruColors.textPrimary
+    toggle.isOn = visible
+    toggle.onTintColor = HaruColors.accent
+    toggle.accessibilityLabel = String(localized: "Show in widget")
+    toggle.accessibilityValue = visible ? "On" : "Off"
+    toggle.addTarget(self, action: #selector(toggled), for: .valueChanged)
+    let stack = UIStackView(arrangedSubviews: [label, toggle])
+    stack.axis = .horizontal
+    stack.alignment = .center
+    stack.spacing = 8
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(stack)
+    NSLayoutConstraint.activate([
+      stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+      stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+      stack.topAnchor.constraint(equalTo: topAnchor),
+      stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+      heightAnchor.constraint(greaterThanOrEqualToConstant: HaruMetrics.minHitTarget),
+    ])
+  }
+  required init?(coder: NSCoder) { nil }
+
+  @objc private func toggled() {
+    let visible = toggle.isOn
+    UserDefaults.standard.set(visible, forKey: "HabitWidget." + id)
+    toggle.accessibilityValue = visible ? "On" : "Off"
+    w.refreshHabitWidget()
+  }
+}
+#endif
 
 extension TaskList {
   func observeHabitWidget() {

@@ -1,11 +1,16 @@
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
 
 // MARK: - HaruCalendarGrid
 
 /// Full-width 7-column native calendar grid backed by Foundation's `Calendar`.
 /// Supports single-date and range selection, disabled date constraints, hover/focus states,
 /// and optional feature-layer day decorations.
-struct HaruCalendarGrid: View {
+final class HaruCalendarGrid: CalendarButtons.Grid {
   let calendar: Calendar
   let visibleMonth: Date
   let referenceDate: Date
@@ -18,6 +23,27 @@ struct HaruCalendarGrid: View {
   let dayDecoration: ((Date) -> CalendarDayDecoration?)?
   let onHoverDate: (Date?) -> Void
   let onSelect: (Date) -> Void
+
+  init(calendar: Calendar, visibleMonth: Date, referenceDate: Date, selectedDate: Date?,
+       selectedRange: ClosedRange<Date>?, focusedDate: Date?, hoveredDate: Date?,
+       allowedDates: ClosedRange<Date>?, fixedWeeks: Bool, dayDecoration: ((Date) -> CalendarDayDecoration?)?,
+       onHoverDate: @escaping (Date?) -> Void, onSelect: @escaping (Date) -> Void) {
+    self.calendar = calendar
+    self.visibleMonth = visibleMonth
+    self.referenceDate = referenceDate
+    self.selectedDate = selectedDate
+    self.selectedRange = selectedRange
+    self.focusedDate = focusedDate
+    self.hoveredDate = hoveredDate
+    self.allowedDates = allowedDates
+    self.fixedWeeks = fixedWeeks
+    self.dayDecoration = dayDecoration
+    self.onHoverDate = onHoverDate
+    self.onSelect = onSelect
+    super.init(frame: .zero)
+    configure()
+  }
+  required init?(coder: NSCoder) { nil }
 
   private var month: CalendarMonth {
     CalendarMonth(calendar: calendar, date: visibleMonth)
@@ -79,7 +105,9 @@ struct HaruCalendarGrid: View {
     return day < lower || day > upper
   }
 
-  var body: some View {
+  private func configure() {
+    let onHoverDate = self.onHoverDate
+    let onSelect = self.onSelect
     let formatter = DateFormatter()
     formatter.calendar = calendar
     formatter.locale = calendar.locale ?? .current
@@ -97,249 +125,174 @@ struct HaruCalendarGrid: View {
         outside: day.isOutsideMonth, disabled: day.isDisabled, focused: day.isFocused,
         interior: day.isInSelectedRange, dots: day.decoration?.dotCount ?? 0,
         dotColor: day.decoration?.customColor, hover: { inside in
-          if inside { onHoverDate(date) } else if hoveredDate == date { onHoverDate(nil) }
+          if inside { onHoverDate(date) } else { onHoverDate(nil) }
         }, action: { onSelect(date) })
     }
     let grid = CalendarButtons(columns: 7, height: HaruCalendarMetrics.dayCellHeight,
       gap: HaruCalendarMetrics.cellSpacing, weekdays: month.orderedVeryShortWeekdaySymbols,
       names: month.orderedWeekdaySymbols, items: items)
-    return grid.frame(maxWidth: .infinity).frame(height: grid.total)
+    #if os(macOS)
+      apply(grid, accent: HaruColors.nativeAccent, fill: HaruColors.nativeAccent, enabled: true,
+            rightToLeft: userInterfaceLayoutDirection == .rightToLeft)
+    #else
+      apply(grid, accent: tintColor, fill: tintColor, enabled: true,
+            rightToLeft: effectiveUserInterfaceLayoutDirection == .rightToLeft)
+    #endif
   }
+  #if os(iOS)
+    override func tintColorDidChange() { super.tintColorDidChange(); configure() }
+  #endif
 }
 
-// MARK: - HaruCalendarView
-
-/// Complete reusable calendar surface: interactive month/year header, inline month/year picker,
-/// full-width 7-column day grid, and keyboard navigation.
-/// Can be embedded directly (e.g., Journal sidebar, Calendar panel) or composed inside `HaruDatePicker`.
-struct HaruCalendarView: View {
+class HaruCalendarView: DateSurface {
   let calendar: Calendar
   let referenceDate: Date
-  var allowedDates: ClosedRange<Date>? = nil
-  var fixedWeeks: Bool = false
-  var dayDecoration: ((Date) -> CalendarDayDecoration?)? = nil
-  @Binding var state: CalendarSelectionState
-  let onSelectDate: (Date) -> Void
-
-  @FocusState private var isGridFocused: Bool
-  #if os(macOS)
-    @SwiftUI.State private var navigatingDays = false
-  #endif
-
-  private var highlightedDay: Date? {
-    #if os(macOS)
-      guard navigatingDays else { return nil }
-    #endif
-    return isGridFocused ? state.focusedDate : nil
+  let allowedDates: ClosedRange<Date>?
+  let fixedWeeks: Bool
+  let dayDecoration: ((Date) -> CalendarDayDecoration?)?
+  var state: CalendarSelectionState {
+    didSet {
+      guard state != oldValue else { return }
+      if state.visibleMonth != oldValue.visibleMonth || state.selectedDate != oldValue.selectedDate ||
+        state.selectedRange != oldValue.selectedRange || state.focusedDate != oldValue.focusedDate ||
+        state.isPickingMonthYear != oldValue.isPickingMonthYear { refresh() }
+      changed?(state)
+    }
+  }
+  private let changed: ((CalendarSelectionState) -> Void)?
+  private let onSelectDate: (Date) -> Void
+  private var navigating = false
+  private var body: DateSurface?
+  private lazy var header = HaruCalendarHeader { [weak self] action in
+    guard let self else { return }
+    switch action {
+    case .toggle: state.isPickingMonthYear.toggle()
+    case .previous: state.stepMonth(by: -1, calendar: calendar)
+    case .today: state.jumpToToday(reference: referenceDate, calendar: calendar)
+    case .next: state.stepMonth(by: 1, calendar: calendar)
+    }
   }
 
-  init(
-    calendar: Calendar = .current,
-    referenceDate: Date = Date(),
-    allowedDates: ClosedRange<Date>? = nil,
-    fixedWeeks: Bool = false,
-    dayDecoration: ((Date) -> CalendarDayDecoration?)? = nil,
-    state: Binding<CalendarSelectionState>,
-    onSelectDate: @escaping (Date) -> Void
-  ) {
+  init(calendar: Calendar = .current, referenceDate: Date = Date(), allowedDates: ClosedRange<Date>? = nil,
+       fixedWeeks: Bool = false, dayDecoration: ((Date) -> CalendarDayDecoration?)? = nil,
+       state: CalendarSelectionState, changed: ((CalendarSelectionState) -> Void)? = nil,
+       onSelectDate: @escaping (Date) -> Void) {
     self.calendar = calendar
     self.referenceDate = referenceDate
     self.allowedDates = allowedDates
     self.fixedWeeks = fixedWeeks
     self.dayDecoration = dayDecoration
-    self._state = state
+    self.state = state
+    self.changed = changed
     self.onSelectDate = onSelectDate
+    super.init(frame: .zero)
+    addSubview(header)
+    refresh()
   }
+  required init?(coder: NSCoder) { nil }
 
-  private var visibleCalendarMonth: CalendarMonth {
-    CalendarMonth(calendar: calendar, date: state.visibleMonth)
-  }
-
-  var body: some View {
-    VStack(spacing: 8) {
-      HaruCalendarHeader(
-        month: visibleCalendarMonth,
-        isPickingMonthYear: state.isPickingMonthYear,
-        referenceDate: referenceDate,
-        onToggleMonthYearPicker: {
-          state.isPickingMonthYear.toggle()
-        },
-        onPreviousMonth: {
-          state.stepMonth(by: -1, calendar: calendar)
-        },
-        onToday: {
+  private func refresh() {
+    let month = CalendarMonth(calendar: calendar, date: state.visibleMonth)
+    header.configure(month: month, picking: state.isPickingMonthYear, today: referenceDate)
+    body?.removeFromSuperview()
+    let panel: DateSurface
+    if state.isPickingMonthYear {
+      panel = HaruMonthYearPicker(calendar: calendar, visibleMonth: state.visibleMonth, referenceDate: referenceDate,
+        onSelectMonth: { [weak self] date in
+          guard let self else { return }
+          var next = state
+          next.visibleMonth = date
+          next.isPickingMonthYear = false
+          state = next
+        }, onReturnToCurrentMonth: { [weak self] in
+          guard let self else { return }
           state.jumpToToday(reference: referenceDate, calendar: calendar)
-        },
-        onNextMonth: {
-          state.stepMonth(by: 1, calendar: calendar)
-        }
-      )
+        })
+    } else {
+      panel = HaruCalendarGrid(calendar: calendar, visibleMonth: state.visibleMonth,
+        referenceDate: referenceDate, selectedDate: state.selectedDate, selectedRange: state.selectedRange,
+        focusedDate: navigating ? state.focusedDate : nil, hoveredDate: state.hoveredDate, allowedDates: allowedDates,
+        fixedWeeks: fixedWeeks, dayDecoration: dayDecoration,
+        onHoverDate: { [weak self] in self?.state.hoveredDate = $0 },
+        onSelect: { [weak self] in self?.select($0) })
+    }
+    body = panel
+    addSubview(panel)
+    invalidateIntrinsicContentSize()
+    arrange()
+  }
 
-      if state.isPickingMonthYear {
-        HaruMonthYearPicker(
-          calendar: calendar,
-          visibleMonth: state.visibleMonth,
-          referenceDate: referenceDate,
-          onSelectMonth: { monthStart in
-            state.visibleMonth = monthStart
-            state.isPickingMonthYear = false
-          },
-          onReturnToCurrentMonth: {
-            state.jumpToToday(reference: referenceDate, calendar: calendar)
-          }
-        )
-      } else {
-        HaruCalendarGrid(
-          calendar: calendar,
-          visibleMonth: state.visibleMonth,
-          referenceDate: referenceDate,
-          selectedDate: state.selectedDate,
-          selectedRange: state.selectedRange,
-          focusedDate: highlightedDay,
-          hoveredDate: state.hoveredDate,
-          allowedDates: allowedDates,
-          fixedWeeks: fixedWeeks,
-          dayDecoration: dayDecoration,
-          onHoverDate: { state.hoveredDate = $0 },
-          onSelect: { date in
-            #if os(macOS)
-              navigatingDays = false
-            #endif
-            state.focusedDate = date
-            if !calendar.isDate(date, equalTo: state.visibleMonth, toGranularity: .month) {
-              state.visibleMonth = CalendarMonth(calendar: calendar, date: date).date
-            }
-            onSelectDate(date)
-          }
-        )
-        .focusable()
-        .focusEffectDisabled(true)
-        .focused($isGridFocused)
-        .onChange(of: isGridFocused) { _, focused in
-          #if os(macOS)
-            if !focused { navigatingDays = false }
-          #endif
-          if focused && state.focusedDate == nil {
-            state.focusedDate = state.selectedDate ?? calendar.startOfDay(for: referenceDate)
-          }
-        }
-        #if os(macOS)
-          .onKeyPress(phases: .down) { press in
-            let result = handleKeyPress(press)
-            if result == .handled && press.key != .return && press.key != .space {
-              navigatingDays = true
-            }
-            return result
-          }
-        #endif
+  private func select(_ date: Date) {
+    if let allowedDates, !(calendar.startOfDay(for: allowedDates.lowerBound)...calendar.startOfDay(for: allowedDates.upperBound)).contains(calendar.startOfDay(for: date)) { return }
+    navigating = false
+    var next = state
+    next.focusedDate = date
+    next.visibleMonth = CalendarMonth(calendar: calendar, date: date).date
+    if next.selectedRange == nil { next.selectedDate = date }
+    state = next
+    onSelectDate(date)
+  }
+
+  private var top: CGFloat { HaruCalendarMetrics.headerButtonSize + 8 }
+  override var intrinsicContentSize: CGSize {
+    CGSize(width: HaruCalendarMetrics.popoverWidth, height: top + (body?.intrinsicContentSize.height ?? 0))
+  }
+  private func arrange() {
+    header.frame = CGRect(x: 0, y: 0, width: bounds.width, height: top - 8)
+    body?.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bounds.height - top))
+  }
+  private func move(_ delta: Int) {
+    navigating = true
+    state.moveFocus(byDays: delta, reference: referenceDate, allowedDates: allowedDates, calendar: calendar)
+  }
+  #if os(macOS)
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override func layout() { super.layout(); arrange() }
+    override func keyDown(with event: NSEvent) {
+      switch event.keyCode {
+      case 123: move(-1)
+      case 124: move(1)
+      case 125: move(7)
+      case 126: move(-7)
+      case 116, 121:
+        let delta = event.keyCode == 116 ? -1 : 1
+        if event.modifierFlags.contains(.shift) { state.stepYear(by: delta, calendar: calendar) }
+        else { state.stepMonth(by: delta, calendar: calendar) }
+      case 36, 49: if let date = state.focusedDate { select(date) }
+      default: super.keyDown(with: event)
       }
     }
-    .frame(maxWidth: .infinity)
-  }
-
-  #if os(macOS)
-    private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
-      guard !HaruIMEState.hasMarkedText else { return .ignored }
-      switch press.key {
-      case .leftArrow:
-        state.moveFocus(byDays: -1, reference: referenceDate, allowedDates: allowedDates, calendar: calendar)
-        return .handled
-      case .rightArrow:
-        state.moveFocus(byDays: 1, reference: referenceDate, allowedDates: allowedDates, calendar: calendar)
-        return .handled
-      case .upArrow:
-        state.moveFocus(byDays: -7, reference: referenceDate, allowedDates: allowedDates, calendar: calendar)
-        return .handled
-      case .downArrow:
-        state.moveFocus(byDays: 7, reference: referenceDate, allowedDates: allowedDates, calendar: calendar)
-        return .handled
-      case .pageUp:
-        if press.modifiers.contains(.shift) {
-          state.stepYear(by: -1, calendar: calendar)
-        } else {
-          state.stepMonth(by: -1, calendar: calendar)
-        }
-        return .handled
-      case .pageDown:
-        if press.modifiers.contains(.shift) {
-          state.stepYear(by: 1, calendar: calendar)
-        } else {
-          state.stepMonth(by: 1, calendar: calendar)
-        }
-        return .handled
-      case .return, .space:
-        if let focused = state.focusedDate {
-          onSelectDate(focused)
-          return .handled
-        }
-        return .ignored
-      default:
-        return .ignored
+  #else
+    override var canBecomeFirstResponder: Bool { true }
+    override func layoutSubviews() { super.layoutSubviews(); arrange() }
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+      guard let key = presses.first?.key else { super.pressesBegan(presses, with: event); return }
+      switch key.keyCode {
+      case .keyboardLeftArrow: move(-1)
+      case .keyboardRightArrow: move(1)
+      case .keyboardUpArrow: move(-7)
+      case .keyboardDownArrow: move(7)
+      case .keyboardPageUp, .keyboardPageDown:
+        let delta = key.keyCode == .keyboardPageUp ? -1 : 1
+        if key.modifierFlags.contains(.shift) { state.stepYear(by: delta, calendar: calendar) }
+        else { state.stepMonth(by: delta, calendar: calendar) }
+      case .keyboardReturnOrEnter, .keyboardSpacebar: if let date = state.focusedDate { select(date) }
+      default: super.pressesBegan(presses, with: event)
       }
     }
   #endif
 }
 
-// MARK: - Embedded Single-Date Convenience Wrapper
-
-/// Standalone full-width calendar bound directly to a `Date` (e.g. Journal inspector calendar tab
-/// or CalendarPanel jump-to-date popover).
-struct HaruEmbeddedCalendar: View {
-  @Binding var selection: Date
-  var calendar: Calendar = .current
-  var referenceDate: Date = Date()
-  var allowedDates: ClosedRange<Date>? = nil
-  var fixedWeeks: Bool = false
-  var dayDecoration: ((Date) -> CalendarDayDecoration?)? = nil
-  var onSelect: ((Date) -> Void)? = nil
-
-  @SwiftUI.State private var state: CalendarSelectionState
-
-  init(
-    selection: Binding<Date>,
-    calendar: Calendar = .current,
-    referenceDate: Date = Date(),
-    allowedDates: ClosedRange<Date>? = nil,
-    fixedWeeks: Bool = false,
-    dayDecoration: ((Date) -> CalendarDayDecoration?)? = nil,
-    onSelect: ((Date) -> Void)? = nil
-  ) {
-    self._selection = selection
-    self.calendar = calendar
-    self.referenceDate = referenceDate
-    self.allowedDates = allowedDates
-    self.fixedWeeks = fixedWeeks
-    self.dayDecoration = dayDecoration
-    self.onSelect = onSelect
-    _state = SwiftUI.State(
-      initialValue: CalendarSelectionState(
-        visibleMonth: selection.wrappedValue,
-        selectedDate: selection.wrappedValue,
-        calendar: calendar
-      )
-    )
-  }
-
-  var body: some View {
-    HaruCalendarView(
-      calendar: calendar,
-      referenceDate: referenceDate,
-      allowedDates: allowedDates,
-      fixedWeeks: fixedWeeks,
-      dayDecoration: dayDecoration,
-      state: $state
-    ) { picked in
-      let normalized = calendar.startOfDay(for: picked)
-      state.selectedDate = normalized
-      selection = normalized
-      onSelect?(normalized)
-    }
-    .onChange(of: selection) { _, next in
-      let normalized = calendar.startOfDay(for: next)
-      state.selectedDate = normalized
-      if !calendar.isDate(normalized, equalTo: state.visibleMonth, toGranularity: .month) {
-        state.visibleMonth = CalendarMonth(calendar: calendar, date: normalized).date
-      }
+final class HaruEmbeddedCalendar: HaruCalendarView {
+  init(selection: Date, calendar: Calendar = .current, referenceDate: Date = Date(),
+       allowedDates: ClosedRange<Date>? = nil, fixedWeeks: Bool = false,
+       dayDecoration: ((Date) -> CalendarDayDecoration?)? = nil, onSelect: ((Date) -> Void)? = nil) {
+    super.init(calendar: calendar, referenceDate: referenceDate, allowedDates: allowedDates,
+               fixedWeeks: fixedWeeks, dayDecoration: dayDecoration,
+               state: CalendarSelectionState(selectedDate: selection, calendar: calendar)) { date in
+      onSelect?(calendar.startOfDay(for: date))
     }
   }
+  required init?(coder: NSCoder) { nil }
 }

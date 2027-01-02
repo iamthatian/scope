@@ -1,55 +1,38 @@
-import SwiftUI
+import AppKit
 
-/// Selection changes from traversal reveal the destination. Back and Forward
-/// restore the actual list viewport, including rows above the selected item.
-struct ListViewport: ViewModifier {
-  private typealias LocalState<T> = SwiftUI.State<T>
-  @ObservedObject var w: AppModel
-  let proxy: ScrollViewProxy
-  @LocalState private var hover = HoverScope()
-  @LocalState private var position = ScrollPosition()
-  func body(content: Content) -> some View {
-    content
-      .environment(\.haruHoverScope, hover)
-      .onChange(of: w.libraryRevision) {
-        hover.reconcile { id in w.visible.contains { AnyHashable($0.id) == id } }
-      }
-      .onChange(of: w.visitNumber) { hover.state.move(to: nil) }
-      .scrollPosition($position)
-      .onChange(of: w.selected) {
-        if w.restoredOffset == nil, let id = w.selected {
-          proxy.scrollTo(id, anchor: w.kind == .tasks ? .center : nil)
-        }
-      }
-      .onChange(of: w.viewportRevision) {
-        if let y = w.restoredOffset { position.scrollTo(y: y) }
-      }
-      .onChange(of: w.visitNumber, initial: true) {
-        if let y = w.restoredOffset {
-          position.scrollTo(y: y)
-        } else if w.kind == .journal, let id = w.selected {
-          proxy.scrollTo(id)
-        }
-      }
-  }
-}
+/// The clip view is sampled only when navigation saves a checkpoint. Restore
+/// an explicit history offset before considering a keyboard selection reveal.
+@MainActor final class LibraryViewport {
+  private var visit: Int?
+  private var revision: Int?
+  private var selected: UUID?
+  private var restore: CGFloat?
+  private var reveal: UUID?
 
-// Sample the live clip only at a navigation checkpoint. SwiftUI's lazy
-// layout remains responsible for keeping the visible item stable on insert.
-struct ListContentViewport: ViewModifier {
-  let w: AppModel
-  func body(content: Content) -> some View {
-    content.background(OffsetReader(w: w).allowsHitTesting(false).accessibilityHidden(true))
-  }
-
-  private struct OffsetReader: NSViewRepresentable {
-    let w: AppModel
-    func makeNSView(context: Context) -> NSView { NSView() }
-    func updateNSView(_ view: NSView, context: Context) {
-      w.readListOffset = { [weak view] in
-        guard let view, view.window != nil, let scroll = view.enclosingScrollView else { return nil }
-        return scroll.contentView.bounds.minY + scroll.contentInsets.top
-      }
+  func update(_ w: AppModel, scroll: NSScrollView) {
+    w.readListOffset = { [weak scroll] in
+      guard let scroll, scroll.window != nil else { return nil }
+      return scroll.contentView.bounds.minY + scroll.contentInsets.top
     }
+    if visit != w.visitNumber || revision != w.viewportRevision {
+      restore = w.restoredOffset
+      reveal = restore == nil && w.kind == .journal ? w.selected : nil
+    } else if selected != w.selected && w.restoredOffset == nil {
+      reveal = w.selected
+    }
+    visit = w.visitNumber
+    revision = w.viewportRevision
+    selected = w.selected
+  }
+
+  func apply(_ document: NSView, rect: (UUID) -> CGRect?) {
+    guard document.visibleRect.height > 0 else { return }
+    if let restore {
+      document.scroll(NSPoint(x: 0, y: max(0, min(restore, document.bounds.height - document.visibleRect.height))))
+    } else if let reveal, let frame = rect(reveal) {
+      document.scrollToVisible(frame)
+    }
+    restore = nil
+    reveal = nil
   }
 }

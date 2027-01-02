@@ -1,4 +1,10 @@
-import SwiftUI
+import Combine
+import Foundation
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
 
 /// Provider-local state. No selection state is stored on an attachment, which
 /// can be shared by multiple occurrences or windows.

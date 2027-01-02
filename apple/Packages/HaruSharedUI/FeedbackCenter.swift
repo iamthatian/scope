@@ -1,5 +1,6 @@
+import Accessibility
+import Foundation
 import Observation
-import SwiftUI
 
 /// Reasons why active toast expiration timers are currently paused.
 struct ToastInteractionReasons: OptionSet, Sendable {

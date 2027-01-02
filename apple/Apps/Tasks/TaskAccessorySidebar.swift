@@ -1,5 +1,5 @@
 import AppKit
-import SwiftUI
+import Combine
 
 enum SidebarPage: Int, CaseIterable {
   case properties, tasks, schedule
@@ -116,127 +116,7 @@ enum SidebarPage: Int, CaseIterable {
   }
 }
 
-struct TaskAccessorySidebar: View {
-  @ObservedObject var w: TaskList
-  private typealias Metrics = HaruMetrics.AccessorySidebar
-  @ObservedObject var state: ContextualSidebarState
-  @StateObject private var presentations = HaruPresentationCoordinator()
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\.layoutDirection) private var direction
-  @SwiftUI.State private var progress: CGFloat = 0
-
-  var body: some View {
-    let page = state.page(in: w)
-    let session = state.session(in: w)
-    let index = CGFloat(page.rawValue) + progress
-    let sign: CGFloat = direction == .rightToLeft ? -1 : 1
-    VStack(spacing: 0) {
-      HStack(spacing: 0) {
-        ForEach(SidebarPage.allCases, id: \.self) { item in
-          Button { settle(item) } label: {
-            Image(systemName: item.icon).font(.system(size: 14, weight: .medium))
-              .foregroundStyle(item == page ? Color.primary : Color.secondary)
-              .frame(width: Metrics.segmentWidth, height: Metrics.segmentHeight).contentShape(Rectangle())
-          }
-          .buttonStyle(.plain).accessibilityLabel(item.title).haruTooltip(item.title)
-          .accessibilityAddTraits(item == page ? .isSelected : [])
-          .disabled(w.restrictedSidebar && item != .properties)
-        }
-      }
-      .background {
-        GeometryReader { area in
-          let width = area.size.width / 3
-          Capsule().fill(HaruColors.segmentSelection)
-            .shadow(color: .black.opacity(0.12), radius: 1, y: 0.5)
-            .frame(width: width).offset(x: sign * index * width)
-        }
-      }
-      .padding(Metrics.switcherInset)
-      .background(HaruColors.primaryTone(opacity: 0.075), in: Capsule())
-      #if HARU_BENCH
-      .sidebarFrame("switcher")
-      #endif
-      .accessibilityElement(children: .contain)
-      .frame(height: WindowChrome.barHeight)
-      GeometryReader { area in
-        HStack(spacing: 0) {
-          ForEach(SidebarPage.allCases, id: \.self) { item in
-            Group {
-              if item == page || (progress != 0 && abs(CGFloat(item.rawValue) - index) < 1) {
-                content(item, session)
-              } else { Color.clear }
-            }
-            .frame(width: area.size.width, height: area.size.height, alignment: .top)
-            .allowsHitTesting(item == page && progress == 0)
-            .accessibilityHidden(item != page)
-          }
-        }
-        .offset(x: -sign * area.size.width * index)
-      }.clipped()
-    }
-    .environment(\.haruPresentationCoordinator, presentations)
-    .background(Paper(sidebar: true))
-    .background(SidebarSwipe { offset, finished in
-      guard !w.restrictedSidebar else { return }
-      let value = min(2, max(0, CGFloat(page.rawValue) + sign * offset))
-      if finished {
-        let destination = SidebarPage(rawValue: Int(value.rounded())) ?? page
-        if destination != page { settle(destination) }
-        else { withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { progress = 0 } }
-      }
-      else if !reduceMotion { progress = value - CGFloat(page.rawValue) }
-    })
-    .onChange(of: page) { presentations.closeAll() }
-    .onDisappear { presentations.closeAll() }
-  }
-
-  private func settle(_ page: SidebarPage) {
-    presentations.closeAll()
-    withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
-      progress = 0
-      state.select(page, in: w)
-    }
-  }
-
-  @ViewBuilder private func content(_ page: SidebarPage, _ session: SidebarSession) -> some View {
-    switch page {
-    case .properties:
-      VStack(spacing: Metrics.rowSpacing) {
-        if let id = state.project, w.catalog.activeGroup(id) != nil, !w.restrictedSidebar {
-          Button("Follow selection") { state.project = nil }.buttonStyle(.link).font(.callout)
-            .padding(.top, Metrics.contentTopPadding)
-          TaskDetailsSidebarContent(projectID: id, w: w)
-        } else {
-          TaskDetailsSidebarContent(w: w).disabled(w.restrictedSidebar)
-        }
-      }.environment(\.taskViewportPosition, session.propertiesPosition)
-    case .tasks: TaskSidebarTasks(w: w, session: session)
-    case .schedule:
-      SidebarSchedule(w: w, session: session, calendar: session.calendar)
-        .onAppear { session.anchor(w) }
-    }
-  }
-}
-
-private struct SidebarSchedule: View {
-  @ObservedObject var w: TaskList
-  let session: SidebarSession
-  @ObservedObject var calendar: AppleCalendar
-
-  var body: some View {
-    CalendarPanel(w: w, calendar: calendar, embedded: true, accessory: true)
-      .environment(\.taskViewportPosition, session.schedulePosition(on: calendar.date))
-  }
-}
-
-// Only phased, horizontal trackpad events that began inside this host qualify.
-// Leave pointer drags, unphased wheels and horizontal child scroll views alone.
-private struct SidebarSwipe: NSViewRepresentable {
-  let changed: (CGFloat, Bool) -> Void
-  func makeNSView(context: Context) -> Tracker { Tracker() }
-  func updateNSView(_ view: Tracker, context: Context) { view.changed = changed }
-
-  final class Tracker: NSView {
+private final class SidebarSwipe: NSView {
     var changed: ((CGFloat, Bool) -> Void)?
     private var monitor: Any?
     private var horizontal: Bool? = false
@@ -278,5 +158,101 @@ private struct SidebarSwipe: NSViewRepresentable {
       changed?(event.phase.contains(.cancelled) ? 0 : fraction, finished)
       return true
     }
+  }
+
+final class TaskAccessorySidebar: DesktopSurface {
+  private let w: TaskList
+  private let switcher = NSSegmentedControl()
+  private let swipe = SidebarSwipe()
+  private var content: NSView?
+  private var controller: NSViewController?
+  private var identity = ""
+  init(_ w: TaskList) {
+    self.w = w
+    super.init(HaruColors.surfaceSidebar)
+    clipsToBounds = true
+    switcher.segmentCount = SidebarPage.allCases.count
+    switcher.segmentStyle = .separated
+    switcher.trackingMode = .selectOne
+    for page in SidebarPage.allCases {
+      switcher.setImage(NSImage(systemSymbolName: page.icon, accessibilityDescription: page.title), forSegment: page.rawValue)
+      switcher.setToolTip(page.title, forSegment: page.rawValue)
+      switcher.setWidth(HaruMetrics.AccessorySidebar.segmentWidth, forSegment: page.rawValue)
+    }
+    switcher.target = self
+    switcher.action = #selector(select)
+    swipe.changed = { [weak self] fraction, ended in
+      guard let self else { return }
+      let offset = self.userInterfaceLayoutDirection == .rightToLeft ? -fraction : fraction
+      if ended {
+        self.content?.layer?.setAffineTransform(.identity)
+        if let page = SidebarPage(rawValue: self.switcher.selectedSegment + Int(offset.rounded())) {
+          w.accessory.select(page, in: w)
+        }
+      } else { self.content?.layer?.setAffineTransform(.init(translationX: -fraction * self.bounds.width, y: 0)) }
+    }
+    addSubview(switcher)
+    addSubview(swipe)
+  }
+  required init?(coder: NSCoder) { nil }
+  @objc private func select() {
+    if let page = SidebarPage(rawValue: switcher.selectedSegment) { w.accessory.select(page, in: w) }
+  }
+  func refresh() {
+    let state = w.accessory, page = state.page(in: w), session = state.session(in: w)
+    switcher.selectedSegment = page.rawValue
+    switcher.isHidden = w.restrictedSidebar
+    let selection = state.project.map(TaskList.ContextualSelection.project) ?? w.contextualSelection
+    let key = w.sidebarContext + String(page.rawValue) + (page == .properties ? String(describing: selection) : "")
+    guard key != identity else { (content as? TaskSidebarTasks)?.refresh(); return }
+    identity = key
+    content?.removeFromSuperview()
+    controller = nil
+    content = nil
+    switch page {
+    case .tasks: content = TaskSidebarTasks(w: w, session: session)
+    case .schedule:
+      session.anchor(w)
+      content = CalendarPanel(w: w, calendar: session.calendar)
+    case .properties:
+      if case .task(let id) = selection, let row = w.item(id) {
+        controller = TaskPropertiesInspector(w: w, row: row)
+      } else {
+        let summary = TaskFormController()
+        let w = self.w
+        switch selection {
+        case .tasks(let ids):
+          summary.form.label("\(ids.count) tasks selected", heading: true)
+          summary.form.append(BatchBar(w: w), height: 40)
+        case .habit:
+          if let habit = w.selectedHabit {
+            summary.form.label(habit.name, heading: true)
+            summary.form.button("Habit properties", "info.circle") { w.habitPropertiesPresented = true }
+          }
+        case .project(let id):
+          if let list = w.catalog.activeGroup(id) {
+            if state.project != nil { summary.form.button("Follow selection") { state.project = nil } }
+            summary.form.label(list.name, heading: true)
+            let tasks = w.items.filter { !$0.trashed && $0.collectionID == list.id }
+            summary.form.label("\(tasks.filter { $0.completed != nil }.count) of \(tasks.count) completed")
+            summary.form.button("List settings", "gearshape") { w.listSettingsTarget = list }
+            summary.form.button("Repeat", "repeat") { w.repeatProject = list }
+            summary.form.button("Open overview", "doc.text") { w.browse(group: id); w.openProjectOverview() }
+          }
+        default: summary.form.label("Select a task to see its properties.")
+        }
+        controller = summary
+      }
+      content = controller?.view
+    }
+    if let content { content.wantsLayer = true; addSubview(content, positioned: .below, relativeTo: swipe) }
+    needsLayout = true
+  }
+  override func layout() {
+    super.layout()
+    let size = switcher.intrinsicContentSize
+    switcher.frame = CGRect(x: (bounds.width - size.width) / 2, y: 10, width: size.width, height: 26)
+    content?.frame = CGRect(x: 0, y: 44, width: bounds.width, height: max(0, bounds.height - 44))
+    swipe.frame = bounds
   }
 }

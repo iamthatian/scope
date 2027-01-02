@@ -1,51 +1,50 @@
-@main struct Bench: App {
-  var body: some Scene { WindowGroup { Fixture() } }
+import UIKit
+import Combine
+
+@main final class Bench: UIResponder, UIApplicationDelegate {
+  func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                   options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+    let config = UISceneConfiguration(name: "Benchmark", sessionRole: session.role)
+    config.delegateClass = Fixture.self
+    return config
+  }
 }
 
-private struct Fixture: View {
+private final class Fixture: UIResponder, UIWindowSceneDelegate {
+  var window: UIWindow?
+  private var session: PhoneSession?
+  private var changes: AnyCancellable?
+  private var home: PhoneHome?
+  private var page: PhoneCollection?
+  private let probe = UILabel()
+  private var status = "" { didSet { probe.text = status } }
   #if TASKS && HARU_NATIVE_RECORDS
     private let matrix = ProcessInfo.processInfo.environment["HARU_MATRIX_TEST"] == "1"
     private let board = ProcessInfo.processInfo.environment["HARU_BOARD_TEST"] == "1"
   #endif
-  @SwiftUI.State private var session: PhoneSession?
-  @SwiftUI.State private var running = false
-  #if NOTES && HARU_NATIVE_RECORDS
-    @SwiftUI.State private var status = ""
-  #endif
-  var body: some View {
-    Group {
-      if let session {
-        let w = session.library
-        NavigationStack {
-          Group {
-            #if TASKS && HARU_NATIVE_RECORDS
-              if matrix {
-                PriorityMatrix(w: w, open: { w.selected = $0.id })
-              } else if board {
-                TaskBoard(w: w, open: { w.selected = $0.id })
-              } else {
-                PhoneHome(w: w, session: session)
-              }
-            #else
-              PhoneHome(w: w, session: session)
-            #endif
-          }
-          .listStyle(.plain).scrollContentBackground(.hidden).background(Paper())
-          .navigationTitle("").navigationBarTitleDisplayMode(.inline)
-        }
-        .environment(w.feedback).tint(w.kind.tint).haruTooltipHost()
-      } else {
-        Color.clear
-      }
+
+  func scene(_ scene: UIScene, willConnectTo connection: UISceneSession, options: UIScene.ConnectionOptions) {
+    guard let scene = scene as? UIWindowScene else { return }
+    let window = UIWindow(windowScene: scene)
+    self.window = window
+    window.rootViewController = UIViewController()
+    window.makeKeyAndVisible()
+    Task { [self] in await run() }
+  }
+
+  private func list(_ session: PhoneSession, tooltip: TooltipCoordinator) -> UIViewController {
+    let home = PhoneHome(w: session.library, session: session)
+    let page = PhoneCollection()
+    self.home = home
+    self.page = page
+    page.displayList(home.itemList, tooltip: tooltip)
+    changes = session.library.objectWillChange.receive(on: DispatchQueue.main).sink { [weak page, weak home] _ in
+      if let home { page?.displayList(home.itemList, tooltip: tooltip) }
     }
-    #if NOTES && HARU_NATIVE_RECORDS
-    .overlay(alignment: .bottom) {
-      if !status.isEmpty { Text(status).font(.caption).accessibilityIdentifier("noteProbe").allowsHitTesting(false) }
-    }
-    #endif
-    .task {
-      if running { return }
-      running = true
+    return page
+  }
+
+  private func run() async {
       #if NOTES && HARU_NATIVE_RECORDS
         if ProcessInfo.processInfo.environment["HARU_NOTE_DRAG"] == "1" {
           let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -80,6 +79,24 @@ private struct Fixture: View {
         }
       #endif
       self.session = s
+      guard let target = self.window else { write("FAIL window"); return }
+      let tooltip = installHaruTooltips(in: target)
+      let root: UIViewController
+      #if TASKS && HARU_NATIVE_RECORDS
+        if matrix { root = PriorityMatrix(w: s.library, open: { s.library.selected = $0.id }) }
+        else if board { root = TaskBoard(w: s.library, open: { s.library.selected = $0.id }) }
+        else { root = list(s, tooltip: tooltip) }
+      #else
+        root = list(s, tooltip: tooltip)
+      #endif
+      target.tintColor = s.library.kind.tint
+      target.rootViewController = UINavigationController(rootViewController: root)
+      installHaruFeedback(s.library.feedback, in: target) { 8 }
+      probe.accessibilityIdentifier = "noteProbe"
+      probe.isUserInteractionEnabled = false
+      probe.font = .preferredFont(forTextStyle: .caption1)
+      probe.frame = CGRect(x: 8, y: target.bounds.height - 60, width: target.bounds.width - 16, height: 48)
+      target.addSubview(probe)
       try? await Task.sleep(for: .milliseconds(1400))
       @MainActor func get(_ view: UIView) -> [UIScrollView] {
         if let scroll = view as? UIScrollView { return [scroll] }
@@ -334,12 +351,12 @@ private struct Fixture: View {
       #endif
       #if JOURNAL && HARU_NATIVE_RECORDS
         guard let entry = w.item(first) else { write("FAIL missing entry"); return }
-        let host = UIHostingController(rootView: EntryTitleField(w: w, row: entry))
-        host.view.frame = CGRect(x: 0, y: 80, width: 340, height: 72)
-        window.addSubview(host.view)
-        defer { host.view.removeFromSuperview() }
+        let host = EntryTitleField(w: w, row: entry)
+        host.frame = CGRect(x: 0, y: 80, width: 340, height: 72)
+        window.addSubview(host)
+        defer { host.removeFromSuperview() }
         try? await Task.sleep(for: .milliseconds(250))
-        guard let field = get(host.view).compactMap({ $0 as? UITextView }).first,
+        guard let field = get(host).compactMap({ $0 as? UITextView }).first,
           field.isEditable, let delegate = field.delegate else { write("FAIL Journal title"); return }
         for title in ["Journal test", "", entry.title ?? ""] {
           field.text = title
@@ -351,17 +368,17 @@ private struct Fixture: View {
               JournalLocationAccess(.notDetermined) == .ask,
               JournalLocationAccess(.denied) == .settings,
               JournalLocationAccess(.restricted) == .settings else { write("FAIL Journal location access"); return }
-        let bar = UIHostingController(rootView: EntryMetadataBar(w: w, row: entry))
-        bar.view.frame = CGRect(x: 0, y: 100, width: 160, height: 60)
-        window.addSubview(bar.view)
+        let bar = EntryMetadataBar(w: w, row: entry)
+        bar.frame = CGRect(x: 0, y: 100, width: 160, height: 60)
+        window.addSubview(bar)
         try? await Task.sleep(for: .milliseconds(250))
-        guard let strip = get(bar.view).first as? JournalControls.Surface,
+        guard let strip = get(bar).first as? JournalControls.Surface,
               strip.contentSize.width > strip.bounds.width,
               controls(strip).contains(where: { $0.accessibilityLabel == String(localized: "Mood") })
         else { write("FAIL Journal scrolling metadata"); return }
-        bar.view.removeFromSuperview()
+        bar.removeFromSuperview()
         log += "\nJournal metadata and location access passed"
-        let panel = UIHostingController(rootView: PlacePicker(w: w, row: entry))
+        let panel = PlacePicker(w: w, row: entry)
         panel.view.frame = CGRect(x: 0, y: 0, width: 330, height: 560)
         window.addSubview(panel.view)
         defer { panel.view.removeFromSuperview() }
@@ -401,7 +418,6 @@ private struct Fixture: View {
       #endif
       write(log)
       #endif
-    }
   }
   func write(_ msg: String) {
     #if NOTES && HARU_NATIVE_RECORDS

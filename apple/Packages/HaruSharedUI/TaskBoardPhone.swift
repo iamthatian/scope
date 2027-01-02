@@ -1,46 +1,43 @@
 #if TASKS && os(iOS)
-  import SwiftUI
+  import Combine
   import UIKit
 
-  struct TaskBoard: View, BoardOperations {
-    @Environment(\.taskInspectorInset) private var inspectorInset
-    @ObservedObject var w: TaskList
+  final class TaskBoard: UIViewController, BoardOperations {
+    let w: TaskList
     let open: (Todo) -> Void
-    @PlanningState var expandedHiddenColumns = true
-    @PlanningState var firstColumn: String?
-    let embedded: Bool
-    @StateObject private var data: BoardData
-
-    // StateObject evaluates the factory once when SwiftUI mounts this board.
-    // Build the first layout with real columns and cards, including the saved
-    // scroll target, instead of laying out an empty board and replacing it.
-    @MainActor private final class BoardData: ObservableObject {
-      @Published var projection = BoardProjection()
-      var loaded: Input?
-
-      init(_ w: TaskList) {
-        if let initial = try? w.boardProjection() {
-          projection = initial
-          loaded = Input(w)
-        }
-        // A failed first query is retried by Refresh, which can publish errors.
+    var expandedHiddenColumns = true { didSet { schedule() } }
+    var firstColumn: String? {
+      didSet {
+        guard oldValue != firstColumn else { return }
+        if let firstColumn { w.boardColumns[w.viewPlaceKey] = firstColumn }
+        schedule()
       }
     }
-
+    let embedded: Bool
+    private var observations = Set<AnyCancellable>()
+    private let source = PhoneBoardColumns.Coordinator()
+    private lazy var collection = PhoneBoardColumns.makeCollection(source: source)
+    private let message = UILabel()
+    private let empty = UIButton(type: .system)
+    private var loaded: Input?
+    private var lastPlace: String?
+    private var lastEmpty: Bool?
+    private var queued = false
+    private var size = CGSize.zero
+    private weak var tips: TooltipCoordinator?
+    var projection = BoardProjection() { didSet { schedule() } }
+    var cards: [String: [BoardSlot]] { projection.cards }
+    private var suppressed = Set<UUID>()
+    var dropDestination: TaskDropDestination? { didSet { schedule() } }
     init(w: TaskList, open: @escaping (Todo) -> Void, embedded: Bool = false) {
       self.w = w
       self.open = open
       self.embedded = embedded
-      _data = StateObject(wrappedValue: BoardData(w))
+      super.init(nibName: nil, bundle: nil)
+      load()
     }
+    required init?(coder: NSCoder) { nil }
 
-    var projection: BoardProjection {
-      get { data.projection }
-      nonmutating set { data.projection = newValue }
-    }
-    var cards: [String: [BoardSlot]] { projection.cards }
-    @PlanningState private var suppressed = Set<UUID>()
-    @PlanningState var dropDestination: TaskDropDestination?
     var dragScope: DropPresentationID {
       DropPresentationID(paneID: ObjectIdentifier(w), surface: "board")
     }
@@ -60,82 +57,95 @@
       }
     }
 
-    // Observe layout changes in this small child so a switch doesn't evaluate
-    // every visible column. Reconcile a dormant board only when it returns.
-    private struct Refresh: View {
-      @ObservedObject var w: TaskList
-      let embedded: Bool
-      let input: Input
-      let changed: (Input?, Input?) -> Void
-
-      var body: some View {
-        Color.clear.onChange(of: !embedded || w.layout == .board ? input : nil,
-                             initial: true, changed)
-      }
-    }
 
     func load() {
       do {
         projection = try w.boardProjection()
-        data.loaded = Input(w)
+        loaded = Input(w)
+      } catch {
+        if w.error != error.localizedDescription { w.error = error.localizedDescription }
       }
-      catch { w.error = error.localizedDescription }
     }
-    var body: some View {
-      VStack(alignment: .leading, spacing: 14) {
-        if let e = w.error { Text(e).foregroundStyle(HaruColors.validationError).font(.callout) }
-        GeometryReader { geo in
-          let all = columns
-          let hiddenIDs = w.hiddenBoardColumnIDs
-          let visible = all.filter { !hiddenIDs.contains($0.id) }
-          let concealed = all.filter { hiddenIDs.contains($0.id) }
-          let count = CGFloat(max(1, visible.count + (concealed.isEmpty ? 0 : 1)))
-          let available = geo.size.width - inspectorInset
-          let width =
-            available < 500
-            ? max(230, available - 32) : max(260, min(300, (available + 12) / count - 12))
-          PhoneBoardColumns(columns: visible, concealed: concealed,
-            width: width, first: $firstColumn, board: self, expanded: expandedHiddenColumns,
-            destination: dropDestination, suppressed: suppressed)
-            .onReceive(DragSessionCoordinator.shared.$stateRevision) { _ in
-              let drag = DragSessionCoordinator.shared
-              let next = drag.suppressedSourceTaskIDs(in: dragScope)
-              if suppressed != next { suppressed = next }
-              if !drag.isDragging && dropDestination != nil { dropDestination = nil }
-            }
-            .onChange(of: firstColumn) {
-              if let firstColumn { w.boardColumns[w.viewPlaceKey] = firstColumn }
-            }
-            .onChange(of: w.viewPlaceKey) {
-              firstColumn = w.boardColumns[w.viewPlaceKey] ?? visible.first?.id
-            }
-            .onChange(of: projection.isEmpty, initial: true) {
-              if let saved = w.boardColumns[w.viewPlaceKey], visible.contains(where: { $0.id == saved }) {
-                firstColumn = saved
-              } else if geo.size.width < 500 && !projection.isEmpty {
-                firstColumn = visible.first { cards[$0.id] != nil }?.id
-              }
-            }
-        }
-        .overlay {
-          if projection.isEmpty && w.hasActiveFilter && !w.searchLoading {
-            TaskFilterEmptyState(w: w).padding().background(.regularMaterial, in: .rect(cornerRadius: 12))
-          }
-        }
-      }.padding(2).background(Paper())
-        .background {
-          Refresh(w: w, embedded: embedded, input: Input(w)) { old, new in
-            guard let new, data.loaded != new || projection.expires <= Date()
-              || (old == nil && (w.attentionDrilldown != nil || w.filter.grouping == "Status"))
-            else { return }
-            load()
-          }
-        }
+
+    override func viewDidLoad() {
+      super.viewDidLoad()
+      view.backgroundColor = HaruColors.surfaceBase
+      message.font = .preferredFont(forTextStyle: .callout)
+      message.textColor = HaruColors.validationError
+      message.numberOfLines = 0
+      view.addSubview(message)
+      view.addSubview(collection)
+      empty.configuration = .tinted()
+      empty.configuration?.title = String(localized: "No matches")
+      empty.configuration?.subtitle = String(localized: "Clear filters")
+      empty.addAction(UIAction { [weak w] _ in w?.clearFilterCriteria() }, for: .touchUpInside)
+      view.addSubview(empty)
+      w.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
+      DragSessionCoordinator.shared.$stateRevision.sink { [weak self] _ in self?.schedule() }.store(in: &observations)
+      registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitUserInterfaceStyle.self]) {
+        (controller: TaskBoard, _) in controller.schedule()
+      }
+    }
+    override func viewDidAppear(_ animated: Bool) {
+      super.viewDidAppear(animated)
+      if let window = view.window { tips = installHaruTooltips(in: window) }
+      if w.attentionDrilldown != nil || w.filter.grouping == "Status" { load() }
+      schedule()
+    }
+    override func viewDidLayoutSubviews() {
+      super.viewDidLayoutSubviews()
+      let frame = view.bounds.insetBy(dx: 2, dy: 2)
+      let height = message.isHidden ? 0 : message.sizeThatFits(frame.size).height
+      message.frame = CGRect(origin: frame.origin, size: CGSize(width: frame.width, height: height))
+      collection.frame = frame.inset(by: .init(top: height == 0 ? 0 : height + 14, left: 0, bottom: 0, right: 0))
+      empty.sizeToFit()
+      empty.center = collection.center
+      if size != collection.bounds.size { size = collection.bounds.size; render() }
+    }
+    private func schedule() {
+      guard !queued else { return }
+      queued = true
+      DispatchQueue.main.async { [weak self] in
+        self?.queued = false
+        self?.render()
+      }
+    }
+    private func render() {
+      guard isViewLoaded, size.width > 0, !embedded || w.layout == .board else { return }
+      if loaded != Input(w) || projection.expires <= Date() { load() }
+      if message.text != w.error || message.isHidden != (w.error == nil) {
+        message.text = w.error
+        message.isHidden = w.error == nil
+        view.setNeedsLayout()
+      }
+      let drag = DragSessionCoordinator.shared
+      suppressed = drag.suppressedSourceTaskIDs(in: dragScope)
+      if !drag.isDragging && dropDestination != nil { dropDestination = nil }
+      let hiddenIDs = w.hiddenBoardColumnIDs
+      let visible = columns.filter { !hiddenIDs.contains($0.id) }
+      let concealed = columns.filter { hiddenIDs.contains($0.id) }
+      let count = CGFloat(max(1, visible.count + (concealed.isEmpty ? 0 : 1)))
+      let available = size.width
+      let width = available < 500 ? max(230, available - 32) : max(260, min(300, (available + 12) / count - 12))
+      if lastPlace != w.viewPlaceKey || lastEmpty != projection.isEmpty {
+        if let saved = w.boardColumns[w.viewPlaceKey], visible.contains(where: { $0.id == saved }) { firstColumn = saved }
+        else if available < 500 && !projection.isEmpty { firstColumn = visible.first { cards[$0.id] != nil }?.id }
+        else { firstColumn = visible.first?.id }
+        lastPlace = w.viewPlaceKey
+        lastEmpty = projection.isEmpty
+      }
+      let config = PhoneBoardColumns(columns: visible, concealed: concealed,
+        width: width, first: firstColumn, board: self, expanded: expandedHiddenColumns,
+        destination: dropDestination, suppressed: suppressed)
+      source.update(config, in: collection, enabled: view.isUserInteractionEnabled, tips: tips)
+      empty.isHidden = !projection.isEmpty || !w.hasActiveFilter || w.searchLoading
     }
   }
 
   extension TaskBoard {
     func menu(_ row: Todo, within cards: [BoardSlot], column: Column) -> UIMenu {
+      let w = self.w
+      let open = self.open
       func action(_ name: LocalizedStringResource, _ perform: @escaping () -> Void) -> UIAction {
         UIAction(title: String(localized: name)) { _ in perform() }
       }
@@ -256,10 +266,10 @@
       items.append(action(closed ? "Reopen" : "Complete") { w.toggle(row) })
       if w.filter.sort == nil, let index = cards.firstIndex(where: { $0.id == row.id }) {
         if index > 0 {
-          items.append(action("Move up") { _ = move(row, within: cards, column: column.id, to: index - 1) })
+          items.append(action("Move up") { [weak self] in _ = self?.move(row, within: cards, column: column.id, to: index - 1) })
         }
         if index + 1 < cards.count {
-          items.append(action("Move down") { _ = move(row, within: cards, column: column.id, to: index + 1) })
+          items.append(action("Move down") { [weak self] in _ = self?.move(row, within: cards, column: column.id, to: index + 1) })
         }
       }
       if row.canceled == nil { items.append(action("Cancel task") { w.change([row], "cancel") }) }

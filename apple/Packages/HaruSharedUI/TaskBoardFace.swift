@@ -1,6 +1,6 @@
 #if TASKS && os(macOS)
 import AppKit
-import SwiftUI
+
 
 @MainActor struct BoardFace {
   let row: Todo
@@ -44,7 +44,7 @@ import SwiftUI
       of: view,
       padding: 10,
       cornerRadius: 10,
-      surface: boardColor(HaruColors.surfaceBase).withAlphaComponent(1)
+      surface: HaruColors.surfaceBase.withAlphaComponent(1)
     ) ?? boardPreview(task)
   }
 
@@ -436,11 +436,11 @@ import SwiftUI
         }
       }
       let lifecycleTint: NSColor = if statePresentation.isCompleted {
-        boardColor(HaruColors.statusDone)
+        HaruColors.statusDone
       } else if statePresentation.isCanceled {
         .secondaryLabelColor
-      } else if statePresentation.isWorkflow && statePresentation.tint != .secondary {
-        boardColor(statePresentation.tint)
+      } else if statePresentation.isWorkflow && statePresentation.tint != .secondaryLabelColor {
+        statePresentation.tint
       } else {
         .secondaryLabelColor
       }
@@ -454,7 +454,7 @@ import SwiftUI
       title.hoverOnly = false
       title.key = nil
       title.setAccessibilityValue([identifierLabel?.string, parentLabel?.string, badges?.string].compactMap { $0 }.joined(separator: ", "))
-      check.fraction = closed || (statePresentation.isWorkflow && statePresentation.tint != .secondary)
+      check.fraction = closed || (statePresentation.isWorkflow && statePresentation.tint != .secondaryLabelColor)
         ? 1 : NSColor.secondaryLabelColor.alphaComponent
       var attrs: [NSAttributedString.Key: Any] = [.font: Self.heading,
         .foregroundColor: closed || row.title.isEmpty ? NSColor.secondaryLabelColor : NSColor.labelColor]
@@ -481,8 +481,8 @@ import SwiftUI
         button.symbol = isTag ? nil : image(chip.icon, size: 11, tint: chip.tint)
         let text = chip.value ?? (chip.iconOnlyWhenEmpty ? nil : chip.title)
         let textColor: NSColor = if isTag && hasColor {
-          boardColor(LabelAppearance.ink(Color(nsColor: chip.tint), dark: environment.dark,
-            contrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast))
+          LabelAppearance.ink(chip.tint, dark: environment.dark,
+            contrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
         } else { hasColor && key != .project ? chip.tint : .secondaryLabelColor }
         button.label = text.map { NSAttributedString(string: $0, attributes: [
           .font: NSFont.systemFont(ofSize: 11, weight: isTag ? .medium : .regular),
@@ -504,7 +504,7 @@ import SwiftUI
         button.key = nil
         button.active = false
         button.symbol = image(face.expanded ? "minus" : "plus", size: 12,
-          tint: face.expanded ? boardColor(Kind.tasks.tint) : .secondaryLabelColor)
+          tint: face.expanded ? Kind.tasks.tint : .secondaryLabelColor)
         button.label = nil
         button.desiredWidth = 24
       }

@@ -104,7 +104,7 @@ final class PhoneSupplementCell: UICollectionViewListCell {
     title.text = String(localized: "Show more results")
     title.font = .preferredFont(forTextStyle: .body)
     title.textAlignment = .center
-    title.textColor = UIColor(w.kind.tint)
+    title.textColor = w.kind.tint
     action.accessibilityTraits = .button
     action.accessibilityLabel = title.text
     activate = { [weak w] in w?.loadMoreSearch() }
@@ -160,7 +160,7 @@ final class PhoneSupplementCell: UICollectionViewListCell {
         if let stage = section.stage {
           icon.isHidden = false
           icon.image = UIImage(systemName: stage.symbol, withConfiguration: UIImage.SymbolConfiguration(textStyle: .subheadline))
-          icon.tintColor = UIColor(stage.tint)
+          icon.tintColor = stage.tint
         }
         count.text = String(section.rows.count)
         count.font = .monospacedDigitSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .subheadline).pointSize, weight: .regular)
@@ -238,7 +238,7 @@ enum PhoneListHeader {
 
   @MainActor func configure(_ cell: UICollectionViewCell, _ w: AppModel) {
     cell.backgroundConfiguration = .clear()
-    cell.tintColor = UIColor(w.kind.tint)
+    cell.tintColor = w.kind.tint
     switch self {
     case .heading(let title):
       (cell as? PhoneHeadingCell)?.bind(w, title: title)
@@ -459,12 +459,16 @@ final class PhoneHeadingCell: UICollectionViewListCell {
     required init?(coder: NSCoder) { nil }
 
     func bind(_ w: AppModel, list: CollectionRecord, perform: @escaping (PhoneListHeader.ProjectAction) -> Void) {
+      button.isEnabled = list.revision != 0
+      button.menu = Self.menu(w, list: list, perform: perform)
+    }
+
+    static func menu(_ w: AppModel, list: CollectionRecord, perform: @escaping (PhoneListHeader.ProjectAction) -> Void) -> UIMenu {
       func action(_ title: String, _ symbol: String, _ kind: PhoneListHeader.ProjectAction,
                   _ attributes: UIMenuElement.Attributes = []) -> UIAction {
         UIAction(title: title, image: UIImage(systemName: symbol), attributes: attributes) { _ in perform(kind) }
       }
-      button.isEnabled = list.revision != 0
-      button.menu = UIMenu(children: [
+      return UIMenu(children: [
         UIMenu(options: .displayInline, children: [
           action(String(localized: "Rename"), "pencil", .rename),
           action(String(localized: "New task"), "plus.circle", .newTask),

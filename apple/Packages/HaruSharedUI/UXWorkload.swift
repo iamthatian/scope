@@ -1,5 +1,11 @@
 #if HARU_BENCH || (os(iOS) && DEBUG && (NOTES || JOURNAL || TASKS))
-  import SwiftUI
+  import Foundation
+  import QuartzCore
+  #if os(macOS)
+    import AppKit
+  #else
+    import UIKit
+  #endif
 
   @MainActor enum UXWorkload {
     static let count = max(250, min(100000, Int(ProcessInfo.processInfo.environment["HARU_BENCH_COUNT"] ?? "") ?? 250))

@@ -40,10 +40,10 @@ private final class LayoutSelector: NSView {
   private func updateColors() {
     effectiveAppearance.performAsCurrentDrawingAppearance {
       let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-      layer?.backgroundColor = boardColor(HaruColors.surfaceInput).cgColor
-      layer?.borderColor = boardColor(HaruColors.borderSubtle).cgColor
-      indicator.backgroundColor = boardColor(HaruColors.surfaceBase).cgColor
-      indicator.borderColor = boardColor(contrast ? HaruColors.borderStrong : HaruColors.borderSubtle).cgColor
+      layer?.backgroundColor = HaruColors.surfaceInput.cgColor
+      layer?.borderColor = HaruColors.borderSubtle.cgColor
+      indicator.backgroundColor = HaruColors.surfaceBase.cgColor
+      indicator.borderColor = (contrast ? HaruColors.borderStrong : HaruColors.borderSubtle).cgColor
     }
   }
 
@@ -76,7 +76,7 @@ private final class LayoutSelector: NSView {
       button.state = active ? .on : .off
       button.setAccessibilityValue(active ? 1 : 0)
       button.showsHoverBackground = !active
-      let color = boardColor(active ? Kind.tasks.tint : HaruColors.textSecondary)
+      let color = active ? Kind.tasks.tint : HaruColors.textSecondary
       button.symbolConfiguration = .init(pointSize: HaruMetrics.iconSize - 1, weight: active ? .semibold : .medium)
       if animated && selected != configuration.layout && (active || layout == selected), let layer = button.layer {
         let fade = CATransition()

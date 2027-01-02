@@ -1,5 +1,10 @@
 #if TASKS
-import SwiftUI
+import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 extension TaskList {
   var scheduleScope: String { viewPlaceKey }
@@ -26,29 +31,11 @@ extension TaskList {
   }
 }
 
-struct TaskSchedule: View {
-  @ObservedObject var w: TaskList
-  let open: (Todo) -> Void
-  var body: some View {
-    let rows = w.scheduleRows
-    let lists = Dictionary(uniqueKeysWithValues: w.catalog.groups(.project).map { ($0.id, $0) })
-    let grouping = w.scheduleGrouping
-    let tasks = rows.flatMap { marks($0, list: lists[$0.collectionID ?? ""], grouping: grouping) }
-    ScheduleGrid(w: w, marks: tasks + w.habitScheduleMarks(),
-      unscheduled: rows.lazy.filter { $0.scheduledStart == nil && $0.completed == nil }.count, open: open)
-      .id(w.scheduleScope)
-      .overlay {
-        if rows.isEmpty && w.hasActiveFilter && !w.searchLoading {
-          TaskFilterEmptyState(w: w).padding().background(.regularMaterial, in: .rect(cornerRadius: 12))
-        }
-      }
-      #if os(iOS)
-      .sheet(isPresented: $w.arrangingTasks) {
-        ScheduleArrangement(w: w).presentationDetents([.medium, .large]).haruTooltipHost()
-      }
-      #endif
+extension TaskList {
+  func timelineMarks() -> [ScheduleMark] {
+    let lists = Dictionary(uniqueKeysWithValues: catalog.groups(.project).map { ($0.id, $0) })
+    return scheduleRows.flatMap { marks($0, list: lists[$0.collectionID ?? ""], grouping: scheduleGrouping) } + habitScheduleMarks()
   }
-
   private func marks(_ row: Todo, list: CollectionRecord?, grouping: String) -> [ScheduleMark] {
     guard let date = row.taskDate else { return [] }
     let id = row.id.uuidString
@@ -62,7 +49,7 @@ struct TaskSchedule: View {
       heading = row.section ?? String(localized: "No section")
       group = heading
     case "Status":
-      let stage = w.stage(row)
+      let stage = self.stage(row)
       heading = stage.name
       group = stage.id
     case "Priority":
@@ -70,87 +57,84 @@ struct TaskSchedule: View {
       group = heading
     default: heading = ""; group = ""
     }
-    let tint = w.timelineColors && list?.color != nil ? list?.listTintColor ?? .secondary : Color.secondary
+    let tint = timelineColors && list?.color != nil ? list?.listTintColor ?? HaruColors.statusNeutral : HaruColors.statusNeutral
     let result = [ScheduleMark(id: id, title: row.name, start: date.start, last: date.last,
       kind: date.end == nil ? .deadline : .work, task: row, group: group, heading: heading, tint: tint)]
     return result
   }
 }
 
-struct TaskCompletionButton: View {
-  @ObservedObject var w: TaskList
-  let row: Todo
-  var size: CGFloat = 14
-  var body: some View {
-    #if os(iOS)
-      let hitTarget: CGFloat = max(32, size + 12)
-    #else
-      let hitTarget: CGFloat = max(20, size + 6)
-    #endif
-    TaskStateControl(
-      w: w,
-      row: row,
-      size: size,
-      hitTarget: hitTarget,
-      disabled: Privacy.shared.locked
-    )
+
+#if os(macOS)
+final class TaskCompletionButton: NSButton {
+  private let w: TaskList
+  private let id: UUID
+  private var panel: BoardPanel?
+  init(w: TaskList, row: Todo, size: CGFloat = 14) {
+    self.w = w
+    id = row.id
+    super.init(frame: .zero)
+    let state = w.statePresentation(for: row)
+    image = NSImage(systemSymbolName: state.symbol, accessibilityDescription: state.accessibilityLabel)?
+      .withSymbolConfiguration(.init(pointSize: size, weight: .regular))
+    isBordered = false
+    contentTintColor = state.tint
+    target = self
+    action = #selector(performToggle)
+    isEnabled = !row.trashed && !w.isReadOnly(row.id)
+    setAccessibilityLabel(state.accessibilityLabel)
+  }
+  required init?(coder: NSCoder) { nil }
+  @objc private func performToggle() {
+    guard let row = w.item(id), !Privacy.shared.locked else { return }
+    if w.statePresentation(for: row).isWorkflow {
+      panel = BoardCommands(w: w, row: row).editor(.status)
+      panel?.show(from: self, rect: bounds)
+    } else { w.toggle(row) }
   }
 }
+#else
+final class TaskCompletionButton: UIButton {
+  init(w: TaskList, row: Todo, size: CGFloat = 14) {
+    super.init(frame: .zero)
+    let state = w.statePresentation(for: row)
+    setImage(UIImage(systemName: state.symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: size)), for: .normal)
+    tintColor = state.tint
+    accessibilityLabel = state.accessibilityLabel
+    isEnabled = !row.trashed && !w.isReadOnly(row.id)
+    addAction(UIAction { _ in
+      guard let current = w.item(row.id), !Privacy.shared.locked else { return }
+      if state.isWorkflow { w.present(.status, [current]) } else { w.toggle(current) }
+    }, for: .touchUpInside)
+  }
+  required init?(coder: NSCoder) { nil }
+}
 
-#if os(iOS)
-struct ScheduleArrangement: View {
-  @ObservedObject var w: TaskList
-  @SwiftUI.State private var search = ""
-  @SwiftUI.State private var selection = Set<UUID>()
-  var body: some View {
-    let rows = w.scheduleRows.filter { $0.scheduledStart == nil && $0.completed == nil }
-    let selected = rows.filter { selection.contains($0.id) }
-    VStack(spacing: 12) {
-      HStack {
-        Text("Unscheduled").font(.headline)
-        Spacer()
-        HaruButton("Close", systemImage: "xmark") {
-          w.arrangingTasks = false
-        }.labelStyle(.iconOnly)
-      }.buttonStyle(.plain)
-      HaruSearchField(text: $search, placeholder: "Search tasks")
-      if !selected.isEmpty {
-        HaruButton("Due date", systemImage: "calendar") { w.present(.schedule, selected) }
-      }
-      ScrollView {
-        LazyVStack(spacing: 4) {
-          ForEach(rows.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { row in
-            let dragRows = selection.contains(row.id) ? selected : [row]
-            let scope = DropPresentationID(paneID: ObjectIdentifier(w), surface: "schedule-arrangement")
-            HStack(spacing: 7) {
-              TaskCompletionButton(w: w, row: row)
-              RecordAction(title: row.name, lines: 2, callout: true) {
-                if !selection.insert(row.id).inserted { selection.remove(row.id) }
-              }
-              HaruButton("Due date", systemImage: "calendar") { w.present(.schedule, [row]) }.fixedSize()
-            }
-            .padding(6).background(Kind.tasks.tint.opacity(selection.contains(row.id) ? 0.12 : 0), in: .rect(cornerRadius: 6))
-            .sourceDragSource(
-              payload: { dragRows.map(\.referenceText).joined(separator: "\n") },
-              onBegin: { size in
-                DragSessionCoordinator.shared.beginTaskDrag(
-                  ids: dragRows.map(\.id),
-                  itemHeight: size.height,
-                  itemWidth: size.width,
-                  sourceKind: .other,
-                  sourceScope: scope
-                )
-              },
-              onEnd: { DragSessionCoordinator.shared.endDrag(committed: $0) },
-              preview: { size in
-                CalendarUnscheduledTaskPreview(name: row.name, showsBlockButton: false, measured: size)
-              }
-            )
-          }
+final class ScheduleArrangement: TaskFormController {
+  init(w: TaskList) {
+    super.init(nibName: nil, bundle: nil)
+    form.label("Unscheduled", heading: true)
+    var selected = Set<UUID>()
+    let tasks = w.scheduleRows.filter { $0.scheduledStart == nil && $0.completed == nil }
+    let results = TaskForm()
+    func update(_ query: String) {
+      results.clear()
+      for task in tasks where query.isEmpty || task.name.localizedStandardContains(query) {
+        results.button(task.name, selected.contains(task.id) ? "checkmark.circle" : "circle") {
+          selected.formSymmetricDifference([task.id])
+          update(query)
         }
       }
-    }.padding(14).font(.callout)
+    }
+    form.text("Search tasks", changed: update)
+    form.button("Due date", "calendar") { [weak self] in
+      let rows = tasks.filter { selected.contains($0.id) }
+      if !rows.isEmpty { self?.close(); w.present(.schedule, rows) }
+    }
+    form.append(results)
+    update("")
   }
+  required init?(coder: NSCoder) { nil }
 }
 #endif
 #endif

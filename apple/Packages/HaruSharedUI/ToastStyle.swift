@@ -1,4 +1,4 @@
-import SwiftUI
+import QuartzCore
 
 /// Visual tokens and motion defaults for Haru's compact toast and notice surfaces.
 enum ToastStyle {
@@ -13,20 +13,26 @@ enum ToastStyle {
   static let itemGap: CGFloat = 8
 
   // MARK: - Motion
-  static func enterAnimation(reduceMotion: Bool) -> Animation {
-    .easeOut(duration: 0.16)
+  static func enterAnimation(reduceMotion: Bool) -> CABasicAnimation {
+    let animation = CABasicAnimation()
+    animation.duration = 0.16
+    animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    return animation
   }
 
-  static func exitAnimation(reduceMotion: Bool) -> Animation {
-    .easeOut(duration: 0.12)
+  static func exitAnimation(reduceMotion: Bool) -> CABasicAnimation {
+    let animation = CABasicAnimation()
+    animation.duration = 0.12
+    animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    return animation
   }
 
   // MARK: - Surfaces & Semantic Colors
-  static var cardBackground: Color { HaruColors.toastCard }
+  static var cardBackground: HaruColors.Native { HaruColors.toastCard }
 
-  static var noticeBackground: Color { HaruColors.toastNotice }
+  static var noticeBackground: HaruColors.Native { HaruColors.toastNotice }
 
-  static func iconColor(for severity: FeedbackSeverity) -> Color {
+  static func iconColor(for severity: FeedbackSeverity) -> HaruColors.Native {
     switch severity {
     case .neutral: HaruColors.statusNeutral
     case .info: HaruColors.accent

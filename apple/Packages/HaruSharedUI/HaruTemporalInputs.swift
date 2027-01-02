@@ -1,5 +1,10 @@
 import Foundation
-import SwiftUI
+
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
 
 // MARK: - HaruDurationParser
 
@@ -70,7 +75,6 @@ enum HaruDurationParser {
 
 /// Deterministic offline bilingual (English & Korean) date and time parser.
 /// Resolves expressions against an explicit reference date and `Calendar` (time zone, locale, firstWeekday).
-/// Feature views can also inject `crates/haru-input` (`InputPlan.read`) via `HaruDatePicker.parseDate`.
 enum HaruDateInputParser {
   static func parse(
     _ raw: String,
@@ -91,7 +95,6 @@ enum HaruDateInputParser {
       .lowercased()
     guard !normalized.isEmpty else { return nil }
 
-    // 1) Check optional trailing time component (English: "at 9am", "at 14:30"; Korean: "오전 9시", "오후 2시 30분", "14시 30분")
     let (datePart, timeComponents) = extractTime(from: normalized)
 
     if let dayDate = parseDayOnly(datePart, reference: reference, calendar: calendar) {
@@ -134,17 +137,14 @@ enum HaruDateInputParser {
       break
     }
 
-    // English: "in N days" / "in N day"
     if let days = matchFirstInt(in: trimmed, pattern: #"^in\s+(\d+)\s+days?$"#) {
       return calendar.date(byAdding: .day, value: days, to: startOfToday)
     }
 
-    // Korean: "N일 후" / "N일 뒤"
     if let days = matchFirstInt(in: trimmed, pattern: #"^(\d+)\s*일\s*(후|뒤)$"#) {
       return calendar.date(byAdding: .day, value: days, to: startOfToday)
     }
 
-    // English: "next monday" .. "next sunday"
     if trimmed.hasPrefix("next ") {
       let rest = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
       if let targetWeekday = englishWeekday(rest) {
@@ -152,7 +152,6 @@ enum HaruDateInputParser {
       }
     }
 
-    // Korean: "다음 주 월요일" / "다음주 월요일"
     for prefix in ["다음 주 ", "다음주 "] where trimmed.hasPrefix(prefix) {
       let rest = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
       if let targetWeekday = koreanWeekday(rest) {
@@ -160,17 +159,14 @@ enum HaruDateInputParser {
       }
     }
 
-    // ISO date YYYY-MM-DD (interpreted as local calendar day, never UTC midnight shift).
     if let iso = parseISODate(trimmed, calendar: calendar) {
       return iso
     }
 
-    // Korean month-day: "12월 31일" or "2026년 12월 31일"
     if let krDate = parseKoreanMonthDay(trimmed, reference: startOfToday, calendar: calendar) {
       return krDate
     }
 
-    // English month-day: "december 31", "dec 31", "dec 31 2027", "december 31, 2027"
     if let enDate = parseEnglishMonthDay(trimmed, reference: startOfToday, calendar: calendar) {
       return enDate
     }
@@ -179,7 +175,6 @@ enum HaruDateInputParser {
   }
 
   private static func extractTime(from input: String) -> (String, (hour: Int, minute: Int)?) {
-    // English: "<date> at 9am", "<date> at 9:30 pm", "<date> at 14:30", "<date> 14:30"
     if let match = matchRegex(
       in: input,
       pattern: #"^(.+?)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)$"#
@@ -211,7 +206,6 @@ enum HaruDateInputParser {
       }
     }
 
-    // Korean: "<date> 오전 9시", "<date> 오후 2시 30분", "<date> 14시 30분"
     if let match = matchRegex(
       in: input,
       pattern: #"^(.+?)\s+(?:(오전|오후)\s*)?(\d{1,2})시(?:\s*(\d{1,2})분)?$"#
@@ -288,7 +282,6 @@ enum HaruDateInputParser {
   ) -> Date? {
     let todayWeekday = calendar.component(.weekday, from: startOfToday)
     if forceNextWeek {
-      // Advance into the next calendar week respecting `calendar.firstWeekday`.
       let daysSinceWeekStart = (todayWeekday - calendar.firstWeekday + 7) % 7
       guard let thisWeekStart = calendar.date(byAdding: .day, value: -daysSinceWeekStart, to: startOfToday),
         let nextWeekStart = calendar.date(byAdding: .day, value: 7, to: thisWeekStart)
@@ -386,634 +379,277 @@ enum HaruDateInputParser {
   }
 }
 
-// MARK: - HaruDatePickerContent
-
-/// Reusable custom date-picker popover content composed of:
-/// 1) Compact natural-language input with live parsed preview
-/// 2) Menu-row quick-date presets with right-aligned resolved dates
-/// 3) Full-width custom SwiftUI calendar grid (`HaruCalendarView`)
-/// 4) Optional progressive-disclosure time controls (only when time is relevant)
-/// 5) Quiet footer with Clear action (no unnecessary Done button for simple date selection)
-struct HaruDatePickerContent: View {
-  let selectedDate: Date?
-  let configuration: HaruDatePickerConfiguration
-  var calendar: Calendar = .current
-  var referenceDate: Date = Date()
-  var parseDate: ((String) -> Date?)? = nil
-  var dayDecoration: ((Date) -> CalendarDayDecoration?)? = nil
-  var onClear: (() -> Void)? = nil
-  var onDismiss: (() -> Void)? = nil
-  let onSelect: (Date) -> Void
-
-  @SwiftUI.State private var calendarState: CalendarSelectionState
-  @SwiftUI.State private var nlDraft = ""
-  @SwiftUI.State private var nlError: String? = nil
-  @SwiftUI.State private var draftTime: DateComponents
-  @Environment(\.locale) private var locale
-
-  init(
-    selectedDate: Date?,
-    configuration: HaruDatePickerConfiguration = .standard,
-    calendar: Calendar = .current,
-    referenceDate: Date = Date(),
-    parseDate: ((String) -> Date?)? = nil,
-    dayDecoration: ((Date) -> CalendarDayDecoration?)? = nil,
-    onClear: (() -> Void)? = nil,
-    onDismiss: (() -> Void)? = nil,
-    onSelect: @escaping (Date) -> Void
-  ) {
-    self.selectedDate = selectedDate
-    self.configuration = configuration
-    self.calendar = calendar
-    self.referenceDate = referenceDate
-    self.parseDate = parseDate
-    self.dayDecoration = dayDecoration
-    self.onClear = onClear
-    self.onDismiss = onDismiss
-    self.onSelect = onSelect
-    _calendarState = SwiftUI.State(
-      initialValue: CalendarSelectionState(
-        visibleMonth: selectedDate ?? referenceDate,
-        selectedDate: selectedDate,
-        calendar: calendar
-      )
-    )
-    _draftTime = SwiftUI.State(
-      initialValue: calendar.dateComponents([.hour, .minute], from: selectedDate ?? referenceDate)
-    )
-  }
-
-  private var parsedPreview: HaruParsedDate? {
-    let trimmed = nlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return nil }
-    if let custom = parseDate?(trimmed) {
-      let comps = calendar.dateComponents([.hour, .minute], from: custom)
-      let hasTime = (comps.hour ?? 0) != 0 || (comps.minute ?? 0) != 0
-      return HaruParsedDate(date: custom, precision: hasTime ? .minute : .day)
-    }
-    return HaruDateInputParser.parseDetailed(trimmed, reference: referenceDate, calendar: calendar)
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      if configuration.allowsNaturalLanguage {
-        HaruDateInput(
-          text: $nlDraft,
-          parsedPreview: parsedPreview,
-          errorMessage: nlError,
-          calendar: calendar,
-          includeTime: configuration.allowsTime,
-          onCommit: { commitNaturalLanguage() },
-          onCommitDate: { parsed in commitParsed(parsed) }
-        )
-        .onChange(of: nlDraft) { _, _ in
-          if nlError != nil { nlError = nil }
-        }
-      }
-
-      if !configuration.presets.isEmpty {
-        HaruDatePresets(
-          presets: configuration.presets,
-          selectedDate: calendarState.selectedDate,
-          referenceDate: referenceDate,
-          calendar: calendar,
-          allowedDates: configuration.allowedDates
-        ) { target in
-          handleDayPick(target)
-        }
-      }
-
-      if configuration.allowsNaturalLanguage || !configuration.presets.isEmpty {
-        Divider().overlay(HaruColors.borderSubtle)
-      }
-
-      HaruCalendarView(
-        calendar: calendar,
-        referenceDate: referenceDate,
-        allowedDates: configuration.allowedDates,
-        fixedWeeks: configuration.fixedWeeks,
-        dayDecoration: dayDecoration,
-        state: $calendarState
-      ) { picked in
-        handleDayPick(picked)
-      }
-
-      if configuration.allowsTime {
-        Divider().overlay(HaruColors.borderSubtle)
-        HStack(spacing: 8) {
-          Label("Time", systemImage: "clock")
-            .font(HaruTypography.compactControl)
-            .foregroundStyle(HaruColors.textSecondary)
-
-          Spacer()
-
-          timeSelectors
-        }
-      }
-
-      if shouldShowFooter {
-        Divider().overlay(HaruColors.borderSubtle)
-        HStack(spacing: 8) {
-          if configuration.allowsClearing, let onClear, selectedDate != nil {
-            HaruButton("Clear date") {
-              onClear()
-              onDismiss?()
-            }
-            .buttonStyle(.haru(.ghost, scale: .compact))
-          }
-
-          Spacer()
-
-          if configuration.allowsTime {
-            HaruButton("Save") {
-              let combined = mergeDate(calendarState.selectedDate ?? referenceDate, withTimeFrom: draftTime)
-              onSelect(combined)
-              onDismiss?()
-            }
-            .buttonStyle(.haru(.primary, scale: .compact))
-          }
-        }
-      }
-    }
-    .padding(.horizontal, HaruCalendarMetrics.horizontalPadding)
-    .padding(.vertical, HaruCalendarMetrics.verticalPadding)
-    #if os(macOS)
-      .frame(width: HaruCalendarMetrics.popoverWidth)
-    #else
-      .frame(maxWidth: .infinity)
-    #endif
-  }
-
-  private var shouldShowFooter: Bool {
-    (configuration.allowsClearing && onClear != nil && selectedDate != nil) || configuration.allowsTime
-  }
-
-  private func handleDayPick(_ day: Date) {
-    let normalizedDay = calendar.startOfDay(for: day)
-    calendarState.selectedDate = normalizedDay
-    if configuration.allowsTime {
-      let combined = mergeDate(normalizedDay, withTimeFrom: draftTime)
-      onSelect(combined)
-      if configuration.dismissOnSelect {
-        onDismiss?()
-      }
-    } else {
-      onSelect(normalizedDay)
-      if configuration.dismissOnSelect {
-        onDismiss?()
-      }
-    }
-  }
-
-  private func commitNaturalLanguage() {
-    guard let parsed = parsedPreview else {
-      nlError = "Could not interpret date."
-      return
-    }
-    nlError = nil
-    commitParsed(parsed)
-  }
-
-  private func commitParsed(_ parsed: HaruParsedDate) {
-    if configuration.allowsTime {
-      if parsed.hasTime {
-        draftTime = calendar.dateComponents([.hour, .minute], from: parsed.date)
-        calendarState.selectedDate = calendar.startOfDay(for: parsed.date)
-        onSelect(parsed.date)
-      } else {
-        let combined = mergeDate(parsed.date, withTimeFrom: draftTime)
-        calendarState.selectedDate = calendar.startOfDay(for: parsed.date)
-        onSelect(combined)
-      }
-    } else {
-      let normalized = calendar.startOfDay(for: parsed.date)
-      calendarState.selectedDate = normalized
-      onSelect(normalized)
-    }
-    onDismiss?()
-  }
-
-  private var timeSelectors: some View {
-    HaruClockSelectors(draftTime: $draftTime, calendar: calendar)
-  }
-
-  private func mergeDate(_ day: Date, withTimeFrom timeComps: DateComponents) -> Date {
-    var dayComps = calendar.dateComponents([.year, .month, .day], from: day)
-    dayComps.hour = timeComps.hour
-    dayComps.minute = timeComps.minute
-    dayComps.second = 0
-    return calendar.date(from: dayComps) ?? day
-  }
-}
-
 // MARK: - HaruDatePicker
 
-/// Inline date (or local date-time) trigger opening Haru's custom contextual calendar popover.
-struct HaruDatePicker: View {
-  let label: String
-  let date: Date?
-  var placeholder: String = "No date"
-  var includeTime: Bool = false
-  var variant: HaruInputVariant = .inline
-  var scale: HaruControlScale = .compact
-  var popoverID: String? = nil
-  var configuration: HaruDatePickerConfiguration? = nil
-  var calendar: Calendar = .current
-  var parseDate: ((String) -> Date?)? = nil
-  var dayDecoration: ((Date) -> CalendarDayDecoration?)? = nil
-  var onClear: (() -> Void)? = nil
-  let onSelect: (Date) -> Void
+#if os(macOS)
+  /// Native AppKit inline date trigger opening Haru's contextual calendar popover.
+  final class HaruDatePicker: NSView {
+    var date: Date? { didSet { refreshTrigger() } }
+    var onSelect: (Date) -> Void
+    var onClear: (() -> Void)?
 
-  @SwiftUI.State private var isPresented = false
-  @SwiftUI.State private var fallbackID = UUID().uuidString
-  @Environment(\.haruAccent) private var accent
+    private let label: String
+    private let placeholder: String
+    private let includeTime: Bool
+    private let calendar: Calendar
+    private let accent: NSColor
+    private let trigger: HaruSelectionTrigger
+    private var popover: NSPopover?
 
-  init(
-    label: String,
-    date: Date?,
-    placeholder: String = "No date",
-    includeTime: Bool = false,
-    variant: HaruInputVariant = .inline,
-    scale: HaruControlScale = .compact,
-    popoverID: String? = nil,
-    configuration: HaruDatePickerConfiguration? = nil,
-    calendar: Calendar = .current,
-    parseDate: ((String) -> Date?)? = nil,
-    dayDecoration: ((Date) -> CalendarDayDecoration?)? = nil,
-    onClear: (() -> Void)? = nil,
-    onSelect: @escaping (Date) -> Void
-  ) {
-    self.label = label
-    self.date = date
-    self.placeholder = placeholder
-    self.includeTime = includeTime
-    self.variant = variant
-    self.scale = scale
-    self.popoverID = popoverID
-    self.configuration = configuration
-    self.calendar = calendar
-    self.parseDate = parseDate
-    self.dayDecoration = dayDecoration
-    self.onClear = onClear
-    self.onSelect = onSelect
-  }
-
-  private var resolvedConfiguration: HaruDatePickerConfiguration {
-    if var explicit = configuration {
-      if includeTime {
-        explicit.allowsTime = true
-        explicit.dismissOnSelect = false
-      }
-      return explicit
-    }
-    return HaruDatePickerConfiguration(
-      allowsClearing: onClear != nil,
-      allowsTime: includeTime,
-      allowsNaturalLanguage: true,
-      selectionMode: .single,
-      allowedDates: nil,
-      presets: HaruDatePreset.standardTaskPresets,
-      fixedWeeks: false,
-      dismissOnSelect: !includeTime
-    )
-  }
-
-  var body: some View {
-    PropertyTrigger {
-      isPresented.toggle()
-    } label: {
-      HaruSelectionTrigger(
+    init(
+      label: String,
+      date: Date?,
+      placeholder: String = "No date",
+      includeTime: Bool = false,
+      variant: HaruInputVariant = .inline,
+      scale: HaruControlScale = .compact,
+      calendar: Calendar = .current,
+      accent: NSColor = HaruColors.accent,
+      onClear: (() -> Void)? = nil,
+      onSelect: @escaping (Date) -> Void
+    ) {
+      self.label = label
+      self.date = date
+      self.placeholder = placeholder
+      self.includeTime = includeTime
+      self.calendar = calendar
+      self.accent = accent
+      self.onClear = onClear
+      self.onSelect = onSelect
+      self.trigger = HaruSelectionTrigger(
         accessibilityTitle: label,
-        valueTitle: date.map {
-          HaruDateInputParser.displayLabel(for: $0, includeTime: includeTime, calendar: calendar)
-        } ?? placeholder,
-        isPlaceholder: date == nil,
+        valueTitle: placeholder,
+        isPlaceholder: true,
         systemImage: "calendar",
-        iconColor: date == nil ? HaruColors.textTertiary : accent,
         variant: variant,
-        scale: scale,
-        isActive: isPresented
+        scale: scale
       )
+      super.init(frame: .zero)
+      trigger.onPress = { [weak self] in self?.togglePopover() }
+      trigger.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(trigger)
+      NSLayoutConstraint.activate([
+        trigger.leadingAnchor.constraint(equalTo: leadingAnchor),
+        trigger.trailingAnchor.constraint(equalTo: trailingAnchor),
+        trigger.topAnchor.constraint(equalTo: topAnchor),
+        trigger.bottomAnchor.constraint(equalTo: bottomAnchor),
+      ])
+      refreshTrigger()
     }
-    .buttonStyle(.plain)
-    .haruTooltip(label, description: date?.formatted(date: .long, time: includeTime ? .shortened : .omitted))
-    .haruAnchoredPopover(
-      id: popoverID ?? fallbackID,
-      isPresented: $isPresented
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func refreshTrigger() {
+      trigger.valueTitle = date.map {
+        HaruDateInputParser.displayLabel(for: $0, includeTime: includeTime, calendar: calendar)
+      } ?? placeholder
+      trigger.isPlaceholder = date == nil
+      trigger.iconColor = date == nil ? HaruColors.textTertiary : accent
+      trigger.isActive = popover?.isShown ?? false
+    }
+
+    private func togglePopover() {
+      if let popover, popover.isShown {
+        popover.close()
+        self.popover = nil
+        refreshTrigger()
+        return
+      }
+      let vc = NSViewController()
+      vc.view = makePopoverContent()
+      let pop = NSPopover()
+      pop.behavior = .transient
+      pop.contentViewController = vc
+      pop.show(relativeTo: trigger.bounds, of: trigger, preferredEdge: .maxY)
+      popover = pop
+      refreshTrigger()
+    }
+
+    private func makePopoverContent() -> NSView {
+      let root = NSStackView()
+      root.orientation = .vertical
+      root.alignment = .leading
+      root.spacing = 10
+      root.translatesAutoresizingMaskIntoConstraints = false
+
+      let input = HaruSearchField(placeholder: String(localized: "Type a date…"))
+      input.onSubmit = { [weak self, weak input] in
+        guard let self, let raw = input?.text,
+          let parsed = HaruDateInputParser.parse(raw, calendar: self.calendar)
+        else { return }
+        self.date = parsed
+        self.onSelect(parsed)
+        self.popover?.close()
+        self.popover = nil
+        self.refreshTrigger()
+      }
+      root.addArrangedSubview(input)
+      input.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+
+      let picker = NSDatePicker()
+      picker.datePickerStyle = .clockAndCalendar
+      picker.datePickerElements = includeTime ? [.yearMonthDay, .hourMinute] : [.yearMonthDay]
+      picker.calendar = calendar
+      picker.dateValue = date ?? Date()
+      picker.target = self
+      picker.action = #selector(handleDatePicked(_:))
+      root.addArrangedSubview(picker)
+
+      if let onClear, date != nil {
+        let clear = HaruButton("Clear date", variant: .ghost, scale: .compact) { [weak self] in
+          self?.date = nil
+          onClear()
+          self?.popover?.close()
+          self?.popover = nil
+          self?.refreshTrigger()
+        }
+        root.addArrangedSubview(clear)
+      }
+
+      let container = NSView()
+      container.addSubview(root)
+      NSLayoutConstraint.activate([
+        container.widthAnchor.constraint(equalToConstant: HaruCalendarMetrics.popoverWidth),
+        root.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: HaruCalendarMetrics.horizontalPadding),
+        root.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -HaruCalendarMetrics.horizontalPadding),
+        root.topAnchor.constraint(equalTo: container.topAnchor, constant: HaruCalendarMetrics.verticalPadding),
+        root.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -HaruCalendarMetrics.verticalPadding),
+      ])
+      return container
+    }
+
+    @objc private func handleDatePicked(_ sender: NSDatePicker) {
+      let picked = includeTime ? sender.dateValue : calendar.startOfDay(for: sender.dateValue)
+      date = picked
+      onSelect(picked)
+      if !includeTime {
+        popover?.close()
+        popover = nil
+        refreshTrigger()
+      }
+    }
+  }
+#else
+  /// Native UIKit inline date trigger presenting a calendar sheet.
+  final class HaruDatePicker: UIView {
+    var date: Date? { didSet { refreshTrigger() } }
+    var onSelect: (Date) -> Void
+    var onClear: (() -> Void)?
+
+    private let label: String
+    private let placeholder: String
+    private let includeTime: Bool
+    private let calendar: Calendar
+    private let accent: UIColor
+    private let trigger: HaruSelectionTrigger
+
+    init(
+      label: String,
+      date: Date?,
+      placeholder: String = "No date",
+      includeTime: Bool = false,
+      variant: HaruInputVariant = .inline,
+      scale: HaruControlScale = .compact,
+      calendar: Calendar = .current,
+      accent: UIColor = HaruColors.accent,
+      onClear: (() -> Void)? = nil,
+      onSelect: @escaping (Date) -> Void
     ) {
-      HaruDatePickerContent(
-        selectedDate: date,
-        configuration: resolvedConfiguration,
-        calendar: calendar,
-        parseDate: parseDate,
-        dayDecoration: dayDecoration,
-        onClear: onClear,
-        onDismiss: { isPresented = false },
-        onSelect: onSelect
-      )
-    }
-  }
-}
-
-// MARK: - HaruDateRangePicker
-
-/// Contiguous date-range picker built on the shared `HaruCalendarView` grid.
-struct HaruDateRangePicker: View {
-  let label: String
-  let range: ClosedRange<Date>?
-  var placeholder: String = "Any dates"
-  var variant: HaruInputVariant = .inline
-  var scale: HaruControlScale = .compact
-  var popoverID: String? = nil
-  var calendar: Calendar = .current
-  var allowedDates: ClosedRange<Date>? = nil
-  var onClear: (() -> Void)? = nil
-  let onSelect: (ClosedRange<Date>) -> Void
-
-  @SwiftUI.State private var isPresented = false
-  @SwiftUI.State private var fallbackID = UUID().uuidString
-  @SwiftUI.State private var state: CalendarSelectionState
-  @SwiftUI.State private var pendingStart: Date? = nil
-  @Environment(\.haruAccent) private var accent
-
-  init(
-    label: String,
-    range: ClosedRange<Date>?,
-    placeholder: String = "Any dates",
-    variant: HaruInputVariant = .inline,
-    scale: HaruControlScale = .compact,
-    popoverID: String? = nil,
-    calendar: Calendar = .current,
-    allowedDates: ClosedRange<Date>? = nil,
-    onClear: (() -> Void)? = nil,
-    onSelect: @escaping (ClosedRange<Date>) -> Void
-  ) {
-    self.label = label
-    self.range = range
-    self.placeholder = placeholder
-    self.variant = variant
-    self.scale = scale
-    self.popoverID = popoverID
-    self.calendar = calendar
-    self.allowedDates = allowedDates
-    self.onClear = onClear
-    self.onSelect = onSelect
-    _state = SwiftUI.State(
-      initialValue: CalendarSelectionState(
-        visibleMonth: range?.lowerBound ?? Date(),
-        selectedRange: range,
-        calendar: calendar
-      )
-    )
-  }
-
-  private var rangeSummary: String {
-    guard let range else { return placeholder }
-    let start = HaruDateInputParser.displayLabel(for: range.lowerBound, calendar: calendar)
-    let end = HaruDateInputParser.displayLabel(for: range.upperBound, calendar: calendar)
-    return start == end ? start : "\(start) – \(end)"
-  }
-
-  var body: some View {
-    PropertyTrigger {
-      state = CalendarSelectionState(
-        visibleMonth: range?.lowerBound ?? Date(),
-        selectedRange: range,
-        calendar: calendar
-      )
-      pendingStart = nil
-      isPresented.toggle()
-    } label: {
-      HaruSelectionTrigger(
+      self.label = label
+      self.date = date
+      self.placeholder = placeholder
+      self.includeTime = includeTime
+      self.calendar = calendar
+      self.accent = accent
+      self.onClear = onClear
+      self.onSelect = onSelect
+      self.trigger = HaruSelectionTrigger(
         accessibilityTitle: label,
-        valueTitle: rangeSummary,
-        isPlaceholder: range == nil,
+        valueTitle: placeholder,
+        isPlaceholder: true,
         systemImage: "calendar",
-        iconColor: range == nil ? HaruColors.textTertiary : accent,
         variant: variant,
-        scale: scale,
-        isActive: isPresented
+        scale: scale
       )
+      super.init(frame: .zero)
+      trigger.onPress = { [weak self] in self?.presentSheet() }
+      trigger.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(trigger)
+      NSLayoutConstraint.activate([
+        trigger.leadingAnchor.constraint(equalTo: leadingAnchor),
+        trigger.trailingAnchor.constraint(equalTo: trailingAnchor),
+        trigger.topAnchor.constraint(equalTo: topAnchor),
+        trigger.bottomAnchor.constraint(equalTo: bottomAnchor),
+      ])
+      refreshTrigger()
     }
-    .buttonStyle(.plain)
-    .haruTooltip(label, description: range == nil ? nil : rangeSummary)
-    .haruAnchoredPopover(
-      id: popoverID ?? fallbackID,
-      isPresented: $isPresented
-    ) {
-      VStack(alignment: .leading, spacing: 10) {
-        HStack {
-          let activeRange = state.selectedRange
-          Text(
-            activeRange.map { "Start: \(shortLabel($0.lowerBound))" }
-              ?? (pendingStart.map { "Start: \(shortLabel($0))" } ?? "Select start date")
-          )
-          .font(HaruTypography.supporting)
-          .foregroundStyle(HaruColors.textSecondary)
 
-          Spacer()
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-          if let activeRange {
-            Text("End: \(shortLabel(activeRange.upperBound))")
-              .font(HaruTypography.supporting)
-              .foregroundStyle(HaruColors.textSecondary)
-          }
+    private func refreshTrigger() {
+      trigger.valueTitle = date.map {
+        HaruDateInputParser.displayLabel(for: $0, includeTime: includeTime, calendar: calendar)
+      } ?? placeholder
+      trigger.isPlaceholder = date == nil
+      trigger.iconColor = date == nil ? HaruColors.textTertiary : accent
+    }
+
+    private func presentSheet() {
+      guard let presenter = nearestViewController() else { return }
+      let sheet = UIViewController()
+      sheet.view.backgroundColor = HaruColors.surfacePopover
+
+      let root = UIStackView()
+      root.axis = .vertical
+      root.spacing = 12
+      root.translatesAutoresizingMaskIntoConstraints = false
+
+      let picker = UIDatePicker()
+      picker.preferredDatePickerStyle = .inline
+      picker.datePickerMode = includeTime ? .dateAndTime : .date
+      picker.calendar = calendar
+      picker.date = date ?? Date()
+      picker.tintColor = accent
+      picker.addAction(UIAction { [weak self, weak picker, weak sheet] _ in
+        guard let self, let picker else { return }
+        let picked = self.includeTime ? picker.date : self.calendar.startOfDay(for: picker.date)
+        self.date = picked
+        self.onSelect(picked)
+        if !self.includeTime {
+          sheet?.dismiss(animated: true)
         }
+      }, for: .valueChanged)
+      root.addArrangedSubview(picker)
 
-        HaruCalendarView(
-          calendar: calendar,
-          allowedDates: allowedDates,
-          state: $state
-        ) { picked in
-          let day = calendar.startOfDay(for: picked)
-          if let start = pendingStart {
-            let finalRange = start <= day ? start...day : day...start
-            state.selectedRange = finalRange
-            state.selectedDate = nil
-            pendingStart = nil
-            onSelect(finalRange)
-            isPresented = false
-          } else {
-            pendingStart = day
-            state.selectedDate = day
-            state.selectedRange = nil
-          }
+      if let onClear, date != nil {
+        let clear = HaruButton("Clear date", variant: .ghost, scale: .compact) { [weak self, weak sheet] in
+          self?.date = nil
+          onClear()
+          sheet?.dismiss(animated: true)
         }
-
-        if let onClear, range != nil {
-          Divider().overlay(HaruColors.borderSubtle)
-          HaruButton("Clear dates") {
-            onClear()
-            isPresented = false
-          }
-          .buttonStyle(.haru(.ghost, scale: .compact))
-        }
+        root.addArrangedSubview(clear)
       }
-      .padding(.horizontal, HaruCalendarMetrics.horizontalPadding)
-      .padding(.vertical, HaruCalendarMetrics.verticalPadding)
-      #if os(macOS)
-        .frame(width: HaruCalendarMetrics.popoverWidth)
-      #else
-        .frame(maxWidth: .infinity)
-      #endif
-    }
-  }
 
-  private func shortLabel(_ date: Date) -> String {
-    let formatter = DateFormatter()
-    formatter.calendar = calendar
-    formatter.locale = calendar.locale ?? .current
-    formatter.timeZone = calendar.timeZone
-    formatter.setLocalizedDateFormatFromTemplate("MMMd")
-    return formatter.string(from: date)
-  }
-}
-
-// MARK: - HaruDurationField
-
-/// Inline duration selector accepting compact expressions ("90m", "1h 30m", "2h") and quick presets.
-/// Stores normalized integer minutes rather than formatted strings.
-struct HaruDurationField: View {
-  let label: String
-  let minutes: Int?
-  var placeholder: String = "No estimate"
-  var presets: [Int] = [15, 30, 45, 60, 120]
-  var variant: HaruInputVariant = .inline
-  var scale: HaruControlScale = .compact
-  var popoverID: String? = nil
-  var onClear: (() -> Void)? = nil
-  let onCommit: (Int) -> Void
-
-  @SwiftUI.State private var isPresented = false
-  @SwiftUI.State private var draft = ""
-  @SwiftUI.State private var error: String? = nil
-  @SwiftUI.State private var fallbackID = UUID().uuidString
-  @Environment(\.haruAccent) private var accent
-
-  var body: some View {
-    PropertyTrigger {
-      draft = minutes.map { HaruDurationParser.format(minutes: $0) } ?? ""
-      error = nil
-      isPresented.toggle()
-    } label: {
-      HaruSelectionTrigger(
-        accessibilityTitle: label,
-        valueTitle: minutes.map { HaruDurationParser.format(minutes: $0) } ?? placeholder,
-        isPlaceholder: minutes == nil,
-        systemImage: "clock",
-        iconColor: minutes == nil ? HaruColors.textTertiary : accent,
-        variant: variant,
-        scale: scale,
-        isActive: isPresented
-      )
-    }
-    .buttonStyle(.plain)
-    .haruTooltip(label, description: minutes.map { HaruDurationParser.format(minutes: $0) })
-    .haruAnchoredPopover(
-      id: popoverID ?? fallbackID,
-      isPresented: $isPresented
-    ) {
-      VStack(alignment: .leading, spacing: 10) {
-        PopoverField(text: $draft, placeholder: "e.g. 45m, 1h 30m, 2h", label: label, inline: true) {
-          commitDraft()
-        }
-        .haruInputChrome(variant: .subtle, scale: .compact)
-
-        if let error { HaruFieldMessage(validation: .error(error)) }
-
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
-          ForEach(presets, id: \.self) { preset in
-            let selected = minutes == preset
-            let title = HaruDurationParser.format(minutes: preset)
-            Button {
-              onCommit(preset)
-              isPresented = false
-            } label: {
-              Text(title)
-                .font(selected ? HaruTypography.compactControlMedium : HaruTypography.compactControl)
-                .foregroundStyle(selected ? accent : HaruColors.textPrimary)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: 28)
-                .background(
-                  selected ? accent.opacity(0.14) : HaruColors.surfaceInput,
-                  in: RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
-                )
-                .overlay(
-                  RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
-                    .strokeBorder(selected ? accent.opacity(0.45) : HaruColors.borderSubtle, lineWidth: HaruMetrics.borderWidth)
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-          }
-        }
-
-        Divider().overlay(HaruColors.borderSubtle)
-        HStack {
-          if let onClear, minutes != nil {
-            Button(String(localized: "Clear")) {
-              onClear()
-              isPresented = false
-            }
-            .buttonStyle(.haru(.ghost, scale: .compact))
-          }
-          Spacer(minLength: 0)
-          Button(String(localized: "Apply")) {
-            commitDraft()
-          }
-          .buttonStyle(.haru(.primary, scale: .compact))
-          .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
+      sheet.view.addSubview(root)
+      NSLayoutConstraint.activate([
+        root.leadingAnchor.constraint(equalTo: sheet.view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+        root.trailingAnchor.constraint(equalTo: sheet.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+        root.topAnchor.constraint(equalTo: sheet.view.safeAreaLayoutGuide.topAnchor, constant: 16),
+      ])
+      sheet.modalPresentationStyle = .pageSheet
+      if let detent = sheet.sheetPresentationController {
+        detent.detents = [.medium(), .large()]
       }
-      .padding(12)
-      .frame(width: 248)
+      presenter.present(sheet, animated: true)
     }
-  }
 
-  private func commitDraft() {
-    guard let parsed = HaruDurationParser.parseMinutes(draft) else {
-      error = "Use formats like 30m, 1h 30m, or 2h."
-      return
-    }
-    error = nil
-    onCommit(parsed)
-    isPresented = false
-  }
-}
-
-struct HaruClockSelectors: View {
-  @Binding var draftTime: DateComponents
-  var calendar = Calendar.current
-  @Environment(\.locale) private var locale
-
-  var body: some View {
-    let hour = draftTime.hour ?? 0
-    let usesPeriod = locale.hourCycle == .oneToTwelve || locale.hourCycle == .zeroToEleven
-    let hours = usesPeriod ? 12 : 24
-    return HStack(spacing: 2) {
-      HaruSelect(
-        label: "Hour", selection: hour % hours,
-        options: (0..<hours).map { index in
-          let number = index == 0 && usesPeriod ? 12 : index
-          return .init(id: index, title: number.formatted(.number.locale(locale)))
-        }, popoverWidth: 100, allowNesting: true
-      ) { draftTime.hour = hour / hours * hours + $0 }
-      Text(":")
-      HaruSelect(
-        label: "Minute", selection: draftTime.minute ?? 0,
-        options: (0..<60).map {
-          .init(id: $0, title: $0.formatted(.number.precision(.integerLength(2)).locale(locale)))
-        }, popoverWidth: 100, allowNesting: true
-      ) { draftTime.minute = $0 }
-      if usesPeriod {
-        HaruSelect(
-          label: "AM or PM", selection: hour / 12,
-          options: [.init(id: 0, title: calendar.amSymbol), .init(id: 1, title: calendar.pmSymbol)],
-          popoverWidth: 100, allowNesting: true
-        ) { draftTime.hour = hour % 12 + $0 * 12 }
+    private func nearestViewController() -> UIViewController? {
+      var responder: UIResponder? = next
+      while let current = responder {
+        if let vc = current as? UIViewController { return vc }
+        responder = current.next
       }
+      return nil
     }
-    .monospacedDigit()
   }
-
-}
+#endif

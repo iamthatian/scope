@@ -1,22 +1,20 @@
 #if TASKS && os(iOS)
-import SwiftUI
 import UIKit
 
 /// Horizontal reuse and snapping are independent of the vertical card list.
 /// A column keeps its identity when moving to a new position or hiding peers.
-struct PhoneBoardColumns: UIViewRepresentable {
+@MainActor struct PhoneBoardColumns {
   enum Key: Hashable { case column(String), hidden }
   let columns: [TaskBoardColumn]
   let concealed: [TaskBoardColumn]
   let width: CGFloat
-  @Binding var first: String?
-  let board: TaskBoard
+  let first: String?
+  weak var board: TaskBoard?
   let expanded: Bool
   let destination: TaskDropDestination?
   let suppressed: Set<UUID>
 
-  func makeCoordinator() -> Coordinator { Coordinator() }
-  func makeUIView(context: Context) -> UICollectionView {
+  static func makeCollection(source: Coordinator) -> UICollectionView {
     let layout = SnapLayout()
     layout.scrollDirection = .horizontal
     layout.minimumLineSpacing = 12
@@ -27,9 +25,8 @@ struct PhoneBoardColumns: UIViewRepresentable {
     view.allowsSelection = false
     view.isDirectionalLockEnabled = true
     view.contentInsetAdjustmentBehavior = .never
-    view.delegate = context.coordinator
+    view.delegate = source
     view.register(BoardColumnCell.self, forCellWithReuseIdentifier: "column")
-    let source = context.coordinator
     source.data = UICollectionViewDiffableDataSource<Int, Key>(collectionView: view) {
       [weak source] view, path, key in
       let cell = view.dequeueReusableCell(withReuseIdentifier: "column", for: path)
@@ -37,12 +34,6 @@ struct PhoneBoardColumns: UIViewRepresentable {
       return cell
     }
     return view
-  }
-
-  func updateUIView(_ view: UICollectionView, context: Context) {
-    view.semanticContentAttribute = context.environment.layoutDirection == .rightToLeft ? .forceRightToLeft : .forceLeftToRight
-    context.coordinator.update(self, in: view, enabled: context.environment.isEnabled,
-      tips: context.environment.haruTooltipCoordinator)
   }
 
   private final class SnapLayout: UICollectionViewFlowLayout {
@@ -135,7 +126,7 @@ struct PhoneBoardColumns: UIViewRepresentable {
       guard let leading, let path = view.indexPath(for: leading),
         case .column(let id) = data.itemIdentifier(for: path) else { return }
       revealed = id
-      configuration?.first = id
+      configuration?.board?.firstColumn = id
     }
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { remember(scrollView) }
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -151,7 +142,7 @@ private final class BoardColumnCell: UICollectionViewCell, UIDropInteractionDele
   private let header = PhoneTaskHeader()
   private let rows = PhoneTaskCells<Item>()
   private let list: UICollectionView
-  private var board: TaskBoard?
+  private weak var board: TaskBoard?
   private var column: TaskBoardColumn?
   private var identity: PhoneBoardColumns.Key?
 
@@ -183,7 +174,7 @@ private final class BoardColumnCell: UICollectionViewCell, UIDropInteractionDele
   }
 
   func configure(_ configuration: PhoneBoardColumns, _ column: TaskBoardColumn?, enabled: Bool, tips: TooltipCoordinator?) {
-    let board = configuration.board
+    guard let board = configuration.board else { return }
     let w = board.w
     let key = column.map { PhoneBoardColumns.Key.column($0.id) } ?? .hidden
     if identity != key { list.contentOffset = .zero }
@@ -204,18 +195,19 @@ private final class BoardColumnCell: UICollectionViewCell, UIDropInteractionDele
       header.add.isHidden = false
       header.add.accessibilityLabel = String(localized: "Hidden columns")
       header.add.setImage(UIImage(systemName: configuration.expanded ? "chevron.down" : "chevron.forward"), for: .normal)
-      header.addAction = { board.expandedHiddenColumns.toggle() }
+      header.addAction = { [weak board] in board?.expandedHiddenColumns.toggle() }
       let items = configuration.expanded ? hidden.map { Item.concealed($0.id) } : []
-      rows.update(list, sections: [items]) { item, _ in
+      rows.update(list, sections: [items]) { [weak board] item, _ in
+        guard let board else { return UIView() }
         guard case .concealed(let id) = item, let target = hidden.first(where: { $0.id == id }) else { return UIView() }
         var style = UIButton.Configuration.gray()
         style.title = target.title + "  " + (board.cards[id]?.count ?? 0).formatted()
         style.image = UIImage(systemName: "eye")
         style.imagePadding = 8
         style.contentInsets = .init(top: 10, leading: 10, bottom: 10, trailing: 10)
-        let button = UIButton(configuration: style, primaryAction: UIAction { _ in
+        let button = UIButton(configuration: style, primaryAction: UIAction { [weak board] _ in
           w.hiddenBoardColumnIDs.remove(id)
-          board.firstColumn = id
+          board?.firstColumn = id
         })
         button.accessibilityHint = String(localized: "Show column")
         return button
@@ -225,9 +217,9 @@ private final class BoardColumnCell: UICollectionViewCell, UIDropInteractionDele
     let cards = board.cards[column.id] ?? []
     header.count.text = cards.count.formatted()
     header.options.menu = UIMenu(children: [
-      UIAction(title: String(localized: "Hide column"), image: UIImage(systemName: "eye.slash")) { _ in
+      UIAction(title: String(localized: "Hide column"), image: UIImage(systemName: "eye.slash")) { [weak board] _ in
         w.hiddenBoardColumnIDs.insert(column.id)
-        board.expandedHiddenColumns = true
+        board?.expandedHiddenColumns = true
       }
     ])
     let stages = w.currentProject.map { w.catalog.effectiveStages(for: $0.id) } ?? Stage.standard
@@ -235,7 +227,7 @@ private final class BoardColumnCell: UICollectionViewCell, UIDropInteractionDele
       || (column.stage != nil && !stages.contains(where: { $0.id == column.id }))
     header.add.setImage(UIImage(systemName: "plus"), for: .normal)
     header.add.accessibilityLabel = "Add to " + column.title
-    header.addAction = { w.openComposer(board.columnContext(column)) }
+    header.addAction = { [weak board] in if let board { w.openComposer(board.columnContext(column)) } }
 
     let lane = board.lanes
     let groups = Dictionary(grouping: cards) { slot -> String in
@@ -259,7 +251,8 @@ private final class BoardColumnCell: UICollectionViewCell, UIDropInteractionDele
     }
     if let destination, destination.anchorID == nil { items.append(.gap) }
     let properties = w.boardProperties
-    rows.update(list, sections: [items]) { item, reused in
+    rows.update(list, sections: [items]) { [weak board] item, reused in
+      guard let board else { return UIView() }
       switch item {
       case .lane(let name):
         let label = reused as? UILabel ?? UILabel()
@@ -277,10 +270,10 @@ private final class BoardColumnCell: UICollectionViewCell, UIDropInteractionDele
         let row = group[index].task
         let card = reused as? PhoneBoardCard ?? PhoneBoardCard()
         let source = TaskInlineProperties(w: w, row: row, properties: properties, columnStage: column.stage)
-        card.update(source, enabled: enabled, tips: tips) { board.open(row) }
+        card.update(source, enabled: enabled, tips: tips) { [weak board] in board?.open(row) }
         card.scope = board.dragScope
         card.dragRows = { [row] }
-        card.menu = { board.menu(row, within: group, column: column) }
+        card.menu = { [weak board] in board?.menu(row, within: group, column: column) ?? UIMenu() }
         card.suppressed = configuration.suppressed.contains(id)
         if !card.suppressed { card.alpha = row.completed != nil || row.canceled != nil ? 0.62 : 1 }
         return card

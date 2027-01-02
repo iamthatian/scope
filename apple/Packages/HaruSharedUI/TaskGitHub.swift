@@ -1,5 +1,10 @@
 #if TASKS
-  import SwiftUI
+import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
   // Restrict requests to the canonical REST endpoint for this issue or pull request.
   struct GitHubReference: Equatable {
@@ -117,221 +122,37 @@
     }
   }
 
-  struct GitHubLinkEditor: View {
-    @ObservedObject var w: TaskList
-    let row: Todo
-    @PlanningState var address: String
-    @EnvironmentObject private var watcher: GitHubWatcher
-    @AppStorage("haru.tasks.github.poll") private var polling = false
-    var current: Todo { w.item(row.id) ?? row }
-    @PlanningState private var result: GitHubReference.Result?
-    @PlanningState private var message: String?
-    @PlanningState private var token = ""
-    @PlanningState private var connected = false
-    @PlanningState private var busy = false
-    @Environment(\.dismiss) private var dismiss
-    var body: some View {
-      VStack(alignment: .leading, spacing: 12) {
-        VStack(alignment: .leading, spacing: 6) {
-          Text("Issue or pull request URL")
-            .font(HaruTypography.sectionCaption)
-            .foregroundStyle(HaruColors.textSecondary)
-          HaruTextField(
-            title: "GitHub issue or pull request URL",
-            text: $address,
-            placeholder: "https://github.com/owner/repo/issues/123",
-            variant: .form,
-            scale: .regular,
-            leadingIcon: "link",
-            showClearButton: true
-          )
-          .onChange(of: address) {
-            result = nil
-            message = nil
-            token = ""
-            connected = false
-          }
-        }
 
-        if let ref = GitHubReference(address) {
-          HStack(spacing: 10) {
-            Link(destination: ref.url) {
-              Label(ref.label, systemImage: "arrow.up.right.square")
-                .font(HaruTypography.controlMedium)
-            }
-            Spacer(minLength: 0)
-            if current.githubURL != ref.url.absoluteString {
-              HaruButton("Save link") { save(ref.url.absoluteString) }
-                .buttonStyle(.haru(.primary, scale: .compact))
-            } else {
-              HaruButton(busy ? "Checking…" : "Refresh status") { refresh(ref) }
-                .buttonStyle(.haru(.secondary, scale: .compact, isPending: busy))
-                .disabled(busy)
-                .task(id: ref.url) {
-                  do {
-                    connected = try GitHubAccess.token(ref.repository) != nil
-                    if connected { refresh(ref) }
-                  } catch { message = error.localizedDescription }
-                }
-            }
-          }
-
-          if current.githubURL == ref.url.absoluteString {
-            Divider().overlay(HaruColors.borderSubtle)
-
-            DisclosureGroup(
-              connected ? "Connected to " + ref.repository : "Private repository access"
-            ) {
-              VStack(alignment: .leading, spacing: 8) {
-                if connected {
-                  HaruButton("Disconnect repository", role: .destructive) {
-                    do {
-                      try GitHubAccess.set(nil, for: ref.repository)
-                      watcher.invalidate()
-                      connected = false
-                      result = nil
-                      message = nil
-                    } catch { message = error.localizedDescription }
-                  }
-                  .buttonStyle(.haru(.destructive, scale: .compact))
-                  .disabled(busy)
-                } else {
-                  Text(
-                    "Use a fine-grained token with read access to Issues or Pull requests for this repository. It stays in this device’s Keychain."
-                  )
-                  .font(HaruTypography.supporting)
-                  .foregroundStyle(HaruColors.textSecondary)
-                  .fixedSize(horizontal: false, vertical: true)
-                  HaruSecureField(
-                    title: "GitHub token",
-                    text: $token,
-                    placeholder: "ghp_…",
-                    variant: .form,
-                    allowReveal: true
-                  )
-                  .autocorrectionDisabled()
-                  HaruButton("Verify and connect") { refresh(ref, connecting: true) }
-                    .buttonStyle(.haru(.primary, scale: .compact, isPending: busy))
-                    .disabled(busy || token.isEmpty)
-                }
-              }
-              .padding(.top, 6)
-            }
-
-            if current.recurrence == nil {
-              HaruSwitch(
-                title: "Watch status changes",
-                isOn: Binding(
-                  get: { current.githubWatch == true },
-                  set: { on in
-                    var updated = current
-                    updated.githubWatch = on
-                    w.save(updated)
-                    if on && polling { refresh(ref) }
-                  }),
-                scale: .compact
-              )
-              .disabled(busy)
-
-              if current.githubWatch == true {
-                HaruSwitch(title: "Refresh watched links on this device", isOn: $polling, scale: .compact)
-                if let state = current.githubState {
-                  HaruPropertyRow(label: "Recorded status", labelWidth: 110) {
-                    Text(state.capitalized)
-                      .font(HaruTypography.compactControlMedium)
-                      .foregroundStyle(HaruColors.textPrimary)
-                  }
-                }
-                if let date = watcher.checked[row.id] {
-                  Text("Checked " + date.formatted(date: .abbreviated, time: .shortened))
-                    .font(HaruTypography.supporting)
-                    .foregroundStyle(HaruColors.textTertiary)
-                }
-                if let error = watcher.errors[row.id] {
-                  HaruFieldMessage(validation: .warning(error))
-                }
-                Text(
-                  "Refreshes about every 15 minutes while Tasks is active. Set merge and issue actions in Project overview → Workflow."
-                )
-                .font(HaruTypography.supporting)
-                .foregroundStyle(HaruColors.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-              }
-            }
-
-            if let result {
-              VStack(alignment: .leading, spacing: 6) {
-                Text(result.title)
-                  .font(HaruTypography.controlMedium)
-                  .foregroundStyle(HaruColors.textPrimary)
-                  .fixedSize(horizontal: false, vertical: true)
-                Text(result.merged == true ? "Merged" : result.state.capitalized)
-                  .font(HaruTypography.supporting)
-                  .foregroundStyle(HaruColors.textSecondary)
-                if result.resolved && current.completed == nil && current.canceled == nil {
-                  HaruButton("Complete linked task") { if w.change([current], "toggle") { dismiss() } }
-                    .buttonStyle(.haru(.primary, scale: .compact))
-                }
-              }
-              .padding(10)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .background(HaruColors.surfaceInput, in: RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous))
-            }
-          }
-        } else if !address.isEmpty {
-          HaruFieldMessage(validation: .warning("Use a github.com issue or pull request link."))
-        }
-
-        if let message {
-          HaruFieldMessage(validation: .error(message))
-        }
-
-        if row.githubURL != nil {
-          HaruButton("Remove link", role: .destructive) { save(nil) }
-            .buttonStyle(.haru(.destructive, scale: .compact))
-        }
-
-        Text("Connected repositories refresh when you open this link. The task body stays private.")
-          .font(HaruTypography.supporting)
-          .foregroundStyle(HaruColors.textTertiary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+extension TaskForm {
+  func editGitHub(_ w: TaskList, row: Todo, done: @escaping () -> Void) {
+    var address = row.githubURL ?? ""
+    text("Issue or pull request URL", value: address) { address = $0 }
+    func save(_ url: String?) {
+      guard var current = w.item(row.id), current.githubURL == row.githubURL else { return }
+      current.githubURL = url
+      current.githubWatch = nil
+      current.githubState = nil
+      w.save(current)
+      if !w.hasDrafts { done() }
     }
-    func refresh(_ ref: GitHubReference, connecting: Bool = false) {
-      guard !busy else { return }
-      let snapshot = current
-      busy = true
-      message = nil
-      result = nil
-      let input = token.trimmingCharacters(in: .whitespacesAndNewlines)
-      token = ""
-      Task {
-        defer { busy = false }
-        do {
-          let credential = try connecting ? input : GitHubAccess.token(ref.repository)
-          let update = try await ref.check(token: credential)
-          guard ref == GitHubReference(address), w.item(row.id)?.githubURL == ref.url.absoluteString
-          else { return }
-          if connecting {
-            try GitHubAccess.set(input, for: ref.repository)
-            watcher.invalidate()
-          }
-          if snapshot.githubWatch == true { watcher.accept(update.status, for: snapshot, in: w) }
-          connected = credential != nil
-          result = update
-        } catch { if ref == GitHubReference(address) { message = error.localizedDescription } }
-      }
+    button("Link", primary: true) { [weak self] in
+      guard let ref = GitHubReference(address) else { self?.label("Enter a GitHub issue or pull request link."); return }
+      save(ref.url.absoluteString)
     }
-    func save(_ value: String?) {
-      guard var updated = w.item(row.id), updated.githubURL == row.githubURL else {
-        w.error = "Task changed. Reopen it to edit the link."
-        return
+    if let url = row.githubURL, let ref = GitHubReference(url) {
+      button("Refresh status") { [weak self] in
+        Task {
+          do {
+            let status = try await ref.check(token: GitHubAccess.token(ref.repository))
+            self?.label(status.status)
+          } catch { self?.label(error.localizedDescription) }
+        }
       }
-      updated.githubURL = value
-      updated.githubState = nil
-      updated.githubWatch = nil
-      w.save(updated)
-      if !w.hasDrafts { dismiss() }
+      button(row.githubWatch == true ? "Stop watching" : "Watch status") {
+        if var current = w.item(row.id) { current.githubWatch = current.githubWatch != true; w.save(current); done() }
+      }
+      button("Remove link") { save(nil) }
     }
   }
+}
 #endif

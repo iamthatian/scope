@@ -1,5 +1,6 @@
 #if TASKS
-  import SwiftUI
+  import Combine
+  import Foundation
 
   // No callback server. The watch flag and observed status sync, the token,
   // response validators and permission to poll stay on this device.
@@ -103,22 +104,6 @@
           }
         }
       }
-    }
-  }
-  struct GitHubRefresh: ViewModifier {
-    @ObservedObject var w: TaskList
-    private var watcher: GitHubWatcher { w.githubWatcher }
-    @AppStorage("haru.tasks.github.poll") private var enabled = false
-    @Environment(\.scenePhase) private var phase
-    func body(content: Content) -> some View {
-      content.environmentObject(watcher)
-        .task(id: enabled && phase == .active) {
-          guard enabled, phase == .active else { return }
-          while !Task.isCancelled {
-            await watcher.refresh(w)
-            do { try await Task.sleep(for: .seconds(60)) } catch { return }
-          }
-        }
     }
   }
 #endif

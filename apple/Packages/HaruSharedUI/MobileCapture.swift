@@ -1,18 +1,43 @@
 #if os(iOS)
-  import SwiftUI
   import UIKit
   import VisionKit
   import PencilKit
 
-  private struct Scanner: UIViewControllerRepresentable {
-    let finish: (Result<Data, Error>?) -> Void
-    func makeCoordinator() -> Delegate { Delegate(finish) }
-    func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
-      let camera = VNDocumentCameraViewController()
-      camera.delegate = context.coordinator
-      return camera
+  final class MobileCapture: UIButton {
+    private var scanner: Delegate?
+    init(owner: UIViewController, insert: @escaping (Data, String) -> Void, failed: @escaping (String) -> Void) {
+      super.init(frame: .zero)
+      var style = UIButton.Configuration.tinted()
+      style.title = String(localized: "Scan or draw")
+      style.image = UIImage(systemName: "pencil.and.scribble")
+      style.imagePadding = 8
+      configuration = style
+      var actions: [UIAction] = []
+      if VNDocumentCameraViewController.isSupported {
+        actions.append(UIAction(title: String(localized: "Scan document"), image: UIImage(systemName: "doc.viewfinder")) { [weak owner, weak self] _ in
+          guard let self, let owner else { return }
+          let camera = VNDocumentCameraViewController()
+          scanner = Delegate { [weak self, weak camera] result in
+            camera?.dismiss(animated: true)
+            self?.scanner = nil
+            do { if let data = try result?.get() { insert(data, "Scan.pdf") } }
+            catch { failed(error.localizedDescription) }
+          }
+          camera.delegate = scanner
+          camera.modalPresentationStyle = .fullScreen
+          owner.present(camera, animated: true)
+        })
+      }
+      actions.append(UIAction(title: String(localized: "Sketch"), image: UIImage(systemName: "pencil.tip")) { [weak owner] _ in
+        let editor = HandwritingEditor { _, preview in insert(preview, "Sketch.png") }
+        let navigation = UINavigationController(rootViewController: editor)
+        navigation.modalPresentationStyle = .fullScreen
+        owner?.present(navigation, animated: true)
+      })
+      menu = UIMenu(children: actions)
+      showsMenuAsPrimaryAction = true
     }
-    func updateUIViewController(_ controller: VNDocumentCameraViewController, context: Context) {}
+    required init?(coder: NSCoder) { nil }
     final class Delegate: NSObject, VNDocumentCameraViewControllerDelegate {
       let finish: (Result<Data, Error>?) -> Void
       init(_ done: @escaping (Result<Data, Error>?) -> Void) { finish = done }
@@ -48,27 +73,7 @@
       }
     }
   }
-  private struct SketchSurface: UIViewRepresentable {
-    let canvas: PKCanvasView
-    func makeUIView(context: Context) -> PKCanvasView {
-      canvas.drawingPolicy = .anyInput
-      canvas.maximumSupportedContentVersion = .version2
-      let bounds = canvas.drawing.bounds.isEmpty ? CGRect.zero : canvas.drawing.bounds
-      canvas.contentSize = CGSize(width: max(1024, bounds.maxX + 32),
-                                  height: max(1366, bounds.maxY + 32))
-      canvas.tool = PKInkingTool(.pen, color: UIColor(HaruColors.canvasInk), width: 3)
-      canvas.overrideUserInterfaceStyle = .light
-      canvas.backgroundColor = UIColor(HaruColors.canvasPaper)
-      return canvas
-    }
-    func updateUIView(_ view: PKCanvasView, context: Context) {}
-  }
-  @MainActor private final class CaptureSession: ObservableObject {
-    @Published var scan = false
-    @Published var sketch = false
-  }
-
-  @MainActor private final class InkSession: ObservableObject {
+  @MainActor private final class InkSession {
     let canvas = PKCanvasView()
     init(_ drawing: PKDrawing) {
       canvas.maximumSupportedContentVersion = .version2
@@ -82,95 +87,76 @@
       let format = UIGraphicsImageRendererFormat()
       format.scale = min(2, 2048 / max(box.width, box.height))
       return UIGraphicsImageRenderer(size: box.size, format: format).image { context in
-        UIColor(HaruColors.canvasPaper).setFill()
+        HaruColors.canvasPaper.setFill()
         context.fill(CGRect(origin: .zero, size: box.size))
         drawing.image(from: box, scale: format.scale).draw(at: .zero)
       }.pngData()
     }
   }
-  struct MobileCapture: View {
-    let insert: (Data, String) -> Void
-    let failed: (String) -> Void
-    @StateObject private var state = CaptureSession()
-    var body: some View {
-      HaruActionPopover {
-        if VNDocumentCameraViewController.isSupported {
-          HaruButton("Scan document", systemImage: "doc.viewfinder") { state.scan = true }
-        }
-        HaruButton("Sketch", systemImage: "pencil.tip") {
-          state.sketch = true
-        }
-      } label: {
-        Label("Scan or draw", systemImage: "pencil.and.scribble")
-      }
-      .haruTooltip(String(localized: "Scan or draw"))
-      .fullScreenCover(isPresented: $state.scan) {
-        Scanner { result in
-          state.scan = false
-          do { if let data = try result?.get() { insert(data, "Scan.pdf") } } catch {
-            failed(error.localizedDescription)
-          }
-        }.ignoresSafeArea()
-      }
-      .fullScreenCover(isPresented: $state.sketch) {
-        HandwritingEditor { _, preview in insert(preview, "Sketch.png") }
-      }
-    }
-  }
-
-  struct HandwritingEditor: View {
-    @Environment(\.dismiss) private var dismiss
-    @StateObject private var state: InkSession
-    @GraphState private var failure: String?
-    let commit: (PKDrawing, Data) throws -> Void
-
+  final class HandwritingEditor: UIViewController {
+    private let state: InkSession
+    private let commit: (PKDrawing, Data) throws -> Void
     init(drawing: PKDrawing = PKDrawing(), commit: @escaping (PKDrawing, Data) throws -> Void) {
-      _state = StateObject(wrappedValue: InkSession(drawing))
+      state = InkSession(drawing)
       self.commit = commit
+      super.init(nibName: nil, bundle: nil)
+      isModalInPresentation = true
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func loadView() {
+      let canvas = state.canvas
+      canvas.drawingPolicy = .anyInput
+      let bounds = canvas.drawing.bounds.isEmpty ? CGRect.zero : canvas.drawing.bounds
+      canvas.contentSize = CGSize(width: max(1024, bounds.maxX + 32), height: max(1366, bounds.maxY + 32))
+      canvas.tool = PKInkingTool(.pen, color: HaruColors.canvasInk, width: 3)
+      canvas.overrideUserInterfaceStyle = .light
+      canvas.backgroundColor = HaruColors.canvasPaper
+      view = canvas
+    }
+    override func viewDidLoad() {
+      super.viewDidLoad()
+      title = String(localized: "Sketch")
+      navigationItem.largeTitleDisplayMode = .never
+      navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .cancel, primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
+      navigationItem.rightBarButtonItem = UIBarButtonItem(primaryAction: UIAction(title: String(localized: "Attach")) { [weak self] _ in self?.save() })
+      let canvas = state.canvas
+      func tool(_ title: String, _ image: String, _ action: @escaping (PKCanvasView) -> Void) -> UIBarButtonItem {
+        let item = UIBarButtonItem(image: UIImage(systemName: image), primaryAction: UIAction { [weak canvas] _ in
+          if let canvas { action(canvas) }
+        })
+        item.accessibilityLabel = title
+        return item
+      }
+      let colors = HighlightShade.allCases.map { shade in
+        UIAction(title: shade.rawValue.capitalized) { [weak canvas] _ in canvas?.tool = PKInkingTool(.marker, color: shade.color, width: 18) }
+      }
+      let marker = UIBarButtonItem(image: UIImage(systemName: "highlighter"), menu: UIMenu(children: colors))
+      marker.accessibilityLabel = String(localized: "Highlighter")
+      toolbarItems = [
+        tool(String(localized: "Pen"), "pencil.tip") { $0.tool = PKInkingTool(.pen, color: HaruColors.canvasInk, width: 3) },
+        .flexibleSpace(),
+        tool(String(localized: "Pencil"), "pencil") { $0.tool = PKInkingTool(.pencil, color: HaruColors.canvasInk, width: 5) },
+        .flexibleSpace(), marker, .flexibleSpace(),
+        tool(String(localized: "Eraser"), "eraser") { $0.tool = PKEraserTool(.bitmap) },
+        .flexibleSpace(), tool(String(localized: "Undo"), "arrow.uturn.backward") { $0.undoManager?.undo() },
+        .flexibleSpace(), tool(String(localized: "Redo"), "arrow.uturn.forward") { $0.undoManager?.redo() }
+      ]
+      navigationController?.setToolbarHidden(false, animated: false)
     }
 
-    var body: some View {
-      NavigationStack {
-        SketchSurface(canvas: state.canvas)
-          .navigationTitle("Sketch")
-          .navigationBarTitleDisplayMode(.inline)
-          .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-              HaruButton("Cancel") { dismiss() }
-            }
-            ToolbarItemGroup(placement: .bottomBar) {
-              HaruButton("Pen") {
-                state.canvas.tool = PKInkingTool(.pen, color: UIColor(HaruColors.canvasInk), width: 3)
-              }
-              HaruButton("Pencil") {
-                state.canvas.tool = PKInkingTool(.pencil, color: UIColor(HaruColors.canvasInk), width: 5)
-              }
-              Menu {
-                ForEach(HighlightShade.allCases, id: \.self) { shade in
-                  Button(shade.rawValue.capitalized) {
-                    state.canvas.tool = PKInkingTool(.marker, color: shade.color, width: 18)
-                  }
-                }
-              } label: { Label("Highlighter", systemImage: "highlighter") }
-              HaruButton("Eraser") { state.canvas.tool = PKEraserTool(.bitmap) }
-              HaruButton("Undo") { state.canvas.undoManager?.undo() }
-              HaruButton("Redo") { state.canvas.undoManager?.redo() }
-            }
-            ToolbarItem(placement: .confirmationAction) {
-              HaruButton("Attach") {
-                if let data = state.image() {
-                  do {
-                    try commit(state.canvas.drawing, data)
-                    dismiss()
-                  } catch { failure = error.localizedDescription }
-                } else { failure = String(localized: "Could not encode the drawing") }
-              }
-            }
-          }
-      }.interactiveDismissDisabled()
-        .alert("Could not save drawing", isPresented: Binding(
-          get: { failure != nil }, set: { if !$0 { failure = nil } }
-        )) { Button("OK") { failure = nil } } message: { Text(failure ?? "") }
+    private func save() {
+      let message: String
+      if let data = state.image() {
+        do {
+          try commit(state.canvas.drawing, data)
+          dismiss(animated: true)
+          return
+        } catch { message = error.localizedDescription }
+      } else { message = String(localized: "Could not encode the drawing") }
+      let error = UIAlertController(title: String(localized: "Could not save drawing"), message: message, preferredStyle: .alert)
+      error.addAction(UIAlertAction(title: String(localized: "OK"), style: .default))
+      present(error, animated: true)
     }
   }
 #endif

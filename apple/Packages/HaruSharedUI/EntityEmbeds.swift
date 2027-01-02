@@ -1,5 +1,6 @@
+import Combine
+import Foundation
 import LocalAuthentication
-import SwiftUI
 
 #if os(macOS)
   import AppKit
@@ -391,109 +392,34 @@ struct EntityEmbedCandidate: Identifiable, Hashable {
   }
 }
 
-struct EntityEmbedCard: View {
-  let attachment: HaruEmbedAttachment
-  let ref: EntityRef
-  @ObservedObject private var store = EntityEmbedStore.shared
-  let selected: Bool
-
-  private var fontSize: CGFloat { attachment.fontSize }
-
-  var body: some View {
-    let _ = store.revision
-    let snap = store.snapshot(for: ref)
-    HStack(spacing: 4) {
-      leadingIcon(snap)
-      Text(snap.title)
-        .font(.system(size: fontSize))
-        .strikethrough(snap.completed && !snap.locked)
-        .foregroundStyle(snap.trashed || snap.unavailable ? Color.secondary : ref.domain.tint)
-        .lineLimit(1)
-    }
-    .padding(.horizontal, 4)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-    .background(
-      ref.domain.tint.opacity(selected ? 0.18 : 0.08),
-      in: RoundedRectangle(cornerRadius: 4)
-    )
-    .contentShape(Rectangle())
-    .onTapGesture {
-      if snap.locked {
-        Task { await store.unlockJournal() }
-      } else if !snap.unavailable {
-        attachment.onPreview?()
-      } else {
-        attachment.onSelect?()
-      }
-    }
-    .haruContextMenu {
-      if snap.locked {
-        HaruButton("Unlock Journal", systemImage: "lock.open") {
-          Task { await store.unlockJournal() }
-        }
-      } else if !snap.unavailable {
-        HaruButton(verbatim: "Open in Haru " + ref.domain.rawValue, systemImage: "arrow.up.right") {
-          attachment.onPreview?()
-        }
-      }
-      Divider()
-      HaruButton("Remove", systemImage: "trash", role: .destructive) {
-        attachment.onRemoveEmbed?()
-      }
-    }
-  }
-
-  @ViewBuilder
-  private func leadingIcon(_ snap: EntityEmbedSnapshot) -> some View {
-    let iconSize = fontSize * 0.85
-    if snap.locked {
-      Image(systemName: "lock.fill")
-        .font(.system(size: iconSize, weight: .medium))
-        .foregroundStyle(Kind.journal.tint)
-    } else if snap.trashed {
-      Image(systemName: "trash")
-        .font(.system(size: iconSize, weight: .medium))
-        .foregroundStyle(.secondary)
-    } else if snap.unavailable {
-      Image(systemName: "exclamationmark.triangle")
-        .font(.system(size: iconSize, weight: .medium))
-        .foregroundStyle(.secondary)
-    } else if ref.domain == .tasks {
-      Button {
-        store.toggleTask(ref.id)
-      } label: {
-        Image(
-          systemName: snap.canceled
-            ? "xmark.circle"
-            : snap.completed ? "checkmark.circle.fill" : "circle"
-        )
-        .font(.system(size: iconSize, weight: .medium))
-        .foregroundStyle(Kind.tasks.tint)
-      }
-      .buttonStyle(.plain)
-      .disabled(snap.canceled)
-      .haruTooltip(snap.completed ? "Reopen task" : "Complete task")
-      .accessibilityLabel((snap.completed ? "Reopen " : "Complete ") + snap.title)
-    } else {
-      Image(systemName: ref.domain.symbol)
-        .font(.system(size: iconSize, weight: .medium))
-        .foregroundStyle(ref.domain.tint)
-    }
-  }
-}
-
 #if os(iOS)
-struct EntityEmbedPicker: View {
-  let source: EntityRef
-  let initialKind: Kind
-  var initialQuery: String = ""
-  let onEmbed: (EntityRef) -> Void
-  let onCancel: () -> Void
+@MainActor
+final class EntityEmbedPicker: UIViewController, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate {
+  private let source: EntityRef
+  private let onEmbed: (EntityRef) -> Void
+  private let onCancel: () -> Void
+  private let store = EntityEmbedStore.shared
 
-  @ObservedObject private var store = EntityEmbedStore.shared
-  @State private var domain: Kind
-  @State private var query: String
-  @FocusState private var focused: Bool
+  private var domain: Kind
+  private var query: String
+  private var revisionSub: AnyCancellable?
+
+  private enum Choice {
+    case createTask(String)
+    case existing(EntityEmbedCandidate)
+  }
+
+  private let tabStack = UIStackView()
+  private var tabButtons: [Kind: UIButton] = [:]
+  private let searchField = UITextField()
+  private let tableView = UITableView(frame: .zero, style: .plain)
+  private let stateStack = UIStackView()
+  private let stateIcon = UIImageView()
+  private let stateTitle = UILabel()
+  private let stateSubtitle = UILabel()
+  private let unlockButton = UIButton(type: .system)
+
+  private var choices: [Choice] = []
 
   init(
     source: EntityRef,
@@ -503,248 +429,289 @@ struct EntityEmbedPicker: View {
     onCancel: @escaping () -> Void
   ) {
     self.source = source
-    self.initialKind = initialKind
-    self.initialQuery = initialQuery
+    self.domain = initialKind
+    self.query = initialQuery
     self.onEmbed = onEmbed
     self.onCancel = onCancel
-    _domain = State(initialValue: initialKind)
-    _query = State(initialValue: initialQuery)
+    super.init(nibName: nil, bundle: nil)
   }
 
-  private enum Choice: Identifiable {
-    case createTask(String)
-    case existing(EntityEmbedCandidate)
-
-    var id: String {
-      switch self {
-      case .createTask(let title): return "create:" + title
-      case .existing(let item): return item.id
-      }
-    }
-  }
+  required init?(coder: NSCoder) { nil }
 
   private var trimmed: String {
     query.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  private var loaded: (items: [EntityEmbedCandidate], locked: Bool, inaccessible: Bool) {
-    let _ = store.revision
-    return store.candidates(for: domain, excluding: domain == source.domain ? source.id : nil)
-  }
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = HaruColors.surfaceBase
 
-  private var filtered: [EntityEmbedCandidate] {
-    let items = loaded.items
-    guard !trimmed.isEmpty else { return Array(items.prefix(40)) }
-    let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
-    var prefixMatches: [EntityEmbedCandidate] = []
-    var otherMatches: [EntityEmbedCandidate] = []
-    for item in items {
-      let matches = tokens.allSatisfy { token in
-        item.title.localizedCaseInsensitiveContains(token)
-          || item.subtitle.localizedCaseInsensitiveContains(token)
-          || item.identifiers.contains { $0.caseInsensitiveCompare(token) == .orderedSame }
-      }
-      guard matches else { continue }
-      if item.title.localizedCaseInsensitiveHasPrefix(trimmed) {
-        prefixMatches.append(item)
-      } else {
-        otherMatches.append(item)
-      }
+    let headerRow = UIStackView()
+    headerRow.axis = .horizontal
+    headerRow.alignment = .center
+    headerRow.spacing = 6
+    headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+    tabStack.axis = .horizontal
+    tabStack.spacing = 6
+    for kind in [Kind.tasks, .notes, .journal] {
+      let button = UIButton(type: .system)
+      var config = UIButton.Configuration.plain()
+      config.title = kind.rawValue
+      config.image = UIImage(systemName: kind.symbol)
+      config.imagePadding = 5
+      config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+      config.cornerStyle = .capsule
+      config.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+      button.configuration = config
+      button.addAction(UIAction { [weak self] _ in
+        self?.selectDomain(kind)
+      }, for: .touchUpInside)
+      tabButtons[kind] = button
+      tabStack.addArrangedSubview(button)
     }
-    return Array((prefixMatches + otherMatches).prefix(40))
+
+    let closeButton = UIButton(type: .system)
+    closeButton.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)), for: .normal)
+    closeButton.tintColor = HaruColors.textSecondary
+    closeButton.accessibilityLabel = String(localized: "Close")
+    closeButton.addAction(UIAction { [weak self] _ in self?.onCancel() }, for: .touchUpInside)
+    closeButton.widthAnchor.constraint(equalToConstant: 32).isActive = true
+    closeButton.heightAnchor.constraint(equalToConstant: 32).isActive = true
+
+    headerRow.addArrangedSubview(tabStack)
+    headerRow.addArrangedSubview(UIView())
+    headerRow.addArrangedSubview(closeButton)
+
+    let topDivider = makeDivider()
+
+    let searchRow = UIView()
+    searchRow.translatesAutoresizingMaskIntoConstraints = false
+    let searchIcon = UIImageView(image: UIImage(systemName: "magnifyingglass"))
+    searchIcon.tintColor = HaruColors.textSecondary
+    searchIcon.contentMode = .scaleAspectFit
+    searchIcon.translatesAutoresizingMaskIntoConstraints = false
+
+    searchField.text = query
+    searchField.font = .preferredFont(forTextStyle: .body)
+    searchField.textColor = HaruColors.textPrimary
+    searchField.returnKeyType = .done
+    searchField.clearButtonMode = .whileEditing
+    searchField.delegate = self
+    searchField.addTarget(self, action: #selector(queryChanged), for: .editingChanged)
+    searchField.translatesAutoresizingMaskIntoConstraints = false
+
+    searchRow.addSubview(searchIcon)
+    searchRow.addSubview(searchField)
+
+    let bottomDivider = makeDivider()
+
+    tableView.backgroundColor = .clear
+    tableView.separatorStyle = .none
+    tableView.keyboardDismissMode = .onDrag
+    tableView.dataSource = self
+    tableView.delegate = self
+    tableView.register(EntityEmbedCell.self, forCellReuseIdentifier: EntityEmbedCell.reuseID)
+    tableView.translatesAutoresizingMaskIntoConstraints = false
+
+    stateStack.axis = .vertical
+    stateStack.alignment = .center
+    stateStack.spacing = 8
+    stateStack.translatesAutoresizingMaskIntoConstraints = false
+
+    stateIcon.contentMode = .scaleAspectFit
+    stateIcon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 24, weight: .medium)
+    stateTitle.font = .preferredFont(forTextStyle: .callout)
+    stateTitle.textColor = HaruColors.textPrimary
+    stateTitle.textAlignment = .center
+    stateSubtitle.font = .preferredFont(forTextStyle: .caption1)
+    stateSubtitle.textColor = HaruColors.textSecondary
+    stateSubtitle.textAlignment = .center
+    stateSubtitle.numberOfLines = 0
+
+    var unlockConfig = UIButton.Configuration.filled()
+    unlockConfig.title = String(localized: "Unlock Journal")
+    unlockConfig.baseBackgroundColor = Kind.journal.tint
+    unlockConfig.baseForegroundColor = HaruColors.onPrimaryAction
+    unlockConfig.buttonSize = .small
+    unlockButton.configuration = unlockConfig
+    unlockButton.addAction(UIAction { [weak self] _ in
+      guard let self else { return }
+      Task { await self.store.unlockJournal() }
+    }, for: .touchUpInside)
+
+    stateStack.addArrangedSubview(stateIcon)
+    stateStack.addArrangedSubview(stateTitle)
+    stateStack.addArrangedSubview(stateSubtitle)
+    stateStack.addArrangedSubview(unlockButton)
+
+    view.addSubview(headerRow)
+    view.addSubview(topDivider)
+    view.addSubview(searchRow)
+    view.addSubview(bottomDivider)
+    view.addSubview(tableView)
+    view.addSubview(stateStack)
+
+    let hairline = 1.0 / max(1, traitCollection.displayScale)
+    NSLayoutConstraint.activate([
+      headerRow.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
+      headerRow.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+      headerRow.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+
+      topDivider.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 8),
+      topDivider.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      topDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      topDivider.heightAnchor.constraint(equalToConstant: hairline),
+
+      searchRow.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+      searchRow.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      searchRow.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+      searchIcon.leadingAnchor.constraint(equalTo: searchRow.leadingAnchor, constant: 12),
+      searchIcon.centerYAnchor.constraint(equalTo: searchRow.centerYAnchor),
+      searchIcon.widthAnchor.constraint(equalToConstant: 20),
+      searchIcon.heightAnchor.constraint(equalToConstant: 20),
+
+      searchField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 8),
+      searchField.trailingAnchor.constraint(equalTo: searchRow.trailingAnchor, constant: -12),
+      searchField.topAnchor.constraint(equalTo: searchRow.topAnchor, constant: 9),
+      searchField.bottomAnchor.constraint(equalTo: searchRow.bottomAnchor, constant: -9),
+      searchField.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
+
+      bottomDivider.topAnchor.constraint(equalTo: searchRow.bottomAnchor),
+      bottomDivider.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      bottomDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      bottomDivider.heightAnchor.constraint(equalToConstant: hairline),
+
+      tableView.topAnchor.constraint(equalTo: bottomDivider.bottomAnchor),
+      tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+      stateStack.topAnchor.constraint(equalTo: bottomDivider.bottomAnchor, constant: 32),
+      stateStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+      stateStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+    ])
+
+    revisionSub = store.$revision.receive(on: DispatchQueue.main).sink { [weak self] _ in
+      self?.reload()
+    }
+    reload()
   }
 
-  private var choices: [Choice] {
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    searchField.becomeFirstResponder()
+  }
+
+  private func makeDivider() -> UIView {
+    let v = UIView()
+    v.backgroundColor = HaruColors.divider
+    v.translatesAutoresizingMaskIntoConstraints = false
+    return v
+  }
+
+  private func selectDomain(_ kind: Kind) {
+    domain = kind
+    reload()
+  }
+
+  @objc private func queryChanged() {
+    query = searchField.text ?? ""
+    reload()
+  }
+
+  func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+    if choices.indices.contains(0) { commitChoice(choices[0]) }
+    return true
+  }
+
+  private func reload() {
+    for kind in [Kind.tasks, .notes, .journal] {
+      guard let button = tabButtons[kind], var config = button.configuration else { continue }
+      let active = domain == kind
+      config.baseForegroundColor = active ? kind.tint : HaruColors.textSecondary
+      config.background.backgroundColor = active ? kind.tint.withAlphaComponent(0.16) : .clear
+      button.configuration = config
+    }
+    searchField.placeholder = domain == .tasks
+      ? String(localized: "Search or create a task…")
+      : domain == .notes
+        ? String(localized: "Search notes…")
+        : String(localized: "Search journal entries…")
+
+    let loaded = store.candidates(for: domain, excluding: domain == source.domain ? source.id : nil)
+    if loaded.locked {
+      choices = []
+      tableView.isHidden = true
+      stateStack.isHidden = false
+      stateIcon.isHidden = false
+      stateIcon.image = UIImage(systemName: "lock.fill")
+      stateIcon.tintColor = Kind.journal.tint
+      stateTitle.text = String(localized: "Journal is locked")
+      stateSubtitle.text = String(localized: "Authenticate to browse and embed journal entries.")
+      stateSubtitle.isHidden = false
+      unlockButton.isHidden = false
+      return
+    }
+    if loaded.inaccessible {
+      choices = []
+      tableView.isHidden = true
+      stateStack.isHidden = false
+      stateIcon.isHidden = false
+      stateIcon.image = UIImage(systemName: domain.symbol)
+      stateIcon.tintColor = HaruColors.textSecondary
+      stateTitle.text = String(localized: "Haru \(domain.rawValue) library unavailable")
+      stateSubtitle.text = String(localized: "Open Haru \(domain.rawValue) once to prepare its local library.")
+      stateSubtitle.isHidden = false
+      unlockButton.isHidden = true
+      return
+    }
+
+    let filtered: [EntityEmbedCandidate]
+    if trimmed.isEmpty {
+      filtered = Array(loaded.items.prefix(40))
+    } else {
+      let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+      var prefixMatches: [EntityEmbedCandidate] = []
+      var otherMatches: [EntityEmbedCandidate] = []
+      for item in loaded.items {
+        let matches = tokens.allSatisfy { token in
+          item.title.localizedCaseInsensitiveContains(token)
+            || item.subtitle.localizedCaseInsensitiveContains(token)
+            || item.identifiers.contains { $0.caseInsensitiveCompare(token) == .orderedSame }
+        }
+        guard matches else { continue }
+        if item.title.localizedCaseInsensitiveHasPrefix(trimmed) {
+          prefixMatches.append(item)
+        } else {
+          otherMatches.append(item)
+        }
+      }
+      filtered = Array((prefixMatches + otherMatches).prefix(40))
+    }
+
     var list: [Choice] = []
     if domain == .tasks && !trimmed.isEmpty {
       list.append(.createTask(trimmed))
     }
     list.append(contentsOf: filtered.map(Choice.existing))
-    return list
-  }
+    choices = list
 
-  var body: some View {
-    VStack(spacing: 0) {
-      HStack(spacing: 6) {
-        ForEach([Kind.tasks, .notes, .journal], id: \.self) { kind in
-          let active = domain == kind
-          Button {
-            domain = kind
-          } label: {
-            Label(kind.rawValue, systemImage: kind.symbol)
-              .font(.caption.weight(active ? .semibold : .regular))
-              .padding(.horizontal, 10)
-              .padding(.vertical, 5)
-              .background(active ? kind.tint.opacity(0.16) : Color.clear, in: Capsule())
-              .foregroundStyle(active ? kind.tint : .secondary)
-          }
-          .buttonStyle(.plain)
-          .haruTooltip(kind.rawValue)
-        }
-        Spacer(minLength: 0)
-        Button {
-          onCancel()
-        } label: {
-          Image(systemName: "xmark")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-        }
-        .buttonStyle(.plain)
-        .haruTooltip(String(localized: "Close"))
-        .accessibilityLabel("Close")
-      }
-      .padding(.horizontal, 12)
-      .padding(.top, 10)
-      .padding(.bottom, 8)
-
-      Divider()
-
-      HStack(spacing: 8) {
-        Image(systemName: "magnifyingglass")
-          .foregroundStyle(.secondary)
-        TextField(
-          domain == .tasks
-            ? "Search or create a task…"
-            : domain == .notes ? "Search notes…" : "Search journal entries…",
-          text: $query
-        )
-        .textFieldStyle(.plain)
-        .focused($focused)
-        .onSubmit { commit(0) }
-        if !query.isEmpty {
-          Button {
-            query = ""
-          } label: {
-            Image(systemName: "xmark.circle.fill")
-              .foregroundStyle(.secondary)
-          }
-          .buttonStyle(.plain)
-          .haruTooltip(String(localized: "Clear"))
-          .accessibilityLabel("Clear")
-        }
-      }
-      .padding(.horizontal, 12)
-      .padding(.vertical, 9)
-
-      Divider()
-
-      let state = loaded
-      if state.locked {
-        VStack(spacing: 10) {
-          Image(systemName: "lock.fill")
-            .font(.title2)
-            .foregroundStyle(Kind.journal.tint)
-          Text("Journal is locked")
-            .font(.callout.weight(.medium))
-          Text("Authenticate to browse and embed journal entries.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-          HaruButton("Unlock Journal") {
-            Task { await store.unlockJournal() }
-          }
-          .buttonStyle(.borderedProminent)
-          .tint(Kind.journal.tint)
-          .controlSize(.small)
-        }
-        .frame(maxWidth: .infinity, minHeight: 160)
-        .padding(16)
-      } else if state.inaccessible {
-        VStack(spacing: 8) {
-          Image(systemName: domain.symbol)
-            .font(.title2)
-            .foregroundStyle(.secondary)
-          Text("Haru \(domain.rawValue) library unavailable")
-            .font(.callout.weight(.medium))
-          Text("Open Haru \(domain.rawValue) once to prepare its local library.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity, minHeight: 140)
-        .padding(16)
-      } else if choices.isEmpty {
-        VStack(spacing: 6) {
-          Text(trimmed.isEmpty ? "No \(domain.rawValue.lowercased()) yet." : "No matching items.")
-            .font(.callout.weight(.medium))
-          if domain == .tasks {
-            Text("Type a title above to create and embed a new task.")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-              .multilineTextAlignment(.center)
-          }
-        }
-        .frame(maxWidth: .infinity, minHeight: 120)
-        .padding(16)
-      } else {
-        ScrollView {
-          LazyVStack(spacing: 2) {
-            ForEach(choices.indices, id: \.self) { index in
-              let choice = choices[index]
-              let isSelected = index == 0
-              Button {
-                commitChoice(choice)
-              } label: {
-                row(for: choice, selected: isSelected)
-              }
-              .buttonStyle(.plain)
-              .haruTooltip(String(localized: "Insert embed"))
-              .id(index)
-            }
-          }
-          .padding(6)
-        }
-      }
-    }
-    .onAppear { focused = true }
-  }
-
-  @ViewBuilder
-  private func row(for choice: Choice, selected: Bool) -> some View {
-    HStack(spacing: 10) {
-      switch choice {
-      case .createTask(let title):
-        Image(systemName: "plus.circle.fill")
-          .frame(width: 20)
-          .foregroundStyle(Kind.tasks.tint)
-        VStack(alignment: .leading, spacing: 1) {
-          Text("Create “\(title)”")
-            .font(.callout.weight(.medium))
-            .lineLimit(1)
-          Text("New linked task")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-      case .existing(let item):
-        Image(
-          systemName: item.ref.domain == .tasks
-            ? (item.completed ? "checkmark.circle.fill" : "circle") : item.ref.domain.symbol
-        )
-        .frame(width: 20)
-        .foregroundStyle(item.ref.domain.tint)
-        VStack(alignment: .leading, spacing: 1) {
-          Text(item.title)
-            .font(.callout)
-            .strikethrough(item.completed)
-            .lineLimit(1)
-          Text(item.subtitle)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-        }
-      }
-      Spacer(minLength: 0)
-    }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 7)
-    .contentShape(Rectangle())
-    .background(domain.tint.opacity(selected ? 0.16 : 0), in: .rect(cornerRadius: 7))
-  }
-
-  private func commit(_ index: Int) {
-    let current = choices
-    if current.indices.contains(index) {
-      commitChoice(current[index])
+    if choices.isEmpty {
+      tableView.isHidden = true
+      stateStack.isHidden = false
+      stateIcon.isHidden = true
+      stateTitle.text = trimmed.isEmpty
+        ? String(localized: "No \(domain.rawValue.lowercased()) yet.")
+        : String(localized: "No matching items.")
+      stateSubtitle.text = String(localized: "Type a title above to create and embed a new task.")
+      stateSubtitle.isHidden = domain != .tasks
+      unlockButton.isHidden = true
+    } else {
+      stateStack.isHidden = true
+      tableView.isHidden = false
+      tableView.reloadData()
     }
   }
 
@@ -757,6 +724,125 @@ struct EntityEmbedPicker: View {
     case .existing(let item):
       onEmbed(item.ref)
     }
+  }
+
+  func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+    choices.count
+  }
+
+  func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+    let cell = tableView.dequeueReusableCell(withIdentifier: EntityEmbedCell.reuseID, for: indexPath) as! EntityEmbedCell
+    let choice = choices[indexPath.row]
+    let highlighted = indexPath.row == 0
+    switch choice {
+    case .createTask(let title):
+      cell.configure(
+        symbol: "plus.circle.fill",
+        tint: Kind.tasks.tint,
+        title: String(localized: "Create “\(title)”"),
+        subtitle: String(localized: "New linked task"),
+        completed: false,
+        highlightTint: domain.tint,
+        highlighted: highlighted
+      )
+    case .existing(let item):
+      let symbol = item.ref.domain == .tasks
+        ? (item.completed ? "checkmark.circle.fill" : "circle")
+        : item.ref.domain.symbol
+      cell.configure(
+        symbol: symbol,
+        tint: item.ref.domain.tint,
+        title: item.title,
+        subtitle: item.subtitle,
+        completed: item.completed,
+        highlightTint: domain.tint,
+        highlighted: highlighted
+      )
+    }
+    return cell
+  }
+
+  func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+    tableView.deselectRow(at: indexPath, animated: true)
+    if choices.indices.contains(indexPath.row) {
+      commitChoice(choices[indexPath.row])
+    }
+  }
+}
+
+private final class EntityEmbedCell: UITableViewCell {
+  static let reuseID = "EntityEmbedCell"
+  private let card = UIView()
+  private let iconView = UIImageView()
+  private let titleLabel = UILabel()
+  private let subtitleLabel = UILabel()
+
+  override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+    super.init(style: style, reuseIdentifier: reuseIdentifier)
+    backgroundColor = .clear
+    selectionStyle = .none
+
+    card.layer.cornerRadius = 7
+    card.translatesAutoresizingMaskIntoConstraints = false
+    contentView.addSubview(card)
+
+    iconView.contentMode = .scaleAspectFit
+    iconView.setContentHuggingPriority(.required, for: .horizontal)
+    iconView.widthAnchor.constraint(equalToConstant: 20).isActive = true
+
+    titleLabel.font = .preferredFont(forTextStyle: .callout)
+    titleLabel.textColor = HaruColors.textPrimary
+    titleLabel.lineBreakMode = .byTruncatingTail
+
+    subtitleLabel.font = .preferredFont(forTextStyle: .caption1)
+    subtitleLabel.textColor = HaruColors.textSecondary
+    subtitleLabel.lineBreakMode = .byTruncatingTail
+
+    let textStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
+    textStack.axis = .vertical
+    textStack.spacing = 1
+
+    let rowStack = UIStackView(arrangedSubviews: [iconView, textStack])
+    rowStack.axis = .horizontal
+    rowStack.alignment = .center
+    rowStack.spacing = 10
+    rowStack.translatesAutoresizingMaskIntoConstraints = false
+    card.addSubview(rowStack)
+
+    NSLayoutConstraint.activate([
+      card.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2),
+      card.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -2),
+      card.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 6),
+      card.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -6),
+
+      rowStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 7),
+      rowStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -7),
+      rowStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+      rowStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+    ])
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  func configure(
+    symbol: String,
+    tint: UIColor,
+    title: String,
+    subtitle: String,
+    completed: Bool,
+    highlightTint: UIColor,
+    highlighted: Bool
+  ) {
+    iconView.image = UIImage(systemName: symbol)
+    iconView.tintColor = tint
+    titleLabel.attributedText = NSAttributedString(
+      string: title,
+      attributes: completed ? [.strikethroughStyle: NSUnderlineStyle.single.rawValue] : [:]
+    )
+    subtitleLabel.text = subtitle
+    subtitleLabel.isHidden = subtitle.isEmpty
+    card.backgroundColor = highlighted ? highlightTint.withAlphaComponent(0.16) : .clear
+    accessibilityLabel = title
   }
 }
 #endif

@@ -1,7 +1,11 @@
 #if TASKS
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
-struct ScheduleBlock: View, Equatable {
+struct ScheduleBlock: Equatable {
   // The document moves the block. Refresh its contents only when clipping
   // changes what is visible. Gesture callbacks use the live scroll position.
   static func == (lhs: Self, rhs: Self) -> Bool {
@@ -11,7 +15,7 @@ struct ScheduleBlock: View, Equatable {
   }
 
   let axis: ScheduleAxis
-  @ObservedObject var w: TaskList
+  let w: TaskList
   let block: ScheduleLayout.Block
   let viewport: CGRect
   let origin: CGFloat
@@ -20,22 +24,71 @@ struct ScheduleBlock: View, Equatable {
   let select: () -> Void
   let open: () -> Void
   let drag: (ScheduleEdit.Edge, SchedulePointer, Bool) -> Void
-  @SwiftUI.State private var hovered = false
-  #if os(iOS)
-  @SwiftUI.State private var properties = false
-  #endif
-  private var mark: ScheduleMark { block.mark }
-  private var task: Todo? { mark.task }
-  private var closed: Bool { task?.completed != nil }
-  private var editable: Bool { mark.habitID == nil && (mark.kind == .work || mark.kind == .project) }
-  private var showsEnd: Bool { block.x + block.span <= viewport.maxX }
-  private var clipped: CGFloat { min(max(0, viewport.minX - block.x), max(0, block.span - 72)) }
-  private var width: CGFloat {
+  fileprivate var mark: ScheduleMark { block.mark }
+  fileprivate var task: Todo? { mark.task }
+  fileprivate var closed: Bool { task?.completed != nil }
+  fileprivate var editable: Bool { mark.habitID == nil && (mark.kind == .work || mark.kind == .project) }
+  fileprivate var showsEnd: Bool { block.x + block.span <= viewport.maxX }
+  fileprivate var clipped: CGFloat { min(max(0, viewport.minX - block.x), max(0, block.span - 72)) }
+  fileprivate var width: CGFloat {
     let available = max(72, viewport.maxX - block.x - clipped)
     return max(1, min(block.width - clipped, available))
   }
 
-  var body: some View {
+}
+
+final class ScheduleBlockView: ScheduleSurface {
+  private var value: ScheduleBlock?
+  private let surface = ScheduleTracking.Surface(frame: .zero)
+  private let start = ScheduleTracking.Surface(frame: .zero)
+  private let end = ScheduleTracking.Surface(frame: .zero)
+  private let markView = ScheduleMarkView(frame: .zero)
+  private var status: TaskCompletionButton?
+  private var info: CalendarCommandButton?
+  private var hovered = false
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    addSubview(surface)
+    addSubview(markView)
+    #if os(macOS)
+      addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited], owner: self))
+    #else
+      markView.isOpaque = false
+      markView.isUserInteractionEnabled = false
+      markView.contentMode = .redraw
+      addInteraction(UIContextMenuInteraction(delegate: self))
+    #endif
+    for grip in [start, end] {
+      addSubview(grip)
+      let line = ScheduleSurface(frame: CGRect(x: 3, y: 7, width: 2, height: 13))
+      #if os(macOS)
+        line.wantsLayer = true
+        line.layer?.backgroundColor = HaruColors.textSecondary.cgColor
+      #else
+        line.backgroundColor = HaruColors.textSecondary
+        line.isUserInteractionEnabled = false
+      #endif
+      grip.addSubview(line)
+    }
+  }
+  required init?(coder: NSCoder) { nil }
+  #if os(macOS)
+    override var isFlipped: Bool { true }
+    override func mouseEntered(with event: NSEvent) { hovered = true; update() }
+    override func mouseExited(with event: NSEvent) { hovered = false; update() }
+  #endif
+  func apply(_ next: ScheduleBlock, offset: CGPoint) {
+    frame = CGRect(x: offset.x + next.clipped, y: offset.y, width: next.width, height: next.pitch)
+    let changed = value != next
+    value = next
+    if changed { update() }
+  }
+
+  private func update() {
+    guard let value else { return }
+    let mark = value.mark, block = value.block, task = value.task
+    let selected = value.selected, clipped = value.clipped, showsEnd = value.showsEnd
+    let w = value.w
     let tooltip = mark.tooltip
     let fill = selected ? Kind.tasks.tint : mark.tint
     let compact = block.width > block.span && Calendar.current.isDate(mark.start, inSameDayAs: mark.last)
@@ -52,85 +105,104 @@ struct ScheduleBlock: View, Equatable {
     let statusWidth: CGFloat = task == nil ? 0 : 25
     let infoWidth: CGFloat = 0
     #endif
-    NativeMark(title: mark.title, tint: fill, selected: selected, hovered: hovered, closed: closed,
+    markView.mark = NativeMark(title: mark.title, tint: fill, selected: selected, hovered: hovered, closed: value.closed,
       barWidth: mark.kind == .deadline || mark.kind == .milestone ? nil : barWidth,
       leading: leading, trailing: trailing, statusWidth: statusWidth, infoWidth: infoWidth)
-    .allowsHitTesting(false)
-    .frame(width: width, height: 28)
-    .frame(height: pitch)
-    .background {
-      ScheduleTracking(enabled: editable || (mark.kind == .deadline && task != nil),
-        tap: { _ in select() }, open: open) { drag(.move, $0, $1) }
-    }
-    .overlay(alignment: .leading) {
-      if let task {
-        ScheduleStatus(w: w, task: task)
-          .padding(.leading, 8 + CGFloat(leading.count) * 18)
-      }
-    }
-    #if os(iOS)
-    .overlay(alignment: .trailing) {
-      if infoWidth > 0 {
-        TaskRowSymbol(name: "info.circle", label: String(localized: "Properties"), size: 16,
-          tint: Kind.tasks.tint, minimum: CGSize(width: 24, height: 32)) { properties = true }
-          .padding(.trailing, 8 + CGFloat(trailing.count) * 18)
-          .haruTooltip(String(localized: "Show task properties"))
-      }
-    }
-    #endif
-    .opacity(closed ? 0.54 : 1)
-    .overlay(alignment: .leading) {
-      if editable && (hovered || selected) && block.span >= 34 {
-        if clipped == 0 { handle(.leading) }
-        if showsEnd {
-          handle(.trailing).offset(x: block.span - clipped - 10)
+    surface.frame = bounds
+    markView.frame = CGRect(x: 0, y: bounds.midY - 14, width: bounds.width, height: 28)
+    ScheduleTracking(enabled: value.editable || (mark.kind == .deadline && task != nil),
+      tap: { [weak self] _ in self?.value?.select() }, open: { [weak self] in self?.value?.open() },
+      drag: { [weak self] in self?.value?.drag(.move, $0, $1) }).mount(surface)
+    let grips = value.editable && (hovered || selected) && block.span >= 34
+    start.isHidden = !grips || clipped != 0
+    end.isHidden = !grips || !showsEnd
+    start.frame = CGRect(x: 0, y: bounds.midY - 14, width: 8, height: 28)
+    end.frame = start.frame.offsetBy(dx: block.span - clipped - 10, dy: 0)
+    ScheduleTracking(mode: .horizontal) { [weak self] in self?.value?.drag(.leading, $0, $1) }.mount(start)
+    ScheduleTracking(mode: .horizontal) { [weak self] in self?.value?.drag(.trailing, $0, $1) }.mount(end)
+    status?.removeFromSuperview()
+    info?.removeFromSuperview()
+    if let task {
+      let control = TaskCompletionButton(w: w, row: task)
+      status = control
+      addSubview(control)
+      let target = statusWidth - 5
+      control.frame = CGRect(x: 8 + CGFloat(leading.count) * 18, y: bounds.midY - target / 2, width: target, height: target)
+      #if os(iOS)
+        if infoWidth > 0 {
+          let button = TaskRowSymbol(name: "info.circle", label: String(localized: "Properties"), size: 16,
+            tint: Kind.tasks.tint, minimum: CGSize(width: 24, height: 32)) {
+              w.scheduleID = task.id
+              value.open()
+            }.makeControl()
+          button.frame.origin = CGPoint(x: bounds.width - 32 - CGFloat(trailing.count) * 18, y: bounds.midY - 16)
+          addSubview(button)
+          info = button
         }
-      }
+      #endif
     }
-    .haruHover(id: block.id) { hovered = $0 }
-    .offset(x: clipped)
-    #if os(iOS)
-    .sheet(isPresented: $properties) {
-      TaskDetailsSidebarContent(w: w).presentationDetents([.medium, .large]).haruTooltipHost()
-    }
-    #endif
-    .haruTooltip(tooltip)
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel(tooltip.nativeHelp)
-    .accessibilityValue(closed ? "Completed" : "Open")
-    .accessibilityAction(.default, select)
-    .accessibilityAction(named: "Open details", open)
-    .accessibilityActions {
+    #if os(macOS)
+      alphaValue = value.closed ? 0.54 : 1
+      toolTip = tooltip.nativeHelp
+      setAccessibilityElement(true)
+      setAccessibilityLabel(tooltip.nativeHelp)
+      setAccessibilityRole(.button)
+      setAccessibilityValue(value.closed ? "Completed" : "Open")
+      var actions = [BoardAction("Open details", "arrow.up.right.square", run: value.open)]
       if let task {
-        Button(closed ? "Reopen" : "Complete") { w.toggle(task) }
-        Button("Change schedule") { w.present(.schedule, [task]) }
-        if task.scheduledStart != nil {
-          Button("Move one day earlier") { w.editSchedule([task], edge: .move, days: -1) }
-          Button("Move one day later") { w.editSchedule([task], edge: .move, days: 1) }
-          Button("Remove schedule") { w.change([task], "schedule") }
-        }
-      }
-    }
-    .haruContextMenu {
-      if let task {
-        TaskContextMenu(w: w, row: task,
-          targets: w.selection.contains(task.id) ? w.visible.filter { w.selection.contains($0.id) } : [task],
-          isSelected: selected, onOpen: open, onToggleSelection: { w.toggleSelection(task.id) })
+        let targets = w.selection.contains(task.id) ? w.visible.filter { w.selection.contains($0.id) } : [task]
+        actions += BoardCommands(w: w, row: task, targets: targets).menu(up: nil, down: nil,
+          selection: BoardAction(selected ? "Deselect" : "Select") { w.toggleSelection(task.id) })
         if task.taskDate?.end != nil {
-          HaruButton("Extend by one day", systemImage: "arrow.right.to.line") {
-            w.editSchedule([task], edge: .trailing, days: 1)
-          }
+          actions.append(BoardAction("Extend by one day", "arrow.right.to.line") { w.editSchedule([task], edge: .trailing, days: 1) })
         }
-      } else { HaruButton("Open project", action: open) }
-    }
-  }
-
-  private func handle(_ edge: ScheduleEdit.Edge) -> some View {
-    Capsule().fill(.secondary).frame(width: 2, height: 13)
-      .frame(width: 8, height: 28).contentShape(Rectangle())
-      .overlay {
-        ScheduleTracking(mode: .horizontal) { drag(edge, $0, $1) }
       }
+      surface.menu = TaskMenuItem.menu(actions) { key in
+        if let task { w.present(.schedule, [task]) }
+      }
+    #else
+      alpha = value.closed ? 0.54 : 1
+      surface.isAccessibilityElement = true
+      surface.accessibilityLabel = tooltip.nativeHelp
+      surface.accessibilityTraits = .button
+      surface.accessibilityValue = value.closed ? String(localized: "Completed") : String(localized: "Open")
+      var actions = [UIAccessibilityCustomAction(name: String(localized: "Open details")) { _ in value.open(); return true }]
+      if let task {
+        actions.append(UIAccessibilityCustomAction(name: value.closed ? "Reopen" : "Complete") { _ in w.toggle(task); return true })
+        actions.append(UIAccessibilityCustomAction(name: "Change schedule") { _ in w.present(.schedule, [task]); return true })
+        if task.scheduledStart != nil {
+          for delta in [-1, 1] {
+            actions.append(UIAccessibilityCustomAction(name: delta < 0 ? "Move one day earlier" : "Move one day later") { _ in
+              w.editSchedule([task], edge: .move, days: delta)
+              return true
+            })
+          }
+          actions.append(UIAccessibilityCustomAction(name: "Remove schedule") { _ in w.change([task], "schedule"); return true })
+        }
+      }
+      surface.accessibilityCustomActions = actions
+    #endif
+  }
+  #if os(macOS)
+    override func accessibilityPerformPress() -> Bool { value?.select(); return true }
+  #endif
+}
+#if os(iOS)
+extension ScheduleBlockView: UIContextMenuInteractionDelegate {
+  func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                              configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+    guard let value else { return nil }
+    return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+      var items: [UIMenuElement] = [UIAction(title: "Open details") { _ in value.open() }]
+      if let task = value.task {
+        items += value.w.taskMenu(for: task).children
+        if task.taskDate?.end != nil {
+          items.append(UIAction(title: "Extend by one day") { _ in value.w.editSchedule([task], edge: .trailing, days: 1) })
+        }
+      }
+      return UIMenu(children: items)
+    }
   }
 }
+#endif
 #endif

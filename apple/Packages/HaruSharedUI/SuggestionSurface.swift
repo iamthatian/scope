@@ -1,5 +1,3 @@
-import SwiftUI
-
 #if os(macOS)
 import AppKit
 typealias SuggestionTintColor = NSColor
@@ -619,7 +617,7 @@ final class SuggestionSurface: UIView, UITableViewDataSource, UITableViewDelegat
     if let priority = item.taskPriorityGlyph {
       content.text = item.name
       content.image = priority.image(size: 14)
-      content.imageProperties.tintColor = UIColor(priority.color)
+      content.imageProperties.tintColor = priority.color
     } else if let glyph = item.glyph, !glyph.isEmpty {
       content.text = "\(glyph)  \(item.name)"
       content.image = nil
@@ -734,66 +732,6 @@ final class SuggestionSurface: UIView, UITableViewDataSource, UITableViewDelegat
     overlay.update(menu)
     surface = overlay
     return true
-  }
-}
-#endif
-
-/// Bridges SwiftUI inputs to the shared native completion presenter.
-@MainActor final class SuggestionHost {
-  let presenter = SuggestionPresenter()
-  #if os(macOS)
-  weak var view: NSView?
-  #else
-  weak var view: UIView?
-  #endif
-
-  func present(_ menu: SuggestionMenu) -> Bool {
-    guard let view, view.window != nil else { return false }
-    let anchor = CGRect(x: view.bounds.minX, y: view.bounds.maxY,
-      width: max(1, view.bounds.width), height: 1)
-    return presenter.present(menu, anchorRect: anchor, in: view)
-  }
-
-  func update(_ menu: SuggestionMenu) {
-    presenter.updateInPlace(menu)
-  }
-
-  func dismiss() {
-    presenter.dismiss()
-  }
-}
-
-#if os(macOS)
-struct PresentationAnchorView: NSViewRepresentable {
-  let update: (Anchor) -> Void
-
-  final class Anchor: NSView {
-    override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-  }
-
-  func makeNSView(context: Context) -> Anchor { Anchor() }
-
-  func updateNSView(_ view: Anchor, context: Context) {
-    update(view)
-  }
-}
-#else
-struct PresentationAnchorView: UIViewRepresentable {
-  let update: (Anchor) -> Void
-
-  final class Anchor: UIView {
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
-  }
-
-  func makeUIView(context: Context) -> Anchor {
-    let view = Anchor()
-    view.isUserInteractionEnabled = false
-    return view
-  }
-
-  func updateUIView(_ view: Anchor, context: Context) {
-    update(view)
   }
 }
 #endif

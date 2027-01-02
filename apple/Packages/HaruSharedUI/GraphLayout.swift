@@ -1,6 +1,6 @@
+import CoreGraphics
 import CoreText
 import Foundation
-import SwiftUI
 
 struct GraphCamera: Codable, Equatable {
   var offset = CGPoint.zero
@@ -20,7 +20,7 @@ struct GraphCamera: Codable, Equatable {
 
 struct GraphNodeAppearance {
   let symbol: String
-  let color: Color
+  let color: HaruColors.Native
 }
 
 extension GraphSnapshot.Node {

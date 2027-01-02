@@ -1,6 +1,8 @@
-import SwiftUI
+import Foundation
 #if os(macOS)
   import AppKit
+#else
+  import UIKit
 #endif
 
 // MARK: - Core Palette Architecture
@@ -488,537 +490,983 @@ struct PaletteSelectionState: Equatable {
   }
 }
 
-// MARK: - Shared PaletteView
+// MARK: - Native PaletteView
 
-struct PaletteView: View {
-  let mode: PaletteMode
-  let commandProvider: any CommandProvider
-  let searchProvider: any SearchProvider
-  let dismiss: () -> Void
+#if os(macOS)
+  private final class PaletteKeycapView: NSView {
+    override var isFlipped: Bool { true }
+    private var tokens: [String] = []
+    private var cachedWidth: CGFloat = 0
 
-  @SwiftUI.State private var query = ""
-  @SwiftUI.State private var stepStack: [PaletteStep] = []
-  @SwiftUI.State private var resultRevision = 0
-  @SwiftUI.State private var displayedSections: [PaletteSection] = []
-  @SwiftUI.State private var selection = PaletteSelectionState()
-  @SwiftUI.State private var focusNonce = 0
-  @SwiftUI.State private var asyncSearchTask: Task<Void, Never>?
-  @Environment(\.displayScale) private var displayScale
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  private var activeStep: PaletteStep? { stepStack.last }
-
-  private var currentPlaceholder: String {
-    if let activeStep { return activeStep.placeholder }
-    switch mode {
-    case .command: return commandProvider.placeholder
-    case .search: return searchProvider.placeholder
+    init(shortcut: String) {
+      super.init(frame: .zero)
+      wantsLayer = true
+      set(shortcut: shortcut)
     }
-  }
+    required init?(coder: NSCoder) { nil }
 
-  private var flatItems: [PaletteItem] {
-    displayedSections.flatMap(\.items)
-  }
-
-  private var isPromptStep: Bool {
-    if case .prompt = activeStep?.kind { return true }
-    return false
-  }
-
-  private var hasCommandResults: Bool {
-    displayedSections.contains { section in
-      section.items.contains { $0.kind == .action || $0.kind == .navigation }
-    }
-  }
-
-  private var leadingIconName: String {
-    if activeStep != nil {
-      return isPromptStep ? "pencil" : "magnifyingglass"
-    }
-    if mode == .search {
-      return "magnifyingglass"
-    }
-    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !trimmed.isEmpty && !hasCommandResults {
-      return "magnifyingglass"
-    }
-    return "command"
-  }
-
-  var body: some View {
-    #if os(macOS)
-      macBody
-    #else
-      iosBody
-    #endif
-  }
-
-  // MARK: - Result Loading (Sync + Async)
-
-  private func reloadResults() {
-    resultRevision &+= 1
-    asyncSearchTask?.cancel()
-    asyncSearchTask = nil
-
-    if let activeStep {
-      switch activeStep.kind {
-      case .list(let builder):
-        displayedSections = builder(query).filter { !$0.items.isEmpty }
-      case .prompt:
-        displayedSections = []
+    func set(shortcut: String) {
+      tokens = HaruKeyboardShortcut(parsing: shortcut).tokens
+      var total: CGFloat = 0
+      for (index, token) in tokens.enumerated() {
+        let joiner = token.lowercased() == "then" || token == "/"
+        let attrs: [NSAttributedString.Key: Any] = [
+          .font: NSFont.systemFont(ofSize: joiner ? 10.5 : 11, weight: joiner ? .regular : .medium)
+        ]
+        let textW = (token as NSString).size(withAttributes: attrs).width
+        total += joiner ? textW + 2 : max(18, textW + (token.count == 1 ? 9 : 11))
+        if index + 1 < tokens.count { total += 2 }
       }
-      selection.reset(for: flatItems)
-      return
+      cachedWidth = ceil(total)
+      invalidateIntrinsicContentSize()
+      needsDisplay = true
     }
 
-    let currentQuery = query
-    let trimmed = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cmdSections = mode == .command ? commandProvider.sections(for: currentQuery) : []
-    let syncSearch = (mode == .search || !trimmed.isEmpty) ? searchProvider.sections(for: currentQuery) : []
-    let showAll = trimmed.isEmpty ? nil : searchProvider.showAllAction(for: trimmed)
+    override var intrinsicContentSize: NSSize {
+      NSSize(width: cachedWidth, height: 17)
+    }
 
-    displayedSections = PaletteMerger.merge(
-      mode: mode,
-      query: currentQuery,
-      commandSections: cmdSections,
-      syncSearchSections: syncSearch,
-      asyncSearchSections: [],
-      showAllAction: showAll
-    )
-    selection.reset(for: flatItems)
+    override func viewDidChangeEffectiveAppearance() {
+      super.viewDidChangeEffectiveAppearance()
+      needsDisplay = true
+    }
 
-    guard !trimmed.isEmpty else { return }
+    override func draw(_ dirtyRect: NSRect) {
+      let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+      var x: CGFloat = 0
+      for token in tokens {
+        let joiner = token.lowercased() == "then" || token == "/"
+        let color = joiner ? HaruColors.textTertiary : HaruColors.textSecondary
+        let title = NSAttributedString(
+          string: token,
+          attributes: [
+            .font: NSFont.systemFont(ofSize: joiner ? 10.5 : 11, weight: joiner ? .regular : .medium),
+            .foregroundColor: color
+          ]
+        )
+        let size = title.size()
+        let width = joiner ? size.width + 2 : max(18, size.width + (token.count == 1 ? 9 : 11))
+        if !joiner {
+          let rect = CGRect(x: x, y: (bounds.height - 17) / 2, width: width, height: 17).insetBy(dx: 0.4, dy: 0.4)
+          let path = NSBezierPath(roundedRect: rect, xRadius: 3.5, yRadius: 3.5)
+          HaruColors.surfaceKeycap.setFill()
+          path.fill()
+          path.lineWidth = contrast ? 1 : 0.75
+          (contrast ? HaruColors.borderStrong : HaruColors.borderSubtle).setStroke()
+          path.stroke()
+        }
+        title.draw(at: NSPoint(x: x + (width - size.width) / 2, y: (bounds.height - size.height) / 2))
+        x += width + 2
+      }
+    }
+  }
 
-    let capturedMode = mode
-    let provider = searchProvider
-    asyncSearchTask = Task {
-      try? await Task.sleep(nanoseconds: 45_000_000)
-      guard !Task.isCancelled else { return }
-      let asyncSections = await provider.asyncSections(for: currentQuery)
-      guard !Task.isCancelled, self.query == currentQuery, self.activeStep == nil,
-        self.mode == capturedMode
-      else { return }
+  private final class PaletteInputField: NSTextField, NSTextFieldDelegate {
+    var onTextChanged: ((String) -> Void)?
+    var onMoveUp: (() -> Void)?
+    var onMoveDown: (() -> Void)?
+    var onSubmit: (() -> Void)?
+    var onEscape: (() -> Void)?
 
-      let merged = PaletteMerger.merge(
-        mode: capturedMode,
+    override init(frame frameRect: NSRect) {
+      super.init(frame: frameRect)
+      isBordered = false
+      isBezeled = false
+      drawsBackground = false
+      focusRingType = .none
+      font = .systemFont(ofSize: 16, weight: .regular)
+      textColor = .labelColor
+      lineBreakMode = .byTruncatingTail
+      usesSingleLineMode = true
+      cell?.isScrollable = true
+      cell?.wraps = false
+      delegate = self
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func controlTextDidChange(_ obj: Notification) {
+      onTextChanged?(stringValue)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+      // Never intercept Return, Escape, or arrows while Korean/CJK IME is composing.
+      if textView.hasMarkedText() { return false }
+      switch commandSelector {
+      case #selector(NSResponder.moveUp(_:)):
+        onMoveUp?()
+        return true
+      case #selector(NSResponder.moveDown(_:)):
+        onMoveDown?()
+        return true
+      case #selector(NSResponder.insertNewline(_:)),
+        #selector(NSResponder.insertLineBreak(_:)):
+        onSubmit?()
+        return true
+      case #selector(NSResponder.cancelOperation(_:)):
+        onEscape?()
+        return true
+      default:
+        return false
+      }
+    }
+  }
+
+  private final class PalettePanelView: NSView {
+    override var isFlipped: Bool { true }
+    let clipView = NSView()
+    let material = NSVisualEffectView()
+    let tintOverlay = NSView()
+    let borderOverlay = NSView()
+    let stepHeader = NSView()
+    let inputBar = NSView()
+    let divider = NSView()
+    var onLayout: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+      super.init(frame: frameRect)
+      wantsLayer = true
+      layer?.masksToBounds = false
+      layer?.shadowColor = NSColor.black.cgColor
+      layer?.shadowOpacity = 0.18
+      layer?.shadowRadius = 26
+      layer?.shadowOffset = CGSize(width: 0, height: -12)
+
+      clipView.wantsLayer = true
+      clipView.layer?.cornerRadius = 14
+      clipView.layer?.cornerCurve = .continuous
+      clipView.layer?.masksToBounds = true
+      addSubview(clipView)
+
+      material.material = .popover
+      material.blendingMode = .withinWindow
+      material.state = .active
+      clipView.addSubview(material)
+
+      tintOverlay.wantsLayer = true
+      clipView.addSubview(tintOverlay)
+
+      divider.wantsLayer = true
+      clipView.addSubview(divider)
+
+      clipView.addSubview(stepHeader)
+      clipView.addSubview(inputBar)
+
+      borderOverlay.wantsLayer = true
+      borderOverlay.layer?.cornerRadius = 14
+      borderOverlay.layer?.cornerCurve = .continuous
+      clipView.addSubview(borderOverlay)
+      updateAppearance()
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+      super.viewDidChangeEffectiveAppearance()
+      updateAppearance()
+    }
+
+    func updateAppearance() {
+      let scale = max(1.0, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+      effectiveAppearance.performAsCurrentDrawingAppearance {
+        tintOverlay.layer?.backgroundColor = HaruColors.surfaceBase.withAlphaComponent(0.76).cgColor
+        borderOverlay.layer?.borderWidth = 1.0 / scale
+        borderOverlay.layer?.borderColor = HaruColors.primaryTone(opacity: 0.14).cgColor
+        divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+      }
+    }
+
+    override func layout() {
+      super.layout()
+      clipView.frame = bounds
+      material.frame = bounds
+      tintOverlay.frame = bounds
+      borderOverlay.frame = bounds
+      onLayout?()
+    }
+  }
+
+  @MainActor
+  final class PaletteView: NSViewController {
+    let mode: PaletteMode
+    let commandProvider: any CommandProvider
+    let searchProvider: any SearchProvider
+    let close: () -> Void
+
+    private var query = ""
+    private var stepStack: [PaletteStep] = []
+    private var resultRevision = 0
+    private var displayedSections: [PaletteSection] = []
+    private var selection = PaletteSelectionState()
+    private var asyncSearchTask: Task<Void, Never>?
+
+    private let panel = PalettePanelView()
+    private let backButton = HaruTooltipNSButton(frame: .zero)
+    private let stepTitleLabel = NSTextField(labelWithString: "")
+    private let escKeycap = PaletteKeycapView(shortcut: "Esc")
+    private let leadingIcon = NSImageView()
+    private let inputField = PaletteInputField()
+    private let clearButton = HaruTooltipNSButton(frame: .zero)
+    private let submitButton = NSButton(title: "", target: nil, action: nil)
+    private let modeKeycap: PaletteKeycapView
+    private let emptyLabel = NSTextField(labelWithString: "")
+    private let table = PaletteTable()
+
+    init(
+      mode: PaletteMode,
+      commandProvider: any CommandProvider,
+      searchProvider: any SearchProvider,
+      close: @escaping () -> Void
+    ) {
+      self.mode = mode
+      self.commandProvider = commandProvider
+      self.searchProvider = searchProvider
+      self.close = close
+      self.modeKeycap = PaletteKeycapView(shortcut: mode.shortcutBadge)
+      super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    deinit {
+      asyncSearchTask?.cancel()
+    }
+
+    private var activeStep: PaletteStep? { stepStack.last }
+
+    private var currentPlaceholder: String {
+      if let activeStep { return activeStep.placeholder }
+      switch mode {
+      case .command: return commandProvider.placeholder
+      case .search: return searchProvider.placeholder
+      }
+    }
+
+    private var flatItems: [PaletteItem] {
+      displayedSections.flatMap(\.items)
+    }
+
+    private var isPromptStep: Bool {
+      if case .prompt = activeStep?.kind { return true }
+      return false
+    }
+
+    private var hasCommandResults: Bool {
+      displayedSections.contains { section in
+        section.items.contains { $0.kind == .action || $0.kind == .navigation }
+      }
+    }
+
+    private var leadingIconName: String {
+      if activeStep != nil {
+        return isPromptStep ? "pencil" : "magnifyingglass"
+      }
+      if mode == .search {
+        return "magnifyingglass"
+      }
+      let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty && !hasCommandResults {
+        return "magnifyingglass"
+      }
+      return "command"
+    }
+
+    private var emptyMessage: String {
+      if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return mode == .search ? "No recent items" : "No available commands"
+      }
+      return "No matching results"
+    }
+
+    override func loadView() {
+      view = panel
+
+      backButton.isBordered = false
+      backButton.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back")?
+        .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
+      backButton.contentTintColor = .secondaryLabelColor
+      backButton.target = self
+      backButton.action = #selector(handleBackClick)
+      backButton.haruTip = HaruTooltipContent(title: String(localized: "Back"))
+      backButton.setAccessibilityLabel("Back")
+      panel.stepHeader.addSubview(backButton)
+
+      stepTitleLabel.font = .systemFont(ofSize: 12, weight: .medium)
+      stepTitleLabel.textColor = .secondaryLabelColor
+      stepTitleLabel.lineBreakMode = .byTruncatingTail
+      panel.stepHeader.addSubview(stepTitleLabel)
+      panel.stepHeader.addSubview(escKeycap)
+
+      leadingIcon.contentTintColor = .secondaryLabelColor
+      panel.inputBar.addSubview(leadingIcon)
+
+      inputField.onTextChanged = { [weak self] text in
+        guard let self else { return }
+        if self.query != text {
+          self.query = text
+          self.reloadResults()
+        }
+      }
+      inputField.onMoveUp = { [weak self] in self?.moveSelection(-1) }
+      inputField.onMoveDown = { [weak self] in self?.moveSelection(1) }
+      inputField.onSubmit = { [weak self] in self?.activateCurrent() }
+      inputField.onEscape = { [weak self] in self?.handleEscape() }
+      panel.inputBar.addSubview(inputField)
+
+      clearButton.isBordered = false
+      clearButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Clear")?
+        .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
+      clearButton.contentTintColor = .tertiaryLabelColor
+      clearButton.target = self
+      clearButton.action = #selector(handleClearClick)
+      clearButton.haruTip = HaruTooltipContent(title: String(localized: "Clear"))
+      clearButton.setAccessibilityLabel("Clear")
+      panel.inputBar.addSubview(clearButton)
+
+      submitButton.bezelStyle = .rounded
+      submitButton.controlSize = .small
+      submitButton.bezelColor = .controlAccentColor
+      submitButton.contentTintColor = HaruColors.onPrimaryAction
+      submitButton.target = self
+      submitButton.action = #selector(handleSubmitClick)
+      panel.inputBar.addSubview(submitButton)
+
+      panel.inputBar.addSubview(modeKeycap)
+
+      emptyLabel.font = .systemFont(ofSize: 13, weight: .regular)
+      emptyLabel.textColor = .secondaryLabelColor
+      panel.clipView.addSubview(emptyLabel)
+
+      table.activate = { [weak self] item in self?.activate(item) }
+      table.hover = { [weak self] id in
+        guard let self else { return }
+        if self.selection.source != .pointer || self.selection.selectedID != id {
+          self.selection.hover(id)
+          self.syncTable()
+        }
+      }
+      panel.clipView.addSubview(table)
+      panel.clipView.addSubview(panel.borderOverlay, positioned: .above, relativeTo: nil)
+
+      panel.onLayout = { [weak self] in self?.layoutSubviews() }
+      reloadResults()
+    }
+
+    override func viewDidAppear() {
+      super.viewDidAppear()
+      panel.updateAppearance()
+      focusInput(moveToEnd: false)
+    }
+
+    override func viewWillDisappear() {
+      super.viewWillDisappear()
+      asyncSearchTask?.cancel()
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+      handleEscape()
+    }
+
+    @objc private func handleBackClick() { handleEscape() }
+    @objc private func handleClearClick() {
+      query = ""
+      inputField.stringValue = ""
+      reloadResults()
+      focusInput(moveToEnd: true)
+    }
+    @objc private func handleSubmitClick() { activateCurrent() }
+
+    private func focusInput(moveToEnd: Bool) {
+      DispatchQueue.main.async { [weak self] in
+        guard let self, let window = self.inputField.window else { return }
+        window.makeFirstResponder(self.inputField)
+        if moveToEnd {
+          self.inputField.currentEditor()?.selectedRange = NSRange(
+            location: (self.inputField.stringValue as NSString).length,
+            length: 0
+          )
+        }
+      }
+    }
+
+    private func reloadResults() {
+      resultRevision &+= 1
+      asyncSearchTask?.cancel()
+      asyncSearchTask = nil
+
+      if let activeStep {
+        switch activeStep.kind {
+        case .list(let builder):
+          displayedSections = builder(query).filter { !$0.items.isEmpty }
+        case .prompt:
+          displayedSections = []
+        }
+        selection.reset(for: flatItems)
+        syncUI()
+        return
+      }
+
+      let currentQuery = query
+      let trimmed = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cmdSections = mode == .command ? commandProvider.sections(for: currentQuery) : []
+      let syncSearch = (mode == .search || !trimmed.isEmpty) ? searchProvider.sections(for: currentQuery) : []
+      let showAll = trimmed.isEmpty ? nil : searchProvider.showAllAction(for: trimmed)
+
+      displayedSections = PaletteMerger.merge(
+        mode: mode,
         query: currentQuery,
         commandSections: cmdSections,
         syncSearchSections: syncSearch,
-        asyncSearchSections: asyncSections,
+        asyncSearchSections: [],
         showAllAction: showAll
       )
-      self.resultRevision &+= 1
-      self.displayedSections = merged
-      self.selection.reconcileAfterAsyncUpdate(items: merged.flatMap(\.items))
-    }
-  }
+      selection.reset(for: flatItems)
+      syncUI()
 
-  // MARK: - Activation & Navigation
-
-  private func moveSelection(_ delta: Int) {
-    selection.move(by: delta, in: flatItems)
-  }
-
-  private func activateCurrent() {
-    if let activeStep, case .prompt(_, _, let onSubmit) = activeStep.kind {
-      let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty else { return }
-      dismiss()
-      DispatchQueue.main.async { onSubmit(trimmed) }
-      return
-    }
-    let items = flatItems
-    guard !items.isEmpty else { return }
-    let target = selection.selectedID.flatMap { id in items.first { $0.id == id } } ?? items[0]
-    activate(target)
-  }
 
-  private func activate(_ item: PaletteItem) {
-    switch item.action {
-    case .execute(let run):
-      asyncSearchTask?.cancel()
-      dismiss()
-      DispatchQueue.main.async { run() }
-    case .drillIn(let step):
-      asyncSearchTask?.cancel()
-      stepStack.append(step)
-      if case .prompt(_, let initial, _) = step.kind {
-        query = initial
+      let capturedMode = mode
+      let provider = searchProvider
+      asyncSearchTask = Task { [weak self] in
+        try? await Task.sleep(nanoseconds: 45_000_000)
+        guard !Task.isCancelled else { return }
+        let asyncSections = await provider.asyncSections(for: currentQuery)
+        guard let self, !Task.isCancelled, self.query == currentQuery, self.activeStep == nil,
+          self.mode == capturedMode
+        else { return }
+
+        let merged = PaletteMerger.merge(
+          mode: capturedMode,
+          query: currentQuery,
+          commandSections: cmdSections,
+          syncSearchSections: syncSearch,
+          asyncSearchSections: asyncSections,
+          showAllAction: showAll
+        )
+        self.resultRevision &+= 1
+        self.displayedSections = merged
+        self.selection.reconcileAfterAsyncUpdate(items: merged.flatMap(\.items))
+        self.syncUI()
+      }
+    }
+
+    private func syncTable() {
+      table.update(sections: displayedSections, revision: resultRevision, selection: selection)
+    }
+
+    private func syncUI() {
+      panel.stepHeader.isHidden = activeStep == nil
+      stepTitleLabel.stringValue = activeStep?.title ?? ""
+
+      leadingIcon.image = NSImage(systemSymbolName: leadingIconName, accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 15, weight: .regular))
+      inputField.placeholderString = currentPlaceholder
+      inputField.setAccessibilityLabel(currentPlaceholder)
+      let composing = (inputField.currentEditor() as? NSTextView)?.hasMarkedText() == true
+      if !composing && inputField.stringValue != query {
+        inputField.stringValue = query
+      }
+
+      clearButton.isHidden = query.isEmpty
+      if let activeStep, case .prompt(let submitLabel, _, _) = activeStep.kind {
+        submitButton.title = submitLabel
+        submitButton.isHidden = false
+        submitButton.isEnabled = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        modeKeycap.isHidden = true
       } else {
-        query = ""
+        submitButton.isHidden = true
+        modeKeycap.isHidden = activeStep != nil
       }
-      focusNonce += 1
-      reloadResults()
-    }
-  }
 
-  private func handleEscape() {
-    if !stepStack.isEmpty {
-      stepStack.removeLast()
-      query = ""
-      focusNonce += 1
-      reloadResults()
-    } else {
-      asyncSearchTask?.cancel()
-      dismiss()
-    }
-  }
-
-  // MARK: - macOS Floating Panel
-
-  #if os(macOS)
-    private var macBody: some View {
-      let sections = displayedSections
+      let prompt = isPromptStep
       let items = flatItems
-      let pixelWidth = 1.0 / max(1.0, displayScale)
-
-      return VStack(spacing: 0) {
-        if let activeStep {
-          HStack(spacing: 8) {
-            Button {
-              handleEscape()
-            } label: {
-              Image(systemName: "chevron.left")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .haruTooltip(String(localized: "Back"))
-            .accessibilityLabel("Back")
-
-            Text(activeStep.title)
-              .font(.system(size: 12, weight: .medium))
-              .foregroundStyle(.secondary)
-              .lineLimit(1)
-
-            Spacer(minLength: 8)
-
-            keycap("Esc")
-          }
-          .padding(.horizontal, 16)
-          .padding(.top, 10)
-          .padding(.bottom, 4)
-        }
-
-        // Fixed 52 pt input bar
-        HStack(spacing: 10) {
-          Image(systemName: leadingIconName)
-            .font(.system(size: 15, weight: .regular))
-            .foregroundStyle(.secondary)
-            .frame(width: 18)
-
-          PaletteSearchField(
-            text: $query,
-            placeholder: currentPlaceholder,
-            focusNonce: focusNonce,
-            onMoveUp: { moveSelection(-1) },
-            onMoveDown: { moveSelection(1) },
-            onSubmit: { activateCurrent() },
-            onEscape: handleEscape
-          )
-          .frame(maxWidth: .infinity)
-
-          if !query.isEmpty {
-            Button {
-              query = ""
-            } label: {
-              Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 13))
-                .foregroundStyle(.tertiary)
-            }
-            .buttonStyle(.plain)
-            .haruTooltip(String(localized: "Clear"))
-            .accessibilityLabel("Clear")
-          }
-
-          if let activeStep, case .prompt(let submitLabel, _, _) = activeStep.kind {
-            HaruButton(verbatim: submitLabel, action: { activateCurrent() })
-              .buttonStyle(.borderedProminent)
-              .controlSize(.small)
-              .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-          } else if activeStep == nil {
-            keycap(mode.shortcutBadge)
-          }
-        }
-        .padding(.horizontal, 16)
-        .frame(height: 52)
-
-        if !isPromptStep {
-          Divider().opacity(0.6)
-
-          if items.isEmpty {
-            HStack {
-              Text(emptyMessage)
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-              Spacer()
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 18)
-          } else {
-            PaletteTable(sections: sections, revision: resultRevision, selection: selection,
-              activate: activate, hover: { id in
-                if selection.source != .pointer || selection.selectedID != id { selection.hover(id) }
-              })
-            .frame(maxHeight: 388)
-            .fixedSize(horizontal: false, vertical: true)
-          }
-        }
+      panel.divider.isHidden = prompt
+      emptyLabel.stringValue = emptyMessage
+      emptyLabel.isHidden = prompt || !items.isEmpty
+      table.isHidden = prompt || items.isEmpty
+      if !prompt && !items.isEmpty {
+        syncTable()
       }
-      .frame(width: 600)
-      .background {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-          .fill(.thickMaterial)
-          .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-              .fill(Paper().opacity(0.76))
-          }
+
+      let headerH: CGFloat = activeStep != nil ? 30 : 0
+      let inputH: CGFloat = 52
+      let bodyH: CGFloat
+      if prompt {
+        bodyH = 0
+      } else if items.isEmpty {
+        bodyH = 1 + 52
+      } else {
+        bodyH = 1 + table.preferredHeight(max: 388)
       }
-      .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-      .overlay {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-          .strokeBorder(HaruColors.primaryTone(opacity: 0.14), lineWidth: pixelWidth)
+      let nextSize = CGSize(width: 600, height: headerH + inputH + bodyH)
+      if preferredContentSize != nextSize {
+        preferredContentSize = nextSize
+        panel.superview?.needsLayout = true
       }
-      .shadow(color: HaruColors.blackOverlay(opacity: 0.18), radius: 26, x: 0, y: 12)
-      .shadow(color: HaruColors.blackOverlay(opacity: 0.06), radius: 4, x: 0, y: 1)
-      .onAppear {
-        reloadResults()
+      panel.needsLayout = true
+    }
+
+    private func layoutSubviews() {
+      let w = panel.bounds.width
+      var y: CGFloat = 0
+
+      if !panel.stepHeader.isHidden {
+        panel.stepHeader.frame = CGRect(x: 0, y: y, width: w, height: 30)
+        backButton.frame = CGRect(x: 16, y: 8, width: 18, height: 18)
+        let escW = escKeycap.intrinsicContentSize.width
+        escKeycap.frame = CGRect(x: w - 16 - escW, y: 9, width: escW, height: 17)
+        stepTitleLabel.frame = CGRect(x: 40, y: 9, width: max(0, escKeycap.frame.minX - 48), height: 16)
+        y += 30
       }
-      .onDisappear {
+
+      panel.inputBar.frame = CGRect(x: 0, y: y, width: w, height: 52)
+      leadingIcon.frame = CGRect(x: 16, y: 17, width: 18, height: 18)
+
+      var rightX = w - 16
+      if !submitButton.isHidden {
+        let size = submitButton.intrinsicContentSize
+        let bw = max(60, ceil(size.width) + 8)
+        submitButton.frame = CGRect(x: rightX - bw, y: (52 - size.height) / 2, width: bw, height: size.height)
+        rightX = submitButton.frame.minX - 10
+      } else if !modeKeycap.isHidden {
+        let kw = modeKeycap.intrinsicContentSize.width
+        modeKeycap.frame = CGRect(x: rightX - kw, y: (52 - 17) / 2, width: kw, height: 17)
+        rightX = modeKeycap.frame.minX - 10
+      }
+      if !clearButton.isHidden {
+        clearButton.frame = CGRect(x: rightX - 18, y: 17, width: 18, height: 18)
+        rightX = clearButton.frame.minX - 8
+      }
+      inputField.frame = CGRect(x: 44, y: 15, width: max(20, rightX - 44), height: 22)
+      y += 52
+
+      if !panel.divider.isHidden {
+        panel.divider.frame = CGRect(x: 0, y: y, width: w, height: 1)
+        y += 1
+      }
+
+      let remainingH = max(0, panel.bounds.height - y)
+      if !emptyLabel.isHidden {
+        emptyLabel.frame = CGRect(x: 16, y: y + 18, width: max(0, w - 32), height: 18)
+      }
+      if !table.isHidden {
+        table.frame = CGRect(x: 0, y: y, width: w, height: remainingH)
+      }
+    }
+
+    private func moveSelection(_ delta: Int) {
+      selection.move(by: delta, in: flatItems)
+      syncTable()
+    }
+
+    private func activateCurrent() {
+      if let activeStep, case .prompt(_, _, let onSubmit) = activeStep.kind {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        close()
+        DispatchQueue.main.async { onSubmit(trimmed) }
+        return
+      }
+      let items = flatItems
+      guard !items.isEmpty else { return }
+      let target = selection.selectedID.flatMap { id in items.first { $0.id == id } } ?? items[0]
+      activate(target)
+    }
+
+    private func activate(_ item: PaletteItem) {
+      switch item.action {
+      case .execute(let run):
         asyncSearchTask?.cancel()
-      }
-      .onChange(of: query) { _, _ in
+        close()
+        DispatchQueue.main.async { run() }
+      case .drillIn(let step):
+        asyncSearchTask?.cancel()
+        stepStack.append(step)
+        if case .prompt(_, let initial, _) = step.kind {
+          query = initial
+        } else {
+          query = ""
+        }
         reloadResults()
+        focusInput(moveToEnd: true)
       }
-      .onChange(of: mode) { _, _ in
-        stepStack.removeAll()
+    }
+
+    private func handleEscape() {
+      if !stepStack.isEmpty {
+        stepStack.removeLast()
         query = ""
-        focusNonce += 1
+        reloadResults()
+        focusInput(moveToEnd: true)
+      } else {
+        asyncSearchTask?.cancel()
+        close()
+      }
+    }
+  }
+
+#elseif os(iOS)
+  @MainActor
+  final class PaletteView: UIViewController, UITextFieldDelegate {
+    let mode: PaletteMode
+    let commandProvider: any CommandProvider
+    let searchProvider: any SearchProvider
+    let close: () -> Void
+
+    private var query = ""
+    private var stepStack: [PaletteStep] = []
+    private var resultRevision = 0
+    private var displayedSections: [PaletteSection] = []
+    private var selection = PaletteSelectionState()
+    private var asyncSearchTask: Task<Void, Never>?
+
+    private let searchContainer = UIView()
+    private let leadingIcon = UIImageView()
+    private let inputField = UITextField()
+    private let table = PaletteTable()
+    private let emptyStack = UIStackView()
+    private let emptyIcon = UIImageView()
+    private let emptyLabel = UILabel()
+    private let promptSubmit = UIButton(type: .system)
+
+    init(
+      mode: PaletteMode,
+      commandProvider: any CommandProvider,
+      searchProvider: any SearchProvider,
+      close: @escaping () -> Void
+    ) {
+      self.mode = mode
+      self.commandProvider = commandProvider
+      self.searchProvider = searchProvider
+      self.close = close
+      super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    deinit {
+      asyncSearchTask?.cancel()
+    }
+
+    private var activeStep: PaletteStep? { stepStack.last }
+
+    private var currentPlaceholder: String {
+      if let activeStep { return activeStep.placeholder }
+      switch mode {
+      case .command: return commandProvider.placeholder
+      case .search: return searchProvider.placeholder
+      }
+    }
+
+    private var flatItems: [PaletteItem] {
+      displayedSections.flatMap(\.items)
+    }
+
+    private var isPromptStep: Bool {
+      if case .prompt = activeStep?.kind { return true }
+      return false
+    }
+
+    private var hasCommandResults: Bool {
+      displayedSections.contains { section in
+        section.items.contains { $0.kind == .action || $0.kind == .navigation }
+      }
+    }
+
+    private var leadingIconName: String {
+      if activeStep != nil {
+        return isPromptStep ? "pencil" : "magnifyingglass"
+      }
+      if mode == .search {
+        return "magnifyingglass"
+      }
+      let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty && !hasCommandResults {
+        return "magnifyingglass"
+      }
+      return "command"
+    }
+
+    private var emptyMessage: String {
+      if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return mode == .search ? "No recent items" : "No available commands"
+      }
+      return "No matching results"
+    }
+
+    override var keyCommands: [UIKeyCommand]? {
+      [
+        UIKeyCommand(input: UIKeyCommand.inputUpArrow, modifierFlags: [], action: #selector(moveUp)),
+        UIKeyCommand(input: UIKeyCommand.inputDownArrow, modifierFlags: [], action: #selector(moveDown)),
+        UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(escapePressed))
+      ]
+    }
+
+    override func viewDidLoad() {
+      super.viewDidLoad()
+      view.backgroundColor = HaruColors.surfaceBase
+      navigationItem.largeTitleDisplayMode = .never
+      navigationItem.rightBarButtonItem = UIBarButtonItem(
+        barButtonSystemItem: .done,
+        target: self,
+        action: #selector(donePressed)
+      )
+
+      searchContainer.backgroundColor = HaruColors.surfaceInput
+      searchContainer.layer.cornerRadius = 10
+      searchContainer.layer.cornerCurve = .continuous
+      searchContainer.translatesAutoresizingMaskIntoConstraints = false
+      view.addSubview(searchContainer)
+
+      leadingIcon.tintColor = .secondaryLabel
+      leadingIcon.contentMode = .scaleAspectFit
+      leadingIcon.translatesAutoresizingMaskIntoConstraints = false
+      searchContainer.addSubview(leadingIcon)
+
+      inputField.font = HaruTypography.body
+      inputField.adjustsFontForContentSizeCategory = true
+      inputField.textColor = HaruColors.textPrimary
+      inputField.clearButtonMode = .whileEditing
+      inputField.autocorrectionType = .no
+      inputField.returnKeyType = .go
+      inputField.delegate = self
+      inputField.addTarget(self, action: #selector(queryDidChange), for: .editingChanged)
+      inputField.translatesAutoresizingMaskIntoConstraints = false
+      searchContainer.addSubview(inputField)
+
+      var submitConfig = UIButton.Configuration.filled()
+      submitConfig.cornerStyle = .medium
+      submitConfig.baseBackgroundColor = HaruColors.primaryAction
+      submitConfig.baseForegroundColor = HaruColors.onPrimaryAction
+      promptSubmit.configuration = submitConfig
+      promptSubmit.addTarget(self, action: #selector(submitPressed), for: .touchUpInside)
+      promptSubmit.translatesAutoresizingMaskIntoConstraints = false
+      view.addSubview(promptSubmit)
+
+      table.activate = { [weak self] item in self?.activate(item) }
+      table.translatesAutoresizingMaskIntoConstraints = false
+      view.addSubview(table)
+
+      emptyStack.axis = .vertical
+      emptyStack.alignment = .center
+      emptyStack.spacing = 10
+      emptyStack.translatesAutoresizingMaskIntoConstraints = false
+      emptyIcon.tintColor = .tertiaryLabel
+      emptyIcon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 32, weight: .regular)
+      emptyLabel.font = HaruTypography.body
+      emptyLabel.adjustsFontForContentSizeCategory = true
+      emptyLabel.textColor = .secondaryLabel
+      emptyStack.addArrangedSubview(emptyIcon)
+      emptyStack.addArrangedSubview(emptyLabel)
+      view.addSubview(emptyStack)
+
+      let safe = view.safeAreaLayoutGuide
+      NSLayoutConstraint.activate([
+        searchContainer.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
+        searchContainer.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 16),
+        searchContainer.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16),
+        searchContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+
+        leadingIcon.leadingAnchor.constraint(equalTo: searchContainer.leadingAnchor, constant: 12),
+        leadingIcon.centerYAnchor.constraint(equalTo: searchContainer.centerYAnchor),
+        leadingIcon.widthAnchor.constraint(equalToConstant: 18),
+        leadingIcon.heightAnchor.constraint(equalToConstant: 18),
+
+        inputField.leadingAnchor.constraint(equalTo: leadingIcon.trailingAnchor, constant: 8),
+        inputField.trailingAnchor.constraint(equalTo: searchContainer.trailingAnchor, constant: -10),
+        inputField.topAnchor.constraint(equalTo: searchContainer.topAnchor, constant: 8),
+        inputField.bottomAnchor.constraint(equalTo: searchContainer.bottomAnchor, constant: -8),
+
+        promptSubmit.topAnchor.constraint(equalTo: searchContainer.bottomAnchor, constant: 16),
+        promptSubmit.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 16),
+        promptSubmit.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16),
+        promptSubmit.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+
+        table.topAnchor.constraint(equalTo: searchContainer.bottomAnchor, constant: 6),
+        table.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+        table.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        table.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+        emptyStack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+        emptyStack.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+      ])
+
+      reloadResults()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+      super.viewDidAppear(animated)
+      inputField.becomeFirstResponder()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+      super.viewWillDisappear(animated)
+      asyncSearchTask?.cancel()
+    }
+
+    @objc private func donePressed() {
+      asyncSearchTask?.cancel()
+      close()
+    }
+
+    @objc private func escapePressed() { handleEscape() }
+    @objc private func moveUp() { moveSelection(-1) }
+    @objc private func moveDown() { moveSelection(1) }
+    @objc private func submitPressed() { activateCurrent() }
+
+    @objc private func queryDidChange() {
+      guard inputField.markedTextRange == nil else { return }
+      let next = inputField.text ?? ""
+      if query != next {
+        query = next
         reloadResults()
       }
     }
 
-    private func keycap(_ text: String) -> some View {
-      HaruShortcutLabel(parsing: text)
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+      guard textField.markedTextRange == nil else { return false }
+      activateCurrent()
+      return true
     }
-  #endif
 
-  // MARK: - iOS Native Searchable Sheet
+    private func reloadResults() {
+      resultRevision &+= 1
+      asyncSearchTask?.cancel()
+      asyncSearchTask = nil
 
-  #if os(iOS)
-    private var iosBody: some View {
-      NavigationStack {
-        Group {
-          if let activeStep, case .prompt(let submitLabel, _, _) = activeStep.kind {
-            Form {
-              Section {
-                PopoverField(text: $query, placeholder: activeStep.placeholder,
-                  escape: handleEscape, submit: { activateCurrent() }).id(focusNonce)
-              }
-              Section {
-                HaruButton(verbatim: submitLabel, action: { activateCurrent() })
-                  .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-              }
-            }
-          } else {
-            let sections = displayedSections
-            VStack(spacing: 6) {
-              PopoverField(text: $query, placeholder: currentPlaceholder, search: true,
-                move: moveSelection, escape: handleEscape, submit: { activateCurrent() })
-                .id(focusNonce)
-                .padding(.horizontal, 16)
-              if sections.isEmpty {
-                ContentUnavailableView(emptyMessage, systemImage: leadingIconName)
-              } else {
-                PaletteTable(sections: sections, revision: resultRevision, activate: activate,
-                  highlighted: selection.selectedID)
-              }
-            }
-          }
+      if let activeStep {
+        switch activeStep.kind {
+        case .list(let builder):
+          displayedSections = builder(query).filter { !$0.items.isEmpty }
+        case .prompt:
+          displayedSections = []
         }
-        .navigationTitle(activeStep?.title ?? "")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-          if !stepStack.isEmpty {
-            ToolbarItem(placement: .topBarLeading) {
-              HaruButton("Back") { handleEscape() }
-            }
-          }
-          ToolbarItem(placement: .cancellationAction) {
-            HaruButton("Done") { dismiss() }
-          }
-        }
+        selection.reset(for: flatItems)
+        syncUI()
+        return
       }
-      .onAppear { reloadResults() }
-      .onDisappear { asyncSearchTask?.cancel() }
-      .onChange(of: query) { _, _ in reloadResults() }
+
+      let currentQuery = query
+      let trimmed = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+      let cmdSections = mode == .command ? commandProvider.sections(for: currentQuery) : []
+      let syncSearch = (mode == .search || !trimmed.isEmpty) ? searchProvider.sections(for: currentQuery) : []
+      let showAll = trimmed.isEmpty ? nil : searchProvider.showAllAction(for: trimmed)
+
+      displayedSections = PaletteMerger.merge(
+        mode: mode,
+        query: currentQuery,
+        commandSections: cmdSections,
+        syncSearchSections: syncSearch,
+        asyncSearchSections: [],
+        showAllAction: showAll
+      )
+      selection.reset(for: flatItems)
+      syncUI()
+
+      guard !trimmed.isEmpty else { return }
+
+      let capturedMode = mode
+      let provider = searchProvider
+      asyncSearchTask = Task { [weak self] in
+        try? await Task.sleep(nanoseconds: 45_000_000)
+        guard !Task.isCancelled else { return }
+        let asyncSections = await provider.asyncSections(for: currentQuery)
+        guard let self, !Task.isCancelled, self.query == currentQuery, self.activeStep == nil,
+          self.mode == capturedMode
+        else { return }
+
+        let merged = PaletteMerger.merge(
+          mode: capturedMode,
+          query: currentQuery,
+          commandSections: cmdSections,
+          syncSearchSections: syncSearch,
+          asyncSearchSections: asyncSections,
+          showAllAction: showAll
+        )
+        self.resultRevision &+= 1
+        self.displayedSections = merged
+        self.selection.reconcileAfterAsyncUpdate(items: merged.flatMap(\.items))
+        self.syncUI()
+      }
     }
 
-  #endif
+    private func syncUI() {
+      navigationItem.title = activeStep?.title ?? ""
+      navigationItem.leftBarButtonItem = stepStack.isEmpty
+        ? nil
+        : UIBarButtonItem(title: String(localized: "Back"), style: .plain, target: self, action: #selector(escapePressed))
 
-  private var emptyMessage: String {
-    if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      return mode == .search ? "No recent items" : "No available commands"
-    }
-    return "No matching results"
-  }
-}
-
-// MARK: - macOS NSTextField with Korean IME Composition Support
-
-#if os(macOS)
-  private struct PaletteSearchField: NSViewRepresentable {
-    @Binding var text: String
-    let placeholder: String
-    let focusNonce: Int
-    let onMoveUp: () -> Void
-    let onMoveDown: () -> Void
-    let onSubmit: () -> Void
-    let onEscape: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-      Coordinator(self)
-    }
-
-    func makeNSView(context: Context) -> NSTextField {
-      let field = NSTextField(string: text)
-      field.delegate = context.coordinator
-      field.isBordered = false
-      field.isBezeled = false
-      field.drawsBackground = false
-      field.focusRingType = .none
-      field.font = .systemFont(ofSize: 16, weight: .regular)
-      field.textColor = .labelColor
-      field.placeholderString = placeholder
-      field.lineBreakMode = .byTruncatingTail
-      field.usesSingleLineMode = true
-      field.cell?.isScrollable = true
-      field.cell?.wraps = false
-      context.coordinator.lastFocusNonce = focusNonce
-      DispatchQueue.main.async {
-        field.window?.makeFirstResponder(field)
+      leadingIcon.image = UIImage(systemName: leadingIconName)
+      inputField.placeholder = currentPlaceholder
+      if inputField.markedTextRange == nil && inputField.text != query {
+        inputField.text = query
       }
-      return field
-    }
 
-    func updateNSView(_ nsView: NSTextField, context: Context) {
-      context.coordinator.parent = self
-      if nsView.placeholderString != placeholder {
-        nsView.placeholderString = placeholder
-      }
-      let editor = nsView.currentEditor() as? NSTextView
-      let composing = editor?.hasMarkedText() == true
-      if !composing && nsView.stringValue != text {
-        nsView.stringValue = text
-      }
-      if context.coordinator.lastFocusNonce != focusNonce {
-        context.coordinator.lastFocusNonce = focusNonce
-        DispatchQueue.main.async {
-          nsView.window?.makeFirstResponder(nsView)
-          nsView.currentEditor()?.selectedRange = NSRange(
-            location: (nsView.stringValue as NSString).length, length: 0)
+      if let activeStep, case .prompt(let submitLabel, _, _) = activeStep.kind {
+        promptSubmit.isHidden = false
+        promptSubmit.configuration?.title = submitLabel
+        promptSubmit.isEnabled = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        table.isHidden = true
+        emptyStack.isHidden = true
+      } else {
+        promptSubmit.isHidden = true
+        let empty = displayedSections.isEmpty
+        table.isHidden = empty
+        emptyStack.isHidden = !empty
+        emptyIcon.image = UIImage(systemName: leadingIconName)
+        emptyLabel.text = emptyMessage
+        if !empty {
+          table.update(sections: displayedSections, revision: resultRevision, highlighted: selection.selectedID)
         }
       }
     }
 
-    final class Coordinator: NSObject, NSTextFieldDelegate {
-      var parent: PaletteSearchField
-      var lastFocusNonce: Int = -1
+    private func moveSelection(_ delta: Int) {
+      selection.move(by: delta, in: flatItems)
+      table.update(sections: displayedSections, revision: resultRevision, highlighted: selection.selectedID)
+    }
 
-      init(_ parent: PaletteSearchField) {
-        self.parent = parent
+    private func activateCurrent() {
+      if let activeStep, case .prompt(_, _, let onSubmit) = activeStep.kind {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        close()
+        DispatchQueue.main.async { onSubmit(trimmed) }
+        return
       }
+      let items = flatItems
+      guard !items.isEmpty else { return }
+      let target = selection.selectedID.flatMap { id in items.first { $0.id == id } } ?? items[0]
+      activate(target)
+    }
 
-      func controlTextDidChange(_ obj: Notification) {
-        guard let field = obj.object as? NSTextField else { return }
-        if parent.text != field.stringValue {
-          parent.text = field.stringValue
+    private func activate(_ item: PaletteItem) {
+      switch item.action {
+      case .execute(let run):
+        asyncSearchTask?.cancel()
+        close()
+        DispatchQueue.main.async { run() }
+      case .drillIn(let step):
+        asyncSearchTask?.cancel()
+        stepStack.append(step)
+        if case .prompt(_, let initial, _) = step.kind {
+          query = initial
+        } else {
+          query = ""
         }
+        reloadResults()
+        inputField.becomeFirstResponder()
       }
+    }
 
-      func control(
-        _ control: NSControl,
-        textView: NSTextView,
-        doCommandBy commandSelector: Selector
-      ) -> Bool {
-        // Never intercept Return, Escape, or arrows while Korean/CJK IME is composing.
-        if textView.hasMarkedText() {
-          return false
-        }
-        switch commandSelector {
-        case #selector(NSResponder.moveUp(_:)):
-          parent.onMoveUp()
-          return true
-        case #selector(NSResponder.moveDown(_:)):
-          parent.onMoveDown()
-          return true
-        case #selector(NSResponder.insertNewline(_:)),
-          #selector(NSResponder.insertLineBreak(_:)):
-          parent.onSubmit()
-          return true
-        case #selector(NSResponder.cancelOperation(_:)):
-          parent.onEscape()
-          return true
-        default:
-          return false
-        }
+    private func handleEscape() {
+      if !stepStack.isEmpty {
+        stepStack.removeLast()
+        query = ""
+        reloadResults()
+        inputField.becomeFirstResponder()
+      } else {
+        asyncSearchTask?.cancel()
+        close()
       }
     }
   }
 #endif
-
-// MARK: - Platform Presentation Host
-
-struct PaletteHostModifier: ViewModifier {
-  @Binding var mode: PaletteMode?
-  let commandProvider: () -> any CommandProvider
-  let searchProvider: () -> any SearchProvider
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  func body(content: Content) -> some View {
-    #if os(macOS)
-      content.background {
-        if let activeMode = mode {
-          NativeModalHost {
-            ZStack(alignment: .top) {
-              HaruColors.blackOverlay(opacity: 0.04)
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture { mode = nil }
-              PaletteView(mode: activeMode, commandProvider: commandProvider(),
-                searchProvider: searchProvider(), dismiss: { mode = nil })
-                .padding(.top, 76)
-                .padding(.horizontal, 24)
-            }
-          }
-        }
-      }
-    #else
-      content
-        .sheet(item: $mode) { activeMode in
-          PaletteView(
-            mode: activeMode,
-            commandProvider: commandProvider(),
-            searchProvider: searchProvider(),
-            dismiss: { mode = nil }
-          ).haruTooltipHost()
-        }
-    #endif
-  }
-}
-
-extension View {
-  func paletteHost(
-    mode: Binding<PaletteMode?>,
-    commandProvider: @escaping () -> any CommandProvider,
-    searchProvider: @escaping () -> any SearchProvider
-  ) -> some View {
-    modifier(
-      PaletteHostModifier(
-        mode: mode,
-        commandProvider: commandProvider,
-        searchProvider: searchProvider
-      )
-    )
-  }
-}

@@ -1,4 +1,4 @@
-import SwiftUI
+import AppKit
 
 extension Todo {
   var breadcrumbSymbol: String {
@@ -40,26 +40,26 @@ enum TaskCrumb: Identifiable {
     }
   }
 
-  var icon: Image {
+  var icon: String {
     switch self {
-    case .habits: Image(systemName: Scope.habits.icon)
-    case .list(let list): Image(systemName: list.listIconName)
-    case .task(let task): Image(systemName: task.breadcrumbSymbol)
-    case .inbox: Image(systemName: Scope.inbox.icon)
-    case .scope(let scope): Image(systemName: scope.icon)
-    case .history: Image(systemName: "book.closed")
-    case .projects: Image(systemName: "square.stack")
+    case .habits: Scope.habits.icon
+    case .list(let list): list.listIconName
+    case .task(let task): task.breadcrumbSymbol
+    case .inbox: Scope.inbox.icon
+    case .scope(let scope): scope.icon
+    case .history: "book.closed"
+    case .projects: "square.stack"
     }
   }
 
-  var tint: Color {
+  var tint: NSColor {
     switch self {
     case .habits: Scope.habits.color
     case .list(let list): list.listTintColor
-    case .task(let task): task.completed == nil ? .secondary : Kind.tasks.tint
+    case .task(let task): task.completed == nil ? .secondaryLabelColor : Kind.tasks.tint
     case .inbox: Scope.inbox.color
     case .scope(let scope): scope.color
-    case .history: .secondary
+    case .history: .secondaryLabelColor
     case .projects: Kind.tasks.tint
     }
   }
@@ -136,114 +136,122 @@ extension TaskList {
   }
 }
 
-struct TaskBreadcrumb<Current: View>: View {
-  let w: TaskList
-  let ancestors: [TaskCrumb]
-  @ViewBuilder let current: () -> Current
+final class TaskBreadcrumbTitleControl: NSControl {
+  private(set) var titleText = ""
+  private(set) var identifierText: String?
+  var onClick: (() -> Void)?
+  private var hovering = false
+  private var trackingArea: NSTrackingArea?
+  private var pendingIntrinsicInvalidation: DispatchWorkItem?
+  private let identifierFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+  private let titleFont = NSFont.systemFont(ofSize: 13, weight: .medium)
 
-  var body: some View {
-    HStack(spacing: 2) {
-      if !ancestors.isEmpty {
-        ViewThatFits(in: .horizontal) {
-          trail(ancestors.count).fixedSize()
-          if ancestors.count > 1 { trail(1).fixedSize() }
-          trail(0).fixedSize()
-        }
-        .frame(minWidth: 38)
-      }
-      current().layoutPriority(1)
-    }
-    .buttonStyle(.plain)
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    setAccessibilityRole(.button)
+  }
+  required init?(coder: NSCoder) { nil }
+
+  override var isFlipped: Bool { true }
+  override var acceptsFirstResponder: Bool { false }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+  private func measured(_ text: String, font: NSFont) -> CGFloat {
+    ceil((text as NSString).size(withAttributes: [.font: font]).width)
+  }
+  private var identifierWidth: CGFloat {
+    guard let identifierText, !identifierText.isEmpty else { return 0 }
+    return measured(identifierText, font: identifierFont)
+  }
+  private var titleNaturalWidth: CGFloat {
+    guard !titleText.isEmpty else { return 0 }
+    return measured(titleText, font: titleFont)
+  }
+  override var intrinsicContentSize: NSSize {
+    let idWidth = identifierWidth
+    return NSSize(width: idWidth + (idWidth > 0 ? 7 : 0) + titleNaturalWidth + 27, height: 26)
   }
 
-  private func trail(_ count: Int) -> some View {
-    HStack(spacing: 2) {
-      if count < ancestors.count {
-        HaruActionPopover {
-          ForEach(ancestors.dropLast(count)) { crumb in
-            Button(crumb.title) { crumb.open(in: w) }
-          }
-        } label: {
-          Image(systemName: "ellipsis")
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.secondary)
-            .frame(width: 26, height: 26)
-            .contentShape(RoundedRectangle(cornerRadius: 6))
-        }
-        .accessibilityLabel("Show ancestors")
-        .haruTooltip("Show ancestors")
-        separator
-      }
-      ForEach(ancestors.suffix(count)) { crumb in
-        BreadcrumbCrumbButton(title: crumb.title, preview: crumb.preview(in: w)) { crumb.open(in: w) }
-        separator
-      }
+  func configure(title: String, identifier: String?) {
+    guard title != titleText || identifier != identifierText else { return }
+    titleText = title
+    identifierText = identifier
+    let label = [identifier, title].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+    setAccessibilityLabel(String(localized: "Task actions for \(label)"))
+    needsDisplay = true
+    guard pendingIntrinsicInvalidation == nil else { return }
+    // Keep the commit callback inside the frame budget; the header resizes on
+    // the next tick without invalidating the surrounding detail hierarchy.
+    let work = DispatchWorkItem { [weak self] in
+      self?.pendingIntrinsicInvalidation = nil
+      self?.invalidateIntrinsicContentSize()
     }
+    pendingIntrinsicInvalidation = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.012, execute: work)
   }
 
-  private var separator: some View {
-    Image(systemName: "chevron.right")
-      .font(.system(size: 9.5, weight: .semibold))
-      .foregroundStyle(.tertiary)
-      .frame(width: 10)
-      .accessibilityHidden(true)
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let trackingArea { removeTrackingArea(trackingArea) }
+    let area = NSTrackingArea(
+      rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+      owner: self, userInfo: nil)
+    addTrackingArea(area)
+    trackingArea = area
   }
-}
-
-private struct BreadcrumbCrumbButton: View {
-  let title: String
-  let preview: HaruTooltipContent
-  let action: () -> Void
-  @SwiftUI.State private var hovering = false
-
-  var body: some View {
-    Button(action: action) {
-      Text(verbatim: title)
-        .font(.system(size: 13, weight: .regular))
-        .lineLimit(1)
-        .frame(maxWidth: 116)
-        .foregroundStyle(hovering ? .primary : .secondary)
-        .padding(.horizontal, 6)
-        .frame(height: 26)
-        .background(HaruColors.primaryTone(opacity: hovering ? 0.06 : 0), in: .rect(cornerRadius: 6))
-        .contentShape(RoundedRectangle(cornerRadius: 6))
-    }
-    .buttonStyle(.plain)
-    .haruTooltip(preview)
-    .onHover { hovering = $0 }
+  override func mouseEntered(with event: NSEvent) {
+    hovering = true
+    needsDisplay = true
   }
-}
+  override func mouseExited(with event: NSEvent) {
+    hovering = false
+    needsDisplay = true
+  }
+  override func accessibilityPerformPress() -> Bool {
+    onClick?()
+    return true
+  }
 
-struct TaskBreadcrumbTitleButton: View {
-  let title: String
-  var identifier: String? = nil
-  let action: () -> Void
-  @SwiftUI.State private var hovering = false
+  override func mouseDown(with event: NSEvent) {
+    onClick?()
+  }
 
-  var body: some View {
-    Button(action: action) {
-      HStack(alignment: .firstTextBaseline, spacing: 7) {
-        if let identifier, !identifier.isEmpty {
-          Text(verbatim: identifier)
-            .font(.system(size: 12, weight: .medium))
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .layoutPriority(1)
-        }
-        Text(verbatim: title)
-          .font(.system(size: 13, weight: .medium))
-          .foregroundStyle(.primary)
-          .lineLimit(1)
-          .truncationMode(.tail)
-      }
-      .padding(.horizontal, 6)
-      .frame(height: 26)
-      .background(HaruColors.primaryTone(opacity: hovering ? 0.06 : 0), in: .rect(cornerRadius: 6))
-      .contentShape(RoundedRectangle(cornerRadius: 6))
+  override func draw(_ dirtyRect: NSRect) {
+    if hovering {
+      NSColor.labelColor.withAlphaComponent(0.06).setFill()
+      NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
     }
-    .buttonStyle(.plain)
-    .onHover { hovering = $0 }
+    var content = bounds.insetBy(dx: 6, dy: 0)
+    let caret = NSBezierPath()
+    caret.move(to: NSPoint(x: content.maxX - 9, y: bounds.midY - 2))
+    caret.line(to: NSPoint(x: content.maxX - 5, y: bounds.midY + 2))
+    caret.line(to: NSPoint(x: content.maxX - 1, y: bounds.midY - 2))
+    caret.lineWidth = 1.5
+    caret.lineCapStyle = .round
+    NSColor.secondaryLabelColor.setStroke()
+    caret.stroke()
+    content.size.width -= 15
+    guard content.width > 0 else { return }
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineBreakMode = .byTruncatingTail
+    paragraph.alignment = .left
+    var x = content.minX
+    let idWidth = identifierWidth
+    if let identifierText, !identifierText.isEmpty, idWidth > 0 {
+      let width = min(idWidth, content.width)
+      let rect = CGRect(x: x, y: (bounds.height - 16) / 2, width: width, height: 16)
+      (identifierText as NSString).draw(
+        with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+        attributes: [.font: identifierFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: paragraph],
+        context: nil)
+      x += idWidth + 7
+    }
+    let remaining = content.maxX - x
+    guard remaining > 1, !titleText.isEmpty else { return }
+    let rect = CGRect(x: x, y: (bounds.height - 17) / 2, width: remaining, height: 17)
+    (titleText as NSString).draw(
+      with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+      attributes: [.font: titleFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph],
+      context: nil)
   }
 }

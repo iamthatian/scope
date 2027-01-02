@@ -1,121 +1,97 @@
-import SwiftUI
+#if os(macOS)
+import AppKit
+typealias CalendarButtonBase = NSButton
+#else
+import UIKit
+typealias CalendarButtonBase = UIButton
+#endif
 
-/// Interactive month header with clickable month/year title and previous, today, and next controls.
-struct HaruCalendarHeader: View {
-  let month: CalendarMonth
-  let isPickingMonthYear: Bool
-  let referenceDate: Date
-  let onToggleMonthYearPicker: () -> Void
-  let onPreviousMonth: () -> Void
-  let onToday: () -> Void
-  let onNextMonth: () -> Void
-
-  @SwiftUI.State private var hoveredControl: String? = nil
-  @Environment(\.haruAccent) private var accent
-
-  private var isViewingCurrentMonth: Bool {
-    month.isSameMonth(as: referenceDate)
-  }
-
-  var body: some View {
-    HStack(spacing: 4) {
-      Button(action: onToggleMonthYearPicker) {
-        HStack(spacing: 4) {
-          Text(month.title)
-            .font(HaruCalendarMetrics.monthTitleFont)
-            .foregroundStyle(HaruColors.textPrimary)
-            .lineLimit(1)
-
-          Image(systemName: isPickingMonthYear ? "chevron.up" : "chevron.down")
-            .font(.system(size: HaruMetrics.smallIconSize - 1, weight: .semibold))
-            .foregroundStyle(HaruColors.textTertiary)
-        }
-        .padding(.horizontal, 6)
-        .frame(height: HaruCalendarMetrics.headerButtonSize)
-        .background(
-          RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
-            .fill(
-              hoveredControl == "title" || isPickingMonthYear
-                ? HaruColors.surfaceHover
-                : Color.clear
-            )
-        )
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .haruTooltip(isPickingMonthYear ? "Close month and year picker" : "Choose month and year")
-      #if os(macOS)
-        .onHover { hoveredControl = $0 ? "title" : (hoveredControl == "title" ? nil : hoveredControl) }
-      #endif
-      .accessibilityLabel(isPickingMonthYear ? "Close month and year picker" : "Choose month and year")
-      .accessibilityValue(month.title)
-
-      Spacer(minLength: 4)
-
-      HStack(spacing: 2) {
-        navButton(
-          id: "prev",
-          systemImage: "chevron.left",
-          accessibilityLabel: "Previous month",
-          action: onPreviousMonth
-        )
-
-        Button(action: onToday) {
-          Circle()
-            .fill(isViewingCurrentMonth ? HaruColors.textTertiary.opacity(0.45) : accent)
-            .frame(width: 6, height: 6)
-            .frame(
-              width: HaruCalendarMetrics.headerButtonSize,
-              height: HaruCalendarMetrics.headerButtonSize
-            )
-            .background(
-              RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
-                .fill(hoveredControl == "today" ? HaruColors.surfaceHover : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        #if os(macOS)
-          .onHover { hoveredControl = $0 ? "today" : (hoveredControl == "today" ? nil : hoveredControl) }
-        #endif
-        .haruTooltip(command: .returnToToday, placement: .top, group: "calendar-header")
-        .accessibilityLabel("Return to today")
-
-        navButton(
-          id: "next",
-          systemImage: "chevron.right",
-          accessibilityLabel: "Next month",
-          action: onNextMonth
-        )
-      }
-    }
-  }
-
-  private func navButton(
-    id: String,
-    systemImage: String,
-    accessibilityLabel: String,
-    action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
-      Image(systemName: systemImage)
-        .font(.system(size: HaruMetrics.smallIconSize, weight: .semibold))
-        .foregroundStyle(HaruColors.textSecondary)
-        .frame(
-          width: HaruCalendarMetrics.headerButtonSize,
-          height: HaruCalendarMetrics.headerButtonSize
-        )
-        .background(
-          RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
-            .fill(hoveredControl == id ? HaruColors.surfaceHover : Color.clear)
-        )
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
+final class CalendarCommandButton: CalendarButtonBase {
+  private let invoke: () -> Void
+  init(_ name: String, symbol: String? = nil, invoke: @escaping () -> Void) {
+    self.invoke = invoke
+    super.init(frame: .zero)
     #if os(macOS)
-      .onHover { hoveredControl = $0 ? id : (hoveredControl == id ? nil : hoveredControl) }
+      isBordered = false
+      bezelStyle = .inline
+      target = self
+      action = #selector(performAction)
+      toolTip = name
+      setAccessibilityLabel(name)
+      font = HaruCalendarMetrics.monthTitleFont
+      if let symbol { image = NSImage(systemSymbolName: symbol, accessibilityDescription: name) }
+      else { title = name }
+      wantsLayer = true
+      layer?.cornerRadius = 6
+      addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited], owner: self))
+    #else
+      accessibilityLabel = name
+      if let symbol { setImage(UIImage(systemName: symbol), for: .normal) }
+      else { setTitle(name, for: .normal) }
+      titleLabel?.font = HaruCalendarMetrics.monthTitleFont
+      addTarget(self, action: #selector(performAction), for: .touchUpInside)
+      isPointerInteractionEnabled = true
     #endif
-    .accessibilityLabel(accessibilityLabel)
-    .haruTooltip(accessibilityLabel, placement: .top, group: "calendar-header")
   }
+  required init?(coder: NSCoder) { nil }
+  @objc private func performAction() { invoke() }
+  #if os(macOS)
+    override func mouseEntered(with event: NSEvent) { layer?.backgroundColor = HaruColors.surfaceHover.cgColor }
+    override func mouseExited(with event: NSEvent) { layer?.backgroundColor = nil }
+  #endif
+  func label(_ text: String, tint: DateColor) {
+    #if os(macOS)
+      title = text
+      contentTintColor = tint
+      setAccessibilityLabel(text)
+    #else
+      setTitle(text, for: .normal)
+      setTitleColor(tint, for: .normal)
+      accessibilityLabel = text
+    #endif
+  }
+  func color(_ tint: DateColor) {
+    #if os(macOS)
+      contentTintColor = tint
+    #else
+      tintColor = tint
+    #endif
+  }
+}
+
+final class HaruCalendarHeader: DateSurface {
+  enum Action { case toggle, previous, today, next }
+  private let monthButton: CalendarCommandButton
+  private let controls: [CalendarCommandButton]
+  init(_ perform: @escaping (Action) -> Void) {
+    monthButton = CalendarCommandButton("") { perform(.toggle) }
+    controls = [
+      CalendarCommandButton(String(localized: "Previous month"), symbol: "chevron.backward") { perform(.previous) },
+      CalendarCommandButton(String(localized: "Today"), symbol: "circle.fill") { perform(.today) },
+      CalendarCommandButton(String(localized: "Next month"), symbol: "chevron.forward") { perform(.next) }
+    ]
+    super.init(frame: .zero)
+    addSubview(monthButton)
+    for item in controls { addSubview(item); item.color(HaruColors.textSecondary) }
+  }
+  required init?(coder: NSCoder) { nil }
+  func configure(month: CalendarMonth, picking: Bool, today: Date) {
+    monthButton.label(month.title + (picking ? "  ⌃" : "  ⌄"), tint: HaruColors.textPrimary)
+    controls[1].color(month.isSameMonth(as: today) ? HaruColors.textTertiary.withAlphaComponent(0.45) : HaruColors.nativeAccent)
+  }
+  private func arrange(_ rtl: Bool) {
+    let size = HaruCalendarMetrics.headerButtonSize
+    let remaining = max(0, bounds.width - 3 * (size + 4))
+    monthButton.frame = CGRect(x: rtl ? bounds.width - remaining : 0, y: 0, width: remaining, height: size)
+    for (index, item) in controls.enumerated() {
+      let x = remaining + 4 + CGFloat(index) * (size + 4)
+      item.frame = CGRect(x: rtl ? bounds.width - x - size : x, y: 0, width: size, height: size)
+    }
+  }
+  #if os(macOS)
+    override var isFlipped: Bool { true }
+    override func layout() { super.layout(); arrange(userInterfaceLayoutDirection == .rightToLeft) }
+  #else
+    override func layoutSubviews() { super.layoutSubviews(); arrange(effectiveUserInterfaceLayoutDirection == .rightToLeft) }
+  #endif
 }

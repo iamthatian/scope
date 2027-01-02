@@ -1,76 +1,69 @@
 #if JOURNAL
-import MapKit
-import SwiftUI
+  import MapKit
+  #if os(macOS)
+    import AppKit
+  #else
+    import UIKit
+  #endif
 
-/// Keep the user's map camera and one movable annotation across editor updates.
-struct JournalPinMap {
-  let pin: CLLocationCoordinate2D?
-  let authorized: Bool
-  let select: (CLLocationCoordinate2D) -> Void
-
-  @MainActor final class Coordinator: NSObject {
-    var value: JournalPinMap
+  /// Native MapKit view that keeps the user's map camera and one movable annotation across updates.
+  @MainActor final class JournalPinMap: MKMapView {
+    var onSelect: ((CLLocationCoordinate2D) -> Void)?
     private let marker = MKPointAnnotation()
     private var installed = false
-    init(_ model: JournalPinMap) { value = model }
 
-    func makeMap() -> MKMapView {
-      let map = MKMapView(frame: .zero)
+    init(
+      pin: CLLocationCoordinate2D? = nil,
+      authorized: Bool = false,
+      select: @escaping (CLLocationCoordinate2D) -> Void
+    ) {
+      self.onSelect = select
+      super.init(frame: .zero)
       marker.title = String(localized: "Selected")
       #if os(macOS)
-      let tap = NSClickGestureRecognizer(target: self, action: #selector(pick))
+        let tap = NSClickGestureRecognizer(target: self, action: #selector(pick(_:)))
       #else
-      let tap = UITapGestureRecognizer(target: self, action: #selector(pick))
-      tap.cancelsTouchesInView = false
+        let tap = UITapGestureRecognizer(target: self, action: #selector(pick(_:)))
+        tap.cancelsTouchesInView = false
       #endif
-      map.addGestureRecognizer(tap)
-      return map
+      addGestureRecognizer(tap)
+      update(pin: pin, authorized: authorized)
     }
+
+    required init?(coder: NSCoder) { nil }
 
     #if os(macOS)
-    @objc private func pick(_ click: NSClickGestureRecognizer) {
-      guard let map = click.view as? MKMapView else { return }
-      choose(map, click.location(in: map))
-    }
+      @objc private func pick(_ click: NSClickGestureRecognizer) {
+        choose(click.location(in: self))
+      }
     #else
-    @objc private func pick(_ tap: UITapGestureRecognizer) {
-      guard let map = tap.view as? MKMapView else { return }
-      choose(map, tap.location(in: map))
-    }
+      @objc private func pick(_ tap: UITapGestureRecognizer) {
+        choose(tap.location(in: self))
+      }
     #endif
-    private func choose(_ map: MKMapView, _ point: CGPoint) {
-      let coordinate = map.convert(point, toCoordinateFrom: map)
-      if CLLocationCoordinate2DIsValid(coordinate) { value.select(coordinate) }
+
+    private func choose(_ point: CGPoint) {
+      let coordinate = convert(point, toCoordinateFrom: self)
+      if CLLocationCoordinate2DIsValid(coordinate) {
+        onSelect?(coordinate)
+      }
     }
 
-    func update(_ map: MKMapView, _ next: JournalPinMap) {
-      value = next
-      if map.showsUserLocation != next.authorized { map.showsUserLocation = next.authorized }
-      if let pin = next.pin {
+    func update(pin: CLLocationCoordinate2D?, authorized: Bool) {
+      if showsUserLocation != authorized {
+        showsUserLocation = authorized
+      }
+      if let pin {
         marker.coordinate = pin
         if !installed {
-          map.addAnnotation(marker)
+          addAnnotation(marker)
           installed = true
-          map.setCenter(pin, animated: false)
+          setCenter(pin, animated: false)
         }
       } else if installed {
-        map.removeAnnotation(marker)
+        removeAnnotation(marker)
         installed = false
       }
     }
   }
-  @MainActor func makeCoordinator() -> Coordinator { Coordinator(self) }
-}
-
-#if os(macOS)
-extension JournalPinMap: NSViewRepresentable {
-  func makeNSView(context: Context) -> MKMapView { context.coordinator.makeMap() }
-  func updateNSView(_ map: MKMapView, context: Context) { context.coordinator.update(map, self) }
-}
-#else
-extension JournalPinMap: UIViewRepresentable {
-  func makeUIView(context: Context) -> MKMapView { context.coordinator.makeMap() }
-  func updateUIView(_ map: MKMapView, context: Context) { context.coordinator.update(map, self) }
-}
-#endif
 #endif

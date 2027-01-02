@@ -1,7 +1,6 @@
 #if HARU_ACCEPTANCE && targetEnvironment(simulator)
   import CryptoKit
   import EventKit
-  import SwiftUI
   import UIKit
 
   #if TASKS
@@ -285,15 +284,28 @@ extension Acceptance {
     let day = Calendar.current.startOfDay(for: .now)
     let proof = Todo(title: "Review print proofs", taskDate: TaskDate(day, end: day.addingTimeInterval(4320 * 60), timed: true), revision: 1)
     let due = Todo(title: "Send to printer", taskDate: TaskDate(Calendar.current.date(byAdding: .day, value: 2, to: day)!), revision: 1)
-    let host = UIHostingController(rootView: AnyView(EmptyView()))
+    let host = UIViewController()
     guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.keyWindow
     else { throw Failure(message: "Missing test window") }
     window.addSubview(host.view)
     defer { host.view.removeFromSuperview() }
-    func render<V: View>(_ content: V, _ name: String, _ width: CGFloat, _ dark: Bool) async throws {
+    func render(_ content: UIViewController, _ name: String, _ width: CGFloat, _ dark: Bool) async throws {
+      host.addChild(content)
+      try await render(content.view, name, width, dark)
+      content.didMove(toParent: host)
+    }
+    func render(_ content: UIView, _ name: String, _ width: CGFloat, _ dark: Bool) async throws {
       host.overrideUserInterfaceStyle = dark ? .dark : .light
       host.view.frame = CGRect(x: 0, y: 0, width: width, height: 480)
-      host.rootView = AnyView(content.background(Color(uiColor: .systemBackground)).ignoresSafeArea())
+      for child in host.children where child.viewIfLoaded !== content {
+        child.willMove(toParent: nil)
+        child.removeFromParent()
+      }
+      host.view.subviews.forEach { $0.removeFromSuperview() }
+      host.view.backgroundColor = .systemBackground
+      host.view.addSubview(content)
+      content.frame = host.view.bounds
+      content.autoresizingMask = [.flexibleWidth, .flexibleHeight]
       try await Task.sleep(for: .milliseconds(320))
       host.view.layoutIfNeeded()
       let png = UIGraphicsImageRenderer(bounds: host.view.bounds).pngData { _ in
@@ -316,7 +328,7 @@ extension Acceptance {
     var inserted: String?
     try await render(AttachmentShelf(library: w, row: sample, defaultExpanded: true, onEmbed: { inserted = $0.id }),
       "shelf", 360, false)
-    let actions = descendants(host.view).compactMap { $0 as? NativeChoice.Button }
+    let actions = descendants(host.view).compactMap { $0 as? UIButton }
     actions.first { $0.accessibilityLabel == "Insert inline" }?.sendActions(for: .touchUpInside)
     try require(inserted == file.id && actions.contains { $0.menu?.children.isEmpty == false },
       "Attachment actions or inline insertion missing")
@@ -372,23 +384,25 @@ extension Acceptance {
       identifier: "proof", start: day, end: day.addingTimeInterval(3600), allDay: false,
       task: proof.id, calendarColor: nil)
     var opened = false
-    try await render(NativeAgendaEvent(event: appointment, accent: .blue, open: { opened = true })
-      .padding(), "agenda", 360, false)
+    try await render(NativeAgendaEvent(event: appointment, accent: .blue, open: { opened = true }).makeRow(), "agenda", 360, false)
     let agenda = descendants(host.view).compactMap { $0 as? NativeAgendaEvent.Row }.first
     agenda?.sendActions(for: .touchUpInside)
     try require(opened, "Linked event did not open")
-    let hourly = ZStack(alignment: .topLeading) {
-      ScheduleDrawing.hours(8..<16, pitch: 52).frame(height: 416)
-      ScheduleDrawing.event(proof.title, detail: "09:00 · 60m", tint: .blue)
-        .frame(height: 52).padding(.leading, 42).offset(y: 52)
-      ScheduleDrawing.event(due.title, detail: "10:30", tint: .orange, preview: true)
-        .frame(height: 26).padding(.leading, 42).offset(y: 130)
-    }
+    let hourly = UIView(frame: CGRect(x: 0, y: 0, width: 360, height: 480))
+    let hours = ScheduleDrawing.hours(8..<16, pitch: 52)
+    hours.frame = CGRect(x: 0, y: 0, width: 360, height: 416)
+    hourly.addSubview(hours)
+    let event = ScheduleDrawing.event(proof.title, detail: "09:00 · 60m", tint: .blue)
+    event.frame = CGRect(x: 42, y: 52, width: 318, height: 52)
+    hourly.addSubview(event)
+    let preview = ScheduleDrawing.event(due.title, detail: "10:30", tint: .orange, preview: true)
+    preview.frame = CGRect(x: 42, y: 130, width: 318, height: 26)
+    hourly.addSubview(preview)
     try await render(hourly, "hourly", 360, false)
-    try require(descendants(host.view).filter { $0 is ScheduleDrawing.Layer && $0.bounds.width > 0 }.count == 3,
+    try require(descendants(host.view).filter { $0 is ScheduleDrawing && $0.bounds.width > 0 }.count == 3,
       "Missing hourly grid, event or preview")
-    try await render(TaskPropertiesInspector(w: w, row: proof).environment(w.feedback), "properties", 360, false)
-    let buttons = descendants(host.view).compactMap { $0 as? NativeChoice.Button }
+    try await render(TaskPropertiesInspector(w: w, row: proof), "properties", 360, false)
+    let buttons = descendants(host.view).compactMap { $0 as? UIButton }
     try require(buttons.contains { $0.showsMenuAsPrimaryAction && $0.menu != nil }, "Missing inspector menu")
     for dark in [false, true] {
       try await render(ScheduleArrangement(w: w), "arrangement", 360, dark)

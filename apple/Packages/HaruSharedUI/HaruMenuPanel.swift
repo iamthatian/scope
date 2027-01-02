@@ -33,7 +33,7 @@ import AppKit
 
   private func updateBorder() {
     effectiveAppearance.performAsCurrentDrawingAppearance {
-      contentView?.layer?.borderColor = NSColor(HaruColors.borderSubtle).cgColor
+      contentView?.layer?.borderColor = HaruColors.borderSubtle.cgColor
     }
   }
 

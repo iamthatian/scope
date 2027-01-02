@@ -1,5 +1,5 @@
 #if TASKS
-import SwiftUI
+import Foundation
 
 extension GraphSnapshot {
   // Only project definitions with an explicit connection to a node already in scope.

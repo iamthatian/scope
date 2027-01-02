@@ -1,4 +1,8 @@
-import SwiftUI
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
 
 /// Standardized button roles for Haru's control system.
 enum HaruButtonVariant: Hashable, Sendable {
@@ -16,370 +20,440 @@ enum HaruButtonVariant: Hashable, Sendable {
   case toggle(isOn: Bool)
 }
 
-/// Shared SwiftUI `ButtonStyle` preserving native button activation, keyboard focus,
-/// and accessibility semantics while unifying Haru's visual states.
-struct HaruButtonStyle: ButtonStyle {
-  var variant: HaruButtonVariant = .secondary
-  var scale: HaruControlScale = .regular
-  var isPending: Bool = false
-  var expand: Bool = false
-
-  func makeBody(configuration: Configuration) -> some View {
-    HaruButtonBody(
-      label: configuration.label,
-      variant: configuration.role == .destructive ? .destructive : variant,
-      scale: scale,
-      isPressed: configuration.isPressed,
-      isPending: isPending,
-      expand: expand
-    )
-  }
-}
-
-private struct HaruButtonBody<Label: View>: View {
-  let label: Label
-  let variant: HaruButtonVariant
-  let scale: HaruControlScale
-  let isPressed: Bool
-  let isPending: Bool
-  let expand: Bool
-
-  @SwiftUI.State private var isHovered = false
-  @Environment(\.isEnabled) private var isEnabled
-  @Environment(\.haruAccent) private var accent
-  @Environment(\.colorScheme) private var scheme
-  @Environment(\.haruPrimaryFill) private var primaryFill
-  @Environment(\.colorSchemeContrast) private var contrast
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-  var body: some View {
-    ZStack {
-      // Keep the label in layout while pending so button width never collapses.
-      label
-        .opacity(isPending ? 0 : 1)
-
-      if isPending {
-        ProgressView()
-          .controlSize(.small)
-          .tint(foregroundColor)
-          .environment(\.isEnabled, true)
-          .accessibilityHidden(true)
-      }
-    }
-    .font(scale.mediumFont)
-    .foregroundStyle(foregroundColor)
-    .padding(.horizontal, horizontalPadding)
-    .frame(
-      minWidth: minWidth,
-      maxWidth: expand ? .infinity : nil,
-      minHeight: minHeight
-    )
-    .background {
-      RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
-        .fill(backgroundColor)
-    }
-    .overlay {
-      RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous)
-        .strokeBorder(borderColor, lineWidth: HaruMetrics.borderWidth)
-        .allowsHitTesting(false)
-    }
-    .contentShape(RoundedRectangle(cornerRadius: HaruMetrics.cornerRadius, style: .continuous))
-    .opacity(isEnabled || isPending ? 1.0 : 0.45)
-    .allowsHitTesting(!isPending)
-    .animation(HaruMotion.interactive(reduceMotion: reduceMotion), value: isHovered)
-    .animation(HaruMotion.interactive(reduceMotion: reduceMotion), value: isPressed)
-    #if os(macOS)
-      .onHover { isHovered = $0 }
-    #endif
-  }
-
-  private var isIconOnly: Bool {
-    if case .iconOnly = variant { return true }
-    return false
-  }
-
-  private var minHeight: CGFloat {
-    isIconOnly ? max(HaruMetrics.minHitTarget, scale.minHeight) : scale.minHeight
-  }
-
-  private var minWidth: CGFloat? {
-    isIconOnly ? minHeight : nil
-  }
-
-  private var horizontalPadding: CGFloat {
-    if isIconOnly { return 0 }
-    switch scale {
-    case .compact: return HaruMetrics.inputHorizontalPadding
-    case .regular: return 12
-    case .large: return 16
-    }
-  }
-
-  private var foregroundColor: Color {
-    switch variant {
-    case .primary:
-      if contrast != .increased && scheme == .dark { return HaruColors.canvasInk }
-      return HaruColors.onPrimaryAction
-    case .secondary:
-      return HaruColors.textPrimary
-    case .ghost:
-      return isHovered || isPressed ? HaruColors.textPrimary : HaruColors.textSecondary
-    case .destructive:
-      return HaruColors.destructive
-    case .iconOnly:
-      return isHovered || isPressed ? HaruColors.textPrimary : HaruColors.textSecondary
-    case .toggle(let isOn):
-      return isOn ? accent : HaruColors.textSecondary
-    }
-  }
-
-  private var backgroundColor: Color {
-    switch variant {
-    case .primary:
-      let fill = contrast == .increased ? primaryFill : accent
-      if isPressed { return fill.opacity(0.84) }
-      if isHovered { return fill.opacity(0.92) }
-      return fill
-    case .secondary:
-      if isPressed { return HaruColors.surfacePressed }
-      if isHovered { return HaruColors.surfaceHover }
-      return HaruColors.surfaceInput
-    case .ghost, .iconOnly:
-      if isPressed { return HaruColors.surfacePressed }
-      if isHovered { return HaruColors.surfaceHover }
-      return .clear
-    case .destructive:
-      if isPressed { return HaruColors.destructive.opacity(0.18) }
-      if isHovered { return HaruColors.destructive.opacity(0.12) }
-      return HaruColors.destructive.opacity(0.06)
-    case .toggle(let isOn):
-      if isOn {
-        return isPressed ? accent.opacity(0.20) : accent.opacity(0.14)
-      }
-      if isPressed { return HaruColors.surfacePressed }
-      if isHovered { return HaruColors.surfaceHover }
-      return .clear
-    }
-  }
-
-  private var borderColor: Color {
-    switch variant {
-    case .primary:
-      return contrast == .increased ? HaruColors.borderStrong : .clear
-    case .secondary:
-      return (isHovered || contrast == .increased) ? HaruColors.borderStrong : HaruColors.borderSubtle
-    case .ghost, .iconOnly:
-      return (contrast == .increased && isHovered) ? HaruColors.borderSubtle : .clear
-    case .destructive:
-      return (isHovered || contrast == .increased)
-        ? HaruColors.destructive.opacity(0.36)
-        : HaruColors.destructive.opacity(0.18)
-    case .toggle(let isOn):
-      if isOn { return contrast == .increased ? HaruColors.borderStrong : .clear }
-      return (contrast == .increased && isHovered) ? HaruColors.borderSubtle : .clear
-    }
-  }
-}
-
-extension ButtonStyle where Self == HaruButtonStyle {
-  static func haru(
-    _ variant: HaruButtonVariant = .secondary,
-    scale: HaruControlScale = .regular,
-    isPending: Bool = false,
-    expand: Bool = false
-  ) -> HaruButtonStyle {
-    HaruButtonStyle(variant: variant, scale: scale, isPending: isPending, expand: expand)
-  }
-}
-
-/// Compact icon-only button whose hit area is decoupled from its glyph size.
-struct HaruIconButton: View {
-  let systemImage: String
-  let label: String
-  var command: HaruCommandID? = nil
-  var shortcut: HaruKeyboardShortcut? = nil
-  var tooltipDescription: String? = nil
-  var tooltipPlacement: TooltipPlacement = .automatic
-  var tooltipGroup: String? = nil
-  var scale: HaruControlScale = .compact
-  var isPending: Bool = false
-  let action: () -> Void
-
-  @Environment(\.haruCommandRegistry) private var registry
-
-  private var resolvedLabel: String {
-    if !label.isEmpty { return label }
-    if let command { return (registry ?? .shared).title(for: command) }
-    return ""
-  }
-
-  private var tooltipContent: HaruTooltipContent {
-    if let command {
-      return .command(
-        command,
-        titleOverride: label.isEmpty ? nil : label,
-        description: tooltipDescription,
-        preferredPlacement: tooltipPlacement
-      )
-    }
-    return HaruTooltipContent(
-      title: resolvedLabel,
-      description: tooltipDescription,
-      shortcut: shortcut,
-      preferredPlacement: tooltipPlacement
-    )
-  }
-
-  var body: some View {
-    Button(action: action) {
-      Image(systemName: systemImage)
-        .font(.system(size: HaruMetrics.iconSize, weight: .medium))
-    }
-    .buttonStyle(.haru(.iconOnly, scale: scale, isPending: isPending))
-    .accessibilityLabel(resolvedLabel)
-    .haruTooltip(tooltipContent, group: tooltipGroup)
-  }
-}
-
-/// Mode or formatting toggle button that exposes proper toggle semantics to assistive tech.
-struct HaruToggleButton: View {
-  let title: String
-  var systemImage: String? = nil
-  @Binding var isOn: Bool
-  var scale: HaruControlScale = .compact
-
-  var body: some View {
-    Button {
-      isOn.toggle()
-    } label: {
-      HStack(spacing: HaruMetrics.iconTextSpacing) {
-        if let systemImage {
-          Image(systemName: systemImage)
-            .font(.system(size: HaruMetrics.iconSize, weight: isOn ? .semibold : .medium))
-            .accessibilityHidden(true)
-        }
-        Text(title)
-      }
-    }
-    .buttonStyle(.haru(.toggle(isOn: isOn), scale: scale))
-    .accessibilityAddTraits(isOn ? .isSelected : [])
-    .accessibilityValue(isOn ? "On" : "Off")
-  }
-}
-
-/// A visible text label needs no duplicate hover help.
-/// Use row, navigation, and sidebar for full-width interactive rows.
-struct HaruButton: View {
-  private let title: String
-  private let systemImage: String?
-  private let role: ButtonRole?
-  private let action: () -> Void
-
-  init(
-    _ title: LocalizedStringResource, systemImage: String? = nil,
-    role: ButtonRole? = nil, action: @escaping () -> Void
-  ) {
-    self.init(verbatim: String(localized: title), systemImage: systemImage, role: role, action: action)
-  }
-
-  init<S: StringProtocol>(
-    verbatim title: S, systemImage: String? = nil,
-    role: ButtonRole? = nil, action: @escaping () -> Void
-  ) {
-    self.title = String(title)
-    self.systemImage = systemImage
-    self.role = role
-    self.action = action
-  }
-
-  var body: some View {
-    Button(role: role, action: action) {
-      if let systemImage {
-        Label(title, systemImage: systemImage)
-      } else {
-        Text(title)
-      }
-    }
-  }
-}
-
-extension HaruButton {
-  static func row<Content: View>(
-    tooltip: String, action: @escaping () -> Void, @ViewBuilder label: () -> Content
-  ) -> some View {
-    Button(action: action) {
-      label()
-        .font(HaruTypography.input)
-        .foregroundStyle(HaruColors.textPrimary)
-        .frame(maxWidth: .infinity, minHeight: HaruMetrics.largeControlHeight, alignment: .leading)
-    }
-    .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
-    .haruTooltip(tooltip)
-  }
-
-  static func navigation(
-    title: LocalizedStringResource, icon: String, action: @escaping () -> Void
-  ) -> some View {
-    navigation(verbatim: String(localized: title), icon: icon, action: action)
-  }
-
-  static func navigation(
-    verbatim title: String, icon: String, action: @escaping () -> Void
-  ) -> some View {
-    HaruNavigationButton(title: title, icon: icon, action: action)
-  }
-}
-
-private struct HaruNavigationButton: View {
-  let title: String
-  let icon: String
-  let action: () -> Void
-  @Environment(\.haruAccent) private var accent
-
-  var body: some View {
-    Button(action: action) {
-      HStack(spacing: HaruMetrics.iconTextSpacing + 2) {
-        Image(systemName: icon)
-          .font(.system(size: HaruMetrics.iconSize))
-          .foregroundStyle(accent).frame(width: 18).accessibilityHidden(true)
-        Text(title).font(HaruTypography.input).foregroundStyle(HaruColors.textPrimary)
-        Spacer()
-        Image(systemName: "chevron.forward")
-          .font(.system(size: HaruMetrics.smallIconSize))
-          .foregroundStyle(HaruColors.textSecondary).accessibilityHidden(true)
-      }
-      .frame(minHeight: HaruMetrics.Settings.rowHeight)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.haru(.ghost, scale: .compact, expand: true))
-    .padding(.horizontal, -HaruMetrics.inputHorizontalPadding)
-  }
-}
-
 #if os(macOS)
-  struct HaruSidebarButton: View {
-    let kind: Kind
-    let title: String
-    let icon: String
-    let selected: Bool
-    let action: () -> Void
-    var body: some View {
-      Button(action: action) {
-        HStack(spacing: HaruMetrics.iconTextSpacing + 2) {
-          Image(systemName: icon)
-            .font(.system(size: HaruMetrics.iconSize))
-            .frame(width: 18)
-            .foregroundStyle(selected ? HaruColors.textPrimary : HaruColors.textSecondary)
-            .accessibilityHidden(true)
-          Text(title).font(selected ? HaruTypography.controlMedium : HaruTypography.input)
-        }
-        .padding(.horizontal, HaruMetrics.inputHorizontalPadding)
-        .frame(minHeight: HaruMetrics.largeControlHeight)
-        .modifier(SidebarRow(selected: selected, kind: kind))
+  /// Native AppKit button unifying Haru's visual states, keyboard focus, and accessibility.
+  final class HaruButton: NSButton {
+    var variant: HaruButtonVariant { didSet { refreshAppearance() } }
+    var scale: HaruControlScale { didSet { refreshAppearance() } }
+    var isPending: Bool = false { didSet { refreshPending() } }
+    var accent: NSColor = HaruColors.accent { didSet { refreshAppearance() } }
+    var primaryFill: NSColor = HaruColors.primaryAction { didSet { refreshAppearance() } }
+
+    private var onAction: (() -> Void)?
+    private var tracking: NSTrackingArea?
+    private var isHovered = false
+    private var spinner: NSProgressIndicator?
+
+    init(
+      _ title: String = "",
+      systemImage: String? = nil,
+      variant: HaruButtonVariant = .secondary,
+      scale: HaruControlScale = .regular,
+      accent: NSColor = HaruColors.accent,
+      action: @escaping () -> Void
+    ) {
+      self.variant = variant
+      self.scale = scale
+      self.accent = accent
+      self.onAction = action
+      super.init(frame: .zero)
+      self.title = title
+      if let systemImage {
+        self.image = NSImage(systemSymbolName: systemImage, accessibilityDescription: title.isEmpty ? nil : title)
+        self.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
       }
-      .buttonStyle(.plain)
-      .haruTooltip(title)
-      .accessibilityAddTraits(selected ? .isSelected : [])
+      isBordered = false
+      wantsLayer = true
+      target = self
+      self.action = #selector(handlePress)
+      translatesAutoresizingMaskIntoConstraints = false
+      refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func handlePress() {
+      guard !isPending else { return }
+      onAction?()
+    }
+
+    override var intrinsicContentSize: NSSize {
+      let base = super.intrinsicContentSize
+      let minH = isIconOnly ? max(HaruMetrics.minHitTarget, scale.minHeight) : scale.minHeight
+      if isIconOnly {
+        return NSSize(width: minH, height: minH)
+      }
+      let padH: CGFloat = switch scale {
+      case .compact: HaruMetrics.inputHorizontalPadding
+      case .regular: 12
+      case .large: 16
+      }
+      return NSSize(width: base.width + padH * 2, height: max(base.height, minH))
+    }
+
+    private var isIconOnly: Bool {
+      if case .iconOnly = variant { return true }
+      return false
+    }
+
+    override func updateTrackingAreas() {
+      super.updateTrackingAreas()
+      if let tracking { removeTrackingArea(tracking) }
+      let area = NSTrackingArea(
+        rect: .zero,
+        options: [.inVisibleRect, .mouseEnteredAndExited, .activeInKeyWindow],
+        owner: self,
+        userInfo: nil
+      )
+      addTrackingArea(area)
+      tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+      isHovered = true
+      refreshAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+      isHovered = false
+      refreshAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+      super.viewDidChangeEffectiveAppearance()
+      refreshAppearance()
+    }
+
+    override var isHighlighted: Bool {
+      didSet { refreshAppearance() }
+    }
+
+    override var isEnabled: Bool {
+      didSet { refreshAppearance() }
+    }
+
+    private func refreshPending() {
+      if isPending {
+        if spinner == nil {
+          let indicator = NSProgressIndicator()
+          indicator.style = .spinning
+          indicator.controlSize = .small
+          indicator.translatesAutoresizingMaskIntoConstraints = false
+          addSubview(indicator)
+          NSLayoutConstraint.activate([
+            indicator.centerXAnchor.constraint(equalTo: centerXAnchor),
+            indicator.centerYAnchor.constraint(equalTo: centerYAnchor),
+          ])
+          spinner = indicator
+        }
+        spinner?.startAnimation(nil)
+        spinner?.isHidden = false
+      } else {
+        spinner?.stopAnimation(nil)
+        spinner?.isHidden = true
+      }
+      refreshAppearance()
+    }
+
+    private func refreshAppearance() {
+      guard let layer else { return }
+      let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+      let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+      let fg = foregroundColor(contrast: contrast, isDark: isDark)
+      let bg = backgroundColor(contrast: contrast)
+      let border = borderColor(contrast: contrast)
+
+      effectiveAppearance.performAsCurrentDrawingAppearance {
+        layer.backgroundColor = bg.cgColor
+        layer.borderColor = border.cgColor
+      }
+      layer.cornerRadius = HaruMetrics.cornerRadius
+      layer.borderWidth = HaruMetrics.borderWidth
+      alphaValue = (isEnabled || isPending) ? 1.0 : 0.45
+
+      contentTintColor = isPending ? .clear : fg
+      let style = NSMutableParagraphStyle()
+      style.alignment = .center
+      attributedTitle = NSAttributedString(
+        string: title,
+        attributes: [
+          .font: scale.mediumFont,
+          .foregroundColor: isPending ? NSColor.clear : fg,
+          .paragraphStyle: style,
+        ]
+      )
+      invalidateIntrinsicContentSize()
+    }
+
+    private func foregroundColor(contrast: Bool, isDark: Bool) -> NSColor {
+      switch variant {
+      case .primary:
+        return (!contrast && isDark) ? HaruColors.canvasInk : HaruColors.onPrimaryAction
+      case .secondary:
+        return HaruColors.textPrimary
+      case .ghost, .iconOnly:
+        return (isHovered || isHighlighted) ? HaruColors.textPrimary : HaruColors.textSecondary
+      case .destructive:
+        return HaruColors.destructive
+      case .toggle(let isOn):
+        return isOn ? accent : HaruColors.textSecondary
+      }
+    }
+
+    private func backgroundColor(contrast: Bool) -> NSColor {
+      switch variant {
+      case .primary:
+        let fill = contrast ? primaryFill : accent
+        if isHighlighted { return fill.withAlphaComponent(0.84) }
+        if isHovered { return fill.withAlphaComponent(0.92) }
+        return fill
+      case .secondary:
+        if isHighlighted { return HaruColors.surfacePressed }
+        if isHovered { return HaruColors.surfaceHover }
+        return HaruColors.surfaceInput
+      case .ghost, .iconOnly:
+        if isHighlighted { return HaruColors.surfacePressed }
+        if isHovered { return HaruColors.surfaceHover }
+        return .clear
+      case .destructive:
+        if isHighlighted { return HaruColors.destructive.withAlphaComponent(0.18) }
+        if isHovered { return HaruColors.destructive.withAlphaComponent(0.12) }
+        return HaruColors.destructive.withAlphaComponent(0.06)
+      case .toggle(let isOn):
+        if isOn {
+          return isHighlighted ? accent.withAlphaComponent(0.20) : accent.withAlphaComponent(0.14)
+        }
+        if isHighlighted { return HaruColors.surfacePressed }
+        if isHovered { return HaruColors.surfaceHover }
+        return .clear
+      }
+    }
+
+    private func borderColor(contrast: Bool) -> NSColor {
+      switch variant {
+      case .primary:
+        return contrast ? HaruColors.borderStrong : .clear
+      case .secondary:
+        return (isHovered || contrast) ? HaruColors.borderStrong : HaruColors.borderSubtle
+      case .ghost, .iconOnly:
+        return (contrast && isHovered) ? HaruColors.borderSubtle : .clear
+      case .destructive:
+        return (isHovered || contrast)
+          ? HaruColors.destructive.withAlphaComponent(0.36)
+          : HaruColors.destructive.withAlphaComponent(0.18)
+      case .toggle(let isOn):
+        if isOn { return contrast ? HaruColors.borderStrong : .clear }
+        return (contrast && isHovered) ? HaruColors.borderSubtle : .clear
+      }
+    }
+  }
+
+  /// Native macOS sidebar destination button.
+  final class HaruSidebarButton: NSButton {
+    var isSelectedRow: Bool { didSet { refreshAppearance() } }
+    private var onAction: (() -> Void)?
+    private var tracking: NSTrackingArea?
+    private var isHovered = false
+
+    init(title: String, icon: String, selected: Bool, action: @escaping () -> Void) {
+      self.isSelectedRow = selected
+      self.onAction = action
+      super.init(frame: .zero)
+      self.title = title
+      self.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+      self.imagePosition = .imageLeading
+      self.alignment = .left
+      self.isBordered = false
+      self.wantsLayer = true
+      self.toolTip = title
+      self.target = self
+      self.action = #selector(handlePress)
+      self.translatesAutoresizingMaskIntoConstraints = false
+      heightAnchor.constraint(greaterThanOrEqualToConstant: HaruMetrics.largeControlHeight).isActive = true
+      refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func handlePress() { onAction?() }
+
+    override func updateTrackingAreas() {
+      super.updateTrackingAreas()
+      if let tracking { removeTrackingArea(tracking) }
+      let area = NSTrackingArea(
+        rect: .zero,
+        options: [.inVisibleRect, .mouseEnteredAndExited, .activeInKeyWindow],
+        owner: self,
+        userInfo: nil
+      )
+      addTrackingArea(area)
+      tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true; refreshAppearance() }
+    override func mouseExited(with event: NSEvent) { isHovered = false; refreshAppearance() }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); refreshAppearance() }
+
+    private func refreshAppearance() {
+      guard let layer else { return }
+      let bg: NSColor = isSelectedRow ? HaruColors.surfaceSelected : (isHovered ? HaruColors.surfaceHover : .clear)
+      effectiveAppearance.performAsCurrentDrawingAppearance {
+        layer.backgroundColor = bg.cgColor
+      }
+      layer.cornerRadius = HaruMetrics.cornerRadius
+      let fg = isSelectedRow ? HaruColors.textPrimary : HaruColors.textSecondary
+      contentTintColor = fg
+      attributedTitle = NSAttributedString(
+        string: title,
+        attributes: [
+          .font: isSelectedRow ? HaruTypography.controlMedium : HaruTypography.input,
+          .foregroundColor: HaruColors.textPrimary,
+        ]
+      )
+      setAccessibilitySelected(isSelectedRow)
+    }
+  }
+#else
+  /// Native UIKit button unifying Haru's visual states and accessibility.
+  final class HaruButton: UIButton {
+    var variant: HaruButtonVariant { didSet { refreshAppearance() } }
+    var scale: HaruControlScale { didSet { refreshAppearance() } }
+    var isPending: Bool = false { didSet { refreshPending() } }
+    var accent: UIColor = HaruColors.accent { didSet { refreshAppearance() } }
+    var primaryFill: UIColor = HaruColors.primaryAction { didSet { refreshAppearance() } }
+
+    private var onAction: (() -> Void)?
+    private var spinner: UIActivityIndicatorView?
+
+    init(
+      _ title: String = "",
+      systemImage: String? = nil,
+      variant: HaruButtonVariant = .secondary,
+      scale: HaruControlScale = .regular,
+      accent: UIColor = HaruColors.accent,
+      action: @escaping () -> Void
+    ) {
+      self.variant = variant
+      self.scale = scale
+      self.accent = accent
+      self.onAction = action
+      super.init(frame: .zero)
+      setTitle(title, for: .normal)
+      if let systemImage {
+        let config = UIImage.SymbolConfiguration(pointSize: HaruMetrics.iconSize, weight: .medium)
+        setImage(UIImage(systemName: systemImage, withConfiguration: config), for: .normal)
+      }
+      translatesAutoresizingMaskIntoConstraints = false
+      addAction(UIAction { [weak self] _ in
+        guard let self, !self.isPending else { return }
+        self.onAction?()
+      }, for: .touchUpInside)
+      refreshAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isHighlighted: Bool { didSet { refreshAppearance() } }
+    override var isEnabled: Bool { didSet { refreshAppearance() } }
+
+    private var isIconOnly: Bool {
+      if case .iconOnly = variant { return true }
+      return false
+    }
+
+    override var intrinsicContentSize: CGSize {
+      let base = super.intrinsicContentSize
+      let minH = isIconOnly ? max(HaruMetrics.minHitTarget, scale.minHeight) : scale.minHeight
+      if isIconOnly {
+        return CGSize(width: minH, height: minH)
+      }
+      let padH: CGFloat = switch scale {
+      case .compact: HaruMetrics.inputHorizontalPadding
+      case .regular: 12
+      case .large: 16
+      }
+      return CGSize(width: base.width + padH * 2, height: max(base.height, minH))
+    }
+
+    private func refreshPending() {
+      if isPending {
+        if spinner == nil {
+          let indicator = UIActivityIndicatorView(style: .medium)
+          indicator.translatesAutoresizingMaskIntoConstraints = false
+          addSubview(indicator)
+          NSLayoutConstraint.activate([
+            indicator.centerXAnchor.constraint(equalTo: centerXAnchor),
+            indicator.centerYAnchor.constraint(equalTo: centerYAnchor),
+          ])
+          spinner = indicator
+        }
+        spinner?.startAnimating()
+        spinner?.isHidden = false
+      } else {
+        spinner?.stopAnimating()
+        spinner?.isHidden = true
+      }
+      refreshAppearance()
+    }
+
+    private func refreshAppearance() {
+      let contrast = traitCollection.accessibilityContrast == .high
+      let isDark = traitCollection.userInterfaceStyle == .dark
+      let fg = foregroundColor(contrast: contrast, isDark: isDark)
+      let bg = backgroundColor(contrast: contrast)
+      let border = borderColor(contrast: contrast)
+
+      backgroundColor = bg
+      layer.cornerRadius = HaruMetrics.cornerRadius
+      layer.cornerCurve = .continuous
+      layer.borderColor = border.cgColor
+      layer.borderWidth = HaruMetrics.borderWidth
+      alpha = (isEnabled || isPending) ? 1.0 : 0.45
+
+      titleLabel?.font = scale.mediumFont
+      setTitleColor(isPending ? .clear : fg, for: .normal)
+      tintColor = isPending ? .clear : fg
+      spinner?.color = fg
+      invalidateIntrinsicContentSize()
+    }
+
+    private func foregroundColor(contrast: Bool, isDark: Bool) -> UIColor {
+      switch variant {
+      case .primary:
+        return (!contrast && isDark) ? HaruColors.canvasInk : HaruColors.onPrimaryAction
+      case .secondary:
+        return HaruColors.textPrimary
+      case .ghost, .iconOnly:
+        return isHighlighted ? HaruColors.textPrimary : HaruColors.textSecondary
+      case .destructive:
+        return HaruColors.destructive
+      case .toggle(let isOn):
+        return isOn ? accent : HaruColors.textSecondary
+      }
+    }
+
+    private func backgroundColor(contrast: Bool) -> UIColor {
+      switch variant {
+      case .primary:
+        let fill = contrast ? primaryFill : accent
+        return isHighlighted ? fill.withAlphaComponent(0.84) : fill
+      case .secondary:
+        return isHighlighted ? HaruColors.surfacePressed : HaruColors.surfaceInput
+      case .ghost, .iconOnly:
+        return isHighlighted ? HaruColors.surfacePressed : .clear
+      case .destructive:
+        return HaruColors.destructive.withAlphaComponent(isHighlighted ? 0.18 : 0.06)
+      case .toggle(let isOn):
+        if isOn {
+          return accent.withAlphaComponent(isHighlighted ? 0.20 : 0.14)
+        }
+        return isHighlighted ? HaruColors.surfacePressed : .clear
+      }
+    }
+
+    private func borderColor(contrast: Bool) -> UIColor {
+      switch variant {
+      case .primary:
+        return contrast ? HaruColors.borderStrong : .clear
+      case .secondary:
+        return contrast ? HaruColors.borderStrong : HaruColors.borderSubtle
+      case .ghost, .iconOnly:
+        return .clear
+      case .destructive:
+        return HaruColors.destructive.withAlphaComponent(contrast ? 0.36 : 0.18)
+      case .toggle(let isOn):
+        return (isOn && contrast) ? HaruColors.borderStrong : .clear
+      }
     }
   }
 #endif

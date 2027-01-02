@@ -1,5 +1,5 @@
 #if TASKS || JOURNAL || NOTES
-import SwiftUI
+import Combine
 #if os(macOS)
 import AppKit
 import QuartzCore
@@ -26,45 +26,6 @@ struct TaskTitleEditorSnapshot: Equatable {
 }
 
 #if TASKS
-/// Keeps live title keystrokes out of the library's synchronous persistence and
-/// SwiftUI invalidation path. One save runs after a typing pause or when editing ends.
-@MainActor final class TaskTitleDraft {
-  private var draft: String?
-  private var pendingID: UUID?
-  var hasPendingDraft: Bool { draft != nil }
-
-  func binding(for row: Row, in library: AppModel) -> Binding<String> {
-    Binding(
-      get: { [weak self] in
-        guard let self, self.pendingID == row.id, let draft = self.draft else {
-          return library.item(row.id)?.title ?? row.title
-        }
-        return draft
-      },
-      set: { [weak self] value in
-        guard let self else { return }
-        if pendingID != row.id {
-          draft = nil
-          pendingID = row.id
-        }
-        draft = value
-      })
-  }
-
-  func flush(for id: UUID, in library: AppModel) {
-    guard pendingID == id, let value = draft else { return }
-    draft = nil
-    pendingID = nil
-    guard var current = library.item(id), current.title != value else { return }
-    current.title = value
-    library.saveTitle(current)
-  }
-}
-
-@MainActor final class TaskTitleEditingState {
-  var isEditing = false
-}
-
 @MainActor enum TaskSearchWarmup {
   private static var started = false
 
@@ -97,36 +58,111 @@ extension TaskTitleCompletionDelegate {
   func titleFieldViewportDidChange(anchorRect: CGRect, in hostView: TitleCompletionHostView) {}
 }
 
-#if os(macOS)
-struct TaskTitleField: NSViewRepresentable {
-  @Binding var text: String
-  @Binding var editing: Bool
+class TaskTitleField: TitleCompletionHostView {
+  private let changed: ((String) -> Void)?
+  var value: String {
+    didSet {
+      guard oldValue != value else { return }
+      changed?(value)
+      invalidateIntrinsicContentSize()
+      #if TASKS
+      if editing, let save = onEditingEnded {
+        pendingTitle?.cancel()
+        let request = DispatchWorkItem(block: save)
+        pendingTitle = request
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: request)
+      }
+      #endif
+    }
+  }
+  var editing = false
   let size: CGFloat
   let completed: Bool
-  var placeholder = String(localized: "Task title")
-  var accessibilityTitle = String(localized: "Task title")
+  let placeholder: String
+  let accessibilityTitle: String
   var bold = false
   var multiline = false
-  var completion: (any TaskTitleCompletionDelegate)? = nil
+  var completion: (any TaskTitleCompletionDelegate)?
   var submit: (() -> Void)?
-  var focusRequest = 0
   var onEditingEnded: (() -> Void)?
+  private lazy var coordinator = Coordinator(self)
+  #if os(macOS)
+  let field = NSTextField(wrappingLabelWithString: "")
+  #else
+  let field = UITextView()
+  private var completionButton: UIButton?
+  private var stateChange: AnyCancellable?
 
-  func makeCoordinator() -> Coordinator { Coordinator(self) }
-  func makeNSView(context: Context) -> NSTextField {
-    let field = NSTextField(wrappingLabelWithString: "")
+  #endif
+  init(value: String, placeholder: String, size: CGFloat = HaruMetrics.documentTitle,
+    completed: Bool = false, bold: Bool = false, multiline: Bool = false,
+    label: String? = nil, changed: ((String) -> Void)? = nil) {
+    self.value = value
+    self.placeholder = placeholder
+    self.accessibilityTitle = label ?? placeholder
+    self.size = size
+    self.completed = completed
+    self.bold = bold
+    self.multiline = multiline
+    self.changed = changed
+    super.init(frame: .zero)
+    addSubview(field)
+    field.frame = bounds
+    #if os(macOS)
+    field.autoresizingMask = [.width, .height]
+    #else
+    field.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    #endif
+    configure()
+  }
+  required init?(coder: NSCoder) { nil }
+  #if TASKS
+  private var pendingTitle: DispatchWorkItem?
+  convenience init(w: TaskList, row: Todo) {
+    self.init(value: row.title, placeholder: String(localized: "Task title"), completed: row.completed != nil || row.canceled != nil)
+    let controller = TaskCompletionController()
+    controller.configureTitle(for: row.id, in: w)
+    completion = controller
+    controller.prepare()
+    #if os(iOS)
+    func install(_ row: Todo, in field: TaskTitleField) {
+      let button = TaskCompletionButton(w: w, row: row, size: 21)
+      field.completionButton?.removeFromSuperview()
+      field.completionButton = button
+      field.addSubview(button)
+      field.field.isEditable = !row.trashed && !w.isReadOnly(row.id)
+      if !field.editing { field.field.text = row.title; field.value = row.title }
+      field.setNeedsLayout()
+    }
+    install(row, in: self)
+    stateChange = w.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self, weak w] in
+      guard let self, let current = w?.item(row.id) else { return }
+      install(current, in: self)
+    }
+    #endif
+    onEditingEnded = { [weak self, weak w] in
+      guard let w, let self, var current = w.item(row.id), current.title != self.value,
+        !current.trashed, !w.isReadOnly(row.id) else { return }
+      current.title = self.value
+      w.saveTitle(current)
+    }
+    submit = { [weak self] in self?.onEditingEnded?() }
+  }
+  #elseif NOTES
+  convenience init(w: AppModel, row: Row) {
+    self.init(value: row.title, placeholder: String(localized: "Title"), size: 28, bold: true) { [weak w] title in
+      w?.update(row.id) { $0.title = title }
+    }
+  }
+  #endif
+  #if os(macOS)
+  private func configure() {
     field.isEditable = true
     field.isSelectable = true
     field.focusRingType = .none
     field.maximumNumberOfLines = 0
     field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    field.delegate = context.coordinator
-    return field
-  }
-
-  func updateNSView(_ field: NSTextField, context: Context) {
-    context.coordinator.parent = self
-    field.isEnabled = context.environment.isEnabled
+    field.delegate = coordinator
     field.placeholderString = placeholder
     field.setAccessibilityLabel(accessibilityTitle)
     let font = NSFont.systemFont(ofSize: size, weight: bold ? .bold : multiline ? .regular : .semibold)
@@ -134,33 +170,16 @@ struct TaskTitleField: NSViewRepresentable {
       let color: NSColor = completed ? .secondaryLabelColor : .labelColor
       if field.font != font { field.font = font }
       if field.textColor != color { field.textColor = color }
-      let coordinator = context.coordinator
-      if field.stringValue != text || coordinator.styledFont != font
-        || coordinator.styledColor != color || coordinator.styledCompleted != completed
-      {
-        var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-        if completed { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-        let title = NSAttributedString(string: text, attributes: attributes)
-        if !field.attributedStringValue.isEqual(to: title) { field.attributedStringValue = title }
-      }
-      coordinator.styledFont = font
-      coordinator.styledColor = color
-      coordinator.styledCompleted = completed
-      if editing, context.coordinator.lastFocusRequest != focusRequest {
-        context.coordinator.lastFocusRequest = focusRequest
-        DispatchQueue.main.async { [weak field] in
-          if let field, field.isEnabled, context.coordinator.parent.editing { field.window?.makeFirstResponder(field) }
-        }
-      }
+      var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+      if completed { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+      field.attributedStringValue = NSAttributedString(string: value, attributes: attributes)
     }
   }
-
-  func sizeThatFits(_ proposal: ProposedViewSize, nsView field: NSTextField, context: Context) -> CGSize? {
-    guard let width = proposal.width, width > 0, let cell = field.cell else { return nil }
-    let height = cell.cellSize(forBounds: CGRect(x: 0, y: 0, width: width, height: .greatestFiniteMagnitude)).height
-    return CGSize(width: width, height: max(ceil(size * 1.2), ceil(height)))
+  override var intrinsicContentSize: NSSize {
+    let width = max(1, bounds.width)
+    let height = field.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: width, height: .greatestFiniteMagnitude)).height ?? 0
+    return NSSize(width: NSView.noIntrinsicMetric, height: max(ceil(size * 1.2), ceil(height)))
   }
-
   static func caretAnchorRect(in textView: NSTextView) -> NSRect {
     let selection = textView.selectedRange()
     let caret = NSRange(location: selection.location, length: 0)
@@ -216,13 +235,9 @@ struct TaskTitleField: NSViewRepresentable {
   }
 
   final class Coordinator: NSObject, NSTextFieldDelegate {
-    var parent: TaskTitleField
+    unowned let parent: TaskTitleField
     private var observers: [NSObjectProtocol] = []
     private weak var activeEditor: NSTextView?
-    var lastFocusRequest = -1
-    var styledFont: NSFont?
-    var styledColor: NSColor?
-    var styledCompleted: Bool?
     private var deferredEndLink: CADisplayLink?
     private var deferredEndWork: (() -> Void)?
     private var deferredEndFallback: DispatchWorkItem?
@@ -363,7 +378,7 @@ struct TaskTitleField: NSViewRepresentable {
           return true
         }
         guard let submit = parent.submit else { return false }
-        parent.text = textView.string
+        parent.value = textView.string
         submit()
         return true
       default:
@@ -385,7 +400,7 @@ struct TaskTitleField: NSViewRepresentable {
       let editor = field.currentEditor() as? NSTextView
       let composing = editor?.hasMarkedText() == true
       if !composing {
-        parent.text = field.stringValue
+        parent.value = field.stringValue
       }
       if let editor, let completion = parent.completion {
         if activeEditor !== editor {
@@ -394,7 +409,7 @@ struct TaskTitleField: NSViewRepresentable {
         let selection = editor.selectedRange()
         let anchor = TaskTitleField.caretAnchorRect(in: editor)
         let adapter = TaskTitleField.editorAdapter(for: field, editor: editor) { [weak self] updated in
-          self?.parent.text = updated
+          self?.parent.value = updated
         }
         completion.titleFieldDidChange(
           text: editor.string,
@@ -454,31 +469,16 @@ struct TaskTitleField: NSViewRepresentable {
       parent.editing = false
     }
   }
-}
-#else
-struct TaskTitleField: UIViewRepresentable {
-  @Binding var text: String
-  @Binding var editing: Bool
-
-  func makeCoordinator() -> Coordinator { Coordinator(self) }
-  var placeholder = String(localized: "Task")
-  var accessibilityTitle = String(localized: "Task")
-  var style: UIFont.TextStyle = .title2
-  var bold = true
-  var maxLines: Int?
-  var completion: (any TaskTitleCompletionDelegate)? = nil
-  var onEditingEnded: (() -> Void)?
-
-  func makeUIView(context: Context) -> UITextView {
-    let field = UITextView()
-    field.isScrollEnabled = maxLines != nil
+  #else
+  private func configure() {
+    field.isScrollEnabled = false
     field.backgroundColor = .clear
     field.textContainerInset = .zero
     field.textContainer.lineFragmentPadding = 0
     field.adjustsFontForContentSizeCategory = true
     field.font = UIFont.preferredFont(forTextStyle: .title2)
-    field.delegate = context.coordinator
-    let hint = context.coordinator.hint
+    field.delegate = coordinator
+    let hint = coordinator.hint
     hint.textColor = .placeholderText
     hint.isAccessibilityElement = false
     hint.translatesAutoresizingMaskIntoConstraints = false
@@ -486,33 +486,33 @@ struct TaskTitleField: UIViewRepresentable {
     hint.trailingAnchor.constraint(lessThanOrEqualTo: field.frameLayoutGuide.trailingAnchor).isActive = true
     hint.leadingAnchor.constraint(equalTo: field.frameLayoutGuide.leadingAnchor).isActive = true
     hint.topAnchor.constraint(equalTo: field.frameLayoutGuide.topAnchor).isActive = true
-    return field
-  }
-
-  func updateUIView(_ field: UITextView, context: Context) {
-    context.coordinator.parent = self
-    field.isEditable = context.environment.isEnabled
     field.accessibilityLabel = accessibilityTitle
-    context.coordinator.hint.text = placeholder
-    let font = UIFont.preferredFont(forTextStyle: style, compatibleWith: field.traitCollection)
-    if field.markedTextRange == nil {
-      let displayFont = bold ? UIFont.boldSystemFont(ofSize: font.pointSize) : font
-      if field.font != displayFont { field.font = displayFont }
-      if field.text != text { field.text = text }
-    }
-    context.coordinator.hint.font = field.font
-    context.coordinator.hint.isHidden = !field.text.isEmpty
+    hint.text = placeholder
+    let style: UIFont.TextStyle = size >= 28 ? .title1 : multiline ? .body : .title2
+    let font = UIFont.preferredFont(forTextStyle: style)
+    field.font = multiline ? font : UIFont.boldSystemFont(ofSize: font.pointSize)
+    field.text = value
+    hint.font = field.font
+    hint.isHidden = !field.text.isEmpty
   }
-
-  func sizeThatFits(_ proposal: ProposedViewSize, uiView field: UITextView, context: Context) -> CGSize? {
-    guard let width = proposal.width, width > 0 else { return nil }
-    let height = ceil(field.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
-    let limit = maxLines.map { ceil(CGFloat($0) * (field.font?.lineHeight ?? 20)) } ?? height
-    return CGSize(width: width, height: min(height, limit))
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    let width: CGFloat = completionButton == nil ? 0 : 44
+    completionButton?.frame = CGRect(x: 0, y: 0, width: width, height: 44)
+    let fieldWidth = max(1, bounds.width - width)
+    if field.bounds.width != fieldWidth { invalidateIntrinsicContentSize() }
+    field.frame = CGRect(x: width, y: 0, width: fieldWidth, height: bounds.height)
   }
-
+  override func sizeThatFits(_ size: CGSize) -> CGSize {
+    let inset: CGFloat = completionButton == nil ? 0 : 44
+    let text = field.sizeThatFits(CGSize(width: max(1, size.width - inset), height: .greatestFiniteMagnitude))
+    return CGSize(width: size.width, height: max(text.height, inset))
+  }
+  override var intrinsicContentSize: CGSize {
+    CGSize(width: UIView.noIntrinsicMetric, height: sizeThatFits(bounds.size).height)
+  }
   final class Coordinator: NSObject, UITextViewDelegate {
-    var parent: TaskTitleField
+    unowned let parent: TaskTitleField
     let hint = UILabel()
     private var observers: [NSObjectProtocol] = []
 
@@ -575,7 +575,7 @@ struct TaskTitleField: UIViewRepresentable {
     func textViewDidChange(_ field: UITextView) {
       hint.isHidden = !field.text.isEmpty
       let composing = field.markedTextRange != nil
-      if !composing { parent.text = field.text }
+      if !composing { parent.value = field.text }
       if let completion = parent.completion {
         let caret = field.selectedTextRange.map { field.caretRect(for: $0.start) } ?? CGRect(x: 0, y: 0, width: 1, height: 24)
         let adapter = TaskTitleEditorAdapter(
@@ -601,7 +601,7 @@ struct TaskTitleField: UIViewRepresentable {
             let newCaret = NSRange(location: range.location + (replacement as NSString).length, length: 0)
             field.selectedRange = newCaret
             self?.hint.isHidden = !field.text.isEmpty
-            self?.parent.text = field.text
+            self?.parent.value = field.text ?? ""
             return true
           },
           undoManager: { [weak field] in
@@ -640,33 +640,21 @@ struct TaskTitleField: UIViewRepresentable {
       parent.editing = false
     }
   }
+  #endif
 }
-#endif
-#endif
-
 
 #if JOURNAL
-struct EntryTitleField: View {
-  @ObservedObject var w: Diary
-  let row: Entry
-  @SwiftUI.State private var editing = false
-
-  var body: some View {
-    let label = String(localized: "Entry title")
-    let placeholder = row.date.formatted(date: .long, time: .omitted)
-    let text = Binding<String>(get: { w.item(row.id)?.title ?? "" }, set: { value in
-      guard let current = w.item(row.id), !current.trashed else { return }
+final class EntryTitleField: TaskTitleField {
+  init(w: Diary, row: Entry) {
+    super.init(value: row.title ?? "", placeholder: row.date.formatted(date: .long, time: .omitted),
+      size: 28, bold: true, label: String(localized: "Entry title")) { [weak w] value in
+      guard let w, let current = w.item(row.id), !current.trashed else { return }
       let trimmed = value.trimmingCharacters(in: .newlines)
       let title = trimmed.isEmpty ? nil : trimmed
       if current.title != title { w.update(current.id) { $0.title = title } }
-    })
-    #if os(macOS)
-    TaskTitleField(text: text, editing: $editing, size: 28, completed: false,
-      placeholder: placeholder, accessibilityTitle: label, bold: true)
-    #else
-    TaskTitleField(text: text, editing: $editing, placeholder: placeholder,
-      accessibilityTitle: label, style: .title1)
-    #endif
+    }
   }
+  required init?(coder: NSCoder) { nil }
 }
+#endif
 #endif

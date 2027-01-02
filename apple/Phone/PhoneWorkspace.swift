@@ -1,135 +1,117 @@
-import SwiftUI
 import UIKit
 
-/// One route history survives changes in available window space. Only one
-/// navigation owner may write it at a time.
-struct PhoneWorkspace<Collection: View>: View {
-  @ObservedObject var w: AppModel
-  @Binding var path: [UUID]
-  var appendLinks = false
-  @Environment(\.horizontalSizeClass) private var sizeClass
-
-  #if TASKS
-    var habitID: Binding<String?> = .constant(nil)
-  #endif
-  @ViewBuilder var collection: () -> Collection
-
-  private enum Route: Equatable {
+/// Keep the same page instances when the window changes width. UIKit owns the
+/// interactive pop; only a completed transition changes the model's route.
+final class PhoneWorkspace: UIViewController, UINavigationControllerDelegate {
+  enum Route: Equatable {
     case record(UUID)
     #if TASKS
-      case habit(String)
+    case habit(String)
     #endif
   }
 
-  private var routes: Binding<[Route]> {
-    Binding(get: {
-      var result = path.map(Route.record)
-      #if TASKS
-        if let id = habitID.wrappedValue { result.append(.habit(id)) }
-      #endif
-      return result
-    }, set: { value in
-      // The UIKit back gesture can only shorten this stack.
-      #if TASKS
-        if case .habit = value.last { return }
-        if habitID.wrappedValue != nil { habitID.wrappedValue = nil }
-      #endif
-      if value.count < path.count { path.removeLast(path.count - value.count) }
-    })
+  let collection: UIViewController
+  private let stack = UINavigationController()
+  private var split: UISplitViewController?
+  private var inspector: UINavigationController?
+  private var pages = [UIViewController]()
+  private var routes = [Route]()
+  private var transitioning = false
+  private var pending: [Route]?
+  private let makePage: (Route) -> UIViewController
+  private let didPop: (Int) -> Void
+
+  init(collection: UIViewController, makePage: @escaping (Route) -> UIViewController,
+       didPop: @escaping (Int) -> Void) {
+    self.collection = collection
+    self.makePage = makePage
+    self.didPop = didPop
+    super.init(nibName: nil, bundle: nil)
+    stack.delegate = self
   }
 
-  private func page(_ route: Route) -> some View {
-    NavigationStack {
-      switch route {
-      case .record(let id):
-        if w.item(id) != nil {
-          PhoneDetail(w: w, id: id, closePane: {
-            if path.last == id { path.removeLast() }
-          }) { destination in
-            if appendLinks { path.append(destination) } else { path = [destination] }
-          }.id(id)
-        } else {
-          ContentUnavailableView {
-            Label("Item unavailable", systemImage: "doc.questionmark")
-          } actions: {
-            Button("Back") { path.removeAll() }
-          }
-        }
-      #if TASKS
-        case .habit(let id):
-          if let habit = w.selectedHabit {
-            HabitPhonePage(w: w, record: habit).id(id)
-              .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                  Button { habitID.wrappedValue = nil } label: { Label("Back", systemImage: "chevron.backward") }
-                }
-              }
-          }
-      #endif
-      }
+  required init?(coder: NSCoder) { nil }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (controller: PhoneWorkspace, _) in
+      controller.display(controller.routes)
     }
+    display(routes)
   }
 
-  var body: some View {
-    if sizeClass == .regular {
-      PhoneSplitWorkspace(hasDetail: !routes.wrappedValue.isEmpty) {
-        NavigationStack { collection() }
-      } inspector: {
-        if let route = routes.wrappedValue.last {
-          page(route)
-        }
+  func display(_ next: [Route]) {
+    guard !transitioning else { pending = next; return }
+    let prefix = zip(routes, next).prefix { $0 == $1 }.count
+    let animate = viewIfLoaded?.window != nil && !UIAccessibility.isReduceMotionEnabled &&
+      prefix == min(routes.count, next.count) && routes != next
+    pages.removeLast(pages.count - prefix)
+    pages += next.dropFirst(prefix).map(makePage)
+    routes = next
+    guard isViewLoaded else { return }
+    let wide = traitCollection.horizontalSizeClass == .regular
+    if wide != (split != nil) || children.isEmpty {
+      for child in children {
+        child.willMove(toParent: nil)
+        child.view.removeFromSuperview()
+        child.removeFromParent()
       }
-    } else {
-      PhoneCompactStack(path: routes) {
-        NavigationStack { collection() }
-      } detail: { id in
-        page(id)
+      inspector?.setViewControllers([], animated: false)
+      split?.setViewController(nil, for: .secondary)
+      split = nil
+      inspector = nil
+      stack.setViewControllers([collection], animated: false)
+      if wide {
+        let columns = UISplitViewController(style: .doubleColumn)
+        columns.primaryEdge = .trailing
+        columns.preferredSplitBehavior = .tile
+        columns.preferredPrimaryColumnWidthFraction = 0.48
+        columns.minimumPrimaryColumnWidth = 320
+        columns.maximumPrimaryColumnWidth = 650
+        columns.presentsWithGesture = false
+        columns.displayModeButtonVisibility = .never
+        let detail = UINavigationController()
+        columns.setViewController(detail, for: .primary)
+        columns.setViewController(stack, for: .secondary)
+        split = columns
+        inspector = detail
       }
+      let child: UIViewController = split ?? stack
+      addChild(child)
+      child.view.frame = view.bounds
+      child.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      view.addSubview(child.view)
+      child.didMove(toParent: self)
     }
-  }
-}
-
-private struct PhoneSplitWorkspace<Main: View, Inspector: View>: UIViewControllerRepresentable {
-  let hasDetail: Bool
-  @ViewBuilder var main: () -> Main
-  @ViewBuilder var inspector: () -> Inspector
-
-  func makeUIViewController(context: Context) -> PhoneSplitController {
-    PhoneSplitController()
-  }
-
-  func updateUIViewController(_ controller: PhoneSplitController, context: Context) {
-    controller.collection.rootView = AnyView(main().environment(\.self, context.environment))
-    controller.detail.rootView = AnyView(inspector().environment(\.self, context.environment))
-    controller.setDetailVisible(hasDetail)
-  }
-}
-
-private final class PhoneSplitController: UISplitViewController {
-  let collection = UIHostingController(rootView: AnyView(EmptyView()))
-  let detail = UIHostingController(rootView: AnyView(EmptyView()))
-
-  init() {
-    super.init(style: .doubleColumn)
-    // The collection gets the full window until a record opens on the trailing edge.
-    primaryEdge = .trailing
-    preferredSplitBehavior = .tile
-    preferredPrimaryColumnWidthFraction = 0.48
-    minimumPrimaryColumnWidth = 320
-    maximumPrimaryColumnWidth = 650
-    presentsWithGesture = false
-    displayModeButtonVisibility = .never
-    for (host, column) in [(collection, Column.secondary), (detail, Column.primary)] {
-      let navigation = UINavigationController(rootViewController: host)
-      navigation.setNavigationBarHidden(true, animated: false)
-      setViewController(navigation, for: column)
+    if let split, let inspector {
+      if inspector.topViewController !== pages.last {
+        inspector.setViewControllers(Array(pages.suffix(1)), animated: false)
+      }
+      let mode: UISplitViewController.DisplayMode = pages.isEmpty ? .secondaryOnly : .oneBesideSecondary
+      if split.preferredDisplayMode != mode { split.preferredDisplayMode = mode }
+    } else if stack.viewControllers != [collection] + pages {
+      stack.setViewControllers([collection] + pages, animated: animate)
     }
+    (pages.last as? PhoneDetail)?.refresh()
   }
 
-  required init?(coder: NSCoder) { fatalError("Programmatic workspace") }
+  func navigationController(_ navigationController: UINavigationController,
+                            willShow viewController: UIViewController, animated: Bool) {
+    transitioning = animated
+  }
 
-  func setDetailVisible(_ visible: Bool) {
-    let mode: DisplayMode = visible ? .oneBesideSecondary : .secondaryOnly
-    if preferredDisplayMode != mode { preferredDisplayMode = mode }
+  func navigationController(_ navigationController: UINavigationController,
+                            didShow viewController: UIViewController, animated: Bool) {
+    transitioning = false
+    let depth = stack.viewControllers.count - 1
+    if depth >= 0 && depth < routes.count && (pending == nil || pending == routes) {
+      pending = nil
+      pages.removeLast(pages.count - depth)
+      routes.removeLast(routes.count - depth)
+      didPop(depth)
+    } else if let next = pending {
+      pending = nil
+      display(next)
+    }
   }
 }

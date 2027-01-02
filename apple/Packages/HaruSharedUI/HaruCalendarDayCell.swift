@@ -1,16 +1,15 @@
-import SwiftUI
 #if os(macOS)
 import AppKit
 typealias DateSurface = NSView
 private typealias DateButton = NSButton
-private typealias DateColor = NSColor
-private typealias DateFont = NSFont
+typealias DateColor = NSColor
+typealias DateFont = NSFont
 #else
 import UIKit
 typealias DateSurface = UIView
 private typealias DateButton = UIButton
-private typealias DateColor = UIColor
-private typealias DateFont = UIFont
+typealias DateColor = UIColor
+typealias DateFont = UIFont
 #endif
 
 /// Reuse buttons by position. The date, accessibility text and action change
@@ -31,7 +30,7 @@ struct CalendarButtons {
     var focused = false
     var interior = false
     var dots = 0
-    var dotColor: Color?
+    var dotColor: DateColor?
     var history: HistoryMark?
     var hover: ((Bool) -> Void)?
     let action: () -> Void
@@ -49,12 +48,16 @@ struct CalendarButtons {
     return (weekdays.isEmpty ? 0 : 24) + CGFloat(rows) * height + CGFloat(max(0, rows - 1)) * gap
   }
 
-  final class Grid: DateSurface {
+  class Grid: DateSurface {
+    override var intrinsicContentSize: CGSize {
+      CGSize(width: HaruCalendarMetrics.popoverWidth, height: model?.total ?? 0)
+    }
     private var cells: [Cell] = []
     private var model: CalendarButtons?
     private var rtl = false
 
-    func apply(_ model: CalendarButtons, accent: Color, fill: Color, enabled: Bool, rightToLeft: Bool) {
+    func apply(_ model: CalendarButtons, accent: DateColor, fill: DateColor, enabled: Bool, rightToLeft: Bool) {
+      if self.model?.total != model.total { invalidateIntrinsicContentSize() }
       self.model = model
       rtl = rightToLeft
       let count = model.weekdays.count + model.items.count
@@ -97,8 +100,8 @@ struct CalendarButtons {
   private final class Cell: DateButton {
     private var item: Item?
     private var header = false
-    private var accent = Color.accentColor
-    private var fill = Color.accentColor
+    private var accent = HaruColors.nativeAccent
+    private var fill = HaruColors.nativeAccent
     private var hovering = false
     #if os(macOS)
     override var isFlipped: Bool { true }
@@ -122,7 +125,7 @@ struct CalendarButtons {
     }
     @objc private func choose() { if isEnabled, !header { item?.action() } }
 
-    func configure(_ item: Item, header: Bool, accent: Color, fill: Color, enabled: Bool) {
+    func configure(_ item: Item, header: Bool, accent: DateColor, fill: DateColor, enabled: Bool) {
       self.item = item
       self.header = header
       self.accent = accent
@@ -147,14 +150,14 @@ struct CalendarButtons {
     }
 
     private func drawHistory(_ mark: HistoryMark, item: Item, context: CGContext) {
-      let muted = HaruColors.textSecondary.opacity(item.disabled ? 0.5 : 1)
+      let muted = HaruColors.textSecondary.withAlphaComponent(item.disabled ? 0.5 : 1)
       let center = CGPoint(x: bounds.midX, y: bounds.height * 0.68)
-      func caption(_ string: String, at y: CGFloat, color: Color) {
+      func caption(_ string: String, at y: CGFloat, color: DateColor) {
         var size: CGFloat = 12
         var text: NSAttributedString {
           NSAttributedString(string: string, attributes: [
             .font: DateFont.monospacedDigitSystemFont(ofSize: size, weight: .medium),
-            .foregroundColor: DateColor(color)
+            .foregroundColor: color
           ])
         }
         if text.size().width > bounds.width - 2 {
@@ -164,7 +167,7 @@ struct CalendarButtons {
         label.draw(at: CGPoint(x: bounds.midX - label.size().width / 2, y: y - label.size().height / 2))
       }
       if !item.disabled && (hovering || isHighlighted) {
-        context.setFillColor(DateColor(HaruColors.surfaceHover).cgColor)
+        context.setFillColor(HaruColors.surfaceHover.cgColor)
         context.addPath(CGPath(roundedRect: bounds, cornerWidth: 6, cornerHeight: 6, transform: nil))
         context.fillPath()
       }
@@ -174,14 +177,14 @@ struct CalendarButtons {
       case .missing: caption("–", at: center.y, color: muted)
       case .amount(let value): caption(value, at: center.y, color: accent)
       case .open, .future:
-        context.setStrokeColor(DateColor(muted).cgColor)
+        context.setStrokeColor(muted.cgColor)
         context.setLineWidth(1.4)
         if case .future = mark { context.setLineDash(phase: 0, lengths: [2, 2]) }
         context.strokeEllipse(in: circle)
       case .checked:
-        context.setFillColor(DateColor(fill).cgColor)
+        context.setFillColor(fill.cgColor)
         context.fillEllipse(in: circle)
-        context.setStrokeColor(DateColor(HaruColors.onPrimaryAction).cgColor)
+        context.setStrokeColor(HaruColors.onPrimaryAction.cgColor)
         context.setLineWidth(1.6)
         context.setLineCap(.round)
         context.move(to: CGPoint(x: center.x - 3.5, y: center.y))
@@ -201,22 +204,22 @@ struct CalendarButtons {
       let size: CGFloat = header ? 12.5 : 16
       #endif
       if let mark = item.history { drawHistory(mark, item: item, context: context); return }
-      let foreground: Color
+      let foreground: DateColor
       if header { foreground = HaruColors.textTertiary }
-      else if item.disabled { foreground = HaruColors.textTertiary.opacity(0.45) }
+      else if item.disabled { foreground = HaruColors.textTertiary.withAlphaComponent(0.45) }
       else if item.selected { foreground = HaruColors.onPrimaryAction }
       else if item.current { foreground = accent }
       else { foreground = item.outside ? HaruColors.textTertiary : HaruColors.textPrimary }
       if !header && !item.disabled {
         let radius = HaruCalendarMetrics.selectionRadius
         let shape = CGPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), cornerWidth: radius, cornerHeight: radius, transform: nil)
-        let color = item.selected ? fill : item.interior ? accent.opacity(0.14)
-          : hovering || isHighlighted ? HaruColors.surfaceHover : item.current ? accent.opacity(0.10) : Color.clear
-        context.setFillColor(DateColor(color).cgColor)
+        let color = item.selected ? fill : item.interior ? accent.withAlphaComponent(0.14)
+          : hovering || isHighlighted ? HaruColors.surfaceHover : item.current ? accent.withAlphaComponent(0.10) : DateColor.clear
+        context.setFillColor(color.cgColor)
         context.addPath(shape)
         context.fillPath()
         if item.focused || (item.current && !item.selected) {
-          context.setStrokeColor(DateColor(item.focused ? HaruColors.focusRing(accent: accent) : accent.opacity(0.45)).cgColor)
+          context.setStrokeColor((item.focused ? HaruColors.focusRing(accent: accent) : accent.withAlphaComponent(0.45)).cgColor)
           context.setLineWidth(item.focused ? HaruMetrics.focusRingWidth : 1)
           context.addPath(shape)
           context.strokePath()
@@ -224,14 +227,14 @@ struct CalendarButtons {
       }
       let font = DateFont.monospacedDigitSystemFont(ofSize: size,
         weight: header || item.current || item.selected ? .medium : .regular)
-      let text = NSAttributedString(string: item.title, attributes: [.font: font, .foregroundColor: DateColor(foreground)])
+      let text = NSAttributedString(string: item.title, attributes: [.font: font, .foregroundColor: foreground])
       let dot = HaruCalendarMetrics.decorationDotSize
       let y = bounds.midY - text.size().height / 2 - (item.dots > 0 ? (dot + 1.5) / 2 : 0)
       text.draw(at: CGPoint(x: bounds.midX - text.size().width / 2, y: y))
       guard item.dots > 0 else { return }
       let tint = item.selected ? HaruColors.onDarkSurfaceStrongText : item.disabled
-        ? HaruColors.textTertiary.opacity(0.35) : item.dotColor ?? accent.opacity(item.outside ? 0.45 : 0.8)
-      context.setFillColor(DateColor(tint).cgColor)
+        ? HaruColors.textTertiary.withAlphaComponent(0.35) : item.dotColor ?? accent.withAlphaComponent(item.outside ? 0.45 : 0.8)
+      context.setFillColor(tint.cgColor)
       let start = bounds.midX - (CGFloat(item.dots) * (dot + 2) - 2) / 2
       for index in 0..<item.dots {
         context.fillEllipse(in: CGRect(x: start + CGFloat(index) * (dot + 2), y: y + text.size().height + 1.5, width: dot, height: dot))
@@ -239,23 +242,3 @@ struct CalendarButtons {
     }
   }
 }
-
-#if os(macOS)
-extension CalendarButtons: NSViewRepresentable {
-  func makeNSView(context: Context) -> Grid { Grid(frame: .zero) }
-  func updateNSView(_ view: Grid, context: Context) {
-    let env = context.environment
-    view.apply(self, accent: env.haruAccent, fill: env.haruPrimaryFill, enabled: env.isEnabled,
-      rightToLeft: env.layoutDirection == .rightToLeft)
-  }
-}
-#else
-extension CalendarButtons: UIViewRepresentable {
-  func makeUIView(context: Context) -> Grid { Grid(frame: .zero) }
-  func updateUIView(_ view: Grid, context: Context) {
-    let env = context.environment
-    view.apply(self, accent: env.haruAccent, fill: env.haruPrimaryFill, enabled: env.isEnabled,
-      rightToLeft: env.layoutDirection == .rightToLeft)
-  }
-}
-#endif

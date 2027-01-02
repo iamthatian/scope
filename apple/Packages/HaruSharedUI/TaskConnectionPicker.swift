@@ -1,5 +1,10 @@
 #if TASKS
-  import SwiftUI
+import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
   extension TaskList {
     func destinationOptions(recent: [String] = []) -> [HaruSelectionOption<String>] {
@@ -28,14 +33,36 @@
     }
   }
 
-  struct TaskConnectionPicker: View {
-    @ObservedObject var w: TaskList
-    let rows: [Todo]
-    let tool: TaskTool
-    let close: () -> Void
-
-    @SwiftUI.State private var query = ""
-
+final class TaskConnectionPicker: TaskFormController {
+  let w: TaskList
+  let rows: [Todo]
+  let tool: TaskTool
+  init(w: TaskList, rows: [Todo], tool: TaskTool, close: @escaping () -> Void) {
+    self.w = w
+    self.rows = rows
+    self.tool = tool
+    super.init(nibName: nil, bundle: nil)
+    closeAction = close
+  }
+  required init?(coder: NSCoder) { nil }
+  override func loadView() {
+    super.loadView()
+    form.label(tool.rawValue, heading: true)
+    let results = TaskForm()
+    let candidates = options
+    func filter(_ value: String) {
+      results.clear()
+      let matches = HaruSelectionState<UUID>(query: value).filteredOptions(from: candidates)
+      for item in matches.prefix(100) {
+        results.button(item.title + "  " + (item.subtitle ?? "")) { [weak self] in self?.connect(item.id) }
+      }
+      if matches.isEmpty { results.label("No matching tasks") }
+    }
+    form.text(searchPlaceholder, changed: filter)
+    form.button("Cancel") { [weak self] in self?.close() }
+    form.append(results)
+    filter("")
+  }
     private var options: [HaruSelectionOption<UUID>] {
       let sources = Set(rows.map(\.id))
       let linked = Set(rows.flatMap { $0.links.filter { $0.relation == .related }.map(\.target) })
@@ -74,20 +101,6 @@
       case .merge: "Find original task…"
       default: "Find a task…"
       }
-    }
-
-    var body: some View {
-      let candidates = options
-      let matches = HaruSelectionState<UUID>(query: query).filteredOptions(from: candidates)
-      PickerResults(results: matches.map { .init(id: $0.id.uuidString, title: $0.title, detail: $0.subtitle) },
-        placeholder: searchPlaceholder, empty: candidates.isEmpty ? "No available tasks" : "No matching tasks",
-        query: $query, escape: close, compact: true) { key in
-          if let id = UUID(uuidString: key) { connect(id) }
-        }
-      .padding(HaruMetrics.popoverPadding)
-      #if os(macOS)
-      .frame(width: 320)
-      #endif
     }
 
     private func connect(_ id: UUID) {
@@ -151,4 +164,5 @@
       }
     }
   }
+
 #endif

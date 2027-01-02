@@ -119,7 +119,7 @@ struct BoardChip {
     if let condition, condition != .blocked {
       result.append(line(condition.title, condition.symbol))
     } else if blocked {
-      let color = boardColor(HaruColors.statusBlocked)
+      let color = HaruColors.statusBlocked
       let attachment = NSTextAttachment()
       let barrier = TaskGlyphImages.blocked(size: 11, tint: color)
       attachment.image = barrier
@@ -147,7 +147,7 @@ struct BoardChip {
     if properties.contains(.date) {
       if let date = row.taskDate {
         let overdue = row.completed == nil && row.canceled == nil && date.overdue()
-        add(.date, .date, "calendar", date.label, overdue ? boardColor(HaruColors.statusOverdue) : .secondaryLabelColor)
+        add(.date, .date, "calendar", date.label, overdue ? HaruColors.statusOverdue : .secondaryLabelColor)
       } else if showEmpty {
         add(.date, .date, "calendar", nil)
       }
@@ -158,12 +158,12 @@ struct BoardChip {
       let list = w.propertyRecord(row.collectionID)
       add(.project, .project, list?.listIconName ?? "tray",
         row.collectionID.map { w.catalog.shortLabel($0) } ?? String(localized: "Inbox"),
-        list.map { boardColor($0.listTintColor) } ?? .secondaryLabelColor)
+        list.map { $0.listTintColor } ?? .secondaryLabelColor)
     }
     if properties.contains(.labels), !leadingControls {
       let labels = w.labelPrefix(for: row)
       for label in labels {
-        add(.labels, .labels, "circle.fill", label.name, label.tint.map(boardColor) ?? .secondaryLabelColor)
+        add(.labels, .labels, "circle.fill", label.name, label.tint ?? .secondaryLabelColor)
       }
       let hidden = (row.tagIDs?.count ?? 0) - labels.count
       if hidden > 0 { add(.labels, .labels, "", "+\(hidden)") }

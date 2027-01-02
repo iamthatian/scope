@@ -1,434 +1,469 @@
-import SwiftUI
+import Foundation
+
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
 
 // MARK: - HaruReferencePicker
 
-/// Searchable domain-object reference picker for projects, parent tasks, dependencies,
-/// notes, notebooks, and cross-app references.
-/// Supports local filtering or cancellable debounced async search, recently used items,
-/// graceful missing-reference fallback, and optional create-new action.
-struct HaruReferencePicker<ID: Hashable>: View {
-  let label: String
-  let selection: ID?
-  let options: [HaruSelectionOption<ID>]
-  var recentIDs: [ID] = []
-  var placeholder: String = "Select…"
-  var missingLabel: String = "Missing reference"
-  var searchPlaceholder: String = "Search…"
-  var variant: HaruInputVariant = .inline
-  var scale: HaruControlScale = .compact
-  var popoverID: String? = nil
-  var popoverWidth: CGFloat = HaruMetrics.Menu.width
-  var expand: Bool = false
-  var onQueryChanged: ((String) async throws -> [HaruSelectionOption<ID>])? = nil
-  var onClear: (() -> Void)? = nil
-  var onCreateNew: ((String) -> Void)? = nil
-  let onSelect: (ID) -> Void
+#if os(macOS)
+  /// Native AppKit searchable domain-object reference picker for projects, parent tasks,
+  /// dependencies, notes, notebooks, and cross-app references.
+  final class HaruReferencePicker<ID: Hashable>: NSView {
+    var selection: ID? { didSet { refreshTrigger() } }
+    var options: [HaruSelectionOption<ID>] { didSet { refreshTrigger() } }
+    var recentIDs: [ID]
+    var onQueryChanged: ((String) async throws -> [HaruSelectionOption<ID>])?
+    var onClear: (() -> Void)?
+    var onCreateNew: ((String) -> Void)?
+    var onSelect: (ID) -> Void
 
-  @SwiftUI.State private var isPresented = false
-  @SwiftUI.State private var query = ""
-  @SwiftUI.State private var asyncResults: [HaruSelectionOption<ID>]? = nil
-  @SwiftUI.State private var isLoading = false
-  @SwiftUI.State private var searchError: String? = nil
-  @SwiftUI.State private var highlightedID: ID? = nil
-  @SwiftUI.State private var source: NavigationSource = .keyboard
-  @SwiftUI.State private var collapsedIDs: Set<ID> = []
-  @SwiftUI.State private var searchTask: Task<Void, Never>? = nil
-  @SwiftUI.State private var fallbackID = UUID().uuidString
+    private let label: String
+    private let placeholder: String
+    private let missingLabel: String
+    private let searchPlaceholder: String
+    private let popoverWidth: CGFloat
+    private let trigger: HaruSelectionTrigger
+    private var popover: NSPopover?
+    private var asyncResults: [HaruSelectionOption<ID>]?
+    private var collapsedIDs: Set<ID> = []
+    private var searchTask: Task<Void, Never>?
 
-  private var selectedOption: HaruSelectionOption<ID>? {
-    guard let selection else { return nil }
-    return options.first(where: { $0.id == selection })
-      ?? asyncResults?.first(where: { $0.id == selection })
-  }
-
-  private var triggerTitle: String {
-    if let selectedOption { return selectedOption.title }
-    if selection != nil { return missingLabel }
-    return placeholder
-  }
-
-  private var isMissingReference: Bool {
-    selection != nil && selectedOption == nil
-  }
-
-  private var displayedOptions: [HaruSelectionOption<ID>] {
-    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    let base: [HaruSelectionOption<ID>]
-    if let asyncResults, !trimmed.isEmpty {
-      base = asyncResults
-    } else if trimmed.isEmpty {
-      if recentIDs.isEmpty {
-        base = options
-      } else {
-        let recentSet = Set(recentIDs)
-        let recents = recentIDs.compactMap { id in options.first(where: { $0.id == id }) }
-        let rest = options.filter { !recentSet.contains($0.id) }
-        base = recents + rest
-      }
-    } else {
-      let state = HaruSelectionState<ID>(query: query)
-      base = state.filteredOptions(from: options).map { option in
-        guard let parentID = option.parentID, let parent = options.first(where: { $0.id == parentID }) else { return option }
-        var result = option
-        result.subtitle = parent.title
-        return result
-      }
+    init(
+      label: String,
+      selection: ID?,
+      options: [HaruSelectionOption<ID>],
+      recentIDs: [ID] = [],
+      placeholder: String = "Select…",
+      missingLabel: String = "Missing reference",
+      searchPlaceholder: String = "Search…",
+      variant: HaruInputVariant = .inline,
+      scale: HaruControlScale = .compact,
+      popoverWidth: CGFloat = HaruMetrics.Menu.width,
+      expand: Bool = false,
+      onQueryChanged: ((String) async throws -> [HaruSelectionOption<ID>])? = nil,
+      onClear: (() -> Void)? = nil,
+      onCreateNew: ((String) -> Void)? = nil,
+      onSelect: @escaping (ID) -> Void
+    ) {
+      self.label = label
+      self.selection = selection
+      self.options = options
+      self.recentIDs = recentIDs
+      self.placeholder = placeholder
+      self.missingLabel = missingLabel
+      self.searchPlaceholder = searchPlaceholder
+      self.popoverWidth = popoverWidth
+      self.onQueryChanged = onQueryChanged
+      self.onClear = onClear
+      self.onCreateNew = onCreateNew
+      self.onSelect = onSelect
+      self.trigger = HaruSelectionTrigger(
+        accessibilityTitle: label,
+        valueTitle: placeholder,
+        isPlaceholder: true,
+        variant: variant,
+        scale: scale,
+        expand: expand
+      )
+      super.init(frame: .zero)
+      trigger.onPress = { [weak self] in self?.togglePopover() }
+      trigger.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(trigger)
+      NSLayoutConstraint.activate([
+        trigger.leadingAnchor.constraint(equalTo: leadingAnchor),
+        trigger.trailingAnchor.constraint(equalTo: trailingAnchor),
+        trigger.topAnchor.constraint(equalTo: topAnchor),
+        trigger.bottomAnchor.constraint(equalTo: bottomAnchor),
+      ])
+      refreshTrigger()
     }
-    guard trimmed.isEmpty else { return base }
-    let hidden = Set(base.compactMap { option -> ID? in
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private var selectedOption: HaruSelectionOption<ID>? {
+      guard let selection else { return nil }
+      return options.first(where: { $0.id == selection })
+        ?? asyncResults?.first(where: { $0.id == selection })
+    }
+
+    private func refreshTrigger() {
+      let chosen = selectedOption
+      let isMissing = selection != nil && chosen == nil
+      trigger.valueTitle = chosen?.title ?? (selection != nil ? missingLabel : placeholder)
+      trigger.isPlaceholder = selection == nil
+      trigger.systemImage = isMissing ? "exclamationmark.triangle" : chosen?.systemImage
+      trigger.iconColor = isMissing ? HaruColors.validationWarning : chosen?.color
+      trigger.dotColor = (chosen?.systemImage == nil && !isMissing) ? chosen?.color : nil
+      trigger.isActive = popover?.isShown ?? false
+    }
+
+    private func displayedOptions(for query: String) -> [HaruSelectionOption<ID>] {
+      let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+      let base: [HaruSelectionOption<ID>]
+      if let asyncResults, !trimmed.isEmpty {
+        base = asyncResults
+      } else if trimmed.isEmpty {
+        if recentIDs.isEmpty {
+          base = options
+        } else {
+          let recentSet = Set(recentIDs)
+          let recents = recentIDs.compactMap { id in options.first(where: { $0.id == id }) }
+          let rest = options.filter { !recentSet.contains($0.id) }
+          base = recents + rest
+        }
+      } else {
+        let state = HaruSelectionState<ID>(query: query)
+        base = state.filteredOptions(from: options).map { option in
+          guard let parentID = option.parentID,
+            let parent = options.first(where: { $0.id == parentID })
+          else { return option }
+          var result = option
+          result.subtitle = parent.title
+          return result
+        }
+      }
+      guard trimmed.isEmpty else { return base }
+      let hidden = Set(base.compactMap { option -> ID? in
+        var parent = option.parentID
+        var visited = Set<ID>()
+        while let id = parent, visited.insert(id).inserted {
+          if collapsedIDs.contains(id) { return option.id }
+          parent = options.first(where: { $0.id == id })?.parentID
+        }
+        return nil
+      })
+      return base.filter { !hidden.contains($0.id) }
+    }
+
+    private func depth(of option: HaruSelectionOption<ID>) -> Int {
+      var depth = 0
       var parent = option.parentID
       var visited = Set<ID>()
       while let id = parent, visited.insert(id).inserted {
-        if collapsedIDs.contains(id) { return option.id }
+        depth += 1
         parent = options.first(where: { $0.id == id })?.parentID
       }
-      return nil
-    })
-    return base.filter { !hidden.contains($0.id) }
-  }
+      return depth
+    }
 
-  var body: some View {
-    PropertyTrigger {
-      isPresented.toggle()
-    } label: {
-      HaruSelectionTrigger(
+    private func togglePopover() {
+      if let popover, popover.isShown {
+        closePopover()
+        return
+      }
+      let vc = NSViewController()
+      vc.view = makePopoverBody()
+      let pop = NSPopover()
+      pop.behavior = .transient
+      pop.contentViewController = vc
+      pop.show(relativeTo: trigger.bounds, of: trigger, preferredEdge: .maxY)
+      popover = pop
+      refreshTrigger()
+    }
+
+    private func closePopover() {
+      searchTask?.cancel()
+      asyncResults = nil
+      popover?.close()
+      popover = nil
+      refreshTrigger()
+    }
+
+    private func makePopoverBody() -> NSView {
+      let root = NSStackView()
+      root.orientation = .vertical
+      root.alignment = .leading
+      root.spacing = HaruMetrics.Menu.searchGap
+      root.translatesAutoresizingMaskIntoConstraints = false
+
+      let listStack = NSStackView()
+      listStack.orientation = .vertical
+      listStack.alignment = .leading
+      listStack.spacing = HaruMetrics.Menu.rowSpacing
+      listStack.translatesAutoresizingMaskIntoConstraints = false
+
+      let footerStack = NSStackView()
+      footerStack.orientation = .horizontal
+      footerStack.alignment = .centerY
+      footerStack.translatesAutoresizingMaskIntoConstraints = false
+
+      var currentQuery = ""
+      let parents = Set(options.compactMap(\.parentID))
+
+      func rebuild() {
+        for v in listStack.arrangedSubviews {
+          listStack.removeArrangedSubview(v)
+          v.removeFromSuperview()
+        }
+        for v in footerStack.arrangedSubviews {
+          footerStack.removeArrangedSubview(v)
+          v.removeFromSuperview()
+        }
+
+        let visible = displayedOptions(for: currentQuery)
+        let browsing = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        if visible.isEmpty {
+          let empty = NSTextField(labelWithString: browsing ? "No items available" : "No matching items")
+          empty.font = HaruTypography.supporting
+          empty.textColor = HaruColors.textTertiary
+          listStack.addArrangedSubview(empty)
+        } else {
+          for option in visible {
+            let row = HaruSelectionRow(
+              option: option,
+              isSelected: selection == option.id,
+              isHighlighted: false,
+              hierarchyDepth: browsing ? depth(of: option) : 0,
+              hasChildren: browsing && parents.contains(option.id),
+              isExpanded: !collapsedIDs.contains(option.id),
+              onDisclosure: { [weak self] in
+                guard let self else { return }
+                if self.collapsedIDs.contains(option.id) {
+                  self.collapsedIDs.remove(option.id)
+                } else {
+                  self.collapsedIDs.insert(option.id)
+                }
+                rebuild()
+              },
+              onSelect: { [weak self] in
+                self?.selection = option.id
+                self?.onSelect(option.id)
+                self?.closePopover()
+              }
+            )
+            listStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
+          }
+        }
+
+        let trimmed = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canCreate = onCreateNew != nil && !trimmed.isEmpty
+          && !visible.contains(where: { $0.title.localizedCaseInsensitiveCompare(trimmed) == .orderedSame })
+
+        if canCreate, let onCreateNew {
+          let btn = HaruButton("Create \"\(trimmed)\"", systemImage: "plus", variant: .ghost, scale: .compact) { [weak self] in
+            onCreateNew(trimmed)
+            self?.closePopover()
+          }
+          footerStack.addArrangedSubview(btn)
+        }
+        if let onClear, selection != nil {
+          let btn = HaruButton("Clear", variant: .ghost, scale: .compact) { [weak self] in
+            self?.selection = nil
+            onClear()
+            self?.closePopover()
+          }
+          footerStack.addArrangedSubview(btn)
+        }
+        footerStack.isHidden = footerStack.arrangedSubviews.isEmpty
+      }
+
+      let search = HaruSearchField(placeholder: searchPlaceholder, variant: .inline, scale: .compact)
+      search.onEscape = { [weak self] in self?.closePopover() }
+      search.onChange = { [weak self] newQuery in
+        currentQuery = newQuery
+        guard let self else { return }
+        self.searchTask?.cancel()
+        let trimmed = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let onQueryChanged = self.onQueryChanged else {
+          rebuild()
+          return
+        }
+        if trimmed.isEmpty {
+          self.asyncResults = nil
+          rebuild()
+          return
+        }
+        self.searchTask = Task { @MainActor [weak self] in
+          try? await Task.sleep(for: .milliseconds(120))
+          guard !Task.isCancelled, let self else { return }
+          if let fetched = try? await onQueryChanged(trimmed), !Task.isCancelled {
+            self.asyncResults = fetched
+            rebuild()
+          }
+        }
+      }
+
+      root.addArrangedSubview(search)
+      search.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+      root.addArrangedSubview(listStack)
+      listStack.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+      root.addArrangedSubview(footerStack)
+      footerStack.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+
+      rebuild()
+
+      let container = NSView()
+      container.addSubview(root)
+      NSLayoutConstraint.activate([
+        container.widthAnchor.constraint(equalToConstant: popoverWidth),
+        root.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: HaruMetrics.Menu.padding),
+        root.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -HaruMetrics.Menu.padding),
+        root.topAnchor.constraint(equalTo: container.topAnchor, constant: HaruMetrics.Menu.padding),
+        root.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -HaruMetrics.Menu.padding),
+      ])
+      return container
+    }
+  }
+#else
+  /// Native UIKit searchable domain-object reference picker.
+  final class HaruReferencePicker<ID: Hashable>: UIView {
+    var selection: ID? { didSet { refreshTrigger() } }
+    var options: [HaruSelectionOption<ID>] { didSet { refreshTrigger() } }
+    var recentIDs: [ID]
+    var onQueryChanged: ((String) async throws -> [HaruSelectionOption<ID>])?
+    var onClear: (() -> Void)?
+    var onCreateNew: ((String) -> Void)?
+    var onSelect: (ID) -> Void
+
+    private let placeholder: String
+    private let missingLabel: String
+    private let searchPlaceholder: String
+    private let trigger: HaruSelectionTrigger
+
+    init(
+      label: String,
+      selection: ID?,
+      options: [HaruSelectionOption<ID>],
+      recentIDs: [ID] = [],
+      placeholder: String = "Select…",
+      missingLabel: String = "Missing reference",
+      searchPlaceholder: String = "Search…",
+      variant: HaruInputVariant = .inline,
+      scale: HaruControlScale = .compact,
+      popoverWidth: CGFloat = HaruMetrics.Menu.width,
+      expand: Bool = false,
+      onQueryChanged: ((String) async throws -> [HaruSelectionOption<ID>])? = nil,
+      onClear: (() -> Void)? = nil,
+      onCreateNew: ((String) -> Void)? = nil,
+      onSelect: @escaping (ID) -> Void
+    ) {
+      self.selection = selection
+      self.options = options
+      self.recentIDs = recentIDs
+      self.placeholder = placeholder
+      self.missingLabel = missingLabel
+      self.searchPlaceholder = searchPlaceholder
+      self.onQueryChanged = onQueryChanged
+      self.onClear = onClear
+      self.onCreateNew = onCreateNew
+      self.onSelect = onSelect
+      self.trigger = HaruSelectionTrigger(
         accessibilityTitle: label,
-        valueTitle: triggerTitle,
-        isPlaceholder: selection == nil,
-        systemImage: isMissingReference ? "exclamationmark.triangle" : selectedOption?.systemImage,
-        iconColor: isMissingReference ? HaruColors.validationWarning : selectedOption?.color,
-        dotColor: selectedOption?.systemImage == nil && !isMissingReference ? selectedOption?.color : nil,
+        valueTitle: placeholder,
+        isPlaceholder: true,
         variant: variant,
         scale: scale,
-        isActive: isPresented,
         expand: expand
       )
+      super.init(frame: .zero)
+      trigger.onPress = { [weak self] in self?.presentSheet() }
+      trigger.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(trigger)
+      NSLayoutConstraint.activate([
+        trigger.leadingAnchor.constraint(equalTo: leadingAnchor),
+        trigger.trailingAnchor.constraint(equalTo: trailingAnchor),
+        trigger.topAnchor.constraint(equalTo: topAnchor),
+        trigger.bottomAnchor.constraint(equalTo: bottomAnchor),
+      ])
+      refreshTrigger()
     }
-    .buttonStyle(.plain)
-    .haruTooltip(label, description: selection == nil ? nil : triggerTitle)
-    .haruAnchoredPopover(
-      id: popoverID ?? fallbackID,
-      isPresented: $isPresented,
-      onDismiss: {
-        searchTask?.cancel()
-        query = ""
-        asyncResults = nil
-        searchError = nil
-      }
-    ) {
-      popoverBody
-        .frame(width: popoverWidth)
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func refreshTrigger() {
+      let chosen = selection.flatMap { id in options.first(where: { $0.id == id }) }
+      let isMissing = selection != nil && chosen == nil
+      trigger.valueTitle = chosen?.title ?? (selection != nil ? missingLabel : placeholder)
+      trigger.isPlaceholder = selection == nil
+      trigger.systemImage = isMissing ? "exclamationmark.triangle" : chosen?.systemImage
+      trigger.iconColor = isMissing ? HaruColors.validationWarning : chosen?.color
+      trigger.dotColor = (chosen?.systemImage == nil && !isMissing) ? chosen?.color : nil
     }
-  }
 
-  private var popoverBody: some View {
-    let visible = displayedOptions
-    let parents = Set(options.compactMap(\.parentID))
-    let browsing = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    return VStack(alignment: .leading, spacing: HaruMetrics.Menu.searchGap) {
-      PopoverField(text: $query, placeholder: searchPlaceholder, search: true, inline: true,
-        move: { moveHighlight(by: $0, in: visible) }, escape: { isPresented = false }) { commitHighlighted(in: visible) }
-        .padding(.horizontal, HaruMetrics.Menu.rowInset)
-        .frame(height: HaruMetrics.Menu.searchHeight)
+    private func presentSheet() {
+      guard let presenter = nearestViewController() else { return }
+      let sheet = UIViewController()
+      sheet.view.backgroundColor = HaruColors.surfacePopover
 
-      if isLoading {
-        HStack(spacing: 8) {
-          ProgressView().controlSize(.small)
-          Text("Searching…")
-            .font(HaruTypography.supporting)
-            .foregroundStyle(HaruColors.textSecondary)
+      let root = UIStackView()
+      root.axis = .vertical
+      root.spacing = 8
+      root.translatesAutoresizingMaskIntoConstraints = false
+
+      let listStack = UIStackView()
+      listStack.axis = .vertical
+      listStack.spacing = 4
+
+      func populate(query: String) {
+        for v in listStack.arrangedSubviews {
+          listStack.removeArrangedSubview(v)
+          v.removeFromSuperview()
         }
-        .frame(maxWidth: .infinity, alignment: .center)
-        .padding(.vertical, 14)
-      } else if let searchError {
-        HaruFieldMessage(validation: .error(searchError))
-          .padding(.horizontal, 6)
-          .padding(.vertical, 8)
-      } else if visible.isEmpty {
-        Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No items available" : "No matching items")
-          .font(HaruTypography.supporting)
-          .foregroundStyle(HaruColors.textTertiary)
-          .frame(maxWidth: .infinity, alignment: .center)
-          .padding(.vertical, 14)
-      } else {
-        ScrollViewReader { proxy in
-          ScrollView {
-            LazyVStack(alignment: .leading, spacing: HaruMetrics.Menu.rowSpacing) {
-              ForEach(visible) { option in
-                HaruSelectionRow(
-                  option: option,
-                  isSelected: selection == option.id,
-                  isHighlighted: highlightedID == option.id,
-                  hierarchyDepth: browsing ? depth(of: option) : 0,
-                  hasChildren: browsing && parents.contains(option.id),
-                  isExpanded: !collapsedIDs.contains(option.id),
-                  reservesDisclosure: browsing && !parents.isEmpty,
-                  onDisclosure: { toggleDisclosure(option.id) },
-                  onSelect: {
-                    onSelect(option.id)
-                    isPresented = false
-                  },
-                  onHoverChanged: { hovering in
-                    guard hovering, option.isEnabled, source != .pointer || highlightedID != option.id else { return }
-                    source = .pointer
-                    highlightedID = option.id
-                  }
-                )
-                .id(option.id)
-              }
+        let state = HaruSelectionState<ID>(query: query)
+        let visible = state.filteredOptions(from: options)
+        for option in visible {
+          let row = HaruSelectionRow(
+            option: option,
+            isSelected: selection == option.id,
+            onSelect: { [weak self, weak sheet] in
+              self?.selection = option.id
+              self?.onSelect(option.id)
+              sheet?.dismiss(animated: true)
             }
-          }
-          .frame(maxHeight: HaruMetrics.Menu.listHeight)
-          .fixedSize(horizontal: false, vertical: true)
-          .onChange(of: highlightedID) { _, newID in
-            if source == .keyboard, let newID { proxy.scrollTo(newID, anchor: .center) }
-          }
+          )
+          listStack.addArrangedSubview(row)
         }
       }
 
-      footerBar
-    }
-    .padding(HaruMetrics.Menu.padding)
-    .onKeyPress(.downArrow) {
-      guard !HaruIMEState.hasMarkedText else { return .ignored }
-      moveHighlight(by: 1, in: visible)
-      return .handled
-    }
-    .onKeyPress(.upArrow) {
-      guard !HaruIMEState.hasMarkedText else { return .ignored }
-      moveHighlight(by: -1, in: visible)
-      return .handled
-    }
-    .onKeyPress(.escape) {
-      guard !HaruIMEState.hasMarkedText else { return .ignored }
-      isPresented = false
-      return .handled
-    }
-    .onChange(of: query) { _, newQuery in
-      handleQueryChange(newQuery)
-    }
-    .onAppear {
-      reconcileHighlight(in: visible)
-    }
-  }
+      let search = HaruSearchField(placeholder: searchPlaceholder, variant: .subtle, scale: .compact)
+      search.onChange = { populate(query: $0) }
+      root.addArrangedSubview(search)
+      populate(query: "")
+      root.addArrangedSubview(listStack)
 
-  private func depth(of option: HaruSelectionOption<ID>) -> Int {
-    var depth = 0
-    var parent = option.parentID
-    var visited = Set<ID>()
-    while let id = parent, visited.insert(id).inserted {
-      depth += 1
-      parent = options.first(where: { $0.id == id })?.parentID
-    }
-    return depth
-  }
-
-  private func toggleDisclosure(_ id: ID) {
-    if collapsedIDs.contains(id) { collapsedIDs.remove(id) }
-    else { collapsedIDs.insert(id) }
-    reconcileHighlight(in: displayedOptions)
-  }
-
-  @ViewBuilder
-  private var footerBar: some View {
-    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    let canCreate = onCreateNew != nil && !trimmed.isEmpty
-      && !displayedOptions.contains(where: { $0.title.localizedCaseInsensitiveCompare(trimmed) == .orderedSame })
-
-    if canCreate || (onClear != nil && selection != nil) {
-      Divider().overlay(HaruColors.borderSubtle)
-      HStack {
-        if canCreate, let onCreateNew {
-          Button {
-            onCreateNew(trimmed)
-            isPresented = false
-          } label: {
-            Label("Create \"\(trimmed)\"", systemImage: "plus")
-          }
-          .buttonStyle(.haru(.ghost, scale: .compact))
-          .haruTooltip("Create \"\(trimmed)\"")
+      if let onClear, selection != nil {
+        let btn = HaruButton("Clear", variant: .ghost, scale: .compact) { [weak self, weak sheet] in
+          self?.selection = nil
+          onClear()
+          sheet?.dismiss(animated: true)
         }
-        Spacer(minLength: 0)
-        if let onClear, selection != nil {
-          HaruButton("Clear") {
-            onClear()
-            isPresented = false
-          }
-          .buttonStyle(.haru(.ghost, scale: .compact))
-        }
+        root.addArrangedSubview(btn)
       }
-    }
-  }
 
-  private func handleQueryChange(_ newQuery: String) {
-    searchTask?.cancel()
-    searchError = nil
-    let trimmed = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let onQueryChanged else {
-      reconcileHighlight(in: displayedOptions)
-      return
-    }
-    if trimmed.isEmpty {
-      asyncResults = nil
-      isLoading = false
-      reconcileHighlight(in: displayedOptions)
-      return
-    }
-    isLoading = true
-    searchTask = Task {
-      try? await Task.sleep(for: .milliseconds(120))
-      guard !Task.isCancelled else { return }
-      do {
-        let fetched = try await onQueryChanged(trimmed)
-        guard !Task.isCancelled else { return }
-        asyncResults = fetched
-        isLoading = false
-        reconcileHighlight(in: fetched)
-      } catch {
-        guard !Task.isCancelled else { return }
-        isLoading = false
-        searchError = error.localizedDescription
+      let scroll = UIScrollView()
+      scroll.translatesAutoresizingMaskIntoConstraints = false
+      scroll.addSubview(root)
+      sheet.view.addSubview(scroll)
+      NSLayoutConstraint.activate([
+        scroll.leadingAnchor.constraint(equalTo: sheet.view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+        scroll.trailingAnchor.constraint(equalTo: sheet.view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+        scroll.topAnchor.constraint(equalTo: sheet.view.safeAreaLayoutGuide.topAnchor, constant: 12),
+        scroll.bottomAnchor.constraint(equalTo: sheet.view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+        root.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+        root.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+        root.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+        root.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+        root.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
+      ])
+      sheet.modalPresentationStyle = .pageSheet
+      if let detent = sheet.sheetPresentationController {
+        detent.detents = [.medium(), .large()]
       }
+      presenter.present(sheet, animated: true)
     }
-  }
 
-  private func reconcileHighlight(in visible: [HaruSelectionOption<ID>]) {
-    var session = HaruSelectionState<ID>(
-      committedIDs: selection.map { [$0] } ?? [],
-      highlightedID: highlightedID
-    )
-    source = .keyboard
-    session.reconcileHighlight(in: visible)
-    highlightedID = session.highlightedID
-  }
-
-  private func moveHighlight(by delta: Int, in visible: [HaruSelectionOption<ID>]) {
-    var session = HaruSelectionState<ID>(highlightedID: highlightedID)
-    source = .keyboard
-    session.moveHighlight(by: delta, in: visible)
-    highlightedID = session.highlightedID
-  }
-
-  private func commitHighlighted(in visible: [HaruSelectionOption<ID>]) {
-    guard let id = highlightedID,
-      visible.contains(where: { $0.id == id && $0.isEnabled })
-    else { return }
-    onSelect(id)
-    isPresented = false
-  }
-}
-
-// MARK: - HaruAutocomplete
-
-/// Inline autocomplete composed from `HaruSearchField` + the shared native completion surface.
-/// Keeps keyboard focus inside the input while navigating suggestions.
-struct HaruAutocomplete<ID: Hashable>: View {
-  @Binding var query: String
-  let options: [HaruSelectionOption<ID>]
-  var placeholder: String = "Type to search…"
-  var variant: HaruInputVariant = .subtle
-  var scale: HaruControlScale = .regular
-  var popoverID: String? = nil
-  let onSelect: (HaruSelectionOption<ID>) -> Void
-
-  @SwiftUI.State private var highlightedID: ID? = nil
-  @SwiftUI.State private var source: NavigationSource = .keyboard
-  @SwiftUI.State private var host = SuggestionHost()
-
-  private var matches: [HaruSelectionOption<ID>] {
-    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return [] }
-    return HaruSelectionState<ID>(query: trimmed).filteredOptions(from: options)
-  }
-
-  private var selectedIndex: Int {
-    guard let highlightedID,
-      let index = matches.firstIndex(where: { $0.id == highlightedID })
-    else { return 0 }
-    return index
-  }
-
-  var body: some View {
-    HaruSearchField(
-      text: $query,
-      placeholder: placeholder,
-      variant: variant,
-      scale: scale,
-      onSubmit: { commit() },
-      onEscape: { host.dismiss() },
-      onMove: { delta in move(by: delta) }
-    )
-    .background(PresentationAnchorView { host.view = $0 }.allowsHitTesting(false))
-    .onChange(of: query) { _, _ in refresh() }
-    .onDisappear { host.dismiss() }
-  }
-
-  private func refresh() {
-    let visible = matches
-    guard !visible.isEmpty else {
-      highlightedID = nil
-      host.dismiss()
-      return
-    }
-    var session = HaruSelectionState<ID>(highlightedID: highlightedID)
-    session.reconcileHighlight(in: visible)
-    source = .keyboard
-    highlightedID = session.highlightedID
-    _ = host.present(menu(for: visible))
-  }
-
-  private func move(by delta: Int) {
-    let visible = matches
-    guard !visible.isEmpty else { return refresh() }
-    var session = HaruSelectionState<ID>(highlightedID: highlightedID)
-    session.moveHighlight(by: delta, in: visible)
-    source = .keyboard
-    highlightedID = session.highlightedID
-    host.update(menu(for: visible))
-  }
-
-  private func commit() {
-    let visible = matches
-    guard let highlightedID,
-      let match = visible.first(where: { $0.id == highlightedID && $0.isEnabled })
-    else { return }
-    host.dismiss()
-    onSelect(match)
-  }
-
-  private func menu(for visible: [HaruSelectionOption<ID>]) -> SuggestionMenu {
-    let rows = visible.map { option in
-      SuggestionMenu.Row(
-        id: String(describing: option.id),
-        name: option.title,
-        symbol: option.systemImage,
-        tint: option.color.map {
-          #if os(macOS)
-          NSColor($0)
-          #else
-          UIColor($0)
-          #endif
-        },
-        taskPriorityGlyph: option.taskPriorityGlyph,
-        command: option.subtitle,
-        isShortcut: false
-      )
-    }
-    return SuggestionMenu(
-      items: rows,
-      selected: selectedIndex,
-      onHover: { index in
-        guard visible.indices.contains(index), visible[index].isEnabled,
-          source != .pointer || highlightedID != visible[index].id else { return }
-        source = .pointer
-        highlightedID = visible[index].id
-        host.update(menu(for: visible))
-      },
-      choose: { index in
-        guard visible.indices.contains(index), visible[index].isEnabled else { return }
-        host.dismiss()
-        onSelect(visible[index])
+    private func nearestViewController() -> UIViewController? {
+      var responder: UIResponder? = next
+      while let current = responder {
+        if let vc = current as? UIViewController { return vc }
+        responder = current.next
       }
-    )
+      return nil
+    }
   }
-}
+#endif

@@ -1,6 +1,12 @@
 #if JOURNAL
-  import SwiftUI
+  import Combine
+  import Foundation
   import UniformTypeIdentifiers
+  #if os(macOS)
+    import AppKit
+  #else
+    import UIKit
+  #endif
 
   // MARK: - Rust Domain Report Projection
 
@@ -36,9 +42,9 @@
     }
   }
 
-  // MARK: - EntryPreview (Timeline & Calendar Row)
+  // MARK: - Two-Line Preview Helper
 
-  // Retain a character after the second line break so Text still truncates
+  // Retain a character after the second line break so text still truncates
   // at line two. Avoid shaping every later paragraph of a long entry.
   func twoLinePreview(_ text: String) -> String {
     guard let first = text.firstIndex(where: \.isNewline),
@@ -48,488 +54,802 @@
     return next == text.endIndex ? text : String(text[...next])
   }
 
-  struct EntryPreview: View {
-    @ObservedObject var w: Diary
-    let entry: Entry
+  // MARK: - Calendar Period
 
-    private var firstImageKey: String? {
-      entry.orderedAttachments.first(where: { $0.kind == .image })?.key
+  private enum CalendarPeriod: Int, CaseIterable {
+    case week = 0
+    case month = 1
+    case year = 2
+
+    var title: String {
+      switch self {
+      case .week: "Week"
+      case .month: "Month"
+      case .year: "Year"
+      }
     }
 
-    var body: some View {
-      HStack(alignment: .top, spacing: 12) {
-        VStack(spacing: 2) {
-          Text(entry.date, format: .dateTime.weekday(.abbreviated))
-            .font(.caption2.weight(.semibold))
-          Text(entry.date, format: .dateTime.day())
-            .font(.title3.bold().monospacedDigit())
-        }
-        .foregroundStyle(
-          Calendar.current.isDateInToday(entry.date) ? Kind.journal.tint : Color.secondary
+    init?(rawTitle: String) {
+      switch rawTitle {
+      case "Week": self = .week
+      case "Month": self = .month
+      case "Year": self = .year
+      default: return nil
+      }
+    }
+
+    var component: Calendar.Component {
+      switch self {
+      case .week: .weekOfYear
+      case .month: .month
+      case .year: .year
+      }
+    }
+  }
+
+  // MARK: - EntryPreview (Timeline & Calendar Row)
+
+  #if os(macOS)
+    private final class ReviewFlippedView: NSView {
+      override var isFlipped: Bool { true }
+      var fill: NSColor = .clear { didSet { needsDisplay = true } }
+      var cornerRadius: CGFloat = 0 { didSet { needsDisplay = true } }
+      var borderColor: NSColor? { didSet { needsDisplay = true } }
+      override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(
+          roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+          xRadius: cornerRadius,
+          yRadius: cornerRadius
         )
-        .frame(minWidth: 32)
-        .draggable(entry.referenceText)
-
-        VStack(alignment: .leading, spacing: 4) {
-          HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(entry.name)
-              .font(.callout.weight(.semibold))
-              .foregroundStyle(.primary)
-              .lineLimit(1)
-            Spacer(minLength: 4)
-            Text(entry.date, style: .time)
-              .font(.caption2.monospacedDigit())
-              .foregroundStyle(.secondary)
-          }
-
-          if let excerpt = w.excerpt(entry.id) {
-            Text(excerpt)
-              .font(.callout)
-              .foregroundStyle(.secondary)
-              .lineLimit(2)
-              .multilineTextAlignment(.leading)
-          } else {
-            let preview = entry.cleanPreview(matching: w.query)
-            if !preview.isEmpty {
-              Text(twoLinePreview(preview))
-                .accessibilityLabel(Text(preview))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-            }
-          }
-
-          let moods = entry.resolvedMoods
-          let place = entry.primaryPlaceLabel
-          if !moods.isEmpty || place != nil {
-            HStack(spacing: 6) {
-              ForEach(moods.prefix(2)) { obs in
-                Text(obs.mood)
-                  .font(.caption2.weight(.medium))
-                  .padding(.horizontal, 6)
-                  .padding(.vertical, 2)
-                  .background(Kind.journal.tint.opacity(0.12), in: Capsule())
-                  .foregroundStyle(Kind.journal.tint)
-              }
-              if moods.count > 2 {
-                Text("+\(moods.count - 2)")
-                  .font(.caption2)
-                  .foregroundStyle(.secondary)
-              }
-              if let place, !place.isEmpty {
-                Label(place, systemImage: "mappin")
-                  .font(.caption2)
-                  .foregroundStyle(.secondary)
-                  .lineLimit(1)
-              }
-            }
-            .padding(.top, 1)
-          }
+        if fill != .clear {
+          fill.setFill()
+          path.fill()
         }
-
-        if let imageKey = firstImageKey {
-          EntryMiniThumb(library: w, rowID: entry.id, key: imageKey)
+        if let borderColor {
+          borderColor.setStroke()
+          path.lineWidth = 1
+          path.stroke()
         }
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .contentShape(Rectangle())
-      .accessibilityElement(children: .combine)
     }
-  }
 
-  private struct EntryMiniThumb: View {
-    @ObservedObject var library: Diary
-    let rowID: UUID
-    let key: String
-    @SwiftUI.State private var image: Image?
+    private final class ReviewTapButton: NSButton {
+      var onTap: (() -> Void)?
+      var fillColor: NSColor = .clear { didSet { needsDisplay = true } }
+      var strokeColor: NSColor? { didSet { needsDisplay = true } }
+      var radius: CGFloat = 10 { didSet { needsDisplay = true } }
 
-    var body: some View {
-      Group {
-        if let image {
-          image
-            .resizable()
-            .scaledToFill()
+      override var isFlipped: Bool { true }
+
+      init(onTap: @escaping () -> Void) {
+        self.onTap = onTap
+        super.init(frame: .zero)
+        isBordered = false
+        title = ""
+        target = self
+        action = #selector(pressed)
+      }
+
+      required init?(coder: NSCoder) { nil }
+
+      @objc private func pressed() { onTap?() }
+
+      override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+        if fillColor != .clear {
+          fillColor.setFill()
+          path.fill()
+        }
+        if let strokeColor {
+          strokeColor.setStroke()
+          path.lineWidth = 1
+          path.stroke()
+        }
+        super.draw(dirtyRect)
+      }
+    }
+
+    @MainActor final class EntryPreview: NSView {
+      private let weekdayLabel = NSTextField(labelWithString: "")
+      private let dayLabel = NSTextField(labelWithString: "")
+      private let titleLabel = NSTextField(labelWithString: "")
+      private let timeLabel = NSTextField(labelWithString: "")
+      private let previewLabel = NSTextField(wrappingLabelWithString: "")
+      private let metaLabel = NSTextField(labelWithString: "")
+      private let thumbView = NSImageView()
+      private var hasPreview = false
+      private var hasMeta = false
+      private var hasThumb = false
+
+      override var isFlipped: Bool { true }
+
+      init(w: Diary, entry: Entry) {
+        super.init(frame: .zero)
+        let isToday = Calendar.current.isDateInToday(entry.date)
+        let dateTint = isToday ? Kind.journal.tint : HaruColors.textSecondary
+
+        weekdayLabel.stringValue = entry.date.formatted(.dateTime.weekday(.abbreviated))
+        weekdayLabel.font = .systemFont(ofSize: 10, weight: .semibold)
+        weekdayLabel.textColor = dateTint
+        weekdayLabel.alignment = .center
+
+        dayLabel.stringValue = entry.date.formatted(.dateTime.day())
+        dayLabel.font = .monospacedDigitSystemFont(ofSize: 17, weight: .bold)
+        dayLabel.textColor = dateTint
+        dayLabel.alignment = .center
+
+        titleLabel.stringValue = entry.name
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = HaruColors.textPrimary
+        titleLabel.lineBreakMode = .byTruncatingTail
+
+        timeLabel.stringValue = entry.date.formatted(date: .omitted, time: .shortened)
+        timeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        timeLabel.textColor = HaruColors.textSecondary
+        timeLabel.alignment = .right
+
+        let excerptText: String
+        if let excerpt = w.excerpt(entry.id) {
+          excerptText = String(excerpt.characters)
         } else {
-          HaruColors.primaryTone(opacity: 0.06)
+          let preview = entry.cleanPreview(matching: w.query)
+          excerptText = preview.isEmpty ? "" : twoLinePreview(preview)
+        }
+        hasPreview = !excerptText.isEmpty
+        previewLabel.stringValue = excerptText
+        previewLabel.font = .systemFont(ofSize: 12.5)
+        previewLabel.textColor = HaruColors.textSecondary
+        previewLabel.maximumNumberOfLines = 2
+        previewLabel.lineBreakMode = .byTruncatingTail
+        previewLabel.isHidden = !hasPreview
+
+        let moods = entry.resolvedMoods
+        let place = entry.primaryPlaceLabel
+        var parts: [String] = moods.prefix(2).map(\.mood)
+        if moods.count > 2 { parts.append("+\(moods.count - 2)") }
+        if let place, !place.isEmpty { parts.append("📍 \(place)") }
+        hasMeta = !parts.isEmpty
+        metaLabel.stringValue = parts.joined(separator: "  ·  ")
+        metaLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        metaLabel.textColor = moods.isEmpty ? HaruColors.textSecondary : Kind.journal.tint
+        metaLabel.lineBreakMode = .byTruncatingTail
+        metaLabel.isHidden = !hasMeta
+
+        if let imageKey = entry.orderedAttachments.first(where: { $0.kind == .image })?.key {
+          hasThumb = true
+          thumbView.wantsLayer = true
+          thumbView.layer?.cornerRadius = 7
+          thumbView.layer?.masksToBounds = true
+          thumbView.layer?.backgroundColor = HaruColors.primaryTone(opacity: 0.06).cgColor
+          thumbView.imageScaling = .scaleProportionallyUpOrDown
+          Task { @MainActor [weak self] in
+            if let data = try? w.file(imageKey, for: entry.id), let img = NSImage(data: data) {
+              self?.thumbView.image = img
+            }
+          }
+        } else {
+          thumbView.isHidden = true
+        }
+
+        for sub in [weekdayLabel, dayLabel, titleLabel, timeLabel, previewLabel, metaLabel, thumbView] {
+          addSubview(sub)
         }
       }
-      .frame(width: 44, height: 44)
-      .clipShape(.rect(cornerRadius: 7))
-      .task(id: key) {
-        if let data = try? library.file(key, for: rowID) {
-          #if os(macOS)
-            if let ns = NSImage(data: data) { image = Image(nsImage: ns) }
-          #else
-            if let ui = UIImage(data: data) { image = Image(uiImage: ui) }
-          #endif
+
+      required init?(coder: NSCoder) { nil }
+
+      var preferredHeight: CGFloat {
+        var h: CGFloat = 20
+        if hasPreview { h += 34 }
+        if hasMeta { h += 18 }
+        return max(48, h)
+      }
+
+      override func layout() {
+        super.layout()
+        let w = bounds.width
+        weekdayLabel.frame = CGRect(x: 0, y: 2, width: 34, height: 13)
+        dayLabel.frame = CGRect(x: 0, y: 15, width: 34, height: 22)
+
+        let thumbReserve: CGFloat = hasThumb ? 56 : 0
+        let contentX: CGFloat = 46
+        let contentW = max(0, w - contentX - thumbReserve)
+
+        timeLabel.frame = CGRect(x: contentX + max(0, contentW - 58), y: 2, width: 58, height: 15)
+        titleLabel.frame = CGRect(x: contentX, y: 0, width: max(0, contentW - 64), height: 18)
+
+        var y: CGFloat = 21
+        if hasPreview {
+          previewLabel.frame = CGRect(x: contentX, y: y, width: contentW, height: 32)
+          y += 34
+        }
+        if hasMeta {
+          metaLabel.frame = CGRect(x: contentX, y: y, width: contentW, height: 16)
+        }
+        if hasThumb {
+          thumbView.frame = CGRect(x: w - 44, y: 2, width: 44, height: 44)
         }
       }
     }
-  }
+  #else
+    @MainActor final class EntryPreview: UIView {
+      init(w: Diary, entry: Entry) {
+        super.init(frame: .zero)
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.alignment = .top
+        row.spacing = 12
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        NSLayoutConstraint.activate([
+          row.topAnchor.constraint(equalTo: topAnchor),
+          row.leadingAnchor.constraint(equalTo: leadingAnchor),
+          row.trailingAnchor.constraint(equalTo: trailingAnchor),
+          row.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        let isToday = Calendar.current.isDateInToday(entry.date)
+        let dateTint = isToday ? Kind.journal.tint : HaruColors.textSecondary
+
+        let dateCol = UIStackView()
+        dateCol.axis = .vertical
+        dateCol.alignment = .center
+        dateCol.spacing = 2
+        dateCol.translatesAutoresizingMaskIntoConstraints = false
+        dateCol.widthAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
+
+        let wd = UILabel()
+        wd.text = entry.date.formatted(.dateTime.weekday(.abbreviated))
+        wd.font = .preferredFont(forTextStyle: .caption2)
+        wd.textColor = dateTint
+        let day = UILabel()
+        day.text = entry.date.formatted(.dateTime.day())
+        day.font = .monospacedDigitSystemFont(ofSize: 19, weight: .bold)
+        day.textColor = dateTint
+        dateCol.addArrangedSubview(wd)
+        dateCol.addArrangedSubview(day)
+        row.addArrangedSubview(dateCol)
+
+        let bodyCol = UIStackView()
+        bodyCol.axis = .vertical
+        bodyCol.spacing = 4
+
+        let headerRow = UIStackView()
+        headerRow.axis = .horizontal
+        headerRow.spacing = 6
+        let title = UILabel()
+        title.text = entry.name
+        title.font = .preferredFont(forTextStyle: .callout)
+        title.textColor = HaruColors.textPrimary
+        title.numberOfLines = 1
+        let time = UILabel()
+        time.text = entry.date.formatted(date: .omitted, time: .shortened)
+        time.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        time.textColor = HaruColors.textSecondary
+        time.setContentHuggingPriority(.required, for: .horizontal)
+        headerRow.addArrangedSubview(title)
+        headerRow.addArrangedSubview(time)
+        bodyCol.addArrangedSubview(headerRow)
+
+        let excerptText: String
+        if let excerpt = w.excerpt(entry.id) {
+          excerptText = String(excerpt.characters)
+        } else {
+          let preview = entry.cleanPreview(matching: w.query)
+          excerptText = preview.isEmpty ? "" : twoLinePreview(preview)
+        }
+        if !excerptText.isEmpty {
+          let body = UILabel()
+          body.text = excerptText
+          body.font = .preferredFont(forTextStyle: .callout)
+          body.textColor = HaruColors.textSecondary
+          body.numberOfLines = 2
+          bodyCol.addArrangedSubview(body)
+        }
+
+        let moods = entry.resolvedMoods
+        let place = entry.primaryPlaceLabel
+        if !moods.isEmpty || (place?.isEmpty == false) {
+          let metaRow = UIStackView()
+          metaRow.axis = .horizontal
+          metaRow.spacing = 6
+          metaRow.alignment = .center
+          for obs in moods.prefix(2) {
+            let chip = UILabel()
+            chip.text = "  \(obs.mood)  "
+            chip.font = .preferredFont(forTextStyle: .caption2)
+            chip.textColor = Kind.journal.tint
+            chip.backgroundColor = Kind.journal.tint.withAlphaComponent(0.12)
+            chip.layer.cornerRadius = 8
+            chip.clipsToBounds = true
+            metaRow.addArrangedSubview(chip)
+          }
+          if moods.count > 2 {
+            let more = UILabel()
+            more.text = "+\(moods.count - 2)"
+            more.font = .preferredFont(forTextStyle: .caption2)
+            more.textColor = HaruColors.textSecondary
+            metaRow.addArrangedSubview(more)
+          }
+          if let place, !place.isEmpty {
+            let placeLbl = UILabel()
+            placeLbl.text = "📍 \(place)"
+            placeLbl.font = .preferredFont(forTextStyle: .caption2)
+            placeLbl.textColor = HaruColors.textSecondary
+            placeLbl.lineBreakMode = .byTruncatingTail
+            metaRow.addArrangedSubview(placeLbl)
+          }
+          metaRow.addArrangedSubview(UIView())
+          bodyCol.addArrangedSubview(metaRow)
+        }
+
+        row.addArrangedSubview(bodyCol)
+
+        if let imageKey = entry.orderedAttachments.first(where: { $0.kind == .image })?.key {
+          let thumb = UIImageView()
+          thumb.contentMode = .scaleAspectFill
+          thumb.clipsToBounds = true
+          thumb.layer.cornerRadius = 7
+          thumb.backgroundColor = HaruColors.primaryTone(opacity: 0.06)
+          thumb.translatesAutoresizingMaskIntoConstraints = false
+          NSLayoutConstraint.activate([
+            thumb.widthAnchor.constraint(equalToConstant: 44),
+            thumb.heightAnchor.constraint(equalToConstant: 44),
+          ])
+          Task { @MainActor [weak thumb] in
+            if let data = try? w.file(imageKey, for: entry.id), let img = UIImage(data: data) {
+              thumb?.image = img
+            }
+          }
+          row.addArrangedSubview(thumb)
+        }
+      }
+
+      required init?(coder: NSCoder) { nil }
+    }
+  #endif
 
   // MARK: - JournalCalendar (Week / Month / Year + Integrated Insights)
 
-  private final class CalendarInsightState: ObservableObject {
-    enum Period: String, CaseIterable, Identifiable {
-      case week = "Week"
-      case month = "Month"
-      case year = "Year"
-      var id: String { rawValue }
-      var component: Calendar.Component {
-        switch self {
-        case .week: .weekOfYear
-        case .month: .month
-        case .year: .year
-        }
-      }
-    }
+  #if os(macOS)
+    @MainActor final class JournalCalendar: NSView {
+      private let w: Diary
+      private let open: (Entry) -> Void
+      private let write: (Date) -> Void
+      private let calendar = Calendar.current
 
-    @Published var period: Period = .month
-    @Published var focusDate = Date()
-    @Published var selectedDay = Date()
-    @Published var report = JournalReport()
-    @Published var edges: [Date] = []
-    @Published var moodFilter = ""
-    @Published var activityFilter = ""
-    @Published var placeFilter = ""
-    @Published var exporting = false
-    @Published var message: String?
-    var document: MarkdownBundle?
-  }
+      private var period: CalendarPeriod = .month
+      private var focusDate = Date()
+      private var selectedDay = Date()
+      private var report = JournalReport()
+      private var moodFilter = ""
+      private var activityFilter = ""
+      private var placeFilter = ""
+      private var exporting = false
+      private var message: String?
+      private var loadedKey: String?
+      private var cancellables = Set<AnyCancellable>()
 
-  struct JournalCalendar: View {
-    @ObservedObject var w: Diary
-    let open: (Entry) -> Void
-    let write: (Date) -> Void
-    @StateObject private var state = CalendarInsightState()
-    private let calendar = Calendar.current
+      private let scrollView = NSScrollView()
+      private let docView = ReviewFlippedView()
+      private var lastLayoutWidth: CGFloat = 0
 
-    @SwiftUI.State private var loadedKey: String?
+      override var isFlipped: Bool { true }
 
-    private func rememberCalendar() {
-      guard let key = loadedKey else { return }
-      w.calendarPositions[key] = (state.focusDate, state.selectedDay, state.period.rawValue)
-    }
+      init(w: Diary, open: @escaping (Entry) -> Void, write: @escaping (Date) -> Void) {
+        self.w = w
+        self.open = open
+        self.write = write
+        super.init(frame: .zero)
 
-    private func restoreCalendar() {
-      loadedKey = w.viewKey
-      let prior = w.calendarPositions[w.viewKey]
-      state.focusDate = prior?.focus ?? w.displayedDay
-      state.selectedDay = prior?.day ?? w.displayedDay
-      state.period = prior.flatMap { CalendarInsightState.Period(rawValue: $0.period) } ?? .month
-      loadReport(resetFilters: true)
-    }
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.documentView = docView
+        addSubview(scrollView)
 
-    var body: some View {
-      // Share one snapshot across the grid, totals, and selected-day list.
-      let span = calendar.dateInterval(of: state.period.component, for: state.focusDate)
-      let selected = calendar.dateInterval(of: .day, for: state.selectedDay)
-      // A restored selection can be outside the currently displayed period.
-      let entries = w.scopedEntries.lazy.filter { entry in
-        (span.map { entry.date >= $0.start && entry.date < $0.end } ?? true)
-          || (selected.map { entry.date >= $0.start && entry.date < $0.end } ?? false)
-      }
-      let days = Dictionary(grouping: entries) { calendar.startOfDay(for: $0.date) }
-      ScrollView {
-        VStack(alignment: .leading, spacing: 20) {
-          headerBar
-
-          switch state.period {
-          case .week:
-            weekView(days)
-          case .month:
-            monthView(days)
-          case .year:
-            yearView(days)
-          }
-
-          insightsSection
-
-          entriesSection(days)
-        }
-        .padding(20)
-        .frame(maxWidth: 960, alignment: .leading)
-        .frame(maxWidth: .infinity)
-      }
-      .background(Paper())
-      .onAppear { restoreCalendar() }
-      .onDisappear { rememberCalendar() }
-      .onChange(of: state.period) { loadReport(resetFilters: true) }
-      .onChange(of: state.focusDate) { loadReport(resetFilters: false) }
-      .onChange(of: w.viewKey) {
-        rememberCalendar()
         restoreCalendar()
-      }
-      .onChange(of: w.items) { loadReport(resetFilters: false) }
-      .onChange(of: [state.moodFilter, state.activityFilter, state.placeFilter]) {
-        loadReport(resetFilters: false)
-      }
-      .fileExporter(
-        isPresented: $state.exporting, document: state.document, contentType: .folder,
-        defaultFilename: "Journal-\(state.period.rawValue)"
-      ) { result in
-        state.document = nil
-        if case .failure(let error) = result { state.message = error.localizedDescription }
-      }
-    }
 
-    // MARK: Header
-
-    private var headerBar: some View {
-      VStack(alignment: .leading, spacing: 10) {
-        HStack(spacing: 8) {
-          VStack(alignment: .leading, spacing: 2) {
-            Text(periodTitle)
-              .font(.title3.bold())
-            Text(w.journalID.map { w.catalog.label($0) } ?? "All journals")
-              .font(.caption)
-              .foregroundStyle(.secondary)
+        w.objectWillChange
+          .receive(on: DispatchQueue.main)
+          .sink { [weak self] _ in
+            guard let self else { return }
+            if self.loadedKey != self.w.viewKey {
+              self.rememberCalendar()
+              self.restoreCalendar()
+            } else {
+              self.loadReport(resetFilters: false)
+              self.rebuild()
+            }
           }
+          .store(in: &cancellables)
+      }
 
-          Spacer()
+      required init?(coder: NSCoder) { nil }
 
-          HStack(spacing: 4) {
-            Button {
-              shift(-1)
-            } label: {
-              Image(systemName: "chevron.left")
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.bordered)
-            .haruTooltip(String(localized: "Previous month"))
-            .controlSize(.small)
-            .accessibilityLabel("Previous \(state.period.rawValue.lowercased())")
+      override func viewWillMove(toSuperview newSuperview: NSView?) {
+        super.viewWillMove(toSuperview: newSuperview)
+        if newSuperview == nil { rememberCalendar() }
+      }
 
-            HaruButton("Today") {
-              let now = Date()
-              state.focusDate = now
-              state.selectedDay = now
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+      override func draw(_ dirtyRect: NSRect) {
+        HaruColors.surfaceBase.setFill()
+        dirtyRect.fill()
+      }
 
-            Button {
-              shift(1)
-            } label: {
-              Image(systemName: "chevron.right")
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.bordered)
-            .haruTooltip(String(localized: "Next month"))
-            .controlSize(.small)
-            .accessibilityLabel("Next \(state.period.rawValue.lowercased())")
-          }
+      override func layout() {
+        super.layout()
+        scrollView.frame = bounds
+        let width = scrollView.contentSize.width
+        if abs(width - lastLayoutWidth) > 1 {
+          lastLayoutWidth = width
+          rebuild()
         }
+      }
 
-        HaruSegmentedTabs(
-          items: CalendarInsightState.Period.allCases.map { .init($0, title: $0.rawValue) },
-          selection: $state.period,
-          expand: true
+      private func rememberCalendar() {
+        guard let key = loadedKey else { return }
+        w.calendarPositions[key] = (focusDate, selectedDay, period.title)
+      }
+
+      private func restoreCalendar() {
+        loadedKey = w.viewKey
+        let prior = w.calendarPositions[w.viewKey]
+        focusDate = prior?.focus ?? w.displayedDay
+        selectedDay = prior?.day ?? w.displayedDay
+        period = prior.flatMap { CalendarPeriod(rawTitle: $0.period) } ?? .month
+        loadReport(resetFilters: true)
+        rebuild()
+      }
+
+      private func shift(_ delta: Int) {
+        if let next = calendar.date(byAdding: period.component, value: delta, to: focusDate) {
+          focusDate = next
+          selectedDay = next
+          loadReport(resetFilters: false)
+          rebuild()
+        }
+      }
+
+      private func loadReport(resetFilters: Bool) {
+        if resetFilters {
+          moodFilter = ""
+          activityFilter = ""
+          placeFilter = ""
+        }
+        guard let span = calendar.dateInterval(of: period.component, for: focusDate) else { return }
+        let length = calendar.dateComponents([.day], from: span.start, to: span.end).day ?? 0
+        let days = (0...length).compactMap { calendar.date(byAdding: .day, value: $0, to: span.start) }
+        do {
+          report = try JournalReport.load(
+            boundaries: days,
+            journal: w.journalID,
+            mood: moodFilter,
+            activity: activityFilter,
+            place: placeFilter
+          )
+          message = nil
+        } catch {
+          report = JournalReport()
+          message = error.localizedDescription
+        }
+      }
+
+      private var periodTitle: String {
+        switch period {
+        case .week:
+          if let span = calendar.dateInterval(of: .weekOfYear, for: focusDate),
+            let end = calendar.date(byAdding: .day, value: -1, to: span.end)
+          {
+            return "\(span.start.formatted(.dateTime.month(.abbreviated).day())) – \(end.formatted(.dateTime.month(.abbreviated).day().year()))"
+          }
+          return focusDate.formatted(.dateTime.month(.wide).year())
+        case .month:
+          return focusDate.formatted(.dateTime.month(.wide).year())
+        case .year:
+          return focusDate.formatted(.dateTime.year())
+        }
+      }
+
+      @objc private func segmentChanged(_ sender: NSSegmentedControl) {
+        guard let next = CalendarPeriod(rawValue: sender.selectedSegment) else { return }
+        period = next
+        loadReport(resetFilters: true)
+        rebuild()
+      }
+
+      private func rebuild() {
+        docView.subviews.forEach { $0.removeFromSuperview() }
+        let totalW = max(320, scrollView.contentSize.width)
+        let pad: CGFloat = 20
+        let contentW = min(960, max(280, totalW - pad * 2))
+        let x0 = floor((totalW - contentW) / 2)
+        var y = pad
+
+        // Snapshot entries for current span + selected day
+        let span = calendar.dateInterval(of: period.component, for: focusDate)
+        let selectedSpan = calendar.dateInterval(of: .day, for: selectedDay)
+        let scoped = w.scopedEntries.filter { entry in
+          (span.map { entry.date >= $0.start && entry.date < $0.end } ?? true)
+            || (selectedSpan.map { entry.date >= $0.start && entry.date < $0.end } ?? false)
+        }
+        let entriesByDay = Dictionary(grouping: scoped) { calendar.startOfDay(for: $0.date) }
+
+        // 1. Header Bar
+        let titleLbl = NSTextField(labelWithString: periodTitle)
+        titleLbl.font = .systemFont(ofSize: 18, weight: .bold)
+        titleLbl.textColor = HaruColors.textPrimary
+        titleLbl.frame = CGRect(x: x0, y: y, width: contentW - 160, height: 24)
+        docView.addSubview(titleLbl)
+
+        let subLbl = NSTextField(labelWithString: w.journalID.map { w.catalog.label($0) } ?? "All journals")
+        subLbl.font = .systemFont(ofSize: 11.5)
+        subLbl.textColor = HaruColors.textSecondary
+        subLbl.frame = CGRect(x: x0, y: y + 24, width: contentW - 160, height: 15)
+        docView.addSubview(subLbl)
+
+        let prevBtn = ReviewTapButton { [weak self] in self?.shift(-1) }
+        prevBtn.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: nil)
+        prevBtn.contentTintColor = HaruColors.textPrimary
+        prevBtn.fillColor = HaruColors.surfaceSecondary
+        prevBtn.radius = 6
+        prevBtn.toolTip = String(localized: "Previous \(period.title.lowercased())")
+        prevBtn.frame = CGRect(x: x0 + contentW - 122, y: y + 6, width: 26, height: 24)
+        docView.addSubview(prevBtn)
+
+        let todayBtn = ReviewTapButton { [weak self] in
+          guard let self else { return }
+          let now = Date()
+          self.focusDate = now
+          self.selectedDay = now
+          self.loadReport(resetFilters: false)
+          self.rebuild()
+        }
+        todayBtn.title = String(localized: "Today")
+        todayBtn.font = .systemFont(ofSize: 12, weight: .medium)
+        todayBtn.contentTintColor = HaruColors.textPrimary
+        todayBtn.fillColor = HaruColors.surfaceSecondary
+        todayBtn.radius = 6
+        todayBtn.frame = CGRect(x: x0 + contentW - 92, y: y + 6, width: 60, height: 24)
+        docView.addSubview(todayBtn)
+
+        let nextBtn = ReviewTapButton { [weak self] in self?.shift(1) }
+        nextBtn.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
+        nextBtn.contentTintColor = HaruColors.textPrimary
+        nextBtn.fillColor = HaruColors.surfaceSecondary
+        nextBtn.radius = 6
+        nextBtn.toolTip = String(localized: "Next \(period.title.lowercased())")
+        nextBtn.frame = CGRect(x: x0 + contentW - 28, y: y + 6, width: 26, height: 24)
+        docView.addSubview(nextBtn)
+
+        y += 48
+
+        let seg = NSSegmentedControl(
+          labels: CalendarPeriod.allCases.map(\.title),
+          trackingMode: .selectOne,
+          target: self,
+          action: #selector(segmentChanged(_:))
         )
-      }
-    }
+        seg.selectedSegment = period.rawValue
+        seg.frame = CGRect(x: x0, y: y, width: contentW, height: 26)
+        docView.addSubview(seg)
+        y += 42
 
-    private var periodTitle: String {
-      switch state.period {
-      case .week:
-        if let span = calendar.dateInterval(of: .weekOfYear, for: state.focusDate),
-          let end = calendar.date(byAdding: .day, value: -1, to: span.end)
-        {
-          return "\(span.start.formatted(.dateTime.month(.abbreviated).day())) – \(end.formatted(.dateTime.month(.abbreviated).day().year()))"
+        // 2. Period Grid
+        switch period {
+        case .week:
+          y = buildWeekGrid(entriesByDay: entriesByDay, x: x0, y: y, width: contentW)
+        case .month:
+          y = buildMonthGrid(entriesByDay: entriesByDay, x: x0, y: y, width: contentW)
+        case .year:
+          y = buildYearGrid(entriesByDay: entriesByDay, x: x0, y: y, width: contentW)
         }
-        return state.focusDate.formatted(.dateTime.month(.wide).year())
-      case .month:
-        return state.focusDate.formatted(.dateTime.month(.wide).year())
-      case .year:
-        return state.focusDate.formatted(.dateTime.year())
+        y += 20
+
+        // 3. Insights Section
+        y = buildInsightsSection(x: x0, y: y, width: contentW)
+        y += 20
+
+        // 4. Entries Section
+        y = buildEntriesSection(entriesByDay: entriesByDay, x: x0, y: y, width: contentW)
+
+        docView.frame = CGRect(x: 0, y: 0, width: totalW, height: max(scrollView.contentSize.height, y + pad))
       }
-    }
 
-    // MARK: Week View (Daily entries, distinct emotional observations, activities)
+      private func buildWeekGrid(entriesByDay: [Date: [Entry]], x: CGFloat, y: CGFloat, width: CGFloat) -> CGFloat {
+        let start = calendar.dateInterval(of: .weekOfYear, for: focusDate)?.start ?? focusDate
+        let days = (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
+        let gap: CGFloat = 8
+        let cardW = floor((width - gap * 6) / 7)
+        let cardH: CGFloat = 118
 
-    private func weekView(_ entriesByDay: [Date: [Entry]]) -> some View {
-      let start = calendar.dateInterval(of: .weekOfYear, for: state.focusDate)?.start ?? state.focusDate
-      let days = (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
-      return LazyVGrid(
-        columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 7), spacing: 8
-      ) {
-        ForEach(days, id: \.self) { day in
-          weekDayCard(for: day, entriesByDay: entriesByDay)
-        }
-      }
-    }
+        for (i, day) in days.enumerated() {
+          let dayKey = calendar.startOfDay(for: day)
+          let dayEntries = entriesByDay[dayKey] ?? []
+          let selected = calendar.isDate(day, inSameDayAs: selectedDay)
+          let isToday = calendar.isDateInToday(day)
+          let distinctMoods = Array(dayEntries.flatMap(\.resolvedMoods))
 
-    private func weekDayCard(for day: Date, entriesByDay: [Date: [Entry]]) -> some View {
-      let dayKey = calendar.startOfDay(for: day)
-      let dayEntries = entriesByDay[dayKey] ?? []
-      let selected = calendar.isDate(day, inSameDayAs: state.selectedDay)
-      let isToday = calendar.isDateInToday(day)
-      // Keep multiple moods recorded on the same day distinct (never averaged).
-      let distinctMoods = Array(dayEntries.flatMap(\.resolvedMoods))
-      let chipBackground: Color = selected ? HaruColors.onDarkSurface.opacity(0.22) : Kind.journal.tint.opacity(0.12)
-      let chipForeground: Color = selected ? HaruColors.onPrimaryAction : Kind.journal.tint
-      let borderColor: Color =
-        isToday && !selected ? Kind.journal.tint.opacity(0.55) : HaruColors.primaryTone(opacity: 0.08)
+          let card = ReviewTapButton { [weak self] in
+            self?.selectedDay = day
+            self?.rebuild()
+          }
+          card.fillColor = selected ? Kind.journal.stamp : HaruColors.surfaceSidebar
+          card.strokeColor = isToday && !selected
+            ? Kind.journal.tint.withAlphaComponent(0.55)
+            : HaruColors.primaryTone(opacity: 0.08)
+          card.radius = 12
+          card.toolTip = day.formatted(date: .complete, time: .omitted)
+          card.frame = CGRect(x: x + CGFloat(i) * (cardW + gap), y: y, width: cardW, height: cardH)
 
-      return Button {
-        state.selectedDay = day
-      } label: {
-        VStack(alignment: .leading, spacing: 6) {
-          HStack {
-            Text(day, format: .dateTime.weekday(.abbreviated))
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(selected ? HaruColors.onDarkSurfaceStrongText : .secondary)
-            Spacer()
-            Text(day, format: .dateTime.day())
-              .font(.headline.monospacedDigit())
-              .foregroundStyle(selected ? HaruColors.onPrimaryAction : isToday ? Kind.journal.tint : .primary)
+          let wd = NSTextField(labelWithString: day.formatted(.dateTime.weekday(.abbreviated)))
+          wd.font = .systemFont(ofSize: 11, weight: .semibold)
+          wd.textColor = selected ? HaruColors.onDarkSurfaceStrongText : HaruColors.textSecondary
+          wd.frame = CGRect(x: 8, y: 8, width: cardW - 36, height: 14)
+          card.addSubview(wd)
+
+          let num = NSTextField(labelWithString: day.formatted(.dateTime.day()))
+          num.font = .monospacedDigitSystemFont(ofSize: 14, weight: .bold)
+          num.textColor = selected ? HaruColors.onPrimaryAction : (isToday ? Kind.journal.tint : HaruColors.textPrimary)
+          num.alignment = .right
+          num.frame = CGRect(x: cardW - 32, y: 6, width: 24, height: 18)
+          card.addSubview(num)
+
+          let countLbl = NSTextField(
+            labelWithString: dayEntries.isEmpty ? "—" : (dayEntries.count == 1 ? "1 entry" : "\(dayEntries.count) entries")
+          )
+          countLbl.font = .systemFont(ofSize: 10.5, weight: dayEntries.isEmpty ? .regular : .medium)
+          countLbl.textColor = dayEntries.isEmpty
+            ? (selected ? HaruColors.onDarkSurfaceSubtleText : HaruColors.textSecondary)
+            : (selected ? HaruColors.onDarkSurfaceFullText : Kind.journal.tint)
+          countLbl.frame = CGRect(x: 8, y: 28, width: cardW - 16, height: 14)
+          card.addSubview(countLbl)
+
+          var my: CGFloat = 46
+          for obs in distinctMoods.prefix(3) {
+            let chip = NSTextField(labelWithString: " \(obs.mood) ")
+            chip.font = .systemFont(ofSize: 10)
+            chip.textColor = selected ? HaruColors.onPrimaryAction : Kind.journal.tint
+            chip.wantsLayer = true
+            chip.layer?.backgroundColor = (selected
+              ? HaruColors.onDarkSurface.withAlphaComponent(0.22)
+              : Kind.journal.tint.withAlphaComponent(0.12)).cgColor
+            chip.layer?.cornerRadius = 6
+            chip.lineBreakMode = .byTruncatingTail
+            chip.frame = CGRect(x: 8, y: my, width: max(20, cardW - 16), height: 15)
+            card.addSubview(chip)
+            my += 18
+          }
+          if distinctMoods.count > 3 {
+            let more = NSTextField(labelWithString: "+\(distinctMoods.count - 3) more")
+            more.font = .systemFont(ofSize: 9.5)
+            more.textColor = selected ? HaruColors.onDarkSurfaceMuted : HaruColors.textSecondary
+            more.frame = CGRect(x: 8, y: my, width: cardW - 16, height: 13)
+            card.addSubview(more)
           }
 
-          if !dayEntries.isEmpty {
-            Text(dayEntries.count == 1 ? "1 entry" : "\(dayEntries.count) entries")
-              .font(.caption2.weight(.medium))
-              .foregroundStyle(selected ? HaruColors.onDarkSurfaceFullText : Kind.journal.tint)
-          } else {
-            Text("—")
-              .font(.caption2)
-              .foregroundStyle(selected ? HaruColors.onDarkSurfaceSubtleText : .secondary)
-          }
+          docView.addSubview(card)
+        }
+        return y + cardH
+      }
 
-          if !distinctMoods.isEmpty {
-            VStack(alignment: .leading, spacing: 3) {
-              ForEach(distinctMoods.prefix(3)) { obs in
-                Text(obs.mood)
-                  .font(.caption2)
-                  .lineLimit(1)
-                  .padding(.horizontal, 5)
-                  .padding(.vertical, 1)
-                  .background(chipBackground, in: Capsule())
-                  .foregroundStyle(chipForeground)
-              }
-              if distinctMoods.count > 3 {
-                Text("+\(distinctMoods.count - 3) more")
-                  .font(.caption2)
-                  .foregroundStyle(selected ? HaruColors.onDarkSurfaceMuted : .secondary)
-              }
+      private func buildMonthGrid(entriesByDay: [Date: [Entry]], x: CGFloat, y: CGFloat, width: CGFloat) -> CGFloat {
+        let monthStart = calendar.dateInterval(of: .month, for: focusDate)?.start ?? focusDate
+        let leading = (calendar.component(.weekday, from: monthStart) - calendar.firstWeekday + 7) % 7
+        let count = calendar.range(of: .day, in: .month, for: focusDate)?.count ?? 0
+        let monthDays = (0..<count).compactMap { calendar.date(byAdding: .day, value: $0, to: monthStart) }
+
+        let pad: CGFloat = 14
+        let inner = width - pad * 2
+        let gapX: CGFloat = 4
+        let gapY: CGFloat = 6
+        let cellW = floor((inner - gapX * 6) / 7)
+        let cellH: CGFloat = 54
+        let totalCells = leading + monthDays.count
+        let rows = (totalCells + 6) / 7
+        let containerH = pad * 2 + 22 + CGFloat(rows) * cellH + CGFloat(max(0, rows - 1)) * gapY
+
+        let container = ReviewFlippedView()
+        container.fill = HaruColors.surfaceSidebar
+        container.cornerRadius = 14
+        container.borderColor = HaruColors.primaryTone(opacity: 0.08)
+        container.frame = CGRect(x: x, y: y, width: width, height: containerH)
+        docView.addSubview(container)
+
+        for i in 0..<7 {
+          let symbol = calendar.shortStandaloneWeekdaySymbols[(calendar.firstWeekday - 1 + i) % 7]
+          let lbl = NSTextField(labelWithString: symbol)
+          lbl.font = .systemFont(ofSize: 11, weight: .semibold)
+          lbl.textColor = HaruColors.textSecondary
+          lbl.alignment = .center
+          lbl.frame = CGRect(x: pad + CGFloat(i) * (cellW + gapX), y: pad, width: cellW, height: 16)
+          container.addSubview(lbl)
+        }
+
+        let gridTop = pad + 22
+        for (index, day) in monthDays.enumerated() {
+          let slot = leading + index
+          let col = slot % 7
+          let row = slot / 7
+          let dayKey = calendar.startOfDay(for: day)
+          let dayEntries = entriesByDay[dayKey] ?? []
+          let n = dayEntries.count
+          let selected = calendar.isDate(day, inSameDayAs: selectedDay)
+          let isToday = calendar.isDateInToday(day)
+          let moods = dayEntries.flatMap(\.resolvedMoods)
+
+          let btn = ReviewTapButton { [weak self] in
+            self?.selectedDay = day
+            self?.rebuild()
+          }
+          btn.radius = 10
+          btn.fillColor = selected
+            ? Kind.journal.stamp
+            : (n > 0 ? Kind.journal.tint.withAlphaComponent(min(0.22, 0.06 + Double(n) * 0.04)) : .clear)
+          btn.strokeColor = isToday && !selected
+            ? Kind.journal.tint.withAlphaComponent(0.55)
+            : HaruColors.primaryTone(opacity: 0.05)
+          btn.toolTip = day.formatted(date: .complete, time: .omitted)
+          btn.setAccessibilityLabel(day.formatted(date: .complete, time: .omitted))
+          btn.setAccessibilityValue("\(n) entries")
+          btn.frame = CGRect(
+            x: pad + CGFloat(col) * (cellW + gapX),
+            y: gridTop + CGFloat(row) * (cellH + gapY),
+            width: cellW,
+            height: cellH
+          )
+
+          let num = NSTextField(labelWithString: day.formatted(.dateTime.day()))
+          num.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: (selected || isToday || n > 0) ? .semibold : .regular)
+          num.textColor = selected ? HaruColors.onPrimaryAction : (isToday ? Kind.journal.tint : HaruColors.textPrimary)
+          num.alignment = .center
+          num.frame = CGRect(x: 2, y: 5, width: cellW - 4, height: 18)
+          btn.addSubview(num)
+
+          let dotCount = min(n, 3)
+          if dotCount > 0 {
+            let dotSize: CGFloat = 4.5
+            let dotGap: CGFloat = 3
+            let totalDotsW = CGFloat(dotCount) * dotSize + CGFloat(dotCount - 1) * dotGap
+            let startX = floor((cellW - totalDotsW) / 2)
+            for d in 0..<dotCount {
+              let dot = NSView(frame: CGRect(x: startX + CGFloat(d) * (dotSize + dotGap), y: 26, width: dotSize, height: dotSize))
+              dot.wantsLayer = true
+              dot.layer?.cornerRadius = dotSize / 2
+              dot.layer?.backgroundColor = (selected ? HaruColors.onPrimaryAction : Kind.journal.tint).cgColor
+              btn.addSubview(dot)
             }
           }
-          Spacer(minLength: 0)
+
+          if let firstMood = moods.first {
+            let moodLbl = NSTextField(
+              labelWithString: moods.count > 1 ? "\(firstMood.mood) +\(moods.count - 1)" : firstMood.mood
+            )
+            moodLbl.font = .systemFont(ofSize: 9.5)
+            moodLbl.textColor = selected ? HaruColors.onDarkSurfaceFullText : HaruColors.textSecondary
+            moodLbl.alignment = .center
+            moodLbl.lineBreakMode = .byTruncatingTail
+            moodLbl.frame = CGRect(x: 4, y: 35, width: cellW - 8, height: 14)
+            btn.addSubview(moodLbl)
+          }
+
+          container.addSubview(btn)
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
-        .background(
-          selected ? AnyShapeStyle(Kind.journal.stamp) : AnyShapeStyle(Paper(sidebar: true)),
-          in: .rect(cornerRadius: 12)
-        )
-        .overlay(
-          RoundedRectangle(cornerRadius: 12)
-            .stroke(borderColor, lineWidth: 1)
-        )
+
+        return y + containerH
       }
-      .buttonStyle(.plain).haruTooltip(day.formatted(date: .complete, time: .omitted))
-    }
 
-    // MARK: Month View (Calendar Grid with density indicators)
+      private func buildYearGrid(entriesByDay: [Date: [Entry]], x: CGFloat, y: CGFloat, width: CGFloat) -> CGFloat {
+        let yearStart = calendar.dateInterval(of: .year, for: focusDate)?.start ?? focusDate
+        let months = (0..<12).compactMap { calendar.date(byAdding: .month, value: $0, to: yearStart) }
+        let gap: CGFloat = 12
+        let cols = max(1, Int(floor((width + gap) / (195 + gap))))
+        let cardW = floor((width - gap * CGFloat(cols - 1)) / CGFloat(cols))
+        let cardH: CGFloat = 124
 
-    private func monthView(_ entriesByDay: [Date: [Entry]]) -> some View {
-      let monthStart = calendar.dateInterval(of: .month, for: state.focusDate)?.start ?? state.focusDate
-      let leading = (calendar.component(.weekday, from: monthStart) - calendar.firstWeekday + 7) % 7
-      let count = calendar.range(of: .day, in: .month, for: state.focusDate)?.count ?? 0
-      let monthDays = (0..<count).compactMap { calendar.date(byAdding: .day, value: $0, to: monthStart) }
-
-      return VStack(alignment: .leading, spacing: 10) {
-        LazyVGrid(
-          columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 7), spacing: 6
-        ) {
-          ForEach(1...7, id: \.self) { i in
-            Text(calendar.shortStandaloneWeekdaySymbols[(calendar.firstWeekday - 2 + i) % 7])
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.secondary)
-              .frame(maxWidth: .infinity)
-          }
-
-          ForEach((-leading)..<0, id: \.self) { _ in
-            Color.clear.frame(height: 1)
-          }
-
-          ForEach(monthDays, id: \.self) { day in
-            let dayKey = calendar.startOfDay(for: day)
-            let dayEntries = entriesByDay[dayKey] ?? []
-            let n = dayEntries.count
-            let selected = calendar.isDate(day, inSameDayAs: state.selectedDay)
-            let isToday = calendar.isDateInToday(day)
-            let moods = dayEntries.flatMap(\.resolvedMoods)
-
-            Button {
-              state.selectedDay = day
-            } label: {
-              VStack(spacing: 4) {
-                Text(day, format: .dateTime.day())
-                  .font(.system(size: 13.5, weight: selected || isToday || n > 0 ? .semibold : .regular))
-                  .monospacedDigit()
-
-                HStack(spacing: 3) {
-                  ForEach(0..<min(n, 3), id: \.self) { _ in
-                    Circle()
-                      .fill(selected ? HaruColors.onPrimaryAction : Kind.journal.tint)
-                      .frame(width: 4.5, height: 4.5)
-                  }
-                }
-                .frame(height: 5)
-
-                if let firstMood = moods.first {
-                  Text(moods.count > 1 ? "\(firstMood.mood) +\(moods.count - 1)" : firstMood.mood)
-                    .font(.system(size: 9.5))
-                    .lineLimit(1)
-                    .foregroundStyle(selected ? HaruColors.onDarkSurfaceFullText : .secondary)
-                }
-              }
-              .frame(maxWidth: .infinity, minHeight: 54)
-              .padding(.vertical, 4)
-              .foregroundStyle(selected ? HaruColors.onPrimaryAction : isToday ? Kind.journal.tint : Color.primary)
-              .background(
-                selected
-                  ? Kind.journal.stamp
-                  : n > 0
-                    ? Kind.journal.tint.opacity(min(0.22, 0.06 + Double(n) * 0.04))
-                    : Color.clear,
-                in: .rect(cornerRadius: 10)
-              )
-              .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                  .stroke(
-                    isToday && !selected ? Kind.journal.tint.opacity(0.55) : HaruColors.primaryTone(opacity: 0.05),
-                    lineWidth: 1)
-              )
-              .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .haruTooltip(day.formatted(date: .complete, time: .omitted))
-            .accessibilityLabel(day.formatted(date: .complete, time: .omitted))
-            .accessibilityValue("\(n) entries")
-          }
-        }
-      }
-      .padding(14)
-      .background(Paper(sidebar: true), in: .rect(cornerRadius: 14))
-      .overlay(
-        RoundedRectangle(cornerRadius: 14).stroke(HaruColors.primaryTone(opacity: 0.08), lineWidth: 1)
-      )
-    }
-
-    // MARK: Year View (Year-at-a-glance 12-month density grid)
-
-    private func yearView(_ entriesByDay: [Date: [Entry]]) -> some View {
-      let yearStart = calendar.dateInterval(of: .year, for: state.focusDate)?.start ?? state.focusDate
-      let months = (0..<12).compactMap { calendar.date(byAdding: .month, value: $0, to: yearStart) }
-
-      return LazyVGrid(
-        columns: [GridItem(.adaptive(minimum: 195), spacing: 12)], spacing: 12
-      ) {
-        ForEach(months, id: \.self) { monthDate in
+        for (idx, monthDate) in months.enumerated() {
+          let col = idx % cols
+          let row = idx / cols
           let monthDaysCount = calendar.range(of: .day, in: .month, for: monthDate)?.count ?? 0
           let monthStart = calendar.dateInterval(of: .month, for: monthDate)?.start ?? monthDate
           let monthLeading = (calendar.component(.weekday, from: monthStart) - calendar.firstWeekday + 7) % 7
@@ -538,283 +858,1059 @@
           }
           let totalEntries = daysInMonth.reduce(0) { $0 + (entriesByDay[calendar.startOfDay(for: $1)]?.count ?? 0) }
 
-          VStack(alignment: .leading, spacing: 8) {
-            HStack {
-              Button {
-                state.focusDate = monthStart
-                state.selectedDay = monthStart
-                state.period = .month
-              } label: {
-                Text(monthDate, format: .dateTime.month(.wide))
-                  .font(.subheadline.weight(.semibold))
-              }
-              .buttonStyle(.plain)
-              .haruTooltip(monthDate.formatted(.dateTime.month(.wide).year()))
-              Spacer()
-              if totalEntries > 0 {
-                Text("\(totalEntries)")
-                  .font(.caption.monospacedDigit())
-                  .foregroundStyle(Kind.journal.tint)
-              }
-            }
-
-            LazyVGrid(
-              columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 7), spacing: 2
-            ) {
-              ForEach((-monthLeading)..<0, id: \.self) { _ in
-                Color.clear.frame(height: 12)
-              }
-              ForEach(daysInMonth, id: \.self) { day in
-                let n = entriesByDay[calendar.startOfDay(for: day)]?.count ?? 0
-                Button {
-                  state.selectedDay = day
-                  state.focusDate = day
-                } label: {
-                  RoundedRectangle(cornerRadius: 2.5)
-                    .fill(
-                      n == 0
-                        ? HaruColors.secondaryTone(opacity: 0.11)
-                        : Kind.journal.tint.opacity(min(1.0, 0.35 + Double(n) * 0.2))
-                    )
-                    .frame(height: 12)
-                }
-                .buttonStyle(.plain)
-                .haruTooltip(day.formatted(date: .abbreviated, time: .omitted), description: String(localized: "\(n) entries"))
-              }
-            }
-          }
-          .padding(12)
-          .background(Paper(sidebar: true), in: .rect(cornerRadius: 12))
-          .overlay(
-            RoundedRectangle(cornerRadius: 12).stroke(HaruColors.primaryTone(opacity: 0.08), lineWidth: 1)
+          let card = ReviewFlippedView()
+          card.fill = HaruColors.surfaceSidebar
+          card.cornerRadius = 12
+          card.borderColor = HaruColors.primaryTone(opacity: 0.08)
+          card.frame = CGRect(
+            x: x + CGFloat(col) * (cardW + gap),
+            y: y + CGFloat(row) * (cardH + gap),
+            width: cardW,
+            height: cardH
           )
-        }
-      }
-    }
 
-    // MARK: Integrated Insights Section (Absorbed from Review)
+          let titleBtn = ReviewTapButton { [weak self] in
+            self?.focusDate = monthStart
+            self?.selectedDay = monthStart
+            self?.period = .month
+            self?.loadReport(resetFilters: true)
+            self?.rebuild()
+          }
+          titleBtn.title = monthDate.formatted(.dateTime.month(.wide))
+          titleBtn.font = .systemFont(ofSize: 13, weight: .semibold)
+          titleBtn.contentTintColor = HaruColors.textPrimary
+          titleBtn.alignment = .left
+          titleBtn.frame = CGRect(x: 12, y: 8, width: cardW - 56, height: 18)
+          card.addSubview(titleBtn)
 
-    private var insightsSection: some View {
-      VStack(alignment: .leading, spacing: 14) {
-        HStack {
-          Text("\(state.period.rawValue) insights")
-            .font(.headline)
-          Spacer()
-          if !state.moodFilter.isEmpty || !state.activityFilter.isEmpty || !state.placeFilter.isEmpty {
-            HaruButton("Clear filters") {
-              state.moodFilter = ""
-              state.activityFilter = ""
-              state.placeFilter = ""
+          if totalEntries > 0 {
+            let cnt = NSTextField(labelWithString: "\(totalEntries)")
+            cnt.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            cnt.textColor = Kind.journal.tint
+            cnt.alignment = .right
+            cnt.frame = CGRect(x: cardW - 44, y: 10, width: 32, height: 15)
+            card.addSubview(cnt)
+          }
+
+          let innerW = cardW - 24
+          let cellGap: CGFloat = 2
+          let sqW = floor((innerW - cellGap * 6) / 7)
+          let sqH: CGFloat = 12
+          for (dIdx, day) in daysInMonth.enumerated() {
+            let slot = monthLeading + dIdx
+            let c = slot % 7
+            let r = slot / 7
+            let n = entriesByDay[calendar.startOfDay(for: day)]?.count ?? 0
+            let sq = ReviewTapButton { [weak self] in
+              self?.selectedDay = day
+              self?.focusDate = day
+              self?.rebuild()
             }
-            .buttonStyle(.borderless)
-            .font(.caption)
-            .foregroundStyle(Kind.journal.tint)
+            sq.radius = 2.5
+            sq.fillColor = n == 0
+              ? HaruColors.secondaryTone(opacity: 0.11)
+              : Kind.journal.tint.withAlphaComponent(min(1.0, 0.35 + Double(n) * 0.2))
+            sq.toolTip = "\(day.formatted(date: .abbreviated, time: .omitted)) · \(n) entries"
+            sq.frame = CGRect(
+              x: 12 + CGFloat(c) * (sqW + cellGap),
+              y: 34 + CGFloat(r) * (sqH + cellGap),
+              width: sqW,
+              height: sqH
+            )
+            card.addSubview(sq)
+          }
+
+          docView.addSubview(card)
+        }
+
+        let rows = (months.count + cols - 1) / cols
+        return y + CGFloat(rows) * cardH + CGFloat(max(0, rows - 1)) * gap
+      }
+
+      private func buildInsightsSection(x: CGFloat, y: CGFloat, width: CGFloat) -> CGFloat {
+        let pad: CGFloat = 16
+        let inner = width - pad * 2
+        let container = ReviewFlippedView()
+        container.fill = HaruColors.surfaceSidebar
+        container.cornerRadius = 14
+        container.borderColor = HaruColors.primaryTone(opacity: 0.08)
+        docView.addSubview(container)
+
+        var cy = pad
+        let title = NSTextField(labelWithString: "\(period.title) insights")
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        title.textColor = HaruColors.textPrimary
+        title.frame = CGRect(x: pad, y: cy, width: inner - 90, height: 20)
+        container.addSubview(title)
+
+        if !moodFilter.isEmpty || !activityFilter.isEmpty || !placeFilter.isEmpty {
+          let clearBtn = ReviewTapButton { [weak self] in
+            guard let self else { return }
+            self.moodFilter = ""
+            self.activityFilter = ""
+            self.placeFilter = ""
+            self.loadReport(resetFilters: false)
+            self.rebuild()
+          }
+          clearBtn.title = String(localized: "Clear filters")
+          clearBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+          clearBtn.contentTintColor = Kind.journal.tint
+          clearBtn.alignment = .right
+          clearBtn.frame = CGRect(x: width - pad - 88, y: cy, width: 88, height: 20)
+          container.addSubview(clearBtn)
+        }
+        cy += 30
+
+        // 3 stat cards
+        let stats: [(String, String)] = [
+          ("Entries", "\(report.ids.count)"),
+          ("Active days", "\(report.days)"),
+          ("Words", report.words.formatted()),
+        ]
+        let statGap: CGFloat = 10
+        let statW = floor((inner - statGap * 2) / 3)
+        let statH: CGFloat = 56
+        for (i, stat) in stats.enumerated() {
+          let box = ReviewFlippedView()
+          box.fill = HaruColors.surfaceBase
+          box.cornerRadius = 10
+          box.borderColor = HaruColors.primaryTone(opacity: 0.06)
+          box.frame = CGRect(x: pad + CGFloat(i) * (statW + statGap), y: cy, width: statW, height: statH)
+
+          let lbl = NSTextField(labelWithString: stat.0)
+          lbl.font = .systemFont(ofSize: 11)
+          lbl.textColor = HaruColors.textSecondary
+          lbl.frame = CGRect(x: 10, y: 8, width: statW - 20, height: 14)
+          box.addSubview(lbl)
+
+          let val = NSTextField(labelWithString: stat.1)
+          val.font = .monospacedDigitSystemFont(ofSize: 20, weight: .bold)
+          val.textColor = HaruColors.textPrimary
+          val.frame = CGRect(x: 10, y: 24, width: statW - 20, height: 24)
+          box.addSubview(val)
+
+          container.addSubview(box)
+        }
+        cy += statH + 14
+
+        // Distribution chip rows
+        if !report.moods.isEmpty {
+          cy = addDistributionRow(
+            in: container,
+            title: "Emotions",
+            counts: report.moods,
+            activeKey: moodFilter,
+            x: pad,
+            y: cy,
+            width: inner
+          ) { [weak self] next in
+            self?.moodFilter = next
+            self?.loadReport(resetFilters: false)
+            self?.rebuild()
+          }
+        }
+        if !report.activities.isEmpty {
+          cy = addDistributionRow(
+            in: container,
+            title: "Activities",
+            counts: report.activities,
+            activeKey: activityFilter,
+            x: pad,
+            y: cy,
+            width: inner
+          ) { [weak self] next in
+            self?.activityFilter = next
+            self?.loadReport(resetFilters: false)
+            self?.rebuild()
+          }
+        }
+        if !report.places.isEmpty {
+          cy = addDistributionRow(
+            in: container,
+            title: "Places",
+            counts: report.places,
+            activeKey: placeFilter,
+            x: pad,
+            y: cy,
+            width: inner
+          ) { [weak self] next in
+            self?.placeFilter = next
+            self?.loadReport(resetFilters: false)
+            self?.rebuild()
           }
         }
 
-        // Stat cards
-        HStack(spacing: 10) {
-          statCard("Entries", value: "\(state.report.ids.count)", icon: "doc.text.fill")
-          statCard("Active days", value: "\(state.report.days)", icon: "calendar")
-          statCard("Words", value: state.report.words.formatted(), icon: "text.word.spacing")
+        if let message {
+          let err = NSTextField(wrappingLabelWithString: message)
+          err.font = .systemFont(ofSize: 11.5)
+          err.textColor = HaruColors.validationError
+          err.frame = CGRect(x: pad, y: cy, width: inner, height: 20)
+          container.addSubview(err)
+          cy += 24
         }
 
-        // Distribution chips: Emotions, Activities, Frequently Visited Places
-        if !state.report.moods.isEmpty || !state.report.activities.isEmpty || !state.report.places.isEmpty {
-          VStack(alignment: .leading, spacing: 10) {
-            if !state.report.moods.isEmpty {
-              distributionRow(
-                title: "Emotions",
-                icon: "face.smiling",
-                counts: state.report.moods,
-                selection: $state.moodFilter
-              )
-            }
-            if !state.report.activities.isEmpty {
-              distributionRow(
-                title: "Activities",
-                icon: "figure.walk",
-                counts: state.report.activities,
-                selection: $state.activityFilter
-              )
-            }
-            if !state.report.places.isEmpty {
-              distributionRow(
-                title: "Places",
-                icon: "mappin.and.ellipse",
-                counts: state.report.places,
-                selection: $state.placeFilter
-              )
+        let totalH = cy + pad
+        container.frame = CGRect(x: x, y: y, width: width, height: totalH)
+        return y + totalH
+      }
+
+      private func addDistributionRow(
+        in container: NSView,
+        title: String,
+        counts: [String: Int],
+        activeKey: String,
+        x: CGFloat,
+        y: CGFloat,
+        width: CGFloat,
+        onSelect: @escaping (String) -> Void
+      ) -> CGFloat {
+        let heading = NSTextField(labelWithString: title)
+        heading.font = .systemFont(ofSize: 11, weight: .semibold)
+        heading.textColor = HaruColors.textSecondary
+        heading.frame = CGRect(x: x, y: y, width: width, height: 15)
+        container.addSubview(heading)
+
+        let sorted = counts.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+        let rowScroll = NSScrollView(frame: CGRect(x: x, y: y + 19, width: width, height: 28))
+        rowScroll.drawsBackground = false
+        rowScroll.hasHorizontalScroller = false
+        let chipDoc = ReviewFlippedView()
+        var cx: CGFloat = 0
+        for (key, count) in sorted {
+          let active = activeKey.caseInsensitiveCompare(key) == .orderedSame
+          let label = "\(key) \(count)"
+          let sz = (label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .medium)])
+          let bw = ceil(sz.width) + 20
+          let btn = ReviewTapButton { onSelect(active ? "" : key) }
+          btn.title = label
+          btn.font = .systemFont(ofSize: 11.5, weight: .medium)
+          btn.contentTintColor = active ? HaruColors.onPrimaryAction : HaruColors.textPrimary
+          btn.fillColor = active ? Kind.journal.stamp : HaruColors.primaryTone(opacity: 0.06)
+          btn.radius = 12
+          btn.toolTip = key
+          btn.frame = CGRect(x: cx, y: 2, width: bw, height: 24)
+          chipDoc.addSubview(btn)
+          cx += bw + 6
+        }
+        chipDoc.frame = CGRect(x: 0, y: 0, width: max(width, cx), height: 28)
+        rowScroll.documentView = chipDoc
+        container.addSubview(rowScroll)
+        return y + 54
+      }
+
+      private func buildEntriesSection(
+        entriesByDay: [Date: [Entry]],
+        x: CGFloat,
+        y: CGFloat,
+        width: CGFloat
+      ) -> CGFloat {
+        let hasFilter = !moodFilter.isEmpty || !activityFilter.isEmpty || !placeFilter.isEmpty
+        let periodEntries = w.orderedItems(report.ids)
+        let selectedDayEntries = entriesByDay[calendar.startOfDay(for: selectedDay)] ?? []
+        let displayEntries = (period == .year || hasFilter) ? periodEntries : selectedDayEntries
+
+        var cy = y
+        let headingText = (period == .year || hasFilter)
+          ? "Entries (\(displayEntries.count))"
+          : selectedDay.formatted(.dateTime.weekday(.wide).month(.wide).day())
+        let heading = NSTextField(labelWithString: headingText)
+        heading.font = .systemFont(ofSize: 15, weight: .semibold)
+        heading.textColor = HaruColors.textPrimary
+        heading.frame = CGRect(x: x, y: cy + 2, width: max(120, width - 360), height: 20)
+        docView.addSubview(heading)
+
+        var rightX = x + width
+
+        let newBtn = ReviewTapButton { [weak self] in
+          guard let self else { return }
+          self.write(self.selectedDay)
+        }
+        newBtn.title = String(localized: "New entry")
+        newBtn.font = .systemFont(ofSize: 12, weight: .semibold)
+        newBtn.contentTintColor = HaruColors.onPrimaryAction
+        newBtn.fillColor = Kind.journal.stamp
+        newBtn.radius = 6
+        let newW: CGFloat = 86
+        rightX -= newW
+        newBtn.frame = CGRect(x: rightX, y: cy, width: newW, height: 24)
+        docView.addSubview(newBtn)
+
+        if !periodEntries.isEmpty {
+          let printBtn = ReviewTapButton { [weak self] in
+            do {
+              try PrintDocument.printRows(periodEntries)
+            } catch {
+              self?.message = error.localizedDescription
+              self?.rebuild()
             }
           }
-        }
+          printBtn.title = String(localized: "Print…")
+          printBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+          printBtn.contentTintColor = HaruColors.textPrimary
+          printBtn.fillColor = HaruColors.surfaceSecondary
+          printBtn.radius = 6
+          let printW: CGFloat = 58
+          rightX -= printW + 6
+          printBtn.frame = CGRect(x: rightX, y: cy, width: printW, height: 24)
+          docView.addSubview(printBtn)
 
-        if let message = state.message {
-          Text(message).font(.caption).foregroundStyle(HaruColors.validationError)
-        }
-      }
-      .padding(16)
-      .background(Paper(sidebar: true), in: .rect(cornerRadius: 14))
-      .overlay(
-        RoundedRectangle(cornerRadius: 14).stroke(HaruColors.primaryTone(opacity: 0.08), lineWidth: 1)
-      )
-    }
-
-    private func statCard(_ title: String, value: String, icon: String) -> some View {
-      VStack(alignment: .leading, spacing: 4) {
-        Label(title, systemImage: icon)
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        Text(value)
-          .font(.title2.bold().monospacedDigit())
-      }
-      .padding(10)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Paper(), in: .rect(cornerRadius: 10))
-      .overlay(
-        RoundedRectangle(cornerRadius: 10).stroke(HaruColors.primaryTone(opacity: 0.06), lineWidth: 1)
-      )
-    }
-
-    private func distributionRow(
-      title: String, icon: String, counts: [String: Int], selection: Binding<String>
-    ) -> some View {
-      let sorted = counts.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
-      return VStack(alignment: .leading, spacing: 6) {
-        Label(title, systemImage: icon)
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(.secondary)
-        ScrollView(.horizontal, showsIndicators: false) {
-          HStack(spacing: 6) {
-            ForEach(sorted, id: \.key) { key, count in
-              let active = selection.wrappedValue.caseInsensitiveCompare(key) == .orderedSame
-              Button {
-                selection.wrappedValue = active ? "" : key
-              } label: {
-                HStack(spacing: 4) {
-                  Text(key)
-                  Text("\(count)")
-                    .font(.caption2.monospacedDigit())
-                    .opacity(0.75)
-                }
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .foregroundStyle(active ? HaruColors.onPrimaryAction : Color.primary)
-                .background(
-                  active ? Kind.journal.stamp : HaruColors.primaryTone(opacity: 0.06),
-                  in: Capsule()
-                )
-              }
-              .buttonStyle(.plain)
-              .haruTooltip(key)
-            }
-          }
-        }
-      }
-    }
-
-    // MARK: Entries Section
-
-    private func entriesSection(_ entriesByDay: [Date: [Entry]]) -> some View {
-      let hasFilter = !state.moodFilter.isEmpty || !state.activityFilter.isEmpty || !state.placeFilter.isEmpty
-      let periodEntries = w.orderedItems(state.report.ids)
-      let selectedDayEntries = entriesByDay[calendar.startOfDay(for: state.selectedDay)] ?? []
-      let displayEntries = (state.period == .year || hasFilter) ? periodEntries : selectedDayEntries
-
-      return VStack(alignment: .leading, spacing: 10) {
-        HStack {
-          if state.period == .year || hasFilter {
-            Text("Entries (\(displayEntries.count))")
-              .font(.headline)
-          } else {
-            Text(state.selectedDay, format: .dateTime.weekday(.wide).month(.wide).day())
-              .font(.headline)
-          }
-          Spacer()
-          if !periodEntries.isEmpty {
-            HaruButton("Export Markdown…", systemImage: "square.and.arrow.up") {
+          let mdBtn = ReviewTapButton { [weak self] in
+            guard let self, !self.exporting else { return }
+            self.exporting = true
+            Task { @MainActor [weak self] in
+              guard let self else { return }
+              defer { self.exporting = false }
               do {
-                state.document = try w.markdown(periodEntries)
-                state.exporting = true
-              } catch { state.message = error.localizedDescription }
+                _ = try await self.w.exportMarkdown(periodEntries, named: "Journal-\(self.period.title)")
+              } catch {
+                self.message = error.localizedDescription
+                self.rebuild()
+              }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            PrintExport(rows: periodEntries)
           }
-          HaruButton("New entry", systemImage: "square.and.pencil") {
-            write(state.selectedDay)
-          }
-          .buttonStyle(.borderedProminent)
-          .controlSize(.small)
+          mdBtn.title = String(localized: "Export Markdown…")
+          mdBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+          mdBtn.contentTintColor = HaruColors.textPrimary
+          mdBtn.fillColor = HaruColors.surfaceSecondary
+          mdBtn.radius = 6
+          let mdW: CGFloat = 122
+          rightX -= mdW + 6
+          mdBtn.frame = CGRect(x: rightX, y: cy, width: mdW, height: 24)
+          docView.addSubview(mdBtn)
         }
+
+        cy += 34
 
         if displayEntries.isEmpty {
-          Text(hasFilter ? "No entries match the selected filters." : "No entries on this day.")
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .padding(.vertical, 8)
-        } else {
-          LazyVStack(spacing: 8) {
-            ForEach(displayEntries) { entry in
-              Button {
-                open(entry)
-              } label: {
-                let isSelected = w.selected == entry.id
-                EntryPreview(w: w, entry: entry)
-                  .padding(10)
-                  .background(
-                    isSelected ? AnyShapeStyle(Kind.journal.tint.opacity(0.12)) : AnyShapeStyle(Paper(sidebar: true)),
-                    in: .rect(cornerRadius: 10)
-                  )
-                  .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                      .stroke(
-                        isSelected ? Kind.journal.tint.opacity(0.5) : HaruColors.primaryTone(opacity: 0.07),
-                        lineWidth: 1)
-                  )
-              }
-              .buttonStyle(.plain)
-              .haruTooltip(String(localized: "Open entry"))
+          let empty = NSTextField(
+            labelWithString: hasFilter ? "No entries match the selected filters." : "No entries on this day."
+          )
+          empty.font = .systemFont(ofSize: 13)
+          empty.textColor = HaruColors.textSecondary
+          empty.frame = CGRect(x: x, y: cy + 4, width: width, height: 20)
+          docView.addSubview(empty)
+          return cy + 30
+        }
+
+        for entry in displayEntries {
+          let isSelected = w.selected == entry.id
+          let preview = EntryPreview(w: w, entry: entry)
+          let rowH = preview.preferredHeight + 20
+          let btn = ReviewTapButton { [weak self] in self?.open(entry) }
+          btn.fillColor = isSelected ? Kind.journal.tint.withAlphaComponent(0.12) : HaruColors.surfaceSidebar
+          btn.strokeColor = isSelected
+            ? Kind.journal.tint.withAlphaComponent(0.5)
+            : HaruColors.primaryTone(opacity: 0.07)
+          btn.radius = 10
+          btn.toolTip = String(localized: "Open entry")
+          btn.frame = CGRect(x: x, y: cy, width: width, height: rowH)
+          preview.frame = CGRect(x: 10, y: 10, width: max(0, width - 20), height: preview.preferredHeight)
+          btn.addSubview(preview)
+          docView.addSubview(btn)
+          cy += rowH + 8
+        }
+
+        return cy
+      }
+    }
+  #else
+    @MainActor final class JournalCalendar: UIViewController {
+      private let w: Diary
+      private let open: (Entry) -> Void
+      private let write: (Date) -> Void
+      private let calendar = Calendar.current
+
+      private var period: CalendarPeriod = .month
+      private var focusDate = Date()
+      private var selectedDay = Date()
+      private var report = JournalReport()
+      private var moodFilter = ""
+      private var activityFilter = ""
+      private var placeFilter = ""
+      private var exporting = false
+      private var message: String?
+      private var loadedKey: String?
+      private var cancellables = Set<AnyCancellable>()
+
+      private let scrollView = UIScrollView()
+      private let stack = UIStackView()
+
+      init(w: Diary, open: @escaping (Entry) -> Void, write: @escaping (Date) -> Void) {
+        self.w = w
+        self.open = open
+        self.write = write
+        super.init(nibName: nil, bundle: nil)
+      }
+
+      required init?(coder: NSCoder) { nil }
+
+      override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = HaruColors.surfaceBase
+
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scrollView)
+        NSLayoutConstraint.activate([
+          scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+          scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+          scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+          scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+
+        stack.axis = .vertical
+        stack.spacing = 20
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.addSubview(stack)
+        NSLayoutConstraint.activate([
+          stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 16),
+          stack.leadingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.leadingAnchor, constant: 16),
+          stack.trailingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.trailingAnchor, constant: -16),
+          stack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24),
+        ])
+
+        restoreCalendar()
+
+        w.objectWillChange
+          .receive(on: DispatchQueue.main)
+          .sink { [weak self] _ in
+            guard let self else { return }
+            if self.loadedKey != self.w.viewKey {
+              self.rememberCalendar()
+              self.restoreCalendar()
+            } else {
+              self.loadReport(resetFilters: false)
+              self.rebuild()
             }
           }
+          .store(in: &cancellables)
+      }
+
+      override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        rememberCalendar()
+      }
+
+      private func rememberCalendar() {
+        guard let key = loadedKey else { return }
+        w.calendarPositions[key] = (focusDate, selectedDay, period.title)
+      }
+
+      private func restoreCalendar() {
+        loadedKey = w.viewKey
+        let prior = w.calendarPositions[w.viewKey]
+        focusDate = prior?.focus ?? w.displayedDay
+        selectedDay = prior?.day ?? w.displayedDay
+        period = prior.flatMap { CalendarPeriod(rawTitle: $0.period) } ?? .month
+        loadReport(resetFilters: true)
+        rebuild()
+      }
+
+      private func shift(_ delta: Int) {
+        if let next = calendar.date(byAdding: period.component, value: delta, to: focusDate) {
+          focusDate = next
+          selectedDay = next
+          loadReport(resetFilters: false)
+          rebuild()
         }
       }
-    }
 
-    // MARK: Helpers
+      private func loadReport(resetFilters: Bool) {
+        if resetFilters {
+          moodFilter = ""
+          activityFilter = ""
+          placeFilter = ""
+        }
+        guard let span = calendar.dateInterval(of: period.component, for: focusDate) else { return }
+        let length = calendar.dateComponents([.day], from: span.start, to: span.end).day ?? 0
+        let days = (0...length).compactMap { calendar.date(byAdding: .day, value: $0, to: span.start) }
+        do {
+          report = try JournalReport.load(
+            boundaries: days,
+            journal: w.journalID,
+            mood: moodFilter,
+            activity: activityFilter,
+            place: placeFilter
+          )
+          message = nil
+        } catch {
+          report = JournalReport()
+          message = error.localizedDescription
+        }
+      }
 
-    private func shift(_ delta: Int) {
-      if let next = calendar.date(byAdding: state.period.component, value: delta, to: state.focusDate) {
-        state.focusDate = next
-        state.selectedDay = next
+      private var periodTitle: String {
+        switch period {
+        case .week:
+          if let span = calendar.dateInterval(of: .weekOfYear, for: focusDate),
+            let end = calendar.date(byAdding: .day, value: -1, to: span.end)
+          {
+            return "\(span.start.formatted(.dateTime.month(.abbreviated).day())) – \(end.formatted(.dateTime.month(.abbreviated).day().year()))"
+          }
+          return focusDate.formatted(.dateTime.month(.wide).year())
+        case .month:
+          return focusDate.formatted(.dateTime.month(.wide).year())
+        case .year:
+          return focusDate.formatted(.dateTime.year())
+        }
+      }
+
+      private func rebuild() {
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+        let span = calendar.dateInterval(of: period.component, for: focusDate)
+        let selectedSpan = calendar.dateInterval(of: .day, for: selectedDay)
+        let scoped = w.scopedEntries.filter { entry in
+          (span.map { entry.date >= $0.start && entry.date < $0.end } ?? true)
+            || (selectedSpan.map { entry.date >= $0.start && entry.date < $0.end } ?? false)
+        }
+        let entriesByDay = Dictionary(grouping: scoped) { calendar.startOfDay(for: $0.date) }
+
+        stack.addArrangedSubview(makeHeader())
+
+        switch period {
+        case .week:
+          stack.addArrangedSubview(makeWeekGrid(entriesByDay))
+        case .month:
+          stack.addArrangedSubview(makeMonthGrid(entriesByDay))
+        case .year:
+          stack.addArrangedSubview(makeYearGrid(entriesByDay))
+        }
+
+        stack.addArrangedSubview(makeInsightsSection())
+        stack.addArrangedSubview(makeEntriesSection(entriesByDay))
+      }
+
+      private func makeHeader() -> UIView {
+        let box = UIStackView()
+        box.axis = .vertical
+        box.spacing = 10
+
+        let top = UIStackView()
+        top.axis = .horizontal
+        top.alignment = .center
+        top.spacing = 8
+
+        let titles = UIStackView()
+        titles.axis = .vertical
+        titles.spacing = 2
+        let t = UILabel()
+        t.text = periodTitle
+        t.font = .preferredFont(forTextStyle: .title3)
+        t.textColor = HaruColors.textPrimary
+        let sub = UILabel()
+        sub.text = w.journalID.map { w.catalog.label($0) } ?? "All journals"
+        sub.font = .preferredFont(forTextStyle: .caption1)
+        sub.textColor = HaruColors.textSecondary
+        titles.addArrangedSubview(t)
+        titles.addArrangedSubview(sub)
+        top.addArrangedSubview(titles)
+
+        let prev = UIButton(type: .system, primaryAction: UIAction { [weak self] _ in self?.shift(-1) })
+        prev.setImage(UIImage(systemName: "chevron.left"), for: .normal)
+        prev.accessibilityLabel = "Previous \(period.title.lowercased())"
+
+        let today = UIButton(type: .system, primaryAction: UIAction { [weak self] _ in
+          guard let self else { return }
+          let now = Date()
+          self.focusDate = now
+          self.selectedDay = now
+          self.loadReport(resetFilters: false)
+          self.rebuild()
+        })
+        today.setTitle(String(localized: "Today"), for: .normal)
+        today.tintColor = Kind.journal.tint
+
+        let next = UIButton(type: .system, primaryAction: UIAction { [weak self] _ in self?.shift(1) })
+        next.setImage(UIImage(systemName: "chevron.right"), for: .normal)
+        next.accessibilityLabel = "Next \(period.title.lowercased())"
+
+        for btn in [prev, today, next] {
+          btn.setContentHuggingPriority(.required, for: .horizontal)
+          top.addArrangedSubview(btn)
+        }
+        box.addArrangedSubview(top)
+
+        let seg = UISegmentedControl(items: CalendarPeriod.allCases.map(\.title))
+        seg.selectedSegmentIndex = period.rawValue
+        seg.addAction(UIAction { [weak self, weak seg] _ in
+          guard let self, let seg, let next = CalendarPeriod(rawValue: seg.selectedSegmentIndex) else { return }
+          self.period = next
+          self.loadReport(resetFilters: true)
+          self.rebuild()
+        }, for: .valueChanged)
+        box.addArrangedSubview(seg)
+        return box
+      }
+
+      private func makeWeekGrid(_ entriesByDay: [Date: [Entry]]) -> UIView {
+        let start = calendar.dateInterval(of: .weekOfYear, for: focusDate)?.start ?? focusDate
+        let days = (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 6
+        row.distribution = .fillEqually
+
+        for day in days {
+          let dayKey = calendar.startOfDay(for: day)
+          let dayEntries = entriesByDay[dayKey] ?? []
+          let selected = calendar.isDate(day, inSameDayAs: selectedDay)
+          let isToday = calendar.isDateInToday(day)
+
+          let card = UIButton(type: .custom, primaryAction: UIAction { [weak self] _ in
+            self?.selectedDay = day
+            self?.rebuild()
+          })
+          card.backgroundColor = selected ? Kind.journal.stamp : HaruColors.surfaceSidebar
+          card.layer.cornerRadius = 10
+          card.layer.borderWidth = 1
+          card.layer.borderColor = (isToday && !selected
+            ? Kind.journal.tint.withAlphaComponent(0.55)
+            : HaruColors.primaryTone(opacity: 0.08)).cgColor
+
+          let inner = UIStackView()
+          inner.axis = .vertical
+          inner.alignment = .center
+          inner.spacing = 4
+          inner.isUserInteractionEnabled = false
+          inner.translatesAutoresizingMaskIntoConstraints = false
+          card.addSubview(inner)
+          NSLayoutConstraint.activate([
+            inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+            inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 4),
+            inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -4),
+            inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
+          ])
+
+          let wd = UILabel()
+          wd.text = day.formatted(.dateTime.weekday(.abbreviated))
+          wd.font = .preferredFont(forTextStyle: .caption2)
+          wd.textColor = selected ? HaruColors.onDarkSurfaceStrongText : HaruColors.textSecondary
+          let num = UILabel()
+          num.text = day.formatted(.dateTime.day())
+          num.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+          num.textColor = selected ? HaruColors.onPrimaryAction : (isToday ? Kind.journal.tint : HaruColors.textPrimary)
+          let cnt = UILabel()
+          cnt.text = dayEntries.isEmpty ? "—" : "\(dayEntries.count)"
+          cnt.font = .preferredFont(forTextStyle: .caption2)
+          cnt.textColor = selected ? HaruColors.onDarkSurfaceFullText : Kind.journal.tint
+
+          inner.addArrangedSubview(wd)
+          inner.addArrangedSubview(num)
+          inner.addArrangedSubview(cnt)
+          row.addArrangedSubview(card)
+        }
+        return row
+      }
+
+      private func makeMonthGrid(_ entriesByDay: [Date: [Entry]]) -> UIView {
+        let monthStart = calendar.dateInterval(of: .month, for: focusDate)?.start ?? focusDate
+        let leading = (calendar.component(.weekday, from: monthStart) - calendar.firstWeekday + 7) % 7
+        let count = calendar.range(of: .day, in: .month, for: focusDate)?.count ?? 0
+        let monthDays = (0..<count).compactMap { calendar.date(byAdding: .day, value: $0, to: monthStart) }
+
+        let card = UIView()
+        card.backgroundColor = HaruColors.surfaceSidebar
+        card.layer.cornerRadius = 14
+        card.layer.borderWidth = 1
+        card.layer.borderColor = HaruColors.primaryTone(opacity: 0.08).cgColor
+
+        let grid = UIStackView()
+        grid.axis = .vertical
+        grid.spacing = 6
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(grid)
+        NSLayoutConstraint.activate([
+          grid.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+          grid.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+          grid.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+          grid.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+        ])
+
+        let wdRow = UIStackView()
+        wdRow.axis = .horizontal
+        wdRow.spacing = 4
+        wdRow.distribution = .fillEqually
+        for i in 0..<7 {
+          let lbl = UILabel()
+          lbl.text = calendar.shortStandaloneWeekdaySymbols[(calendar.firstWeekday - 1 + i) % 7]
+          lbl.font = .preferredFont(forTextStyle: .caption2)
+          lbl.textColor = HaruColors.textSecondary
+          lbl.textAlignment = .center
+          wdRow.addArrangedSubview(lbl)
+        }
+        grid.addArrangedSubview(wdRow)
+
+        let totalSlots = leading + monthDays.count
+        let totalRows = (totalSlots + 6) / 7
+        for r in 0..<totalRows {
+          let row = UIStackView()
+          row.axis = .horizontal
+          row.spacing = 4
+          row.distribution = .fillEqually
+          for c in 0..<7 {
+            let slot = r * 7 + c
+            let dayIdx = slot - leading
+            guard dayIdx >= 0 && dayIdx < monthDays.count else {
+              row.addArrangedSubview(UIView())
+              continue
+            }
+            let day = monthDays[dayIdx]
+            let dayEntries = entriesByDay[calendar.startOfDay(for: day)] ?? []
+            let n = dayEntries.count
+            let selected = calendar.isDate(day, inSameDayAs: selectedDay)
+            let isToday = calendar.isDateInToday(day)
+
+            let btn = UIButton(type: .custom, primaryAction: UIAction { [weak self] _ in
+              self?.selectedDay = day
+              self?.rebuild()
+            })
+            btn.backgroundColor = selected
+              ? Kind.journal.stamp
+              : (n > 0 ? Kind.journal.tint.withAlphaComponent(min(0.22, 0.06 + Double(n) * 0.04)) : .clear)
+            btn.layer.cornerRadius = 8
+            btn.layer.borderWidth = 1
+            btn.layer.borderColor = (isToday && !selected
+              ? Kind.journal.tint.withAlphaComponent(0.55)
+              : HaruColors.primaryTone(opacity: 0.05)).cgColor
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.heightAnchor.constraint(equalToConstant: 44).isActive = true
+
+            let num = UILabel()
+            num.text = day.formatted(.dateTime.day())
+            num.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: (selected || isToday || n > 0) ? .semibold : .regular)
+            num.textColor = selected ? HaruColors.onPrimaryAction : (isToday ? Kind.journal.tint : HaruColors.textPrimary)
+            num.textAlignment = .center
+            num.isUserInteractionEnabled = false
+            num.translatesAutoresizingMaskIntoConstraints = false
+            btn.addSubview(num)
+            NSLayoutConstraint.activate([
+              num.centerXAnchor.constraint(equalTo: btn.centerXAnchor),
+              num.topAnchor.constraint(equalTo: btn.topAnchor, constant: 6),
+            ])
+
+            if n > 0 {
+              let dots = UILabel()
+              dots.text = String(repeating: "•", count: min(n, 3))
+              dots.font = .systemFont(ofSize: 10, weight: .bold)
+              dots.textColor = selected ? HaruColors.onPrimaryAction : Kind.journal.tint
+              dots.textAlignment = .center
+              dots.isUserInteractionEnabled = false
+              dots.translatesAutoresizingMaskIntoConstraints = false
+              btn.addSubview(dots)
+              NSLayoutConstraint.activate([
+                dots.centerXAnchor.constraint(equalTo: btn.centerXAnchor),
+                dots.bottomAnchor.constraint(equalTo: btn.bottomAnchor, constant: -4),
+              ])
+            }
+
+            btn.accessibilityLabel = day.formatted(date: .complete, time: .omitted)
+            btn.accessibilityValue = "\(n) entries"
+            row.addArrangedSubview(btn)
+          }
+          grid.addArrangedSubview(row)
+        }
+        return card
+      }
+
+      private func makeYearGrid(_ entriesByDay: [Date: [Entry]]) -> UIView {
+        let yearStart = calendar.dateInterval(of: .year, for: focusDate)?.start ?? focusDate
+        let months = (0..<12).compactMap { calendar.date(byAdding: .month, value: $0, to: yearStart) }
+
+        let outer = UIStackView()
+        outer.axis = .vertical
+        outer.spacing = 10
+
+        var idx = 0
+        while idx < months.count {
+          let row = UIStackView()
+          row.axis = .horizontal
+          row.spacing = 10
+          row.distribution = .fillEqually
+          for c in 0..<2 {
+            let pos = idx + c
+            if pos < months.count {
+              let monthDate = months[pos]
+              let monthStart = calendar.dateInterval(of: .month, for: monthDate)?.start ?? monthDate
+              let count = calendar.range(of: .day, in: .month, for: monthDate)?.count ?? 0
+              let days = (0..<count).compactMap { calendar.date(byAdding: .day, value: $0, to: monthStart) }
+              let total = days.reduce(0) { $0 + (entriesByDay[calendar.startOfDay(for: $1)]?.count ?? 0) }
+
+              let btn = UIButton(type: .custom, primaryAction: UIAction { [weak self] _ in
+                self?.focusDate = monthStart
+                self?.selectedDay = monthStart
+                self?.period = .month
+                self?.loadReport(resetFilters: true)
+                self?.rebuild()
+              })
+              btn.backgroundColor = HaruColors.surfaceSidebar
+              btn.layer.cornerRadius = 10
+              btn.layer.borderWidth = 1
+              btn.layer.borderColor = HaruColors.primaryTone(opacity: 0.08).cgColor
+
+              let inner = UIStackView()
+              inner.axis = .horizontal
+              inner.isUserInteractionEnabled = false
+              inner.translatesAutoresizingMaskIntoConstraints = false
+              btn.addSubview(inner)
+              NSLayoutConstraint.activate([
+                inner.topAnchor.constraint(equalTo: btn.topAnchor, constant: 12),
+                inner.leadingAnchor.constraint(equalTo: btn.leadingAnchor, constant: 12),
+                inner.trailingAnchor.constraint(equalTo: btn.trailingAnchor, constant: -12),
+                inner.bottomAnchor.constraint(equalTo: btn.bottomAnchor, constant: -12),
+              ])
+
+              let name = UILabel()
+              name.text = monthDate.formatted(.dateTime.month(.wide))
+              name.font = .preferredFont(forTextStyle: .subheadline)
+              name.textColor = HaruColors.textPrimary
+              let cnt = UILabel()
+              cnt.text = total > 0 ? "\(total)" : ""
+              cnt.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+              cnt.textColor = Kind.journal.tint
+              cnt.setContentHuggingPriority(.required, for: .horizontal)
+              inner.addArrangedSubview(name)
+              inner.addArrangedSubview(cnt)
+              row.addArrangedSubview(btn)
+            }
+          }
+          outer.addArrangedSubview(row)
+          idx += 2
+        }
+        return outer
+      }
+
+      private func makeInsightsSection() -> UIView {
+        let card = UIView()
+        card.backgroundColor = HaruColors.surfaceSidebar
+        card.layer.cornerRadius = 14
+        card.layer.borderWidth = 1
+        card.layer.borderColor = HaruColors.primaryTone(opacity: 0.08).cgColor
+
+        let inner = UIStackView()
+        inner.axis = .vertical
+        inner.spacing = 12
+        inner.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(inner)
+        NSLayoutConstraint.activate([
+          inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+          inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+          inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
+          inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
+        ])
+
+        let header = UIStackView()
+        header.axis = .horizontal
+        let title = UILabel()
+        title.text = "\(period.title) insights"
+        title.font = .preferredFont(forTextStyle: .headline)
+        title.textColor = HaruColors.textPrimary
+        header.addArrangedSubview(title)
+        if !moodFilter.isEmpty || !activityFilter.isEmpty || !placeFilter.isEmpty {
+          let clear = UIButton(type: .system, primaryAction: UIAction { [weak self] _ in
+            guard let self else { return }
+            self.moodFilter = ""
+            self.activityFilter = ""
+            self.placeFilter = ""
+            self.loadReport(resetFilters: false)
+            self.rebuild()
+          })
+          clear.setTitle(String(localized: "Clear filters"), for: .normal)
+          clear.tintColor = Kind.journal.tint
+          clear.setContentHuggingPriority(.required, for: .horizontal)
+          header.addArrangedSubview(clear)
+        }
+        inner.addArrangedSubview(header)
+
+        let statsRow = UIStackView()
+        statsRow.axis = .horizontal
+        statsRow.spacing = 8
+        statsRow.distribution = .fillEqually
+        for (lbl, val) in [("Entries", "\(report.ids.count)"), ("Active days", "\(report.days)"), ("Words", report.words.formatted())] {
+          let box = UIView()
+          box.backgroundColor = HaruColors.surfaceBase
+          box.layer.cornerRadius = 10
+          let s = UIStackView()
+          s.axis = .vertical
+          s.spacing = 2
+          s.translatesAutoresizingMaskIntoConstraints = false
+          box.addSubview(s)
+          NSLayoutConstraint.activate([
+            s.topAnchor.constraint(equalTo: box.topAnchor, constant: 8),
+            s.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+            s.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -10),
+            s.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -8),
+          ])
+          let l = UILabel()
+          l.text = lbl
+          l.font = .preferredFont(forTextStyle: .caption2)
+          l.textColor = HaruColors.textSecondary
+          let v = UILabel()
+          v.text = val
+          v.font = .monospacedDigitSystemFont(ofSize: 18, weight: .bold)
+          v.textColor = HaruColors.textPrimary
+          s.addArrangedSubview(l)
+          s.addArrangedSubview(v)
+          statsRow.addArrangedSubview(box)
+        }
+        inner.addArrangedSubview(statsRow)
+
+        if !report.moods.isEmpty {
+          inner.addArrangedSubview(makeDistributionRow("Emotions", counts: report.moods, activeKey: moodFilter) { [weak self] in
+            self?.moodFilter = $0
+            self?.loadReport(resetFilters: false)
+            self?.rebuild()
+          })
+        }
+        if !report.activities.isEmpty {
+          inner.addArrangedSubview(makeDistributionRow("Activities", counts: report.activities, activeKey: activityFilter) { [weak self] in
+            self?.activityFilter = $0
+            self?.loadReport(resetFilters: false)
+            self?.rebuild()
+          })
+        }
+        if !report.places.isEmpty {
+          inner.addArrangedSubview(makeDistributionRow("Places", counts: report.places, activeKey: placeFilter) { [weak self] in
+            self?.placeFilter = $0
+            self?.loadReport(resetFilters: false)
+            self?.rebuild()
+          })
+        }
+
+        if let message {
+          let err = UILabel()
+          err.text = message
+          err.font = .preferredFont(forTextStyle: .caption1)
+          err.textColor = HaruColors.validationError
+          err.numberOfLines = 0
+          inner.addArrangedSubview(err)
+        }
+
+        return card
+      }
+
+      private func makeDistributionRow(
+        _ title: String,
+        counts: [String: Int],
+        activeKey: String,
+        onSelect: @escaping (String) -> Void
+      ) -> UIView {
+        let box = UIStackView()
+        box.axis = .vertical
+        box.spacing = 6
+        let heading = UILabel()
+        heading.text = title
+        heading.font = .preferredFont(forTextStyle: .caption1)
+        heading.textColor = HaruColors.textSecondary
+        box.addArrangedSubview(heading)
+
+        let scroller = UIScrollView()
+        scroller.showsHorizontalScrollIndicator = false
+        scroller.translatesAutoresizingMaskIntoConstraints = false
+        scroller.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 6
+        row.translatesAutoresizingMaskIntoConstraints = false
+        scroller.addSubview(row)
+        NSLayoutConstraint.activate([
+          row.topAnchor.constraint(equalTo: scroller.contentLayoutGuide.topAnchor),
+          row.leadingAnchor.constraint(equalTo: scroller.contentLayoutGuide.leadingAnchor),
+          row.trailingAnchor.constraint(equalTo: scroller.contentLayoutGuide.trailingAnchor),
+          row.bottomAnchor.constraint(equalTo: scroller.contentLayoutGuide.bottomAnchor),
+          row.heightAnchor.constraint(equalTo: scroller.frameLayoutGuide.heightAnchor),
+        ])
+
+        let sorted = counts.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+        for (key, count) in sorted {
+          let active = activeKey.caseInsensitiveCompare(key) == .orderedSame
+          var cfg = UIButton.Configuration.filled()
+          cfg.title = "\(key) \(count)"
+          cfg.cornerStyle = .capsule
+          cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+          cfg.baseBackgroundColor = active ? Kind.journal.stamp : HaruColors.primaryTone(opacity: 0.06)
+          cfg.baseForegroundColor = active ? HaruColors.onPrimaryAction : HaruColors.textPrimary
+          cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .preferredFont(forTextStyle: .caption1)
+            return out
+          }
+          let btn = UIButton(configuration: cfg, primaryAction: UIAction { _ in onSelect(active ? "" : key) })
+          row.addArrangedSubview(btn)
+        }
+        box.addArrangedSubview(scroller)
+        return box
+      }
+
+      private func makeEntriesSection(_ entriesByDay: [Date: [Entry]]) -> UIView {
+        let hasFilter = !moodFilter.isEmpty || !activityFilter.isEmpty || !placeFilter.isEmpty
+        let periodEntries = w.orderedItems(report.ids)
+        let selectedDayEntries = entriesByDay[calendar.startOfDay(for: selectedDay)] ?? []
+        let displayEntries = (period == .year || hasFilter) ? periodEntries : selectedDayEntries
+
+        let section = UIStackView()
+        section.axis = .vertical
+        section.spacing = 10
+
+        let header = UIStackView()
+        header.axis = .horizontal
+        header.alignment = .center
+        header.spacing = 8
+
+        let heading = UILabel()
+        heading.text = (period == .year || hasFilter)
+          ? "Entries (\(displayEntries.count))"
+          : selectedDay.formatted(.dateTime.weekday(.wide).month(.wide).day())
+        heading.font = .preferredFont(forTextStyle: .headline)
+        heading.textColor = HaruColors.textPrimary
+        header.addArrangedSubview(heading)
+
+        var newCfg = UIButton.Configuration.filled()
+        newCfg.title = String(localized: "New entry")
+        newCfg.baseBackgroundColor = Kind.journal.stamp
+        newCfg.baseForegroundColor = HaruColors.onPrimaryAction
+        newCfg.buttonSize = .small
+        let newBtn = UIButton(configuration: newCfg, primaryAction: UIAction { [weak self] _ in
+          guard let self else { return }
+          self.write(self.selectedDay)
+        })
+        newBtn.setContentHuggingPriority(.required, for: .horizontal)
+        header.addArrangedSubview(newBtn)
+        section.addArrangedSubview(header)
+
+        if displayEntries.isEmpty {
+          let empty = UILabel()
+          empty.text = hasFilter ? "No entries match the selected filters." : "No entries on this day."
+          empty.font = .preferredFont(forTextStyle: .callout)
+          empty.textColor = HaruColors.textSecondary
+          section.addArrangedSubview(empty)
+        } else {
+          for entry in displayEntries {
+            let isSelected = w.selected == entry.id
+            let card = UIButton(type: .custom, primaryAction: UIAction { [weak self] _ in
+              self?.open(entry)
+            })
+            card.backgroundColor = isSelected ? Kind.journal.tint.withAlphaComponent(0.12) : HaruColors.surfaceSidebar
+            card.layer.cornerRadius = 10
+            card.layer.borderWidth = 1
+            card.layer.borderColor = (isSelected
+              ? Kind.journal.tint.withAlphaComponent(0.5)
+              : HaruColors.primaryTone(opacity: 0.07)).cgColor
+
+            let preview = EntryPreview(w: w, entry: entry)
+            preview.isUserInteractionEnabled = false
+            preview.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(preview)
+            NSLayoutConstraint.activate([
+              preview.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
+              preview.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+              preview.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+              preview.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10),
+            ])
+            section.addArrangedSubview(card)
+          }
+        }
+        return section
       }
     }
-
-    private func loadReport(resetFilters: Bool) {
-      if resetFilters {
-        state.moodFilter = ""
-        state.activityFilter = ""
-        state.placeFilter = ""
-      }
-      guard let span = calendar.dateInterval(of: state.period.component, for: state.focusDate) else { return }
-      let length = calendar.dateComponents([.day], from: span.start, to: span.end).day ?? 0
-      let days = (0...length).compactMap { calendar.date(byAdding: .day, value: $0, to: span.start) }
-      do {
-        state.report = try JournalReport.load(
-          boundaries: days,
-          journal: w.journalID,
-          mood: state.moodFilter,
-          activity: state.activityFilter,
-          place: state.placeFilter
-        )
-        state.edges = days
-        state.message = nil
-      } catch {
-        state.report = JournalReport()
-        state.message = error.localizedDescription
-      }
-    }
-  }
+  #endif
 #endif

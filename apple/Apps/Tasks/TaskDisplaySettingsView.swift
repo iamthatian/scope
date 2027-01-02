@@ -76,14 +76,14 @@ final class TaskDisplaySettingsView: NSView {
       }
       let text = NSTextField(labelWithString: title)
       text.font = font
-      text.textColor = boardColor(HaruColors.textPrimary)
+      text.textColor = HaruColors.textPrimary
       text.lineBreakMode = .byTruncatingTail
       text.setContentHuggingPriority(.defaultLow, for: .horizontal)
       line = NSStackView(views: [text, popup])
       line.distribution = .fill
       line.spacing = 8
     case .toggle(_, let title, _):
-      let control = HaruNativeSwitch(label: title, accent: boardColor(Kind.tasks.tint))
+      let control = HaruNativeSwitch(label: title, accent: Kind.tasks.tint)
       control.target = self
       control.action = #selector(change)
       control.widthAnchor.constraint(equalToConstant: width).isActive = true
@@ -100,7 +100,7 @@ final class TaskDisplaySettingsView: NSView {
 
   private func addGroup(_ group: Configuration.Group) {
     let title = NSTextField(labelWithString: group.title)
-    title.textColor = boardColor(HaruColors.textSecondary)
+    title.textColor = HaruColors.textSecondary
     title.font = .systemFont(ofSize: font.pointSize, weight: .medium)
     title.widthAnchor.constraint(equalToConstant: width).isActive = true
     stack.addArrangedSubview(title)

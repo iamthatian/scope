@@ -1,43 +1,15 @@
 import AppKit
-import SwiftUI
-
-/// Give Core Animation two fixed layouts. A moving split constraint would
-/// remeasure the editor, text selection and inspector on every display tick.
-struct TaskSidebarSlide<Content: View>: NSViewRepresentable {
-  let visible: Bool
-  let offset: CGFloat
-  var retainContents = false
-  @ViewBuilder let content: () -> Content
-
-  func makeNSView(context: Context) -> TaskSidebarHost { TaskSidebarHost() }
-
-  func updateNSView(_ view: TaskSidebarHost, context: Context) {
-    if visible {
-      view.host.rootView = AnyView(content().environment(\.self, context.environment))
-    }
-    view.retainContents = retainContents
-    view.setVisible(visible, offset: offset, reduceMotion: context.environment.accessibilityReduceMotion)
-  }
-
-  func sizeThatFits(_ proposal: ProposedViewSize, nsView: TaskSidebarHost, context: Context) -> CGSize? {
-    guard let width = proposal.width, let height = proposal.height,
-      width.isFinite, height.isFinite else { return nil }
-    return CGSize(width: width, height: height)
-  }
-}
 
 final class TaskSidebarHost: NSView, HoverBarrier {
-  let host = NSHostingView(rootView: AnyView(EmptyView()))
+  let host: NSView
   private(set) var shown: Bool?
   var blocksHover: Bool { shown == true }
-  var retainContents = false
   private var revision = 0
   static let slideKey = "taskSidebarSlide"
 
-  init() {
+  init(_ host: NSView) {
+    self.host = host
     super.init(frame: .zero)
-    host.sizingOptions = []
-    host.safeAreaRegions = []
     host.wantsLayer = true
     host.autoresizingMask = [.width, .height]
     host.frame = bounds
@@ -74,7 +46,6 @@ final class TaskSidebarHost: NSView, HoverBarrier {
     guard animate, let layer = host.layer else {
       host.layer?.removeAnimation(forKey: Self.slideKey)
       host.isHidden = !visible
-      if !visible && !retainContents { host.rootView = AnyView(EmptyView()) }
       return
     }
     let start = layer.animation(forKey: Self.slideKey) == nil
@@ -93,7 +64,6 @@ final class TaskSidebarHost: NSView, HoverBarrier {
         MainActor.assumeIsolated {
           guard let self, self.revision == current else { return }
           self.host.isHidden = true
-          if !self.retainContents { self.host.rootView = AnyView(EmptyView()) }
           self.host.layer?.removeAnimation(forKey: Self.slideKey)
         }
       }

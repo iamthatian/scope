@@ -213,6 +213,81 @@ struct MarkdownBundle {
   let pages: [Page]
   let media: [String: Data]
   let journal: Bool
+
+  static func validComponent(_ name: String) -> Bool {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    return !trimmed.isEmpty && !trimmed.hasPrefix(".") && !trimmed.hasPrefix("~")
+      && name.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:").union(.controlCharacters)) == nil
+  }
+
+  func writeNewFolder(named name: String, in parent: URL) throws -> URL {
+    let names = pages.map(\.name)
+    guard parent.isFileURL, Self.validComponent(name), !pages.isEmpty,
+          names.allSatisfy(Self.validComponent), media.keys.allSatisfy(Self.validComponent),
+          Set(names).count == names.count, media.isEmpty || !names.contains("media")
+    else { throw CocoaError(.fileWriteInvalidFileName) }
+    let destination = parent.appending(component: name, directoryHint: .isDirectory)
+    let wrapper = folder()
+    var coordinationError: NSError?
+    var result: Result<URL, Error>?
+    NSFileCoordinator().coordinate(writingItemAt: destination, options: [], error: &coordinationError) { url in
+      result = Result {
+        var created = [CreatedEntry]()
+        do {
+          try Self.write(wrapper, at: url, created: &created)
+          return url
+        } catch {
+          for entry in created.reversed() { entry.rollback() }
+          throw error
+        }
+      }
+    }
+    if let coordinationError { throw coordinationError }
+    guard let result else { throw CocoaError(.fileWriteUnknown) }
+    return try result.get()
+  }
+
+  private struct CreatedEntry {
+    let path: String
+    let identity: stat
+
+    // Never recursively delete a destination. Another process may have
+    // replaced a file or added unrelated files during a failed export.
+    func rollback() {
+      var current = stat()
+      guard lstat(path, &current) == 0, current.st_dev == identity.st_dev,
+            current.st_ino == identity.st_ino else { return }
+      if current.st_mode & S_IFMT == S_IFDIR { rmdir(path) }
+      else { unlink(path) }
+    }
+  }
+
+  // FileWrapper.write may remove an existing directory on failure. Create
+  // every entry exclusively instead, including the top-level directory.
+  private static func write(_ wrapper: FileWrapper, at url: URL, created: inout [CreatedEntry]) throws {
+    var identity = stat()
+    if wrapper.isDirectory, let children = wrapper.fileWrappers {
+      try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+      guard lstat(url.path, &identity) == 0, identity.st_mode & S_IFMT == S_IFDIR else {
+        throw CocoaError(.fileWriteUnknown)
+      }
+      created.append(CreatedEntry(path: url.path, identity: identity))
+      for (name, child) in children {
+        try write(child, at: url.appending(component: name), created: &created)
+      }
+    } else if wrapper.isRegularFile, let bytes = wrapper.regularFileContents {
+      let fd = open(url.path, O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+      let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+      guard fstat(fd, &identity) == 0 else { throw CocoaError(.fileWriteUnknown) }
+      created.append(CreatedEntry(path: url.path, identity: identity))
+      try file.write(contentsOf: bytes)
+      try file.close()
+    } else {
+      throw CocoaError(.fileWriteUnknown)
+    }
+  }
+
   func folder() -> FileWrapper {
     var files = [String: FileWrapper]()
     for page in pages {

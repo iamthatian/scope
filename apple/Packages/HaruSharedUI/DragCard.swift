@@ -1,5 +1,10 @@
 #if TASKS
-import SwiftUI
+import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 // Keep the lift in window coordinates. Native drag images are composited by
 // the system and can retain the source width and opacity across containers.
@@ -7,10 +12,26 @@ import SwiftUI
   static let shared = DragCard()
   weak var canvas: MarkerView?
   private(set) var sourceSize = CGSize.zero
-  private(set) var content: AnyView?
+  #if os(macOS)
+  private final class Face: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+  private var content: Face?
+  #else
+  private var content: UIImageView?
+  #endif
   private var grab = CGPoint(x: 0.5, y: 0.5)
   var cornerRadius: CGFloat = 6
-  @Published var frame: CGRect?
+  private(set) var frame: CGRect? {
+    didSet {
+      guard let content else { return }
+      #if os(macOS)
+      if overflow != nil { content.isHidden = true; return }
+      #endif
+      content.isHidden = frame == nil
+      if let frame, !settling { content.frame = frame }
+    }
+  }
   var inHours = false {
     didSet {
       if inHours {
@@ -39,7 +60,29 @@ import SwiftUI
   var isLifting: Bool { content != nil && !settling }
   var settling: Bool { flight != nil }
 
-  func begin(_ size: CGSize, content: AnyView) {
+  func begin(source: MarkerView, canvas: MarkerView) {
+    let size = source.bounds.size
+    guard size.width > 0, size.height > 0 else { return }
+    self.canvas = canvas
+    #if os(macOS)
+    guard let image = NativeDragPreview.snapshot(of: source, padding: 0, cornerRadius: 6, shadow: false) else { return }
+    let content = Face(image: image)
+    content.wantsLayer = true
+    content.imageScaling = .scaleAxesIndependently
+    content.shadow = NSShadow()
+    content.layer?.shadowOpacity = 0.16
+    content.layer?.shadowRadius = 6
+    #else
+    let image = UIGraphicsImageRenderer(size: size).image { ctx in
+      source.layer.render(in: ctx.cgContext)
+    }
+    let content = UIImageView(image: image)
+    content.isUserInteractionEnabled = false
+    content.layer.shadowOpacity = 0.16
+    content.layer.shadowRadius = 6
+    #endif
+    content.isHidden = true
+    canvas.addSubview(content)
     Regions.shared.leave()
     reset()
     grab = CGPoint(x: 0.5, y: 0.5)
@@ -106,12 +149,22 @@ import SwiftUI
       return
     }
     #endif
-    withAnimation(.easeOut(duration: DragDropTuning.settlementDuration), completionCriteria: .removed) {
-      frame = target
-    } completion: {
-      guard self.flight == token else { return }
-      self.reset()
+    frame = target
+    #if os(macOS)
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = DragDropTuning.settlementDuration
+      context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      content?.animator().frame = target
+    } completionHandler: {
+      Task { @MainActor in if self.flight == token { self.reset() } }
     }
+    #else
+    UIView.animate(withDuration: DragDropTuning.settlementDuration, delay: 0, options: .curveEaseOut) {
+      self.content?.frame = target
+    } completion: { _ in
+      if self.flight == token { self.reset() }
+    }
+    #endif
   }
 
   func finish() {
@@ -129,12 +182,13 @@ import SwiftUI
     #endif
     LandingVisibility.shared.clear()
     frame = nil
+    content?.removeFromSuperview()
     content = nil
     inHours = false
   }
 
   #if os(macOS)
-  // A SwiftUI overlay is clipped by its window. Use a mouse-transparent
+  // The canvas is clipped by its window. Use a mouse-transparent
   // panel just large enough for the card and shadow when crossing that edge.
   private func screenFrame(for rect: CGRect) -> CGRect? {
     guard let canvas, let window = canvas.window else { return nil }
@@ -161,9 +215,13 @@ import SwiftUI
     panel.level = .floating
     panel.isExcludedFromWindowsMenu = true
     panel.hidesOnDeactivate = false
-    let host = NSHostingView(rootView: CardFace(content: content, radius: cornerRadius, settling: false)
-      .padding(12).allowsHitTesting(false).accessibilityHidden(true))
-    host.sizingOptions = []
+    let host = NSView(frame: CGRect(origin: .zero, size: screen.size))
+    let face = Face(frame: host.bounds.insetBy(dx: 12, dy: 12))
+    face.image = content.image
+    face.imageScaling = .scaleAxesIndependently
+    face.autoresizingMask = [.width, .height]
+    face.shadow = NSShadow()
+    host.addSubview(face)
     panel.contentView = host
     panel.setFrame(screen, display: true)
     overflow = panel
@@ -190,73 +248,6 @@ import SwiftUI
     else { showOverflow(next) }
     #endif
     if next != frame { frame = next }
-  }
-}
-
-final class CalendarDragCanvas {
-  weak var view: MarkerView?
-}
-
-extension EnvironmentValues {
-  @Entry var calendarDragCanvas: CalendarDragCanvas? = nil
-}
-
-private struct CardCanvas {
-  let owner: CalendarDragCanvas
-  @MainActor func make() -> Region.Marker {
-    let view = Region.Marker()
-    owner.view = view
-    #if HARU_DRAG_LAB
-    DragCard.shared.canvas = view
-    #endif
-    return view
-  }
-}
-#if os(macOS)
-extension CardCanvas: NSViewRepresentable {
-  func makeNSView(context: Context) -> NSView { make() }
-  func updateNSView(_ view: NSView, context: Context) {}
-}
-#else
-extension CardCanvas: UIViewRepresentable {
-  func makeUIView(context: Context) -> UIView { let view = make(); view.isUserInteractionEnabled = false; return view }
-  func updateUIView(_ view: UIView, context: Context) {}
-}
-#endif
-
-private struct CardFace: View {
-  let content: AnyView
-  let radius: CGFloat
-  let settling: Bool
-  var body: some View {
-    let outline = RoundedRectangle(cornerRadius: radius, style: .continuous)
-    content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-      .background(.background, in: outline)
-      .clipShape(outline)
-      .shadow(color: .black.opacity(settling ? 0 : 0.18), radius: 4, y: 2)
-  }
-}
-
-struct DragLayer: View {
-  let owner: CalendarDragCanvas
-  @ObservedObject private var card = DragCard.shared
-  private var inlineFrame: CGRect? {
-    #if os(macOS)
-    if card.overflow != nil { return nil }
-    #endif
-    return card.canvas === owner.view ? card.frame : nil
-  }
-  var body: some View {
-    CardCanvas(owner: owner)
-      .overlay(alignment: .topLeading) {
-        if let rect = inlineFrame, let content = card.content {
-          CardFace(content: content, radius: card.cornerRadius, settling: card.settling)
-            .frame(width: rect.width, height: rect.height)
-            .offset(x: rect.minX, y: rect.minY)
-            .transaction { if !card.settling { $0.animation = nil } }
-        }
-      }
-      .allowsHitTesting(false).accessibilityHidden(true)
   }
 }
 
@@ -316,17 +307,4 @@ struct DragLayer: View {
   }
 }
 
-struct SavedRow: ViewModifier {
-  let id: String
-  @ObservedObject private var landing = LandingVisibility.shared
-  @ObservedObject var move: SavedMove
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  func body(content: Content) -> some View {
-    content.opacity(move.source == id || landing.ids.contains(id) ? 0 : 1)
-      .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { move.widths[id] = $0 }
-      .offset(x: move.displacement(id))
-      .animation(reduceMotion || move.source == nil ? nil : DragDropTuning.displacementSpring, value: move.target)
-      .background { if move.target == id { CalendarSlot() } }
-  }
-}
 #endif

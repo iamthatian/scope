@@ -63,7 +63,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
       thumbnail.contentMode = .scaleAspectFill
       thumbnail.layer.cornerRadius = 7
       thumbnail.clipsToBounds = true
-      thumbnail.backgroundColor = UIColor(HaruColors.primaryTone(opacity: 0.06))
+      thumbnail.backgroundColor = HaruColors.primaryTone(opacity: 0.06)
     #else
       detail.addSubview(pin)
       detail.addSubview(folder)
@@ -312,7 +312,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
     selecting = library.selecting
     rowID = row.id
     let selected = selecting && library.selection.contains(row.id)
-    let accent = UIColor(library.kind.tint)
+    let accent = library.kind.tint
     let accessible = traitCollection.preferredContentSizeCategory.isAccessibilityCategory
     var color = UIColor.clear
     inset = 0
@@ -325,7 +325,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
     detail.layer.cornerRadius = card ? 10 : 0
     let cardSelected = card && (selecting ? selected : library.selected == row.id)
     detail.backgroundColor = card
-      ? (cardSelected ? accent.withAlphaComponent(0.16) : UIColor(HaruColors.secondaryTone(opacity: 0.08)))
+      ? (cardSelected ? accent.withAlphaComponent(0.16) : HaruColors.secondaryTone(opacity: 0.08))
       : .clear
     detail.isEnabled = enabled
     detail.accessibilityIdentifier = "haru.row.\(row.id)"
@@ -437,7 +437,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
       let statePresentation = w.statePresentation(for: row)
       completion.setPreferredSymbolConfiguration(.init(font: font(.title2)), forImageIn: .normal)
       completion.setImage(UIImage(systemName: statePresentation.symbol), for: .normal)
-      completion.tintColor = statePresentation.tint == .secondary ? .secondaryLabel : UIColor(statePresentation.tint)
+      completion.tintColor = statePresentation.tint
       completion.isEnabled = !row.trashed && detail.isEnabled
       completion.accessibilityLabel = statePresentation.accessibilityLabel
       completion.showsMenuAsPrimaryAction = statePresentation.interaction == .selectWorkflowStatus
@@ -446,7 +446,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
           guard let w, let current = w.item(id) else { finish([]); return }
           let selected = w.statePresentation(for: current).stage?.id
           finish(w.availableStages(for: current).map { stage in
-            let image = UIImage(systemName: stage.symbol)?.withTintColor(UIColor(stage.tint), renderingMode: .alwaysOriginal)
+            let image = UIImage(systemName: stage.symbol)?.withTintColor(stage.tint, renderingMode: .alwaysOriginal)
             return UIAction(title: stage.name, image: image, state: selected == stage.id ? .on : .off) { _ in
               if selected != stage.id { w.change([current], "stage", .stage(stage)) }
             }
@@ -479,7 +479,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
         metadata.text = summary.summary
         metadata.font = font(.callout)
         metadata.numberOfLines = 0
-        metadata.textColor = summary.overdue ? UIColor(HaruColors.statusOverdue) : .secondaryLabel
+        metadata.textColor = summary.overdue ? HaruColors.statusOverdue : .secondaryLabel
       }
       configureStrip(w, row)
     }
@@ -521,7 +521,7 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
 
   #if JOURNAL
     private func configureJournal(_ w: Diary, _ row: Entry, match: (String, NSRange)?) {
-      let color: UIColor = Calendar.current.isDateInToday(row.date) ? UIColor(Kind.journal.tint) : .secondaryLabel
+      let color: UIColor = Calendar.current.isDateInToday(row.date) ? Kind.journal.tint : .secondaryLabel
       weekday.font = font(.caption2, .semibold)
       weekday.text = row.date.formatted(.dateTime.weekday(.abbreviated))
       weekday.textColor = color
@@ -550,8 +550,8 @@ final class PhoneRecordCell: UICollectionViewListCell, UIDragInteractionDelegate
         count += 1
         label.isHidden = false
         label.font = font(.caption2, mood ? .medium : .regular)
-        label.textColor = mood ? UIColor(Kind.journal.tint) : .secondaryLabel
-        label.backgroundColor = mood ? UIColor(Kind.journal.tint.opacity(0.12)) : .clear
+        label.textColor = mood ? Kind.journal.tint : .secondaryLabel
+        label.backgroundColor = mood ? Kind.journal.tint.withAlphaComponent(0.12) : .clear
         label.textAlignment = mood ? .center : .natural
         label.attributedText = nil
         if location { label.attributedText = labeled("mappin", value, font: label.font) }

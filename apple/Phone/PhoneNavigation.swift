@@ -1,182 +1,220 @@
-import SwiftUI
 import UIKit
 
-/// A sheet and its tab content share this scene's UIKit window even when
-/// another iPad window is active alongside it.
-final class PhoneWindowSource {
-  weak var controller: UIViewController?
-  @MainActor var window: UIWindow? { controller?.viewIfLoaded?.window }
-}
-
-private enum PhoneWindowKey: EnvironmentKey {
-  static let defaultValue: PhoneWindowSource? = nil
-}
-
-extension EnvironmentValues {
-  var phoneWindowSource: PhoneWindowSource? {
-    get { self[PhoneWindowKey.self] }
-    set { self[PhoneWindowKey.self] = newValue }
+extension UIBarButtonItem {
+  static func phone(_ name: String, _ symbol: String, action: @escaping () -> Void) -> UIBarButtonItem {
+    let button = UIBarButtonItem(image: UIImage(systemName: symbol), primaryAction: UIAction { _ in action() })
+    button.accessibilityLabel = name
+    return button
   }
 }
 
-struct PhoneTab<ID: Hashable> {
-  let id: ID
-  let title: String
-  let symbol: String
-  let content: () -> AnyView
-
-  init<Content: View>(_ id: ID, _ title: String, _ symbol: String,
-                      @ViewBuilder content: @escaping () -> Content) {
-    self.id = id
-    self.title = title
-    self.symbol = symbol
-    self.content = { AnyView(content()) }
-  }
+@MainActor
+func phoneAction(_ title: String, _ symbol: String? = nil, enabled: Bool = true,
+                 destructive: Bool = false, checked: Bool = false, perform: @escaping () -> Void) -> UIAction {
+  var attributes: UIMenuElement.Attributes = []
+  if destructive { attributes.insert(.destructive) }
+  if !enabled { attributes.insert(.disabled) }
+  return UIAction(title: title, image: symbol.flatMap { UIImage(systemName: $0) },
+                  attributes: attributes, state: checked ? .on : .off) { _ in perform() }
 }
 
-struct PhoneTabs<ID: Hashable>: UIViewControllerRepresentable {
-  @Binding var selection: ID
-  let tabs: [PhoneTab<ID>]
-  let hideBar: Bool
+@MainActor
+func phoneNavigation(_ w: AppModel, open: @escaping (UUID) -> Void) -> [UIMenuElement] {
+  func step(_ delta: Int) {
+    w.step(delta, in: w.visible)
+    if let id = w.selected { open(id) }
+  }
+  var items: [UIMenuElement] = [
+    phoneAction(String(localized: "Back"), "chevron.backward", enabled: w.canGoBack) { w.travel(back: true, in: w.visible) },
+    phoneAction(String(localized: "Forward"), "chevron.forward", enabled: w.canGoForward) { w.travel(back: false, in: w.visible) },
+    phoneAction(String(localized: "Previous item")) { step(-1) },
+    phoneAction(String(localized: "Next item")) { step(1) }
+  ]
+  if let action = w.actionName {
+    items.append(phoneAction("Undo " + action.capitalized, enabled: !w.hasDrafts) { w.reverseChange() })
+  }
+  if let action = w.redoName {
+    items.append(phoneAction("Redo " + action.capitalized, enabled: !w.hasDrafts) { w.reverseChange(redo: true) })
+  }
+  return items
+}
 
-  func makeUIViewController(context: Context) -> UITabBarController {
-    let controller = UITabBarController()
-    context.environment.phoneWindowSource?.controller = controller
-    controller.delegate = context.coordinator
-    return controller
+/// The navigation item and the list outlive a change of layout. Only the
+/// selected layout is mounted, so inactive boards never claim scroll state.
+final class PhoneCollection: UIViewController {
+  private let column = UIStackView()
+  private let source = PhoneListViewport.Coordinator()
+  private var list: UICollectionView?
+  private var layout: UIViewController?
+  private var identity: String?
+  private var batch: UIView?
+  private var strip: UIView?
+  private var history: UIView?
+  var disappeared: (() -> Void)?
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    navigationItem.largeTitleDisplayMode = .never
+    view.backgroundColor = HaruColors.surfaceBase
+    column.axis = .vertical
+    column.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(column)
+    let safe = view.safeAreaLayoutGuide
+    NSLayoutConstraint.activate([
+      column.topAnchor.constraint(equalTo: safe.topAnchor),
+      column.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
+      column.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+      column.trailingAnchor.constraint(equalTo: safe.trailingAnchor)
+    ])
   }
 
-  func makeCoordinator() -> Coordinator { Coordinator() }
-
-  func updateUIViewController(_ controller: UITabBarController, context: Context) {
-    context.coordinator.apply(self, to: controller, environment: context.environment)
+  override func viewDidDisappear(_ animated: Bool) {
+    super.viewDidDisappear(animated)
+    disappeared?()
   }
 
-  @MainActor final class Coordinator: NSObject, UITabBarControllerDelegate {
-    private var hosts: [ID: UIHostingController<AnyView>] = [:]
-    private var order = [ID]()
-    private var selection: Binding<ID>?
-    private var hidden = false
+  func displayList(_ content: PhoneListViewport, tooltip: TooltipCoordinator?) {
+    loadViewIfNeeded()
+    removeLayout()
+    let collection = list ?? content.makeCollection(source: source)
+    list = collection
+    if collection.superview == nil { column.insertArrangedSubview(collection, at: column.arrangedSubviews.count - (batch == nil ? 0 : 1)) }
+    source.update(collection, content, enabled: true, tooltip: tooltip)
+  }
 
-    func apply(_ value: PhoneTabs, to controller: UITabBarController, environment: EnvironmentValues) {
-      selection = value.$selection
-      let ids = value.tabs.map(\.id)
-      let controllers = value.tabs.map { tab in
-        let host = hosts[tab.id] ?? UIHostingController(rootView: AnyView(EmptyView()))
-        hosts[tab.id] = host
-        host.rootView = AnyView(tab.content().environment(\.self, environment))
-        if host.tabBarItem.title != tab.title || host.tabBarItem.image == nil {
-          host.tabBarItem = UITabBarItem(title: tab.title, image: UIImage(systemName: tab.symbol), tag: 0)
-          host.title = tab.title
+  private func removeLayout() {
+    guard let layout else { return }
+    layout.willMove(toParent: nil)
+    layout.view.superview?.removeFromSuperview()
+    layout.view.removeFromSuperview()
+    layout.removeFromParent()
+    identity = nil
+    self.layout = nil
+  }
+
+  #if TASKS
+    func display(_ key: String, inset: CGFloat = 0, _ build: () -> UIViewController) {
+      guard identity != key else { return }
+      loadViewIfNeeded()
+      list?.removeFromSuperview()
+      removeLayout()
+      identity = key
+      let page = build()
+      layout = page
+      addChild(page)
+      let line = UIStackView(arrangedSubviews: [page.view])
+      line.directionalLayoutMargins = .init(top: 0, leading: inset, bottom: 0, trailing: inset)
+      line.isLayoutMarginsRelativeArrangement = true
+      column.insertArrangedSubview(line, at: column.arrangedSubviews.count - (batch == nil ? 0 : 1))
+      page.didMove(toParent: self)
+    }
+
+    private let scopes: [Scope] = [.done, .canceled, .habitHistory, .sessionHistory]
+    private let segments = UISegmentedControl(items: [String(localized: "Completed"), String(localized: "Canceled"),
+      String(localized: "Habits"), String(localized: "Sessions")])
+
+    func updateTop(_ w: AppModel) {
+      loadViewIfNeeded()
+      if w.canUseViews && strip == nil {
+        let row = UIStackView(arrangedSubviews: [TaskViewStrip(w: w)])
+        row.isLayoutMarginsRelativeArrangement = true
+        row.directionalLayoutMargins = .init(top: 0, leading: 12, bottom: 0, trailing: 12)
+        column.insertArrangedSubview(row, at: 0)
+        strip = row
+      } else if !w.canUseViews { strip?.removeFromSuperview(); strip = nil }
+      if w.isHistory {
+        if history == nil {
+          segments.accessibilityLabel = String(localized: "History")
+          segments.addAction(UIAction { [weak self] _ in
+            guard let self, scopes.indices.contains(segments.selectedSegmentIndex) else { return }
+            w.browse(scopes[segments.selectedSegmentIndex])
+          }, for: .valueChanged)
+          let review = UIButton(type: .system)
+          review.setImage(UIImage(systemName: "chart.bar.doc.horizontal"), for: .normal)
+          review.tintColor = .secondaryLabel
+          review.backgroundColor = HaruColors.primaryTone(opacity: 0.06)
+          review.layer.cornerRadius = 8
+          review.widthAnchor.constraint(equalToConstant: 32).isActive = true
+          review.accessibilityLabel = String(localized: "Weekly review")
+          review.addAction(UIAction { _ in w.show(.review) }, for: .touchUpInside)
+          let row = UIStackView(arrangedSubviews: [segments, review])
+          row.spacing = 8
+          row.isLayoutMarginsRelativeArrangement = true
+          row.directionalLayoutMargins = .init(top: 8, leading: 16, bottom: 8, trailing: 16)
+          column.insertArrangedSubview(row, at: strip == nil ? 0 : 1)
+          history = row
         }
-        return host
-      }
-      if order != ids {
-        order = ids
-        hosts = hosts.filter { ids.contains($0.key) }
-        controller.setViewControllers(controllers, animated: false)
-        controller.customizableViewControllers = []
-      }
-      if let selected = hosts[value.selection] {
-        if controller.selectedViewController !== selected { controller.selectedViewController = selected }
-      } else if let fallback = ids.first {
-        DispatchQueue.main.async { [weak self] in
-          guard let self, let selection = self.selection, self.hosts[selection.wrappedValue] == nil else { return }
-          selection.wrappedValue = fallback
-        }
-      }
-      if hidden != value.hideBar {
-        hidden = value.hideBar
-        if #available(iOS 18, *) {
-          controller.setTabBarHidden(hidden, animated: controller.viewIfLoaded?.window != nil && !environment.accessibilityReduceMotion)
-        } else {
-          controller.tabBar.isHidden = hidden
-        }
+        segments.selectedSegmentIndex = scopes.firstIndex(of: w.scope) ?? -1
+      } else if let history {
+        segments.removeTarget(nil, action: nil, for: .valueChanged)
+        history.removeFromSuperview()
+        self.history = nil
       }
     }
+  #endif
 
-    func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
-      if let id = order.first(where: { hosts[$0] === viewController }) {
-        selection?.wrappedValue = id
-      }
+  func updateSelection(_ w: AppModel) {
+    loadViewIfNeeded()
+    if w.scope == .trash || !w.selecting {
+      batch?.removeFromSuperview()
+      batch = nil
+    } else if batch == nil {
+      #if TASKS
+        let bar = BatchBar(w: w)
+      #else
+        let bar = SuiteFloatingSelectionBar(library: w, rows: w.visible)
+      #endif
+      column.addArrangedSubview(bar)
+      batch = bar
     }
   }
 }
 
-/// UIKit owns the controller stack. Each hosted page keeps its local toolbar.
-struct PhoneCompactStack<Route: Equatable, Root: View, Detail: View>: UIViewControllerRepresentable {
-  @Binding var path: [Route]
-  @ViewBuilder let root: () -> Root
-  @ViewBuilder let detail: (Route) -> Detail
+/// Dismissal can come from a sheet's own Done button, a swipe or a model
+/// action. Every exit must clear exactly the flag that presented this page.
+private final class PhoneSheet: UINavigationController {
+  var closed: (() -> Void)?
+  override func viewDidDisappear(_ animated: Bool) {
+    super.viewDidDisappear(animated)
+    if isBeingDismissed || presentingViewController == nil {
+      let callback = closed
+      closed = nil
+      callback?()
+    }
+  }
+}
 
-  func makeCoordinator() -> Coordinator { Coordinator() }
+@MainActor final class PhoneSheets {
+  private var active: [String: PhoneSheet] = [:]
+  private var requested = Set<String>()
 
-  func makeUIViewController(context: Context) -> UINavigationController {
-    let controller = UINavigationController(rootViewController: context.coordinator.library)
-    controller.setNavigationBarHidden(true, animated: false)
-    controller.delegate = context.coordinator
-    controller.interactivePopGestureRecognizer?.delegate = context.coordinator
-    return controller
+  func begin() { requested.removeAll(keepingCapacity: true) }
+
+  func show(_ key: String, from owner: UIViewController, clear: @escaping () -> Void,
+            page: () -> UIViewController) {
+    requested.insert(key)
+    guard active[key] == nil else { return }
+    var presenter = owner
+    while let next = presenter.presentedViewController {
+      guard !next.isBeingPresented, !next.isBeingDismissed, !(next is UIAlertController) else { return }
+      presenter = next
+    }
+    let root = page()
+    let sheet = PhoneSheet(rootViewController: root)
+    sheet.isModalInPresentation = root.isModalInPresentation
+    sheet.closed = { [weak self] in
+      self?.active[key] = nil
+      clear()
+    }
+    active[key] = sheet
+    presenter.present(sheet, animated: !UIAccessibility.isReduceMotionEnabled) { [weak owner] in
+      (owner as? PhoneHome)?.invalidate()
+    }
   }
 
-  func updateUIViewController(_ controller: UINavigationController, context: Context) {
-    context.coordinator.apply(self, to: controller, environment: context.environment)
-  }
-
-  @MainActor final class Coordinator: NSObject, UINavigationControllerDelegate, UIGestureRecognizerDelegate {
-    let library = UIHostingController(rootView: AnyView(EmptyView()))
-    private var pages: [UIHostingController<AnyView>] = []
-    private var ids = [Route]()
-    private var binding: Binding<[Route]>?
-    private var pending: (PhoneCompactStack, EnvironmentValues)?
-    private var transitioning = false
-
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-      !transitioning && !pages.isEmpty
-    }
-
-    func apply(_ value: PhoneCompactStack, to controller: UINavigationController, environment: EnvironmentValues) {
-      binding = value.$path
-      if transitioning {
-        pending = (value, environment)
-        return
-      }
-      library.rootView = AnyView(value.root().environment(\.self, environment))
-      let next = value.path
-      let prefix = zip(ids, next).prefix { $0 == $1 }.count
-      pages.removeLast(pages.count - prefix)
-      while pages.count < next.count {
-        pages.append(UIHostingController(rootView: AnyView(EmptyView())))
-      }
-      for (page, id) in zip(pages, next) {
-        page.rootView = AnyView(value.detail(id).environment(\.self, environment))
-      }
-      guard ids != next else { return }
-      let animate = controller.viewIfLoaded?.window != nil && !environment.accessibilityReduceMotion
-        && prefix == min(ids.count, next.count)
-      ids = next
-      controller.setViewControllers([library] + pages, animated: animate)
-    }
-
-    func navigationController(_ navigationController: UINavigationController,
-                              willShow viewController: UIViewController, animated: Bool) {
-      transitioning = animated
-    }
-
-    func navigationController(_ navigationController: UINavigationController,
-                              didShow viewController: UIViewController, animated: Bool) {
-      transitioning = false
-      // Only commit a completed UIKit pop. A cancelled swipe still has the old depth.
-      let depth = navigationController.viewControllers.count - 1
-      if depth >= 0, depth < ids.count, binding?.wrappedValue == ids {
-        ids.removeLast(ids.count - depth)
-        pages.removeLast(pages.count - depth)
-        binding?.wrappedValue = ids
-      }
-      if let (value, environment) = pending {
-        pending = nil
-        apply(value, to: navigationController, environment: environment)
-      }
+  func finish() {
+    for (key, page) in active where !requested.contains(key) && !page.isBeingDismissed && !page.isBeingPresented {
+      page.dismiss(animated: !UIAccessibility.isReduceMotionEnabled)
     }
   }
 }

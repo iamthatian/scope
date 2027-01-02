@@ -84,13 +84,13 @@ import AppKit
     let defaultOpenID = w.defaultActiveStage(for: row).id
     return w.availableStages(for: rows).map { stage in
       let tint: NSColor = if stage.category == "done" {
-        boardColor(HaruColors.statusDone)
+        HaruColors.statusDone
       } else if stage.category == "canceled" {
-        boardColor(HaruColors.statusNeutral)
+        HaruColors.statusNeutral
       } else if stage.id == defaultOpenID && stage.category == "ready" {
         .secondaryLabelColor
       } else {
-        boardColor(stage.tint)
+        stage.tint
       }
       return Action(stage.name, stage.symbol, symbolTint: tint, selected: current == stage.id) {
         if current != stage.id { w.change(rows, "stage", .stage(stage)) }
@@ -110,7 +110,7 @@ import AppKit
   private func tags() -> [BoardAction] {
     w.catalog.labels().map { tag in
       let applied = rows.allSatisfy { w.item($0.id)?.tagIDs?.contains(tag.id) == true }
-      return Action(w.catalog.label(tag.id), tag.color == nil ? "tag" : "circle.fill", symbolTint: TagColor.resolved(tag.color).map(boardColor), selected: applied) {
+      return Action(w.catalog.label(tag.id), tag.color == nil ? "tag" : "circle.fill", symbolTint: TagColor.resolved(tag.color), selected: applied) {
         w.organize(rows.compactMap { w.item($0.id) }, applied ? "untag" : "tag", name: tag.id)
       }
     }
@@ -133,7 +133,7 @@ import AppKit
     case .project:
       let items = w.destinationOptions().map { option in
         let id = option.id
-        return Action(option.title, option.systemImage, symbolTint: option.color.map(boardColor),
+        return Action(option.title, option.systemImage, symbolTint: option.color,
           selected: rows.allSatisfy { id == ($0.collectionID ?? "__inbox__") },
           enabled: option.isEnabled) {
             let destination = id == "__inbox__" ? nil : id

@@ -1,4 +1,4 @@
-import SwiftUI
+import Foundation
 
 enum NavigationSource { case pointer, keyboard }
 
@@ -26,14 +26,10 @@ final class HoverScope {
   }
 }
 
-extension EnvironmentValues {
-  @Entry var haruHoverScope: HoverScope? = nil
-}
-
 #if os(macOS)
 import AppKit
 
-/// One registration per native table or mounted SwiftUI region. None participates
+/// One registration per native table or mounted hover region. None participates
 /// in responder hit testing. Scroll settlement reconciles once.
 @MainActor protocol HoverTarget: NSView {
   var tooltip: Bool { get }
@@ -351,8 +347,8 @@ class HaruPointerWindow: NSWindow {
     #if HARU_HOVER_PROFILE
     let start = CACurrentMediaTime()
     #endif
-    // NSHostingView.hitTest walks the entire SwiftUI hierarchy and can
-    // force layout. Use the mounted regions and their native clipping instead.
+    // Full view-tree hit testing can be expensive and force layout.
+    // Use the mounted regions and their native clipping instead.
     var activeBarriers: [NSView] = []
     for case let barrier as any HoverBarrier in barriers.allObjects {
       guard barrier.blocksHover, !barrier.isHiddenOrHasHiddenAncestor else { continue }
@@ -485,69 +481,4 @@ final class HoverRegion: NSView, HoverTarget {
     if let cancel { cancel() } else { changed(false) }
   }
 }
-
-extension EnvironmentValues {
-  @Entry var replayTooltipEntry = false
-}
-
-private struct HoverMarker: NSViewRepresentable {
-  @Environment(\.haruHoverScope) private var scope
-  let id: AnyHashable?
-  let navigation: Bool
-  let changed: (Bool) -> Void
-  let cancel: (() -> Void)?
-
-  func makeNSView(context: Context) -> HoverRegion {
-    let region = HoverRegion()
-    region.replayEntry = context.environment.replayTooltipEntry
-    updateNSView(region, context: context)
-    return region
-  }
-
-  func updateNSView(_ view: HoverRegion, context: Context) {
-    if view.itemID != id || view.scope !== scope {
-      view.clearHover()
-      if let window = view.window { WindowPointerRouter.geometryChanged(in: window) }
-    }
-    view.scope = scope
-    view.itemID = id
-    view.navigation = navigation
-    view.tooltip = cancel != nil
-    view.changed = changed
-    view.cancel = cancel
-  }
-}
 #endif
-
-extension View {
-  @ViewBuilder func haruHover(id: AnyHashable? = nil, navigation: Bool = false, tracking: Bool = true, cancel: (() -> Void)? = nil,
-    _ changed: @escaping (Bool) -> Void) -> some View {
-    #if os(macOS)
-      background {
-        if tracking {
-          HoverMarker(id: id, navigation: navigation, changed: changed, cancel: cancel)
-            .allowsHitTesting(false).accessibilityHidden(true)
-        }
-      }
-    #else
-      onHover(perform: changed)
-    #endif
-  }
-
-  func haruRowHighlight(id: AnyHashable) -> some View {
-    HaruHoverRow(id: id) { hovered in
-      background(Color.primary.opacity(hovered ? 0.045 : 0), in: .rect(cornerRadius: 8))
-    }
-  }
-}
-
-/// Keep observation inside the row even when its parent builds a whole list.
-struct HaruHoverRow<Content: View>: View {
-  let id: AnyHashable
-  @ViewBuilder let content: (Bool) -> Content
-  @SwiftUI.State private var hovered = false
-
-  var body: some View {
-    content(hovered).haruHover(id: id) { hovered = $0 }
-  }
-}

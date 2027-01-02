@@ -1,6 +1,10 @@
 import Combine
 import Observation
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 import UserNotifications
 
 enum Scope: String, CaseIterable {
@@ -439,7 +443,7 @@ enum Scope: String, CaseIterable {
     guard let first = rows.first else { return Stage.standard }
     return effectiveWorkflowStages(for: first) ?? Stage.standard
   }
-  func stageColor(_ stage: Stage) -> Color {
+  func stageColor(_ stage: Stage) -> HaruColors.Native {
     HaruColors.namedColor(stage.color) ?? Kind.tasks.tint
   }
   func jump(_ row: Todo) {
@@ -1417,12 +1421,6 @@ enum Scope: String, CaseIterable {
   @Published var focusRequest: FocusPresentationRequest?
 
   var focusOwner: TaskList { sourceLibrary as? TaskList ?? self }
-
-  func focusBinding(_ request: FocusPresentationRequest) -> Binding<Bool> {
-    Binding(get: { self.focusRequest == request }, set: { presented in
-      if !presented && self.focusRequest == request { self.focusRequest = nil }
-    })
-  }
 
   var requestedFocusTask: UUID? {
     switch focusRequest {
@@ -2949,7 +2947,7 @@ enum Scope: String, CaseIterable {
       }
     #endif
   }
-  var visible: [Todo] {
+  override var visible: [Todo] {
     let groups = sections
     if groups.count == 1 { return groups[0].rows }
     // Range selection and keyboard movement follow the displayed sections,

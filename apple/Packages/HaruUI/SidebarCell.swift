@@ -1,9 +1,8 @@
 import AppKit
-import SwiftUI
 
 /// AppKit buttons provide key traversal, VoiceOver and the hit regions. The
 /// disclosure, icon, menu and field only exist on rows that can use them.
-@MainActor final class SidebarCell: NSTableCellView, InteractionIdentity, HoverTarget, NSTextFieldDelegate, NSPopoverDelegate {
+@MainActor class SidebarCell: NSTableCellView, InteractionIdentity, HoverTarget, NSTextFieldDelegate, NSPopoverDelegate {
   override var isFlipped: Bool { true }
 
   private final class Control: NSButton {
@@ -60,7 +59,6 @@ import SwiftUI
   var interactionID: AnyHashable? { item?.id }
   private var item: SidebarItem?
   private var inset: CGFloat = 0
-  private var environment = EnvironmentValues()
   private struct GlyphKey: Equatable {
     let name: String
     let size: CGFloat
@@ -94,13 +92,13 @@ import SwiftUI
     let height = item.style == .compose ? item.height - 8 : item.height
     return CGRect(x: inset, y: top, width: max(0, bounds.width - 2 * inset), height: height)
   }
-  private var rtl: Bool { environment.layoutDirection == .rightToLeft }
+  private var rtl: Bool { userInterfaceLayoutDirection == .rightToLeft }
   private func mirror(_ r: CGRect) -> CGRect {
     rtl ? CGRect(x: bounds.width - r.maxX, y: r.minY, width: r.width, height: r.height) : r
   }
   private var heading: Bool { item?.style == .caption || item?.style == .journalHeading }
 
-  func configure(_ next: SidebarItem, inset: CGFloat, environment: EnvironmentValues) {
+  func configure(_ next: SidebarItem, inset: CGFloat) {
     let old = item
     let reused = old?.id != next.id
     if reused {
@@ -115,10 +113,6 @@ import SwiftUI
       || (old?.drop == nil) != (next.drop == nil) || (old?.drag == nil) != (next.drag == nil)
       || (old?.editor == nil) != (next.editor == nil) || (old?.toggle == nil) != (next.toggle == nil)
       || (old?.add == nil) != (next.add == nil) || self.inset != inset
-      || self.environment.layoutDirection != environment.layoutDirection
-      || self.environment.colorScheme != environment.colorScheme
-      || self.environment.isEnabled != environment.isEnabled
-    self.environment = environment
     self.inset = inset
     item = next
     guard changed else { return }
@@ -138,7 +132,6 @@ import SwiftUI
       guard let label else { old?.removeFromSuperview(); return nil }
       let button = old ?? Control(self)
       button.setAccessibilityLabel(label)
-      button.isEnabled = environment.isEnabled
       button.image = name.flatMap { symbol($0, size, weight) }
       button.contentTintColor = color
       button.perform = action
@@ -164,7 +157,7 @@ import SwiftUI
       next.expanded ? "arrowtriangle.down.fill" : (rtl ? "arrowtriangle.left.fill" : "arrowtriangle.right.fill"),
       size: 7, color: decorativeControlColor) { [weak self] in self?.item?.toggle?() }
     if let disclosure, !reused, old?.expanded != next.expanded, window?.isVisible == true,
-      !environment.accessibilityReduceMotion {
+      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
       // Rotate the new glyph from its previous direction without moving its hit area.
       disclosure.wantsLayer = true
       // AppKit anchors the backing layer at a corner. Keep its anchor intact
@@ -211,7 +204,7 @@ import SwiftUI
 
   private var primaryTextColor: NSColor {
     #if TASKS || NOTES || JOURNAL
-      NSColor(HaruColors.textPrimary)
+      HaruColors.textPrimary
     #else
       .labelColor
     #endif
@@ -219,7 +212,7 @@ import SwiftUI
 
   private var secondaryTextColor: NSColor {
     #if TASKS || NOTES || JOURNAL
-      NSColor(HaruColors.textSecondary)
+      HaruColors.textSecondary
     #else
       .secondaryLabelColor
     #endif
@@ -227,16 +220,16 @@ import SwiftUI
 
   private var tertiaryTextColor: NSColor {
     #if TASKS || NOTES || JOURNAL
-      NSColor(HaruColors.textTertiary)
+      HaruColors.textTertiary
     #else
       .tertiaryLabelColor
     #endif
   }
 
-  private func resolvedColor(_ color: Color) -> NSColor {
-    var out = NSColor(color)
+  private func resolvedColor(_ color: NSColor) -> NSColor {
+    var out = color
     effectiveAppearance.performAsCurrentDrawingAppearance {
-      out = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
+      out = color.usingColorSpace(.sRGB) ?? color
     }
     return out
   }
@@ -252,10 +245,10 @@ import SwiftUI
     effectiveAppearance.performAsCurrentDrawingAppearance {
       let color: NSColor
       if let iconTint = next.iconTint {
-        color = NSColor(iconTint).usingColorSpace(.sRGB) ?? NSColor(iconTint)
+        color = iconTint.usingColorSpace(.sRGB) ?? iconTint
       } else {
         let subdued = next.isFooter ? secondaryTextColor.withAlphaComponent(0.85) : secondaryTextColor
-        let chosen = (next.style == .note && !next.isFooter) || next.selected ? NSColor(next.tint) : subdued
+        let chosen = (next.style == .note && !next.isFooter) || next.selected ? next.tint : subdued
         color = chosen.usingColorSpace(.sRGB) ?? chosen
       }
       // Resolve dynamic colors before comparing across appearance changes.
@@ -339,7 +332,7 @@ import SwiftUI
 
   override func draw(_ dirtyRect: NSRect) {
     guard let item else { return }
-    let tint = NSColor(item.tint)
+    let tint = item.tint
     let project = item.style == .project
     let journal = item.style == .journal
     let shape = NSBezierPath(roundedRect: row, xRadius: 8, yRadius: 8)
@@ -348,13 +341,13 @@ import SwiftUI
       if journal || targeted { color = tint.withAlphaComponent(0.14) }
       else if item.selected {
         #if TASKS || NOTES || JOURNAL
-        color = NSColor(HaruColors.surfaceSelected)
+        color = HaruColors.surfaceSelected
         #else
         color = NSColor.labelColor.withAlphaComponent(0.095)
         #endif
       } else {
         #if TASKS || NOTES || JOURNAL
-        color = NSColor(HaruColors.surfaceHover)
+        color = HaruColors.surfaceHover
         #else
         color = NSColor.labelColor.withAlphaComponent(0.06)
         #endif
@@ -418,7 +411,7 @@ import SwiftUI
 
   func movePointer(to point: CGPoint) {
     let p = convert(point, from: nil)
-    guard let item, row.contains(p), environment.isEnabled else { clearHover(); return }
+    guard let item, row.contains(p), window?.interaction.permits(.hover, self) == true else { clearHover(); return }
     if !hovering { hovering = true; needsDisplay = true; revealActions() }
     guard let control = [trailing, disclosure, icon, primary].compactMap({ $0 }).first(where: { $0.frame.contains(p) }),
       let title = control.accessibilityLabel(), !title.isEmpty else { hideTip(); return }
@@ -434,14 +427,13 @@ import SwiftUI
       tip = HaruTooltipContent(title: item.title)
     }
     tip.preferredPlacement = rtl ? .leading : .trailing
-    _ = haruRequestTooltip(id: tipID, content: tip, in: row,
-      coordinator: environment.haruTooltipCoordinator)
+    _ = haruRequestTooltip(id: tipID, content: tip, in: row)
     #endif
   }
   private func hideTip() {
     guard hint != nil else { return }
     #if TASKS || NOTES || JOURNAL
-    haruExitTooltip(id: tipID, coordinator: environment.haruTooltipCoordinator)
+    haruExitTooltip(id: tipID)
     #endif
     hint = nil
   }
@@ -495,21 +487,20 @@ import SwiftUI
   }
 
   private func showMenu(at anchor: CGRect) {
-    guard let menu = item?.menu, window != nil, environment.isEnabled else { return }
+    guard let menu = item?.menu, window?.interaction.permits(.activate, self) == true else { return }
     if panel != nil { closeMenu(); return }
     hideTip()
     #if TASKS || NOTES || JOURNAL
-    environment.haruTooltipCoordinator?.dismiss(reason: .competingPresentation)
+    haruDismissTooltips()
     #endif
     let popover = NSPopover()
-    let content = menu { [weak self] in self?.closeMenu() }
-    let controller = NSHostingController(rootView: content.environment(\.self, environment))
-    controller.sizingOptions = [.preferredContentSize]
+    let controller = menu { [weak self] in self?.closeMenu() }
     popover.delegate = self
     popover.animates = false
     popover.behavior = .transient
     popover.contentViewController = controller
-    popover.contentSize = controller.view.fittingSize
+    _ = controller.view
+    popover.contentSize = controller.preferredContentSize
     panel = popover
     revealActions()
     popover.show(relativeTo: anchor, of: self, preferredEdge: .maxY)
@@ -536,7 +527,7 @@ import SwiftUI
   }
 
   private func acceptsDrop(_ sender: NSDraggingInfo) -> Bool {
-    guard window?.interaction.permits(.receiveDrop, self) == true, item?.drop != nil, environment.isEnabled else { return false }
+    guard window?.interaction.permits(.receiveDrop, self) == true, item?.drop != nil else { return false }
     if let canDrop = item?.canDrop {
       let values = pasteboardValues(sender)
       return !values.isEmpty && canDrop(values)
@@ -578,7 +569,6 @@ import SwiftUI
       MacDragController.shared.register(.init(view: self,
         isEnabled: { [weak self] in self?.item?.drag != nil && self?.editor == nil },
         payload: { [weak self] in self?.item?.drag.map { "list:" + $0.id } ?? "" },
-        preview: { [weak self] in self?.item?.drag?.preview() ?? AnyView(EmptyView()) },
         nativePreview: { [weak self] in
           guard let self else { return nil }
           return NativeDragPreview.snapshot(

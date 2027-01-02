@@ -21,7 +21,7 @@ struct HaruTooltipDetail: Equatable, Sendable, Identifiable {
 
 /// Shared descriptor for all Haru tooltip variants (action, shortcut, description, value,
 /// overflow, disabled reason, and contextual data).
-/// Keeps tooltip presentation visually consistent by avoiding arbitrary interactive SwiftUI views.
+/// Keeps tooltip presentation visually consistent by avoiding arbitrary interactive views.
 struct HaruTooltipContent: Equatable, Sendable {
   var title: String
   var description: String?

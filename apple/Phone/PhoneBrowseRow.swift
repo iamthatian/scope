@@ -1,10 +1,9 @@
 #if os(iOS)
-import SwiftUI
 import UIKit
 
 #if TASKS
 /// Resolve the visible outline in catalog order, sharing the active project
-/// index across branches. A flat ForEach gives the list a stable ID per row.
+/// index across branches. A flat list gives the list a stable ID per row.
 struct PhoneListEntry: Identifiable {
   let list: CollectionRecord
   let depth: Int
@@ -32,28 +31,16 @@ struct PhoneListEntry: Identifiable {
 }
 #endif
 
-/// UIKit owns each tap target. SwiftUI's List still supplies section spacing,
-/// swipe actions and presentation of the existing nested action menus.
-struct PhoneBrowseRow: UIViewRepresentable {
+@MainActor struct PhoneBrowseRow {
   let title: String
   let icon: String
-  let tint: Color
+  let tint: UIColor
   let selected: Bool
   var expanded = false
   var toggle: (() -> Void)?
   var editIcon: (() -> Void)?
   var editing = false
   let open: () -> Void
-
-  func makeUIView(context: Context) -> Row { Row() }
-  func updateUIView(_ row: Row, context: Context) {
-    row.configure(self, environment: context.environment)
-  }
-  func sizeThatFits(_ proposal: ProposedViewSize, uiView: Row, context: Context) -> CGSize? {
-    guard let width = proposal.width, width.isFinite else { return nil }
-    return CGSize(width: width, height: uiView.height(for: width))
-  }
-  static func dismantleUIView(_ view: Row, coordinator: ()) { view.invalidateHint() }
 
   final class Row: UIView {
     private let primary = UIButton(type: .custom)
@@ -63,9 +50,9 @@ struct PhoneBrowseRow: UIViewRepresentable {
     private var disclosure: UIButton?
     private var appearance: UIButton?
     private var value: PhoneBrowseRow?
-    private var environment = EnvironmentValues()
+    private weak var tooltip: TooltipCoordinator?
     private var hint: UUID?
-    private var rtl: Bool { environment.layoutDirection == .rightToLeft }
+    private var rtl: Bool { effectiveUserInterfaceLayoutDirection == .rightToLeft }
     private var outline: Bool { value?.editIcon != nil }
     private var labelStart: CGFloat { outline ? 58 : 36 }
     private var labelEnd: CGFloat { checkmark.isHidden ? 0 : checkmark.intrinsicContentSize.width + 8 }
@@ -86,14 +73,14 @@ struct PhoneBrowseRow: UIViewRepresentable {
     }
     required init?(coder: NSCoder) { nil }
 
-    func configure(_ row: PhoneBrowseRow, environment: EnvironmentValues) {
+    func configure(_ row: PhoneBrowseRow, tooltip: TooltipCoordinator?) {
       let previous = value
-      if previous?.title != row.title || previous?.expanded != row.expanded || !environment.isEnabled {
+      if previous?.title != row.title || previous?.expanded != row.expanded || !isUserInteractionEnabled {
         invalidateHint()
       }
       value = row
-      self.environment = environment
-      let color = UIColor(row.tint)
+      self.tooltip = tooltip
+      let color = row.tint
       let body = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traitCollection)
       title.font = row.selected
         ? UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 17, weight: .semibold), compatibleWith: traitCollection)
@@ -101,7 +88,7 @@ struct PhoneBrowseRow: UIViewRepresentable {
       title.numberOfLines = outline ? 1 : 0
       title.textAlignment = rtl ? .right : .left
       title.text = row.title
-      primary.isEnabled = environment.isEnabled
+      primary.isEnabled = isUserInteractionEnabled
       primary.isHidden = row.editing
       primary.accessibilityLabel = row.title
       primary.accessibilityTraits = row.selected ? [.button, .selected] : .button
@@ -123,7 +110,7 @@ struct PhoneBrowseRow: UIViewRepresentable {
           appearance = button
         }
         appearance?.setImage(image, for: .normal)
-        appearance?.isEnabled = environment.isEnabled
+        appearance?.isEnabled = isUserInteractionEnabled
         appearance?.tintColor = color
         appearance?.accessibilityLabel = String(localized: "Edit icon and color for \(row.title)")
       } else {
@@ -142,10 +129,10 @@ struct PhoneBrowseRow: UIViewRepresentable {
         let size = UIFont.preferredFont(forTextStyle: .caption2, compatibleWith: traitCollection).pointSize
         disclosure?.setImage(UIImage(systemName: "chevron.forward",
           withConfiguration: UIImage.SymbolConfiguration(pointSize: size, weight: .semibold)), for: .normal)
-        disclosure?.isEnabled = environment.isEnabled
+        disclosure?.isEnabled = isUserInteractionEnabled
         disclosure?.accessibilityLabel = row.expanded ? String(localized: "Collapse list") : String(localized: "Expand list")
         let transform = CGAffineTransform(rotationAngle: row.expanded ? (rtl ? -.pi / 2 : .pi / 2) : 0)
-        if previous?.title == row.title && previous?.expanded != row.expanded && !environment.accessibilityReduceMotion {
+        if previous?.title == row.title && previous?.expanded != row.expanded && !UIAccessibility.isReduceMotionEnabled {
           UIView.animate(withDuration: 0.16) { self.disclosure?.imageView?.transform = transform }
         } else { disclosure?.imageView?.transform = transform }
       } else {
@@ -187,8 +174,8 @@ struct PhoneBrowseRow: UIViewRepresentable {
     @objc private func changeAppearance() { value?.editIcon?() }
 
     @objc private func hover(_ gesture: UIHoverGestureRecognizer) {
-      guard let anchor = gesture.view, let coordinator = environment.haruTooltipCoordinator else { return }
-      if gesture.state == .began, environment.isEnabled, let label = anchor.accessibilityLabel {
+      guard let anchor = gesture.view, let coordinator = tooltip else { return }
+      if gesture.state == .began, isUserInteractionEnabled, let label = anchor.accessibilityLabel {
         invalidateHint()
         let id = UUID()
         hint = id
@@ -199,9 +186,209 @@ struct PhoneBrowseRow: UIViewRepresentable {
       }
     }
     func invalidateHint() {
-      if let hint { environment.haruTooltipCoordinator?.invalidateTrigger(id: hint) }
+      if let hint { tooltip?.invalidateTrigger(id: hint) }
       hint = nil
     }
   }
 }
 #endif
+
+final class PhoneDirectory: UITableViewController {
+  struct Entry {
+    let value: PhoneBrowseRow
+    var depth = 0
+    var menu: UIMenu?
+    var swipes: [UIContextualAction] = []
+    var draft: String?
+    var placeholder = ""
+    var commit: ((String?) -> Void)?
+    var record: Row?
+    init(_ value: PhoneBrowseRow) { self.value = value }
+  }
+
+  struct Section {
+    let title: String
+    var entries: [Entry] = []
+    var add: UIAction?
+  }
+
+  private var sections = [Section]()
+  private weak var tooltip: TooltipCoordinator?
+  private weak var library: AppModel?
+
+  func apply(_ sections: [Section], library: AppModel, tooltip: TooltipCoordinator?) {
+    loadViewIfNeeded()
+    self.library = library
+    self.tooltip = tooltip
+    self.sections = sections
+    if !tableView.visibleCells.contains(where: { ($0 as? Cell)?.field.isFirstResponder == true }) {
+      tableView.reloadData()
+    }
+    navigationController?.navigationBar.prefersLargeTitles = true
+  }
+
+  override func numberOfSections(in tableView: UITableView) -> Int { sections.count }
+  override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+    sections[section].entries.count
+  }
+  override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+    sections[section].title.isEmpty ? nil : sections[section].title
+  }
+  override func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
+    let group = sections[section]
+    guard let action = group.add else { return nil }
+    let title = UILabel()
+    title.text = group.title.uppercased()
+    title.font = .preferredFont(forTextStyle: .footnote)
+    title.textColor = .secondaryLabel
+    let add = UIButton(type: .system, primaryAction: action)
+    add.setTitle(nil, for: .normal)
+    add.accessibilityLabel = action.title
+    add.widthAnchor.constraint(equalToConstant: 44).isActive = true
+    let row = UIStackView(arrangedSubviews: [title, add])
+    row.directionalLayoutMargins = .init(top: 4, leading: 16, bottom: 4, trailing: 0)
+    row.isLayoutMarginsRelativeArrangement = true
+    return row
+  }
+  override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+    let entry = sections[indexPath.section].entries[indexPath.row]
+    let cell = tableView.dequeueReusableCell(withIdentifier: "entry") as? Cell ?? Cell(style: .default, reuseIdentifier: "entry")
+    cell.update(entry, tooltip: tooltip, library: library)
+    return cell
+  }
+  override func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath,
+                          point: CGPoint) -> UIContextMenuConfiguration? {
+    guard let menu = sections[indexPath.section].entries[indexPath.row].menu else { return nil }
+    return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in menu }
+  }
+  override func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+    let items = sections[indexPath.section].entries[indexPath.row].swipes
+    guard !items.isEmpty else { return nil }
+    let actions = UISwipeActionsConfiguration(actions: items)
+    actions.performsFirstActionWithFullSwipe = false
+    return actions
+  }
+
+  private final class Cell: UITableViewCell, UITextFieldDelegate {
+    private let row = PhoneBrowseRow.Row()
+    let field = UITextField()
+    private var commit: ((String?) -> Void)?
+    private var depth: CGFloat = 0
+    private var preview: PhoneRecordCell?
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+      super.init(style: style, reuseIdentifier: reuseIdentifier)
+      selectionStyle = .none
+      contentView.addSubview(row)
+      contentView.addSubview(field)
+      field.delegate = self
+      field.returnKeyType = .done
+      let cancel = UIButton(type: .system)
+      cancel.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
+      cancel.tintColor = .secondaryLabel
+      cancel.accessibilityLabel = String(localized: "Cancel")
+      cancel.addAction(UIAction { [weak self] _ in self?.finish(cancel: true) }, for: .touchUpInside)
+      cancel.frame.size = CGSize(width: 38, height: 40)
+      field.rightView = cancel
+      field.rightViewMode = .always
+    }
+    required init?(coder: NSCoder) { nil }
+    func update(_ entry: Entry, tooltip: TooltipCoordinator?, library: AppModel?) {
+      depth = CGFloat(entry.depth) * 14
+      row.configure(entry.value, tooltip: tooltip)
+      commit = entry.commit
+      field.isHidden = entry.draft == nil
+      field.text = entry.draft
+      field.placeholder = entry.placeholder
+      separatorInset.left = 52
+      if !field.isHidden {
+        DispatchQueue.main.async { [weak field] in if field?.isHidden == false { field?.becomeFirstResponder() } }
+      }
+      if let record = entry.record, let library {
+        let preview = preview ?? PhoneRecordCell(frame: .zero)
+        if preview.superview == nil { contentView.addSubview(preview) }
+        self.preview = preview
+        preview.bind(library, row: record, card: false, enabled: true, tooltip: tooltip, open: { _ in entry.value.open() })
+        row.isHidden = true
+      } else {
+        preview?.removeFromSuperview()
+        preview = nil
+        row.isHidden = false
+      }
+      setNeedsLayout()
+    }
+    override func systemLayoutSizeFitting(_ targetSize: CGSize, withHorizontalFittingPriority horizontal: UILayoutPriority,
+                                         verticalFittingPriority vertical: UILayoutPriority) -> CGSize {
+      if let preview {
+        let attributes = UICollectionViewLayoutAttributes(forCellWith: IndexPath(item: 0, section: 0))
+        attributes.size = CGSize(width: targetSize.width, height: 64)
+        return preview.preferredLayoutAttributesFitting(attributes).size
+      }
+      return CGSize(width: targetSize.width, height: max(44, row.height(for: targetSize.width - 32 - depth) + 12))
+    }
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      preview?.frame = contentView.bounds
+      let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
+      let frame = contentView.bounds.insetBy(dx: 16, dy: 0)
+      row.frame = CGRect(x: frame.minX + (rtl ? 0 : depth), y: 0, width: max(0, frame.width - depth), height: frame.height)
+      field.frame = CGRect(x: row.frame.minX + (rtl ? 0 : 58), y: 0, width: max(0, row.bounds.width - 58), height: frame.height)
+    }
+    override var keyCommands: [UIKeyCommand]? {
+      [UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(cancel))]
+    }
+    @objc private func cancel() { finish(cancel: true) }
+    private func finish(cancel: Bool) {
+      guard let commit, field.markedTextRange == nil else { return }
+      self.commit = nil
+      field.resignFirstResponder()
+      commit(cancel ? nil : field.text)
+    }
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool { finish(cancel: false); return false }
+    func textFieldDidEndEditing(_ textField: UITextField) { finish(cancel: false) }
+  }
+}
+
+final class PhoneTabPicker: UITableViewController, UISearchResultsUpdating {
+  private let options: [(String, String)]
+  private var filtered: [(String, String)]
+  private let selected: String
+  private let choose: (String) -> Void
+  init(_ options: [(String, String)], selected: String, choose: @escaping (String) -> Void) {
+    self.options = options
+    self.filtered = options
+    self.selected = selected
+    self.choose = choose
+    super.init(style: .insetGrouped)
+  }
+  required init?(coder: NSCoder) { nil }
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    title = String(localized: "Extra tab")
+    navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .cancel, primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
+    if options.count > 10 {
+      let search = UISearchController()
+      search.searchResultsUpdater = self
+      search.obscuresBackgroundDuringPresentation = false
+      navigationItem.searchController = search
+    }
+  }
+  func updateSearchResults(for searchController: UISearchController) {
+    let text = searchController.searchBar.text ?? ""
+    filtered = text.isEmpty ? options : options.filter { $0.1.localizedCaseInsensitiveContains(text) }
+    tableView.reloadData()
+  }
+  override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { filtered.count }
+  override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+    let cell = tableView.dequeueReusableCell(withIdentifier: "tab") ?? UITableViewCell(style: .default, reuseIdentifier: "tab")
+    var content = cell.defaultContentConfiguration()
+    content.text = filtered[indexPath.row].1
+    cell.contentConfiguration = content
+    cell.accessoryType = filtered[indexPath.row].0 == selected ? .checkmark : .none
+    return cell
+  }
+  override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+    choose(filtered[indexPath.row].0)
+    navigationController?.presentingViewController?.dismiss(animated: true)
+  }
+}

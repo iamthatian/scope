@@ -1,4 +1,5 @@
-import SwiftUI
+import Foundation
+import Observation
 
 #if os(macOS)
   import AppKit
@@ -230,75 +231,192 @@ final class HaruCommandRegistry {
   }
 }
 
-private struct HaruCommandRegistryKey: EnvironmentKey {
-  static let defaultValue: HaruCommandRegistry? = nil
-}
+// MARK: - Shared Native Keycap View
 
-extension EnvironmentValues {
-  var haruCommandRegistry: HaruCommandRegistry? {
-    get { self[HaruCommandRegistryKey.self] }
-    set { self[HaruCommandRegistryKey.self] = newValue }
-  }
-}
+#if os(macOS)
+  /// Reusable native keyboard shortcut keycap view shared between tooltips, command palettes,
+  /// shortcut settings, and custom menus.
+  final class HaruShortcutLabel: NSView {
+    var shortcut: HaruKeyboardShortcut {
+      didSet { rebuild() }
+    }
+    var compact: Bool {
+      didSet { rebuild() }
+    }
 
-// MARK: - Shared Keycap Component
+    private let stack = NSStackView()
 
-/// Reusable keyboard shortcut keycap view shared between tooltips, command palettes,
-/// shortcut settings, and custom menus.
-struct HaruShortcutLabel: View {
-  let shortcut: HaruKeyboardShortcut
-  var compact: Bool = false
+    init(_ shortcut: HaruKeyboardShortcut, compact: Bool = false) {
+      self.shortcut = shortcut
+      self.compact = compact
+      super.init(frame: .zero)
+      setup()
+      rebuild()
+    }
 
-  @Environment(\.colorSchemeContrast) private var contrast
+    convenience init(parsing raw: String, compact: Bool = false) {
+      self.init(HaruKeyboardShortcut(parsing: raw), compact: compact)
+    }
 
-  init(_ shortcut: HaruKeyboardShortcut, compact: Bool = false) {
-    self.shortcut = shortcut
-    self.compact = compact
-  }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  init(parsing raw: String, compact: Bool = false) {
-    self.shortcut = HaruKeyboardShortcut(parsing: raw)
-    self.compact = compact
-  }
+    private func setup() {
+      stack.orientation = .horizontal
+      stack.alignment = .centerY
+      stack.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(stack)
+      NSLayoutConstraint.activate([
+        stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+        stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+        stack.topAnchor.constraint(equalTo: topAnchor),
+        stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+      ])
+    }
 
-  var body: some View {
-    if !shortcut.isEmpty {
-      HStack(spacing: compact ? 2 : 3) {
-        ForEach(Array(shortcut.tokens.enumerated()), id: \.offset) { _, token in
-          if token.lowercased() == "then" || token == "/" {
-            Text(token)
-              .font(.system(size: 10.5, weight: .regular))
-              .foregroundStyle(HaruColors.textTertiary)
-              .padding(.horizontal, 1)
-          } else {
-            Text(token)
-              .font(.system(size: 11, weight: .medium))
-              .foregroundStyle(HaruColors.textSecondary)
-              .padding(.horizontal, token.count == 1 ? 4.5 : 5.5)
-              .padding(.vertical, 1.5)
-              .frame(minWidth: 18, minHeight: 17)
-              .background(
-                RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                  .fill(keycapFill)
-              )
-              .overlay(
-                RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                  .strokeBorder(keycapBorder, lineWidth: contrast == .increased ? 1 : 0.75)
-              )
+    override func viewDidChangeEffectiveAppearance() {
+      super.viewDidChangeEffectiveAppearance()
+      rebuild()
+    }
+
+    private func rebuild() {
+      for view in stack.arrangedSubviews {
+        stack.removeArrangedSubview(view)
+        view.removeFromSuperview()
+      }
+      stack.spacing = compact ? 2 : 3
+      isHidden = shortcut.isEmpty
+      setAccessibilityElement(true)
+      setAccessibilityRole(.staticText)
+      setAccessibilityLabel(shortcut.accessibilityDescription)
+
+      guard !shortcut.isEmpty else { return }
+      let increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+
+      for token in shortcut.tokens {
+        if token.lowercased() == "then" || token == "/" {
+          let label = NSTextField(labelWithString: token)
+          label.font = .systemFont(ofSize: 10.5, weight: .regular)
+          label.textColor = HaruColors.textTertiary
+          stack.addArrangedSubview(label)
+        } else {
+          let cap = NSView()
+          cap.wantsLayer = true
+          cap.translatesAutoresizingMaskIntoConstraints = false
+          effectiveAppearance.performAsCurrentDrawingAppearance {
+            cap.layer?.backgroundColor = HaruColors.surfaceKeycap.cgColor
+            cap.layer?.borderColor = (increasedContrast ? HaruColors.borderStrong : HaruColors.borderSubtle).cgColor
           }
+          cap.layer?.cornerRadius = 3.5
+          cap.layer?.borderWidth = increasedContrast ? 1 : 0.75
+
+          let label = NSTextField(labelWithString: token)
+          label.font = .systemFont(ofSize: 11, weight: .medium)
+          label.textColor = HaruColors.textSecondary
+          label.alignment = .center
+          label.translatesAutoresizingMaskIntoConstraints = false
+          cap.addSubview(label)
+
+          let padH: CGFloat = token.count == 1 ? 4.5 : 5.5
+          NSLayoutConstraint.activate([
+            cap.widthAnchor.constraint(greaterThanOrEqualToConstant: 18),
+            cap.heightAnchor.constraint(greaterThanOrEqualToConstant: 17),
+            label.leadingAnchor.constraint(equalTo: cap.leadingAnchor, constant: padH),
+            label.trailingAnchor.constraint(equalTo: cap.trailingAnchor, constant: -padH),
+            label.centerYAnchor.constraint(equalTo: cap.centerYAnchor),
+          ])
+          stack.addArrangedSubview(cap)
         }
       }
-      .fixedSize()
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel(shortcut.accessibilityDescription)
     }
   }
+#else
+  /// Reusable native keyboard shortcut keycap view shared between tooltips, command palettes,
+  /// shortcut settings, and custom menus.
+  final class HaruShortcutLabel: UIView {
+    var shortcut: HaruKeyboardShortcut {
+      didSet { rebuild() }
+    }
+    var compact: Bool {
+      didSet { rebuild() }
+    }
 
-  private var keycapFill: Color {
-    HaruColors.surfaceKeycap
-  }
+    private let stack = UIStackView()
 
-  private var keycapBorder: Color {
-    contrast == .increased ? HaruColors.borderStrong : HaruColors.borderSubtle
+    init(_ shortcut: HaruKeyboardShortcut, compact: Bool = false) {
+      self.shortcut = shortcut
+      self.compact = compact
+      super.init(frame: .zero)
+      setup()
+      rebuild()
+    }
+
+    convenience init(parsing raw: String, compact: Bool = false) {
+      self.init(HaruKeyboardShortcut(parsing: raw), compact: compact)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func setup() {
+      stack.axis = .horizontal
+      stack.alignment = .center
+      stack.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(stack)
+      NSLayoutConstraint.activate([
+        stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+        stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+        stack.topAnchor.constraint(equalTo: topAnchor),
+        stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+      ])
+    }
+
+    private func rebuild() {
+      for view in stack.arrangedSubviews {
+        stack.removeArrangedSubview(view)
+        view.removeFromSuperview()
+      }
+      stack.spacing = compact ? 2 : 3
+      isHidden = shortcut.isEmpty
+      isAccessibilityElement = true
+      accessibilityLabel = shortcut.accessibilityDescription
+
+      guard !shortcut.isEmpty else { return }
+      let increasedContrast = traitCollection.accessibilityContrast == .high
+
+      for token in shortcut.tokens {
+        if token.lowercased() == "then" || token == "/" {
+          let label = UILabel()
+          label.text = token
+          label.font = .systemFont(ofSize: 10.5, weight: .regular)
+          label.textColor = HaruColors.textTertiary
+          stack.addArrangedSubview(label)
+        } else {
+          let cap = UIView()
+          cap.translatesAutoresizingMaskIntoConstraints = false
+          cap.backgroundColor = HaruColors.surfaceKeycap
+          cap.layer.cornerRadius = 3.5
+          cap.layer.cornerCurve = .continuous
+          cap.layer.borderWidth = increasedContrast ? 1 : 0.75
+          cap.layer.borderColor = (increasedContrast ? HaruColors.borderStrong : HaruColors.borderSubtle).cgColor
+
+          let label = UILabel()
+          label.text = token
+          label.font = .systemFont(ofSize: 11, weight: .medium)
+          label.textColor = HaruColors.textSecondary
+          label.textAlignment = .center
+          label.translatesAutoresizingMaskIntoConstraints = false
+          cap.addSubview(label)
+
+          let padH: CGFloat = token.count == 1 ? 4.5 : 5.5
+          NSLayoutConstraint.activate([
+            cap.widthAnchor.constraint(greaterThanOrEqualToConstant: 18),
+            cap.heightAnchor.constraint(greaterThanOrEqualToConstant: 17),
+            label.leadingAnchor.constraint(equalTo: cap.leadingAnchor, constant: padH),
+            label.trailingAnchor.constraint(equalTo: cap.trailingAnchor, constant: -padH),
+            label.centerYAnchor.constraint(equalTo: cap.centerYAnchor),
+          ])
+          stack.addArrangedSubview(cap)
+        }
+      }
+    }
   }
-}
+#endif

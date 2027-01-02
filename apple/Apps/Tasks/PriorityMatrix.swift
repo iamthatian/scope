@@ -82,8 +82,8 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
   private let rules = ["Important · Due today or earlier", "Important · Later or undated",
     "Lower priority · Due today or earlier", "Lower priority · Later or undated"]
   private let compactRules = ["Important · Due", "Important · Later", "Low priority · Due", "Low priority · Later"]
-  private let colors = [boardColor(HaruColors.priorityHigh), boardColor(HaruColors.priorityLow),
-    boardColor(HaruColors.priorityMedium), boardColor(HaruColors.statusNeutral)]
+  private let colors = [HaruColors.priorityHigh, HaruColors.priorityLow,
+    HaruColors.priorityMedium, HaruColors.statusNeutral]
   private var columns = 2
   private var compact = false
   private var busy = false
@@ -295,7 +295,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
         group.addSubview(create)
       }
       let rule = NSTextField(wrappingLabelWithString: compact ? compactRules[i] : rules[i])
-      rule.textColor = boardColor(HaruColors.secondaryTone(opacity: 1))
+      rule.textColor = HaruColors.secondaryTone(opacity: 1)
       rule.font = .systemFont(ofSize: 10)
       let available = max(1, cellWidth - 2 * pad)
       let height = ceil((rule.stringValue as NSString).boundingRect(with: CGSize(width: available, height: 100),
@@ -489,7 +489,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
     line(task.name, titleSize, .labelColor)
     if !compact {
       let dates = TaskDates(row: task, scope: w.scope)
-      line(dates.summary, 12, dates.overdue ? boardColor(HaruColors.statusOverdue) : .secondaryLabelColor)
+      line(dates.summary, 12, dates.overdue ? HaruColors.statusOverdue : .secondaryLabelColor)
     }
     if let id = task.collectionID, w.group != id { line(w.catalog.label(id), 10, .secondaryLabelColor) }
     let top: CGFloat = compact ? 6 : 8
@@ -519,9 +519,9 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
       }
     }
     toggle.image = toggle.image?.withSymbolConfiguration(.init(pointSize: 16, weight: .regular))
-    toggle.contentTintColor = statePresentation.tint == .secondary
-      ? boardColor(HaruColors.secondaryTone(opacity: 0.65))
-      : boardColor(statePresentation.tint)
+    toggle.contentTintColor = statePresentation.tint == .secondaryLabelColor
+      ? HaruColors.secondaryTone(opacity: 0.65)
+      : statePresentation.tint
     toggle.frame = CGRect(x: inset - 2, y: round(firstLineMidY - 11), width: 22, height: 22)
     toggle.setAccessibilityLabel(statePresentation.accessibilityLabel)
     row.addSubview(toggle)
@@ -549,7 +549,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
       nativePreview: { [weak row] in
         guard let row,
           let image = NativeDragPreview.snapshot(of: row, padding: 10, cornerRadius: 7,
-            surface: boardColor(HaruColors.surfaceSidebar),
+            surface: HaruColors.surfaceSidebar,
             outline: NSColor.labelColor.withAlphaComponent(0.08),
             shadow: true, scale: row.window?.backingScaleFactor,
             appearance: row.effectiveAppearance)
@@ -808,7 +808,7 @@ final class PriorityMatrix: NSScrollView, DragPresentationSurface {
       let active = owner?.hover == index && owner?.drag.activeTaskIDs.isEmpty == true
       layer?.cornerRadius = 12
       effectiveAppearance.performAsCurrentDrawingAppearance {
-        layer?.backgroundColor = boardColor(HaruColors.surfaceSidebar).cgColor
+        layer?.backgroundColor = HaruColors.surfaceSidebar.cgColor
         layer?.borderColor = (active ? NSColor.controlAccentColor : NSColor.labelColor.withAlphaComponent(0.07)).cgColor
       }
       layer?.borderWidth = active ? 2 : 0.75

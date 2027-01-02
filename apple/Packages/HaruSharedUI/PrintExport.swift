@@ -1,19 +1,19 @@
 import CoreText
+import Foundation
 import PDFKit
-import SwiftUI
 import UniformTypeIdentifiers
 
-struct PrintDocument: FileDocument {
-  static let readableContentTypes: [UTType] = [.pdf]
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
+
+struct PrintDocument {
   let data: Data
-  init(configuration: ReadConfiguration) throws {
-    guard let data = configuration.file.regularFileContents else {
-      throw CocoaError(.fileReadCorruptFile)
-    }
+
+  init(data: Data) {
     self.data = data
-  }
-  func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-    FileWrapper(regularFileWithContents: data)
   }
 
   init(_ pages: [(String, String)]) throws {
@@ -47,59 +47,7 @@ struct PrintDocument: FileDocument {
     context.closePDF()
     data = buffer as Data
   }
-}
-private final class PrintState: ObservableObject {
-  @Published var exporting = false
-  @Published var message: String?
-  var document: PrintDocument?
-}
-struct PrintExport<Record: Entity>: View {
-  let rows: [Record]
-  @StateObject private var state = PrintState()
-  var body: some View {
-    HStack {
-      HaruButton("Export text PDF…") {
-        do {
-          state.document = try make()
-          state.exporting = true
-        } catch { state.message = error.localizedDescription }
-      }
-      HaruButton("Print…") {
-        do {
-          let file = try make()
-          #if os(macOS)
-            guard let pdf = PDFDocument(data: file.data),
-              let op = pdf.printOperation(
-                for: .shared, scalingMode: .pageScaleDownToFit, autoRotate: true)
-            else { throw CocoaError(.fileReadCorruptFile) }
-            op.run()
-          #else
-            let controller = UIPrintInteractionController.shared
-            controller.printingItem = file.data
-            controller.present(animated: true)
-          #endif
-        } catch { state.message = error.localizedDescription }
-      }
-    }.buttonStyle(.haru(.secondary, scale: .compact)).disabled(rows.isEmpty)
-      .fileExporter(
-        isPresented: $state.exporting, document: state.document, contentType: .pdf,
-        defaultFilename: "Haru " + Record.domain.rawValue
-      ) { result in
-        state.document = nil
-        if case .failure(let error) = result { state.message = error.localizedDescription }
-      }
-    if let message = state.message { Text(message).foregroundStyle(HaruColors.destructive) }
-  }
-  func make() throws -> PrintDocument {
-    try PrintDocument(
-      rows.map { row in
-        let title = (row as? Entry)?.date.formatted(date: .long, time: .shortened) ?? row.name
-        return (title, row.body)
-      })
-  }
-}
 
-extension PrintDocument {
   static func pages<Record: Entity>(for rows: [Record]) -> [(String, String)] {
     rows.map { row in
       let title = (row as? Entry)?.date.formatted(date: .long, time: .shortened) ?? row.name
@@ -123,3 +71,146 @@ extension PrintDocument {
     #endif
   }
 }
+
+#if os(macOS)
+  @MainActor
+  final class PrintExport<Record: Entity>: NSStackView {
+    private let rows: [Record]
+    private let messageLabel = SettingsUI.label("", font: HaruTypography.supporting, color: HaruColors.destructive)
+
+    init(rows: [Record]) {
+      self.rows = rows
+      super.init(frame: .zero)
+      orientation = .vertical
+      alignment = .leading
+      spacing = 8
+      translatesAutoresizingMaskIntoConstraints = false
+
+      let buttons = NSStackView()
+      buttons.orientation = .horizontal
+      buttons.spacing = 8
+
+      let exportButton = SettingsUI.button(String(localized: "Export text PDF…")) { [weak self] in
+        self?.exportPDF()
+      }
+      exportButton.isEnabled = !rows.isEmpty
+
+      let printButton = SettingsUI.button(String(localized: "Print…")) { [weak self] in
+        self?.printNow()
+      }
+      printButton.isEnabled = !rows.isEmpty
+
+      buttons.addArrangedSubview(exportButton)
+      buttons.addArrangedSubview(printButton)
+      addArrangedSubview(buttons)
+
+      messageLabel.isHidden = true
+      addArrangedSubview(messageLabel)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func exportPDF() {
+      do {
+        let doc = try PrintDocument(PrintDocument.pages(for: rows))
+        SettingsUI.exportData(
+          from: self,
+          data: doc.data,
+          filename: "Haru " + Record.domain.rawValue + ".pdf",
+          type: .pdf
+        ) { [weak self] result in
+          if case .failure(let error) = result {
+            self?.showMessage(error.localizedDescription)
+          }
+        }
+      } catch {
+        showMessage(error.localizedDescription)
+      }
+    }
+
+    private func printNow() {
+      do {
+        try PrintDocument.printRows(rows)
+        showMessage(nil)
+      } catch {
+        showMessage(error.localizedDescription)
+      }
+    }
+
+    private func showMessage(_ text: String?) {
+      messageLabel.stringValue = text ?? ""
+      messageLabel.isHidden = (text ?? "").isEmpty
+    }
+  }
+#else
+  @MainActor
+  final class PrintExport<Record: Entity>: UIStackView {
+    private let rows: [Record]
+    private let messageLabel = SettingsUI.label("", font: HaruTypography.supporting, color: HaruColors.destructive)
+
+    init(rows: [Record]) {
+      self.rows = rows
+      super.init(frame: .zero)
+      axis = .vertical
+      alignment = .fill
+      spacing = 8
+      translatesAutoresizingMaskIntoConstraints = false
+
+      let buttons = UIStackView()
+      buttons.axis = .horizontal
+      buttons.spacing = 8
+      buttons.distribution = .fillProportionally
+
+      let exportButton = SettingsUI.button(String(localized: "Export text PDF…")) { [weak self] in
+        self?.exportPDF()
+      }
+      exportButton.isEnabled = !rows.isEmpty
+
+      let printButton = SettingsUI.button(String(localized: "Print…")) { [weak self] in
+        self?.printNow()
+      }
+      printButton.isEnabled = !rows.isEmpty
+
+      buttons.addArrangedSubview(exportButton)
+      buttons.addArrangedSubview(printButton)
+      addArrangedSubview(buttons)
+
+      messageLabel.isHidden = true
+      addArrangedSubview(messageLabel)
+    }
+
+    required init(coder: NSCoder) { fatalError("Programmatic print export") }
+
+    private func exportPDF() {
+      do {
+        let doc = try PrintDocument(PrintDocument.pages(for: rows))
+        SettingsUI.exportData(
+          from: self,
+          data: doc.data,
+          filename: "Haru " + Record.domain.rawValue + ".pdf",
+          type: .pdf
+        ) { [weak self] result in
+          if case .failure(let error) = result {
+            self?.showMessage(error.localizedDescription)
+          }
+        }
+      } catch {
+        showMessage(error.localizedDescription)
+      }
+    }
+
+    private func printNow() {
+      do {
+        try PrintDocument.printRows(rows)
+        showMessage(nil)
+      } catch {
+        showMessage(error.localizedDescription)
+      }
+    }
+
+    private func showMessage(_ text: String?) {
+      messageLabel.text = text
+      messageLabel.isHidden = (text ?? "").isEmpty
+    }
+  }
+#endif

@@ -1,5 +1,9 @@
 #if TASKS || JOURNAL || NOTES
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 // A document grows with its contents. The timeline has a virtual extent and
 // mounts only the visible slice, so its backing layer stays viewport-sized.
@@ -17,22 +21,11 @@ struct TimelineExtent {
   let changed: (CGPoint) -> Void
 }
 
-struct TaskViewport<Content: View> {
-  var timeline: TimelineExtent? = nil
-  #if os(macOS)
-  var documentOrigin: CGFloat? = nil
-  #endif
-  @ViewBuilder var content: () -> Content
-}
-
 #if os(macOS)
-import AppKit
 @MainActor final class TaskViewportPosition {
   var offset = CGPoint.zero
 }
-extension EnvironmentValues {
-  @Entry var taskViewportPosition: TaskViewportPosition? = nil
-}
+
 extension CALayer {
   static func sidebarTranslation(from start: CGFloat, to end: CGFloat) -> CABasicAnimation {
     let slide = CABasicAnimation(keyPath: "transform.translation.x")
@@ -49,35 +42,17 @@ extension CALayer {
   }
 }
 
-private final class FlippedDocument: NSView {
+final class FlippedDocument: NSView {
   override var isFlipped: Bool { true }
 }
 
-extension TaskViewport: NSViewControllerRepresentable {
-  func makeNSViewController(context: Context) -> TaskViewportController { TaskViewportController() }
-  func updateNSViewController(_ controller: TaskViewportController, context: Context) {
-    controller.position = context.environment.taskViewportPosition
-    controller.update(content(), environment: context.environment, timeline: timeline)
-    if let documentOrigin {
-      controller.moveDocument(to: documentOrigin, reduceMotion: context.environment.accessibilityReduceMotion)
-    }
-  }
-}
 typealias TaskViewportBase = NSViewController
 #else
-import UIKit
-extension TaskViewport: UIViewControllerRepresentable {
-  func makeUIViewController(context: Context) -> TaskViewportController { TaskViewportController() }
-  func updateUIViewController(_ controller: TaskViewportController, context: Context) {
-    controller.update(content(), environment: context.environment, timeline: timeline)
-  }
-}
 typealias TaskViewportBase = UIViewController
 #endif
 
 final class TaskViewportController: TaskViewportBase {
   private var timeline: TimelineExtent?
-  private var measuredWidth: CGFloat?
   private var height: CGFloat = 1
   private var pending: CGPoint?
   private var initialOffset: CGPoint?
@@ -122,7 +97,7 @@ final class TaskViewportController: TaskViewportBase {
     layer.slideFromPreviousOrigin(previous - origin)
   }
 
-  private let host = NSHostingController(rootView: AnyView(EmptyView()))
+  let canvas = FlippedDocument()
 
   override func loadView() {
     view = scroll
@@ -131,10 +106,7 @@ final class TaskViewportController: TaskViewportBase {
     scroll.autohidesScrollers = true
     scroll.automaticallyAdjustsContentInsets = false
     scroll.documentView = document
-    host.sizingOptions = []
-    host.safeAreaRegions = []
-    addChild(host)
-    document.addSubview(host.view)
+    document.addSubview(canvas)
     scroll.contentView.postsBoundsChangedNotifications = true
     NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
       name: NSView.boundsDidChangeNotification, object: scroll.contentView)
@@ -147,13 +119,14 @@ final class TaskViewportController: TaskViewportBase {
 
   @objc private func scrolled() { report(scroll.contentView.bounds.origin) }
   private var viewport: CGSize { scroll.contentView.bounds.size }
-  private func move(_ point: CGPoint) {
+  func scrollTo(_ point: CGPoint) {
     scroll.contentView.scroll(to: point)
     scroll.reflectScrolledClipView(scroll.contentView)
   }
+  private func move(_ point: CGPoint) { scrollTo(point) }
   #else
   let scroll = UIScrollView()
-  private let host = UIHostingController(rootView: AnyView(EmptyView()))
+  let canvas = UIView()
 
   override func loadView() {
     view = scroll
@@ -161,11 +134,7 @@ final class TaskViewportController: TaskViewportBase {
     scroll.keyboardDismissMode = .interactive
     scroll.showsHorizontalScrollIndicator = false
     scroll.delegate = self
-    host.safeAreaRegions = []
-    host.view.backgroundColor = .clear
-    addChild(host)
-    scroll.addSubview(host.view)
-    host.didMove(toParent: self)
+    scroll.addSubview(canvas)
   }
 
   override func viewDidLayoutSubviews() {
@@ -174,12 +143,12 @@ final class TaskViewportController: TaskViewportBase {
   }
 
   private var viewport: CGSize { scroll.bounds.size }
-  private func move(_ point: CGPoint) { scroll.setContentOffset(point, animated: false) }
+  func scrollTo(_ point: CGPoint) { scroll.setContentOffset(point, animated: false) }
+  private func move(_ point: CGPoint) { scrollTo(point) }
   #endif
 
-  func update(_ content: some View, environment: EnvironmentValues, timeline extent: TimelineExtent?) {
+  func update(timeline extent: TimelineExtent?) {
     _ = view
-    let wasTimeline = timeline != nil
     if timeline == nil, let extent { initialOffset = extent.slice.origin }
     timeline = extent
     if extent?.zoom != nil {
@@ -197,28 +166,18 @@ final class TaskViewportController: TaskViewportBase {
       scroll.horizontalScrollElasticity = .none
       scroll.verticalScrollElasticity = .none
       #endif
-      host.rootView = AnyView(content.environment(\.self, environment))
-    } else {
-      host.rootView = AnyView(content.frame(maxWidth: .infinity, alignment: .topLeading)
-        .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { [weak self] value in
-          guard let self, height != ceil(value) else { return }
-          height = ceil(value)
-          layoutDocument()
-        }
-        .environment(\.self, environment))
-      if wasTimeline { measuredWidth = nil }
     }
+    layoutDocument()
+  }
+
+  func setDocumentHeight(_ value: CGFloat) {
+    height = ceil(value)
     layoutDocument()
   }
 
   private func layoutDocument() {
     let visible = viewport
     guard visible.width > 0, visible.height > 0 else { return }
-    if timeline == nil, measuredWidth != visible.width {
-      measuredWidth = visible.width
-      height = ceil(host.sizeThatFits(in: CGSize(width: visible.width, height: 1)).height)
-    }
     let size = timeline?.size ?? CGSize(width: visible.width, height: max(height, visible.height))
     #if os(macOS)
     if document.frame.size != size { document.setFrameSize(size) }
@@ -226,7 +185,7 @@ final class TaskViewportController: TaskViewportBase {
     if scroll.contentSize != size { scroll.contentSize = size }
     #endif
     let frame = timeline?.slice ?? CGRect(x: 0, y: 0, width: visible.width, height: height)
-    if host.view.frame != frame { host.view.frame = frame }
+    if canvas.frame != frame { canvas.frame = frame }
     if let point = initialOffset {
       initialOffset = nil
       move(point)
@@ -250,6 +209,7 @@ final class TaskViewportController: TaskViewportBase {
     }
   }
 }
+
 #if os(iOS)
 extension TaskViewportController: UIScrollViewDelegate {
   func scrollViewDidScroll(_ scrollView: UIScrollView) { report(scrollView.contentOffset) }

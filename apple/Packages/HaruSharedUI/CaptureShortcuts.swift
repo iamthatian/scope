@@ -1,5 +1,5 @@
 import AppIntents
-import SwiftUI
+import Foundation
 
 struct SaveCaptureIntent: AppIntent {
   static var title: LocalizedStringResource = "Save a capture draft"
@@ -39,19 +39,6 @@ struct CaptureShortcuts: AppShortcutsProvider {
     AppShortcut(
       intent: SaveCaptureIntent(), phrases: ["Save a draft in \(.applicationName)"],
       shortTitle: "Save Draft", systemImageName: "tray")
-  }
-}
-extension View {
-  func captureShortcuts<R: Entity>(_ w: Library<R>) -> some View {
-    func consume() {
-      guard !Privacy.shared.locked, UserDefaults.standard.bool(forKey: OpenCaptureIntent.flag)
-      else { return }
-      UserDefaults.standard.removeObject(forKey: OpenCaptureIntent.flag)
-      w.exchanging = true
-    }
-    return onAppear { consume() }.onReceive(
-      NotificationCenter.default.publisher(for: OpenCaptureIntent.opened)
-    ) { _ in consume() }
   }
 }
 

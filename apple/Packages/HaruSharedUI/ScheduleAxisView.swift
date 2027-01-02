@@ -1,7 +1,12 @@
 #if TASKS
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
-struct ScheduleAxisView: View {
+
+@MainActor struct ScheduleAxisView: Equatable {
   let axis: ScheduleAxis
   let left: CGFloat
   let zoom: ScheduleZoom
@@ -10,31 +15,21 @@ struct ScheduleAxisView: View {
 
   // Translate an overscanned strip at native scroll precision. Only month
   // titles stick to the leading edge and need a fresh position every frame.
-  var body: some View {
-    GeometryReader { geometry in
-      let step: CGFloat = 384
-      let start = floor(left / step) * step - 40
-      ZStack(alignment: .topLeading) {
-        ScheduleAxisStrip(axis: axis, left: start, zoom: zoom, weekends: weekends, header: header)
-          .equatable()
-          .frame(width: geometry.size.width + step + 80, height: geometry.size.height)
-          .offset(x: start - left)
-        if header {
-          ScheduleDrawing { _, size, _ in
-            for title in titles(width: size.width) {
-              let text = NSAttributedString(string: title.text, attributes: [
-                .font: ChartFont.systemFont(ofSize: 11, weight: .semibold),
-                .foregroundColor: ChartColor(Color.primary)
-              ])
-              if text.size().width <= title.available {
-                text.draw(at: CGPoint(x: title.x + 5, y: 10 - text.size().height / 2))
-              }
-            }
+  func drawing() -> NativeDrawing {
+    NativeDrawing { context, size, _ in
+      ScheduleAxisStrip(axis: axis, left: left, zoom: zoom, weekends: weekends, header: header).paint(context, size)
+      if header {
+        for title in titles(width: size.width) {
+          let text = NSAttributedString(string: title.text, attributes: [
+            .font: ChartFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: HaruColors.textPrimary
+          ])
+          if text.size().width <= title.available {
+            text.draw(at: CGPoint(x: title.x + 5, y: 10 - text.size().height / 2))
           }
-          .frame(width: geometry.size.width, height: 20)
         }
       }
-    }.clipped().allowsHitTesting(false)
+    }
   }
 
   private struct Title {
@@ -60,7 +55,7 @@ struct ScheduleAxisView: View {
   }
 }
 
-private struct ScheduleAxisStrip: View, Equatable {
+private struct ScheduleAxisStrip: Equatable {
   let axis: ScheduleAxis
   let left: CGFloat
   let zoom: ScheduleZoom
@@ -74,33 +69,31 @@ private struct ScheduleAxisStrip: View, Equatable {
   }
 
   private struct Drawing {
-    var weekends = Path()
-    var major = Path()
-    var minor = Path()
-    var today = Path()
+    var weekends = CGMutablePath()
+    var major = CGMutablePath()
+    var minor = CGMutablePath()
+    var today = CGMutablePath()
     var ticks: [Tick] = []
   }
 
-  var body: some View {
-    ScheduleDrawing { context, size, _ in
+  func paint(_ context: CGContext, _ size: CGSize) {
       let drawing = drawing(in: size)
-      func paint(_ path: Path, _ color: Color) {
-        context.setFillColor(ChartColor(color).cgColor)
-        context.addPath(path.cgPath)
+      func paint(_ path: CGPath, _ color: HaruColors.Native) {
+        context.setFillColor(color.cgColor)
+        context.addPath(path)
         context.fillPath()
       }
       paint(drawing.weekends, HaruColors.secondaryTone(opacity: 0.035))
       paint(drawing.minor, HaruColors.primaryTone(opacity: 0.035))
       paint(drawing.major, HaruColors.primaryTone(opacity: 0.095))
-      paint(drawing.today, Kind.tasks.tint.opacity(header ? 0.16 : 0.68))
+      paint(drawing.today, Kind.tasks.tint.withAlphaComponent(header ? 0.16 : 0.68))
       for tick in drawing.ticks {
         let text = NSAttributedString(string: tick.text, attributes: [
           .font: ChartFont.systemFont(ofSize: 11, weight: tick.today ? .bold : .regular),
-          .foregroundColor: ChartColor(tick.today ? Kind.tasks.tint : Color.secondary)
+          .foregroundColor: (tick.today ? Kind.tasks.tint : HaruColors.textSecondary)
         ])
         text.draw(at: CGPoint(x: tick.x - text.size().width / 2, y: 29 - text.size().height / 2))
       }
-    }
   }
 
   private func drawing(in size: CGSize) -> Drawing {
@@ -130,7 +123,7 @@ private struct ScheduleAxisStrip: View, Equatable {
           let cx = center
           if isToday {
             result.today.addRoundedRect(in: CGRect(x: cx - width/2, y: 20, width: width, height: 19),
-              cornerSize: CGSize(width: 6, height: 6))
+              cornerWidth: 6, cornerHeight: 6)
           }
           let label = annual ? day.formatted(.dateTime.month(.abbreviated)) :
             zoom == .week && axis.unit >= 60 ? day.formatted(.dateTime.weekday(.abbreviated).day()) :

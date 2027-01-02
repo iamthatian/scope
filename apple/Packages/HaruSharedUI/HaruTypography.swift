@@ -1,96 +1,41 @@
-import SwiftUI
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
 
 /// SF Pro typography tokens shared across macOS and iOS.
 /// iOS tokens use semantic text styles so they scale automatically with Dynamic Type.
 enum HaruTypography {
   static let compactControlSize: CGFloat = 12.5
 
-  static var pageTitle: Font {
-    #if os(macOS)
-      .system(size: 25, weight: .semibold)
-    #else
-      .title.weight(.semibold)
-    #endif
-  }
+  #if os(macOS)
+    static var pageTitle: NSFont { .systemFont(ofSize: 25, weight: .semibold) }
+    static var compactControl: NSFont { .systemFont(ofSize: compactControlSize, weight: .regular) }
+    static var compactControlMedium: NSFont { .systemFont(ofSize: compactControlSize, weight: .medium) }
+    static var input: NSFont { .systemFont(ofSize: 13, weight: .regular) }
+    static var controlMedium: NSFont { .systemFont(ofSize: 13, weight: .medium) }
+    static var supporting: NSFont { .systemFont(ofSize: 11.5, weight: .regular) }
+    static var propertyLabel: NSFont { .systemFont(ofSize: 12.5, weight: .regular) }
+    static var sectionCaption: NSFont { .systemFont(ofSize: 12, weight: .medium) }
+    static var body: NSFont { .systemFont(ofSize: 13.5, weight: .regular) }
+    static var inlineTitle: NSFont { .systemFont(ofSize: 15, weight: .semibold) }
+  #else
+    private static func preferred(_ style: UIFont.TextStyle, weight: UIFont.Weight) -> UIFont {
+      let descriptor = UIFontDescriptor.preferredFontDescriptor(withTextStyle: style)
+        .addingAttributes([.traits: [UIFontDescriptor.TraitKey.weight: weight]])
+      return UIFont(descriptor: descriptor, size: 0)
+    }
 
-  /// Compact control text (12-13 pt on macOS, ~15 pt Dynamic Type on iOS).
-  static var compactControl: Font {
-    #if os(macOS)
-      .system(size: compactControlSize, weight: .regular)
-    #else
-      .subheadline
-    #endif
-  }
-
-  /// Compact control text with medium emphasis (active segments, compact buttons).
-  static var compactControlMedium: Font {
-    #if os(macOS)
-      .system(size: compactControlSize, weight: .medium)
-    #else
-      .subheadline.weight(.medium)
-    #endif
-  }
-
-  /// Standard control and input text (13-14 pt on macOS, ~16 pt Dynamic Type on iOS).
-  static var input: Font {
-    #if os(macOS)
-      .system(size: 13, weight: .regular)
-    #else
-      .callout
-    #endif
-  }
-
-  /// Standard control label with medium emphasis (buttons, active triggers).
-  static var controlMedium: Font {
-    #if os(macOS)
-      .system(size: 13, weight: .medium)
-    #else
-      .callout.weight(.medium)
-    #endif
-  }
-
-  /// Supporting text: captions, field errors, shortcuts, metadata hints.
-  static var supporting: Font {
-    #if os(macOS)
-      .system(size: 11.5, weight: .regular)
-    #else
-      .footnote
-    #endif
-  }
-
-  /// Property row labels in inspectors.
-  static var propertyLabel: Font {
-    #if os(macOS)
-      .system(size: 12.5, weight: .regular)
-    #else
-      .subheadline
-    #endif
-  }
-
-  /// Section labels inside popovers and inspectors.
-  static var sectionCaption: Font {
-    #if os(macOS)
-      .system(size: 12, weight: .medium)
-    #else
-      .footnote.weight(.medium)
-    #endif
-  }
-
-  /// Multiline body text inside text areas and quick capture.
-  static var body: Font {
-    #if os(macOS)
-      .system(size: 13.5, weight: .regular)
-    #else
-      .body
-    #endif
-  }
-
-  /// Inline editable document / project / task titles.
-  static var inlineTitle: Font {
-    #if os(macOS)
-      .system(size: 15, weight: .semibold)
-    #else
-      .title3.weight(.semibold)
-    #endif
-  }
+    static var pageTitle: UIFont { preferred(.title1, weight: .semibold) }
+    static var compactControl: UIFont { .preferredFont(forTextStyle: .subheadline) }
+    static var compactControlMedium: UIFont { preferred(.subheadline, weight: .medium) }
+    static var input: UIFont { .preferredFont(forTextStyle: .callout) }
+    static var controlMedium: UIFont { preferred(.callout, weight: .medium) }
+    static var supporting: UIFont { .preferredFont(forTextStyle: .footnote) }
+    static var propertyLabel: UIFont { .preferredFont(forTextStyle: .subheadline) }
+    static var sectionCaption: UIFont { preferred(.footnote, weight: .medium) }
+    static var body: UIFont { .preferredFont(forTextStyle: .body) }
+    static var inlineTitle: UIFont { preferred(.title3, weight: .semibold) }
+  #endif
 }

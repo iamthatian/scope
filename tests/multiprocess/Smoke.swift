@@ -31,7 +31,9 @@ import PDFKit
         let picker = EditorSuggestions()
         picker.configure(library, id: note.id)
         picker.selection = { (editor.string, editor.selectedRange()) }
-        picker.position = { [weak picker] in picker?.present(editor) }
+        picker.position = { [weak picker] in
+          picker?.present(editor, caretRect: editor.caretSelectionRect(for: editor.selectedRange()))
+        }
         picker.apply = { _ = editor.applyEdit($0) }
         picker.changed()
         precondition(container.subviews.count == 2 && window.firstResponder === editor)
@@ -69,23 +71,28 @@ import PDFKit
         library.create("Report !1 내일 오후 3시 for 45min remind me 10min before")
         let reopened = AppModel()
         guard let task = reopened.items.first(where: { $0.title == "Report" }),
-          let planned = task.planned, let reminder = task.reminder else {
+          let planned = task.taskDate?.start, let reminder = task.reminder else {
           fatalError(library.error ?? "Missing task details")
         }
-        precondition(task.priority == 3 && task.duration == 45)
+        precondition(task.priority == 3 && task.taskDate?.reservedMinutes == 45 && task.estimate == nil)
         precondition(Calendar.current.isDateInTomorrow(planned))
         precondition(planned.timeIntervalSince(reminder) == 600)
         library.create("Weekly cada lunes a las 15:30 recuérdame 10 minutos antes")
         guard let weekly = AppModel().items.first(where: { $0.title == "Weekly" }),
-          let start = weekly.planned, let alert = weekly.reminder else {
+          let start = weekly.taskDate?.start, let alert = weekly.reminder else {
           fatalError(library.error ?? "Missing recurring task")
         }
         precondition(weekly.recurrence?.unit == "week" && weekly.recurrence?.days == 1)
         precondition(Calendar.current.component(.weekday, from: start) == 2)
         precondition(start.timeIntervalSince(alert) == 600)
-        library.ignoredInput = [5]
-        library.create("Read tomorrow !low")
-        precondition(AppModel().items.contains { $0.title == "Read tomorrow" && $0.priority == 1 })
+        let title = "Read tomorrow !low"
+        let dismissed = InputPlan.read(title, .tasks, "capture", [], dismissed: [5])!
+        var read = Todo(title: title)
+        dismissed.apply(to: &read)
+        library.save(read)
+        precondition(AppModel().items.contains {
+          $0.id == read.id && $0.title == "Read tomorrow" && $0.priority == 1 && $0.taskDate == nil
+        })
         print("PASS native task capture, dismissal, Korean completion and persisted metadata")
         return
       }
@@ -235,14 +242,18 @@ import PDFKit
       library.browse(.trash)
       precondition(!library.canCapture)
       library.create()
-      precondition(library.scope == .inbox && library.canCapture)
+      precondition(library.composer.isPresented && library.composer.effectiveProjectID == nil)
+      library.composer.dismiss()
       library.browse(.upcoming)
-      library.upcomingDate = Calendar.current.date(byAdding: .day, value: 4, to: library.earliestUpcoming)!
-      let planned = library.captureDate
-      library.create("one\ntwo\nthree")
-      precondition(library.proposing && library.proposed.count == 3)
-      library.captureRows(library.proposed)
-      precondition(library.visible.count == 3 && library.visible.allSatisfy { $0.planned == planned })
+      precondition(library.canCapture)
+      let planned = Calendar.current.date(byAdding: .day, value: 4, to: library.earliestUpcoming)!
+      let context = TaskCreationContext(origin: .upcoming, taskDate: TaskDate(planned))
+      let proposal = HaruClipboardPlanner.plan(.init(destination: .taskList, plainText: "one\ntwo\nthree"))
+      precondition(proposal?.tasks?.map(\.title) == ["one", "two", "three"])
+      for task in proposal!.tasks! {
+        precondition(library.createInlineTask(task.title, context: context))
+      }
+      precondition(library.visible.count == 3 && library.visible.allSatisfy { $0.taskDate == TaskDate(planned) })
       precondition(library.sections.count == 1 && library.sections[0].day == Calendar.current.startOfDay(for: planned))
       let upcomingIDs = library.visible.map(\.id)
       for mode in [ReviewView.board, .timeline, .matrix, .dependencies] {
@@ -354,7 +365,13 @@ import PDFKit
       precondition(library.scope == .all && library.showingDetail)
       library.endSelection()
       library.searchActive = true
+      #if TASKS
+      // Tasks keeps edits in the current view. Opening search results as a
+      // separate destination records the previous view and its search focus.
+      library.openNamedView("smoke.search", criteria: SearchFilter(text: "unmatched test query"))
+      #else
       library.query = "unmatched test query"
+      #endif
       library.searchActive = false
       library.travel(back: true, in: library.visible)
       precondition(library.query.isEmpty && library.searchActive)
@@ -404,6 +421,7 @@ import PDFKit
         let pdf = PDFDocument(data: printed.data)!
         precondition(pdf.pageCount > 1 && pdf.string!.contains("Final marker"))
         let portable = try library.markdown([library.item(row.id)!])
+        try checkMarkdownExport()
         let folder = portable.folder().fileWrappers!
         precondition(folder["media"]?.fileWrappers?.count == 2)
         precondition(portable.pages.count == 1 && portable.pages[0].text.contains("](media/"))
@@ -519,9 +537,10 @@ import PDFKit
           precondition(library.visible.first?.id == row.id)
           precondition(library.items.count == 3)
           library.browse(.today)
-          library.create("1. first\n- second")
-          precondition(library.proposing && library.proposed == ["first", "second"])
-          library.captureRows(library.proposed)
+          library.pendingBulkPaste = HaruClipboardPlanner.plan(
+            .init(destination: .taskList, plainText: "1. first\n- second"))
+          precondition(library.pendingBulkPaste?.tasks?.map(\.title) == ["first", "second"])
+          precondition(library.confirmPendingBulkPaste())
           precondition(library.visible.count == 2)
           let added = library.visible.first!
           library.toggle(added)
@@ -529,7 +548,7 @@ import PDFKit
           library.undoToggle()
           precondition(library.visible.count == 2)
           let current = library.item(added.id)!
-          let anchor = current.planned!
+          let anchor = current.taskDate!.start
           let calendarPanel = AppleCalendar()
           calendarPanel.span = .week
           precondition(calendarPanel.days.count == 7 && !calendarPanel.connected)
@@ -585,9 +604,7 @@ import PDFKit
           precondition(library.visible.count == 1)
           library.duplicate(library.visible.first!)
           precondition(library.items.count == 6)
-          library.subtaskParent = added.id
-          library.subtaskTitle = "Child"
-          library.addSubtask()
+          precondition(library.createRelatedTask(title: "Child", from: library.item(added.id)!, kind: .subtask))
           precondition(library.item(library.selected)?.parentID == added.id.uuidString)
         #else
           library.history = true
@@ -635,12 +652,13 @@ import PDFKit
           let parent = library.items.last!
           library.save(Todo(title: "Child", parentID: parent.id.uuidString))
           let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date())!
-          library.update(parent.id) { $0.date = tomorrow }
-          library.update(parent.id) { $0.planned = Date() }
-          library.update(parent.id) { $0.duration = 25 }
+          library.update(parent.id) {
+            $0.taskDate = TaskDate(.now, end: tomorrow)
+            $0.estimate = 25
+          }
           library.browse(.today)
           precondition(library.visible.first?.id == parent.id)
-          library.update(parent.id) { $0.start = tomorrow }
+          library.update(parent.id) { $0.taskDate = TaskDate(tomorrow) }
           precondition(library.visible.isEmpty)
         #endif
       }
@@ -651,7 +669,8 @@ import PDFKit
         library.browse(.upcoming)
         let parent = library.visible.first!
         precondition(
-          parent.duration == 25 && parent.date == parent.start && parent.planned != parent.date)
+          parent.estimate == 25 && parent.taskDate?.kind == .day && parent.date == parent.scheduledStart
+            && Calendar.current.isDateInTomorrow(parent.taskDate!.start))
         precondition(library.items.last?.parentID == parent.id.uuidString)
         library.browse(.done)
       #elseif JOURNAL
@@ -757,4 +776,51 @@ import PDFKit
     precondition(library.error == nil && !library.hasDrafts)
     print("PASS", library.kind, mode)
   }
+}
+
+private func checkMarkdownExport() throws {
+  let files = FileManager.default
+  let root = files.temporaryDirectory.appending(component: UUID().uuidString)
+  try files.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? files.removeItem(at: root) }
+  let date = Date(timeIntervalSince1970: 0)
+  let page = MarkdownBundle.Page(name: "하루.md", text: "![Image](media/icon.png)", date: date)
+  let media = ["icon.png": Data([0, 127, 255])]
+  let bundle = MarkdownBundle(pages: [page], media: media, journal: true)
+  let folder = try bundle.writeNewFolder(named: "Haru Journal", in: root)
+  let text = try String(contentsOf: folder.appending(component: page.name), encoding: .utf8)
+  precondition(text == "# " + date.ISO8601Format() + "\n\n" + page.text)
+  let attachment = try Data(contentsOf: folder.appending(path: "media/icon.png"))
+  precondition(attachment == media["icon.png"])
+
+  func reject(_ bundle: MarkdownBundle, _ name: String) {
+    do {
+      _ = try bundle.writeNewFolder(named: name, in: root)
+      preconditionFailure("Unexpected Markdown export to \(name)")
+    } catch {}
+  }
+  let sentinel = root.appending(component: "Existing")
+  let original = Data("Existing file".utf8)
+  try original.write(to: sentinel)
+  let alias = root.appending(component: "Alias")
+  try files.createSymbolicLink(at: alias, withDestinationURL: folder)
+  reject(bundle, "Existing")
+  reject(bundle, "Alias")
+  reject(bundle, "Haru Journal")
+  let preserved = try Data(contentsOf: sentinel)
+  let preservedAttachment = try Data(contentsOf: folder.appending(path: "media/icon.png"))
+  let preservedLink = try files.destinationOfSymbolicLink(atPath: alias.path)
+  precondition(preserved == original && preservedAttachment == attachment && preservedLink == folder.path)
+  for invalid in ["", " ", ".", "..", "../outside", "/tmp", "a/b", "a\\b", "a:b", "~", "a\0b"] {
+    reject(bundle, invalid)
+    let bad = MarkdownBundle.Page(name: invalid, text: "Invalid", date: nil)
+    reject(MarkdownBundle(pages: [bad], media: [:], journal: false), "Invalid page")
+    reject(MarkdownBundle(pages: [page], media: [invalid: original], journal: false), "Invalid media")
+  }
+  reject(MarkdownBundle(pages: [], media: [:], journal: false), "Empty")
+  reject(MarkdownBundle(pages: [page, page], media: [:], journal: false), "Duplicate")
+  let long = String(repeating: "x", count: 1024)
+  reject(MarkdownBundle(pages: [page], media: [long: original], journal: false), "Partial")
+  let names = try files.contentsOfDirectory(atPath: root.path)
+  precondition(Set(names) == ["Existing", "Alias", "Haru Journal"])
 }

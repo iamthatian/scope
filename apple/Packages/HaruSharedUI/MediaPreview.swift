@@ -1,8 +1,9 @@
-import SwiftUI
+import Foundation
+import QuartzCore
 #if os(macOS)
-import AppKit
+  import AppKit
 #else
-import UIKit
+  import UIKit
 #endif
 
 /// TextKit reserves the full line. The native container centers the media
@@ -81,23 +82,3 @@ struct MediaPreviewImage {
     }
   }
 }
-
-#if os(macOS)
-extension MediaPreviewImage: NSViewRepresentable {
-  func makeNSView(context: Context) -> Canvas {
-    let canvas = Canvas(frame: .zero)
-    canvas.install()
-    return canvas
-  }
-  func updateNSView(_ view: Canvas, context: Context) { view.display(self) }
-}
-#else
-extension MediaPreviewImage: UIViewRepresentable {
-  func makeUIView(context: Context) -> Canvas {
-    let canvas = Canvas(frame: .zero)
-    canvas.install()
-    return canvas
-  }
-  func updateUIView(_ view: Canvas, context: Context) { view.display(self) }
-}
-#endif

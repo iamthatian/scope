@@ -1,6 +1,9 @@
-import SwiftUI
-
-private typealias CaptureState<Value> = SwiftUI.State<Value>
+import Combine
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 struct InputPlan: Decodable, Sendable {
   struct Fields: Decodable, Sendable {
@@ -961,13 +964,7 @@ struct TaskCompletionCandidate: Identifiable, Equatable {
     switch item.kind {
     case "destination":
       let record = groupsByID[item.id]
-      let tint: SuggestionTintColor? = record.map {
-        #if os(macOS)
-        NSColor($0.listTintColor)
-        #else
-        UIColor($0.listTintColor)
-        #endif
-      }
+      let tint: SuggestionTintColor? = record?.listTintColor
       if trigger.hasPrefix("@") {
         // Explicit mentions insert a reference instead of classifying the current task.
         let insert = item.insert ?? "@\(item.name)"
@@ -992,13 +989,7 @@ struct TaskCompletionCandidate: Identifiable, Equatable {
       )
     case "tag":
       let record = groupsByID[item.id]
-      let tint: SuggestionTintColor? = record.map {
-        #if os(macOS)
-        NSColor($0.listTintColor)
-        #else
-        UIColor($0.listTintColor)
-        #endif
-      }
+      let tint: SuggestionTintColor? = record?.listTintColor
       return TaskCompletionCandidate(
         id: "tag:\(item.id)",
         title: item.name,
@@ -1021,7 +1012,7 @@ struct TaskCompletionCandidate: Identifiable, Equatable {
         #if os(macOS)
         glyph.nsColor
         #else
-        UIColor(glyph.color)
+        glyph.color
         #endif
       }()
       return TaskCompletionCandidate(

@@ -335,7 +335,7 @@ import Observation
       let owner = active ?? washOwner.flatMap { branchRows[$0] }
       if let owner { rows.insert(owner) }
       let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-      let tint = boardColor(Kind.tasks.tint)
+      let tint = Kind.tasks.tint
       func bounds(_ row: Int) -> CGRect {
         CGRect(x: 0, y: layout.starts[row], width: parent.listWidth, height: layout.heights[row])
       }
@@ -1210,7 +1210,7 @@ import Observation
         let rect = CGRect(x: visualStartX, y: 0, width: visualWidth, height: cell.baseHeight)
         guard let image = NativeDragPreview.snapshot(
           of: cell, rect: rect, padding: 10, cornerRadius: 7,
-          surface: boardColor(HaruColors.surfaceBase),
+          surface: HaruColors.surfaceBase,
           outline: NSColor.labelColor.withAlphaComponent(0.08), shadow: true
         ) else { return nil }
         return SubtreeDragBundle(
@@ -1247,7 +1247,7 @@ import Observation
         let rect = CGRect(x: visualStartX, y: 0, width: visualWidth, height: cell.baseHeight)
         guard let image = NativeDragPreview.snapshot(
           of: cell, rect: rect, padding: 10, cornerRadius: 7,
-          surface: boardColor(HaruColors.surfaceBase),
+          surface: HaruColors.surfaceBase,
           outline: NSColor.labelColor.withAlphaComponent(0.08), shadow: true
         ) else { return nil }
         return SubtreeDragBundle(
@@ -1332,7 +1332,7 @@ import Observation
         width: visualWidth,
         padding: 10,
         cornerRadius: 7,
-        surface: boardColor(HaruColors.surfaceBase),
+        surface: HaruColors.surfaceBase,
         outline: NSColor.labelColor.withAlphaComponent(0.08),
         shadow: true,
         scale: scale,
@@ -1760,7 +1760,7 @@ import Observation
     if rtl { rect.origin.x = width - rect.maxX }
     let radius = DragDropTuning.previewCornerRadius
     let shape = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-    let tint = boardColor(Kind.tasks.tint)
+    let tint = Kind.tasks.tint
     tint.withAlphaComponent(nested ? 0.11 : 0.075).setFill()
     shape.fill()
     if nested {
@@ -2131,7 +2131,7 @@ private final class DisclosureHeaderView: NSView {
     arrowLayer.contentsScale = scale
     effectiveAppearance.performAsCurrentDrawingAppearance {
       let config = NSImage.SymbolConfiguration(pointSize: 8, weight: .regular)
-        .applying(.init(paletteColors: [NSColor(HaruColors.decorativeControl)]))
+        .applying(.init(paletteColors: [HaruColors.decorativeControl]))
       let image = NSImage(systemSymbolName: "arrowtriangle.right.fill", accessibilityDescription: nil)?
         .withSymbolConfiguration(config)
       CATransaction.begin()
@@ -2323,9 +2323,9 @@ private final class ListAccessory: NSView {
     let y = height - 30
     let list = group.listID.flatMap { w.catalog.activeGroup($0) }
     let icon: (String, NSColor)? = if let stage = group.stage {
-      (stage.symbol, boardColor(stage.tint))
+      (stage.symbol, stage.tint)
     } else if let list {
-      (list.listIconName, boardColor(list.listTintColor))
+      (list.listIconName, list.listTintColor)
     } else {
       nil
     }
@@ -2514,7 +2514,7 @@ private final class ListAccessory: NSView {
   }
   override func mouseExited(with event: NSEvent) { sectionHovered = false }
   override func draw(_ dirtyRect: NSRect) {
-    let tint = boardColor(Kind.tasks.tint)
+    let tint = Kind.tasks.tint
     if section != nil {
       if targeted {
         tint.withAlphaComponent(0.10).setFill()

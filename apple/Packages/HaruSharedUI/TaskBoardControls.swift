@@ -14,7 +14,7 @@ func boardPath(_ rect: CGRect, _ radius: CGFloat) -> CGPath {
   let card = BoardPreviewCard(task: task)
   let scale = NSScreen.main?.backingScaleFactor ?? 2
   return NativeDragPreview.snapshot(of: card, padding: 10, cornerRadius: 10,
-    surface: boardColor(HaruColors.surfaceBase),
+    surface: HaruColors.surfaceBase,
     outline: NSColor.labelColor.withAlphaComponent(0.08),
     shadow: true, scale: scale, appearance: NSApp.effectiveAppearance)
     ?? NSImage(size: card.contentSize)
@@ -69,7 +69,7 @@ func boardPath(_ rect: CGRect, _ radius: CGFloat) -> CGPath {
     if task.canceled != nil {
       symbolName = "xmark.circle"; tint = .secondaryLabelColor
     } else if closed {
-      symbolName = "checkmark.circle.fill"; tint = boardColor(Kind.tasks.tint)
+      symbolName = "checkmark.circle.fill"; tint = Kind.tasks.tint
     } else {
       symbolName = "circle"
       tint = .secondaryLabelColor
@@ -105,7 +105,7 @@ final class BoardGap: NSView {
   var cornerRadius: CGFloat = 10
 
   override func draw(_ dirtyRect: NSRect) {
-    let tint = boardColor(Kind.tasks.tint)
+    let tint = Kind.tasks.tint
     let box = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
       xRadius: cornerRadius, yRadius: cornerRadius)
     tint.withAlphaComponent(0.075).setFill()
@@ -200,7 +200,7 @@ final class BoardComposer: NSView, NSTextFieldDelegate {
     didSet {
       calendar.image = NSImage(systemSymbolName: selectedDate == nil ? "calendar" : "calendar.badge.checkmark",
         accessibilityDescription: "Due date")
-      calendar.contentTintColor = selectedDate == nil ? .secondaryLabelColor : boardColor(Kind.tasks.tint)
+      calendar.contentTintColor = selectedDate == nil ? .secondaryLabelColor : Kind.tasks.tint
     }
   }
   private var today: Date? { w.scope == .today && w.group.isEmpty ? Calendar.current.startOfDay(for: .now) : nil }
@@ -213,7 +213,7 @@ final class BoardComposer: NSView, NSTextFieldDelegate {
     layer?.cornerRadius = 9
     layer?.borderWidth = 1
     layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.015).cgColor
-    layer?.borderColor = boardColor(Kind.tasks.tint).cgColor
+    layer?.borderColor = Kind.tasks.tint.cgColor
     let plus = NSImageView(image: NSImage(systemSymbolName: "plus", accessibilityDescription: nil)!)
     plus.frame = CGRect(x: 12, y: 12, width: 14, height: 14)
     plus.contentTintColor = .secondaryLabelColor

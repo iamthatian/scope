@@ -1,6 +1,8 @@
 import XCTest
 import Clocks
-import SwiftUI
+#if os(macOS)
+  import AppKit
+#endif
 import SnapshotTesting
 import AsyncAlgorithms
 @testable import Interaction
@@ -103,20 +105,52 @@ final class InteractionTests: XCTestCase {
 
   #if os(macOS)
   @MainActor func testVisualStates() throws {
-    for scheme in [ColorScheme.light, .dark] {
+    _ = NSApplication.shared
+    for (name, appearanceName, background, title) in [
+      ("light", NSAppearance.Name.aqua, NSColor.white, "Saved to Notes"),
+      ("dark", NSAppearance.Name.darkAqua, NSColor.black, "노트에 저장됨"),
+    ] {
       let toast = ToastModel(dedupeKey: "save", severity: .success, lifetime: .confirmation,
-        symbol: "checkmark.circle", title: scheme == .light ? "Saved to Notes" : "노트에 저장됨")
-      let view = VStack(spacing: 8) {
-        DropInsertionGapView()
-        DropInsertionGapView(indentLevel: 2, isNestedChild: true)
-        ToastCard(toast: toast,
-          onAction: { _ in }, onDismiss: {}, onFocusChanged: { _ in })
-      }.padding().frame(width: 360).background(scheme == .light ? Color.white : Color.black)
-        .environment(\.colorScheme, scheme)
-      let renderer = ImageRenderer(content: view)
-      renderer.scale = 1
-      let image = try XCTUnwrap(renderer.nsImage)
-      assertSnapshot(of: image, as: .image, named: scheme == .light ? "light" : "dark")
+        symbol: "checkmark.circle", title: title)
+      let card = ToastCard(toast: toast,
+        onAction: { _ in }, onDismiss: {}, onFocusChanged: { _ in })
+      let container = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 100))
+      container.wantsLayer = true
+      container.layer?.backgroundColor = background.cgColor
+      container.addSubview(card)
+      NSLayoutConstraint.activate([
+        card.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+        card.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
+        card.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
+        card.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 16),
+        card.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -16),
+      ])
+      container.layoutSubtreeIfNeeded()
+      let fitted = container.fittingSize
+      let rect = NSRect(x: 0, y: 0, width: 360, height: max(64, ceil(fitted.height)))
+      container.frame = rect
+      let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+      window.appearance = NSAppearance(named: appearanceName)
+      window.contentView = container
+      window.display()
+      container.layoutSubtreeIfNeeded()
+      let bitmap = try XCTUnwrap(NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: Int(container.bounds.width),
+        pixelsHigh: Int(container.bounds.height),
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+      ))
+      bitmap.size = container.bounds.size
+      container.cacheDisplay(in: container.bounds, to: bitmap)
+      let image = NSImage(size: container.bounds.size)
+      image.addRepresentation(bitmap)
+      assertSnapshot(of: image, as: .image, named: name)
     }
   }
   #endif

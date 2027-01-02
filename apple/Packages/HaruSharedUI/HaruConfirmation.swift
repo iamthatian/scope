@@ -1,71 +1,67 @@
-import SwiftUI
+import Foundation
+#if os(macOS)
+  import AppKit
+#elseif os(iOS)
+  import UIKit
+#endif
 
-extension View {
-  /// Run the confirmed action after dismissal so it can safely present another sheet or file panel.
-  func haruConfirmation(
-    _ title: LocalizedStringResource, isPresented: Binding<Bool>,
-    message: LocalizedStringResource, confirm: LocalizedStringResource,
-    destructive: Bool = false, action: @escaping @MainActor () -> Void
-  ) -> some View {
-    modifier(
-      HaruConfirmation(
-        title: title, isPresented: isPresented, message: message,
-        confirm: confirm, destructive: destructive, action: action))
-  }
-}
-
-private struct HaruConfirmation: ViewModifier {
-  let title: LocalizedStringResource
-  @Binding var isPresented: Bool
-  let message: LocalizedStringResource
-  let confirm: LocalizedStringResource
-  let destructive: Bool
-  let action: @MainActor () -> Void
-  @SwiftUI.State private var pending: (@MainActor () -> Void)?
-
-  func body(content: Content) -> some View {
-    content.sheet(
-      isPresented: $isPresented,
-      onDismiss: {
-        let run = pending
-        pending = nil
-        run?()
-      }
+/// Native confirmation dialog helper.
+/// Runs the confirmed action after dismissal so it can safely present another sheet or file panel.
+@MainActor
+enum HaruConfirmation {
+  #if os(macOS)
+    static func present(
+      _ title: LocalizedStringResource,
+      message: LocalizedStringResource,
+      confirm: LocalizedStringResource,
+      destructive: Bool = false,
+      in window: NSWindow? = nil,
+      action: @escaping @MainActor () -> Void
     ) {
-      #if os(macOS)
-        prompt.frame(width: 420).fixedSize(horizontal: false, vertical: true)
-      #else
-        ScrollView { prompt }.background(Paper()).presentationDetents([.medium, .large])
-      #endif
-    }
-  }
+      let alert = NSAlert()
+      alert.alertStyle = destructive ? .critical : .informational
+      alert.messageText = String(localized: title)
+      alert.informativeText = String(localized: message)
+      let confirmButton = alert.addButton(withTitle: String(localized: confirm))
+      confirmButton.hasDestructiveAction = destructive
+      let cancelButton = alert.addButton(withTitle: String(localized: "Cancel"))
+      cancelButton.keyEquivalent = "\u{1b}"
 
-  private var prompt: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      Text(title).font(HaruTypography.inlineTitle).accessibilityAddTraits(.isHeader)
-      Text(message).font(HaruTypography.input).foregroundStyle(HaruColors.textSecondary)
-      ViewThatFits(in: .horizontal) {
-        HStack {
-          Spacer(minLength: 0)
-          buttons
+      if let window {
+        alert.beginSheetModal(for: window) { response in
+          guard response == .alertFirstButtonReturn else { return }
+          DispatchQueue.main.async { action() }
         }
-        VStack(alignment: .trailing) { buttons }.frame(maxWidth: .infinity, alignment: .trailing)
+      } else {
+        if alert.runModal() == .alertFirstButtonReturn {
+          action()
+        }
       }
     }
-    .padding(24)
-    .background(Paper())
-    .haruTooltipHost()
-  }
-
-  @ViewBuilder private var buttons: some View {
-    HaruButton("Cancel", role: .cancel) { isPresented = false }
-      .buttonStyle(.haru(.secondary, scale: .compact))
-      .keyboardShortcut(.cancelAction)
-    HaruButton(confirm, role: destructive ? .destructive : nil) {
-      pending = action
-      isPresented = false
+  #elseif os(iOS)
+    static func present(
+      _ title: LocalizedStringResource,
+      message: LocalizedStringResource,
+      confirm: LocalizedStringResource,
+      destructive: Bool = false,
+      from presenter: UIViewController,
+      action: @escaping @MainActor () -> Void
+    ) {
+      let alert = UIAlertController(
+        title: String(localized: title),
+        message: String(localized: message),
+        preferredStyle: .alert
+      )
+      alert.addAction(UIAlertAction(title: String(localized: "Cancel"), style: .cancel))
+      alert.addAction(
+        UIAlertAction(
+          title: String(localized: confirm),
+          style: destructive ? .destructive : .default
+        ) { _ in
+          DispatchQueue.main.async { action() }
+        }
+      )
+      presenter.present(alert, animated: true)
     }
-    .buttonStyle(.haru(destructive ? .destructive : .primary, scale: .compact))
-    .disabled(pending != nil)
-  }
+  #endif
 }

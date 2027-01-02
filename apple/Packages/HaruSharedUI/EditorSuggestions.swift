@@ -1,4 +1,8 @@
-import SwiftUI
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
 
 // The catalog and privacy filtering live in haru-input. Resolve structural
 // commands through the same actions used by the formatting controls.
@@ -859,76 +863,172 @@ struct WritingObject: Equatable {
 }
 
 #if os(iOS)
-struct WritingObjectEditor: View {
-  let object: WritingObject
-  let expand: (String) -> Void
-  let finish: (NSAttributedString?) -> Void
-  @SwiftUI.State private var source: String
-  @SwiftUI.State private var day: Date
-  @SwiftUI.State private var preview = false
-  @SwiftUI.State private var image: CGImage?
-  @SwiftUI.State private var vector: String?
-  @SwiftUI.State private var failed = false
-  @Environment(\.colorScheme) private var scheme
+final class WritingObjectController: UIViewController, UITextViewDelegate {
+  private let object: WritingObject
+  private let commit: (NSAttributedString) -> Void
+  private let source = UITextView()
+  private let day = UIDatePicker()
+  private let modes = UISegmentedControl(items: [String(localized: "Source"), String(localized: "Preview")])
+  private let preview = UIImageView()
+  private let spinner = UIActivityIndicatorView(style: .medium)
+  private let errorLabel = UILabel()
+  private let expand = UIButton(type: .system)
+  private var vector: String?
+  private var render: Task<Void, Never>?
 
-  init(_ object: WritingObject, expand: @escaping (String) -> Void, finish: @escaping (NSAttributedString?) -> Void) {
+  init(_ object: WritingObject, commit: @escaping (NSAttributedString) -> Void) {
     self.object = object
-    self.expand = expand
-    self.finish = finish
-    _source = SwiftUI.State(initialValue: object.source)
-    _day = SwiftUI.State(initialValue: object.day)
+    self.commit = commit
+    super.init(nibName: nil, bundle: nil)
+    preferredContentSize = CGSize(width: 480, height: 460)
   }
-  var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      if object.isDate {
-        HaruEmbeddedCalendar(selection: $day, fixedWeeks: true)
-      } else {
-        HStack {
-          Text(object.diagram ? "Mermaid" : "LaTeX").font(.headline)
-          Spacer()
-          HaruSegmentedControl(segments: [
-            .init(false, title: String(localized: "Source")),
-            .init(true, title: String(localized: "Preview"))
-          ], selection: $preview)
-        }
-        Group {
-          if preview {
-            if let image {
-              Image(decorative: image, scale: 1).resizable().scaledToFit()
-            } else if failed {
-              Text("Preview unavailable. Check the source or save it to edit later.")
-            } else { ProgressView() }
-          } else {
-            TextEditor(text: $source).font(.system(.body, design: .monospaced))
-              .autocorrectionDisabled()
-          }
-        }
-        .frame(maxWidth: .infinity, minHeight: 175, maxHeight: 300)
-        .task(id: preview) {
-          image = nil
-          vector = nil
-          failed = false
-          guard preview else { return }
-          let result = await InlineRenderer.shared.image(.init(source: source, diagram: object.diagram,
-            display: object.value != "1", size: 22, dark: scheme == .dark))
-          guard !Task.isCancelled else { return }
-          image = result?.bitmap
-          vector = result?.vector
-          failed = result == nil
-        }
+
+  required init?(coder: NSCoder) { nil }
+  deinit { render?.cancel() }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = .systemBackground
+    title = object.isDate ? String(localized: "Date") : (object.diagram ? "Mermaid" : "LaTeX")
+    navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel,
+      target: self, action: #selector(cancel))
+    navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .save,
+      target: self, action: #selector(save))
+    let stack = UIStackView()
+    stack.axis = .vertical
+    stack.spacing = 12
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(stack)
+    let margins = view.layoutMarginsGuide
+    NSLayoutConstraint.activate([
+      stack.leadingAnchor.constraint(equalTo: margins.leadingAnchor),
+      stack.trailingAnchor.constraint(equalTo: margins.trailingAnchor),
+      stack.topAnchor.constraint(equalTo: margins.topAnchor, constant: 8),
+      stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -12),
+    ])
+
+    if object.isDate {
+      day.datePickerMode = .date
+      day.date = object.day
+      updateCalendar()
+      let today = UIButton(type: .system)
+      today.setTitle(String(localized: "Today"), for: .normal)
+      today.addAction(UIAction { [weak self] _ in self?.day.setDate(Date(), animated: true) }, for: .touchUpInside)
+      stack.addArrangedSubview(day)
+      stack.addArrangedSubview(today)
+      stack.addArrangedSubview(UIView())
+      registerForTraitChanges([UITraitVerticalSizeClass.self]) { (editor: WritingObjectController, _) in
+        editor.updateCalendar()
       }
-      HStack {
-        if object.isDate { Button("Today") { day = Date() } }
-        if preview, object.diagram, let vector, !vector.isEmpty {
-          Button("Expand", systemImage: "arrow.up.left.and.arrow.down.right") { expand(vector) }
-        }
-        Spacer()
-        Button("Cancel") { finish(nil) }.keyboardShortcut(.cancelAction)
-        Button("Save") { finish(object.replacement(source: source, day: day)) }
-          .disabled(source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || source.contains("\u{fffc}"))
-          .buttonStyle(.borderedProminent)
-      }
-    }.padding()
+      return
+    }
+
+    modes.selectedSegmentIndex = 0
+    modes.addTarget(self, action: #selector(changeMode), for: .valueChanged)
+    stack.addArrangedSubview(modes)
+    source.font = UIFontMetrics.default.scaledFont(for: .monospacedSystemFont(ofSize: 16, weight: .regular))
+    source.adjustsFontForContentSizeCategory = true
+    source.autocorrectionType = .no
+    source.smartDashesType = .no
+    source.smartQuotesType = .no
+    source.smartInsertDeleteType = .no
+    source.spellCheckingType = .no
+    source.text = object.source
+    source.delegate = self
+    source.accessibilityLabel = String(localized: "Source")
+    stack.addArrangedSubview(source)
+    preview.contentMode = .scaleAspectFit
+    preview.isAccessibilityElement = true
+    preview.accessibilityLabel = String(localized: "Preview")
+    preview.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+    preview.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    preview.isHidden = true
+    stack.addArrangedSubview(preview)
+    errorLabel.text = String(localized: "Preview unavailable. Check the source or save it to edit later.")
+    errorLabel.numberOfLines = 0
+    errorLabel.textAlignment = .center
+    errorLabel.isHidden = true
+    for overlay in [errorLabel, spinner] as [UIView] {
+      overlay.translatesAutoresizingMaskIntoConstraints = false
+      view.addSubview(overlay)
+      NSLayoutConstraint.activate([
+        overlay.centerXAnchor.constraint(equalTo: preview.centerXAnchor),
+        overlay.centerYAnchor.constraint(equalTo: preview.centerYAnchor),
+        overlay.widthAnchor.constraint(lessThanOrEqualTo: preview.widthAnchor),
+      ])
+    }
+    expand.configuration = .plain()
+    expand.configuration?.title = String(localized: "Expand")
+    expand.configuration?.image = UIImage(systemName: "arrow.up.left.and.arrow.down.right")
+    expand.configuration?.imagePadding = 6
+    expand.isHidden = true
+    expand.addTarget(self, action: #selector(openDiagram), for: .touchUpInside)
+    stack.addArrangedSubview(expand)
+    registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (editor: WritingObjectController, _) in
+      if editor.modes.selectedSegmentIndex == 1 { editor.changeMode() }
+    }
+    textViewDidChange(source)
+  }
+
+  private func updateCalendar() {
+    day.preferredDatePickerStyle = traitCollection.verticalSizeClass == .compact ? .wheels : .inline
+  }
+
+  override var keyCommands: [UIKeyCommand]? {
+    [UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(cancel)),
+     UIKeyCommand(input: "s", modifierFlags: .command, action: #selector(save))]
+  }
+
+  func textViewDidChange(_ textView: UITextView) {
+    let text = textView.text ?? ""
+    navigationItem.rightBarButtonItem?.isEnabled =
+      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !text.contains("\u{fffc}")
+  }
+
+  @objc private func cancel() {
+    guard source.markedTextRange == nil else { return }
+    render?.cancel()
+    dismiss(animated: true)
+  }
+
+  @objc private func save() {
+    guard source.markedTextRange == nil, navigationItem.rightBarButtonItem?.isEnabled == true else { return }
+    render?.cancel()
+    let replacement = object.replacement(source: source.text, day: day.date)
+    dismiss(animated: true)
+    commit(replacement)
+  }
+
+  @objc private func openDiagram() {
+    if let vector, !vector.isEmpty { DiagramViewer.open(vector, from: self) }
+  }
+
+  @objc private func changeMode() {
+    render?.cancel()
+    vector = nil
+    expand.isHidden = true
+    errorLabel.isHidden = true
+    preview.image = nil
+    preview.isHidden = modes.selectedSegmentIndex == 0
+    source.isHidden = !preview.isHidden
+    guard !preview.isHidden else {
+      spinner.stopAnimating()
+      source.becomeFirstResponder()
+      return
+    }
+    source.resignFirstResponder()
+    spinner.startAnimating()
+    let dark = traitCollection.userInterfaceStyle == .dark
+    render = Task { [weak self, object, text = source.text ?? ""] in
+      let result = await InlineRenderer.shared.image(.init(source: text, diagram: object.diagram,
+        display: object.value != "1", size: 22, dark: dark))
+      guard !Task.isCancelled, let self else { return }
+      self.spinner.stopAnimating()
+      guard let result else { self.errorLabel.isHidden = false; return }
+      self.preview.image = UIImage(cgImage: result.bitmap)
+      self.vector = result.vector
+      self.expand.isHidden = !object.diagram || self.vector?.isEmpty != false
+    }
   }
 }
 #endif

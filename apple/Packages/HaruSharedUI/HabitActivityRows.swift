@@ -1,5 +1,5 @@
 #if TASKS
-import SwiftUI
+import Foundation
 #if os(macOS)
 import AppKit
 typealias ActivityStack = NSStackView
@@ -11,87 +11,98 @@ private typealias ActivityLabel = UILabel
 #endif
 
 /// The inspector owns scrolling. Grow its document by one page at a time.
-struct HabitActivityRows {
-  let entries: ArraySlice<HabitCheckIn>
-  let habit: HabitDefinition?
+/// Rebinds changed rows and appends the next page without reformatting
+/// previous pages or disturbing the scroll position.
+final class HabitActivityRowsView: ActivityStack {
+  private struct RowKey: Equatable {
+    let day: String
+    let amount: Int
+    let minutes: Bool
+  }
 
-  private func summary(_ entry: HabitCheckIn) -> String {
+  private var cachedLocale: Locale?
+  private var cachedRows = [RowKey]()
+
+  init() {
+    super.init(frame: .zero)
+    #if os(macOS)
+    orientation = .vertical
+    alignment = .leading
+    spacing = 10
+    #else
+    axis = .vertical
+    alignment = .fill
+    spacing = 10
+    #endif
+  }
+
+  #if os(macOS)
+  required init?(coder: NSCoder) { nil }
+  #else
+  required init(coder: NSCoder) { super.init(coder: coder) }
+  #endif
+
+  private func summary(_ entry: HabitCheckIn, habit: HabitDefinition?) -> String {
     if habit?.goal(on: entry.day)?.unit == .minutes { return String(localized: "\(entry.amount) min") }
     if entry.amount == 1 { return String(localized: "Checked in") }
     return String(localized: "\(entry.amount) check-ins")
   }
 
-  @MainActor private func label() -> ActivityLabel {
+  private func makeLabel() -> ActivityLabel {
     #if os(macOS)
     let label = NSTextField(wrappingLabelWithString: "")
     label.font = .preferredFont(forTextStyle: .callout)
-    label.textColor = .secondaryLabelColor
+    label.textColor = HaruColors.textSecondary
     #else
     let label = UILabel()
     label.font = .preferredFont(forTextStyle: .callout)
     label.adjustsFontForContentSizeCategory = true
     label.numberOfLines = 0
-    label.textColor = .secondaryLabel
+    label.textColor = HaruColors.textSecondary
     #endif
     return label
   }
 
-  // Rebind changed rows and append the next page without reformatting
-  // previous pages or disturbing the inspector's scroll position.
-  final class Coordinator {
-    struct Row: Equatable {
-      let day: String
-      let amount: Int
-      let minutes: Bool
-    }
-    var locale: Locale?
-    var rows = [Row]()
-  }
-  func makeCoordinator() -> Coordinator { Coordinator() }
-
-  @MainActor func update(_ stack: ActivityStack, locale: Locale, cache: Coordinator) {
-    if cache.locale != locale {
-      cache.rows.removeAll()
-      cache.locale = locale
+  func update(entries: ArraySlice<HabitCheckIn>, habit: HabitDefinition?, locale: Locale = .current) {
+    if cachedLocale != locale {
+      cachedRows.removeAll()
+      cachedLocale = locale
     }
     var i = 0
     for entry in entries {
-      let key = Coordinator.Row(day: entry.day, amount: entry.amount,
+      let key = RowKey(day: entry.day, amount: entry.amount,
         minutes: habit?.goal(on: entry.day)?.unit == .minutes)
-      if i < cache.rows.count, cache.rows[i] == key {
+      if i < cachedRows.count, cachedRows[i] == key {
         i += 1
         continue
       }
       guard let date = HabitGoal.localDate(entry.day) else { continue }
-      let row = (date.formatted(Date.FormatStyle(date: .long, time: .omitted).locale(locale)), summary(entry))
-      if i < cache.rows.count { cache.rows[i] = key } else { cache.rows.append(key) }
+      let row = (date.formatted(Date.FormatStyle(date: .long, time: .omitted).locale(locale)), summary(entry, habit: habit))
+      if i < cachedRows.count { cachedRows[i] = key } else { cachedRows.append(key) }
       defer { i += 1 }
-      if stack.arrangedSubviews.count == i {
+      if arrangedSubviews.count == i {
         #if os(macOS)
         let line = ActivityStack()
-        #else
-        let line = ActivityLine()
-        #endif
-        line.spacing = 8
-        #if os(macOS)
         line.orientation = .horizontal
         line.alignment = .centerY
         #else
+        let line = ActivityLine()
         line.alignment = .center
         #endif
-        let day = label()
+        line.spacing = 8
+        let day = makeLabel()
         day.setContentHuggingPriority(.defaultLow, for: .horizontal)
         day.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         line.addArrangedSubview(day)
-        let value = label()
+        let value = makeLabel()
         value.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         line.addArrangedSubview(value)
-        stack.addArrangedSubview(line)
+        addArrangedSubview(line)
         #if os(macOS)
-        line.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        line.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
         #endif
       }
-      guard let line = stack.arrangedSubviews[i] as? ActivityStack,
+      guard let line = arrangedSubviews[i] as? ActivityStack,
         let day = line.arrangedSubviews.first as? ActivityLabel,
         let value = line.arrangedSubviews.last as? ActivityLabel else { continue }
       #if os(macOS)
@@ -105,32 +116,16 @@ struct HabitActivityRows {
       line.accessibilityValue = row.1
       #endif
     }
-    cache.rows.removeLast(cache.rows.count - i)
-    while stack.arrangedSubviews.count > i {
-      guard let last = stack.arrangedSubviews.last else { break }
-      stack.removeArrangedSubview(last)
+    cachedRows.removeLast(cachedRows.count - i)
+    while arrangedSubviews.count > i {
+      guard let last = arrangedSubviews.last else { break }
+      removeArrangedSubview(last)
       last.removeFromSuperview()
     }
   }
 }
 
-#if os(macOS)
-extension HabitActivityRows: NSViewRepresentable {
-  func makeNSView(context: Context) -> NSStackView {
-    let stack = NSStackView()
-    stack.orientation = .vertical
-    stack.alignment = .leading
-    stack.spacing = 10
-    return stack
-  }
-  func updateNSView(_ stack: NSStackView, context: Context) { update(stack, locale: context.environment.locale, cache: context.coordinator) }
-  func sizeThatFits(_ proposal: ProposedViewSize, nsView stack: NSStackView, context: Context) -> CGSize? {
-    guard let width = proposal.width, width.isFinite else { return nil }
-    stack.setFrameSize(CGSize(width: width, height: stack.frame.height))
-    return CGSize(width: width, height: stack.fittingSize.height)
-  }
-}
-#else
+#if !os(macOS)
 private final class ActivityLine: UIStackView {
   override func didMoveToWindow() {
     super.didMoveToWindow()
@@ -151,20 +146,6 @@ private final class ActivityLine: UIStackView {
       axis = vertical ? .vertical : .horizontal
       alignment = vertical ? .leading : .center
     }
-  }
-}
-extension HabitActivityRows: UIViewRepresentable {
-  func makeUIView(context: Context) -> UIStackView {
-    let stack = UIStackView()
-    stack.axis = .vertical
-    stack.spacing = 10
-    return stack
-  }
-  func updateUIView(_ stack: UIStackView, context: Context) { update(stack, locale: context.environment.locale, cache: context.coordinator) }
-  func sizeThatFits(_ proposal: ProposedViewSize, uiView stack: UIStackView, context: Context) -> CGSize? {
-    guard let width = proposal.width, width.isFinite else { return nil }
-    return stack.systemLayoutSizeFitting(CGSize(width: width, height: 0),
-      withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel)
   }
 }
 #endif

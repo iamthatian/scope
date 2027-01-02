@@ -1,40 +1,30 @@
 #if os(macOS)
   import AppKit
-  import SwiftUI
-
-  extension View {
-    /// Suppress automatic focus decoration without changing the key-view loop.
-    func haruKeyboardFocus(accent: Color, eligible: @escaping @MainActor (NSView) -> Bool = { _ in true }) -> some View {
-      focusEffectDisabled()
-        .overlay {
-          HaruFocusOverlay(accent: accent, eligible: eligible)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
-    }
-  }
-
-  private struct HaruFocusOverlay: NSViewRepresentable {
-    let accent: Color
-    let eligible: @MainActor (NSView) -> Bool
-
-    func makeNSView(context: Context) -> HaruFocusView { HaruFocusView() }
-
-    func updateNSView(_ view: HaruFocusView, context: Context) {
-      view.accent = NSColor(accent)
-      view.eligible = eligible
-    }
-  }
 
   /// A single indicator follows the Tab destination in the active Haru window.
   /// AppKit still handles traversal, shortcuts, editing, and accessibility.
-  private final class HaruFocusView: NSView {
+  @MainActor final class HaruFocusView: NSView {
     private static weak var active: HaruFocusView?
     private weak var target: NSView?
     var eligible: @MainActor (NSView) -> Bool = { _ in true }
     private var monitor: Any?
     private var ring = NSRect.zero
-    var accent = NSColor.labelColor
+    var accent: NSColor = .labelColor {
+      didSet { if !ring.isEmpty { needsDisplay = true } }
+    }
+
+    init(
+      accent: NSColor = .controlAccentColor,
+      eligible: @escaping @MainActor (NSView) -> Bool = { _ in true }
+    ) {
+      self.accent = accent
+      self.eligible = eligible
+      super.init(frame: .zero)
+      setAccessibilityElement(false)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -108,6 +98,26 @@
       path.lineWidth = width
       accent.withAlphaComponent(contrast ? 1 : 0.8).setStroke()
       path.stroke()
+    }
+  }
+
+  extension NSView {
+    /// Install a native Tab-focus indicator overlay without changing the key-view loop.
+    @MainActor @discardableResult
+    func installHaruKeyboardFocus(
+      accent: NSColor = .controlAccentColor,
+      eligible: @escaping @MainActor (NSView) -> Bool = { _ in true }
+    ) -> HaruFocusView {
+      let overlay = HaruFocusView(accent: accent, eligible: eligible)
+      overlay.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(overlay, positioned: .above, relativeTo: nil)
+      NSLayoutConstraint.activate([
+        overlay.leadingAnchor.constraint(equalTo: leadingAnchor),
+        overlay.trailingAnchor.constraint(equalTo: trailingAnchor),
+        overlay.topAnchor.constraint(equalTo: topAnchor),
+        overlay.bottomAnchor.constraint(equalTo: bottomAnchor),
+      ])
+      return overlay
     }
   }
 #endif

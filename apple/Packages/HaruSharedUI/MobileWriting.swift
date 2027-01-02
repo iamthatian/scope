@@ -1,13 +1,12 @@
 #if os(iOS)
-  import SwiftUI
+  import Combine
   import UIKit
   import PhotosUI
   import ImageIO
   import UniformTypeIdentifiers
 
-  private final class PhotoChoice: ObservableObject { @Published var photo: PhotosPickerItem? }
 
-  private final class BodyTextView: UITextView, AttachmentRendererHost {
+  final class BodyTextView: UITextView, AttachmentRendererHost {
     var attachmentPreviews: Set<ExtensionRegistry.Preview> { projection.session.extensions.previews }
 
     /// Routes system undo/redo (keyboard, shake to undo, edit menu) into the
@@ -486,16 +485,16 @@
       while let presented = presenter.presentedViewController { presenter = presented }
       let original = text ?? ""
       let previous = WritingObject.read(textStorage, at: range.location)?.0
-      let editor = WritingObjectEditor(object, expand: { [weak presenter] vector in
-        if let sheet = presenter?.presentedViewController { DiagramViewer.open(vector, from: sheet) }
-      }) { [weak self, weak presenter] part in
-        presenter?.dismiss(animated: true)
-        guard let self, let part, self.isEditable, self.markedTextRange == nil,
+      let editor = WritingObjectController(object) { [weak self] part in
+        guard let self, self.isEditable, self.markedTextRange == nil,
           self.text.utf8.elementsEqual(original.utf8),
           WritingObject.read(self.textStorage, at: range.location)?.0 == previous else { return }
         (self.delegate as? WritingSession)?.replaceRich(self, range, part)
       }
-      presenter.present(UIHostingController(rootView: editor), animated: true)
+      let navigation = UINavigationController(rootViewController: editor)
+      navigation.modalPresentationStyle = .formSheet
+      navigation.preferredContentSize = editor.preferredContentSize
+      presenter.present(navigation, animated: true)
     }
 
     func diagram(_ gesture: UIGestureRecognizer) -> String? {
@@ -690,7 +689,7 @@
     }
   }
 
-  @MainActor private final class WritingSession: NSObject, ObservableObject, UITextViewDelegate,
+  @MainActor final class WritingSession: NSObject, ObservableObject, UITextViewDelegate,
     UIGestureRecognizerDelegate, UIDragInteractionDelegate, UIDropInteractionDelegate {
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
       guard let view = gestureRecognizer.view as? BodyTextView else { return false }
@@ -1074,9 +1073,9 @@
     private var lastKnownSelection: NSRange?
     private var replaySpan: NSRange?
 
-    fileprivate func replayChanged() { transactions.replayChanged() }
+    func replayChanged() { transactions.replayChanged() }
 
-    fileprivate func resetHistory(_ view: UITextView) {
+    func resetHistory(_ view: UITextView) {
       cancelImages()
       editorHistory.reset()
       transactions.reset()
@@ -1558,7 +1557,6 @@
       if editing && !source { view.tools.update(view) }
     }
     var applying = false
-    var binding: Binding<String>?
     var onSave: ((EditorProjection.Publication) -> Void)?
     private var legacy: (String, [DocumentEmbed], RichDocument)?
     func document(_ body: String, runs: [RichRun]?, embeds: [DocumentEmbed]) -> RichDocument {
@@ -1620,8 +1618,6 @@
         guard let body = textView as? BodyTextView else { return }
         let snapshot = body.projection.publicationForSave(in: textView.textStorage)
         onSave(snapshot)
-      } else if binding?.wrappedValue != textView.text {
-        binding?.wrappedValue = textView.text
       }
       if !source, transaction.owner == .native, let span = transaction.changed,
         Formatting.isOrdinaryBodyProseEdit(span, in: textView.textStorage)
@@ -1639,10 +1635,6 @@
     let suggestions = EditorSuggestions()
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
       if let view { suggestions.present(view) }
-    }
-    struct EmbedSheetKind: Identifiable {
-      let kind: Kind
-      var id: String { kind.rawValue }
     }
     @Published var editing = false
     @Published var inserting = false
@@ -1856,7 +1848,7 @@
         perform(block)
         return true
       }
-      guard let view, view.markedTextRange == nil, !applying, onSave != nil || view.text == binding?.wrappedValue
+      guard let view, view.markedTextRange == nil, !applying, onSave != nil
       else { return false }
       var range = view.selectedRange
       if target != nil && label != nil { range.length = 0 }
@@ -1925,26 +1917,68 @@
     }
   }
 
-  private struct PhoneText<Record: Entity>: UIViewRepresentable {
-    let library: Library<Record>
-    let record: UUID
-    let session: WritingSession
-    @Binding var text: String
-    let embeds: [DocumentEmbed]
-    let presenter: AttachmentPresenter<Record>
-    let attachImages: ([Data]) -> Void
-    let restore: (UITextView) -> Void
-    func makeUIView(context: Context) -> UITextView {
-      let view = BodyTextView()
+  final class MobileWriting<Record: Entity>: UIStackView, UIDropInteractionDelegate, PHPickerViewControllerDelegate,
+    UIAdaptivePresentationControllerDelegate {
+    private let library: Library<Record>
+    private let record: UUID
+    private var row: Record
+    private let session = WritingSession()
+    private let presenter = AttachmentPresenter<Record>()
+    private let placeholder = UILabel()
+    private let matches = UIStackView()
+    private let editor = BodyTextView()
+    private var minimum: NSLayoutConstraint!
+    private var subscriptions = Set<AnyCancellable>()
+    private var lastQuery = ""
+    private var lastVisit: Int
+    private var lastBlock: Library<Record>.BlockVisit?
+    private var lastScale: Double
+    private weak var panel: UIViewController?
+    private var queued = false
+
+    init(library: Library<Record>, row: Record) {
+      self.library = library
+      record = row.id
+      self.row = row
+      lastQuery = library.query
+      lastVisit = library.visitNumber
+      lastBlock = library.blockVisit
+      lastScale = UserDefaults.standard.double(forKey: "HaruEditorScale")
+      super.init(frame: .zero)
+      axis = .vertical
+      spacing = 18
+      setupEditor()
+      setupControls()
+      presenter.install(in: self, library: library, rowID: record)
+      library.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &subscriptions)
+      session.objectWillChange.sink { [weak self] _ in self?.schedule() }.store(in: &subscriptions)
+      NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+        .receive(on: DispatchQueue.main).sink { [weak self] _ in
+          guard let self else { return }
+          let scale = UserDefaults.standard.double(forKey: "HaruEditorScale")
+          if scale != lastScale { lastScale = scale; session.restyle() }
+        }.store(in: &subscriptions)
+      registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (writing: MobileWriting, _) in
+        writing.session.restyle()
+      }
+      refresh()
+    }
+    required init(coder: NSCoder) { fatalError("Programmatic editor") }
+
+    private func setupEditor() {
+      let view = editor
+      let text = row.body
+      let embeds = row.embeds ?? []
+      let record = self.record
       view.projection.bind(to: library, record: record)
-      view.isEditable = context.environment.isEnabled && view.projection.supportsEditing
+      view.isEditable = !row.trashed && !library.isReadOnly(record) && view.projection.supportsEditing
       let tap = UITapGestureRecognizer(target: view, action: #selector(BodyTextView.tapCheck(_:)))
       tap.delegate = session
       view.addGestureRecognizer(tap)
       view.installBlockDragging(session)
       view.caretMarkers = nil
       view.backgroundColor = .clear
-      view.attachImages = attachImages
+      view.attachImages = { [weak self] in self?.attachImages($0) }
       view.describeAttachment = { [weak library, record] id in
         guard let library else { return nil }
         return AttachmentFactory.descriptor(id: id, library: library, rowID: record)
@@ -1980,7 +2014,7 @@
       view.style(source: session.source)
       view.delegate = session
       view.inputAccessoryView = session.source ? nil : view.tools
-      view.restoreOnce = restore
+      view.restoreOnce = { [weak self] in self?.restore($0) }
       session.view = view
       session.onSave = { [weak library, record] in $0.save(to: library, record: record) }
       session.suggestions.storage = view.textStorage
@@ -2073,16 +2107,66 @@
         session?.embedInitialQuery = ""
         session?.embeddingKind = kind
       }
-      return view
+      view.addInteraction(UIDropInteraction(delegate: self))
     }
-    static func dismantleUIView(_ view: UITextView, coordinator: ()) {
-      (view.delegate as? WritingSession)?.finishCompositionForHandoff(in: view)
-      (view.delegate as? WritingSession)?.suggestions.dismiss()
-      (view.delegate as? WritingSession)?.editorHistory.detachResponder()
-      (view.delegate as? WritingSession)?.resetHistory(view)
-      (view as? BodyTextView)?.attachImages = nil
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+      if newWindow == nil, window != nil {
+        session.finishCompositionForHandoff(in: editor)
+        session.cancelImages()
+        session.suggestions.dismiss()
+        if editor.markedTextRange == nil {
+          library.readingPositions[record] = (editor.text.hashValue, editor.selectedRange, editor.contentOffset)
+        }
+      }
+      super.willMove(toWindow: newWindow)
     }
-    func updateUIView(_ view: UITextView, context: Context) {
+
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      if window != nil { schedule() }
+    }
+
+    private func schedule() {
+      guard !queued else { return }
+      queued = true
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        queued = false
+        refresh()
+      }
+    }
+
+    private func refresh() {
+      guard let current = library.item(record) else { return }
+      row = current
+      updateText(editor)
+      let empty = row.body.isEmpty && !session.editing
+      placeholder.isHidden = !empty
+      minimum.constant = library.kind == .tasks ? (empty ? 64 : 160) : 340
+      matches.isHidden = library.query.isEmpty || library.filter.titleOnly
+      guard window != nil else { return }
+      if lastBlock != library.blockVisit {
+        lastBlock = library.blockVisit
+        revealBlock(editor)
+      }
+      if lastVisit != library.visitNumber, editor.markedTextRange == nil {
+        lastVisit = library.visitNumber
+        if library.restoring == record {
+          if library.focusBody != record { editor.resignFirstResponder() }
+          restore(editor)
+        }
+      }
+      if lastQuery != library.query {
+        lastQuery = library.query
+        if !library.restoredSearch && !library.filter.titleOnly { session.find(lastQuery, first: true) }
+      }
+      presentRequests()
+    }
+
+    private func updateText(_ view: UITextView) {
+      let text = row.body
+      let savedEmbeds = row.embeds ?? []
       guard !session.applying else { return }
       if let body = view as? BodyTextView, view.markedTextRange != nil || body.projection.session.composition.isComposing {
         guard body.projection.recordID != record else {
@@ -2092,11 +2176,10 @@
         (view.delegate as? WritingSession)?.finishCompositionForHandoff(in: view)
         guard view.markedTextRange == nil, !body.projection.session.composition.isComposing else { return }
       }
-      let direction: UISemanticContentAttribute = context.environment.layoutDirection == .rightToLeft
+      let direction: UISemanticContentAttribute = effectiveUserInterfaceLayoutDirection == .rightToLeft
         ? .forceRightToLeft : .forceLeftToRight
       if view.semanticContentAttribute != direction { view.semanticContentAttribute = direction }
       session.suggestions.configure(library, id: record)
-      session.binding = $text
       session.onSave = { [weak library, record] in $0.save(to: library, record: record) }
       (view as? BodyTextView)?.inlineFile = { [weak library, record] target in
         guard let library else { return nil }
@@ -2106,7 +2189,7 @@
         guard let library else { return nil }
         return AttachmentFactory.descriptor(id: id, library: library, rowID: record)
       }
-      (view as? BodyTextView)?.makeAttachment = { [weak library, weak presenter] id in
+      (view as? BodyTextView)?.makeAttachment = { [weak library, weak presenter, record] id in
         guard let library, let presenter else { return nil }
         return AttachmentFactory.makeEmbed(
           id: id, library: library, rowID: record, presenter: presenter)
@@ -2119,13 +2202,13 @@
         doc = session.document(current.body, runs: current.runs, embeds: current.embeds)
       } else {
         doc = session.document(draft?.body ?? text, runs: draft?.runs ?? library.item(record)?.richRuns,
-          embeds: draft?.embeds ?? embeds)
+          embeds: draft?.embeds ?? savedEmbeds)
       }
       let embeds = doc.embeds
       if bodyView.projection.recordID != record { session.cancelImages() }
-      bodyView.attachImages = attachImages
+      bodyView.attachImages = { [weak self] in self?.attachImages($0) }
       bodyView.projection.bind(to: library, record: record)
-      bodyView.isEditable = context.environment.isEnabled && bodyView.projection.supportsEditing
+      bodyView.isEditable = !row.trashed && !library.isReadOnly(record) && bodyView.projection.supportsEditing
       defer { if !embeds.isEmpty { bodyView.projection.bindOccurrences(in: view.textStorage) } }
       let refresh = bodyView.projection.conflictRefresh
       let offset = view.contentOffset
@@ -2148,31 +2231,7 @@
         bodyView.syncEmbeds(embeds)
       }
     }
-  }
 
-  /// Resolve the outline and templates only when the menu opens.
-  private struct WritingToolsButton: UIViewRepresentable {
-    let actions: () -> [UIMenuElement]
-    func makeUIView(context: Context) -> UIButton {
-      let button = UIButton(type: .system)
-      button.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
-      button.accessibilityLabel = String(localized: "Writing tools")
-      return button
-    }
-    func updateUIView(_ button: UIButton, context: Context) {
-      button.isEnabled = context.environment.isEnabled
-      button.setPrimaryChoices([UIDeferredMenuElement.uncached { complete in complete(actions()) }])
-    }
-  }
-
-  struct MobileWriting<Record: Entity>: View {
-    @AppStorage("HaruEditorScale") private var scale = 1.0
-    @Environment(\.dynamicTypeSize) private var typeSize
-    @ObservedObject var library: Library<Record>
-    let row: Record
-    @StateObject private var session = WritingSession()
-    @StateObject private var picker = PhotoChoice()
-    @StateObject private var presenter = AttachmentPresenter<Record>()
     private func attachImages(_ images: [Data]) {
       guard let view = session.view as? BodyTextView, view.projection.recordID == row.id,
         view.isEditable, view.markedTextRange == nil, view.projection.supportsEditing,
@@ -2218,107 +2277,8 @@
       view.selectedRange = range
       view.scrollRangeToVisible(range)
     }
-    private var tools: some View {
-      WritingToolsButton(actions: writingActions)
-        .frame(width: 44, height: 44).haruTooltip(String(localized: "Writing tools"))
-    }
 
-    private func writingActions() -> [UIMenuElement] {
-      func command(_ title: String, _ symbol: String?, _ perform: @escaping () -> Void) -> UIAction {
-        UIAction(title: title, image: symbol.flatMap { UIImage(systemName: $0) }) { _ in perform() }
-      }
-      func action(_ item: WritingAction) -> UIAction {
-        command(item.title, item.symbol) { session.perform(item) }
-      }
-      var groups = [UIMenuElement]()
-      if !session.source {
-        groups.append(NativeChoice.submenu("Text styles", symbol: "textformat",
-          children: WritingAction.inline.map(action)))
-        groups.append(NativeChoice.submenu("Highlight color", symbol: "highlighter",
-          children: WritingAction.colors.map(action)))
-        var paragraphs = (WritingAction.paragraphs + WritingAction.lists).map(action)
-        paragraphs.append(command("Indent", "increase.indent") { session.edit("indent") })
-        paragraphs.append(command("Outdent", "decrease.indent") { session.edit("outdent") })
-        groups.append(NativeChoice.submenu("Paragraph", symbol: "paragraph", children: paragraphs))
-      }
-      var insert: [UIMenuElement] = [command("Copy paragraph link", "link") {
-        guard row.revision > 0, !row.trashed,
-          session.edit("linkBlock", label: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
-            copied: { UIPasteboard.general.string = row.referenceText + "#" + $0 }) else {
-          library.error = "Place the caret in one saved text paragraph and finish composing."
-          return
-        }
-      }]
-      insert += WritingAction.blocks.map(action)
-      for name in ["row", "column", "footnote", "formula"] {
-        insert.append(command(name.capitalized, nil) { session.edit(name) })
-      }
-      var templates = library.catalog.groups(.template).map { item in
-        command(item.name, nil) { session.edit("template", label: item.body) }
-      }
-      templates.append(command("Manage templates", nil) { library.managing = .template })
-      insert.append(NativeChoice.submenu("Templates", children: templates))
-      groups.append(NativeChoice.submenu("Insert", symbol: "plus", children: insert))
-      if row.body.contains("#") {
-        let outline = Storage.outline(row.body).map { heading in
-          command(heading.title, nil) { session.jump(heading.offset) }
-        }
-        if !outline.isEmpty { groups.append(NativeChoice.submenu("Outline", children: outline)) }
-      }
-      groups.append(command("Find and replace", "magnifyingglass") {
-        session.view?.findInteraction?.presentFindNavigator(showingReplace: true)
-      })
-      return groups
-    }
-    private var insertion: some View {
-      NavigationStack {
-        ScrollView {
-          VStack(alignment: .leading, spacing: 14) {
-            PhotosPicker(
-              selection: $picker.photo, matching: .images, preferredItemEncoding: .current
-            ) {
-              Label("Attach photo", systemImage: "photo")
-            }
-            .haruTooltip(String(localized: "Attach photo"))
-            .task(id: picker.photo) {
-              guard let photo = picker.photo else { return }
-              defer { if picker.photo == photo { picker.photo = nil } }
-              guard let target = session.beginImage(for: row.id) else { return }
-              do {
-                let data = try await photo.loadTransferable(type: Data.self)
-                guard !Task.isCancelled, session.finishImage(target) else { return }
-                if let data { attachImages([data]) } else { library.error = "Photo unavailable." }
-              } catch {
-                if !Task.isCancelled, session.finishImage(target) { library.error = error.localizedDescription }
-              }
-            }
-            MobileCapture(insert: attach, failed: { library.error = $0 })
-            Divider()
-            AttachmentTools(library: library, row: row, insert: attach)
-          }.labelStyle(.titleAndIcon).buttonStyle(.bordered).controlSize(.large)
-            .frame(maxWidth: .infinity, alignment: .leading).padding()
-        }
-        .navigationTitle("Attachments & history").navigationBarTitleDisplayMode(.inline)
-        .toolbar { HaruButton("Done") { session.inserting = false } }
-      }.presentationDetents([.medium, .large])
-    }
-    var body: some View {
-      AttachmentShelf(library: library, row: row) { att in
-        let embed = AttachmentFactory.makeEmbed(
-          id: att.id, library: library, rowID: row.id, presenter: presenter)
-        (session.view as? BodyTextView)?.insertEmbed(embed)
-      }
-      if !library.query.isEmpty && !library.filter.titleOnly {
-        OccurrenceControls { session.find(library.query, backward: $0) }
-      }
-      PhoneText(
-        library: library, record: row.id, session: session,
-        text: .init(
-          get: { (library.item(row.id) ?? row).body },
-          set: { library.replacePlainText($0, for: row.id) }),
-        embeds: row.embeds ?? [], presenter: presenter, attachImages: attachImages
-      ) {
-        view in
+    private func restore(_ view: UITextView) {
         guard view.window != nil, view.markedTextRange == nil else { return }
         library.readPosition[row.id] = { [weak view] in
           guard let view, view.markedTextRange == nil else { return nil }
@@ -2340,139 +2300,228 @@
           view.layoutIfNeeded()
           view.setContentOffset(saved.scroll, animated: false)
         }
-      }.frame(
-        minHeight: library.kind == .tasks ? (row.body.isEmpty && !session.editing ? 64 : 160) : 340
-      )
-      .overlay(alignment: .topLeading) {
-        if row.body.isEmpty && !session.editing {
-          Text(library.kind == .tasks ? "Add details…" : "Start writing…")
-            .foregroundStyle(.secondary).padding(.horizontal, 5).padding(.vertical, 8)
-            .allowsHitTesting(false).accessibilityHidden(true)
+
+    }
+
+    private func submenu(_ title: String, symbol: String? = nil, children: [UIMenuElement]) -> UIMenu {
+      UIMenu(title: title, image: symbol.flatMap { UIImage(systemName: $0) }, children: children)
+    }
+    private func writingActions() -> [UIMenuElement] {
+      let session = self.session
+      let library = self.library
+      let row = self.row
+      func command(_ title: String, _ symbol: String?, _ perform: @escaping () -> Void) -> UIAction {
+        UIAction(title: title, image: symbol.flatMap { UIImage(systemName: $0) }) { _ in perform() }
+      }
+      func action(_ item: WritingAction) -> UIAction {
+        command(item.title, item.symbol) { session.perform(item) }
+      }
+      var groups = [UIMenuElement]()
+      if !session.source {
+        groups.append(submenu("Text styles", symbol: "textformat",
+          children: WritingAction.inline.map(action)))
+        groups.append(submenu("Highlight color", symbol: "highlighter",
+          children: WritingAction.colors.map(action)))
+        var paragraphs = (WritingAction.paragraphs + WritingAction.lists).map(action)
+        paragraphs.append(command("Indent", "increase.indent") { session.edit("indent") })
+        paragraphs.append(command("Outdent", "decrease.indent") { session.edit("outdent") })
+        groups.append(submenu("Paragraph", symbol: "paragraph", children: paragraphs))
+      }
+      var insert: [UIMenuElement] = [command("Copy paragraph link", "link") {
+        guard row.revision > 0, !row.trashed,
+          session.edit("linkBlock", label: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
+            copied: { UIPasteboard.general.string = row.referenceText + "#" + $0 }) else {
+          library.error = "Place the caret in one saved text paragraph and finish composing."
+          return
         }
+      }]
+      insert += WritingAction.blocks.map(action)
+      for name in ["row", "column", "footnote", "formula"] {
+        insert.append(command(name.capitalized, nil) { session.edit(name) })
       }
-      .onDisappear {
-        session.cancelImages()
-        guard let view = session.view, view.markedTextRange == nil else { return }
-        library.readingPositions[row.id] = (
-          view.text.hashValue, view.selectedRange, view.contentOffset
-        )
+      var templates = library.catalog.groups(.template).map { item in
+        command(item.name, nil) { session.edit("template", label: item.body) }
       }
-      .onChange(of: library.blockVisit) {
-        if let view = session.view, view.window != nil { revealBlock(view) }
-      }
-      .onChange(of: library.visitNumber) {
-        guard library.restoring == row.id, let view = session.view, view.markedTextRange == nil
-        else { return }
-        library.restoring = nil
-        if library.focusBody == row.id {
-          view.becomeFirstResponder()
-          library.focusBody = nil
-        } else {
-          view.resignFirstResponder()
+      templates.append(command("Manage templates", nil) { library.managing = .template })
+      insert.append(submenu("Templates", children: templates))
+      groups.append(submenu("Insert", symbol: "plus", children: insert))
+      if row.body.contains("#") {
+        let outline = Storage.outline(row.body).map { heading in
+          command(heading.title, nil) { session.jump(heading.offset) }
         }
-        if let saved = library.readingPositions[row.id], saved.hash == view.text.hashValue {
-          view.selectedRange = saved.selection
-          view.setContentOffset(saved.scroll, animated: false)
-        }
+        if !outline.isEmpty { groups.append(submenu("Outline", children: outline)) }
       }
-      .onChange(of: typeSize) { session.restyle() }
-      .onChange(of: scale) { session.restyle() }
-      .onChange(of: library.query) {
-        if !library.restoredSearch && !library.filter.titleOnly { session.find(library.query, first: true) }
+      groups.append(command("Find and replace", "magnifyingglass") {
+        session.view?.findInteraction?.presentFindNavigator(showingReplace: true)
+      })
+      return groups
+    }
+
+    private func setupControls() {
+      let shelf = AttachmentShelf(library: library, row: row) { [weak self] attachment in
+        guard let self else { return }
+        editor.insertEmbed(AttachmentFactory.makeEmbed(id: attachment.id, library: library, rowID: record, presenter: presenter))
       }
-      .onDrop(of: [.image], isTargeted: nil) { providers in
-        guard !providers.isEmpty, let target = session.beginImage(for: row.id) else { return false }
-        session.loadImages(providers, target: target) { attachImages($0) }
-        return true
+      addArrangedSubview(shelf)
+      func button(_ label: String, _ icon: String, _ action: (() -> Void)? = nil) -> UIButton {
+        let control = UIButton(type: .system)
+        control.accessibilityLabel = label
+        control.setImage(UIImage(systemName: icon), for: .normal)
+        control.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        control.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        if let action { control.addAction(UIAction { _ in action() }, for: .touchUpInside) }
+        return control
       }
-      HStack(spacing: 20) {
-        tools.frame(minWidth: 44, minHeight: 44)
-        NativeChoice(label: "Attachments and history", title: "", symbol: "paperclip",
-          action: { session.inserting = true }).frame(width: 44, height: 44)
-          .sheet(isPresented: $session.inserting) { insertion.haruTooltipHost() }
-        NativeChoice(label: "Embed item", title: "", symbol: "plus.square.on.square", action: {
-          let view = session.view
-          let selected = view.flatMap { v -> String? in
-            let ns = (v.text ?? "") as NSString
-            let r = v.selectedRange
-            guard r.length > 0, NSMaxRange(r) <= ns.length else { return nil }
-            return ns.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines)
-          } ?? ""
-          session.embedRange = view?.selectedRange
-          session.embedInitialQuery = String(selected.prefix(180))
-          session.embeddingKind = .tasks
-        }).frame(width: 44, height: 44)
-        Spacer()
-      }.foregroundStyle(.secondary)
-      .sheet(
-        item: Binding(
-          get: { session.embeddingKind.map { WritingSession.EmbedSheetKind(kind: $0) } },
-          set: { session.embeddingKind = $0?.kind }
-        )
-      ) { item in
-        NavigationStack {
-          EntityEmbedPicker(
-            source: row.ref,
-            initialKind: item.kind,
-            initialQuery: session.embedInitialQuery,
-            onEmbed: { ref in
-              let targetRange = session.embedRange
-              session.embeddingKind = nil
-              session.embedRange = nil
-              session.embedInitialQuery = ""
-              if let view = session.view as? BodyTextView {
-                if let targetRange, NSMaxRange(targetRange) <= (view.text ?? "").utf16.count {
-                  view.selectedRange = targetRange
-                }
-                let embed = AttachmentFactory.makeEmbed(
-                  id: ref.embedID, library: library, rowID: row.id, presenter: presenter)
-                view.insertEmbed(embed)
-              }
-            },
-            onCancel: {
-              session.embeddingKind = nil
-              session.embedRange = nil
-              session.embedInitialQuery = ""
-            }
-          )
-          .navigationTitle("Embed item")
-          .navigationBarTitleDisplayMode(.inline)
-        }
-        .presentationDetents([.medium, .large]).haruTooltipHost()
+      matches.addArrangedSubview(button(String(localized: "Previous match"), "chevron.up") { [weak self] in self?.find(true) })
+      matches.addArrangedSubview(button(String(localized: "Next match"), "chevron.down") { [weak self] in self?.find(false) })
+      matches.addArrangedSubview(UIView())
+      addArrangedSubview(matches)
+      addArrangedSubview(editor)
+      minimum = editor.heightAnchor.constraint(greaterThanOrEqualToConstant: 64)
+      minimum.isActive = true
+      let preferred = editor.heightAnchor.constraint(equalToConstant: 0)
+      preferred.priority = .defaultLow
+      preferred.isActive = true
+      placeholder.font = .preferredFont(forTextStyle: .body)
+      placeholder.adjustsFontForContentSizeCategory = true
+      placeholder.text = library.kind == .tasks ? String(localized: "Add details…") : String(localized: "Start writing…")
+      placeholder.textColor = .secondaryLabel
+      placeholder.isAccessibilityElement = false
+      placeholder.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(placeholder)
+      NSLayoutConstraint.activate([
+        placeholder.leadingAnchor.constraint(equalTo: editor.leadingAnchor, constant: 5),
+        placeholder.topAnchor.constraint(equalTo: editor.topAnchor, constant: 8),
+        placeholder.trailingAnchor.constraint(lessThanOrEqualTo: editor.trailingAnchor)
+      ])
+      let tools = button(String(localized: "Writing tools"), "ellipsis.circle")
+      tools.showsMenuAsPrimaryAction = true
+      tools.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in done(self?.writingActions() ?? []) }])
+      let attachments = button(String(localized: "Attachments and history"), "paperclip") { [weak self] in self?.session.inserting = true }
+      let link = button(String(localized: "Embed item"), "plus.square.on.square") { [weak self] in
+        guard let self else { return }
+        let range = editor.selectedRange
+        let text = (editor.text ?? "") as NSString
+        let selection = range.length > 0 && NSMaxRange(range) <= text.length
+          ? text.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        session.embedRange = range
+        session.embedInitialQuery = String(selection.prefix(180))
+        session.embeddingKind = .tasks
       }
-      .sheet(isPresented: $session.insertingLink) {
-        NavigationStack {
-          LinkPickerView(
-            targets: library.linkTargets(excluding: row.id),
-            placeholder: library.kind.linkPlaceholder,
-            onInsert: { target, label in
-              session.insertingLink = false
-              if !session.insertLink(target, label: label) {
-                library.error = "Check the link address and selection, then try again."
-              }
-            },
-            onCancel: {
-              session.insertingLink = false
-            }
-          )
-          .navigationTitle("Insert link")
-          .navigationBarTitleDisplayMode(.inline)
-          .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-              HaruButton("Cancel") { session.insertingLink = false }
-            }
-          }
-        }
-        .presentationDetents([.medium, .large]).haruTooltipHost()
-      }
-      .onChange(of: session.insertingLink) {
-        if !session.insertingLink {
-          session.address = ""
-          session.linkBody = nil
-          session.view?.becomeFirstResponder()
-        }
-      }
-      .attachmentPresenter(presenter, library: library, rowID: row.id)
+      let line = UIStackView(arrangedSubviews: [tools, attachments, link, UIView()])
+      line.spacing = 20
+      line.tintColor = .secondaryLabel
+      addArrangedSubview(line)
+    }
+    private func find(_ previous: Bool) { session.find(library.query, backward: previous) }
+    override var keyCommands: [UIKeyCommand]? {
+      guard !matches.isHidden else { return nil }
+      return [UIKeyCommand(input: "g", modifierFlags: .command, action: #selector(match(_:))),
+              UIKeyCommand(input: "g", modifierFlags: [.command, .shift], action: #selector(match(_:)))]
+    }
+    @objc private func match(_ command: UIKeyCommand) { find(command.modifierFlags.contains(.shift)) }
+
+    private func presentRequests() {
+      guard panel == nil, let root = window?.rootViewController else { return }
+      var owner = root
+      while let next = owner.presentedViewController { owner = next }
+      guard isDescendant(of: owner.view), !owner.isBeingDismissed else { return }
+      let page: UIViewController
+      if session.inserting {
+        page = attachmentPage()
+      } else if let kind = session.embeddingKind {
+        page = EntityEmbedPicker(source: row.ref, initialKind: kind, initialQuery: session.embedInitialQuery,
+          onEmbed: { [weak self] ref in
+            guard let self else { return }
+            let target = session.embedRange
+            closePanel()
+            if let target, NSMaxRange(target) <= (editor.text ?? "").utf16.count { editor.selectedRange = target }
+            editor.insertEmbed(AttachmentFactory.makeEmbed(id: ref.embedID, library: library, rowID: record, presenter: presenter))
+          }, onCancel: { [weak self] in self?.closePanel() })
+        page.title = String(localized: "Embed item")
+      } else if session.insertingLink {
+        page = LinkPickerView(targets: library.linkTargets(excluding: record), placeholder: library.kind.linkPlaceholder,
+          onInsert: { [weak self] target, label in
+            guard let self else { return }
+            if !session.insertLink(target, label: label) { library.error = "Check the link address and selection, then try again." }
+            closePanel()
+          }, onCancel: { [weak self] in self?.closePanel() })
+        page.title = String(localized: "Insert link")
+        page.navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .cancel, primaryAction: UIAction { [weak self] _ in self?.closePanel() })
+      } else { return }
+      page.navigationItem.largeTitleDisplayMode = .never
+      let navigation = UINavigationController(rootViewController: page)
+      navigation.sheetPresentationController?.detents = [.medium(), .large()]
+      navigation.presentationController?.delegate = self
+      panel = navigation
+      owner.present(navigation, animated: true)
+    }
+
+    private func closePanel() {
+      let link = session.insertingLink
+      session.inserting = false
+      session.embeddingKind = nil
+      session.embedRange = nil
+      session.embedInitialQuery = ""
+      session.insertingLink = false
+      session.address = ""
+      session.linkBody = nil
+      let restore = { [weak self] in if link { self?.editor.becomeFirstResponder() } }
+      if let panel, panel.presentingViewController != nil { panel.dismiss(animated: true, completion: restore) }
+      else { restore() }
+      panel = nil
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) { closePanel() }
+
+    private func attachmentPage() -> UIViewController {
+      let page = UIViewController()
+      page.title = String(localized: "Attachments & history")
+      page.navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak self] _ in self?.closePanel() })
+      let scroll = UIScrollView()
+      scroll.backgroundColor = HaruColors.surfaceBase
+      page.view = scroll
+      let stack = UIStackView()
+      stack.axis = .vertical
+      stack.spacing = 14
+      stack.translatesAutoresizingMaskIntoConstraints = false
+      scroll.addSubview(stack)
+      NSLayoutConstraint.activate([
+        stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 16),
+        stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 16),
+        stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -16),
+        stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -16),
+        stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -32)
+      ])
+      let photo = UIButton(configuration: .tinted(), primaryAction: UIAction(title: String(localized: "Attach photo"),
+        image: UIImage(systemName: "photo")) { [weak self, weak page] _ in
+          var config = PHPickerConfiguration()
+          config.filter = .images
+          config.preferredAssetRepresentationMode = .current
+          let picker = PHPickerViewController(configuration: config)
+          picker.delegate = self
+          page?.present(picker, animated: true)
+        })
+      stack.addArrangedSubview(photo)
+      let insert: (Data, String) -> Void = { [weak self] in self?.attach($0, $1) }
+      stack.addArrangedSubview(MobileCapture(owner: page, insert: insert, failed: { [weak library] in library?.error = $0 }))
+      stack.addArrangedSubview(AttachmentTools(library: library, row: row, insert: insert))
+      return page
+    }
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+      picker.dismiss(animated: true)
+      guard let item = results.first, let target = session.beginImage(for: record) else { return }
+      session.loadImages([item.itemProvider], target: target) { [weak self] images in self?.attachImages(images) }
+    }
+    func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+      session.hasItemsConforming(toTypeIdentifiers: [UTType.image.identifier])
+    }
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+      UIDropProposal(operation: .copy)
+    }
+    func dropInteraction(_ interaction: UIDropInteraction, performDrop drop: UIDropSession) {
+      guard !drop.items.isEmpty, let target = session.beginImage(for: record) else { return }
+      session.loadImages(drop.items.map(\.itemProvider), target: target) { [weak self] in self?.attachImages($0) }
     }
   }
 #endif

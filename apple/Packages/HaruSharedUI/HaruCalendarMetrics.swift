@@ -1,4 +1,9 @@
-import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
 
 /// Platform-adaptive layout and typography metrics for Haru's custom calendar grid and date picker.
 enum HaruCalendarMetrics {
@@ -75,38 +80,38 @@ enum HaruCalendarMetrics {
   }
 
   /// Day number font (monospaced digits for crisp 7-column alignment).
-  static var dayFont: Font {
+  static var dayFont: DateFont {
     #if os(macOS)
-      .system(size: 13, weight: .regular).monospacedDigit()
+      .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
     #else
-      .system(size: 16, weight: .regular).monospacedDigit()
+      .monospacedDigitSystemFont(ofSize: 16, weight: .regular)
     #endif
   }
 
   /// Emphasized day number font for Today and Selected states.
-  static var dayFontMedium: Font {
+  static var dayFontMedium: DateFont {
     #if os(macOS)
-      .system(size: 13, weight: .medium).monospacedDigit()
+      .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
     #else
-      .system(size: 16, weight: .semibold).monospacedDigit()
+      .monospacedDigitSystemFont(ofSize: 16, weight: .semibold)
     #endif
   }
 
   /// Weekday column header font (`M T W T F S S`).
-  static var weekdayFont: Font {
+  static var weekdayFont: DateFont {
     #if os(macOS)
-      .system(size: 11, weight: .medium)
+      .systemFont(ofSize: 11, weight: .medium)
     #else
-      .system(size: 12.5, weight: .medium)
+      .systemFont(ofSize: 12.5, weight: .medium)
     #endif
   }
 
   /// Month & year header title font (`December 2026`).
-  static var monthTitleFont: Font {
+  static var monthTitleFont: DateFont {
     #if os(macOS)
-      .system(size: 14, weight: .medium)
+      .systemFont(ofSize: 14, weight: .medium)
     #else
-      .system(size: 17, weight: .semibold)
+      .systemFont(ofSize: 17, weight: .semibold)
     #endif
   }
 

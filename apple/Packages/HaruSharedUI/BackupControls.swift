@@ -1,20 +1,18 @@
-import SwiftUI
+import Combine
+import Foundation
 import UniformTypeIdentifiers
 
-private final class BackupCopy: ObservableObject {
-  @Published var selecting = false
-  @Published var restoreFile: Data?
-  @Published var code = ""
-  @Published var encrypted = true
-  @Published var exporting = false
-  @Published var readableFile: URL?
-  var document: BackupFile?
-  var name = ""
-}
-struct BackupFile: FileDocument {
-  static let readableContentTypes: [UTType] = [.data, .json]
+#if os(macOS)
+  import AppKit
+#else
+  import UIKit
+#endif
+
+struct BackupFile {
   let data: Data
+
   init(data: Data) { self.data = data }
+
   init(encrypting url: URL, kind: Kind) throws {
     guard let key = try LibraryProtection.current(kind) else {
       throw CocoaError(.fileWriteNoPermission)
@@ -22,185 +20,458 @@ struct BackupFile: FileDocument {
     data = try key.envelope(
       true, DailyBackup.readable(url, kind: kind), purpose: "backup", name: "archive-v1")
   }
-  init(url: URL, kind: Kind) throws { data = try DailyBackup.readable(url, kind: kind) }
-  init(configuration: ReadConfiguration) throws { throw CocoaError(.fileReadUnsupportedScheme) }
-  func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-    FileWrapper(regularFileWithContents: data)
+
+  init(url: URL, kind: Kind) throws {
+    data = try DailyBackup.readable(url, kind: kind)
   }
 }
-struct BackupControls<Record: Entity>: View {
-  @ObservedObject var state: BackupState<Record>
-  @ObservedObject var library: Library<Record>
-  @Environment(\.scenePhase) private var phase
-  @StateObject private var copy = BackupCopy()
-  var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      Text(
-        "Keeps up to seven encrypted daily snapshots on this device, including attachments and Trash. They are excluded from device backups, so save a copy elsewhere before removing Haru or this device. Encrypted copies require this device’s recovery key. Import a snapshot only into an empty local library. Haru cannot replace or restore a synced library from this screen yet."
-      ).font(HaruTypography.supporting)
-      if state.busy { ProgressView().controlSize(.small) }
-      if let message = state.message {
-        Text(message).foregroundStyle(HaruColors.destructive)
-        HaruButton("Retry") { state.refresh() }
+
+#if os(macOS)
+  @MainActor
+  final class BackupControls<Record: Entity>: NSStackView, NSTextFieldDelegate {
+    private let state: BackupState<Record>
+    private let library: Library<Record>
+
+    private var restoreFile: Data?
+    private let codeField = NSSecureTextField()
+    private let spinner = NSProgressIndicator()
+    private let messageLabel = SettingsUI.label(
+      "", font: HaruTypography.supporting, color: HaruColors.destructive)
+    private lazy var retryButton = SettingsUI.button(String(localized: "Retry")) { [weak self] in
+      self?.state.refresh()
+    }
+    private lazy var restorePromptButton = SettingsUI.button(
+      String(localized: "Restore encrypted backup…")
+    ) { [weak self] in
+      self?.selectBackupFile()
+    }
+    private let restoreContainer = NSStackView()
+    private lazy var importButton = SettingsUI.button(
+      String(localized: "Import into empty library"), style: .primary
+    ) { [weak self] in
+      self?.performImport()
+    }
+    private lazy var cancelImportButton = SettingsUI.button(String(localized: "Cancel")) {
+      [weak self] in
+      self?.clearRestore()
+    }
+    private let snapshotsContainer = NSStackView()
+    private var cancellables = Set<AnyCancellable>()
+
+    init(state: BackupState<Record>, library: Library<Record>) {
+      self.state = state
+      self.library = library
+      super.init(frame: .zero)
+      orientation = .vertical
+      alignment = .leading
+      spacing = 14
+      translatesAutoresizingMaskIntoConstraints = false
+
+      let intro = SettingsUI.label(
+        String(
+          localized:
+            "Keeps up to seven encrypted daily snapshots on this device, including attachments and Trash. They are excluded from device backups, so save a copy elsewhere before removing Haru or this device. Encrypted copies require this device’s recovery key. Import a snapshot only into an empty local library. Haru cannot replace or restore a synced library from this screen yet."
+        ),
+        font: HaruTypography.supporting,
+        color: HaruColors.textSecondary
+      )
+      addArrangedSubview(intro)
+      intro.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+
+      spinner.style = .spinning
+      spinner.controlSize = .small
+      spinner.isDisplayedWhenStopped = false
+      addArrangedSubview(spinner)
+
+      addArrangedSubview(messageLabel)
+      messageLabel.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+      addArrangedSubview(retryButton)
+      addArrangedSubview(restorePromptButton)
+
+      codeField.placeholderString = String(localized: "Original device recovery key")
+      codeField.delegate = self
+      codeField.translatesAutoresizingMaskIntoConstraints = false
+
+      restoreContainer.orientation = .vertical
+      restoreContainer.alignment = .leading
+      restoreContainer.spacing = 8
+      restoreContainer.translatesAutoresizingMaskIntoConstraints = false
+      restoreContainer.addArrangedSubview(codeField)
+      codeField.widthAnchor.constraint(equalTo: restoreContainer.widthAnchor).isActive = true
+
+      let restoreButtons = NSStackView(views: [importButton, cancelImportButton])
+      restoreButtons.orientation = .horizontal
+      restoreButtons.spacing = 8
+      restoreContainer.addArrangedSubview(restoreButtons)
+      addArrangedSubview(restoreContainer)
+      restoreContainer.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+
+      snapshotsContainer.orientation = .vertical
+      snapshotsContainer.alignment = .leading
+      snapshotsContainer.spacing = 12
+      snapshotsContainer.translatesAutoresizingMaskIntoConstraints = false
+      addArrangedSubview(snapshotsContainer)
+      snapshotsContainer.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+
+      state.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+        self?.refreshUI()
+      }.store(in: &cancellables)
+
+      NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in self?.codeField.stringValue = ""; self?.refreshUI() }
+        .store(in: &cancellables)
+
+      if !library.recoveryOnly && !library.restoredCopy {
+        state.refresh()
       }
-      HaruButton("Restore encrypted backup…") { copy.selecting = true }
-      if let archive = copy.restoreFile {
-        HaruSecureField(
-          title: "Original device recovery key",
-          text: $copy.code,
-          variant: .form
-        )
-        HaruButton("Import into empty library") {
-          do {
-            let key = try LibraryProtection(Record.domain, recovery: copy.code)
-            let clear = try key.envelope(false, archive, purpose: "backup", name: "archive-v1")
-            try library.importArchive(clear)
-            copy.restoreFile = nil
-            copy.code = ""
-            state.message = nil
-          } catch { state.message = error.localizedDescription }
-        }.disabled(copy.code.isEmpty || state.busy)
-        HaruButton("Cancel") {
-          copy.restoreFile = nil
-          copy.code = ""
+      refreshUI()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if window == nil { clearRestore() }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+      refreshUI()
+    }
+
+    private func refreshUI() {
+      if state.busy {
+        spinner.startAnimation(nil)
+      } else {
+        spinner.stopAnimation(nil)
+      }
+
+      let hasMessage = state.message != nil
+      messageLabel.stringValue = state.message ?? ""
+      messageLabel.isHidden = !hasMessage
+      retryButton.isHidden = !hasMessage
+
+      restoreContainer.isHidden = restoreFile == nil
+      importButton.isEnabled = !codeField.stringValue.isEmpty && !state.busy
+
+      for view in snapshotsContainer.arrangedSubviews {
+        snapshotsContainer.removeArrangedSubview(view)
+        view.removeFromSuperview()
+      }
+
+      for file in state.files {
+        if let stamp = TimeInterval(file.deletingPathExtension().lastPathComponent.dropFirst(6)) {
+          let title = Date(timeIntervalSince1970: stamp).formatted(
+            date: .abbreviated, time: .omitted)
+          let encryptedBtn = SettingsUI.button(String(localized: "Save encrypted copy…")) {
+            [weak self] in
+            self?.export(file, encrypted: true)
+          }
+          let readableBtn = SettingsUI.button(String(localized: "Export readable JSON…")) {
+            [weak self] in
+            self?.confirmReadableExport(file)
+          }
+          let row = NSStackView(views: [encryptedBtn, readableBtn])
+          row.orientation = .horizontal
+          row.spacing = 8
+          let section = SettingsSection(title: title, content: [row])
+          snapshotsContainer.addArrangedSubview(section)
+          section.widthAnchor.constraint(equalTo: snapshotsContainer.widthAnchor).isActive = true
         }
       }
-      ForEach(state.files, id: \.self) { file in
-        if let stamp = TimeInterval(file.deletingPathExtension().lastPathComponent.dropFirst(6)) {
-          SettingsSection(
-            title:
-              "\(Date(timeIntervalSince1970: stamp).formatted(date: .abbreviated, time: .omitted))"
-          ) {
-            HaruButton("Save encrypted copy…") { export(file, encrypted: true) }
-            HaruButton("Export readable JSON…") { copy.readableFile = file }
+    }
+
+    private func selectBackupFile() {
+      SettingsUI.pickFiles(from: self, types: [.data], allowsMultiple: false) { [weak self] result in
+        guard let self else { return }
+        do {
+          guard let url = try result.get().first else { return }
+          let access = url.startAccessingSecurityScopedResource()
+          defer { if access { url.stopAccessingSecurityScopedResource() } }
+          let data = try Data(contentsOf: url, options: .mappedIfSafe)
+          guard data.starts(with: LibraryProtection.v3) else {
+            throw CocoaError(.fileReadCorruptFile)
+          }
+          self.restoreFile = data
+          self.refreshUI()
+        } catch {
+          self.state.message = error.localizedDescription
+        }
+      }
+    }
+
+    private func performImport() {
+      guard let archive = restoreFile else { return }
+      do {
+        let key = try LibraryProtection(Record.domain, recovery: codeField.stringValue)
+        let clear = try key.envelope(false, archive, purpose: "backup", name: "archive-v1")
+        try library.importArchive(clear)
+        clearRestore()
+        state.message = nil
+      } catch {
+        state.message = error.localizedDescription
+      }
+    }
+
+    private func clearRestore() {
+      restoreFile = nil
+      codeField.stringValue = ""
+      refreshUI()
+    }
+
+    private func confirmReadableExport(_ file: URL) {
+      SettingsUI.confirm(
+        from: self,
+        title: String(localized: "Export unencrypted JSON?"),
+        message: String(
+          localized:
+            "Anyone with this file can read the snapshot, including attachments and Trash. Save an encrypted copy to keep it private."
+        ),
+        confirmTitle: String(localized: "Export JSON")
+      ) { [weak self] in
+        self?.export(file, encrypted: false)
+      }
+    }
+
+    private func export(_ file: URL, encrypted: Bool) {
+      do {
+        let filename =
+          encrypted
+          ? file.deletingPathExtension().lastPathComponent + ".harubackup" : file.lastPathComponent
+        let name = Record.domain.rawValue + "-" + filename
+        let document =
+          try encrypted
+          ? BackupFile(encrypting: file, kind: Record.domain)
+          : BackupFile(url: file, kind: Record.domain)
+        SettingsUI.exportData(
+          from: self,
+          data: document.data,
+          filename: name,
+          type: encrypted ? .data : .json
+        ) { [weak self] result in
+          if case .failure(let error) = result {
+            self?.state.message = error.localizedDescription
           }
         }
+      } catch {
+        state.message = error.localizedDescription
       }
     }
-    .haruConfirmation(
-      "Export unencrypted JSON?",
-      isPresented: Binding(
-        get: { copy.readableFile != nil }, set: { if !$0 { copy.readableFile = nil } }),
-      message:
-        "Anyone with this file can read the snapshot, including attachments and Trash. Save an encrypted copy to keep it private.",
-      confirm: "Export JSON"
-    ) { [file = copy.readableFile] in
-      if let file { export(file, encrypted: false) }
+  }
+#else
+  @MainActor
+  final class BackupControls<Record: Entity>: UIStackView {
+    private let state: BackupState<Record>
+    private let library: Library<Record>
+
+    private var restoreFile: Data?
+    private let codeField = UITextField()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let messageLabel = SettingsUI.label(
+      "", font: HaruTypography.supporting, color: HaruColors.destructive)
+    private lazy var retryButton = SettingsUI.button(String(localized: "Retry")) { [weak self] in
+      self?.state.refresh()
     }
-    .onAppear { if !library.recoveryOnly && !library.restoredCopy { state.refresh() } }
-    .onDisappear {
-      copy.code = ""
-      copy.restoreFile = nil
+    private lazy var restorePromptButton = SettingsUI.button(
+      String(localized: "Restore encrypted backup…")
+    ) { [weak self] in
+      self?.selectBackupFile()
     }
-    .onChange(of: phase) { if phase != .active { copy.code = "" } }
-    .fileImporter(isPresented: $copy.selecting, allowedContentTypes: [.data]) { result in
-      do {
-        let url = try result.get()
-        let access = url.startAccessingSecurityScopedResource()
-        defer { if access { url.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard data.starts(with: LibraryProtection.v3) else {
-          throw CocoaError(.fileReadCorruptFile)
+    private let restoreContainer = UIStackView()
+    private lazy var importButton = SettingsUI.button(
+      String(localized: "Import into empty library"), style: .primary
+    ) { [weak self] in
+      self?.performImport()
+    }
+    private lazy var cancelImportButton = SettingsUI.button(String(localized: "Cancel")) {
+      [weak self] in
+      self?.clearRestore()
+    }
+    private let snapshotsContainer = UIStackView()
+    private var cancellables = Set<AnyCancellable>()
+
+    init(state: BackupState<Record>, library: Library<Record>) {
+      self.state = state
+      self.library = library
+      super.init(frame: .zero)
+      axis = .vertical
+      alignment = .fill
+      spacing = 14
+      translatesAutoresizingMaskIntoConstraints = false
+
+      addArrangedSubview(
+        SettingsUI.label(
+          String(
+            localized:
+              "Keeps up to seven encrypted daily snapshots on this device, including attachments and Trash. They are excluded from device backups, so save a copy elsewhere before removing Haru or this device. Encrypted copies require this device’s recovery key. Import a snapshot only into an empty local library. Haru cannot replace or restore a synced library from this screen yet."
+          ),
+          font: HaruTypography.supporting,
+          color: HaruColors.textSecondary
+        ))
+
+      spinner.hidesWhenStopped = true
+      addArrangedSubview(spinner)
+      addArrangedSubview(messageLabel)
+      addArrangedSubview(retryButton)
+      addArrangedSubview(restorePromptButton)
+
+      codeField.placeholder = String(localized: "Original device recovery key")
+      codeField.isSecureTextEntry = true
+      codeField.borderStyle = .roundedRect
+      codeField.addTarget(self, action: #selector(codeChanged), for: .editingChanged)
+
+      restoreContainer.axis = .vertical
+      restoreContainer.alignment = .fill
+      restoreContainer.spacing = 8
+      restoreContainer.addArrangedSubview(codeField)
+      restoreContainer.addArrangedSubview(importButton)
+      restoreContainer.addArrangedSubview(cancelImportButton)
+      addArrangedSubview(restoreContainer)
+
+      snapshotsContainer.axis = .vertical
+      snapshotsContainer.alignment = .fill
+      snapshotsContainer.spacing = 12
+      addArrangedSubview(snapshotsContainer)
+
+      state.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+        self?.refreshUI()
+      }.store(in: &cancellables)
+
+      NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in self?.codeField.text = ""; self?.refreshUI() }
+        .store(in: &cancellables)
+
+      if !library.recoveryOnly && !library.restoredCopy {
+        state.refresh()
+      }
+      refreshUI()
+    }
+
+    required init(coder: NSCoder) { fatalError("Programmatic backup controls") }
+
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      if window == nil { clearRestore() }
+    }
+
+    @objc private func codeChanged() {
+      refreshUI()
+    }
+
+    private func refreshUI() {
+      if state.busy {
+        spinner.startAnimating()
+      } else {
+        spinner.stopAnimating()
+      }
+
+      let hasMessage = state.message != nil
+      messageLabel.text = state.message
+      messageLabel.isHidden = !hasMessage
+      retryButton.isHidden = !hasMessage
+
+      restoreContainer.isHidden = restoreFile == nil
+      importButton.isEnabled = !(codeField.text ?? "").isEmpty && !state.busy
+
+      for view in snapshotsContainer.arrangedSubviews {
+        snapshotsContainer.removeArrangedSubview(view)
+        view.removeFromSuperview()
+      }
+
+      for file in state.files {
+        if let stamp = TimeInterval(file.deletingPathExtension().lastPathComponent.dropFirst(6)) {
+          let title = Date(timeIntervalSince1970: stamp).formatted(
+            date: .abbreviated, time: .omitted)
+          let encryptedBtn = SettingsUI.button(String(localized: "Save encrypted copy…")) {
+            [weak self] in
+            self?.export(file, encrypted: true)
+          }
+          let readableBtn = SettingsUI.button(String(localized: "Export readable JSON…")) {
+            [weak self] in
+            self?.confirmReadableExport(file)
+          }
+          snapshotsContainer.addArrangedSubview(
+            SettingsSection(title: title, content: [encryptedBtn, readableBtn]))
         }
-        copy.restoreFile = data
-      } catch { state.message = error.localizedDescription }
-    }.fileExporter(
-      isPresented: $copy.exporting, document: copy.document,
-      contentType: copy.encrypted ? .data : .json,
-      defaultFilename: copy.name
-    ) { result in
-      copy.document = nil
-      if case .failure(let error) = result { state.message = error.localizedDescription }
-    }
-  }
-
-  private func export(_ file: URL, encrypted: Bool) {
-    do {
-      copy.encrypted = encrypted
-      let filename =
-        encrypted
-        ? file.deletingPathExtension().lastPathComponent + ".harubackup" : file.lastPathComponent
-      copy.name = Record.domain.rawValue + "-" + filename
-      copy.document =
-        try encrypted
-        ? BackupFile(encrypting: file, kind: Record.domain)
-        : BackupFile(url: file, kind: Record.domain)
-      copy.exporting = true
-    } catch { state.message = error.localizedDescription }
-  }
-}
-
-private struct DailyBackupChecks<Record: Entity>: ViewModifier {
-  @ObservedObject var library: Library<Record>
-  @Environment(\.scenePhase) private var phase
-  @SwiftUI.State private var lastNotifiedHealth: Library<Record>.LibraryHealth = .healthy
-
-  func body(content: Content) -> some View {
-    content
-      .sheet(isPresented: $library.showingRecoverySheet) {
-        LibraryRecoveryView(library: library, initialEntityID: library.recoveryFocusID)
-          .haruTooltipHost()
       }
-      .onChange(of: phase, initial: true) { run() }
-      .onChange(of: library.ready, initial: true) { notifyIfNeeded() }
-      .onChange(of: library.libraryHealth) { _, _ in notifyIfNeeded() }
-      .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in run() }
-  }
+    }
 
-  private func run() {
-    // Decouple automatic daily backups from isolated per-document recovery so
-    // the healthy portion of the library stays protected.
-    if phase == .active && library.ready && !library.recoveryOnly && !library.restoredCopy
-      && !library.hasDrafts
-    {
-      library.backups.automatic()
+    private func selectBackupFile() {
+      SettingsUI.pickFiles(from: self, types: [.data], allowsMultiple: false) { [weak self] result in
+        guard let self else { return }
+        do {
+          guard let url = try result.get().first else { return }
+          let access = url.startAccessingSecurityScopedResource()
+          defer { if access { url.stopAccessingSecurityScopedResource() } }
+          let data = try Data(contentsOf: url, options: .mappedIfSafe)
+          guard data.starts(with: LibraryProtection.v3) else {
+            throw CocoaError(.fileReadCorruptFile)
+          }
+          self.restoreFile = data
+          self.refreshUI()
+        } catch {
+          self.state.message = error.localizedDescription
+        }
+      }
+    }
+
+    private func performImport() {
+      guard let archive = restoreFile else { return }
+      do {
+        let key = try LibraryProtection(Record.domain, recovery: codeField.text ?? "")
+        let clear = try key.envelope(false, archive, purpose: "backup", name: "archive-v1")
+        try library.importArchive(clear)
+        clearRestore()
+        state.message = nil
+      } catch {
+        state.message = error.localizedDescription
+      }
+    }
+
+    private func clearRestore() {
+      restoreFile = nil
+      codeField.text = ""
+      refreshUI()
+    }
+
+    private func confirmReadableExport(_ file: URL) {
+      SettingsUI.confirm(
+        from: self,
+        title: String(localized: "Export unencrypted JSON?"),
+        message: String(
+          localized:
+            "Anyone with this file can read the snapshot, including attachments and Trash. Save an encrypted copy to keep it private."
+        ),
+        confirmTitle: String(localized: "Export JSON")
+      ) { [weak self] in
+        self?.export(file, encrypted: false)
+      }
+    }
+
+    private func export(_ file: URL, encrypted: Bool) {
+      do {
+        let filename =
+          encrypted
+          ? file.deletingPathExtension().lastPathComponent + ".harubackup" : file.lastPathComponent
+        let name = Record.domain.rawValue + "-" + filename
+        let document =
+          try encrypted
+          ? BackupFile(encrypting: file, kind: Record.domain)
+          : BackupFile(url: file, kind: Record.domain)
+        SettingsUI.exportData(
+          from: self,
+          data: document.data,
+          filename: name,
+          type: encrypted ? .data : .json
+        ) { [weak self] result in
+          if case .failure(let error) = result {
+            self?.state.message = error.localizedDescription
+          }
+        }
+      } catch {
+        state.message = error.localizedDescription
+      }
     }
   }
-
-  private func notifyIfNeeded() {
-    guard library.ready else { return }
-    let health = library.libraryHealth
-    guard health != lastNotifiedHealth else { return }
-    lastNotifiedHealth = health
-    switch health {
-    case .healthy:
-      break
-    case .isolatedItems(let count):
-      let noun = count == 1 ? "document needs" : "documents need"
-      library.feedback.warning(
-        "\(count) \(noun) attention",
-        description: "The rest of your library is available. Review in Settings → Data → Library Recovery.",
-        action: FeedbackAction(id: "recovery.review", title: "Review…") { [weak library] in
-          library?.openRecovery()
-        },
-        lifetime: .undoable,
-        dedupeKey: "recovery.isolated.\(count)"
-      )
-    case .readOnlyUpgrade:
-      library.feedback.warning(
-        "Library is temporarily read-only",
-        description: "Haru couldn’t complete the library update. Review recovery options to continue.",
-        action: FeedbackAction(id: "recovery.review", title: "Review…") { [weak library] in
-          library?.openRecovery()
-        },
-        lifetime: .persistent,
-        dedupeKey: "recovery.readonly"
-      )
-    case .restoredCopy:
-      library.feedback.info(
-        "Viewing restored local backup",
-        description: "Your original library is unchanged. Switch back in Library Recovery.",
-        action: FeedbackAction(id: "recovery.review", title: "Options…") { [weak library] in
-          library?.openRecovery()
-        },
-        dedupeKey: "recovery.restored"
-      )
-    }
-  }
-}
-
-extension View {
-  func dailyBackups<Record: Entity>(_ library: Library<Record>) -> some View {
-    modifier(DailyBackupChecks(library: library))
-  }
-}
+#endif
