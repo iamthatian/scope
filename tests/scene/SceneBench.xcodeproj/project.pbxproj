@@ -27,9 +27,9 @@
  }; };
  B00000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Bench.swift; sourceTree = "<group>"; };
  B00000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/Packages/HaruCoreBridge/Graph.swift; sourceTree = "<group>"; };
- B00000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/Packages/HaruSharedUI/CanvasIndex.swift; sourceTree = "<group>"; };
- B00000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/Packages/HaruSharedUI/CanvasSurface.swift; sourceTree = "<group>"; };
- B00000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/Packages/HaruSharedUI/NativeDrawing.swift; sourceTree = "<group>"; };
+ B00000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/Packages/HaruComponents/Canvas/CanvasIndex.swift; sourceTree = "<group>"; };
+ B00000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/Packages/HaruComponents/Canvas/CanvasSurface.swift; sourceTree = "<group>"; };
+ B00000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/Packages/HaruComponents/Canvas/NativeDrawing.swift; sourceTree = "<group>"; };
  B00000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Palette.swift; sourceTree = "<group>"; };
  B00000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text.json; path = ../../build/canvas/layout.json; sourceTree = "<group>"; };
  B00000000000000000000006 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = HaruSceneBench.app; sourceTree = BUILT_PRODUCTS_DIR; };

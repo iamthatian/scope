@@ -3,7 +3,8 @@ import pathlib, plistlib, subprocess, sys
 
 root = pathlib.Path("apple")
 out, bundle, platform = map(pathlib.Path, sys.argv[1:])
-ui = root / "Packages/HaruSharedUI"
+calendar_panel = root / "Apps/Tasks/Features/Calendar/CalendarPanel.swift"
+search_actions = root / "Packages/HaruComponents/Inputs/SearchActions.swift"
 
 def replace(source, start, end, body):
     assert source.count(start) == 1, start
@@ -45,7 +46,7 @@ calendar = replace(calendar, "    func moveEvent(identifier:", "    func adopt("
 """)
 (out / "AppleCalendar.swift").write_text(calendar)
 
-panel = (ui / "CalendarPanel.swift").read_text()
+panel = calendar_panel.read_text()
 # Retain the historical phone tray in disposable comparisons only.
 panel = panel.replace("#if os(iOS)\n            // Collapsible Unscheduled", "#if true\n            // Collapsible Unscheduled")
 panel = panel.replace("#if os(iOS)\n    private func unscheduledSection", "#if true\n    private func unscheduledSection")
@@ -62,7 +63,7 @@ if str(platform) == "check":
     panel = hook(path.read_text(), key, "                  .background(PlacementProbe(id: task.id.uuidString))\n" + key)
     key = "            .hourPosition(topY, blockHeight, key: 1"
     path.write_text(hook(panel, key, "            .background(PlacementProbe(id: event.identifier))\n" + key))
-views = (ui / "SearchActions.swift").read_text()
+views = search_actions.read_text()
 views = views.replace("private var choices: some View", "var choices: some View")
 (out / "SearchActions.swift").write_text(views)
 mobile = str(platform) == "sim"

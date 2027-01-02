@@ -5,14 +5,18 @@ device=${1:?Supply a booted, disposable iOS simulator UDID}
 mkdir -p build/drag-lab
 out=$(mktemp -d build/drag-lab/eventkit.XXXXXX)
 app=$out/EventKitDrop.app
-mkdir -p "$app" "$out/src"
-cp apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift apple/Phone/*.swift apple/Apps/Tasks/Model.swift tests/drag-lab/checks/EventKitDrop.swift "$out/src/"
-sed -i '' 's/@main struct HaruPhone/struct HaruPhone/' "$out/src/Phone.swift"
+mkdir -p "$app" "$out/src/Packages" "$out/src/Phone" "$out/src/Apps/Tasks"
+cp -R apple/Packages/{HaruCoreBridge,HaruDocument,HaruPlatform,HaruCloudKit,HaruDesign,HaruInteraction,HaruPresentation,HaruComponents,HaruRendering,HaruWorkspace} "$out/src/Packages/"
+cp apple/Phone/*.swift "$out/src/Phone/"
+cp apple/Apps/Tasks/Model.swift "$out/src/Apps/Tasks/"
+cp -R apple/Apps/Tasks/Features "$out/src/Apps/Tasks/"
+cp tests/drag-lab/checks/EventKitDrop.swift "$out/src/"
+sed -i '' 's/@main struct HaruPhone/struct HaruPhone/' "$out/src/Phone/Phone.swift"
 export SDKROOT="$(xcrun --sdk iphonesimulator --show-sdk-path)"
 xcrun swiftc -whole-module-optimization -num-threads 3 -parse-as-library -D TASKS -module-cache-path build/modules \
   -sdk "$SDKROOT" -target arm64-apple-ios17.0-simulator -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
   -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift \
-  "$out/src"/*.swift target/aarch64-apple-ios-sim/release/libharu_ffi.a -lsqlite3 -o "$app/EventKitDrop"
+  "$out/src"/*.swift "$out/src"/Packages/**/*.swift "$out/src"/Phone/*.swift "$out/src"/Apps/Tasks/**/*.swift target/aarch64-apple-ios-sim/release/libharu_ffi.a -lsqlite3 -o "$app/EventKitDrop"
 id=dev.haru.draglab.eventkit.$(uuidgen)
 python3 - "$app/Info.plist" "$id" <<'PY'
 import plistlib,sys

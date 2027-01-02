@@ -132,7 +132,8 @@ pub fn projected_body(doc: &DocumentV3) -> Result<String> {
                 NodeKind::CodeBlock { source, .. } => lines.push(source.clone()),
                 NodeKind::Blockquote { children, .. }
                 | NodeKind::Callout { children, .. }
-                | NodeKind::ListItem { children, .. } => append(children, depth, lines),
+                | NodeKind::ListItem { children, .. }
+                | NodeKind::Section { children } => append(children, depth, lines),
                 NodeKind::OrderedList { items, .. }
                 | NodeKind::Checklist { items }
                 | NodeKind::BulletList { items } => {
@@ -418,6 +419,15 @@ pub fn projection_blockers(doc: &DocumentV3) -> Vec<&'static str> {
                     }
                     walk(children, out);
                 }
+                NodeKind::Section { children } => {
+                    if !children
+                        .first()
+                        .is_some_and(|title| matches!(title.kind, NodeKind::Paragraph { .. }))
+                    {
+                        out.insert("section:missingTitleParagraph");
+                    }
+                    walk(children, out);
+                }
                 NodeKind::CodeBlock { source, .. } => {
                     let lines: Vec<_> = source.split('\n').collect();
                     let missing_final_line = lines.last().is_some_and(|line| line.is_empty())
@@ -520,7 +530,17 @@ pub fn projection_blockers(doc: &DocumentV3) -> Vec<&'static str> {
 }
 
 fn project_nodes(nodes: &[Node], indent: usize, out: &mut Vec<Value>) -> Result<()> {
+    project_nodes_at(nodes, indent, 0, out)
+}
+
+fn project_nodes_at(
+    nodes: &[Node],
+    indent: usize,
+    section_depth: usize,
+    out: &mut Vec<Value>,
+) -> Result<()> {
     for node in nodes {
+        let out_start = out.len();
         match &node.kind {
             NodeKind::Paragraph { content } => {
                 push_text_block(&node.id, "paragraph", content, "", None, out)?;
@@ -562,11 +582,31 @@ fn project_nodes(nodes: &[Node], indent: usize, out: &mut Vec<Value>) -> Result<
                     push_text_block(&node.id, "heading", content, "", None, out)?;
                 }
             }
-            NodeKind::BulletList { items } => project_list(items, indent, '•', 1, out)?,
-            NodeKind::OrderedList { start, items } => {
-                project_list(items, indent, '.', *start, out)?
+            NodeKind::BulletList { items } => {
+                project_list(items, indent, '•', 1, section_depth, out)?
             }
-            NodeKind::Checklist { items } => project_list(items, indent, '☐', 0, out)?,
+            NodeKind::OrderedList { start, items } => {
+                project_list(items, indent, '.', *start, section_depth, out)?
+            }
+            NodeKind::Checklist { items } => {
+                project_list(items, indent, '☐', 0, section_depth, out)?
+            }
+            NodeKind::Section { children } => {
+                let Some((title, body)) = children.split_first() else {
+                    return Err("Section requires a title paragraph".into());
+                };
+                let NodeKind::Paragraph { content } = &title.kind else {
+                    return Err("Section title must be a paragraph".into());
+                };
+                let before = out.len();
+                push_text_block(&title.id, "section", content, "", None, out)?;
+                if out.len() != before + 1 {
+                    return Err("Section title must project to one block".into());
+                }
+                out[before]["section"] = json!({"id": node.id, "depth": section_depth});
+                out[before]["section_depth"] = json!(section_depth);
+                project_nodes_at(body, indent, section_depth + 1, out)?;
+            }
             NodeKind::ListItem { .. } => {
                 return Err("Detached list item cannot be represented in V2".into())
             }
@@ -594,7 +634,7 @@ fn project_nodes(nodes: &[Node], indent: usize, out: &mut Vec<Value>) -> Result<
                             out,
                         )?;
                     } else {
-                        project_nodes(std::slice::from_ref(child), indent, out)?;
+                        project_nodes_at(std::slice::from_ref(child), indent, section_depth, out)?;
                     }
                 }
             }
@@ -617,7 +657,7 @@ fn project_nodes(nodes: &[Node], indent: usize, out: &mut Vec<Value>) -> Result<
                             out,
                         )?;
                     } else {
-                        project_nodes(std::slice::from_ref(child), indent, out)?;
+                        project_nodes_at(std::slice::from_ref(child), indent, section_depth, out)?;
                     }
                 }
             }
@@ -757,6 +797,11 @@ fn project_nodes(nodes: &[Node], indent: usize, out: &mut Vec<Value>) -> Result<
             ),
             _ => return Err("This V3 node has no lossless V2 native projection".into()),
         }
+        if section_depth > 0 && !matches!(node.kind, NodeKind::Section { .. }) {
+            for block in &mut out[out_start..] {
+                block["section_depth"] = json!(section_depth);
+            }
+        }
     }
     Ok(())
 }
@@ -781,6 +826,7 @@ fn project_list(
     indent: usize,
     marker: char,
     start: u32,
+    section_depth: usize,
     out: &mut Vec<Value>,
 ) -> Result<()> {
     for (index, item) in items.iter().enumerate() {
@@ -853,7 +899,12 @@ fn project_list(
                             }
                         }
                     }
-                    _ => project_nodes(std::slice::from_ref(child), indent + 1, out)?,
+                    _ => project_nodes_at(
+                        std::slice::from_ref(child),
+                        indent + 1,
+                        section_depth,
+                        out,
+                    )?,
                 }
             }
         } else {
@@ -1020,6 +1071,12 @@ struct V2Block {
 }
 
 #[derive(Deserialize)]
+struct V2Section {
+    id: String,
+    depth: usize,
+}
+
+#[derive(Deserialize)]
 struct V2Object {
     id: String,
     #[serde(rename = "offset")]
@@ -1056,7 +1113,136 @@ struct V2TableCell {
 
 /// Migrates a V2 `richBlocks` JSON value (from a Haru entity row) into a validated,
 /// normalized `DocumentV3`, preserving V2 block, object, and attachment identities.
+///
+/// Section title blocks carry `"kind":"section"` and `"section":{"id","depth"}`.
+/// They form a lossless projection of V3 `Section` containers; blocks without
+/// that metadata keep the historical flat migration path unchanged.
 pub fn migrate_from_v2(rich_blocks: &Value) -> Result<DocumentV3> {
+    let values = rich_blocks
+        .as_array()
+        .ok_or("Invalid V2 richBlocks: expected an array")?;
+    let mut has_sections = false;
+    for block in values {
+        let kind = block.get("kind").and_then(Value::as_str).unwrap_or("");
+        let section = block.get("section");
+        if (kind == "section") != section.is_some() {
+            return Err("Malformed section block metadata".into());
+        }
+        if kind == "section" {
+            has_sections = true;
+        }
+    }
+    if has_sections {
+        migrate_section_blocks(values)
+    } else {
+        migrate_from_v2_flat(rich_blocks)
+    }
+}
+
+fn migrate_section_blocks(blocks: &[Value]) -> Result<DocumentV3> {
+    fn push(
+        stack: &mut Vec<(String, usize, Vec<Node>)>,
+        roots: &mut Vec<Node>,
+        node: Node,
+    ) {
+        match stack.last_mut() {
+            Some(frame) => frame.2.push(node),
+            None => roots.push(node),
+        }
+    }
+    fn flush(
+        blocks: &[Value],
+        range: std::ops::Range<usize>,
+        stack: &mut Vec<(String, usize, Vec<Node>)>,
+        roots: &mut Vec<Node>,
+    ) -> Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let migrated = migrate_from_v2_flat(&Value::Array(blocks[range].to_vec()))?;
+        for node in migrated.nodes {
+            push(stack, roots, node);
+        }
+        Ok(())
+    }
+    let mut stack: Vec<(String, usize, Vec<Node>)> = Vec::new();
+    let mut roots: Vec<Node> = Vec::new();
+    let mut run_start = 0usize;
+    let mut index = 0usize;
+    let depth_of = |block: &Value| -> Result<usize> {
+        block.get("section_depth").map_or(Ok(0), |value| {
+            value
+                .as_u64()
+                .map(|depth| depth as usize)
+                .ok_or_else(|| "Invalid section depth".into())
+        })
+    };
+    while index < blocks.len() {
+        let block = &blocks[index];
+        let is_title = block.get("kind").and_then(Value::as_str) == Some("section");
+        let depth = depth_of(block)?;
+        if is_title || depth != stack.len() {
+            flush(blocks, run_start..index, &mut stack, &mut roots)?;
+            while stack.len() > depth {
+                let (id, _depth, children) = stack.pop().expect("stack is non-empty");
+                let section = Node {
+                    native: None,
+                    id: NodeId::new(id),
+                    kind: NodeKind::Section { children },
+                };
+                push(&mut stack, &mut roots, section);
+            }
+            if stack.len() != depth {
+                return Err("Section nesting depth skips a parent section".into());
+            }
+            if is_title {
+                let meta: V2Section = serde_json::from_value(
+                    block
+                        .get("section")
+                        .cloned()
+                        .ok_or("Missing section metadata")?,
+                )
+                .map_err(|e| format!("Invalid section metadata: {e}"))?;
+                if meta.id.is_empty() {
+                    return Err("Invalid section identity".into());
+                }
+                if meta.depth != depth {
+                    return Err("Section depth mismatch".into());
+                }
+                let mut title = block.clone();
+                title["kind"] = json!("paragraph");
+                if let Some(object) = title.as_object_mut() {
+                    object.remove("section");
+                }
+                let migrated = migrate_from_v2_flat(&Value::Array(vec![title]))?;
+                if migrated.nodes.len() != 1 {
+                    return Err("Section title must project to one paragraph".into());
+                }
+                stack.push((meta.id, meta.depth, migrated.nodes));
+                run_start = index + 1;
+            } else {
+                run_start = index;
+            }
+        }
+        index += 1;
+    }
+    flush(blocks, run_start..blocks.len(), &mut stack, &mut roots)?;
+    while let Some((id, _depth, children)) = stack.pop() {
+        let section = Node {
+            native: None,
+            id: NodeId::new(id),
+            kind: NodeKind::Section { children },
+        };
+        push(&mut stack, &mut roots, section);
+    }
+    let mut doc = DocumentV3::new(roots);
+    validate(&doc)?;
+    normalize(&mut doc);
+    validate(&doc)?;
+    Ok(doc)
+}
+
+fn migrate_from_v2_flat(rich_blocks: &Value) -> Result<DocumentV3> {
     let blocks: Vec<V2Block> = serde_json::from_value(rich_blocks.clone())
         .map_err(|e| format!("Invalid V2 richBlocks: {e}"))?;
     let mut ids = std::collections::HashSet::new();

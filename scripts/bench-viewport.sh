@@ -5,6 +5,6 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 ui="${1:-apple}/Packages"
 flags=(-O)
-if (( $# )) && ! grep -q ListContentViewport "$ui/HaruUI/ListViewport.swift"; then flags+=(-D BASELINE); fi
-swiftc "${flags[@]}" "$ui/HaruUI/ListViewport.swift" "$ui/HaruSharedUI/HaruHover.swift" "$ui"/HaruSharedUI/InteractionContext.swift(N) tests/ux/ViewportBench.swift -o "$work/viewport"
+if (( $# )) && ! grep -q ListContentViewport "$ui/HaruRendering/Viewport/LibraryViewport.swift"; then flags+=(-D BASELINE); fi
+swiftc "${flags[@]}" "$ui/HaruRendering/Viewport/LibraryViewport.swift" "$ui/HaruInteraction/Pointer/HaruHover.swift" "$ui/HaruInteraction/Ownership/InteractionContext.swift"(N) tests/ux/ViewportBench.swift -o "$work/viewport"
 "$work/viewport"

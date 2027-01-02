@@ -10,7 +10,7 @@ fi
 # Build one slice at a time for universal archives.
 build_slice() {
   xcrun swiftc -parse-as-library -O -D HARU_RENDER_HELPER -module-cache-path "${MODULE_CACHE_DIR:-build/modules}" \
-    apple/Packages/HaruSharedUI/InlineRenderer.swift "$@"
+    apple/Packages/HaruRendering/Inline/InlineRenderer.swift "$@"
 }
 if (( ${#flags} > 2 )); then
   slices=()

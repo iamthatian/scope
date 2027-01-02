@@ -18,8 +18,8 @@ The baseline Time Profiler traces include startup, mounting and teardown. In the
 
 The traces also showed sidebar icon rendering, inspector button configuration, Tasks reloads and linked-task refreshes. The changes target repeated work in these paths.
 
-- [SidebarCell](../../apple/Packages/HaruUI/SidebarCell.swift) keeps one configured symbol per cell and checks its resolved color, name, weight and size before rebuilding it.
-- [NativeChoice](../../apple/Packages/HaruSharedUI/NativeChoice.swift) always replaces the action and menu data. It skips resetting the button face when all display and accessibility inputs match.
+- [SidebarCell](../../apple/Packages/HaruWorkspace/Sidebar/SidebarCell.swift) keeps one configured symbol per cell and checks its resolved color, name, weight and size before rebuilding it.
+- [NativeChoice](../../apple/Packages/HaruComponents/Pickers/NativeChoice.swift) always replaces the action and menu data. It skips resetting the button face when all display and accessibility inputs match.
 - [Tasks](../../apple/Apps/Tasks/Model.swift) keeps the selection refresh for pending writes and day rollover. Other changes continue to arrive through notifications, application activation and the periodic refresh. A missed notification can now leave an external change unseen until activation or the next timer tick.
 - [Notes and Journal](../../apple/Packages/HaruPlatform/Library.swift) still fetch linked tasks and advance their version, but avoid publishing identical preview arrays.
 

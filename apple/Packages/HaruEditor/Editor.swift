@@ -594,6 +594,14 @@ class WritingView: WritingScrollView {
       return
     }
     wireDocument()
+    // Field writes, another view's splice and a refused publication move the
+    // shared session away from the row. Re-synchronize it before presenting
+    // the row so the next edit publishes instead of repeating the conflict.
+    if let record, let row = library.item(record),
+      view.projection.compositionConflicted || !view.projection.session.isSynchronized(row)
+    {
+      view.projection.bind(to: library, record: record)
+    }
     let writable = record.map { !library.isReadOnly($0) && library.item($0)?.trashed == false } ?? true
     view.isEditable = writable && view.projection.supportsEditing
     let snap = resolvedSnapshot

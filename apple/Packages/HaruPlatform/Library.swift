@@ -173,7 +173,7 @@ private actor SearchWorker {
     }
     if let session = snapshot.session {
       guard session.document === editorDocument(for: id) else { return false }
-      guard !snapshot.wasConflicted, session.matchesSource(row, generation: snapshot.projectedRevision) else {
+      guard !snapshot.wasConflicted, session.acceptsSource(row, generation: snapshot.projectedRevision) else {
         if snapshot.owner?.session === session { snapshot.owner?.rejectStalePublication() }
         compositionConflicts[id, default: []].append(snapshot.recoveryCopy)
         error = "This document changed during editing. Your edit was kept separately in this session."

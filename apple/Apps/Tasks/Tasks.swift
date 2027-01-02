@@ -71,20 +71,20 @@ final class Product: DesktopSurface {
     tooltip: "Drop tasks here to move them to Trash", selected: false,
     drop: { [weak self] in self?.trashDroppedTasks($0) ?? false }) { [weak w] in w?.activePane.browse(.trash) }
   private lazy var controls = [
-    DesktopButton("sidebar.left", label: "Toggle sidebar", tooltip: .init(title: String(localized: "Toggle sidebar"))) { [weak self] in
+    DesktopButton("sidebar.left", label: "Toggle sidebar") { [weak self] in
       guard let self else { return }
       if self.crowded { self.w.accessoryVisible = false; self.visible = true }
       else { self.visible.toggle() }
     },
-    DesktopButton("chevron.left", label: "Back", tooltip: .init(title: String(localized: "Back"))) { [weak w] in
+    DesktopButton("chevron.left", label: "Back") { [weak w] in
       guard let pane = w?.activePane else { return }
       if pane.canGoBack { pane.travel(back: true, in: pane.visible) }
       else { pane.highlighted = nil; pane.selected = nil }
     },
-    DesktopButton("chevron.right", label: "Forward", tooltip: .init(title: String(localized: "Forward"))) { [weak w] in
+    DesktopButton("chevron.right", label: "Forward") { [weak w] in
       if let pane = w?.activePane { pane.travel(back: false, in: pane.visible) }
     },
-    DesktopButton("magnifyingglass", label: "Search tasks", tooltip: .init(title: String(localized: "Search tasks"))) { [weak w] in w?.activePane.openPalette(.search) }
+    DesktopButton("magnifyingglass", label: "Search tasks") { [weak w] in w?.activePane.openPalette(.search) }
   ]
   private var renaming: String?
   private var lastContext: String?
@@ -92,9 +92,9 @@ final class Product: DesktopSurface {
   private var lastState: Data?
   private var lastSplitState: TaskList.SplitState?
   private var modelState: ModelState?
-  private var pendingInvalidation: WorkspaceInvalidation = []
-  private var pendingModelCheck = false
-  private var scheduled = false
+  private lazy var coordinator = WorkspaceCoordinator { [weak self] invalidations, checkModel, revision in
+    self?.commit(requested: invalidations, checkModel: checkModel, revision: revision)
+  }
   private var observedSecond: TaskList?
   private var githubPoll: Task<Void, Never>?
   private weak var presentedPane: TaskList?
@@ -104,6 +104,7 @@ final class Product: DesktopSurface {
     let scope: Scope
     let group: String
     let namedView: String?
+    let foldedSections: Set<String>
     let viewKey: String
     let viewPlaceKey: String
     let paneLayout: TaskLayout
@@ -145,6 +146,7 @@ final class Product: DesktopSurface {
       scope = pane.scope
       group = pane.group
       namedView = pane.namedView
+      foldedSections = pane.foldedSections
       viewKey = pane.viewKey
       viewPlaceKey = pane.viewPlaceKey
       paneLayout = pane.paneLayout
@@ -344,6 +346,10 @@ final class Product: DesktopSurface {
     let rows = rowsChanged(old.main, new.main) || rowsChanged(old.second, new.second)
     if rows { mask.insert(.taskRows) }
 
+    let disclosure = old.main.foldedSections != new.main.foldedSections
+      || old.second?.foldedSections != new.second?.foldedSections
+    if disclosure { mask.insert(.disclosure) }
+
     func selectionChanged(_ a: PaneState?, _ b: PaneState?) -> Bool {
       guard let a, let b else { return a != nil || b != nil }
       return a.selected != b.selected || a.selecting != b.selecting || a.selection != b.selection
@@ -399,26 +405,55 @@ final class Product: DesktopSurface {
     }.store(in: &otherChanges)
   }
 
+  /// Reads every Observation-tracked display field so @Observable preference
+  /// changes (which do not publish through Combine) still schedule one commit.
+  private func observeDisplay(_ pane: TaskList?) {
+    guard let pane else { return }
+    _ = pane.layout
+    _ = pane.paneLayout
+    _ = pane.viewKey
+    _ = pane.showingOverview
+    _ = pane.canUseViews
+    _ = pane.usesCollectionToolbar
+    _ = pane.listProperties
+    _ = pane.boardProperties
+    _ = pane.boardGrouping
+    _ = pane.boardLanes
+    _ = pane.boardHidden
+    _ = pane.hiddenBoardColumnIDs
+    _ = pane.timelineGroup
+    _ = pane.timelineScale
+    _ = pane.timelineColors
+    _ = pane.timelineWeekends
+    _ = pane.timelineCompleted
+    _ = pane.showCompletedInList
+    _ = pane.showHabits
+    _ = pane.habitsCollapsed
+    _ = pane.includeSublists
+    _ = pane.nestSubtasksInList
+    _ = pane.isFlatSubtaskView
+    _ = pane.activeView
+    _ = pane.selectedViewID
+    _ = pane.selectedHabitID
+    _ = pane.foldedSections
+    _ = pane.expandedLists
+  }
+
   private func installObservations() {
     guard !observing else { return }
     observing = true
     withObservationTracking {
-      _ = w.layout
-      _ = w.paneLayout
-      _ = w.viewKey
+      observeDisplay(w)
+      observeDisplay(w.secondPane)
       _ = w.selection
       _ = w.selecting
-      _ = w.secondPane?.layout
       _ = w.secondPane?.selection
       _ = w.secondPane?.selecting
     } onChange: { [weak self] in
       MainActor.assumeIsolated {
-        DispatchQueue.main.async {
-          guard let self else { return }
-          self.observing = false
-          self.scheduleModelChange()
-          self.installObservations()
-        }
+        guard let self else { return }
+        self.observing = false
+        self.scheduleModelChange()
       }
     }
   }
@@ -428,31 +463,23 @@ final class Product: DesktopSurface {
   }
 
   private func schedule(_ invalidation: WorkspaceInvalidation, checkModel: Bool = false) {
-    if !invalidation.isEmpty { pendingInvalidation.formUnion(invalidation) }
-    if checkModel { pendingModelCheck = true }
-    guard !scheduled else { return }
-    scheduled = true
-    DispatchQueue.main.async { [weak self] in
-      guard let self else { return }
-      self.scheduled = false
-      let requested = self.pendingInvalidation
-      self.pendingInvalidation = []
-      let check = self.pendingModelCheck
-      self.pendingModelCheck = false
-      var mask = requested
-      if check {
-        let next = self.captureModelState()
-        if let old = self.modelState {
-          mask.formUnion(self.invalidation(from: old, to: next))
-        } else {
-          mask.formUnion(.all)
-        }
-        self.modelState = next
-        self.configureSecondary()
+    coordinator.schedule(invalidation, checkModel: checkModel)
+  }
+
+  private func commit(requested: WorkspaceInvalidation, checkModel: Bool, revision: UInt64) {
+    var mask = requested
+    if checkModel {
+      let next = captureModelState()
+      if let old = modelState {
+        mask.formUnion(invalidation(from: old, to: next))
+      } else {
+        mask.formUnion(.all)
       }
-      if !mask.isEmpty { self.apply(mask) }
-      self.installObservations()
+      modelState = next
+      configureSecondary()
     }
+    apply(mask, revision: revision, modelChecked: checkModel)
+    installObservations()
   }
 
   private func persistSplitIfNeeded() {
@@ -490,15 +517,26 @@ final class Product: DesktopSurface {
   func refresh() {
     modelState = captureModelState()
     configureSecondary()
+    coordinator.commitNow(.all, checkModel: false)
     installObservations()
-    apply(.all)
   }
 
-  private func apply(_ invalidation: WorkspaceInvalidation) {
+  private func apply(_ invalidation: WorkspaceInvalidation, revision: UInt64, modelChecked: Bool) {
+    #if HARU_BENCH
+      let preparationStart = WorkspaceTransitionMetrics.now()
+    #endif
     let pane = w.activePane
     if lastContext != w.sidebarContext {
       lastContext = w.sidebarContext
       w.accessory.project = nil
+    }
+    let visual = invalidation.intersects([
+      .navigation, .navigationSelection, .taskRows, .selection, .inspector, .presentation, .appearance, .geometry,
+    ]) || modelChecked
+    if visual {
+      w.taskWindow?.beginCommit(revision)
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
     }
     if invalidation.intersects([.navigation, .navigationSelection]) {
       window?.existingPresentations?.closeAll()
@@ -528,10 +566,37 @@ final class Product: DesktopSurface {
       } else {
         workspace.applyInvalidation(invalidation, for: w)
       }
-      w.taskWindow?.syncNow(w, invalidation)
-      if let other = w.secondPane { w.taskWindow?.syncNow(other, invalidation) }
       if invalidation.intersects([.navigation, .navigationSelection, .presentation, .geometry, .appearance]) {
         needsLayout = true
+        workspace.needsLayout = true
+      }
+    }
+    // Geometry is settled before the renderer swaps so the incoming surface is
+    // laid out and its viewport restored while still hidden from display.
+    // Pure destination/content updates keep their geometry and lay out on the
+    // display pass; forcing the whole subtree here charged every switch for
+    // sidebar tables and calendar pages that were not becoming more visible.
+    if visual, window != nil, bounds.width > 0,
+      invalidation.intersects([.geometry, .presentation, .appearance])
+    {
+      needsLayout = true
+      layoutSubtreeIfNeeded()
+    }
+    let rendererMask = invalidation.intersection([.dragProjection, .appearance, .geometry, .disclosure])
+    if modelChecked || !rendererMask.isEmpty
+      || invalidation.intersects([.navigation, .navigationSelection, .taskRows, .selection, .inspector, .presentation, .appearance])
+    {
+      w.taskWindow?.syncNow(w, rendererMask, revision: revision)
+      if let other = w.secondPane { w.taskWindow?.syncNow(other, rendererMask, revision: revision) }
+    }
+    #if HARU_BENCH
+      if invalidation.intersects([.navigation, .navigationSelection, .taskRows, .presentation]) {
+        WorkspaceTransitionMetrics.preparationTimes.append(WorkspaceTransitionMetrics.now() - preparationStart)
+      }
+    #endif
+    if visual {
+      WorkspaceTiming.interval("Workspace transaction commit") {
+        CATransaction.commit()
       }
     }
     if invalidation.contains(.presentation) {

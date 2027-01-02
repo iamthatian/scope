@@ -454,6 +454,42 @@ import UIKit
     precondition(!adapter.compositionConflicted && adapter.session.matchesSource(remote,
       generation: adapter.session.projectedRevision))
   }
+  // A record write outside the document (title, properties, links) advances
+  // the revision without changing the payload. The next publication adopts
+  // that revision instead of being refused into a session-only draft.
+  do {
+    let store = Library<Note>()
+    store.items = [row]
+    let adapter = EditorProjection()
+    adapter.bind(to: store, record: row.id)
+    let publication = adapter.publicationForSave(in: NSTextStorage(string: "éa"))
+    var renamed = row
+    renamed.title = "Renamed elsewhere"
+    renamed.revision = row.revision + 1
+    store.items = [renamed]
+    precondition(!adapter.session.matchesSource(renamed, generation: publication.projectedRevision))
+    precondition(!adapter.session.isSynchronized(renamed))
+    precondition(adapter.session.acceptsSource(renamed, generation: publication.projectedRevision))
+    precondition(adapter.session.isSynchronized(renamed))
+    try! adapter.session.publishProjection(publication.typed!, record: row.id) { true }
+    publication.accepted()
+    precondition(adapter.session.revision == publication.projectedRevision! + 1)
+    var saved = renamed
+    saved.body = "éa"
+    try! saved.setSemanticRuns([])
+    saved.revision = renamed.revision + 1
+    adapter.session.acknowledgeProjection(saved)
+    precondition(adapter.session.isSynchronized(saved))
+    var altered = saved
+    altered.body = "changed elsewhere"
+    try! altered.setSemanticRuns([])
+    precondition(!adapter.session.acceptsSource(altered, generation: adapter.session.projectedRevision))
+    var retitled = renamed
+    retitled.title = "Third title"
+    retitled.revision = renamed.revision + 1
+    precondition(EditorProjection.CompositionBase(renamed).matches(EditorProjection.CompositionBase(retitled)))
+    precondition(!EditorProjection.CompositionBase(renamed).matches(EditorProjection.CompositionBase(altered)))
+  }
   let shared = EditorSession.DocumentState()
   let live = EditorSession(document: shared, executor: { haruCommand(input: $0) })
   try! live.synchronizeRecord(id: row.id.uuidString, revision: Int64(row.revision),
@@ -600,6 +636,14 @@ import UIKit
   precondition(vis.visibleNodeMask(nodeCount: 5, outline: session.outline) == [true, true, true, true, true])
   vis.narrow(to: "h-model")
   precondition(vis.visibleNodeMask(nodeCount: 5, outline: session.outline) == [false, true, true, true, true])
+  var disclosures = VisibilityState()
+  precondition(disclosures.toggleDisclosure("outer") == true)
+  precondition(disclosures.isDisclosureCollapsed("outer"))
+  precondition(disclosures.toggleDisclosure("inner") == true)
+  precondition(disclosures.toggleDisclosure("outer") == false)
+  precondition(!disclosures.isDisclosureCollapsed("outer") && disclosures.isDisclosureCollapsed("inner"))
+  disclosures.expandAllDisclosures()
+  precondition(disclosures.collapsedDisclosureIDs.isEmpty)
   vis.widen()
 
   // 4. CompositionCoordinator + ExtensionRegistry IME safety
@@ -1766,6 +1810,10 @@ import UIKit
       && BlockSchema.spec(for: .table).isContainer
       && BlockSchema.spec(for: .table).capabilities.moveUnit == .node)
     precondition(BlockSchema.spec(for: .media).capabilities.moveUnit == .node)
+    precondition(BlockSchema.spec(for: .section).editingRole == .editableContainer
+      && BlockSchema.spec(for: .section).returnPolicy == .section
+      && BlockSchema.spec(for: .section).capabilities.moveUnit == .subtree
+      && BlockSchema.spec(for: .section).capabilities.collapsible)
     precondition(BlockSchema.isHandleEligible(kind: .paragraph, text: "Text", isEditable: true))
     precondition(!BlockSchema.isHandleEligible(kind: .paragraph, text: "   ", isEditable: true))
     let nodeSel = BlockSelection.resolve(selection: NSRange(location: 17, length: 1), in: searchStorage)

@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// swiftc apple/Packages/HaruUI/Sidebar{Cell,Outline}.swift tests/ux/SidebarOutlineTests.swift -o /tmp/sidebar-tests
+// swiftc apple/Packages/HaruWorkspace/Sidebar/Sidebar{Cell,Outline}.swift tests/ux/SidebarOutlineTests.swift -o /tmp/sidebar-tests
 // The standalone outline does not mount the app tooltip coordinator.
 struct HaruTooltipContent { let title: String }
 

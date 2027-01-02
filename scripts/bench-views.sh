@@ -59,8 +59,8 @@ for product in "${products[@]}"; do
   fi
   if [[ "$compare_rows" == 1 || "${HARU_AUDIT:-0}" == 1 ]]; then flags+=(-gline-tables-only); fi
   sources=("$work"/bindings/haru_ffi.swift
-    "$work"/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift
-    "$work"/Apps/$product/*.swift)
+    "$work"/Packages/{HaruCoreBridge,HaruDocument,HaruPlatform,HaruEditor,HaruCloudKit,HaruDesign,HaruInteraction,HaruPresentation,HaruComponents,HaruRendering,HaruWorkspace}/**/*.swift
+    "$work"/Apps/$product/**/*.swift "$work"/Apps/Mac/**/*.swift)
   libraries=("$work"/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3)
   module=(-whole-module-optimization -import-objc-header "$work"/Packages/HaruCoreBridge/Core.h)
   if [[ "$events" == native-drops ]]; then

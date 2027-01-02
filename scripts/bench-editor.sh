@@ -77,8 +77,8 @@ if [[ ! -x "$binary" || "${HARU_BENCH_REBUILD:-1}" == "1" ]]; then
     -parse-as-library -module-cache-path build/modules \
     -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings \
     -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift \
-    apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
-    apple/Apps/Tasks/*.swift tests/editor/Benchmark.swift \
+    apple/Packages/{HaruCoreBridge,HaruDocument,HaruPlatform,HaruEditor,HaruCloudKit,HaruDesign,HaruInteraction,HaruPresentation,HaruComponents,HaruRendering,HaruWorkspace}/**/*.swift \
+    apple/Apps/Tasks/**/*.swift apple/Apps/Mac/**/*.swift tests/editor/Benchmark.swift \
     target/release/libharu_ffi.a \
     -framework Metal -framework QuartzCore -framework AppKit -lsqlite3 -o "$binary"
 fi

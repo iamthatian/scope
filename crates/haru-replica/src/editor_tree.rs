@@ -789,6 +789,7 @@ impl EditorTreeReplica {
                 NodeKind::CodeBlock { source, .. } => ("code_block", 0, source.as_str()),
                 NodeKind::Equation { source, .. } => ("equation", 0, source.as_str()),
                 NodeKind::Diagram { source, .. } => ("diagram", 0, source.as_str()),
+                NodeKind::Section { .. } => ("section", 0, ""),
                 _ => ("structured", 0, ""),
             };
 
@@ -1181,7 +1182,7 @@ impl EditorTreeReplica {
                         "bulletList" | "orderedList" | "checklist" => {
                             object.insert("items".into(), serde_json::to_value(&live_children)?);
                         }
-                        "listItem" | "blockquote" | "callout" => {
+                        "listItem" | "blockquote" | "callout" | "section" => {
                             object.insert("children".into(), serde_json::to_value(&live_children)?);
                         }
                         _ => {}
@@ -1231,7 +1232,8 @@ impl EditorTreeReplica {
                 }
                 NodeKind::Callout { children, .. }
                 | NodeKind::Blockquote { children, .. }
-                | NodeKind::ListItem { children, .. } => {
+                | NodeKind::ListItem { children, .. }
+                | NodeKind::Section { children } => {
                     *children = live_children;
                 }
                 NodeKind::BulletList { items }
@@ -1760,6 +1762,56 @@ mod tests {
         let kind = replica.read_string(&meta, "kind_json").unwrap();
         assert!(!kind.contains("line-1") && !kind.contains("native_json"));
         assert_eq!(replica.project_v3().unwrap(), doc);
+    }
+
+    #[test]
+    fn nested_sections_roundtrip_through_loro_tree_with_independent_children() {
+        use haru_model::editor_v3::{DocumentV3, Node, NodeId};
+
+        let doc = DocumentV3::new(vec![Node::section(
+            "s1",
+            "t1",
+            "Outer",
+            vec![
+                Node::paragraph("b1", "Body"),
+                Node::section(
+                    "s2",
+                    "t2",
+                    "Inner",
+                    vec![Node::paragraph("b2", "Deep")],
+                ),
+            ],
+        )]);
+        let replica = EditorTreeReplica::new(21);
+        replica.load_v3(&doc).unwrap();
+        assert_eq!(replica.project_v3().unwrap(), doc);
+
+        let root_tid = replica.tree.children(TreeParentId::Root).unwrap()[0];
+        let kids = replica
+            .tree
+            .children(TreeParentId::Node(root_tid))
+            .unwrap();
+        assert_eq!(kids.len(), 3);
+        let nested_tid = kids[2];
+        let nested_kids = replica
+            .tree
+            .children(TreeParentId::Node(nested_tid))
+            .unwrap();
+        assert_eq!(nested_kids.len(), 2);
+        assert_eq!(replica.text_of(nested_kids[0]).to_string(), "Inner");
+
+        let peer = replica.fork(2);
+        peer.text_of(nested_kids[1]).insert(0, "Very ").unwrap();
+        peer.doc
+            .commit_with(loro::CommitOptions::new().origin(EDITOR_ORIGIN));
+        replica.sync_with(&peer);
+        let projected = replica.project_v3().unwrap();
+        let nested = projected.find_node(&NodeId::new("s2")).unwrap();
+        assert_eq!(
+            nested.children().unwrap()[1].text_content().unwrap().text,
+            "Very Deep"
+        );
+        assert_eq!(projected, peer.project_v3().unwrap());
     }
 
     #[test]

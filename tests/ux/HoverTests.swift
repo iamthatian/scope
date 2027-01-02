@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// swiftc -O apple/Packages/HaruSharedUI/{InteractionContext,HaruHover}.swift tests/ux/HoverTests.swift -o build/HoverTests
+// swiftc -O apple/Packages/HaruInteraction/{Ownership/InteractionContext,Pointer/HaruHover}.swift tests/ux/HoverTests.swift -o build/HoverTests
 @main @MainActor struct HoverTests {
   final class Window: HaruPointerWindow {
     override var isKeyWindow: Bool { true }

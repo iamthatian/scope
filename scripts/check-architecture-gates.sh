@@ -10,8 +10,8 @@ swiftc -D HARU_BENCH -D TASKS -whole-module-optimization -num-threads 8 -parse-a
   -import-objc-header "$work/Packages/HaruCoreBridge/Core.h" \
   -I "$work/bindings" -Xcc -fmodule-map-file="$work/bindings/haru_ffiFFI.modulemap" \
   "$work/bindings/haru_ffi.swift" \
-  "$work"/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit,HaruUI,HaruDocument,HaruSharedUI,HaruEditor}/*.swift \
-  "$work"/Apps/Tasks/*.swift tests/ux/ArchitectureBench.swift \
+  "$work"/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit,HaruDocument,HaruEditor,HaruDesign,HaruInteraction,HaruPresentation,HaruComponents,HaruRendering,HaruWorkspace}/**/*.swift \
+  "$work"/Apps/Tasks/**/*.swift "$work"/Apps/Mac/**/*.swift tests/ux/ArchitectureBench.swift \
   "$work/libharu_ffi.a" \
   -framework Metal -framework QuartzCore -lsqlite3 -o "$work/arch-bench"
 HARU_TEST_DIR="$work/library" "$work/arch-bench"

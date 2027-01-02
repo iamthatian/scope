@@ -33,7 +33,33 @@ extension Entity {
 /// The flat run array and UTF-16 index are derived native caches, never encoded.
 struct SemanticBlocks: Codable, Equatable, Sendable {
   enum Kind: String, Codable, Hashable, Sendable {
-    case paragraph, heading, quote, list, code, divider, table, equation, diagram, media, image
+    case paragraph, heading, quote, list, code, divider, table, equation, diagram, media, image, section
+  }
+
+  /// Semantic identity of a disclosure section projected into the flat native
+  /// transfer representation. `depth` counts enclosing sections; the section's
+  /// title block carries its stable `id`.
+  struct SectionRef: Codable, Equatable, Sendable {
+    var id: String
+    var depth: Int
+
+    static let runSeparator: Character = "\u{1F}"
+
+    init(id: String, depth: Int) {
+      self.id = id
+      self.depth = depth
+    }
+
+    init?(runValue: String) {
+      let parts = runValue.split(separator: Self.runSeparator, maxSplits: 1,
+        omittingEmptySubsequences: false)
+      guard parts.count == 2, let depth = Int(parts[0]) else { return nil }
+      self.depth = depth
+      self.id = String(parts[1])
+    }
+
+    var runValue: String { "\(depth)\(Self.runSeparator)\(id)" }
+    var bodyRunValue: String { "\(depth)\(Self.runSeparator)" }
   }
 
   struct Object: Codable, Equatable, Sendable {
@@ -51,8 +77,18 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
     var text: String
     var marks: [RichRun] = []
     var objects: [Object] = []
+    /// Present on section title blocks: the owning section identity and the
+    /// number of enclosing sections. Body blocks carry only `sectionDepth`.
+    var section: SectionRef?
+    var sectionDepth: Int?
+
+    enum CodingKeys: String, CodingKey {
+      case id, kind, text, marks, objects, section
+      case sectionDepth = "section_depth"
+    }
 
     func classify() -> Kind {
+      if section != nil { return .section }
       if let object = objects.first, object.offset == 0, text == "\u{fffc}" || text == "\u{fffc}\n" {
         return object.kind == .image ? .media : object.kind
       }
@@ -111,6 +147,16 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
     for block in blocks {
       starts.append(position)
       let count = block.text.utf16.count
+      if count > 0 {
+        if let section = block.section {
+          byKind["section", default: []].append(
+            RichRun(kind: "section", start: position, length: count, value: section.runValue))
+        } else if let depth = block.sectionDepth, depth > 0 {
+          byKind["section", default: []].append(
+            RichRun(kind: "section", start: position, length: count,
+              value: "\(depth)\(SectionRef.runSeparator)"))
+        }
+      }
       for var mark in block.marks {
         guard mark.start >= 0, mark.length > 0, mark.start <= count - mark.length else {
           throw CocoaError(.coderReadCorrupt)
@@ -242,7 +288,7 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
     return lo
   }
 
-  init(body: String, runs: [RichRun], embeds: [DocumentEmbed], previous: Self?, edit: EditorPositionMap?, clipboard: Bool = false) {
+  init(body: String, runs: [RichRun], embeds: [DocumentEmbed], previous: Self?, edit: EditorPositionMap?, clipboard: Bool = false, trailingSection: SectionRef? = nil) {
     self.runs = runs
     let ns = body as NSString
     length = ns.length
@@ -279,12 +325,16 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
     var left = 0, right = local.count, oldRight = replaced.upperBound
     while left < right, replaced.lowerBound + left < oldRight, local[left].text == old[replaced.lowerBound + left].text {
       local[left].id = old[replaced.lowerBound + left].id
+      local[left].section = old[replaced.lowerBound + left].section
+      local[left].sectionDepth = old[replaced.lowerBound + left].sectionDepth
       left += 1
     }
     while left < right, replaced.lowerBound + left < oldRight, local[right-1].text == old[oldRight-1].text {
       right -= 1
       oldRight -= 1
       local[right].id = old[oldRight].id
+      local[right].section = old[oldRight].section
+      local[right].sectionDepth = old[oldRight].sectionDepth
     }
     for i in left..<right {
       // Fragment block identities are scoped to this payload. The receiving
@@ -303,6 +353,25 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
         let stop = i+1 < offsets.count ? min(end, offsets[i+1]) : end
         if run.kind == "payload" {
           for p in at..<stop where ns.character(at: p) == 0xfffc { payloads.append((i, p - offsets[i], run.value)) }
+        } else if run.kind == "section" {
+          guard let section = SectionRef(runValue: run.value) else { continue }
+          // A block's structural marker is its final UTF-16 unit. Prefer the
+          // marker so characters inheriting a parent title's attribute never
+          // turn a body paragraph into a duplicate section title.
+          var block = Self.index(at: max(lower, run.start), in: offsets)
+          while block < offsets.count {
+            let blockStart = offsets[block]
+            if blockStart >= end { break }
+            let length = local[block].text.utf16.count
+            if length > 0 {
+              let marker = blockStart + length - 1
+              if marker >= run.start, marker < end {
+                local[block].sectionDepth = section.depth
+                local[block].section = section.id.isEmpty ? nil : section
+              }
+            }
+            block += 1
+          }
         } else {
           local[i].marks.append(RichRun(kind: run.kind, start: at - offsets[i], length: stop - at, value: run.value))
         }
@@ -323,6 +392,39 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
     for embed in embeds where embed.offset >= lower && embed.offset < upper {
       let i = Self.index(at: embed.offset, in: offsets)
       local[i].objects.append(Object(id: "", offset: embed.offset - offsets[i], kind: .media, attachment: embed.id))
+    }
+
+    // Section identities are unique. A duplicate identity can only appear when
+    // typing inherited the title attribute onto body characters; treat that
+    // block as body content of the same section instead of a second title.
+    var seenSections = Set(old[..<replaced.lowerBound].compactMap { $0.section?.id })
+    for i in local.indices {
+      if let section = local[i].section {
+        if seenSections.insert(section.id).inserted { continue }
+        local[i].section = nil
+        local[i].sectionDepth = max(section.depth + 1, local[i].sectionDepth ?? 0)
+      }
+      // A trailing zero-length paragraph has no character to carry the
+      // attribute. It belongs to the structure of the preceding block.
+      if local[i].section == nil, local[i].sectionDepth == nil, local[i].text.isEmpty {
+        let previous: Block? = i > 0
+          ? local[i - 1]
+          : (replaced.lowerBound > 0 ? old[replaced.lowerBound - 1] : nil)
+        if let previous {
+          if let section = previous.section {
+            local[i].sectionDepth = section.depth + 1
+          } else if let depth = previous.sectionDepth, depth > 0 {
+            local[i].sectionDepth = depth
+          }
+        }
+      }
+    }
+
+    if let trailingSection, let last = local.indices.last, local[last].text.isEmpty,
+      local[last].section == nil
+    {
+      local[last].sectionDepth = trailingSection.depth
+      local[last].section = trailingSection.id.isEmpty ? nil : trailingSection
     }
 
     // Reserve unaffected occurrences before matching replacements. Inserting a

@@ -18,5 +18,5 @@ cat >"$app/Info.plist" <<PLIST
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
 PLIST
-swiftc -target arm64-apple-macos26 -module-cache-path build/modules -D SCENE_BENCH -O -whole-module-optimization -parse-as-library tests/scene/{Bench,Palette}.swift apple/Packages/HaruCoreBridge/Graph.swift apple/Packages/HaruSharedUI/{CanvasSurface,NativeDrawing,CanvasIndex}.swift -framework QuartzCore -o "$app/MacOS/HaruSceneBench"
+swiftc -target arm64-apple-macos26 -module-cache-path build/modules -D SCENE_BENCH -O -whole-module-optimization -parse-as-library tests/scene/{Bench,Palette}.swift apple/Packages/HaruCoreBridge/Graph.swift apple/Packages/HaruComponents/Canvas/{CanvasSurface,NativeDrawing,CanvasIndex}.swift -framework QuartzCore -o "$app/MacOS/HaruSceneBench"
 codesign --force --sign - "${app:h}"

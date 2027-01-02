@@ -3,6 +3,21 @@ import Foundation
 enum Storage {
   static let autoCompleteParentKey = "HaruAutoCompleteParent"
 
+  #if HARU_BENCH
+    private static let benchQueryLock = NSLock()
+    private static var benchQueryTotal = 0
+    static var queryCount: Int {
+      benchQueryLock.lock()
+      defer { benchQueryLock.unlock() }
+      return benchQueryTotal
+    }
+    static func resetQueryCount() {
+      benchQueryLock.lock()
+      benchQueryTotal = 0
+      benchQueryLock.unlock()
+    }
+  #endif
+
   // Select the restored copy once per process. Switching a running window
   // could otherwise send an outstanding save to the wrong library.
   static func restoredKey(_ kind: Kind) -> String { "HaruRestoredCopy." + kind.rawValue }
@@ -102,6 +117,11 @@ enum Storage {
     var error: String?
   }
   static func perform<T: Decodable>(_ request: Request, as type: T.Type) throws -> Reply<T> {
+    #if HARU_BENCH
+      benchQueryLock.lock()
+      benchQueryTotal += 1
+      benchQueryLock.unlock()
+    #endif
     let context = HaruContext(domain: request.domain, path: request.path, index: request.index,
       now: request.now?.timeIntervalSinceReferenceDate,
       autoCompleteParent: request.domain == Kind.tasks.rawValue

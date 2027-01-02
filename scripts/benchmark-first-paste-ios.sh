@@ -20,7 +20,7 @@ cat >"$app/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 xcrun --sdk iphonesimulator swiftc -target "$(uname -m)-apple-ios18.0-simulator" -parse-as-library \
-  apple/Packages/HaruSharedUI/InlineRenderer.swift tests/editor/FirstPasteSimulator.swift -o "$app/Probe"
+  apple/Packages/HaruRendering/Inline/InlineRenderer.swift tests/editor/FirstPasteSimulator.swift -o "$app/Probe"
 codesign -s - -f "$app"
 for mode in baseline warm demand immediate immediate demand warm baseline; do
   xcrun simctl install "$dev" "$app"

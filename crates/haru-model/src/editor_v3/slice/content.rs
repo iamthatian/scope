@@ -37,7 +37,8 @@ pub(super) fn rekey_node(cloned: &mut Node, engine: &mut EditorEngine) {
         }
         NodeKind::ListItem { children, .. }
         | NodeKind::Blockquote { children, .. }
-        | NodeKind::Callout { children, .. } => {
+        | NodeKind::Callout { children, .. }
+        | NodeKind::Section { children } => {
             for child in children.iter_mut() {
                 rekey_node(child, engine);
             }

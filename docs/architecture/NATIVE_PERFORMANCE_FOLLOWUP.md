@@ -5,7 +5,7 @@
 ## What changed
 
 - On iPhone and iPad, [record cells](../../apple/Phone/RecordViewport.swift) reuse a label's measurement between fitting and placement at the same width. Each label holds one size. A new binding, reuse, offscreen text discard or a sizing trait change invalidates it. No record content or decoded images enter this cache.
-- On Mac, [Tasks](../../apple/Apps/Tasks/TaskListTable.swift) keeps pending height changes through consecutive resizes and invalidates previously measured rows. Untouched rows retain their fixed fallback heights.
+- On Mac, [Tasks](../../apple/Apps/Tasks/Views/List/TaskListTable.swift) keeps pending height changes through consecutive resizes and invalidates previously measured rows. Untouched rows retain their fixed fallback heights.
 
 ## Physical iPhone 17
 

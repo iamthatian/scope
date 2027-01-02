@@ -11,12 +11,15 @@ for mode in plain encrypted; do
 flags=(-D NOTES)
 if [[ "$mode" == encrypted ]]; then flags+=(-D HARU_CIPHER_TEST); fi
 sources=$(mktemp -d /tmp/haru-replicas-src.XXXXXX)
-cp apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit,HaruDocument,HaruEditor,HaruSharedUI}/*.swift "$sources/"
-cp apple/Apps/Notes/Model.swift tests/replication/Devices.swift "$sources/"
+mkdir -p "$sources/Packages"
+cp -R apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit,HaruDocument,HaruEditor,HaruDesign,HaruInteraction,HaruPresentation,HaruComponents,HaruRendering,HaruWorkspace} "$sources/Packages/"
+mkdir -p "$sources/Apps/Notes" "$sources/tests"
+cp -R apple/Apps/Notes/Model.swift apple/Apps/Notes/Features "$sources/Apps/Notes/"
+cp tests/replication/Devices.swift "$sources/tests/"
 swiftc "${flags[@]}" -module-cache-path build/modules -parse-as-library \
   -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings \
   -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
-  build/bindings/haru_ffi.swift "$sources"/*.swift "$archive" -lsqlite3 -o build/testDevices
+  build/bindings/haru_ffi.swift "$sources"/Packages/**/*.swift "$sources"/Apps/Notes/**/*.swift "$sources"/tests/*.swift "$archive" -lsqlite3 -o build/testDevices
 root=$(mktemp -d /tmp/haru-devices.XXXXXX)
 run_peer() { HARU_TEST_DIR="$root/$1" build/testDevices "$2"; }
 source scripts/replica-phases.sh

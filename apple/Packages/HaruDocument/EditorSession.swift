@@ -221,10 +221,33 @@ final class EditorSession {
     // A coalesced storage revision may describe several different edits. Check
     // both the view generation and the exact record that supplied its content.
     func matchesSource<Record: Entity>(_ row: Record, generation: UInt64?) -> Bool {
-        document.sourceID == row.id.uuidString && generation == revision && projectedRevision == revision
+        generation == revision && projectedRevision == revision
             && document.sourceRevision == Int64(row.revision)
+            && matchesSourceContent(row)
+    }
+
+    /// Fields outside the document (title, properties, links) advance the
+    /// record revision without touching the document payload. Adopt that
+    /// revision so the next matching publication is not refused as a stale
+    /// edit needing recovery.
+    func acceptsSource<Record: Entity>(_ row: Record, generation: UInt64?) -> Bool {
+        guard generation == revision, projectedRevision == revision, matchesSourceContent(row)
+        else { return false }
+        document.sourceRevision = Int64(row.revision)
+        return true
+    }
+
+    private func matchesSourceContent<Record: Entity>(_ row: Record) -> Bool {
+        document.sourceID == row.id.uuidString
             && document.sourceBody?.utf8.elementsEqual(row.body.utf8) == true
             && document.sourceBlocks == row.richBlocks && document.sourceTyped == row.richDocumentV3
+    }
+
+    /// The host re-reads the row when the shared document was synchronized to
+    /// another record, another provenance revision or another view's splice.
+    func isSynchronized<Record: Entity>(_ row: Record) -> Bool {
+        document.sourceID == row.id.uuidString && document.sourceRevision == Int64(row.revision)
+            && projectedRevision == revision
     }
 
     /// Prepare the view projection privately. The shared generation advances
@@ -751,11 +774,17 @@ final class EditorSession {
     }
 
     private func appendRoots(_ nodes: [[String: Any]], to descriptors: inout [ProjectedNode]) {
-        func append(_ raw: [String: Any], parentID: String?, depth: Int) {
+        func append(
+            _ raw: [String: Any],
+            parentID: String?,
+            depth: Int,
+            roleHint: ProjectedBlockRole = .ordinary
+        ) {
             let id = raw["id"] as? String ?? "n-\(descriptors.count)"
             let typeName = raw["kind"] as? String ?? "paragraph"
             let schemaKind = Self.schemaKind(for: typeName)
             let role = schemaKind.map { BlockSchema.spec(for: $0).editingRole } ?? .editableContainer
+            let isSection = typeName == "section"
             let ownTextLength = Self.ownTextLength(of: raw, typeName: typeName)
             let level = typeName == "heading" ? (raw["level"] as? Int ?? 1) : 0
             descriptors.append(
@@ -764,6 +793,7 @@ final class EditorSession {
                     parentID: parentID,
                     depth: depth,
                     role: role,
+                    blockRole: isSection ? .section : roleHint,
                     level: level,
                     preambleLength: markerLengths[id] ?? 0,
                     textLength: ownTextLength,
@@ -778,8 +808,15 @@ final class EditorSession {
             } else {
                 children = []
             }
-            for child in children {
-                append(child, parentID: id, depth: depth + 1)
+            for (index, child) in children.enumerated() {
+                let childRole: ProjectedBlockRole
+                if isSection {
+                    childRole = index == 0
+                        ? .sectionTitle(sectionID: id) : .sectionBody(sectionID: id)
+                } else {
+                    childRole = .ordinary
+                }
+                append(child, parentID: id, depth: depth + 1, roleHint: childRole)
             }
         }
 
@@ -790,15 +827,39 @@ final class EditorSession {
 
     /// Every visible leaf except the last owns a newline. A splice can transfer
     /// that newline to an unchanged sibling across a folded or narrowed section.
+    /// Disclosure visibility is resolved by ancestry: section titles stay
+    /// visible while their own section is collapsed, and every descendant of a
+    /// collapsed section is hidden without mutating the canonical tree.
     private func indexDescriptors(_ descriptors: inout [ProjectedNode], rootCount: Int) {
         let mask = visibility.visibleNodeMask(nodeCount: rootCount, outline: outline)
+        let collapsed = visibility.collapsedDisclosureIDs
         var root = -1
         var lastLine: Int?
+        var ownHidden: [String: Bool] = [:]
+        var roles: [String: ProjectedBlockRole] = [:]
         for i in descriptors.indices {
-            if descriptors[i].depth == 0 { root += 1 }
-            descriptors[i].isVisible = mask[root]
+            let node = descriptors[i]
+            if node.depth == 0 { root += 1 }
+            var hidden = node.parentID.flatMap { ownHidden[$0] } ?? false
+            if node.depth == 0 {
+                hidden = hidden || root < 0 || root >= mask.count || !mask[root]
+            }
+            if let parentID = node.parentID, collapsed.contains(parentID),
+                roles[parentID] == .section
+            {
+                if case .sectionTitle(let sectionID) = node.blockRole, sectionID == parentID {
+                    // A collapsed section keeps its own title visible.
+                } else {
+                    hidden = true
+                }
+            }
+            ownHidden[node.nodeID] = hidden
+            roles[node.nodeID] = node.blockRole
+            descriptors[i].isVisible = !hidden
             descriptors[i].postambleLength = 0
-            if mask[root], i + 1 == descriptors.count || descriptors[i + 1].depth <= descriptors[i].depth {
+            if !hidden,
+                i + 1 == descriptors.count || descriptors[i + 1].depth <= node.depth
+            {
                 if let lastLine { descriptors[lastLine].postambleLength = 1 }
                 lastLine = i
             }
@@ -809,6 +870,7 @@ final class EditorSession {
     private static func schemaKind(for typeName: String) -> SemanticBlocks.Kind? {
         switch typeName {
         case "paragraph": return .paragraph
+        case "section": return .section
         case "heading": return .heading
         case "bulletList", "orderedList", "checklist", "listItem": return .list
         case "blockquote", "callout": return .quote

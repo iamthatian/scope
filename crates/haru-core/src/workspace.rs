@@ -569,11 +569,33 @@ fn editor_transaction_response(edit: haru_replica::editor_session::PreparedEdit)
 
 fn dispatch_editor_v3(v: &Value) -> Result<Value> {
     use haru_model::editor_v3::{
-        migrate_from_v2, normalize, search, validate, DocumentV3, EditorEngine, OutlineIndex,
-        SearchOptions, Transaction,
+        execute_command, migrate_from_v2, normalize, search, validate, DocumentV3, EditorCommand,
+        EditorEngine, OutlineIndex, SearchOptions, Transaction,
     };
     let op = field(v, "op")?;
     match op {
+        "command" => {
+            let doc: DocumentV3 = serde_json::from_value(v["doc"].clone())?;
+            let mut engine = EditorEngine::new(doc)?;
+            if let Some(selection) = v.get("selection") {
+                let selection: haru_model::editor_v3::Selection = serde_json::from_value(selection.clone())?;
+                if selection.validate(&engine.doc).is_err() {
+                    return Err("Invalid command selection".into());
+                }
+                engine.selection = selection;
+            }
+            let command: EditorCommand = serde_json::from_value(v["command"].clone())?;
+            let result = execute_command(&mut engine, command)?;
+            Ok(json!({
+                "revision": result.revision,
+                "selection": result.selection,
+                "changedNodes": result.changed_nodes,
+                "removedNodes": result.removed_nodes,
+                "positionMap": result.position_map.transforms,
+                "outline": OutlineIndex::derive(&engine.doc),
+                "doc": engine.doc,
+            }))
+        }
         "listPrefixes" => {
             let lines: Vec<String> = serde_json::from_value(v["lines"].clone())?;
             let patches =
@@ -1298,5 +1320,50 @@ mod editor_session_dispatch_tests {
                 ["closed"],
             true
         );
+    }
+
+    #[test]
+    fn section_commands_roundtrip_through_editor_v3_ffi() {
+        use haru_model::editor_v3::{DocumentV3, NodeKind};
+        let doc = json!({"version":3,"nodes":[
+            {"id":"p","kind":"paragraph","content":{"text":"Title","marks":[]}}
+        ]});
+        let wrapped = dispatch_editor_v3(&json!({
+            "op":"command","doc":doc,
+            "selection":{"kind":"text",
+                "anchor":{"node_id":"p","offset":0,"affinity":"downstream"},
+                "head":{"node_id":"p","offset":0,"affinity":"downstream"}},
+            "command":{"command":"wrapInSection"}
+        }))
+        .unwrap();
+        let next: DocumentV3 = serde_json::from_value(wrapped["doc"].clone()).unwrap();
+        assert!(matches!(next.nodes[0].kind, NodeKind::Section { .. }));
+        let section = &next.nodes[0];
+        let title = section.children().unwrap()[0].id.0.clone();
+        let entered = dispatch_editor_v3(&json!({
+            "op":"command","doc":wrapped["doc"],
+            "selection":{"kind":"text",
+                "anchor":{"node_id":title,"offset":0,"affinity":"downstream"},
+                "head":{"node_id":title,"offset":0,"affinity":"downstream"}},
+            "command":{"command":"enterSectionBody"}
+        }))
+        .unwrap();
+        let doc: DocumentV3 = serde_json::from_value(entered["doc"].clone()).unwrap();
+        let NodeKind::Section { children } = &doc.nodes[0].kind else {
+            panic!("expected section");
+        };
+        assert_eq!(children.len(), 2);
+        let body = children[1].id.0.clone();
+        assert_eq!(entered["selection"]["head"]["node_id"], json!(body));
+        let unwrapped = dispatch_editor_v3(&json!({
+            "op":"command","doc":entered["doc"],
+            "selection":entered["selection"],
+            "command":{"command":"unwrapSection"}
+        }))
+        .unwrap();
+        let doc: DocumentV3 = serde_json::from_value(unwrapped["doc"].clone()).unwrap();
+        assert_eq!(doc.nodes.len(), 2);
+        assert!(matches!(doc.nodes[0].kind, NodeKind::Paragraph { .. }));
+        assert_eq!(doc.nodes[0].id.0, "p");
     }
 }

@@ -96,8 +96,18 @@ struct Lists {
     reset("")
     precondition(view.performEdit("embed", target: "haru-notes://note/test", label: "Note"))
     precondition(Writing.sections(view.string).first?.parts.first?.note == "test")
-    reset("▾ a\nsecret\n\n▾ b", after: "▾")
-    precondition(view.toggleDisclosure(at: view.selectedRange().location))
+    do {
+    precondition(view.toggleDisclosure(at: 0) == false)
+    reset("a\nsecret\n\nb")
+    let storage = view.textStorage!
+    storage.addAttribute(SectionEditing.attributeKey,
+      value: SectionEditing.title(id: "s1", depth: 0).runValue,
+      range: NSRange(location: 1, length: 1))
+    storage.addAttribute(SectionEditing.attributeKey,
+      value: SectionEditing.body(depth: 1).runValue,
+      range: NSRange(location: 2, length: 9))
+    view.setSelectedRange(NSRange(location: 0, length: 0))
+    precondition(view.toggleDisclosure(at: 0))
     precondition(view.folds.count == 1)
     let manager = view.textLayoutManager!.textContentManager!
     func starts() -> [Int] {
@@ -110,26 +120,38 @@ struct Lists {
       }
       return offsets
     }
-    precondition(starts() == [0, 11, 12], "Unexpected folded offsets \(starts())")
-    expect("▾ a\nsecret\n\n▾ b")
+    precondition(starts() == [0], "Unexpected folded offsets \(starts())")
+    expect("a\nsecret\n\nb")
     view.navigate("secret", first: true)
-    precondition(starts() == [0, 4, 11, 12])
-    reset("intro\n▾ a\nfirst\n\n▾ b\nsecond\n\n▾ c", after: "intro\n▾")
-    precondition(view.toggleDisclosure(at: view.selectedRange().location))
-    view.setSelectedRange(NSRange(location: 17, length: 0))
-    precondition(view.toggleDisclosure(at: view.selectedRange().location))
+    precondition(starts() == [0, 2, 9, 10])
+    // Independently collapsed nested sections retain child state when the
+    // parent is reopened.
+    reset("intro\nA\nA body\nB\nB body")
+    let nested = view.textStorage!
+    nested.addAttribute(SectionEditing.attributeKey,
+      value: SectionEditing.title(id: "A", depth: 0).runValue,
+      range: NSRange(location: 7, length: 1))
+    nested.addAttribute(SectionEditing.attributeKey,
+      value: SectionEditing.body(depth: 1).runValue,
+      range: NSRange(location: 8, length: 7))
+    nested.addAttribute(SectionEditing.attributeKey,
+      value: SectionEditing.title(id: "B", depth: 0).runValue,
+      range: NSRange(location: 16, length: 1))
+    nested.addAttribute(SectionEditing.attributeKey,
+      value: SectionEditing.body(depth: 1).runValue,
+      range: NSRange(location: 17, length: 6))
+    view.setSelectedRange(NSRange(location: 6, length: 0))
+    precondition(view.toggleDisclosure(at: 6))
+    view.setSelectedRange(NSRange(location: 15, length: 0))
+    precondition(view.toggleDisclosure(at: 15))
     precondition(view.folds.count == 2)
     view.setSelectedRange(NSRange(location: 0, length: 0))
     type("X")
-    precondition(Set(view.folds.keys) == [7, 18])
-    view.loadProjection("Y" + view.string)
-    precondition(Set(view.folds.keys) == [8, 19])
-    view.navigate("missing", first: true)
-    precondition(view.folds.count == 2)
-    view.navigate("second", first: true)
-    precondition(Set(view.folds.keys) == [8])
-    precondition(!view.shouldChangeText(in: NSRange(location: 13, length: 0), replacementString: "z"))
-    precondition(view.folds.isEmpty)
+    precondition(Set(view.folds.keys) == [7, 16])
+    view.setSelectedRange(NSRange(location: 0, length: 0))
+    precondition(!view.shouldChangeText(in: NSRange(location: 9, length: 0), replacementString: "z"))
+    precondition(view.folds.count == 1)
+    }
     reset("")
     precondition(view.performEdit("formula"))
     precondition(
@@ -1401,7 +1423,7 @@ struct Lists {
       editor.loadRich("/x", runs: [], embeds: [])
       editor.executeSlashCommand("collapse", replacing: trigger)
       editor.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
-      precondition(editor.string.isEmpty)
+      precondition(!editor.string.contains("▾"))
       win.orderOut(nil)
     }
 

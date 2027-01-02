@@ -1099,4 +1099,554 @@ mod tests {
         let round: Transaction = serde_json::from_value(v.clone()).unwrap();
         assert_eq!(round, tx);
     }
+
+    fn nested_sections(depth: usize) -> Node {
+        let mut node = Node::paragraph("leaf", "Leaf");
+        for i in (0..depth).rev() {
+            node = Node::section(format!("s{i}"), format!("t{i}"), format!("Title {i}"), vec![node]);
+        }
+        node
+    }
+
+    #[test]
+    fn section_normalization_repairs_missing_titles_and_is_idempotent() {
+        let mut doc = DocumentV3::new(vec![Node {
+            native: None,
+            id: NodeId::new("s"),
+            kind: NodeKind::Section {
+                children: vec![Node::heading("h", 2, "Heading body"), Node::paragraph("p", "Body")],
+            },
+        }]);
+        assert!(validate(&doc).is_err());
+        normalize(&mut doc);
+        validate(&doc).unwrap();
+        let NodeKind::Section { children } = &doc.nodes[0].kind else {
+            panic!("expected section");
+        };
+        assert_eq!(children[0].id.as_str(), "s:title");
+        assert!(matches!(
+            &children[0].kind,
+            NodeKind::Paragraph { content } if content.text.is_empty()
+        ));
+        assert_eq!(children[1].id.as_str(), "h");
+        assert_eq!(children[2].id.as_str(), "p");
+        let mut again = doc.clone();
+        normalize(&mut again);
+        assert_eq!(again, doc);
+
+        let mut empty = DocumentV3::new(vec![Node {
+            native: None,
+            id: NodeId::new("s2"),
+            kind: NodeKind::Section { children: Vec::new() },
+        }]);
+        assert!(validate(&empty).is_err());
+        normalize(&mut empty);
+        validate(&empty).unwrap();
+        let NodeKind::Section { children } = &empty.nodes[0].kind else {
+            panic!("expected section");
+        };
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].id.as_str(), "s2:title");
+    }
+
+    #[test]
+    fn section_schema_enforces_title_and_reuses_document_depth_limit() {
+        let no_title = DocumentV3::new(vec![Node {
+            native: None,
+            id: NodeId::new("s"),
+            kind: NodeKind::Section {
+                children: vec![Node::heading("h", 1, "Title")],
+            },
+        }]);
+        assert!(validate(&no_title).is_err());
+
+        let deep = DocumentV3::new(vec![nested_sections(32)]);
+        validate(&deep).unwrap();
+        let too_deep = DocumentV3::new(vec![nested_sections(80)]);
+        let error = validate(&too_deep).unwrap_err().to_string();
+        assert!(error.contains("nesting"), "{error}");
+
+        let in_list = DocumentV3::new(vec![Node {
+            native: None,
+            id: NodeId::new("l"),
+            kind: NodeKind::BulletList {
+                items: vec![Node {
+                    native: None,
+                    id: NodeId::new("li"),
+                    kind: NodeKind::ListItem {
+                        checked: None,
+                        children: vec![Node::paragraph("lp", "Item"), nested_sections(1)],
+                    },
+                }],
+            },
+        }]);
+        assert!(validate(&in_list).is_err());
+    }
+
+    #[test]
+    fn section_accepts_every_block_kind_in_its_body() {
+        let table = Node {
+            native: None,
+            id: NodeId::new("table"),
+            kind: NodeKind::Table {
+                columns: vec![TableColumn {
+                    id: NodeId::new("col"),
+                    alignment: TableAlignment::Left,
+                    width: None,
+                }],
+                header: TableRow {
+                    id: NodeId::new("head"),
+                    cells: vec![TableCell {
+                        id: NodeId::new("hc"),
+                        content: TextContent::plain("H"),
+                    }],
+                },
+                rows: vec![TableRow {
+                    id: NodeId::new("row"),
+                    cells: vec![TableCell {
+                        id: NodeId::new("rc"),
+                        content: TextContent::plain("C"),
+                    }],
+                }],
+            },
+        };
+        let body = vec![
+            Node::paragraph("p", "Paragraph"),
+            Node::heading("h", 2, "Heading"),
+            Node {
+                native: None,
+                id: NodeId::new("bl"),
+                kind: NodeKind::BulletList {
+                    items: vec![list_item("bli", "Bullet", None)],
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("ol"),
+                kind: NodeKind::OrderedList {
+                    start: 1,
+                    items: vec![list_item("oli", "Ordered", None)],
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("cl"),
+                kind: NodeKind::Checklist {
+                    items: vec![list_item("cli", "Check", Some(false))],
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("quote"),
+                kind: NodeKind::Blockquote {
+                    attribution: None,
+                    children: vec![Node::paragraph("qp", "Quote")],
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("callout"),
+                kind: NodeKind::Callout {
+                    variant: CalloutVariant::Tip,
+                    children: vec![Node::paragraph("cp", "Tip")],
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("code"),
+                kind: NodeKind::CodeBlock {
+                    language: "rust".into(),
+                    source: "let x = 1;".into(),
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("div"),
+                kind: NodeKind::Divider,
+            },
+            table,
+            Node {
+                native: None,
+                id: NodeId::new("image"),
+                kind: NodeKind::Image {
+                    attachment: Some("att".into()),
+                    source: None,
+                    caption: None,
+                    alt: None,
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("video"),
+                kind: NodeKind::Video {
+                    attachment: "vatt".into(),
+                    caption: None,
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("audio"),
+                kind: NodeKind::Audio {
+                    attachment: "aatt".into(),
+                    caption: None,
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("file"),
+                kind: NodeKind::File {
+                    attachment: "fatt".into(),
+                    title: None,
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("equation"),
+                kind: NodeKind::Equation {
+                    source: "x^2".into(),
+                    display: true,
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("diagram"),
+                kind: NodeKind::Diagram {
+                    language: "mermaid".into(),
+                    source: "graph LR".into(),
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("bookmark"),
+                kind: NodeKind::Bookmark {
+                    url: "https://example.com".into(),
+                    title: None,
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("embed"),
+                kind: NodeKind::EntityEmbed {
+                    entity_id: "task-1".into(),
+                    attachment: None,
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("drawing"),
+                kind: NodeKind::Drawing {
+                    attachment: "datt".into(),
+                },
+            },
+            Node {
+                native: None,
+                id: NodeId::new("custom"),
+                kind: NodeKind::Custom {
+                    extension_id: "ext".into(),
+                    schema_version: 1,
+                    state: json!({"value": 1}),
+                    fallback: "Custom".into(),
+                },
+            },
+            Node::section("nested", "nested-title", "Nested", vec![Node::paragraph("np", "Nested body")]),
+        ];
+        let doc = DocumentV3::new(vec![Node::section("outer", "outer-title", "Outer", body)]);
+        validate(&doc).unwrap();
+        let spec = spec(&doc.nodes[0].kind);
+        assert_eq!(spec.editing_role, EditingRole::EditableContainer);
+        assert_eq!(spec.capabilities.move_unit, MoveUnit::Subtree);
+        assert!(spec.capabilities.collapsible);
+        assert_eq!(spec.return_policy, ReturnPolicy::Section);
+    }
+
+    fn list_item(id: &str, text: &str, checked: Option<bool>) -> Node {
+        Node {
+            native: None,
+            id: NodeId::new(id),
+            kind: NodeKind::ListItem {
+                checked,
+                children: vec![Node::paragraph(format!("{id}:p"), text)],
+            },
+        }
+    }
+
+    #[test]
+    fn section_v2_projection_roundtrips_nested_identity() {
+        use super::v2;
+        let doc = DocumentV3::new(vec![
+            Node::paragraph("before", "Before"),
+            Node::section(
+                "s1",
+                "t1",
+                "Title one",
+                vec![
+                    Node::paragraph("b1", "Body one"),
+                    Node::section(
+                        "s2",
+                        "t2",
+                        "Title two",
+                        vec![Node::paragraph("b2", "Body two")],
+                    ),
+                ],
+            ),
+            Node::paragraph("after", "After"),
+        ]);
+        validate(&doc).unwrap();
+        let (blocks, _body) = v2::project_to_v2_derived(&doc)
+            .unwrap()
+            .expect("section projection must be lossless");
+        let array = blocks.as_array().unwrap();
+        let title = array.iter().find(|block| block["id"] == "t1").unwrap();
+        assert_eq!(title["kind"], "section");
+        assert_eq!(title["section"]["id"], "s1");
+        assert_eq!(title["section"]["depth"], 0);
+        let nested = array.iter().find(|block| block["id"] == "t2").unwrap();
+        assert_eq!(nested["section"]["id"], "s2");
+        assert_eq!(nested["section"]["depth"], 1);
+        assert!(v2::projection_blockers(&doc).is_empty());
+        let migrated = migrate_from_v2(&blocks).unwrap();
+        assert_eq!(migrated, doc);
+
+        let mut malformed = blocks.clone();
+        let list = malformed.as_array_mut().unwrap();
+        list[1].as_object_mut().unwrap().remove("section");
+        assert!(migrate_from_v2(&malformed).is_err());
+    }
+
+    #[test]
+    fn section_enter_exits_exactly_one_level_and_preserves_ids_through_undo() {
+        let doc = DocumentV3::new(vec![Node::section(
+            "a",
+            "ta",
+            "Section A",
+            vec![Node::section(
+                "b",
+                "tb",
+                "Section B",
+                vec![Node::paragraph("content", "Content"), Node::paragraph("tail", "")],
+            )],
+        )]);
+        let mut engine = EditorEngine::new(doc).unwrap();
+        engine.selection = Selection::caret("tail", 0);
+        execute_command(&mut engine, EditorCommand::InsertParagraph).unwrap();
+        let a = engine.doc.find_node(&NodeId::new("a")).unwrap();
+        let NodeKind::Section { children: a_children } = &a.kind else {
+            panic!("expected section");
+        };
+        let ids: Vec<_> = a_children.iter().map(|node| node.id.as_str()).collect();
+        assert_eq!(ids, ["ta", "b", "tail"]);
+        let b = engine.doc.find_node(&NodeId::new("b")).unwrap();
+        let b_ids: Vec<_> = b.children().unwrap().iter().map(|node| node.id.as_str()).collect();
+        assert_eq!(b_ids, ["tb", "content"]);
+        assert_eq!(engine.selection, Selection::caret("tail", 0));
+
+        engine.undo().unwrap();
+        let b = engine.doc.find_node(&NodeId::new("b")).unwrap();
+        assert_eq!(b.children().unwrap().last().unwrap().id.as_str(), "tail");
+        engine.redo().unwrap();
+        let a = engine.doc.find_node(&NodeId::new("a")).unwrap();
+        assert_eq!(a.children().unwrap().last().unwrap().id.as_str(), "tail");
+
+        engine.selection = Selection::caret("ta", 0);
+        execute_command(&mut engine, EditorCommand::EnterSectionBody).unwrap();
+        assert_eq!(engine.selection, Selection::caret("tb", 0));
+        engine.selection = Selection::caret("tb", 0);
+        execute_command(&mut engine, EditorCommand::EnterSectionBody).unwrap();
+        assert_eq!(engine.selection, Selection::caret("content", 0));
+
+        engine.selection = Selection::caret("tb", 0);
+        execute_command(&mut engine, EditorCommand::DeleteBackward).unwrap();
+        assert!(engine.doc.find_node(&NodeId::new("b")).is_none());
+        let a = engine.doc.find_node(&NodeId::new("a")).unwrap();
+        let promoted: Vec<_> = a.children().unwrap().iter().map(|node| node.id.as_str()).collect();
+        assert_eq!(promoted, ["ta", "tb", "content", "tail"]);
+        assert_eq!(engine.selection, Selection::caret("tb", 0));
+    }
+
+    #[test]
+    fn section_title_return_creates_and_focuses_first_body_paragraph() {
+        let doc = DocumentV3::new(vec![Node::section("s", "title", "Title", Vec::new())]);
+        let mut engine = EditorEngine::new(doc).unwrap();
+        engine.selection = Selection::caret("title", 5);
+        execute_command(&mut engine, EditorCommand::InsertParagraph).unwrap();
+        let NodeKind::Section { children } = &engine.doc.nodes[0].kind else {
+            panic!("expected section");
+        };
+        assert_eq!(children.len(), 2);
+        assert!(matches!(children[1].kind, NodeKind::Paragraph { .. }));
+        let body_id = children[1].id.clone();
+        assert_eq!(engine.selection, Selection::caret(body_id.0.clone(), 0));
+        engine.undo().unwrap();
+        let NodeKind::Section { children } = &engine.doc.nodes[0].kind else {
+            panic!("expected section");
+        };
+        assert_eq!(children.len(), 1);
+    }
+
+    #[test]
+    fn section_wrap_indent_and_outdent_commands_keep_identity_and_undo() {
+        let doc = DocumentV3::new(vec![
+            Node::paragraph("p1", "First"),
+            Node::paragraph("p2", "Second"),
+        ]);
+        let mut engine = EditorEngine::new(doc).unwrap();
+        engine.selection = Selection::caret("p1", 3);
+        execute_command(&mut engine, EditorCommand::WrapInSection).unwrap();
+        assert_eq!(engine.selection, Selection::caret("p1", 3));
+        assert!(matches!(engine.doc.nodes[0].kind, NodeKind::Section { .. }));
+        assert_eq!(engine.doc.nodes[1].id.as_str(), "p2");
+
+        engine.selection = Selection::caret("p2", 0);
+        execute_command(&mut engine, EditorCommand::WrapInSection).unwrap();
+        assert!(matches!(engine.doc.nodes[1].kind, NodeKind::Section { .. }));
+        execute_command(&mut engine, EditorCommand::IndentSection).unwrap();
+        assert_eq!(engine.doc.nodes.len(), 1);
+        let outer = engine.doc.node_by_index(0);
+        let nested = outer.children().unwrap();
+        assert!(matches!(nested.last().unwrap().kind, NodeKind::Section { .. }));
+        assert_eq!(nested.last().unwrap().children().unwrap()[0].id.as_str(), "p2");
+
+        execute_command(&mut engine, EditorCommand::OutdentSection).unwrap();
+        assert_eq!(engine.doc.nodes.len(), 2);
+        assert!(matches!(engine.doc.nodes[1].kind, NodeKind::Section { .. }));
+        assert_eq!(engine.doc.nodes[1].children().unwrap()[0].id.as_str(), "p2");
+
+        engine.undo().unwrap();
+        assert_eq!(engine.doc.nodes.len(), 1);
+        let outer_children = engine.doc.nodes[0].children().unwrap();
+        assert!(matches!(
+            outer_children.last().unwrap().kind,
+            NodeKind::Section { .. }
+        ));
+        assert_eq!(engine.selection, Selection::caret("p2", 0));
+    }
+
+    trait NodeByIndex {
+        fn node_by_index(&self, index: usize) -> &Node;
+    }
+    impl NodeByIndex for DocumentV3 {
+        fn node_by_index(&self, index: usize) -> &Node {
+            &self.nodes[index]
+        }
+    }
+
+    #[test]
+    fn wrap_in_list_accepts_a_paragraph_inside_section_body() {
+        let doc = DocumentV3::new(vec![Node::section(
+            "s",
+            "t",
+            "Title",
+            vec![Node::paragraph("b", "Body")],
+        )]);
+        let mut engine = EditorEngine::new(doc).unwrap();
+        engine.selection = Selection::caret("b", 0);
+        let tx = Transaction {
+            base_revision: engine.revision,
+            steps: vec![Step::WrapInList {
+                node_id: NodeId::new("b"),
+                list_id: NodeId::new("l"),
+                item_id: NodeId::new("li"),
+                content_id: NodeId::new("bp"),
+                list_kind: ListKind::Bullet,
+                start: None,
+                checked: false,
+            }],
+            selection_before: engine.selection.clone(),
+            selection_after: Some(Selection::caret("bp", 0)),
+            origin: TransactionOrigin::Command,
+            history_group: None,
+        };
+        engine.dispatch(tx).unwrap();
+        let NodeKind::Section { children } = &engine.doc.nodes[0].kind else {
+            panic!("expected section");
+        };
+        assert!(matches!(children[1].kind, NodeKind::BulletList { .. }));
+        validate(&engine.doc).unwrap();
+    }
+
+    #[test]
+    fn nested_section_slice_copy_and_paste_rekeys_identities() {
+        use super::slice::{DocumentSlice, SliceExtraction, SlicePolicy};
+        let source = EditorEngine::new(DocumentV3::new(vec![
+            Node::paragraph("p", "Start"),
+            Node::section(
+                "s1",
+                "t1",
+                "Outer",
+                vec![
+                    Node::paragraph("b1", "Inner"),
+                    Node::section(
+                        "s2",
+                        "t2",
+                        "Nested",
+                        vec![Node::paragraph("b2", "Deep")],
+                    ),
+                ],
+            ),
+        ]))
+        .unwrap();
+        let SliceExtraction::Content { slice, .. } =
+            DocumentSlice::extract_selection(&source.doc, &Selection::All).unwrap()
+        else {
+            panic!("expected content slice");
+        };
+        let pasted_section = slice
+            .nodes
+            .iter()
+            .find(|node| matches!(node.kind, NodeKind::Section { .. }))
+            .unwrap();
+        assert_eq!(pasted_section.children().unwrap().len(), 3);
+
+        let mut target = EditorEngine::new(DocumentV3::new(vec![Node::paragraph("dest", "D")])).unwrap();
+        target
+            .replace_selection_with_slice(&Selection::All, &slice, SlicePolicy::default())
+            .unwrap();
+        validate(&target.doc).unwrap();
+        let pasted = target
+            .doc
+            .nodes
+            .iter()
+            .find(|node| matches!(node.kind, NodeKind::Section { .. }))
+            .unwrap();
+        assert_ne!(pasted.id.as_str(), "s1");
+        let text = pasted.children().unwrap()[0].text_content().unwrap();
+        assert_eq!(text.text, "Outer");
+        let nested = pasted
+            .children()
+            .unwrap()
+            .iter()
+            .find(|node| matches!(node.kind, NodeKind::Section { .. }))
+            .unwrap();
+        assert_ne!(nested.id.as_str(), "s2");
+        assert_eq!(nested.children().unwrap()[0].text_content().unwrap().text, "Nested");
+        assert_eq!(nested.children().unwrap()[1].text_content().unwrap().text, "Deep");
+        target.undo().unwrap();
+        assert_eq!(target.doc.nodes.len(), 1);
+        assert_eq!(target.doc.nodes[0].id.as_str(), "dest");
+    }
+
+    #[test]
+    fn search_includes_section_titles_and_nested_bodies() {
+        let doc = DocumentV3::new(vec![Node::section(
+            "s",
+            "t",
+            "needle title",
+            vec![
+                Node::paragraph("b", "needle body"),
+                Node::section(
+                    "n",
+                    "nt",
+                    "nested needle",
+                    vec![Node::paragraph("nb", "deep needle")],
+                ),
+            ],
+        )]);
+        let engine = EditorEngine::new(doc).unwrap();
+        let matches = search(&engine, "needle", SearchOptions::default());
+        let ids: Vec<_> = matches.iter().map(|m| m.node_id.as_str()).collect();
+        assert!(ids.contains(&"t"));
+        assert!(ids.contains(&"b"));
+        assert!(ids.contains(&"nt"));
+        assert!(ids.contains(&"nb"));
+    }
 }

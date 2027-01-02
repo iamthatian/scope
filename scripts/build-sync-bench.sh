@@ -19,13 +19,13 @@ for product in "$@"; do
     swiftc "${flags[@]}" -whole-module-optimization -num-threads 5 -enable-testing \
       -import-objc-header "$work/Packages/HaruCoreBridge/Core.h" \
       -emit-library -emit-module -module-name HaruBench -emit-module-path "$dir/HaruBench.swiftmodule" \
-      "$work"/bindings/haru_ffi.swift "$work"/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
-      "$work"/Apps/$product/*.swift "$work"/libharu_ffi.a \
+      "$work"/bindings/haru_ffi.swift "$work"/Packages/{HaruCoreBridge,HaruDocument,HaruPlatform,HaruEditor,HaruCloudKit,HaruDesign,HaruInteraction,HaruPresentation,HaruComponents,HaruRendering,HaruWorkspace}/**/*.swift \
+      "$work"/Apps/$product/**/*.swift "$work"/Apps/Mac/**/*.swift "$work"/libharu_ffi.a \
       -framework Metal -framework QuartzCore -lsqlite3 -o "$dir/libHaruBench.dylib"
   fi
   if [[ ${MODULE_ONLY:-0} != 1 ]]; then
     if [[ -f "$work/Packages/HaruCloudKit/SyncRefresh.swift" ]]; then flags+=(-D HARU_BATCHED_SYNC); fi
-    if [[ $product == Tasks ]] && grep -q 'func taskDesktop(' "$work/Packages/HaruUI/Application.swift"; then
+    if [[ $product == Tasks ]] && grep -q 'func taskDesktop(' "$work/Apps/Mac/Application.swift"; then
       flags+=(-D HARU_TASK_DESKTOP)
     fi
     if [[ $product == Tasks ]] && grep -q 'func refreshFromSync(' "$work/Apps/Tasks/Model.swift"; then

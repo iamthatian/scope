@@ -39,6 +39,9 @@ pub enum ReturnPolicy {
     SplitParagraph,
     SplitListItemOrLiftEmpty,
     SplitContainerOrLiftEmpty,
+    /// Section title focuses or creates the first body paragraph; an empty
+    /// trailing body paragraph exits exactly one section level.
+    Section,
     Source { exit_after_trailing_breaks: usize },
     InsertAdjacentParagraph,
 }
@@ -115,6 +118,20 @@ pub fn spec(kind: &NodeKind) -> NodeSpec {
         NodeKind::Blockquote { .. } | NodeKind::Callout { .. } => NodeSpec {
             editing_role: EditingRole::EditableContainer,
             return_policy: ReturnPolicy::SplitContainerOrLiftEmpty,
+            capabilities: PresentationCapabilities {
+                contextual_controls: true,
+                source_editor: false,
+                resizable: false,
+                move_unit: MoveUnit::Subtree,
+                repositionable: true,
+                collapsible: true,
+            },
+            allows_inline_marks: false,
+            isolating: true,
+        },
+        NodeKind::Section { .. } => NodeSpec {
+            editing_role: EditingRole::EditableContainer,
+            return_policy: ReturnPolicy::Section,
             capabilities: PresentationCapabilities {
                 contextual_controls: true,
                 source_editor: false,
@@ -450,6 +467,21 @@ fn validate_node<'a>(
                 validate_node(child, ParentContext::Container, ids, depth + 1)?;
             }
         }
+        NodeKind::Section { children } => {
+            if matches!(parent, ParentContext::List | ParentContext::ListItem) {
+                return Err("Section cannot sit inside a list".into());
+            }
+            let Some((title, body)) = children.split_first() else {
+                return Err("Section must contain a title paragraph".into());
+            };
+            if !matches!(title.kind, NodeKind::Paragraph { .. }) {
+                return Err("Section title must be its first child paragraph".into());
+            }
+            validate_node(title, ParentContext::Container, ids, depth + 1)?;
+            for child in body {
+                validate_node(child, ParentContext::Container, ids, depth + 1)?;
+            }
+        }
         NodeKind::Table {
             columns,
             header,
@@ -564,6 +596,13 @@ fn normalize_list(nodes: &mut Vec<Node>) {
                 }
                 out.push(node);
             }
+            NodeKind::Section { .. } => {
+                if let NodeKind::Section { children } = &mut node.kind {
+                    normalize_list(children);
+                    ensure_section_title(children, node.id.as_str());
+                }
+                out.push(node);
+            }
             NodeKind::Table {
                 columns,
                 header,
@@ -603,6 +642,32 @@ fn normalize_list(nodes: &mut Vec<Node>) {
         }
     }
     *nodes = out;
+}
+
+fn ensure_section_title(children: &mut Vec<Node>, section_id: &str) {
+    if matches!(
+        children.first().map(|child| &child.kind),
+        Some(NodeKind::Paragraph { .. })
+    ) {
+        return;
+    }
+    let base = format!("{section_id}:title");
+    let mut id = base.clone();
+    let mut suffix = 2;
+    while subtree_contains_id(children, &id) {
+        id = format!("{base}{suffix}");
+        suffix += 1;
+    }
+    children.insert(0, Node::paragraph(id, ""));
+}
+
+fn subtree_contains_id(nodes: &[Node], id: &str) -> bool {
+    nodes.iter().any(|node| {
+        node.id.as_str() == id
+            || node
+                .children()
+                .is_some_and(|children| subtree_contains_id(children, id))
+    })
 }
 
 fn normalize_text_content(content: &mut TextContent) {

@@ -43,8 +43,44 @@ public enum SectionVisibility: Equatable, Sendable {
 public struct VisibilityState: Equatable, Sendable {
     public private(set) var sectionState: [String: SectionVisibility] = [:]
     public private(set) var narrowedHeadingID: String?
+    /// Independently collapsed disclosure sections, keyed by stable node ID.
+    /// Toggling a parent never mutates a descendant's entry, so reopening the
+    /// parent restores each child's previous collapsed state.
+    public private(set) var collapsedDisclosureIDs: Set<String> = []
 
     public init() {}
+
+    public func isDisclosureCollapsed(_ sectionID: String) -> Bool {
+        collapsedDisclosureIDs.contains(sectionID)
+    }
+
+    /// Toggles one disclosure section and returns whether it is now collapsed.
+    @discardableResult
+    public mutating func toggleDisclosure(_ sectionID: String) -> Bool {
+        if collapsedDisclosureIDs.contains(sectionID) {
+            collapsedDisclosureIDs.remove(sectionID)
+            return false
+        }
+        collapsedDisclosureIDs.insert(sectionID)
+        return true
+    }
+
+    public mutating func setDisclosureCollapsed(_ sectionID: String, _ collapsed: Bool) {
+        if collapsed {
+            collapsedDisclosureIDs.insert(sectionID)
+        } else {
+            collapsedDisclosureIDs.remove(sectionID)
+        }
+    }
+
+    /// Expands ancestors required to reveal a hidden disclosure target.
+    public mutating func revealDisclosures(ancestorIDs: [String]) {
+        for id in ancestorIDs { collapsedDisclosureIDs.remove(id) }
+    }
+
+    public mutating func expandAllDisclosures() {
+        collapsedDisclosureIDs.removeAll()
+    }
 
     public func state(for headingID: String) -> SectionVisibility {
         sectionState[headingID] ?? .subtree

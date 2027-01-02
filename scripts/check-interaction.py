@@ -17,9 +17,9 @@ RULES = {
 }
 # Only the policy and native mounting boundary may add these paths.
 EXCEPTIONS = {
-    "apple/Packages/HaruSharedUI/InteractionContext.swift": {"Escape interception"},
-    "apple/Packages/HaruSharedUI/NativeModalHost.swift": {"tooltip host"},
-    "apple/Packages/HaruSharedUI/HaruHover.swift": {"event monitor"},
+    "apple/Packages/HaruInteraction/Ownership/InteractionContext.swift": {"Escape interception"},
+    "apple/Packages/HaruPresentation/Modals/NativeModalHost.swift": {"tooltip host"},
+    "apple/Packages/HaruInteraction/Pointer/HaruHover.swift": {"event monitor"},
 }
 
 
@@ -39,12 +39,24 @@ def main():
     tracked = set(git("ls-tree", "-r", "--name-only", BASE, "apple").splitlines())
     changed = set(git("diff", "--name-only", BASE, "--", "apple").splitlines())
     changed.update(git("ls-files", "--others", "--exclude-standard", "--", "apple").splitlines())
+    # A source move preserves the old file's budgets. Match deleted tracked
+    # files by unique basename so reorganizing directories does not look like
+    # newly introduced interaction policy.
+    deleted_by_name = {}
+    for old in tracked:
+        if old.endswith(".swift") and not (ROOT / old).exists():
+            deleted_by_name.setdefault(Path(old).name, []).append(old)
     errors = 0
     for path in sorted(changed):
         file = ROOT / path
         if not path.endswith(".swift") or not file.is_file():
             continue
-        old = git("show", f"{BASE}:{path}") if path in tracked else ""
+        baseline = path if path in tracked else None
+        if baseline is None:
+            moved = deleted_by_name.get(Path(path).name, [])
+            if len(moved) == 1:
+                baseline = moved[0]
+        old = git("show", f"{BASE}:{baseline}") if baseline else ""
         budget = Counter(name for name, _ in inventory(old))
         # One root can be legitimate in a new scene or sheet. Additional
         # registrations in the same file need review.

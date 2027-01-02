@@ -45,6 +45,9 @@ enum BlockSchema {
     case splitParagraph
     case splitListItemOrLiftEmpty
     case splitContainerOrLiftEmpty
+    /// Section title focuses or creates its first body paragraph; an empty
+    /// trailing body paragraph exits exactly one section level.
+    case section
     case source(exitAfterTrailingBreaks: Int)
     case insertAdjacentParagraph
   }
@@ -66,6 +69,11 @@ enum BlockSchema {
 
   static func spec(for kind: SemanticBlocks.Kind) -> Spec {
     switch kind {
+    case .section:
+      return Spec(
+        kind: kind, editingRole: .editableContainer, returnPolicy: .section,
+        capabilities: PresentationCapabilities(contextualControls: true, sourceEditor: false, resizable: false, moveUnit: .subtree, collapsible: true),
+        isContainer: true, allowsInlineMarks: true, containerAttributeKey: "section")
     case .paragraph:
       return Spec(
         kind: kind, editingRole: .textFlow, returnPolicy: .splitParagraph,
@@ -183,6 +191,12 @@ enum BlockSchema {
       if storage.attribute(.attachment, at: loc, effectiveRange: nil) is HaruEmbedAttachment {
         return .media
       }
+    }
+    if let ref = SectionEditing.lineRef(
+      in: storage, line: NSRange(location: loc, length: lineEnd - loc)),
+      !ref.id.isEmpty
+    {
+      return .section
     }
     if storage.attribute(RichRun.key("rule"), at: loc, effectiveRange: nil) != nil { return .divider }
     if storage.attribute(RichRun.key("fence"), at: loc, effectiveRange: nil) != nil,

@@ -7,8 +7,8 @@ cd "${0:A:h:h}"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # Compile the exact networking type without the surrounding SwiftUI app.
-sed '/^  struct GitHubLinkEditor:/,$d' apple/Packages/HaruSharedUI/TaskGitHub.swift >"$work/Reference.swift"
+sed '/^  struct GitHubLinkEditor:/,$d' apple/Apps/Tasks/Features/GitHub/TaskGitHub.swift >"$work/Reference.swift"
 echo '#endif' >>"$work/Reference.swift"
-swiftc -module-cache-path "$PWD/build/modules" -parse-as-library -D TASKS "$work/Reference.swift" apple/Packages/HaruSharedUI/GitHubAccess.swift tests/platform/PrivateGitHub.swift -o "$work/probe"
+swiftc -module-cache-path "$PWD/build/modules" -parse-as-library -D TASKS "$work/Reference.swift" apple/Apps/Tasks/Features/GitHub/GitHubAccess.swift tests/platform/PrivateGitHub.swift -o "$work/probe"
 "$work/probe" "$@" gh
 gh auth token --hostname github.com | "$work/probe" "$@" direct

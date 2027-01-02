@@ -228,6 +228,11 @@ pub enum NodeKind {
         variant: CalloutVariant,
         children: Vec<Node>,
     },
+    /// First-class recursively nested disclosure container. `children[0]` is
+    /// always the editable title paragraph; the remaining children are the body.
+    Section {
+        children: Vec<Node>,
+    },
     CodeBlock {
         language: String,
         source: String,
@@ -363,7 +368,8 @@ impl Node {
             | NodeKind::Checklist { items } => Some(items),
             NodeKind::ListItem { children, .. }
             | NodeKind::Blockquote { children, .. }
-            | NodeKind::Callout { children, .. } => Some(children),
+            | NodeKind::Callout { children, .. }
+            | NodeKind::Section { children } => Some(children),
             _ => None,
         }
     }
@@ -375,8 +381,25 @@ impl Node {
             | NodeKind::Checklist { items } => Some(items),
             NodeKind::ListItem { children, .. }
             | NodeKind::Blockquote { children, .. }
-            | NodeKind::Callout { children, .. } => Some(children),
+            | NodeKind::Callout { children, .. }
+            | NodeKind::Section { children } => Some(children),
             _ => None,
+        }
+    }
+
+    /// Creates a section whose first child is its title paragraph.
+    pub fn section(
+        id: impl Into<String>,
+        title_id: impl Into<String>,
+        title: impl Into<String>,
+        body: Vec<Node>,
+    ) -> Self {
+        let mut children = vec![Node::paragraph(title_id, title)];
+        children.extend(body);
+        Self {
+            native: None,
+            id: NodeId::new(id),
+            kind: NodeKind::Section { children },
         }
     }
 }
@@ -414,5 +437,62 @@ impl DocumentV3 {
             None
         }
         walk(&self.nodes, id)
+    }
+
+    /// Finds the parent ID and child index of `id`.
+    pub fn find_parent(&self, id: &NodeId) -> Option<(Option<NodeId>, usize)> {
+        fn walk(
+            nodes: &[Node],
+            parent: Option<&NodeId>,
+            id: &NodeId,
+        ) -> Option<(Option<NodeId>, usize)> {
+            for (index, node) in nodes.iter().enumerate() {
+                if &node.id == id {
+                    return Some((parent.cloned(), index));
+                }
+                if let Some(children) = node.children() {
+                    if let Some(found) = walk(children, Some(&node.id), id) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        walk(&self.nodes, None, id)
+    }
+
+    /// Finds the nearest enclosing section (including `id` itself when it is a
+    /// section) and the path of ancestor node IDs above it.
+    pub fn find_section_ancestor(&self, id: &NodeId) -> Option<(&Node, Vec<NodeId>)> {
+        fn walk<'a>(
+            nodes: &'a [Node],
+            id: &NodeId,
+            path: &mut Vec<&'a Node>,
+        ) -> Option<(&'a Node, Vec<NodeId>)> {
+            for node in nodes {
+                if &node.id == id {
+                    if matches!(node.kind, NodeKind::Section { .. }) {
+                        return Some((node, path.iter().map(|p| p.id.clone()).collect()));
+                    }
+                    let position = path
+                        .iter()
+                        .rposition(|parent| matches!(parent.kind, NodeKind::Section { .. }))?;
+                    let section = path[position];
+                    return Some((
+                        section,
+                        path[..position].iter().map(|p| p.id.clone()).collect(),
+                    ));
+                }
+                if let Some(children) = node.children() {
+                    path.push(node);
+                    if let Some(found) = walk(children, id, path) {
+                        return Some(found);
+                    }
+                    path.pop();
+                }
+            }
+            None
+        }
+        walk(&self.nodes, id, &mut Vec::new())
     }
 }

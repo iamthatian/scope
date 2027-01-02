@@ -61,14 +61,13 @@ PLIST
     plutil -insert NSCalendarsFullAccessUsageDescription -string "Show your Apple Calendar events beside tasks and add time blocks you confirm." "$app/Info.plist"
   fi
   if [[ -n "${HARU_TEST_DIR:-}" ]]; then plutil -replace CFBundleName -string "Haru $product ($suffix)" "$app/Info.plist"; plutil -replace CFBundleDisplayName -string "Haru $product ($suffix)" "$app/Info.plist"; plutil -replace HaruTestDirectory -string "$HARU_TEST_DIR" "$app/Info.plist"; fi
-  ui=(apple/Packages/{HaruUI,HaruDocument,HaruSharedUI}/*.swift)
-  ui+=(apple/Packages/HaruEditor/*.swift)
+  ui=(apple/Packages/{HaruDocument,HaruEditor,HaruDesign,HaruInteraction,HaruPresentation,HaruComponents,HaruRendering,HaruWorkspace}/**/*.swift)
   # Use the same Swift optimization level as the Tasks interaction benchmark.
   optimization=()
   if [[ "$product" == Tasks && "${CONFIGURATION:-Release}" != Debug && "${HARU_DIAGNOSTIC:-0}" != 1 ]]; then
     optimization=(-O)
   fi
-  swiftc "${optimization[@]}" -whole-module-optimization -num-threads 4 -D ${product:u} -module-cache-path build/modules -enable-bare-slash-regex -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit}/*.swift "${ui[@]}" apple/Apps/$product/*.swift target/release/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3 -o "$app/MacOS/$name"
+  swiftc "${optimization[@]}" -whole-module-optimization -num-threads 4 -D ${product:u} -module-cache-path build/modules -enable-bare-slash-regex -parse-as-library -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit}/**/*.swift "${ui[@]}" apple/Apps/$product/**/*.swift apple/Apps/Mac/**/*.swift target/release/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3 -o "$app/MacOS/$name"
   codesign --force --sign - "$root/$name.app"
   codesign --verify --deep --strict "$root/$name.app"
 done

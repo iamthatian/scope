@@ -578,9 +578,6 @@ enum Scope: String, CaseIterable {
     graphSelection = []
     arrangingTasks = false
     displayState.overview = true
-    #if os(macOS)
-      taskWindow?.refresh(self)
-    #endif
   }
 
   var canUseViews: Bool {
@@ -1188,9 +1185,6 @@ enum Scope: String, CaseIterable {
       displayState.layout = newValue
       let pane: TaskLayout = newValue == .board || newValue == .matrix ? .list : newValue
       if displayState.pane != pane { displayState.pane = pane }
-      #if os(macOS)
-        taskWindow?.refresh(self)
-      #endif
     }
   }
   var paneLayout: TaskLayout { showingOverview ? .overview : displayState.pane }
@@ -1213,9 +1207,6 @@ enum Scope: String, CaseIterable {
       options.layout = TaskLayout.list.rawValue
       if options != old {
         displayState.preferences = options
-        #if os(macOS)
-          taskWindow?.refresh(self)
-        #endif
       }
     }
   }
@@ -1468,8 +1459,7 @@ enum Scope: String, CaseIterable {
   }
 
   func openPortfolio() {
-    browse(.all, named: "portfolio")
-    displayedLayout = .projects
+    navigate(to: .all, group: "", named: "portfolio", criteria: nil, layout: .projects)
   }
 
   func openCalendar() {
@@ -2484,8 +2474,8 @@ enum Scope: String, CaseIterable {
     }
   }
   private func savePersistedFolds() {
-    guard shouldPersistFolds else { return }
     folds[foldKey] = (folded, foldedSections)
+    guard shouldPersistFolds else { return }
     var payload = [String: PersistedFold]()
     payload.reserveCapacity(folds.count)
     for (key, value) in folds where !key.contains(".temporary.") && (!value.0.isEmpty || !value.1.isEmpty) {
@@ -2973,6 +2963,20 @@ enum Scope: String, CaseIterable {
   func toggleSectionFold(_ section: TaskSection) {
     guard section.label != nil || section.day != nil else { return }
     foldedSections.formSymmetricDifference([section.id])
+    savePersistedFolds()
+  }
+  func setSectionFold(_ id: String, collapsed: Bool) {
+    let changed = collapsed ? foldedSections.insert(id).inserted : (foldedSections.remove(id) != nil)
+    if changed { savePersistedFolds() }
+  }
+  @discardableResult
+  func expandSectionForDrop(_ id: String) -> Bool {
+    guard foldedSections.contains(id) else { return false }
+    setSectionFold(id, collapsed: false)
+    return true
+  }
+  func restoreSectionAfterDrop(_ id: String) {
+    setSectionFold(id, collapsed: true)
   }
   var matchingRows: [Todo] {
     defer { preparedOrder = nil }
@@ -3233,6 +3237,15 @@ enum Scope: String, CaseIterable {
 
   func browse(_ filter: Scope = .all, group: String = "", named: String? = nil,
               criteria: SearchFilter? = nil) {
+    navigate(to: filter, group: group, named: named, criteria: criteria, layout: .list)
+  }
+
+  /// One destination mutation per route change. Scope, layout, criteria and the
+  /// restored viewport all commit together so observers never see intermediate
+  /// route combinations.
+  private func navigate(
+    to filter: Scope, group: String, named: String?, criteria: SearchFilter?, layout: TaskLayout
+  ) {
     closeViewSearch()
     checkpoint()
     leavingRoute()
@@ -3264,6 +3277,7 @@ enum Scope: String, CaseIterable {
         (folded, foldedSections) = folds[foldKey] ?? ([], [])
         restorePresentation()
       }
+      if layout == .projects { displayedLayout = .projects }
     }
     #if os(iOS)
       // A selected task pushes a detail controller on iPhone.

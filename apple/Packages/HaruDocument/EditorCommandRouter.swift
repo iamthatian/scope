@@ -150,7 +150,7 @@ enum EditorCommandRouter {
         {
           return (.handled, .replace(patch))
         }
-      case .splitParagraph, .insertAdjacentParagraph:
+      case .splitParagraph, .insertAdjacentParagraph, .section:
         break
       }
       return (.nativeFallback, nil)

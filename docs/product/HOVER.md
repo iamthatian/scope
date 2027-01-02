@@ -14,9 +14,9 @@ Run on macOS from the repository root with Xcode selected.
 
 ```sh
 mkdir -p build
-swiftc -O apple/Packages/HaruSharedUI/{InteractionContext,HaruHover}.swift tests/ux/HoverTests.swift -o build/HoverTests
+swiftc -O apple/Packages/HaruInteraction/Ownership/InteractionContext.swift apple/Packages/HaruInteraction/Pointer/HaruHover.swift tests/ux/HoverTests.swift -o build/HoverTests
 build/HoverTests
-swiftc -O -g -D HARU_HOVER_PROFILE apple/Packages/HaruSharedUI/{InteractionContext,HaruHover}.swift tests/ux/HoverProfile.swift -o build/HoverProfile
+swiftc -O -g -D HARU_HOVER_PROFILE apple/Packages/HaruInteraction/Ownership/InteractionContext.swift apple/Packages/HaruInteraction/Pointer/HaruHover.swift tests/ux/HoverProfile.swift -o build/HoverProfile
 build/HoverProfile
 build/HoverProfile --legacy
 ```

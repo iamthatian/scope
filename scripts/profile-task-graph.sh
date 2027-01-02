@@ -14,7 +14,7 @@ if [[ ${1:-} == build ]]; then
   src=$(mktemp -d "$root/sources.XXXXXX")
   mkdir -p "$src/apple/Apps" "$src/build" "$src/tests/scene" "$src/target/release"
   cp -cR apple/Packages "$src/apple/"
-  cp -cR apple/Apps/Tasks "$src/apple/Apps/"
+  cp -cR apple/Apps/Tasks apple/Apps/Mac "$src/apple/Apps/"
   cp -cR build/bindings "$src/build/"
   cp -c tests/scene/GraphAppProfile.swift "$src/tests/scene/"
   cp -c target/release/libharu_ffi.a "$src/target/release/"
@@ -24,8 +24,8 @@ if [[ ${1:-} == build ]]; then
     -module-cache-path "$cache" -enable-bare-slash-regex -parse-as-library \
     -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings \
     -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift \
-    apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
-    apple/Apps/Tasks/*.swift tests/scene/GraphAppProfile.swift target/release/libharu_ffi.a \
+    apple/Packages/{HaruCoreBridge,HaruDocument,HaruPlatform,HaruEditor,HaruCloudKit,HaruDesign,HaruInteraction,HaruPresentation,HaruComponents,HaruRendering,HaruWorkspace}/**/*.swift \
+    apple/Apps/Tasks/**/*.swift apple/Apps/Mac/**/*.swift tests/scene/GraphAppProfile.swift target/release/libharu_ffi.a \
     -framework Metal -framework QuartzCore -lsqlite3 -o "$app/MacOS/HaruTasks"
   exit
 fi

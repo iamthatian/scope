@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 @main
 struct WorkspaceSmoke {
@@ -56,6 +57,22 @@ struct WorkspaceSmoke {
       window.orderFront(nil)
       for show in [!visible, visible] {
         split.update(visible: show)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+          let animation: CABasicAnimation?
+          if show {
+            animation = sidebar.layer?
+              .animation(forKey: "desktopSidebarSlide") as? CABasicAnimation
+          } else {
+            animation = split.splitView.layer?.sublayers?
+              .compactMap { $0.animation(forKey: "desktopSidebarSlide") as? CABasicAnimation }.first
+          }
+          precondition(animation != nil, "Expected sidebar slide animation for show=\(show)")
+          if !show {
+            let target = animation?.toValue as? CGFloat ?? 0
+            precondition(abs(target + 246) < 0.5,
+              "Sidebar collapse translated to \(target), expected -246")
+          }
+        }
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
         precondition(split.splitViewItems[0].isCollapsed == !show)
         let expected = split.splitView.bounds.width - (show ? 246 + split.splitView.dividerThickness : 0)

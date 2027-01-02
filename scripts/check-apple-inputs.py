@@ -9,18 +9,18 @@ APPLE = Path(__file__).resolve().parents[1] / "apple"
 # LibraryActions also supplies the system File menu. The writing editor
 # reads AppKit's text services as data for the Haru action list.
 SYSTEM_MENUS = {
-    "Packages/HaruSharedUI/LibrarySettings.swift": "struct LibraryActions",
-    "Apps/Tasks/TaskUtilities.swift": "struct TaskWorkspaceCommands",  # macOS View menu
+    "Packages/HaruComponents/Settings/LibrarySettings.swift": "struct LibraryActions",
+    "Apps/Tasks/Workspace/TaskUtilities.swift": "struct TaskWorkspaceCommands",  # macOS View menu
 }
 PRIMITIVES = {
     # Shared button menus and submenus. Feature code still goes through NativeChoice.
-    **{api: "Packages/HaruSharedUI/NativeChoice.swift" for api in (
+    **{api: "Packages/HaruComponents/Pickers/NativeChoice.swift" for api in (
         "NSMenu", "NSMenuItem", "UIMenu", "showsMenuAsPrimaryAction"
     )},
-    "NSSegmentedControl": "Packages/HaruSharedUI/NativePanel.swift",
-    "UISegmentedControl": "Packages/HaruSharedUI/NativePanel.swift",
-    "Slider": "Packages/HaruSharedUI/HaruNumericInputs.swift",
-    "ColorPicker": "Packages/HaruSharedUI/HaruVisualPickers.swift",
+    "NSSegmentedControl": "Packages/HaruComponents/Controls/NativePanel.swift",
+    "UISegmentedControl": "Packages/HaruComponents/Controls/NativePanel.swift",
+    "Slider": "Packages/HaruComponents/Inputs/HaruNumericInputs.swift",
+    "ColorPicker": "Packages/HaruComponents/Pickers/HaruVisualPickers.swift",
 }
 SELECTORS = set(PRIMITIVES) | set("""
     Menu MenuButton contextMenu UIMenu UIContextMenuInteraction NSMenu NSMenuItem
@@ -33,12 +33,14 @@ SELECTORS = set(PRIMITIVES) | set("""
 # These pages and their secondary sheets use the shared Haru controls. Keep the
 # primitives in the shared controls themselves so they can retain native semantics.
 SETTINGS_VIEWS = {
-    f"Packages/HaruSharedUI/{stem}.swift"
+    f"Packages/HaruComponents/Settings/{stem}.swift"
     for stem in """
         LibrarySettings SettingsPage DataSettings TagSettingsView ArchiveExchange
         TextExchange BackupControls ProtectionControls SyncSecurityControls PrintExport
-        HaruConfirmation
     """.split()
+} | {
+    "Packages/HaruPresentation/Confirmations/ConfirmationPresenter.swift",
+    "Packages/HaruPresentation/Confirmations/ConfirmationView.swift",
 }
 SETTINGS_INPUTS = {"Button", "Toggle", "TextField", "SecureField", "DisclosureGroup", "confirmationDialog"}
 REVIEW = SETTINGS_INPUTS | set("""

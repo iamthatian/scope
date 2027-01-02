@@ -47,7 +47,7 @@ Path(app, "Info.plist").write_bytes(plistlib.dumps(dict(
 PY
 sources=(apple/Phone/*.swift)
 flags=()
-if [[ -e apple/Packages/HaruSharedUI/TaskPropertyStripPhone.swift ]]; then flags=(-D HARU_NATIVE_STRIP); fi
+if [[ -e apple/Apps/Tasks/Features/Detail/TaskPropertyStripPhone.swift ]]; then flags=(-D HARU_NATIVE_STRIP); fi
 if [[ -e apple/Phone/RecordViewport.swift ]]; then flags+=(-D HARU_NATIVE_RECORDS); fi
 if [[ "${HARU_AUDIT:-0}" == 1 ]]; then
   flags+=(-D HARU_DISPLAY_AUDIT -gline-tables-only tests/ux/DisplayAudit.swift)
@@ -56,8 +56,8 @@ xcrun swiftc -O -whole-module-optimization -num-threads 2 -parse-as-library \
   -module-cache-path build/modules -sdk "$SDKROOT" -target arm64-apple-ios17.0-simulator \
   "${flags[@]}" -D ${product:u} -D HARU_BENCH -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
   -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
-  build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruCloudKit}/*.swift \
-  apple/Apps/$product/Model.swift "${sources[@]:#apple/Phone/Phone.swift}" "$dir/Fixture.swift" \
+  build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruDocument,HaruPlatform,HaruCloudKit,HaruDesign,HaruInteraction,HaruPresentation,HaruComponents,HaruRendering,HaruWorkspace}/**/*.swift \
+  apple/Apps/$product/Model.swift apple/Apps/$product/Features/**/*.swift "${sources[@]:#apple/Phone/Phone.swift}" "$dir/Fixture.swift" \
   target/$triple/release/libharu_ffi.a -lsqlite3 -o "$app/$product"
 codesign -s - -f "$app"
 

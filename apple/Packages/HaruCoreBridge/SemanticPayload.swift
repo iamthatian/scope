@@ -112,6 +112,14 @@ struct SemanticDocumentV3: Codable, Equatable, Sendable {
     document: Self? = nil, onConvertedBlockCount: ((Int) -> Void)? = nil) throws -> Self {
     if let previous, let document {
       let old = previous.blocks, new = projection.blocks
+      // Section nesting is derived from the whole ordered stream of title and
+      // body depths. A bounded block splice cannot reopen its ancestors, so
+      // section-bearing documents convert as one validated V3 snapshot.
+      if old.contains(where: { $0.section != nil || ($0.sectionDepth ?? 0) > 0 })
+        || new.contains(where: { $0.section != nil || ($0.sectionDepth ?? 0) > 0 })
+      {
+        return try convertBlocks(new, onConvertedBlockCount: onConvertedBlockCount)
+      }
       func same(_ a: SemanticBlocks.Block, _ b: SemanticBlocks.Block) -> Bool {
         a == b && a.text.utf8.elementsEqual(b.text.utf8)
       }

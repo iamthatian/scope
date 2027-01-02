@@ -845,19 +845,14 @@ fn apply_step(
         } => {
             let (parent, index) =
                 find_parent_and_index(&doc.nodes, node_id).ok_or("WrapInList target not found")?;
-            if parent.is_some() {
-                return Err("WrapInList currently requires a top-level paragraph".into());
-            }
-            let old = doc.nodes.get(index).ok_or("WrapInList target not found")?;
-            let NodeKind::Paragraph { content } = &old.kind else {
-                return Err("WrapInList target must be a paragraph".into());
+            let content = match doc.find_node(node_id).map(|node| &node.kind) {
+                Some(NodeKind::Paragraph { content }) => content.clone(),
+                _ => return Err("WrapInList target must be a paragraph".into()),
             };
             let paragraph = Node {
                 native: None,
                 id: content_id.clone(),
-                kind: NodeKind::Paragraph {
-                    content: content.clone(),
-                },
+                kind: NodeKind::Paragraph { content },
             };
             let item = Node {
                 native: None,
@@ -879,11 +874,21 @@ fn apply_step(
                 },
                 ListKind::Checklist => NodeKind::Checklist { items: vec![item] },
             };
-            doc.nodes[index] = Node {
+            let list = Node {
                 native: None,
                 id: list_id.clone(),
                 kind,
             };
+            let siblings = match &parent {
+                None => &mut doc.nodes,
+                Some(pid) => find_node_mut(&mut doc.nodes, pid)
+                    .and_then(Node::children_mut)
+                    .ok_or("WrapInList parent container not found")?,
+            };
+            let slot = siblings
+                .get_mut(index)
+                .ok_or("WrapInList target not found")?;
+            *slot = list;
             removed.push(node_id.clone());
             changed.extend([list_id.clone(), item_id.clone(), content_id.clone()]);
         }

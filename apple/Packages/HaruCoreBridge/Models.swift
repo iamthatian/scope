@@ -1524,7 +1524,7 @@ struct RichDocument: Equatable {
 
   // Canonical ordering of serialized semantic runs; also the set of attributes
   // the editor persists. Keep this list in sync with crates/haru-model/src/rich.rs.
-  static let runKinds = ["bold", "code", "definition", "fence", "footnote", "heading", "headingAttrs", "highlight", "html", "image", "italic", "math", "payload", "quote", "rule", "strike", "tableHeader", "tableRow", "term", "title", "underline", "url", "wiki"]
+  static let runKinds = ["bold", "code", "definition", "fence", "footnote", "heading", "headingAttrs", "highlight", "html", "image", "italic", "math", "payload", "quote", "rule", "section", "strike", "tableHeader", "tableRow", "term", "title", "underline", "url", "wiki"]
   private static let runKindIndex = Dictionary(uniqueKeysWithValues: runKinds.enumerated().map { ($1, $0) })
   private static let runKindByAttribute: [String: Int] = {
     var map = [String: Int](minimumCapacity: runKinds.count)

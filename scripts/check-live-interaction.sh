@@ -10,8 +10,8 @@ flags=(-D HARU_BENCH -D TASKS -module-cache-path build/modules -I "$PWD/build/bi
 swiftc "${flags[@]}" -whole-module-optimization -import-objc-header "$PWD/apple/Packages/HaruCoreBridge/Core.h" \
   -num-threads 6 -enable-testing -emit-library -emit-module -module-name HaruBench \
   -emit-module-path "$work/HaruBench.swiftmodule" "$PWD/build/bindings/haru_ffi.swift" \
-  "$PWD"/apple/Packages/{HaruCoreBridge,HaruDocument,HaruSharedUI,HaruPlatform,HaruEditor,HaruUI,HaruCloudKit}/*.swift \
-  "$PWD"/apple/Apps/Tasks/*.swift target/release/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3 \
+  "$PWD"/apple/Packages/{HaruCoreBridge,HaruDocument,HaruPlatform,HaruEditor,HaruCloudKit,HaruDesign,HaruInteraction,HaruPresentation,HaruComponents,HaruRendering,HaruWorkspace}/**/*.swift \
+  "$PWD"/apple/Apps/Tasks/**/*.swift "$PWD"/apple/Apps/Mac/**/*.swift target/release/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3 \
   -o "$work/libHaruBench.dylib"
 cat > "$app/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>

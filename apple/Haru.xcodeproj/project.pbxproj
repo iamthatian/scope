@@ -219,6 +219,11 @@
 			path = Apps/Journal;
 			sourceTree = "<group>";
 		};
+		0A0000000000000000000001 /* Apps/Mac */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Apps/Mac;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -302,6 +307,7 @@
 				AC0000000000000000000001 /* Packages/HaruPlatform/ShareInbox.swift */,
 				AD0000000000000000000001 /* Packages/HaruPlatform/OpenCaptureIntent.swift */,
 				AE5100000000000000000000 /* Packages/HaruPlatform/HabitWidgetStore.swift */,
+				0A0000000000000000000001 /* Apps/Mac */,
 			);
 			name = "Recovered References";
 			sourceTree = "<group>";
@@ -329,6 +335,7 @@
 			fileSystemSynchronizedGroups = (
 				000000000000000000000003 /* Packages */,
 				000000000000000000000019 /* Apps/Tasks */,
+				0A0000000000000000000001 /* Apps/Mac */,
 			);
 			name = HaruTasks;
 			productName = HaruTasks;
@@ -355,6 +362,7 @@
 			fileSystemSynchronizedGroups = (
 				000000000000000000000003 /* Packages */,
 				000000000000000000000023 /* Apps/Notes */,
+				0A0000000000000000000001 /* Apps/Mac */,
 			);
 			name = HaruNotes;
 			productName = HaruNotes;
@@ -381,6 +389,7 @@
 			fileSystemSynchronizedGroups = (
 				000000000000000000000003 /* Packages */,
 				00000000000000000000002D /* Apps/Journal */,
+				0A0000000000000000000001 /* Apps/Mac */,
 			);
 			name = HaruJournal;
 			productName = HaruJournal;
@@ -667,7 +676,7 @@
 				"$(SRCROOT)/../scripts/Icon.swift",
 				"$(SRCROOT)/../assets/tasks.png",
 				"$(SRCROOT)/../scripts/build-preview-helper.sh",
-				"$(SRCROOT)/Packages/HaruSharedUI/InlineRenderer.swift",
+				"$(SRCROOT)/Packages/HaruRendering/Inline/InlineRenderer.swift",
 				"$(SRCROOT)/Config/Preview.entitlements",
 			);
 			outputPaths = (
@@ -687,7 +696,7 @@
 				"$(SRCROOT)/../scripts/Icon.swift",
 				"$(SRCROOT)/../assets/notes.png",
 				"$(SRCROOT)/../scripts/build-preview-helper.sh",
-				"$(SRCROOT)/Packages/HaruSharedUI/InlineRenderer.swift",
+				"$(SRCROOT)/Packages/HaruRendering/Inline/InlineRenderer.swift",
 				"$(SRCROOT)/Config/Preview.entitlements",
 			);
 			outputPaths = (
@@ -707,7 +716,7 @@
 				"$(SRCROOT)/../scripts/Icon.swift",
 				"$(SRCROOT)/../assets/journal.png",
 				"$(SRCROOT)/../scripts/build-preview-helper.sh",
-				"$(SRCROOT)/Packages/HaruSharedUI/InlineRenderer.swift",
+				"$(SRCROOT)/Packages/HaruRendering/Inline/InlineRenderer.swift",
 				"$(SRCROOT)/Config/Preview.entitlements",
 			);
 			outputPaths = (

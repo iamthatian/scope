@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 mod extensions;
 mod html;
 
-pub const KINDS: [&str; 25] = [
+pub const KINDS: [&str; 26] = [
+    "section",
     "bold",
     "italic",
     "strike",

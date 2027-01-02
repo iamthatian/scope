@@ -232,16 +232,21 @@ extension ListTextView {
   /// are the editor's native section state; outline headings retain their
   /// semantic anchors.
   @discardableResult func toggleFoldAtCaret() -> Bool {
-    guard !sourceMode, !hasMarkedText(), textLayoutManager?.textContentManager != nil else { return false }
+    guard !sourceMode, !hasMarkedText(), textLayoutManager?.textContentManager != nil,
+      let storage = textStorage else { return false }
     let text = string as NSString
     guard text.length > 0 else { return false }
     let caret = min(max(0, selectedRange().location), text.length)
-    let line = text.lineRange(for: NSRange(location: min(caret, text.length - 1), length: 0)).location
-    if text.character(at: line) == 0x25be { return toggleDisclosure(at: line) }
-    var probe = line
+    let line = caret >= text.length
+      ? NSRange(location: text.length, length: 0)
+      : text.lineRange(for: NSRange(location: caret, length: 0))
+    if line.length > 0, let ref = SectionEditing.lineRef(in: storage, line: line), !ref.id.isEmpty {
+      return toggleDisclosure(at: line.location)
+    }
+    var probe = line.location
     while probe > 0 {
       let previous = text.lineRange(for: NSRange(location: probe - 1, length: 0))
-      if text.character(at: previous.location) == 0x25be {
+      if let ref = SectionEditing.lineRef(in: storage, line: previous), !ref.id.isEmpty {
         return toggleDisclosure(at: previous.location)
       }
       let content = text.substring(with: previous).trimmingCharacters(in: .whitespacesAndNewlines)

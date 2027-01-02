@@ -43,8 +43,11 @@
       runs = item.richRuns
     }
 
+    // A record revision advanced by fields outside the document (title,
+    // properties, links) keeps the composed base. Only the document payload
+    // decides whether the marked edit still targets the same content.
     func matches(_ other: CompositionBase) -> Bool {
-      record == other.record && revision == other.revision && Writing.sameText(body, other.body)
+      record == other.record && Writing.sameText(body, other.body)
         && blocks == other.blocks && runs == other.runs && embeds == other.embeds && typed == other.typed
     }
   }
@@ -729,8 +732,10 @@ extension EditorProjection {
     let currentRuns = runs(in: storage)
     let currentEmbeds = embeds(in: storage)
     let currentEdit = takeEdit()
+    let trailingSection: SemanticBlocks.SectionRef? = HaruBlockSentinel.hasSentinel(in: storage)
+      ? SectionEditing.ref(in: storage, at: storage.length - 1) : nil
     var currentBlocks = SemanticBlocks(body: body, runs: currentRuns, embeds: currentEmbeds,
-      previous: blocks, edit: currentEdit)
+      previous: blocks, edit: currentEdit, trailingSection: trailingSection)
     if let pendingIdentity, let blocks {
       currentBlocks.applyIdentity(pendingIdentity.move, at: pendingIdentity.offset, from: blocks)
     }

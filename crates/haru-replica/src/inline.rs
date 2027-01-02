@@ -4,6 +4,7 @@ use haru_model::Result;
 use loro::{LoroText, TextDelta, ToJson};
 use std::collections::BTreeMap;
 pub const KEYS: [&str; haru_model::rich::KINDS.len()] = [
+    "haru.section",
     "haru.bold",
     "haru.italic",
     "haru.strike",

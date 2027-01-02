@@ -367,9 +367,10 @@ import SwiftUI
         precondition(w.items.filter { $0.completed != nil }.count == completed)
         precondition(w.visible.count == UXWorkload.count - completed && w.items.allSatisfy { $0.estimate != nil && $0.date != nil })
         let sequence: [TaskLayout] = [.board, .matrix, .list, .matrix, .board, .list]
+        func allViews(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(allViews) }
         func verifySurface(_ layout: TaskLayout) {
           let desktop = window.contentView as! TaskWindowContent
-          let onScreen = desktop.subviews.filter { !$0.isHidden && $0.frame.intersects(desktop.bounds) }
+          let onScreen = allViews(desktop).filter { !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty }
           precondition(onScreen.filter { $0 is TaskToolbar }.count == 1)
           let surfaces = onScreen.filter { $0 is BoardRoot || $0 is TaskListTable || $0 is PriorityMatrix }
           precondition(surfaces.count == 1)
@@ -479,7 +480,7 @@ import SwiftUI
               precondition(desktop.hitTest(point) === button)
               precondition(w.layout == mode)
             }
-            let matrix = desktop.subviews.compactMap { $0 as? PriorityMatrix }.first!
+            let matrix = allViews(desktop).compactMap { $0 as? PriorityMatrix }.first!
             let document = matrix.documentView!
             let viewport = matrix.contentView
             for offset in [0.0, 0.6, 0.97, 0.0] {
@@ -495,12 +496,12 @@ import SwiftUI
             }
             w.layout = .list
             pump(0.15)
-            let table = desktop.subviews.compactMap { $0 as? TaskListTable }.first!
+            let table = allViews(desktop).compactMap { $0 as? TaskListTable }.first!
             let cell = views(table).compactMap { $0 as? AppKitTaskCell }.first { $0.visibleRect.contains($0.bounds) && !$0.bounds.isEmpty }!
             let hit = desktop.hitTest(cell.convert(CGPoint(x: 125, y: cell.bounds.midY), to: nil))
             precondition(hit === cell)
             precondition((cell.accessibilityChildren()?.count ?? 0) > 4)
-            for surface in desktop.subviews where surface is TaskToolbar || surface is TaskListTable ||
+            for surface in allViews(desktop) where surface is TaskToolbar || surface is TaskListTable ||
               surface is PriorityMatrix || surface is BoardRoot {
               precondition(!views(surface).contains { String(describing: type(of: $0)).contains("Hosting") })
             }
@@ -525,7 +526,8 @@ import SwiftUI
           if check == "panes" {
             let desktop = window.contentView as! TaskWindowContent
             func boards() -> [BoardRoot] {
-              desktop.subviews.compactMap { $0 as? BoardRoot }.filter { $0.frame.intersects(desktop.bounds) }
+              allViews(desktop).compactMap { $0 as? BoardRoot }
+                .filter { !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty }
             }
             precondition(boards().count == 1)
             let first = boards()[0]
@@ -572,8 +574,10 @@ import SwiftUI
             add.performClick(nil)
             pump(0.2)
             guard let board = strip.superview as? BoardRoot, let desktop = window.contentView as? TaskWindowContent,
-              board.superview === desktop else { fatalError("Board must be owned directly by the AppKit window") }
-            precondition(desktop.bounds.contains(board.frame), "Board extends beyond window bounds")
+              board.superview is PaneSurfaceHost
+            else { fatalError("Board must be owned by its pane renderer host") }
+            precondition(desktop.bounds.contains(board.convert(board.bounds, to: desktop)),
+              "Board extends beyond window bounds")
             precondition(!views(board).contains { $0 is BoardComposer })
             w.boardLanes = "Priority"
             pump(0.2)
@@ -585,7 +589,7 @@ import SwiftUI
             pump(0.2)
             guard let drawer = views(strip).compactMap({ $0 as? BoardHidden.Drawer }).first else { fatalError("Missing drawer") }
             views(drawer).compactMap { $0 as? BoardButton }
-              .first { $0.haruTip?.title == "Show column" }!.performClick(nil)
+              .first { $0.title.hasPrefix(task.section ?? "") }!.performClick(nil)
             pump(0.2)
             precondition(!w.hiddenBoardColumnIDs.contains(task.section ?? ""))
             print("PASS native settings, composer, grouped lanes, hide and restore")
@@ -597,8 +601,10 @@ import SwiftUI
               let strip = views(window.contentView!).compactMap({ $0 as? BoardStrip.Strip }).first
             else { fatalError("Expected both AppKit Board axes") }
             guard let board = strip.superview as? BoardRoot, let desktop = window.contentView as? TaskWindowContent,
-              board.superview === desktop else { fatalError("Board must be owned directly by the AppKit window") }
-            precondition(desktop.bounds.contains(board.frame), "Board extends beyond window bounds")
+              board.superview is PaneSurfaceHost
+            else { fatalError("Board must be owned by its pane renderer host") }
+            precondition(desktop.bounds.contains(board.convert(board.bounds, to: desktop)),
+              "Board extends beyond window bounds")
             precondition(!views(board).contains { String(describing: type(of: $0)).contains("HostingView") },
               "Board must never host a SwiftUI subtree")
             func names(_ root: NSView) -> [String] {

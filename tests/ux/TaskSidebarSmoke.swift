@@ -160,8 +160,9 @@ import AppKit
     window.orderBack(nil)
     defer { window.orderOut(nil) }
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+    func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
     let bar = desktop.subviews.compactMap { $0 as? TaskToolbar }.first!
-    let canvas = desktop.subviews.compactMap { $0 as? TaskListTable }.first!
+    let canvas = descendants(desktop).compactMap { $0 as? TaskListTable }.first!
     let frame = canvas.frame
     let viewport = canvas.tableViewForTesting!.visibleRect
     precondition(frame.minY == TaskHeaderMetrics.navigation + TaskHeaderMetrics.strip)
@@ -225,20 +226,22 @@ import AppKit
     precondition(abs(finalX) < 0.1, "Inspector stopped offscreen at \(finalX)")
     let sidebarRect = panel.convert(panel.bounds, to: desktop)
     precondition(abs(sidebarRect.maxX - desktop.bounds.maxX) < 1 && sidebarRect.minY == 0)
-    let list = desktop.subviews.compactMap { $0 as? TaskListTable }.first!
-    precondition(abs(sidebarRect.minX - list.frame.maxX) < 1, "Single allocation for native list and sidebar")
+    let list = descendants(desktop).compactMap { $0 as? TaskListTable }.first!
+    func desktopRect(_ view: NSView) -> CGRect { view.convert(view.bounds, to: desktop) }
+    precondition(abs(sidebarRect.minX - desktopRect(list).maxX) < 1, "Single allocation for native list and sidebar")
     for page in SidebarPage.allCases {
       model.accessory.select(page, in: model)
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
-      precondition(list.frame.maxX == sidebarRect.minX, "Paging changed list geometry")
+      precondition(desktopRect(list).maxX == sidebarRect.minX, "Paging changed list geometry")
     }
     checkLayout(window, model: model, panel: panel)
     precondition(model.openBeside(.collection(.all)))
     model.secondPane?.layout = .list
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.6))
-    let panes = desktop.subviews.compactMap { $0 as? TaskListTable }.sorted { $0.frame.minX < $1.frame.minX }
-    precondition(panes.count == 2 && panes[0].frame.maxX <= panes[1].frame.minX, "Native panes overlap")
-    precondition(abs(panes[0].frame.width - panes[1].frame.width) < 3, "Initial split is not balanced")
+    let panes = descendants(desktop).compactMap { $0 as? TaskListTable }
+      .sorted { desktopRect($0).minX < desktopRect($1).minX }
+    precondition(panes.count == 2 && desktopRect(panes[0]).maxX <= desktopRect(panes[1]).minX, "Native panes overlap")
+    precondition(abs(desktopRect(panes[0]).width - desktopRect(panes[1]).width) < 3, "Initial split is not balanced")
     for (index, pane) in panes.enumerated() {
       desktop.activatePane(at: pane.convert(CGPoint(x: 40, y: 80), to: nil))
       precondition(model.secondaryActive == (index == 1))

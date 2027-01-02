@@ -23,10 +23,10 @@ Use named destinations for places people revisit. Use a sheet for a short task w
 
 | Current route | Proposed change |
 | --- | --- |
-| [Mac sidebar footer](../../apple/Apps/Tasks/Tasks.swift#L87) and [iPhone More](../../apple/Phone/Phone.swift#L374) both enumerate [seven unrelated options](../../apple/Packages/HaruSharedUI/TaskReview.swift#L5) | Start with Inbox, Today, Upcoming and Projects. Give Focus, Matrix and Weekly Review named entries in a collapsible Tools section. Move Import TickTick to Import and Export. Put Canceled and Done under History. |
-| Board opens in a sheet. A project and a saved filter can also open it. | Use List and Board in the main workspace. Keep existing shortcuts into the same view. Check which [board filters](../../apple/Packages/HaruSharedUI/TaskBoard.swift#L58) match the list before promising identical results. |
+| [Mac sidebar footer](../../apple/Apps/Tasks/Tasks.swift#L87) and [iPhone More](../../apple/Phone/Phone.swift#L374) both enumerate [seven unrelated options](../../apple/Apps/Tasks/Features/Detail/TaskReview.swift#L5) | Start with Inbox, Today, Upcoming and Projects. Give Focus, Matrix and Weekly Review named entries in a collapsible Tools section. Move Import TickTick to Import and Export. Put Canceled and Done under History. |
+| Board opens in a sheet. A project and a saved filter can also open it. | Use List and Board in the main workspace. Keep existing shortcuts into the same view. Check which [board filters](../../apple/Apps/Tasks/Features/Board/TaskBoard.swift#L58) match the list before promising identical results. |
 | Timeline switches between tasks and projects. Dependencies can show a network. | Keep an explicitly labeled planning destination for cross-project work. Only offer a project-level view when its data really follows the project. |
-| [Saved searches](../../apple/Packages/HaruSharedUI/SearchActions.swift) can require opening a submenu and selecting Apply. | Tap the name to open. Put Edit, Rename and Remove in its context menu. Keep favorite searches visible on both platforms. |
+| [Saved searches](../../apple/Packages/HaruComponents/Inputs/SearchActions.swift) can require opening a submenu and selecting Apply. | Tap the name to open. Put Edit, Rename and Remove in its context menu. Keep favorite searches visible on both platforms. |
 | Task details expose several competing action groups. | Put title, completion, notes and scheduled date first. Show an existing reminder or dependency inline. Put optional properties behind one Details control. |
 
 **iPhone starting point** — Today, Upcoming, Browse. Keep Add reachable from all three. Browse should list Inbox, Projects, Favorites, Tools and History. Let frequent users promote a project or tool to a tab.
@@ -38,9 +38,9 @@ Use named destinations for places people revisit. Use a sheet for a short task w
 | Current route | Proposed change |
 | --- | --- |
 | [All notes menu](../../apple/Apps/Notes/Notes.swift#L30) doubles as the folder navigator. | Give folders, favorites, tags and saved searches a library column. Keep results and editor independently collapsible. On iPhone, Library should remain reachable directly from the list. |
-| [Whiteboard and Show backlinks](../../apple/Packages/HaruSharedUI/References.swift#L43) share a link menu with sharing and unlinking. | Expose a labeled Note / Whiteboard switch on the document. Keep the board attached to the note. Show links and backlinks in a named Connections section. Use resolved titles when available, with a human-readable fallback for unavailable records. |
-| [Note details](../../apple/Packages/HaruSharedUI/NoteInspector.swift#L81) places a graph below editable properties and only offers it when relationships exist. | Separate reading related notes from editing metadata. Keep Connections discoverable even when empty. Explain how to link another note. Reserve Save and Cancel for edits. |
-| [Browse attachments](../../apple/Packages/HaruSharedUI/LibrarySettings.swift#L48) sits among import and management commands. | Make Attachments a library destination. Keep Attach File in the editor. |
+| [Whiteboard and Show backlinks](../../apple/Packages/HaruComponents/Pickers/References.swift#L43) share a link menu with sharing and unlinking. | Expose a labeled Note / Whiteboard switch on the document. Keep the board attached to the note. Show links and backlinks in a named Connections section. Use resolved titles when available, with a human-readable fallback for unavailable records. |
+| [Note details](../../apple/Apps/Notes/Features/Inspector/NoteInspector.swift#L81) places a graph below editable properties and only offers it when relationships exist. | Separate reading related notes from editing metadata. Keep Connections discoverable even when empty. Explain how to link another note. Reserve Save and Cancel for edits. |
+| [Browse attachments](../../apple/Packages/HaruComponents/Settings/LibrarySettings.swift#L48) sits among import and management commands. | Make Attachments a library destination. Keep Attach File in the editor. |
 | Multiple rows of persistent controls sit above the writing. | Give the title and first paragraph the strongest visual weight. Put formatting at the selection or keyboard. Hide unused metadata and show one document action menu. |
 
 **iPhone starting point** — Library, Notes, Search. A recent document or pinned folder should be accessible without reconstructing a search. Pinned notes within a folder and global shortcuts serve different purposes.
@@ -51,7 +51,7 @@ The sample run crossed midnight. Journal correctly offered a new draft, but Back
 
 - Make **Timeline** the stable history destination. Open today's draft from a visible Write button. Preserve an explicit start-on-today preference for habitual writers. Back from a draft should restore the originating list or offer View all entries on an empty day.
 - Put **Calendar** alongside Timeline. Mark dates with entries and let a tap show that day's entries. This would extend the existing date picker and week strip into a browsing view.
-- Give **Review** a visible destination that opens the [existing period and activity controls](../../apple/Packages/HaruSharedUI/JournalReview.swift#L149). Keep Review this day as a shortcut into the same experience.
+- Give **Review** a visible destination that opens the [existing period and activity controls](../../apple/Apps/Journal/Features/Editor/JournalReview.swift#L149). Keep Review this day as a shortcut into the same experience.
 - Keep the journal selector separate from date navigation. Make Favorites and On This Day easy to access from Timeline. Show the active journal and date range when filtering.
 - Lead timeline rows with a compact date column, a meaningful excerpt and an optional real attachment. Avoid repeating the full date, empty metadata and unrelated task actions on every entry.
 

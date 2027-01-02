@@ -7,6 +7,6 @@ mkdir -p build/modules "$app/MacOS" "$app/Resources"
 cp -R apple/InlineRender "$app/Resources/"
 ./scripts/build-preview-helper.sh "$app/MacOS/HaruPreview"
 swiftc -D HARU_RENDER_TEST -module-cache-path build/modules \
-  apple/Packages/HaruSharedUI/InlineRenderer.swift tests/editor/OfflineRendering.swift \
+  apple/Packages/HaruRendering/Inline/InlineRenderer.swift tests/editor/OfflineRendering.swift \
   -o "$app/MacOS/OfflineRendering"
 "$app/MacOS/OfflineRendering"

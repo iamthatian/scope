@@ -72,7 +72,7 @@ There should be no generic UI framework, Electron runtime, embedded web applicat
 
 ## **4. Repository structure**
 
-This is the target monorepo layout. The [repository guide](../../README.md) lists implemented components. V1 includes Tasks, Notes and Journal. Each owns its domain model. The three apps share infrastructure and a reference protocol.
+This is the target monorepo layout; the `apple/` tree shows the current Swift source organization and ownership boundaries. The [repository guide](../../README.md) lists implemented components. V1 includes Tasks, Notes and Journal. Each owns its domain model. The three apps share infrastructure and a reference protocol. The former `HaruSharedUI` and `HaruUI` packages were dissolved; shared pieces now live in the six shared UI packages below, and product-specific views live in `Apps/<Product>/Features`.
 
 ```plaintext
 haru/
@@ -131,18 +131,23 @@ haru/
 ├── apple/
 │   ├── Haru.xcworkspace
 │   ├── Packages/
-│   │   ├── HaruCoreBridge/
-│   │   ├── HaruPlatform/
-│   │   ├── HaruCloudKit/
-│   │   ├── HaruUI/
-│   │   ├── HaruEditor/
-│   │   └── HaruTesting/
+│   │   ├── HaruCoreBridge/      Rust FFI bridge
+│   │   ├── HaruPlatform/        platform services
+│   │   ├── HaruCloudKit/        synchronization
+│   │   ├── HaruDocument/        document semantics and transactions
+│   │   ├── HaruEditor/          native AppKit document editing
+│   │   ├── HaruDesign/          Colors, ComponentStyles, Metrics, Typography
+│   │   ├── HaruInteraction/     DragDrop, Focus, Keyboard, Ownership, Pointer, Selection
+│   │   ├── HaruPresentation/    Confirmations, Coordination, Feedback, Menus, Modals, Palettes, Popovers, Tooltips
+│   │   ├── HaruComponents/      Attachments, Buttons, Calendar, Canvas, Capture, Controls, Editor, Forms, Graph, Inputs, List, Outline, Pickers, Settings
+│   │   ├── HaruRendering/       Inline, Instrumentation, Reuse, Viewport
+│   │   └── HaruWorkspace/       Chrome, Panes, Sidebar, Window
 │   │
 │   └── Apps/
-│       ├── Notes/
-│       ├── Tasks/
-│       ├── Journal/
-│       └── Tracker/
+│       ├── Mac/                 shared desktop composition (Application, QuickCapture)
+│       ├── Notes/               Model.swift, Notes.swift, Features/{Board,Inspector}
+│       ├── Tasks/               Tasks.swift, Model.swift; Window, Workspace, Navigation, Sidebar, Detail, Views, Features
+│       └── Journal/             Model.swift, Journal.swift, Features/{Editor,List,Maps,Media}
 │
 ├── tests/
 │   ├── replication/
@@ -163,6 +168,15 @@ haru/
 ### **Dependency direction**
 
 `haru-core` coordinates the other crates. Storage and replication should not depend on application-specific UI or each other unnecessarily.
+
+Swift uses packages as ownership boundaries rather than separate modules. The target layering runs from `Apps` through `HaruWorkspace`, `HaruComponents`, and `HaruPresentation`/`HaruInteraction`/`HaruRendering` down to `HaruDesign` and platform APIs; a layer may depend on the layers below it. `HaruCoreBridge`, `HaruDocument`, `HaruEditor`, `HaruPlatform` and `HaruCloudKit` keep their own boundaries; UIKit targets cannot depend on `HaruEditor`.
+
+- `HaruDesign` holds colors, typography, metrics and component styles. `HaruInteraction` holds ownership, pointer, focus, keyboard, selection and drag/drop. `HaruRendering` holds inline rendering, reuse, viewport and instrumentation.
+- `HaruPresentation` owns transient presentation: coordination, tooltips, menus, popovers, modals, confirmations, feedback and palettes. `HaruComponents` composes reusable controls and content surfaces from the lower layers: attachments, buttons, calendar, canvas, capture, controls, editor surfaces, forms, graph, inputs, lists, outline, pickers and settings.
+- `HaruWorkspace` owns desktop workspace chrome, panes, sidebar and window composition; macOS-only source is guarded by `#if os(macOS)` so shared packages still compile for iOS.
+- Product-owned models and views belong to `apple/Apps/<Product>`; product-only UI lives under `Features/<Feature>`. New shared code must not acquire product-domain dependencies. Existing product-coupled files in shared packages are transitional and move to their product when that boundary is refactored.
+
+Source discovery is recursive. `scripts/build.sh`, the check harnesses, test scripts and the Xcode projects discover Swift files with recursive globs (`**/*.swift`) or synchronized groups, and the phone projects include the per-product `Features` groups. Put new files in the package or app subdirectory that names their ownership instead of adding files to a package root to satisfy a flat collector.
 
 Do not create dozens of crates for every domain. Start with these five and split further only when an actual dependency boundary emerges.
 

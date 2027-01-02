@@ -18,6 +18,15 @@ public struct SemanticTextPoint: Equatable, Hashable, Sendable {
     }
 }
 
+/// Semantic presentation role of a projected native block. Sections are
+/// ordinary body typography grouped by explicit containment, never headings.
+enum ProjectedBlockRole: Equatable, Sendable {
+    case ordinary
+    case section
+    case sectionTitle(sectionID: String)
+    case sectionBody(sectionID: String)
+}
+
 /// lexical-ios `RangeCacheItem`-inspired entry storing exact UTF-16 component lengths
 /// (`preamble`, `text`, `postamble`) so bidirectional native <-> semantic mapping
 /// and incremental splices avoid full-document rescans (V3 Section 15.1).
@@ -26,6 +35,7 @@ struct ProjectedNode: Equatable, Sendable {
     let parentID: String?
     let depth: Int
     let role: BlockSchema.EditingRole
+    let blockRole: ProjectedBlockRole
     /// Heading level (1...6) for heading nodes, `0` for every other node.
     let level: Int
     var location: Int
@@ -39,6 +49,7 @@ struct ProjectedNode: Equatable, Sendable {
         parentID: String? = nil,
         depth: Int = 0,
         role: BlockSchema.EditingRole = .textFlow,
+        blockRole: ProjectedBlockRole = .ordinary,
         level: Int = 0,
         location: Int = 0,
         preambleLength: Int = 0,
@@ -50,12 +61,26 @@ struct ProjectedNode: Equatable, Sendable {
         self.parentID = parentID
         self.depth = depth
         self.role = role
+        self.blockRole = blockRole
         self.level = level
         self.location = location
         self.preambleLength = preambleLength
         self.textLength = textLength
         self.postambleLength = postambleLength
         self.isVisible = isVisible
+    }
+
+    var sectionID: String? {
+        switch blockRole {
+        case .section: return nodeID
+        case .sectionTitle(let id), .sectionBody(let id): return id
+        case .ordinary: return nil
+        }
+    }
+
+    var isSectionTitle: Bool {
+        if case .sectionTitle = blockRole { return true }
+        return false
     }
 
     /// Total UTF-16 span occupied by this node in native storage.

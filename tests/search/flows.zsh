@@ -11,9 +11,11 @@ out=build/search/$sdk
 mkdir -p "$out"
 src=$(mktemp -d "$out/src.XXXXXX")
 trap 'rm -rf "$src"' EXIT
-cp -R apple/Packages/{HaruCoreBridge,HaruSharedUI,HaruPlatform,HaruCloudKit} "$src/"
+cp -R apple/Packages/{HaruCoreBridge,HaruDocument,HaruPlatform,HaruCloudKit,HaruDesign,HaruInteraction,HaruPresentation,HaruComponents,HaruRendering,HaruWorkspace} "$src/"
 for product in Notes Tasks Journal; do
-  cp apple/Apps/$product/Model.swift "$src/$product.swift"
+  mkdir -p "$src/$product"
+  cp apple/Apps/$product/Model.swift "$src/$product/"
+  cp -R apple/Apps/$product/Features "$src/$product/"
 done
 cp tests/search/EncryptedFlow.swift "$src/"
 
@@ -24,6 +26,6 @@ for product in Notes Tasks Journal; do
     -D HARU_SEARCH_E2E -D HARU_CIPHER_TEST -D ${product:u} -module-cache-path build/modules \
     -import-objc-header apple/Packages/HaruCoreBridge/Core.h -I build/bindings \
     -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap build/bindings/haru_ffi.swift \
-    "$src"/Haru*/*.swift \
-    "$src/$product.swift" "$src/EncryptedFlow.swift" -o "$out/$product.o"
+    "$src"/Haru*/**/*.swift \
+    "$src/$product"/**/*.swift "$src/EncryptedFlow.swift" -o "$out/$product.o"
 done

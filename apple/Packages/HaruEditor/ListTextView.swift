@@ -1269,44 +1269,23 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
     if hoveredMoveTarget == nil { hideUnifiedGutter(animated: false) }
     return true
   }
+  /// Section folding is derived presentation state: collapse identity lives in
+  /// `VisibilityState`, never in document content or offset reconciliation.
   private(set) var folds: [Int: Writing.Fold] = [:]
-  private var foldedBody: String?
-
-  /// Disclosure triangles are native lines, distinct from semantic headings.
-  /// Remap unchanged sections and reveal a changed one instead of hiding a
-  /// different paragraph at its previous offset.
-  private func reconcileFolds() {
-    guard let old = foldedBody, !folds.isEmpty, let storage = textStorage else { return }
-    let body = HaruBlockSentinel.logicalString(of: storage)
-    guard !Writing.sameText(old, body) else { return }
-    let edits = Writing.positionMaps(from: old, to: body)
-    let text = body as NSString
-    var next: [Int: Writing.Fold] = [:]
-    for var fold in folds.values {
-      var intact = true
-      for edit in edits {
-        if NSMaxRange(edit.removed) <= fold.header {
-          let delta = edit.insertedLength - edit.removed.length
-          fold = Writing.Fold(header: fold.header + delta, start: fold.start + delta, end: fold.end + delta)
-        } else if edit.removed.location < fold.end {
-          intact = false
-          break
-        }
-      }
-      guard intact, fold.end <= text.length,
-        fold.header == 0 || text.character(at: fold.header - 1) == 10 else { continue }
-      next[fold.header] = fold
-    }
-    folds = next
-    refreshFolds()
-  }
 
   @discardableResult func revealFold(containing range: NSRange) -> Bool {
-    let previous = folds.count
-    folds = folds.filter { _, fold in
-      range.location >= fold.end || (range.location < fold.start && NSMaxRange(range) <= fold.start)
+    guard let storage = textStorage else { return false }
+    let ns = storage.string as NSString
+    var changed = false
+    for fold in folds.values where range.location < fold.end && NSMaxRange(range) > fold.header {
+      let line = SectionEditing.lineRange(in: ns, at: fold.header)
+      guard let ref = SectionEditing.lineRef(in: storage, line: line), !ref.id.isEmpty,
+        projection.session.visibility.isDisclosureCollapsed(ref.id) else { continue }
+      projection.session.visibility.setDisclosureCollapsed(ref.id, false)
+      changed = true
     }
-    guard folds.count != previous else { return false }
+    guard changed else { return false }
+    projection.session.rebuildProjection()
     refreshFolds()
     return true
   }
@@ -1319,30 +1298,61 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
     return !folds.values.contains { $0.start <= at && at < $0.end }
   }
   func toggleDisclosure(at index: Int) -> Bool {
-    guard !sourceMode, !hasMarkedText(), textLayoutManager?.textContentManager != nil else { return false }
+    guard !sourceMode, !hasMarkedText(), textLayoutManager?.textContentManager != nil,
+      let storage = textStorage, storage.length > 0 else { return false }
     let ns = string as NSString
     guard index >= 0, index <= ns.length else { return false }
-    let line = ns.lineRange(for: NSRange(location: index, length: 0))
-    guard line.length >= 2, ns.character(at: line.location) == 0x25be else { return false }
-    var end = NSMaxRange(line)
-    while end < ns.length && ns.character(at: end) != 10 {
-      end = NSMaxRange(ns.lineRange(for: NSRange(location: end, length: 0)))
+    let line = SectionEditing.lineRange(in: ns, at: index)
+    guard let ref = SectionEditing.lineRef(in: storage, line: line), !ref.id.isEmpty else {
+      return false
     }
-    let fold = Writing.Fold(header: line.location, start: NSMaxRange(line), end: end)
-    if folds.removeValue(forKey: fold.header) == nil {
-      setSelectedRange(NSRange(location: fold.header, length: 0))
-      folds[fold.header] = fold
-    }
+    let collapsed = projection.session.visibility.toggleDisclosure(ref.id)
+    if collapsed { setSelectedRange(NSRange(location: line.location, length: 0)) }
+    projection.session.rebuildProjection()
     refreshFolds()
     return true
   }
   func unfold() {
-    guard !folds.isEmpty else { return }
-    folds.removeAll()
+    guard !projection.session.visibility.collapsedDisclosureIDs.isEmpty || !folds.isEmpty else {
+      return
+    }
+    projection.session.visibility.expandAllDisclosures()
+    projection.session.rebuildProjection()
     refreshFolds()
   }
   private func refreshFolds() {
-    foldedBody = folds.isEmpty ? nil : textStorage.map { HaruBlockSentinel.logicalString(of: $0) }
+    guard let storage = textStorage else {
+      folds = [:]
+      return
+    }
+    let ns = storage.string as NSString
+    let collapsed = projection.session.visibility.collapsedDisclosureIDs
+    var next: [Int: Writing.Fold] = [:]
+    if !collapsed.isEmpty, ns.length > 0 {
+      var cursor = 0
+      while cursor < ns.length {
+        let line = ns.lineRange(for: NSRange(location: cursor, length: 0))
+        if let ref = SectionEditing.lineRef(in: storage, line: line), !ref.id.isEmpty,
+          collapsed.contains(ref.id)
+        {
+          var end = NSMaxRange(line)
+          var probe = end
+          while probe < ns.length {
+            let nextLine = ns.lineRange(for: NSRange(location: probe, length: 0))
+            guard let nextRef = SectionEditing.lineRef(in: storage, line: nextLine),
+              nextRef.depth > ref.depth else { break }
+            end = NSMaxRange(nextLine)
+            probe = end
+          }
+          if end > NSMaxRange(line) {
+            next[line.location] = Writing.Fold(
+              header: line.location, start: NSMaxRange(line), end: end)
+          }
+        }
+        cursor = NSMaxRange(line)
+      }
+    }
+    folds = next
     guard let layout = textLayoutManager, let manager = layout.textContentManager else { return }
     if folds.isEmpty {
       if manager.delegate === self { manager.delegate = nil }
@@ -2591,7 +2601,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
       self.breakUndoCoalescing()
       self.editorHistory.projectHistory(from: HaruBlockSentinel.logicalString(of: storage), to: doc.body)
     }, restore: { [self] selection in
-      reconcileFolds()
+      refreshFolds()
       // AppKit retains the previous selection's typing attributes when a
       // document is cleared. A new empty document must start unformatted.
       if storage.length == 0 {
@@ -2665,11 +2675,16 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
     if command == "collapse", richEditing, isEditable, !hasMarkedText(),
       let storage = textStorage, NSMaxRange(triggerRange) <= storage.length {
       let ns = string as NSString
-      let prefix = triggerRange.location > 0 && ns.character(at: triggerRange.location - 1) != 10 ? "\n" : ""
-      let part = NSAttributedString(string: prefix + "▾ \n    \n\n")
-      applyReplacement(EditorReplacement(triggerRange, part,
-        selection: NSRange(location: triggerRange.location + prefix.utf16.count + 2, length: 0)),
+      let prefix = triggerRange.location > 0 && ns.character(at: triggerRange.location - 1) != 10
+      let base = triggerRange.location > 0
+        ? storage.attributes(at: triggerRange.location - 1, effectiveRange: nil)
+        : (storage.length > 0 ? storage.attributes(at: 0, effectiveRange: nil) : typingAttributes)
+      let template = SectionEditing.template(prefix: prefix, attributes: base)
+      applyReplacement(EditorReplacement(triggerRange, template.content,
+        selection: NSRange(location: triggerRange.location + template.selection.location, length: 0)),
         origin: .slashCommand, intent: .slashCommand, policy: .isolate)
+      typingAttributes = SectionEditing.sectionAttributes(
+        SectionEditing.clearSectionAttribute(in: base), ref: template.titleRef)
       return
     }
     guard isEditable, !hasMarkedText(), let storage = textStorage,
@@ -3094,7 +3109,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
       breakUndoCoalescing()
       editorHistory.projectHistory(from: string, to: body)
       string = body
-      reconcileFolds()
+      refreshFolds()
       bumpDocumentRevision()
       invalidateSemanticRuns()
       layoutEditSerial &+= 1
@@ -3364,7 +3379,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
       requestedSelection = nil
       setSelectedRange(selection)
     }
-    reconcileFolds()
+    refreshFolds()
     commitPendingNativeHistory()
     let transaction = transactions.commit(selection: selectedRange(), changed: span, history: undoManager)
     unpublished = transaction
@@ -5331,10 +5346,29 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
         } else if let quote = emptyBlock("quote", at: start) {
           hint(quote == "1" ? "Add a quote…" : "Add a callout…", at: start, font: font)
         }
-      } else if ns.character(at: start) == 0x25be, span.length >= 2 {
-        if span.length == 3, ns.character(at: start + 2) == 10 { hint("Add section title…", at: start + 2, font: font) }
-        if line + 5 <= ns.length, ns.substring(with: NSRange(location: line, length: 5)) == "    \n",
-          folds[start] == nil { hint("Add section content…", at: line + 4, font: font) }
+      }
+      let hasNewline = span.length > 0 && ns.character(at: NSMaxRange(span) - 1) == 10
+      let contentLength = max(0, span.length - (hasNewline ? 1 : 0))
+      if let ref = SectionEditing.lineRef(in: storage, line: span) {
+        if !ref.id.isEmpty {
+          if let row = geometry.visualLine(at: start) {
+            let collapsed = projection.session.visibility.isDisclosureCollapsed(ref.id)
+            let iconSize = NSSize(width: 12, height: 12)
+            let x = max(2, row.insertionX(at: start) - SectionEditing.titleTextOffset)
+            let y = row.baseline - iconSize.height + 1
+            iconImage(symbol: collapsed ? "chevron.right" : "chevron.down",
+              pointSize: 11, tint: .secondaryLabelColor, size: iconSize, dark: isDark)?
+              .draw(in: NSRect(x: x, y: y, width: iconSize.width, height: iconSize.height))
+          }
+          if contentLength == 0 { hint("Add section title…", at: start, font: font) }
+        } else if ref.depth > 0, contentLength == 0, start > 0 {
+          let previous = ns.lineRange(for: NSRange(location: start - 1, length: 0))
+          if let previousRef = SectionEditing.lineRef(in: storage, line: previous),
+            !previousRef.id.isEmpty, previousRef.depth == ref.depth - 1
+          {
+            hint("Add section content…", at: start, font: font)
+          }
+        }
       }
     }
     storage.enumerateAttribute(Formatting.linkIcon, in: visible) { value, range, _ in
@@ -5369,8 +5403,18 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
         needsDisplay = true
         return
       }
-      if point.x <= textContainerOrigin.x + 17,
-        toggleDisclosure(at: characterIndexForInsertion(at: point)) { return }
+      if storage.length > 0 {
+        let ns = storage.string as NSString
+        let hitIndex = characterIndexForInsertion(at: point)
+        let line = SectionEditing.lineRange(in: ns, at: hitIndex)
+        if let ref = SectionEditing.lineRef(in: storage, line: line), !ref.id.isEmpty,
+          let row = geometry.visualLine(at: line.location)
+        {
+          let iconX = row.insertionX(at: line.location) - SectionEditing.titleTextOffset
+          if point.x >= iconX - 6, point.x <= iconX + 20,
+            toggleDisclosure(at: line.location) { return }
+        }
+      }
     }
     if !sourceMode, isEditable, !hasMarkedText(), presentWritingObject(at: point, clicks: event.clickCount) { return }
     if !sourceMode, let storage = textStorage, storage.length > 0 {
@@ -5538,9 +5582,129 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
     }
   }
 
+  private func sectionCaretLine() -> (line: NSRange, ref: SemanticBlocks.SectionRef)? {
+    guard let storage = textStorage, storage.length > 0 else { return nil }
+    let ns = string as NSString
+    let caret = min(max(0, selectedRange().location), ns.length)
+    let line = caret >= ns.length ? NSRange(location: ns.length, length: 0)
+      : ns.lineRange(for: NSRange(location: caret, length: 0))
+    guard line.length > 0, let ref = SectionEditing.lineRef(in: storage, line: line) else {
+      return nil
+    }
+    return (line, ref)
+  }
+
+  private func handleSectionReturn() -> Bool {
+    guard let storage = textStorage, selectedRange().length == 0 else { return false }
+    guard let (line, ref) = sectionCaretLine() else { return false }
+    if !ref.id.isEmpty {
+      switch SectionEditing.returnOnTitle(in: storage, line: line, ref: ref) {
+      case .focus(let target, _):
+        setSelectedRange(target)
+        return true
+      case .patch(let patch):
+        replaceRich(patch.range, with: patch.content, selection: patch.selection,
+          origin: .userKeyboard, intent: .structural, policy: .isolate)
+        if let typing = patch.typing { typingAttributes = typing }
+        return true
+      }
+    }
+    if ref.id.isEmpty, ref.depth > 0,
+      SectionEditing.isTrailingEmptyBodyLine(in: storage, line: line, ref: ref)
+    {
+      let copy = storage.attributedSubstring(from: line).mutableCopy() as! NSMutableAttributedString
+      let range = NSRange(location: 0, length: copy.length)
+      let depth = ref.depth - 1
+      if depth == 0 {
+        copy.removeAttribute(SectionEditing.attributeKey, range: range)
+      } else {
+        copy.addAttribute(SectionEditing.attributeKey,
+          value: SectionEditing.body(depth: depth).runValue, range: range)
+      }
+      replaceRich(line, with: copy, selection: NSRange(location: line.location, length: 0),
+        origin: .userKeyboard, intent: .structural, policy: .isolate)
+      return true
+    }
+    return false
+  }
+
+  private func handleSectionBackspace() -> Bool {
+    guard let storage = textStorage, selectedRange().length == 0 else { return false }
+    guard let (line, ref) = sectionCaretLine(), !ref.id.isEmpty,
+      selectedRange().location == line.location else { return false }
+    let bodyLines = SectionEditing.bodyLineRanges(in: storage, titleLine: line, depth: ref.depth)
+    let end = bodyLines.last.map { NSMaxRange($0) } ?? NSMaxRange(line)
+    let range = NSRange(location: line.location, length: end - line.location)
+    let part = SectionEditing.reattributed(in: storage, range: range) { local, _, current in
+      guard let current else { return nil }
+      if local.location == 0, !current.id.isEmpty {
+        return current.depth == 0 ? nil : SectionEditing.body(depth: current.depth)
+      }
+      if current.depth > ref.depth {
+        let depth = current.depth - 1
+        if depth == 0 { return nil }
+        if current.id.isEmpty { return SectionEditing.body(depth: depth) }
+        return SectionEditing.title(id: current.id, depth: depth)
+      }
+      return current
+    }
+    replaceRich(range, with: part, selection: NSRange(location: line.location, length: 0),
+      origin: .userKeyboard, intent: .structural, policy: .isolate)
+    return true
+  }
+
+  private func handleSectionTab(backwards: Bool) -> Bool {
+    guard let storage = textStorage, selectedRange().length == 0 else { return false }
+    guard let (line, ref) = sectionCaretLine(), !ref.id.isEmpty else { return false }
+    let ns = string as NSString
+    if !backwards {
+      var probe = line.location
+      var eligible = false
+      while probe > 0 {
+        let prev = ns.lineRange(for: NSRange(location: probe - 1, length: 0))
+        if let prevRef = SectionEditing.lineRef(in: storage, line: prev) {
+          if prevRef.id.isEmpty {
+            if prevRef.depth <= ref.depth { break }
+          } else if prevRef.depth == ref.depth {
+            eligible = true
+            break
+          } else if prevRef.depth < ref.depth {
+            break
+          }
+        } else {
+          break
+        }
+        if prev.location == 0 { break }
+        probe = prev.location
+      }
+      guard eligible else { return true }
+    } else {
+      guard ref.depth > 0 else { return true }
+    }
+    let delta = backwards ? -1 : 1
+    let bodyLines = SectionEditing.bodyLineRanges(in: storage, titleLine: line, depth: ref.depth)
+    let end = bodyLines.last.map { NSMaxRange($0) } ?? NSMaxRange(line)
+    let range = NSRange(location: line.location, length: end - line.location)
+    let selection = selectedRange()
+    let part = SectionEditing.reattributed(in: storage, range: range) { local, _, current in
+      guard let current else { return nil }
+      if local.location == 0 {
+        return SectionEditing.title(id: current.id, depth: max(0, current.depth + delta))
+      }
+      guard current.depth > ref.depth else { return current }
+      let depth = max(0, current.depth + delta)
+      if current.id.isEmpty { return depth == 0 ? nil : SectionEditing.body(depth: depth) }
+      return SectionEditing.title(id: current.id, depth: depth)
+    }
+    replaceRich(range, with: part, selection: selection,
+      origin: .userKeyboard, intent: .structural, policy: .isolate)
+    return true
+  }
+
   private func handleTab(backwards: Bool) -> Bool {
     guard !sourceMode, isEditable, !hasMarkedText() else { return false }
     guard richEditing else { return !backwards && suggestionKey?(.accept) == true }
+    if handleSectionTab(backwards: backwards) { return true }
     var acceptedSuggestion = false
     if let storage = textStorage, let patch = EditorKeyboard.tab(in: storage,
       selection: selectedRange(), backwards: backwards, projection: projection, acceptSuggestion: {
@@ -5584,6 +5748,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
       }
     }
     if richEditing && !hasMarkedText() && isEditable {
+      if command == #selector(NSResponder.deleteBackward(_:)), handleSectionBackspace() { return }
       if command == #selector(NSResponder.deleteBackward(_:)), routeSemanticCommand(.backspace) { return }
       if command == #selector(NSResponder.deleteForward(_:)), routeSemanticCommand(.forwardDelete) { return }
       if command == #selector(NSResponder.insertLineBreak(_:)) {
@@ -5597,32 +5762,12 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
         if handleCodeBlockBoundaryNavigation(down: false) { return }
       }
       if command == #selector(NSResponder.insertNewline(_:)) {
-        let text = string as NSString
-        let row = text.lineRange(for: selectedRange())
-        if singleCaret, row.length >= 3, text.character(at: row.location) == 0x25be,
-          NSMaxRange(row) + 4 <= text.length,
-          text.substring(with: NSRange(location: NSMaxRange(row), length: 4)) == "    " {
-          setSelectedRange(NSRange(location: NSMaxRange(row) + 4, length: 0))
-          return
-        }
+        if handleSectionReturn() { return }
         if routeSemanticCommand(.return) { return }
         if richInput("\n", range: selectedRange()) { return }
       }
     }
     if !sourceMode && !hasMarkedText() && isEditable {
-      if command == #selector(NSResponder.deleteBackward(_:)), singleCaret,
-        selectedRange().location > 0, let storage = textStorage {
-        let pos = selectedRange().location
-        let text = storage.string as NSString
-        if pos >= 2, text.character(at: pos - 2) == 0x25be, text.character(at: pos - 1) == 32 {
-          let empty = "▾ \n    \n\n"
-          let size = empty.utf16.count
-          let removeAll = pos - 2 + size <= text.length &&
-            text.substring(with: NSRange(location: pos - 2, length: size)) == empty
-          replaceRich(NSRange(location: pos - 2, length: removeAll ? size : 2), with: NSAttributedString(string: ""))
-          return
-        }
-      }
       if command == #selector(NSResponder.deleteBackward(_:)), deleteBlock(backwards: true) { return }
       if command == #selector(NSResponder.deleteForward(_:)), deleteBlock(backwards: false) { return }
       if let block = selectedBlock() {
