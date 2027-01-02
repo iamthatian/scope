@@ -217,15 +217,30 @@ final class EditorSession {
 
     /// Prepare the view projection privately. The shared generation advances
     /// only on a matching acknowledgement from the library and session.
-    func publishProjection(_ next: SemanticDocumentV3, record: UUID, accept: @escaping () -> Bool) throws {
+    @MainActor func publishProjection(_ next: SemanticDocumentV3, record: UUID,
+                                      history: [EditorHistory.PendingEntry] = [], accept: @escaping () -> Bool) throws {
         guard let doc = documentJSON, revision < UInt64.max else { throw CocoaError(.coderInvalidValue) }
         let installed = document.installedSourceRevision == revision ? document.sourceTyped : nil
         let previous = try installed ?? SemanticDocumentV3(validating: doc)
         let (start, end, stop) = next.changedRoots(from: previous)
+        func publish(_ removed: [[String: Any]], _ inserted: [[String: Any]], target: UInt64) throws -> [String: Any] {
+            let result = try document.replica.dispatch(documentID: record, source: doc, operation: "sessionPreparePublication",
+                fields: ["start": start, "removed": removed, "inserted": inserted,
+                         "history": try history.map { try $0.fields(for: document.history) }, "baseRevision": revision],
+                needsInput: document.replicaNeedsInput, accept: accept)
+            guard (result["revision"] as? NSNumber)?.uint64Value == target else { throw CocoaError(.coderReadCorrupt) }
+            try EditorHistory.installPublished(history, response: result, document: record)
+            return result
+        }
         // A structural command already applied to the session needs only its
         // host acknowledgement. Keep its selection and position map intact.
         if start == end && start == stop {
-            guard accept() else { throw CocoaError(.fileWriteUnknown) }
+            if history.isEmpty {
+                guard accept() else { throw CocoaError(.fileWriteUnknown) }
+            } else {
+                _ = try publish([], [], target: revision)
+                document.replicaNeedsInput = false
+            }
             return
         }
         let draft = draftForNativeInput()
@@ -246,10 +261,7 @@ final class EditorSession {
               let after = draft.documentJSON?["nodes"] as? [[String: Any]],
               before.count == previous.nodes.count, after.count == next.nodes.count
         else { throw CocoaError(.coderInvalidValue) }
-        let result = try document.replica.dispatch(documentID: record, source: doc, operation: "sessionPreparePublication",
-            fields: ["start": start, "removed": Array(before[start..<end]), "inserted": Array(after[start..<stop]),
-                     "baseRevision": revision], needsInput: document.replicaNeedsInput, accept: accept)
-        guard (result["revision"] as? NSNumber)?.uint64Value == target else { throw CocoaError(.coderReadCorrupt) }
+        let result = try publish(Array(before[start..<end]), Array(after[start..<stop]), target: target)
         document.documentJSON = draft.documentJSON
         document.revision = target
         document.outline = draft.outline

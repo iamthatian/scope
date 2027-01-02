@@ -189,7 +189,7 @@ struct SearchContinuation<Record: Entity>: View {
       }
       var accepted: Record?
       do {
-        try session.publishProjection(typed, record: id) { [self] in
+        try session.publishProjection(typed, record: id, history: snapshot.history) { [self] in
           guard install(), let next = item(id), next.richDocumentV3 == typed,
             next.body.utf8.elementsEqual(snapshot.body.utf8), next.richBlocks == snapshot.nativeBlocks,
             (next.embeds ?? []) == snapshot.embeds else { return false }

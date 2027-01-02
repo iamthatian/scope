@@ -533,17 +533,22 @@ final class NativeEditorReplica {
     self.revision = nextRevision.uint64Value
     if operation == "historyPrepare" { replayToken = fields["token"] as? String }
     if operation == "historyFinish" { replayToken = nil }
-    func identifiers(_ name: String) throws -> [UUID] {
-      guard let raw = response[name] as? [String] else { throw CocoaError(.coderReadCorrupt) }
-      return try raw.map {
-        guard let id = UUID(uuidString: $0) else { throw CocoaError(.coderReadCorrupt) }
-        return id
-      }
-    }
     let event = try response["event"].map {
       try JSONDecoder().decode(StoredEvent.self, from: JSONSerialization.data(withJSONObject: $0))
     }
-    return ((try identifiers("undo"), Array(try identifiers("redo").reversed())), event)
+    return (try Self.historyOrder(response), event)
+  }
+
+  static func identifiers(_ response: [String: Any], _ name: String) throws -> [UUID] {
+    guard let raw = response[name] as? [String] else { throw CocoaError(.coderReadCorrupt) }
+    return try raw.map {
+      guard let id = UUID(uuidString: $0) else { throw CocoaError(.coderReadCorrupt) }
+      return id
+    }
+  }
+
+  static func historyOrder(_ response: [String: Any]) throws -> ([UUID], [UUID]) {
+    (try identifiers(response, "undo"), Array(try identifiers(response, "redo").reversed()))
   }
 
   deinit {
@@ -563,6 +568,16 @@ final class NativeEditorReplica {
     fileprivate var sizes: [UUID: Int] = [:]
     fileprivate var embeds: [UUID: Set<String>] = [:]
     fileprivate var order: ([UUID], [UUID]) = ([], [])
+    fileprivate func install(_ order: ([UUID], [UUID])) {
+      let live = Set(order.0 + order.1)
+      self.order = order
+      for id in Array(sizes.keys) where !live.contains(id) {
+        values[id] = nil
+        sizes[id] = nil
+        embeds[id] = nil
+      }
+      failure = nil
+    }
     fileprivate var replaying = false
     fileprivate var recordedDocument: UUID?
     fileprivate var boundarySent = false
@@ -608,14 +623,7 @@ final class NativeEditorReplica {
       let replica = ledger.replica
       try replica.openIfNeeded(documentID: documentID, document: projection?.session.documentJSON)
       let (order, _) = try replica.request(op, fields)
-      let live = Set(order.0 + order.1)
-      ledger.order = order
-      for id in Array(ledger.sizes.keys) where !live.contains(id) {
-        ledger.values[id] = nil
-        ledger.sizes[id] = nil
-        ledger.embeds[id] = nil
-      }
-      ledger.failure = nil
+      ledger.install(order)
       return true
     } catch {
       ledger.failure = error
@@ -679,31 +687,50 @@ final class NativeEditorReplica {
       group: group, time: micros((timestamp ?? clockNow()) - ledger.epoch), interval: micros(policy.groupingInterval),
       bytes: operation.estimatedBytes,
       before: selectionBefore, after: selectionAfter, operation: StoredOperation(operation, in: cache))
-    let owner = ledger
-    if awaitingPublication, projection?.deferHistory({ [weak self] in
-      guard let self, self.ledger === owner else { return }
-      _ = self.append(record, cache: cache, operation: operation)
-    }) == true { return true }
-    return append(record, cache: cache, operation: operation)
-  }
-
-  private func append(_ record: NativeRecord, cache: NativeValues, operation: EditorOperation) -> Bool {
+    let entry = PendingEntry(endpoint: self, owner: ledger, record: record, cache: cache, operation: operation)
+    if awaitingPublication, projection?.stageHistory(entry) == true { return true }
     do {
-      let fields: [String: Any] = ["txId": UUID().uuidString, "record": try historyJSON(record)]
-      guard commit("historyRecord", fields), let id = order.0.last else { return false }
-      ledger.recordedDocument = documentID
-      ledger.boundarySent = false
-      ledger.endpoints.setObject(self, forKey: viewID as NSUUID)
-      if let previous = ledger.values[id] { previous.absorb(cache) }
-      else { ledger.values[id] = cache }
-      ledger.sizes[id, default: 256] += record.bytes
-      operation.collectEmbedIDs(into: &ledger.embeds[id, default: []])
+      guard commit("historyRecord", try entry.fields(for: ledger)), let id = order.0.last else { return false }
+      entry.install(id, document: documentID)
       enforceLimits()
       return true
     } catch {
       ledger.failure = error
       return false
     }
+  }
+
+  @MainActor struct PendingEntry {
+    private let candidate = UUID()
+    fileprivate let endpoint: EditorHistory
+    fileprivate let owner: Ledger
+    fileprivate let record: NativeRecord
+    fileprivate let cache: NativeValues
+    fileprivate let operation: EditorOperation
+
+    func fields(for ledger: Ledger) throws -> [String: Any] {
+      guard owner === ledger else { throw CocoaError(.coderInvalidValue) }
+      return ["txId": candidate.uuidString, "record": try historyJSON(record)]
+    }
+
+    fileprivate func install(_ id: UUID, document: UUID) {
+      owner.recordedDocument = document
+      owner.boundarySent = false
+      owner.endpoints.setObject(endpoint, forKey: record.view as NSUUID)
+      if let previous = owner.values[id] { previous.absorb(cache) }
+      else { owner.values[id] = cache }
+      owner.sizes[id, default: 256] += record.bytes
+      operation.collectEmbedIDs(into: &owner.embeds[id, default: []])
+    }
+  }
+
+  static func installPublished(_ entries: [PendingEntry], response: [String: Any], document: UUID) throws {
+    guard let last = entries.last else { return }
+    let ids = try NativeEditorReplica.identifiers(response, "historyIds")
+    guard ids.count == entries.count else { throw CocoaError(.coderReadCorrupt) }
+    last.owner.install(try NativeEditorReplica.historyOrder(response))
+    for (entry, id) in zip(entries, ids) { entry.install(id, document: document) }
+    if last.endpoint.ledger === last.owner { last.endpoint.enforceLimits() }
   }
 
   func noteSelectionBoundary() { closeGroup() }

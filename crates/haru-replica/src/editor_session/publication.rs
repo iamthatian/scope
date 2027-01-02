@@ -12,6 +12,14 @@ pub(super) struct PendingPublication {
     revision: u64,
     staged: EditorTreeReplica,
     target: DocumentV3,
+    history: Vec<HistoryEntry>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryEntry {
+    tx_id: String,
+    record: super::NativeRecord,
 }
 
 #[derive(serde::Deserialize)]
@@ -24,6 +32,8 @@ pub struct NativePublication {
     inserted: Vec<Node>,
     /// Only needed when installing a different host snapshot.
     input: Option<DocumentV3>,
+    #[serde(default)]
+    history: Vec<HistoryEntry>,
 }
 
 // Prove that validation of this window alone suffices. Node and native line
@@ -115,6 +125,17 @@ impl EditorSession {
         {
             return Err("Stale or invalid native publication".into());
         }
+        let mut ids = std::collections::HashSet::new();
+        for entry in &delta.history {
+            self.validate_native_record(&entry.tx_id, &entry.record)?;
+            if !ids.insert(&entry.tx_id) {
+                return Err("Duplicate publication history id".into());
+            }
+        }
+        // A structural command may already have installed its roots. Its
+        // native inverse still needs the same host acknowledgement.
+        let history_only =
+            !delta.history.is_empty() && delta.removed.is_empty() && delta.inserted.is_empty();
         let end = delta
             .start
             .checked_add(delta.removed.len())
@@ -161,7 +182,7 @@ impl EditorSession {
                 if staged.project_v3()? != target {
                     return Err("Native projection mismatch".into());
                 }
-            } else {
+            } else if !history_only {
                 validate(&target)?;
                 staged.splice_native_roots(range, &target, inserted)?;
             }
@@ -169,7 +190,8 @@ impl EditorSession {
         };
         self.pending_publication = Some(PendingPublication {
             operation: operation.to_owned(),
-            revision: delta.base_revision + 1,
+            revision: delta.base_revision + u64::from(!history_only),
+            history: delta.history,
             staged,
             target,
         });
@@ -182,7 +204,7 @@ impl EditorSession {
         expected: u64,
         expected_document: u64,
         accepted: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         if self.revision != expected
             || self.native_document_revision() != expected_document
             || !self
@@ -197,9 +219,10 @@ impl EditorSession {
             revision,
             staged,
             target,
+            history,
         } = self.pending_publication.take().unwrap();
         if !accepted {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.native_source = Some((staged.doc.oplog_vv(), target));
         let mut undo = Self::undo_manager(&staged, &self.policy);
@@ -209,7 +232,10 @@ impl EditorSession {
         self.accepted_operations.insert(operation);
         self.revision += 1;
         self.native_document_revision = Some(revision);
-        Ok(())
+        Ok(history
+            .into_iter()
+            .map(|entry| self.append_native_record(entry.tx_id, entry.record))
+            .collect())
     }
 }
 
@@ -273,6 +299,7 @@ mod tests {
                     removed,
                     inserted,
                     input: None,
+                    history: Vec::new(),
                 };
                 let begin = std::time::Instant::now();
                 let map = session

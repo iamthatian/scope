@@ -392,16 +392,32 @@ impl Event {
 
 impl EditorSession {
     pub fn record_native(&mut self, candidate: String, next: NativeRecord) -> Result<()> {
+        self.validate_native_record(&candidate, &next)?;
+        self.append_native_record(candidate, next);
+        Ok(())
+    }
+
+    pub(super) fn validate_native_record(
+        &self,
+        candidate: &str,
+        next: &NativeRecord,
+    ) -> Result<()> {
         if !self.native_history
             || self.replay_pending()
             || candidate.is_empty()
-            || self.history_ids.contains(&candidate)
-            || self.redo_history_ids.contains(&candidate)
+            || self.history_ids.iter().any(|id| id == candidate)
+            || self.redo_history_ids.iter().any(|id| id == candidate)
             || next.view.is_empty()
             || matches!(next.origin.as_str(), "remoteSync" | "undo" | "redo")
         {
             return Err("Invalid native history record".into());
         }
+        Ok(())
+    }
+
+    // Only called for validated, distinct candidates. A merge always uses the
+    // current top, including when a previous record in the same batch opened it.
+    pub(super) fn append_native_record(&mut self, candidate: String, next: NativeRecord) -> String {
         let (start, removed, inserted) = match &next.operation {
             Operation::ReplaceText {
                 range,
@@ -434,23 +450,26 @@ impl EditorSession {
         if merge.is_none() {
             self.close_native_group();
         }
-        self.history_record(id.clone(), merge.is_some())?;
-        let event = self.native_events.entry(id).or_insert_with(|| Event {
-            view: next.view,
-            origin: next.origin,
-            intent: next.intent,
-            payload: ReplayPayload {
-                before: next.before,
-                after: Bookmark::Document {},
-                operations: Vec::new(),
-            },
-            bytes: 256,
-            group: next.group,
-            time: next.time,
-            start: None,
-            end: None,
-            closed,
-        });
+        self.append_history_id(id.clone(), merge.is_some());
+        let event = self
+            .native_events
+            .entry(id.clone())
+            .or_insert_with(|| Event {
+                view: next.view,
+                origin: next.origin,
+                intent: next.intent,
+                payload: ReplayPayload {
+                    before: next.before,
+                    after: Bookmark::Document {},
+                    operations: Vec::new(),
+                },
+                bytes: 256,
+                group: next.group,
+                time: next.time,
+                start: None,
+                end: None,
+                closed,
+            });
         event.payload.operations.push(next.operation);
         event.payload.after = next.after;
         event.time = next.time;
@@ -458,7 +477,7 @@ impl EditorSession {
         event.end = start.and_then(|s| s.checked_add(inserted));
         event.bytes = event.bytes.saturating_add(next.bytes);
         event.closed = closed;
-        Ok(())
+        id
     }
 
     pub fn close_native_group(&mut self) {

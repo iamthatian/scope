@@ -169,7 +169,7 @@ import UIKit
       publications += 1
       guard allow else { return }
       if let size = snapshot.receipt?.resizes.first { sizes.append(size.updatedFraction) }
-      try! snapshot.session!.publishProjection(snapshot.typed!, record: row.id) { true }
+      try! snapshot.session!.publishProjection(snapshot.typed!, record: row.id, history: snapshot.history) { true }
       snapshot.accepted()
     }
     editor.delegate = coordinator
@@ -385,6 +385,39 @@ import UIKit
   var row = Note(title: "Native publication", body: "é")
   row.revision = 9
   try! row.setSemanticRuns([])
+  // Invalid history must fail before installation. A retry after host
+  // rejection must publish exactly one inverse with its retained native values.
+  do {
+    let store = Library<Note>()
+    store.items = [row]
+    let adapter = EditorProjection()
+    adapter.bind(to: store, record: row.id)
+    let history = EditorHistory(documentID: row.id)
+    history.projection = adapter
+    let start = adapter.session.revision
+    func candidate(_ origin: EditOrigin) -> EditorProjection.Publication {
+      let point = NSRange(location: 1, length: 0)
+      precondition(history.record(origin: origin, intent: .typing, policy: .coalesce,
+        operation: .replaceText(TextReplacementOp(range: point, removed: NSAttributedString(string: ""),
+          inserted: NSAttributedString(string: "a"))),
+        selectionBefore: SelectionBookmark(range: point),
+        selectionAfter: SelectionBookmark(range: NSRange(location: 2, length: 0)),
+        awaitingPublication: true))
+      return adapter.publicationForSave(in: NSTextStorage(string: "éa"))
+    }
+    let invalid = candidate(.remoteSync)
+    precondition((try? adapter.session.publishProjection(invalid.typed!, record: row.id, history: invalid.history) {
+      preconditionFailure("Invalid history reached the host")
+    }) == nil)
+    let edit = candidate(.userKeyboard)
+    precondition((try? adapter.session.publishProjection(edit.typed!, record: row.id, history: edit.history) { false }) == nil)
+    precondition(adapter.session.revision == start && !history.canUndo)
+    try! adapter.session.publishProjection(edit.typed!, record: row.id, history: edit.history) { true }
+    edit.accepted()
+    precondition(adapter.session.revision == start + 1 && history.undoDepth == 1)
+    precondition(history.performUndo { $0.operations.count == 1 } != nil)
+    precondition(!history.canUndo && history.redoDepth == 1)
+  }
   // A stale typing callback must not erase the redo branch or change
   // the coordinates from which the next live history rebase will start.
   do {

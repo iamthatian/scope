@@ -562,18 +562,22 @@ impl EditorSession {
                     "history merge id does not match the current top".into(),
                 ));
             }
-        } else {
-            if self.history_ids.contains(&tx_id) || self.redo_history_ids.contains(&tx_id) {
-                return Err(haru_model::Error::Invalid(
-                    "history transaction id is already active".into(),
-                ));
-            }
+        } else if self.history_ids.contains(&tx_id) || self.redo_history_ids.contains(&tx_id) {
+            return Err(haru_model::Error::Invalid(
+                "history transaction id is already active".into(),
+            ));
+        }
+        self.append_history_id(tx_id, merge);
+        Ok(())
+    }
+
+    fn append_history_id(&mut self, tx_id: String, merge: bool) {
+        if !merge {
             self.history_ids.push(tx_id);
         }
         for id in self.redo_history_ids.drain(..) {
             self.native_events.remove(&id);
         }
-        Ok(())
     }
 
     pub fn replay_pending(&self) -> bool {

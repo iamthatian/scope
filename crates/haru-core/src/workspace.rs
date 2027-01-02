@@ -640,7 +640,7 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
                 );
             }
             if op == "sessionFinishPublication" {
-                session.finish_native_publication(
+                let history_ids = session.finish_native_publication(
                     operation_id,
                     expected,
                     expected_document,
@@ -650,7 +650,8 @@ fn dispatch_editor_v3(v: &Value) -> Result<Value> {
                 )?;
                 return Ok(
                     json!({"operationId":operation_id, "sessionRevision":session.revision(),
-                    "revision":session.native_document_revision()}),
+                    "revision":session.native_document_revision(),"historyIds":history_ids,
+                    "undo":session.history_ids(),"redo":session.redo_history_ids()}),
                 );
             }
             if session.publication_pending() {
@@ -867,6 +868,67 @@ fn editor_history_state(session: &haru_replica::editor_session::EditorSession) -
 #[cfg(test)]
 mod editor_session_dispatch_tests {
     use super::*;
+    #[test]
+    fn publication_validates_all_history_before_acceptance_and_retries_once() {
+        use haru_model::editor_v3::{DocumentV3, Node};
+        let id = uuid::Uuid::new_v4().to_string();
+        let send = |mut request: Value| {
+            request["sessionId"] = json!(id);
+            dispatch_editor_v3(&request)
+        };
+        let initial = Node::paragraph("p", "a");
+        send(json!({"op":"sessionOpen","doc":DocumentV3::new(vec![initial.clone()])})).unwrap();
+        let entry = |tx, start, text| {
+            json!({"txId":tx,"record":{
+            "view":"one","origin":"userKeyboard","intent":"typing","policy":"coalesce",
+            "time":start,"interval":500,"bytes":32,"before":{"document":{}},"after":{"document":{}},
+            "operation":{"replaceText":{"range":[start,0],"removed":{"text":"","runs":[]},
+                "inserted":{"text":text,"runs":[]}}}}})
+        };
+        let prepare = json!({"op":"sessionPreparePublication","operationId":"typing","expectedRevision":0,
+            "expectedDocumentRevision":0,"baseRevision":0,"start":0,"removed":[initial],
+            "inserted":[Node::paragraph("p", "abc")],"history":[entry("b",1,"b"),entry("c",2,"c")]});
+        let mut finish = json!({"op":"sessionFinishPublication","operationId":"typing","expectedRevision":0,
+            "expectedDocumentRevision":0,"accepted":false});
+        let mut invalid = prepare.clone();
+        invalid["history"][1]["record"]["origin"] = json!("remoteSync");
+        assert!(send(invalid).is_err());
+        let mut duplicate = prepare.clone();
+        duplicate["history"][1]["txId"] = json!("b");
+        assert!(send(duplicate).is_err());
+        send(prepare.clone()).unwrap();
+        let refused = send(finish.clone()).unwrap();
+        assert_eq!(refused["sessionRevision"], 0);
+        assert_eq!(refused["revision"], 0);
+        assert_eq!(refused["undo"], json!([]));
+        assert_eq!(
+            send(json!({"op":"historySnapshot","expectedRevision":0})).unwrap()["events"],
+            json!({})
+        );
+        send(prepare).unwrap();
+        finish["accepted"] = true.into();
+        let committed = send(finish.clone()).unwrap();
+        assert_eq!(committed["sessionRevision"], 1);
+        assert_eq!(committed["revision"], 1);
+        assert_eq!(committed["historyIds"], json!(["b", "b"]));
+        assert_eq!(committed["undo"], json!(["b"]));
+        assert!(send(finish).is_err());
+        let event = send(json!({"op":"historyPrepare","expectedRevision":1,"token":"undo","txId":"b","undo":true})).unwrap();
+        assert_eq!(
+            event["event"]["payload"]["operations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let undone =
+            send(json!({"op":"historyFinish","expectedRevision":1,"token":"undo","applied":true}))
+                .unwrap();
+        assert_eq!(undone["undo"], json!([]));
+        assert_eq!(undone["redo"], json!(["b"]));
+        send(json!({"op":"sessionClose"})).unwrap();
+    }
+
     #[test]
     fn publication_requires_matching_ack_and_preserves_mark_only_changes() {
         use haru_model::editor_v3::{DocumentV3, Node, Selection};

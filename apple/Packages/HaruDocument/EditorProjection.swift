@@ -131,7 +131,7 @@
   // The native delegate fires after storage mutation. Keep its candidate
   // inverse view-local until the same snapshot has passed both Rust and the
   // library. A rejected edit must not coalesce into a prior event or drop redo.
-  private var pendingHistory: [() -> Void] = []
+  private var pendingHistory: [EditorHistory.PendingEntry] = []
   private var usesLibrary: Bool { recordID != nil && currentBase != nil }
 
   // Object gestures and replay can be rolled back synchronously. The host
@@ -258,9 +258,9 @@
     return found
   }
 
-  func deferHistory(_ commit: @escaping () -> Void) -> Bool {
+  func stageHistory(_ entry: EditorHistory.PendingEntry) -> Bool {
     guard usesLibrary else { return false }
-    pendingHistory.append(commit)
+    pendingHistory.append(entry)
     return true
   }
 
@@ -656,7 +656,7 @@ extension EditorProjection {
     weak var owner: EditorProjection?
     var wasConflicted = false
     var receipt: Receipt?
-    fileprivate var history: [() -> Void] = []
+    fileprivate(set) var history: [EditorHistory.PendingEntry] = []
 
     var recoveryCopy: Self {
       var copy = self
@@ -669,7 +669,6 @@ extension EditorProjection {
       guard let session else { return }
       receipt?.accepted = true
       session.document.history.projectedBody = body
-      for commit in history { commit() }
     }
 
     @discardableResult @MainActor func save<Record: Entity>(to library: Library<Record>?, record: UUID) -> Bool {
