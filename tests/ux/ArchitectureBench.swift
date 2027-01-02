@@ -437,14 +437,19 @@ private final class DisclosureDraggingInfo: NSObject, NSDraggingInfo {
     settle(0.2)
     let visible = model.visible
     precondition(visible.count >= 20, "Need at least 20 visible tasks")
-    model.highlighted = visible[0].id
+    // Keep the measured selection inside the mounted viewport; selecting an
+    // offscreen row also scrolls and reconfigures rows, which belongs to a
+    // separate scroll/reveal budget.
+    let selectable = Array(visible.prefix(8))
+    precondition(selectable.count == 8, "Need at least 8 on-screen selectable tasks")
+    model.highlighted = selectable[0].id
     settle(0.15)
     let initialEditor = descendants(desktop).compactMap { $0 as? AccessorySidebarTaskEditor }.first!
     let initialInspectorID = ObjectIdentifier(initialEditor.inspector)
 
     var selectionTimesMs: [Double] = []
     for i in 0..<40 {
-      let target = visible[(i + 1) % visible.count].id
+      let target = selectable[(i + 1) % selectable.count].id
       let t0 = CACurrentMediaTime()
       model.highlighted = target
       ArchitectureBench.finishModelWork(desktop: desktop, window: window)
@@ -598,50 +603,98 @@ private final class DisclosureDraggingInfo: NSObject, NSDraggingInfo {
     precondition(userDismissals == 1, "User sheet dismissal callback fired \(userDismissals) times")
     print("PASS sheet dismissal lifecycle (model + user callbacks exactly once)")
 
-    // 7. Verify all sidebar views transition cleanly with mutually exclusive headers
-    //    and retained TaskListTable identity when returning from non-native views.
-    func assertExclusiveHeader(_ label: String, expectToolbar: Bool) {
-      let toolbars = descendants(desktop).compactMap { $0 as? TaskToolbar }.filter { !$0.isHidden }
-      let paneHeaders = descendants(desktop).compactMap { $0 as? TaskPaneHeader }.filter { !$0.isHidden }
-      if expectToolbar {
-        precondition(toolbars.count == 1 && paneHeaders.isEmpty,
-          "[\(label)] Expected 1 visible TaskToolbar and 0 TaskPaneHeader, got toolbars=\(toolbars.count) headers=\(paneHeaders.count)")
-      } else {
-        precondition(toolbars.isEmpty && paneHeaders.count == 1,
-          "[\(label)] Expected 0 visible TaskToolbar and 1 TaskPaneHeader, got toolbars=\(toolbars.count) headers=\(paneHeaders.count)")
-        precondition(paneHeaders[0].bounds.width > 100,
-          "[\(label)] TaskPaneHeader laid out with invalid width \(paneHeaders[0].bounds.width)")
+    // 7. Verify one persistent PaneNavigationBar per pane across collection,
+    //    detail and utility pages. Geometry, clipping, hit-testing and route
+    //    ownership are checked on the real mounted surface.
+    let primaryPane = descendants(desktop).compactMap { $0 as? TaskPane }.first { $0.w === model }!
+    let header = descendants(primaryPane).compactMap { $0 as? PaneNavigationBar }.first!
+    precondition(primaryPane.navigationBar === header, "Pane does not own its navigation bar")
+
+    func assertPersistentHeader(_ label: String) {
+      let visibleBars = descendants(desktop).compactMap { $0 as? PaneNavigationBar }
+        .filter { ArchitectureBench.isVisible($0, in: window) }
+      precondition(visibleBars.count == 1 && visibleBars[0] === header,
+        "[\(label)] Expected the same persistent navigation bar, got \(visibleBars.count) visible")
+      precondition(primaryPane.navigationBar === header, "[\(label)] Navigation bar was replaced")
+      let paneRect = primaryPane.convert(primaryPane.bounds, to: desktop)
+      let barRect = header.convert(header.bounds, to: desktop)
+      precondition(abs(barRect.minX - paneRect.minX) < 1 && abs(barRect.minY - paneRect.minY) < 1,
+        "[\(label)] Navigation bar detached from its pane: \(barRect) vs \(paneRect)")
+      precondition(abs(barRect.width - paneRect.width) < 1
+        && header.bounds.height == TaskHeaderMetrics.navigation,
+        "[\(label)] Navigation bar has invalid geometry: \(barRect)")
+      precondition(primaryPane.pageHost.frame.minY >= header.frame.maxY - 1,
+        "[\(label)] Page content intersects navigation bar: page=\(primaryPane.pageHost.frame) bar=\(header.frame)")
+      let leadingRects = descendants(header).filter {
+        !$0.isHiddenOrHasHiddenAncestor && ($0 is HeaderPillButton || $0 is TaskBreadcrumbTitleControl)
+      }.map { header.convert($0.bounds, from: $0) }
+      precondition(leadingRects.allSatisfy { $0.minX >= header.leadingInset - 1.5 },
+        "[\(label)] Header content overlaps window controls: inset=\(header.leadingInset) rects=\(leadingRects)")
+      let probe = header.convert(
+        CGPoint(x: max(20, header.bounds.width - 4), y: header.bounds.midY), to: nil)
+      guard let hit = desktop.hitTest(probe) else {
+        preconditionFailure("[\(label)] Navigation bar hit test returned nil")
       }
+      precondition(hit === header || hit.isDescendant(of: header),
+        "[\(label)] Navigation bar is not hit-testable: \(type(of: hit))")
+      precondition(primaryPane.currentRoute == model.resolvedPageRoute,
+        "[\(label)] Pane route \(String(describing: primaryPane.currentRoute)) != resolved \(model.resolvedPageRoute)")
+      precondition(primaryPane.pageHost.activeRoute == model.resolvedPageRoute,
+        "[\(label)] Page host route disagrees with resolved route")
     }
 
-    let sidebarTour: [(String, Bool, () -> Void)] = [
-      ("Inbox", true, { model.browse(.inbox) }),
-      ("Today", true, { model.browse(.today) }),
-      ("Upcoming", true, { model.browse(.upcoming) }),
-      ("All", true, { model.browse(.all) }),
-      ("Projects", false, { model.openPortfolio() }),
-      ("Habits", false, { model.browse(.habits) }),
-      ("History", true, { model.browse(.done) }),
-      ("Trash", false, { model.browse(.trash) }),
-      ("InboxReturn", true, { model.browse(.inbox) }),
+    let sidebarTour: [(String, () -> Void)] = [
+      ("Inbox", { model.browse(.inbox) }),
+      ("Today", { model.browse(.today) }),
+      ("Upcoming", { model.browse(.upcoming) }),
+      ("All", { model.browse(.all) }),
+      ("Projects", { model.openPortfolio() }),
+      ("Habits", { model.browse(.habits) }),
+      ("History", { model.browse(.done) }),
+      ("Trash", { model.browse(.trash) }),
+      ("InboxReturn", { model.browse(.inbox) }),
     ]
     outline.resetBenchCounters()
-    for (name, expectToolbar, navigate) in sidebarTour {
+    for (name, navigate) in sidebarTour {
       navigate()
       settle(0.06)
-      assertExclusiveHeader(name, expectToolbar: expectToolbar)
+      assertPersistentHeader(name)
     }
     let afterTourRenderer = descendants(desktop).compactMap { $0 as? TaskListTable }.first!
     precondition(ObjectIdentifier(afterTourRenderer) == listRendererID,
       "TaskListTable was recreated after touring non-native sidebar destinations")
     precondition(outline.reloadCount == 0,
       "Sidebar tour triggered \(outline.reloadCount) full sidebar reloads (expected 0)")
-    print("PASS full sidebar destination tour (headers exclusive, renderer retained, reloads=0)")
+    print("PASS full sidebar destination tour (persistent header, renderer retained, reloads=0)")
 
-    // 8. Verify entering and exiting Task Detail retains TaskListTable & scroll position,
-    //    keeps headers mutually exclusive, and renders breadcrumbs without zero-width/ellipsis flicker.
+    // 7b. Sidebar collapse/expand keeps the navigation bar mounted and computes
+    //     the leading inset against the native window controls.
+    let sidebarVisibleKey = "TaskSidebarVisible"
+    let savedSidebar = UserDefaults.standard.object(forKey: sidebarVisibleKey) as? Bool ?? true
+    defer { UserDefaults.standard.set(savedSidebar, forKey: sidebarVisibleKey) }
+    for show in [false, true] {
+      UserDefaults.standard.set(show, forKey: sidebarVisibleKey)
+      model.browse(.inbox)
+      settle(0.12)
+      assertPersistentHeader("SidebarVisible(\(show))")
+      if !show {
+        let barRect = header.convert(header.bounds, to: desktop)
+        precondition(barRect.minX < 1, "Hidden sidebar still shifts pane: \(barRect)")
+        precondition(header.leadingInset >= WindowChrome.trafficLightClearance,
+          "Navigation content overlaps traffic lights: inset=\(header.leadingInset)")
+      } else {
+        precondition(header.leadingInset <= 24,
+          "Visible sidebar left unexpected leading inset \(header.leadingInset)")
+      }
+    }
+
+    // 8. Task detail is a page within the pane: entering and exiting preserves
+    //    navigation-bar identity, renderer identity, scroll position and route,
+    //    and renders breadcrumbs immediately without ellipsis flicker.
     model.browse(.inbox)
     settle(0.1)
+    assertPersistentHeader("CollectionBeforeDetail")
+    let collectionRouteBefore = model.resolvedPageRoute
     let targetTask = model.visible[0]
     var savedDetailScrollY: CGFloat = 0
     if let table = afterTourRenderer.tableViewForTesting, let scroll = table.enclosingScrollView {
@@ -652,34 +705,47 @@ private final class DisclosureDraggingInfo: NSObject, NSDraggingInfo {
     }
 
     let detailEnterT0 = CACurrentMediaTime()
-    model.selected = targetTask.id
+    model.navigate(.openTask(targetTask.id))
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
     desktop.layoutSubtreeIfNeeded()
     let detailEnterMs = (CACurrentMediaTime() - detailEnterT0) * 1000.0
-    assertExclusiveHeader("TaskDetailEnter", expectToolbar: false)
-    let detailHeader = descendants(desktop).compactMap { $0 as? TaskPaneHeader }.first(where: { !$0.isHidden })!
-    let detailTitle = descendants(detailHeader).compactMap { $0 as? TaskBreadcrumbTitleControl }.first!
+    assertPersistentHeader("TaskDetailEnter")
+    guard case .taskDetail(let detailRoute) = model.resolvedPageRoute,
+      detailRoute.taskID == targetTask.id
+    else { preconditionFailure("Opened task did not resolve to task detail") }
+    let detailTitle = descendants(header).compactMap { $0 as? TaskBreadcrumbTitleControl }.first!
     precondition(detailTitle.titleText == targetTask.name && detailTitle.frame.width > 20,
       "TaskDetail breadcrumb title not laid out immediately: text=\(detailTitle.titleText) width=\(detailTitle.frame.width)")
-    let inboxCrumb = descendants(detailHeader).compactMap { $0 as? HeaderPillButton }
-      .first(where: { $0.title == "Inbox" })
+    let inboxCrumb = descendants(header).compactMap { $0 as? HeaderPillButton }
+      .first(where: { $0.title == "Inbox" && !$0.isHidden })
     precondition(inboxCrumb != nil && inboxCrumb!.isHidden == false && inboxCrumb!.frame.width > 20,
       "TaskDetail ancestor breadcrumb missing or hidden on entry")
-    let ellipsisCrumb = descendants(detailHeader).compactMap { $0 as? HeaderPillButton }
+    let ellipsisCrumb = descendants(header).compactMap { $0 as? HeaderPillButton }
       .first(where: { $0.leadingSymbol == "ellipsis" })
     precondition(ellipsisCrumb == nil || ellipsisCrumb!.isHidden,
       "TaskDetail breadcrumb flashed ellipsis at full window width")
+    let closeTask = header.subviews.compactMap { $0 as? DesktopButton }
+      .first { $0.accessibilityLabel() == "Close task" }
+    precondition(closeTask != nil && ArchitectureBench.isVisible(closeTask!, in: window),
+      "TaskDetail close-task control missing from persistent bar")
+    let closePoint = closeTask!.convert(
+      CGPoint(x: closeTask!.bounds.midX, y: closeTask!.bounds.midY), to: nil)
+    let closeHit = desktop.hitTest(closePoint)
+    precondition(closeHit === closeTask || closeHit?.isDescendant(of: closeTask!) == true,
+      "TaskDetail close-task control is not hit-testable")
 
     let detailExitT0 = CACurrentMediaTime()
-    model.selected = nil
+    model.navigate(.returnToCollection)
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
     desktop.layoutSubtreeIfNeeded()
     let detailExitMs = (CACurrentMediaTime() - detailExitT0) * 1000.0
-    assertExclusiveHeader("TaskDetailExit", expectToolbar: true)
+    assertPersistentHeader("TaskDetailExit")
+    precondition(model.resolvedPageRoute == collectionRouteBefore,
+      "Returning from detail lost the collection route")
     let afterDetailRenderer = descendants(desktop).compactMap { $0 as? TaskListTable }.first!
     precondition(ObjectIdentifier(afterDetailRenderer) == listRendererID,
       "TaskListTable was destroyed/recreated across Task Detail enter/exit")
-    precondition(!afterDetailRenderer.isHidden,
+    precondition(!afterDetailRenderer.isHiddenOrHasHiddenAncestor,
       "TaskListTable remained hidden after exiting Task Detail")
     if savedDetailScrollY > 10,
       let table = afterDetailRenderer.tableViewForTesting, let scroll = table.enclosingScrollView
@@ -688,8 +754,93 @@ private final class DisclosureDraggingInfo: NSObject, NSDraggingInfo {
       precondition(abs(restoredY - savedDetailScrollY) < 40,
         "Scroll position lost across Task Detail: saved=\(savedDetailScrollY) restored=\(restoredY)")
     }
-    print(String(format: "PASS task detail enter=%.2fms exit=%.2fms (renderer & scroll retained, breadcrumbs immediate)",
+    let displayButton = header.subviews.compactMap { $0 as? BoardButton }
+      .first { $0.accessibilityLabel() == "Display" }
+    precondition(displayButton != nil && ArchitectureBench.isVisible(displayButton!, in: window),
+      "Collection actions missing from persistent bar after returning from detail")
+    precondition(closeTask == nil || !ArchitectureBench.isVisible(closeTask!, in: window),
+      "TaskDetail actions leaked into the collection bar")
+    print(String(format: "PASS task detail enter=%.2fms exit=%.2fms (persistent bar, renderer & scroll retained, breadcrumbs immediate)",
       detailEnterMs, detailExitMs))
+
+    // 8b. Exact reproduction: nested project -> Tasks tab -> task detail -> back.
+    if let parent = model.createList(named: "Chrome Parent"),
+      let child = model.createList(named: "Chrome Child", parentID: parent.id)
+    {
+      let row = Todo(title: "Chrome Nested Task", revision: 1, collectionID: child.id)
+      try! TaskAccess.create([row])
+      model.reload()
+      model.browse(group: child.id)
+      settle(0.08)
+      assertPersistentHeader("NestedProjectTasksTab")
+      guard case .collection(let tasksTab) = model.resolvedPageRoute,
+        tasksTab.destination == .list(child.id)
+      else { preconditionFailure("Nested project Tasks tab route mismatch") }
+      let savedFilter = SearchFilter(text: "Chrome Nested")
+      model.applySavedFilter(savedFilter)
+      settle(0.05)
+      let filteredRoute = model.resolvedPageRoute
+      model.navigate(.openTask(row.id))
+      settle(0.08)
+      assertPersistentHeader("NestedProjectTaskDetail")
+      guard case .taskDetail(let nestedDetail) = model.resolvedPageRoute,
+        nestedDetail.taskID == row.id
+      else { preconditionFailure("Nested project task did not open detail") }
+      let crumbTitles = descendants(header).compactMap { $0 as? HeaderPillButton }
+        .filter { !$0.isHidden }.map(\.title)
+      precondition(crumbTitles.contains("Chrome Parent") || crumbTitles.contains("Chrome Child"),
+        "Nested project breadcrumbs missing while in detail: \(crumbTitles)")
+      model.navigate(.returnToCollection)
+      settle(0.08)
+      assertPersistentHeader("NestedProjectBack")
+      precondition(model.resolvedPageRoute == filteredRoute,
+        "Back from nested task detail did not restore the Tasks tab route")
+      precondition(model.group == child.id && model.filter == savedFilter,
+        "Back from nested task detail lost working filter/group state")
+      precondition(primaryPane.pageHost.hasActiveCollectionRenderer,
+        "Collection page did not reactivate after nested detail")
+    }
+
+    // 8c. A stale selection id resolves to the owning collection page, never a
+    //     blank pane or a dangling detail route.
+    model.browse(.inbox)
+    settle(0.06)
+    let collectionBeforeStale = model.resolvedPageRoute
+    model.selected = UUID()
+    settle(0.06)
+    assertPersistentHeader("StaleSelection")
+    precondition(!model.resolvedPageRoute.isDetail
+      && model.resolvedPageRoute == collectionBeforeStale,
+      "Stale selection produced an invalid route: \(model.resolvedPageRoute)")
+    precondition(primaryPane.pageHost.hasActiveCollectionRenderer,
+      "Stale selection left no page mounted")
+    model.selected = nil
+    settle(0.06)
+
+    // 8d. Rapid alternating page transitions keep one navigation bar and one
+    //     visible content page.
+    let rapidTour: [() -> Void] = [
+      { model.browse(.inbox) },
+      {
+        if let id = model.visible.first?.id { model.navigate(.openTask(id)) }
+      },
+      { model.navigate(.returnToCollection) },
+      { model.openPortfolio() },
+      { model.browse(.habits) },
+      { model.navigate(.openCollection(.scope(.all))) },
+    ]
+    for step in 0..<12 { rapidTour[step % rapidTour.count]() }
+    settle(0.12)
+    assertPersistentHeader("RapidTransitions")
+    let visibleRenderers = descendants(desktop).filter {
+      ($0 is TaskListTable || $0 is BoardRoot || $0 is PriorityMatrix)
+        && ArchitectureBench.isVisible($0, in: window)
+    }
+    precondition(visibleRenderers.count <= 1,
+      "Rapid transitions left multiple renderers visible: \(visibleRenderers.count)")
+    model.browse(.inbox)
+    settle(0.08)
+    assertPersistentHeader("AfterRapidTransitions")
 
     ArchitectureBench.runSectionDisclosureGate(model: model, desktop: desktop, window: window,
       listRendererID: listRendererID)

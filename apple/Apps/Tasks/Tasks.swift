@@ -140,6 +140,12 @@ final class Product: DesktopSurface {
     let locked: Bool
     let canOpenBeside: Bool
     let accessoryVisible: Bool
+    let route: TaskPageRoute
+    let viewSearchActive: Bool
+    let viewSearchQuery: String
+    let viewSearchFocusNonce: Int
+    let hasActiveFocus: Bool
+    let canUseViews: Bool
 
     @MainActor init(_ pane: TaskList) {
       id = ObjectIdentifier(pane)
@@ -182,6 +188,13 @@ final class Product: DesktopSurface {
       locked = Privacy.shared.locked
       canOpenBeside = pane.canOpenBeside
       accessoryVisible = pane.accessoryVisible
+      let route = pane.resolvedPageRoute
+      self.route = route
+      viewSearchActive = pane.viewSearchActive
+      viewSearchQuery = pane.viewSearchQuery
+      viewSearchFocusNonce = pane.viewSearchFocusNonce
+      hasActiveFocus = pane.hasActiveFocus
+      canUseViews = pane.canUseViews
     }
   }
 
@@ -209,6 +222,10 @@ final class Product: DesktopSurface {
     addSubview(split.view)
     addSubview(sidebarHost)
     controls.forEach { addSubview($0) }
+    NotificationCenter.default.publisher(for: .windowChromeGeometryDidChange).sink { [weak self] note in
+      guard let self, let window = note.object as? NSWindow, window === self.window else { return }
+      self.needsLayout = true
+    }.store(in: &subscriptions)
     NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).sink { [weak self] _ in
       guard let self else { return }
       self.needsLayout = true
@@ -292,17 +309,22 @@ final class Product: DesktopSurface {
     rule.frame = CGRect(x: 18, y: height - 76, width: max(0, width - 36), height: 1)
     history.frame = CGRect(x: 12, y: height - 68, width: max(0, width - 24), height: 27)
     trash.frame = CGRect(x: 12, y: height - 39, width: max(0, width - 24), height: 27)
-    let compact = TaskHeaderLayout(windowWidth: window?.frame.width ?? bounds.width).compact
+    let compact = PaneLayout.isCompact(
+      windowWidth: window?.contentView?.bounds.width ?? window?.frame.width ?? bounds.width)
     controls[1].isHidden = compact
     controls[2].isHidden = compact
+    let geometry = w.taskWindow?.chromeGeometry ?? WindowChromeGeometry.fallback
+    func place(_ index: Int, _ x: CGFloat) {
+      controls[index].frame = geometry.frame(x: x, width: 28, height: 28, in: self)
+    }
     if compact {
-      controls[0].frame = CGRect(x: WindowChrome.trafficLightClearance, y: 8, width: 28, height: 28)
-      controls[3].frame = CGRect(x: WindowChrome.trafficLightClearance + 30, y: 8, width: 28, height: 28)
+      place(0, WindowChrome.trafficLightClearance)
+      place(3, WindowChrome.trafficLightClearance + 30)
     } else {
-      controls[0].frame = CGRect(x: WindowChrome.trafficLightClearance, y: 8, width: 28, height: 28)
-      controls[1].frame = CGRect(x: WindowChrome.trafficLightClearance + 30, y: 8, width: 28, height: 28)
-      controls[2].frame = CGRect(x: WindowChrome.trafficLightClearance + 58, y: 8, width: 28, height: 28)
-      controls[3].frame = CGRect(x: WindowChrome.trafficLightClearance + 88, y: 8, width: 28, height: 28)
+      place(0, WindowChrome.trafficLightClearance)
+      place(1, WindowChrome.trafficLightClearance + 30)
+      place(2, WindowChrome.trafficLightClearance + 58)
+      place(3, WindowChrome.trafficLightClearance + 88)
     }
     workspace.needsLayout = true
   }
@@ -349,6 +371,32 @@ final class Product: DesktopSurface {
     let disclosure = old.main.foldedSections != new.main.foldedSections
       || old.second?.foldedSections != new.second?.foldedSections
     if disclosure { mask.insert(.disclosure) }
+
+    let routeChanged = old.main.route != new.main.route
+      || old.second?.route != new.second?.route
+      || old.active.route != new.active.route
+    if routeChanged {
+      mask.insert(.route)
+      mask.insert(.chrome)
+    }
+
+    func chromeChanged(_ a: PaneState?, _ b: PaneState?) -> Bool {
+      guard let a, let b else { return a != nil || b != nil }
+      return a.route != b.route || a.rows != b.rows || a.library != b.library || a.catalog != b.catalog
+        || a.filter != b.filter || a.attention != b.attention || a.viewKey != b.viewKey
+        || a.scope != b.scope || a.group != b.group || a.layout != b.layout || a.paneLayout != b.paneLayout
+        || a.namedView != b.namedView || a.isHistory != b.isHistory
+        || a.canUseViews != b.canUseViews || a.selectedHabitID != b.selectedHabitID
+        || a.viewSearchActive != b.viewSearchActive || a.viewSearchQuery != b.viewSearchQuery
+        || a.viewSearchFocusNonce != b.viewSearchFocusNonce || a.hasActiveFocus != b.hasActiveFocus
+        || a.focusRequest != b.focusRequest || a.accessoryVisible != b.accessoryVisible
+        || a.ready != b.ready || a.locked != b.locked || a.canOpenBeside != b.canOpenBeside
+    }
+    if chromeChanged(old.main, new.main) || chromeChanged(old.second, new.second)
+      || old.second?.id != new.second?.id
+    {
+      mask.insert(.chrome)
+    }
 
     func selectionChanged(_ a: PaneState?, _ b: PaneState?) -> Bool {
       guard let a, let b else { return a != nil || b != nil }
@@ -531,17 +579,18 @@ final class Product: DesktopSurface {
       w.accessory.project = nil
     }
     let visual = invalidation.intersects([
-      .navigation, .navigationSelection, .taskRows, .selection, .inspector, .presentation, .appearance, .geometry,
+      .route, .chrome, .navigation, .navigationSelection, .taskRows, .selection, .inspector, .presentation,
+      .appearance, .geometry,
     ]) || modelChecked
     if visual {
       w.taskWindow?.beginCommit(revision)
       CATransaction.begin()
       CATransaction.setDisableActions(true)
     }
-    if invalidation.intersects([.navigation, .navigationSelection]) {
+    if invalidation.intersects([.route, .navigation, .navigationSelection]) {
       window?.existingPresentations?.closeAll()
     }
-    if invalidation.intersects([.navigation, .navigationSelection, .selection, .presentation]) {
+    if invalidation.intersects([.route, .navigation, .navigationSelection, .selection, .presentation]) {
       persistSplitIfNeeded()
     }
     if invalidation.contains(.navigation) {
@@ -549,24 +598,31 @@ final class Product: DesktopSurface {
     } else if invalidation.contains(.navigationSelection) {
       outline.updateSelection(selectedNavigationIDs(for: pane))
     }
-    if invalidation.intersects([.navigation, .navigationSelection, .selection, .presentation, .appearance]) {
+    if invalidation.intersects([
+      .route, .chrome, .navigation, .navigationSelection, .selection, .presentation, .appearance,
+    ]) {
       controls[1].isEnabled = pane.canGoBack || pane.selected != nil
       controls[2].isEnabled = pane.canGoForward
       controls[3].contentTintColor = pane.paletteMode == .search ? Kind.tasks.tint : HaruColors.textSecondary
       history.update(selected: pane.isHistory)
       trash.update(selected: pane.scope == .trash && pane.group.isEmpty)
     }
-    if invalidation.contains(.geometry) {
+    if invalidation.contains(.geometry) || invalidation.intersects([.route, .chrome]) {
       needsLayout = true
       workspace.needsLayout = true
     }
-    if invalidation.intersects([.navigation, .navigationSelection, .taskRows, .selection, .inspector, .presentation, .appearance]) {
-      if invalidation.intersects([.navigation, .navigationSelection, .taskRows, .presentation, .appearance]) {
-        workspace.update(w)
+    let fullWorkspace = invalidation.intersects([
+      .route, .chrome, .navigation, .navigationSelection, .taskRows, .presentation, .appearance, .geometry,
+    ])
+    if fullWorkspace || invalidation.intersects([.selection, .inspector]) {
+      if fullWorkspace {
+        workspace.update(w, invalidated: invalidation)
       } else {
         workspace.applyInvalidation(invalidation, for: w)
       }
-      if invalidation.intersects([.navigation, .navigationSelection, .presentation, .geometry, .appearance]) {
+      if invalidation.intersects([
+        .route, .chrome, .navigation, .navigationSelection, .presentation, .geometry, .appearance,
+      ]) {
         needsLayout = true
         workspace.needsLayout = true
       }
@@ -582,15 +638,12 @@ final class Product: DesktopSurface {
       needsLayout = true
       layoutSubtreeIfNeeded()
     }
-    let rendererMask = invalidation.intersection([.dragProjection, .appearance, .geometry, .disclosure])
-    if modelChecked || !rendererMask.isEmpty
-      || invalidation.intersects([.navigation, .navigationSelection, .taskRows, .selection, .inspector, .presentation, .appearance])
-    {
-      w.taskWindow?.syncNow(w, rendererMask, revision: revision)
-      if let other = w.secondPane { w.taskWindow?.syncNow(other, rendererMask, revision: revision) }
+    if !invalidation.isEmpty {
+      w.taskWindow?.syncNow(w, invalidation, revision: revision)
+      if let other = w.secondPane { w.taskWindow?.syncNow(other, invalidation, revision: revision) }
     }
     #if HARU_BENCH
-      if invalidation.intersects([.navigation, .navigationSelection, .taskRows, .presentation]) {
+      if invalidation.intersects([.route, .navigation, .navigationSelection, .taskRows, .presentation]) {
         WorkspaceTransitionMetrics.preparationTimes.append(WorkspaceTransitionMetrics.now() - preparationStart)
       }
     #endif
@@ -692,16 +745,14 @@ final class Product: DesktopSurface {
     case .move: show(MoveListSheet(w: w, list: list))
     case .delete:
       if !w.catalog.listChildren(of: list.id).isEmpty { show(ListSubtreeDispositionSheet(w: w, list: list)); return }
-      guard let window else { return }
-      let alert = NSAlert()
-      alert.messageText = "Delete “\(list.name)”?"
       let count = w.items.filter { !$0.trashed && $0.collectionID == list.id }.count
-      alert.informativeText = "This list and its \(count) tasks will be moved to Trash."
-      alert.addButton(withTitle: "Move List to Trash").hasDestructiveAction = true
-      alert.addButton(withTitle: "Cancel")
-      alert.beginSheetModal(for: window) { [weak w] result in
-        if result == .alertFirstButtonReturn { _ = w?.deleteProject(list) }
-      }
+      ConfirmationPresenter.present(
+        "Delete “\(list.name)”?",
+        message: "This list and its \(count) tasks will be moved to Trash.",
+        confirm: "Move List to Trash",
+        destructive: true,
+        in: window
+      ) { [weak w] in _ = w?.deleteProject(list) }
     }
   }
   private func dropOnListsRoot(_ values: [String]) -> Bool {

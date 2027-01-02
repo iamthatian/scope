@@ -7,7 +7,7 @@ swiftc -parse-as-library -module-cache-path build/modules -D TASKS -D HARU_BENCH
   -whole-module-optimization -num-threads 4 -import-objc-header apple/Packages/HaruCoreBridge/Core.h \
   -I build/bindings -Xcc -fmodule-map-file=build/bindings/haru_ffiFFI.modulemap \
   build/bindings/haru_ffi.swift apple/Packages/{HaruCoreBridge,HaruPlatform,HaruCloudKit,HaruDocument,HaruEditor,HaruDesign,HaruInteraction,HaruPresentation,HaruComponents,HaruRendering,HaruWorkspace}/**/*.swift \
-  apple/Apps/Tasks/**/*.swift apple/Apps/Mac/**/*.swift tests/ux/PanelSmoke.swift tests/ux/WorkspaceSmoke.swift tests/ux/DisplayAudit.swift \
+  apple/Apps/Tasks/**/*.swift apple/Apps/Mac/**/*.swift tests/ux/PanelSmoke.swift tests/ux/WorkspaceSmoke.swift tests/ux/WindowChromeTests.swift tests/ux/DisplayAudit.swift \
   target/release/libharu_ffi.a -framework Metal -framework QuartzCore -lsqlite3 \
   -o build/workspace-smoke
 export HARU_TEST_DIR=$(mktemp -d /tmp/haru-display.XXXXXX)

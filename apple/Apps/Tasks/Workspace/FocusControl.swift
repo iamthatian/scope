@@ -26,7 +26,7 @@ import AppKit
         self.close()
       }
       let anchor = w.requestedFocusTask.flatMap { w.taskWindow?.focusAnchor(for: $0, in: w) }
-      let rect = CGRect(x: anchor?.x ?? pane.bounds.midX, y: (anchor?.y ?? pane.bounds.midY) + 44, width: 2, height: 2)
+      let rect = CGRect(x: anchor?.x ?? pane.bounds.midX, y: (anchor?.y ?? pane.bounds.midY), width: 2, height: 2)
       self.popup.show(relativeTo: rect, of: pane, preferredEdge: .maxX)
     }
   }

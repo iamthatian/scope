@@ -82,6 +82,9 @@ import AppKit
       return frame
     }
     let limits = HaruMetrics.inspectorLimits
+    let root = window.contentView!
+    let chrome = WindowChromeGeometry.measure(window: window, root: root)
+    let axisTolerance = 0.5 / max(1, window.backingScaleFactor) + 0.001
     for appearance in [NSAppearance.Name.aqua, .darkAqua] {
       window.appearance = NSAppearance(named: appearance)
       for width in [limits.lowerBound, HaruMetrics.inspectorWidth, limits.upperBound] {
@@ -95,8 +98,11 @@ import AppKit
           let bounds = panel.convert(panel.bounds, to: window.contentView!)
           precondition(panel.bounds.width == width)
           precondition(track.size == CGSize(width: 120, height: 30) && abs(track.midX - bounds.midX) < 1)
-          precondition(track.midY == 22 && header.minX == bounds.minX + 16 && header.width == width - 32,
-            "page=\(page) width=\(width) bounds=\(bounds) track=\(track) header=\(header)")
+          let axis = chrome.centerY(in: panel)
+          precondition(
+            abs(track.midY - axis) <= axisTolerance
+              && header.minX == bounds.minX + 16 && header.width == width - 32,
+            "page=\(page) width=\(width) bounds=\(bounds) track=\(track) axis=\(axis) header=\(header)")
           precondition(header.minY == 56 && header.height == 28,
             "page=\(page) width=\(width) header=\(header)")
         }
@@ -161,35 +167,41 @@ import AppKit
     defer { window.orderOut(nil) }
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
     func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-    let bar = desktop.subviews.compactMap { $0 as? TaskToolbar }.first!
+    let bar = descendants(desktop).compactMap { $0 as? PaneNavigationBar }.first!
     let canvas = descendants(desktop).compactMap { $0 as? TaskListTable }.first!
     let frame = canvas.frame
     let viewport = canvas.tableViewForTesting!.visibleRect
-    precondition(frame.minY == TaskHeaderMetrics.navigation + TaskHeaderMetrics.strip)
+    precondition(
+      desktop.convert(canvas.bounds, from: canvas).minY
+        == TaskHeaderMetrics.navigation + TaskHeaderMetrics.strip)
     precondition(canvas.tableViewForTesting!.enclosingScrollView?.frame.minY == 0)
     for label in ["Filter", "Display", "Display"] {
-      let button = bar.subviews.compactMap { $0 as? BoardButton }.first { $0.accessibilityLabel() == label }!
+      let button = descendants(bar).compactMap { $0 as? BoardButton }.first { $0.accessibilityLabel() == label }!
       button.click()
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
       precondition(canvas.frame == frame && canvas.tableViewForTesting!.visibleRect == viewport)
     }
     bar.dismissConfiguration()
     print("PASS collection header and stable filter/display viewport")
-    let title = bar.subviews.first { $0.accessibilityLabel() == Scope.inbox.label }!
+    let title = descendants(bar).first { $0.accessibilityLabel() == Scope.inbox.label }!
     for show in [true, false] {
       UserDefaults.standard.set(show, forKey: "TaskSidebarVisible")
       let end = Date().addingTimeInterval(0.5)
-      var previous = bar.frame.minX + title.frame.minX
+      var previous = desktop.convert(title.bounds, from: title).minX
       repeat {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.008))
         desktop.layoutSubtreeIfNeeded()
-        let x = bar.frame.minX + title.frame.minX
+        let x = desktop.convert(title.bounds, from: title).minX
         precondition(x >= 199, "Title overlapped navigation at \(x)")
         precondition(show ? x >= previous - 1 : x <= previous + 1, "Title reversed direction")
-        precondition(bar.hitTest(CGPoint(x: 90, y: 22)) == nil)
+        let leadingHit = desktop.hitTest(bar.convert(CGPoint(x: 90, y: 22), to: nil))
+        precondition(
+          !(leadingHit is HeaderPillButton || leadingHit is TaskBreadcrumbTitleControl),
+          "Leading content overlapped window controls")
         previous = x
       } while Date() < end
-      precondition(show ? bar.frame.minX >= 210 : bar.frame.minX < 1)
+      let paneX = desktop.convert(bar.bounds, from: bar).minX
+      precondition(show ? paneX >= 210 : paneX < 1)
     }
     let frames = SidebarFrames()
     let maximum = window.screen?.maximumFramesPerSecond ?? 60

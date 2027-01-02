@@ -198,6 +198,10 @@ private final class AccessorySidebarTrackView: NSView {
 
 final class TaskAccessorySidebar: DesktopSurface {
   private let w: TaskList
+  /// Shared window header axis owned by `TaskWindowContent`.
+  var chromeGeometry: WindowChromeGeometry = .fallback {
+    didSet { if oldValue != chromeGeometry { needsLayout = true } }
+  }
   private let switcher = AccessorySidebarSwitcher()
   private let clip = AccessorySidebarClipView()
   private let track = AccessorySidebarTrackView()
@@ -379,9 +383,9 @@ final class TaskAccessorySidebar: DesktopSurface {
       let visible = page == currentPage || extra.contains(page)
       if view.isHidden != !visible {
         view.isHidden = !visible
-        if visible, view.frame.size != clip.bounds.size {
-          view.needsLayout = true
-        }
+        // A hidden page skips layout while inactive; its bounds may already
+        // match after a resize, so mark the newly visible page explicitly.
+        if visible { view.needsLayout = true }
       }
       view.setAccessibilityHidden(page != currentPage)
       setPageActive(view, active && visible)
@@ -599,11 +603,11 @@ final class TaskAccessorySidebar: DesktopSurface {
       width: HaruMetrics.AccessorySidebar.segmentWidth * CGFloat(SidebarPage.allCases.count)
         + HaruMetrics.AccessorySidebar.switcherInset * 2,
       height: HaruMetrics.AccessorySidebar.segmentHeight + HaruMetrics.AccessorySidebar.switcherInset * 2)
-    switcher.frame = CGRect(
+    switcher.frame = chromeGeometry.frame(
       x: floor((bounds.width - switcherSize.width) / 2),
-      y: floor((WindowChrome.barHeight - switcherSize.height) / 2),
       width: switcherSize.width,
-      height: switcherSize.height)
+      height: switcherSize.height,
+      in: self)
     let top = WindowChrome.barHeight
     clip.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bounds.height - top))
     layoutTrackResting()

@@ -6,6 +6,7 @@ struct WorkspaceSmoke {
   @MainActor static func main() {
     NSApplication.shared.setActivationPolicy(.accessory)
     NSApp.finishLaunching()
+    WindowChromeChecks.run()
     if !NSScreen.screens.isEmpty { checkDisplayPresentation() }
     for visible in [true, false] {
       let sidebar = DesktopSurface(HaruColors.surfaceSidebar)

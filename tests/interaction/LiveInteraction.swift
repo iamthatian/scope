@@ -253,7 +253,7 @@ import AppKit
         await pause()
         check(!outer.isVisible, "Escape closes Display")
       } else { check(false, "Display popover") }
-      views(desktop).compactMap { $0 as? TaskToolbar }.forEach { $0.dismissConfiguration() }
+      views(desktop).compactMap { $0 as? PaneNavigationBar }.forEach { $0.dismissConfiguration() }
       await pause()
     } else { check(false, "Display button") }
     await activate()

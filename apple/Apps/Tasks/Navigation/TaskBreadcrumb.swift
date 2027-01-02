@@ -144,6 +144,7 @@ enum TaskBreadcrumbStyle {
   static let separatorWidth: CGFloat = 10
   static let separatorStep: CGFloat = 14
   static let gap: CGFloat = 2
+  static let identifierFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
   static let crumbFont = NSFont.systemFont(ofSize: 13, weight: .regular)
   static let titleFont = NSFont.systemFont(ofSize: 13, weight: .medium)
   static let crumbColor = NSColor.secondaryLabelColor
@@ -165,6 +166,74 @@ enum TaskBreadcrumbStyle {
   }
 }
 
+/// Shared typography for every native header control. Mixed-size runs (task
+/// identifier at 12pt, task title at 13pt, crumb titles) derive their drawing
+/// rects from one baseline so their glyphs sit on the same line.
+enum HeaderTextMetrics {
+  static func lineHeight(for font: NSFont) -> CGFloat {
+    ceil(font.ascender - font.descender + font.leading)
+  }
+
+  /// Baseline distance from the top of `bounds` in flipped coordinates.
+  static func baseline(in bounds: CGRect, referenceFont: NSFont) -> CGFloat {
+    let line = lineHeight(for: referenceFont)
+    let top = ((bounds.height - line) / 2).rounded(.toNearestOrAwayFromZero)
+    return top + referenceFont.ascender
+  }
+
+  static func rect(
+    font: NSFont, x: CGFloat, width: CGFloat, baseline: CGFloat
+  ) -> CGRect {
+    CGRect(
+      x: x, y: baseline - font.ascender, width: max(0, width),
+      height: lineHeight(for: font))
+  }
+}
+
+/// Shared SF Symbol rendering for header pills, breadcrumbs and chevrons.
+enum HeaderGlyph {
+  static let chevronConfig = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+  static let chevronSize: CGSize = {
+    NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+      .withSymbolConfiguration(chevronConfig)?.size ?? CGSize(width: 9, height: 6)
+  }()
+  static let leadingGap: CGFloat = 4
+
+  static func configuration(for symbol: String) -> NSImage.SymbolConfiguration {
+    NSImage.SymbolConfiguration(
+      pointSize: symbol == "ellipsis" ? 12 : 12.5, weight: .medium)
+  }
+
+  static func image(
+    _ name: String,
+    configuration: NSImage.SymbolConfiguration,
+    color: NSColor
+  ) -> NSImage? {
+    let colored = configuration.applying(.init(paletteColors: [color]))
+      .applying(.preferringMonochrome())
+    return NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+      .withSymbolConfiguration(colored)
+  }
+
+  /// Draws `name` centered vertically on `centerY` in flipped coordinates.
+  @discardableResult
+  static func draw(
+    _ name: String,
+    configuration: NSImage.SymbolConfiguration,
+    color: NSColor,
+    x: CGFloat,
+    centerY: CGFloat
+  ) -> CGSize {
+    guard let image = image(name, configuration: configuration, color: color) else {
+      return .zero
+    }
+    let size = image.size
+    let y = (centerY - size.height / 2).rounded()
+    image.draw(in: NSRect(x: x, y: y, width: size.width, height: size.height))
+    return size
+  }
+}
+
 final class TaskBreadcrumbSeparator: NSImageView {
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -181,15 +250,23 @@ final class TaskBreadcrumbSeparator: NSImageView {
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+struct TaskBreadcrumbTextLayout: Equatable {
+  let identifier: CGRect
+  let title: CGRect
+  let baseline: CGFloat
+}
+
 final class TaskBreadcrumbTitleControl: NSControl {
+  static let identifierGap: CGFloat = 7
+
   private(set) var titleText = ""
   private(set) var identifierText: String?
   var onClick: (() -> Void)?
   private var hovering = false
   private var trackingArea: NSTrackingArea?
   private var pendingIntrinsicInvalidation: DispatchWorkItem?
-  private let identifierFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-  private let titleFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+  private let identifierFont = TaskBreadcrumbStyle.identifierFont
+  private let titleFont = TaskBreadcrumbStyle.titleFont
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -212,9 +289,17 @@ final class TaskBreadcrumbTitleControl: NSControl {
     guard !titleText.isEmpty else { return 0 }
     return measured(titleText, font: titleFont)
   }
+  static var chevronWidth: CGFloat { ceil(HeaderGlyph.chevronSize.width) }
+  static var trailingReserve: CGFloat {
+    TaskBreadcrumbStyle.horizontalPadding + HeaderGlyph.leadingGap + chevronWidth
+  }
+
   override var intrinsicContentSize: NSSize {
     let idWidth = identifierWidth
-    return NSSize(width: idWidth + (idWidth > 0 ? 7 : 0) + titleNaturalWidth + 27, height: 26)
+    let width = TaskBreadcrumbStyle.horizontalPadding + idWidth
+      + (idWidth > 0 ? Self.identifierGap : 0) + titleNaturalWidth
+      + Self.trailingReserve
+    return NSSize(width: ceil(width), height: TaskBreadcrumbStyle.height)
   }
   override func invalidateIntrinsicContentSize() {
     super.invalidateIntrinsicContentSize()
@@ -271,42 +356,395 @@ final class TaskBreadcrumbTitleControl: NSControl {
     onClick?()
   }
 
+  /// Drawing rects shared by `draw` and geometry tests. Identifier and title
+  /// derive from one baseline instead of independently centered fixed heights.
+  func textLayout(in bounds: CGRect) -> TaskBreadcrumbTextLayout {
+    let baseline = HeaderTextMetrics.baseline(in: bounds, referenceFont: titleFont)
+    let leading = TaskBreadcrumbStyle.horizontalPadding
+    let textRight = bounds.maxX - Self.trailingReserve
+    var x = leading
+    var identifierRect = CGRect.null
+    let idWidth = identifierWidth
+    if let identifierText, !identifierText.isEmpty, idWidth > 0 {
+      let width = min(idWidth, max(0, textRight - x))
+      identifierRect = HeaderTextMetrics.rect(
+        font: identifierFont, x: x, width: width, baseline: baseline)
+      x += idWidth + Self.identifierGap
+    }
+    let titleRect = HeaderTextMetrics.rect(
+      font: titleFont, x: x, width: max(0, textRight - x), baseline: baseline)
+    return TaskBreadcrumbTextLayout(
+      identifier: identifierRect, title: titleRect, baseline: baseline)
+  }
+
   override func draw(_ dirtyRect: NSRect) {
     if hovering {
       NSColor.labelColor.withAlphaComponent(0.06).setFill()
-      NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+      NSBezierPath(
+        roundedRect: bounds, xRadius: TaskBreadcrumbStyle.cornerRadius,
+        yRadius: TaskBreadcrumbStyle.cornerRadius
+      ).fill()
     }
-    var content = bounds.insetBy(dx: 6, dy: 0)
-    let caret = NSBezierPath()
-    caret.move(to: NSPoint(x: content.maxX - 9, y: bounds.midY - 2))
-    caret.line(to: NSPoint(x: content.maxX - 5, y: bounds.midY + 2))
-    caret.line(to: NSPoint(x: content.maxX - 1, y: bounds.midY - 2))
-    caret.lineWidth = 1.5
-    caret.lineCapStyle = .round
-    NSColor.secondaryLabelColor.setStroke()
-    caret.stroke()
-    content.size.width -= 15
-    guard content.width > 0 else { return }
+    let chevronX = bounds.maxX - TaskBreadcrumbStyle.horizontalPadding - Self.chevronWidth
+    HeaderGlyph.draw(
+      "chevron.down", configuration: HeaderGlyph.chevronConfig, color: .secondaryLabelColor,
+      x: chevronX, centerY: bounds.midY)
+
+    let layout = textLayout(in: bounds)
     let paragraph = NSMutableParagraphStyle()
     paragraph.lineBreakMode = .byTruncatingTail
     paragraph.alignment = .left
-    var x = content.minX
-    let idWidth = identifierWidth
-    if let identifierText, !identifierText.isEmpty, idWidth > 0 {
-      let width = min(idWidth, content.width)
-      let rect = CGRect(x: x, y: (bounds.height - 16) / 2, width: width, height: 16)
+    if let identifierText, !identifierText.isEmpty, !layout.identifier.isNull,
+      layout.identifier.width > 0
+    {
       (identifierText as NSString).draw(
-        with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-        attributes: [.font: identifierFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: paragraph],
-        context: nil)
-      x += idWidth + 7
+        with: layout.identifier, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+        attributes: [
+          .font: identifierFont, .foregroundColor: NSColor.secondaryLabelColor,
+          .paragraphStyle: paragraph,
+        ], context: nil)
     }
-    let remaining = content.maxX - x
-    guard remaining > 1, !titleText.isEmpty else { return }
-    let rect = CGRect(x: x, y: (bounds.height - 17) / 2, width: remaining, height: 17)
+    guard !titleText.isEmpty, layout.title.width > 1 else { return }
     (titleText as NSString).draw(
-      with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-      attributes: [.font: titleFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph],
-      context: nil)
+      with: layout.title, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+      attributes: [
+        .font: titleFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph,
+      ], context: nil)
+  }
+}
+
+enum TaskBreadcrumbBarTitle: Equatable {
+  case none
+  case task(id: UUID, title: String, identifier: String?)
+  case label(String, interactive: Bool, showsChevron: Bool)
+}
+
+struct TaskBreadcrumbBarProgress: Equatable {
+  let completed: Int
+  let total: Int
+  let estimated: Int
+  let summary: String
+}
+
+/// Persistent breadcrumb + title surface shared by every page. It owns item
+/// layout, overflow disclosure, text measurement, separators, chevrons and
+/// reusable controls so collection and detail pages never exchange header
+/// implementations or vertical alignment rules.
+@MainActor
+final class TaskBreadcrumbBar: NSView {
+  private let w: TaskList
+  var onShowAncestors: ((NSView, [TaskCrumb]) -> Void)?
+  var onTaskMenu: ((UUID, NSView) -> Void)?
+  var onTitleClick: ((NSView) -> Void)?
+  /// Shared vertical axis in top-down coordinates, supplied by the owning
+  /// navigation bar from `WindowChromeGeometry`.
+  var controlCenterY: CGFloat = WindowChrome.barHeight / 2 {
+    didSet { if oldValue != controlCenterY { needsLayout = true } }
+  }
+  var pixelScale: CGFloat = 1 {
+    didSet { if oldValue != pixelScale { needsLayout = true } }
+  }
+
+  private let taskTitle = TaskBreadcrumbTitleControl(frame: .zero)
+  private let plainTitle = HeaderPillButton("")
+  private let progressPill = HeaderPillButton("")
+  private let ellipsis = HeaderPillButton("")
+  private let ellipsisSeparator = TaskBreadcrumbSeparator(frame: .zero)
+  private var crumbButtons = [String: HeaderPillButton]()
+  private var crumbSeparators = [String: TaskBreadcrumbSeparator]()
+  private var lastCrumbs = [TaskCrumb]()
+  private var crumbEntries = [(crumb: TaskCrumb, button: HeaderPillButton, separator: TaskBreadcrumbSeparator)]()
+  private var titleMode: TaskBreadcrumbBarTitle = .none
+  private var progress: TaskBreadcrumbBarProgress?
+  private var titleView: NSView?
+  private var progressView: HeaderPillButton?
+  private var displayedTaskID: UUID?
+  private var lastWindowX: CGFloat?
+
+  init(w: TaskList) {
+    self.w = w
+    super.init(frame: .zero)
+    wantsLayer = true
+    for view in [taskTitle, plainTitle, progressPill, ellipsis, ellipsisSeparator] as [NSView] {
+      view.isHidden = true
+      addSubview(view)
+    }
+    ellipsis.leadingSymbol = "ellipsis"
+    ellipsis.showsChevron = false
+    ellipsis.isInteractive = true
+    ellipsis.font = TaskBreadcrumbStyle.crumbFont
+    ellipsis.textColor = TaskBreadcrumbStyle.crumbColor
+    ellipsis.setAccessibilityLabel(String(localized: "Show ancestors"))
+    ellipsis.haruTip = .init(title: String(localized: "Show ancestors"), preferredPlacement: .bottom)
+    ellipsis.click = { [weak self] in
+      guard let self else { return }
+      self.onShowAncestors?(self.ellipsis, self.lastCrumbs)
+    }
+  }
+  required init?(coder: NSCoder) { nil }
+
+  override var isFlipped: Bool { true }
+
+  override func setFrameSize(_ newSize: NSSize) {
+    super.setFrameSize(newSize)
+    needsLayout = true
+  }
+
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if newWindow == nil { lastWindowX = nil }
+    super.viewWillMove(toWindow: newWindow)
+  }
+  override func viewDidHide() {
+    super.viewDidHide()
+    lastWindowX = nil
+  }
+
+  var taskTitleControl: TaskBreadcrumbTitleControl { taskTitle }
+
+  /// Applies a semantic breadcrumb/title snapshot, reusing existing controls.
+  func apply(
+    crumbs: [TaskCrumb],
+    title: TaskBreadcrumbBarTitle,
+    progress: TaskBreadcrumbBarProgress?
+  ) {
+    lastCrumbs = crumbs
+    titleMode = title
+    self.progress = progress
+
+    var activeCrumbs = Set<String>()
+    var entries = [(crumb: TaskCrumb, button: HeaderPillButton, separator: TaskBreadcrumbSeparator)]()
+    for crumb in crumbs {
+      activeCrumbs.insert(crumb.id)
+      let button: HeaderPillButton
+      if let existing = crumbButtons[crumb.id] {
+        button = existing
+      } else {
+        let created = HeaderPillButton("")
+        created.font = TaskBreadcrumbStyle.crumbFont
+        created.textColor = TaskBreadcrumbStyle.crumbColor
+        created.leadingSymbol = nil
+        created.showsChevron = false
+        created.isInteractive = true
+        addSubview(created)
+        crumbButtons[crumb.id] = created
+        button = created
+      }
+      button.isHidden = false
+      if button.title != crumb.title { button.title = crumb.title }
+      if button.font != TaskBreadcrumbStyle.crumbFont { button.font = TaskBreadcrumbStyle.crumbFont }
+      button.textColor = TaskBreadcrumbStyle.crumbColor
+      button.leadingSymbol = nil
+      button.showsChevron = false
+      button.isInteractive = true
+      button.setAccessibilityLabel(crumb.title)
+      button.haruTip = crumb.preview(in: w)
+      button.click = { [weak self] in
+        guard let self else { return }
+        crumb.open(in: self.w)
+      }
+      let separator: TaskBreadcrumbSeparator
+      if let existing = crumbSeparators[crumb.id] {
+        separator = existing
+      } else {
+        let created = TaskBreadcrumbSeparator(frame: .zero)
+        addSubview(created)
+        crumbSeparators[crumb.id] = created
+        separator = created
+      }
+      separator.isHidden = false
+      entries.append((crumb, button, separator))
+    }
+    crumbEntries = entries
+    for (id, button) in crumbButtons where !activeCrumbs.contains(id) {
+      button.isHidden = true
+    }
+    for (id, separator) in crumbSeparators where !activeCrumbs.contains(id) {
+      separator.isHidden = true
+    }
+
+    switch title {
+    case .none:
+      displayedTaskID = nil
+      taskTitle.isHidden = true
+      plainTitle.isHidden = true
+      titleView = nil
+    case .task(let id, let text, let identifier):
+      displayedTaskID = id
+      plainTitle.isHidden = true
+      taskTitle.isHidden = false
+      taskTitle.configure(title: text, identifier: identifier, deferLayout: false)
+      taskTitle.onClick = { [weak self] in
+        guard let self, case .task(let currentID, _, _) = self.titleMode else { return }
+        self.onTaskMenu?(currentID, self.taskTitle)
+      }
+      _ = id
+      titleView = taskTitle
+    case .label(let text, let interactive, let showsChevron):
+      displayedTaskID = nil
+      taskTitle.isHidden = true
+      plainTitle.isHidden = false
+      if plainTitle.title != text { plainTitle.title = text }
+      if plainTitle.font != TaskBreadcrumbStyle.titleFont {
+        plainTitle.font = TaskBreadcrumbStyle.titleFont
+      }
+      plainTitle.textColor = .labelColor
+      plainTitle.leadingSymbol = nil
+      plainTitle.showsChevron = showsChevron
+      plainTitle.isInteractive = interactive
+      plainTitle.haruTip = nil
+      plainTitle.setAccessibilityLabel(text)
+      plainTitle.click = { [weak self] in
+        guard let self, case .label(_, let interactive, _) = self.titleMode, interactive else { return }
+        self.onTitleClick?(self.plainTitle)
+      }
+      titleView = plainTitle
+    }
+
+    if let progress {
+      progressPill.isHidden = false
+      progressPill.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+      progressPill.textColor = .secondaryLabelColor
+      progressPill.leadingSymbol = nil
+      progressPill.showsChevron = false
+      progressPill.isInteractive = false
+      progressPill.click = {}
+      progressPill.setAccessibilityLabel(
+        String(localized: "\(progress.completed) of \(progress.total) tasks completed today"))
+      progressPill.haruTip = .init(title: progress.summary, preferredPlacement: .bottom)
+      progressView = progressPill
+    } else {
+      progressPill.isHidden = true
+      progressView = nil
+    }
+    needsLayout = true
+  }
+
+  /// Live title updates during inline editing avoid invalidating the whole
+  /// breadcrumb bar on every keystroke.
+  func updateLiveTaskTitle(_ title: String, identifier: String?) {
+    guard let displayedTaskID, case .task(let id, _, _) = titleMode, id == displayedTaskID else {
+      return
+    }
+    taskTitle.configure(title: title, identifier: identifier, deferLayout: true)
+    titleMode = .task(id: id, title: title, identifier: identifier)
+  }
+
+  private var titleNaturalWidth: CGFloat {
+    if titleView === taskTitle { return taskTitle.intrinsicContentSize.width }
+    if let button = titleView as? HeaderPillButton {
+      return HeaderPillButton.measureWidth(
+        title: button.title, font: button.font ?? TaskBreadcrumbStyle.titleFont,
+        showsChevron: button.showsChevron)
+    }
+    return 0
+  }
+
+  override func layout() {
+    super.layout()
+    let available = max(0, bounds.width)
+    guard available > 0 else { return }
+    let centerY = controlCenterY
+    let crumbWidths = lastCrumbs.map { TaskBreadcrumbStyle.crumbWidth($0.title) }
+    let count = lastCrumbs.count
+    let ellipsisWidth = TaskBreadcrumbStyle.ellipsisWidth()
+    let separatorStep = TaskBreadcrumbStyle.separatorStep
+    let titleNatural = titleNaturalWidth
+
+    func trailWidth(_ shown: Int) -> CGFloat {
+      guard count > 0 else { return 0 }
+      var total: CGFloat = 0
+      if shown < count { total += ellipsisWidth + separatorStep }
+      for width in crumbWidths.suffix(shown) { total += width + separatorStep }
+      return total
+    }
+    let shownCount: Int
+    if count == 0 {
+      shownCount = 0
+    } else if trailWidth(count) + titleNatural <= available {
+      shownCount = count
+    } else if count > 1 && trailWidth(1) + titleNatural <= available {
+      shownCount = 1
+    } else if trailWidth(count) + min(titleNatural, 120) <= available {
+      shownCount = count
+    } else if count > 1 && trailWidth(1) + min(titleNatural, 120) <= available {
+      shownCount = 1
+    } else {
+      shownCount = 0
+    }
+    let showEllipsis = count > 0 && shownCount < count
+    ellipsis.isHidden = !showEllipsis
+    ellipsisSeparator.isHidden = !showEllipsis
+    var x: CGFloat = 0
+    if showEllipsis {
+      ellipsis.frame = HeaderPlacement.frame(
+        x: x, centerY: centerY, width: ellipsisWidth, height: TaskBreadcrumbStyle.height,
+        scale: pixelScale)
+      ellipsisSeparator.frame = HeaderPlacement.frame(
+        x: x + ellipsisWidth + TaskBreadcrumbStyle.gap, centerY: centerY,
+        width: TaskBreadcrumbStyle.separatorWidth, height: 10, scale: pixelScale)
+      x += ellipsisWidth + separatorStep
+    }
+    let firstVisible = count - shownCount
+    for (index, entry) in crumbEntries.enumerated() {
+      let visible = index >= firstVisible
+      entry.button.isHidden = !visible
+      entry.separator.isHidden = !visible
+      guard visible else { continue }
+      let width = crumbWidths[index]
+      entry.button.frame = HeaderPlacement.frame(
+        x: x, centerY: centerY, width: width, height: TaskBreadcrumbStyle.height,
+        scale: pixelScale)
+      entry.separator.frame = HeaderPlacement.frame(
+        x: x + width + TaskBreadcrumbStyle.gap, centerY: centerY,
+        width: TaskBreadcrumbStyle.separatorWidth, height: 10, scale: pixelScale)
+      x += width + separatorStep
+    }
+    if let titleView {
+      let width = min(titleNatural, max(1, available - x - TaskBreadcrumbStyle.horizontalPadding))
+      titleView.isHidden = false
+      titleView.frame = HeaderPlacement.frame(
+        x: x, centerY: centerY, width: max(1, width), height: TaskBreadcrumbStyle.height,
+        scale: pixelScale)
+      x += max(1, width) + TaskBreadcrumbStyle.horizontalPadding
+    }
+    if let progressView, let progress {
+      let remaining = max(0, available - x - TaskBreadcrumbStyle.horizontalPadding)
+      if remaining > 32 {
+        let short = "\(progress.completed)/\(progress.total)"
+        let text = remaining > 140 && progress.estimated > 0
+          ? short + " · " + formatTaskDuration(progress.estimated) : short
+        let font = progressView.font ?? NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        let natural = HeaderPillButton.measureWidth(title: text, font: font)
+        let width = min(remaining, natural)
+        if progressPill.title != text {
+          progressPill.title = text
+          progressPill.needsDisplay = true
+        }
+        progressView.isHidden = false
+        progressView.frame = HeaderPlacement.frame(
+          x: x, centerY: centerY, width: width, height: TaskBreadcrumbStyle.height,
+          scale: pixelScale)
+      } else {
+        progressView.isHidden = true
+      }
+    }
+    slideIfSplitMoved()
+  }
+
+  /// The split sidebar animation translates the pane; compensate visible
+  /// breadcrumb content so it stays anchored instead of jumping with the pane.
+  private func slideIfSplitMoved() {
+    guard window != nil else { return }
+    let currentWindowX = convert(CGPoint.zero, to: nil).x
+    defer { lastWindowX = currentWindowX }
+    guard let previous = lastWindowX, abs(previous - currentWindowX) > 0.5,
+      window?.isVisible == true, !inLiveResize,
+      NSApp.currentEvent?.type != .leftMouseDragged,
+      !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    else { return }
+    let delta = previous - currentWindowX
+    for view in subviews where !view.isHidden {
+      view.layer?.slideFromPreviousOrigin(delta)
+    }
   }
 }

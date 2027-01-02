@@ -61,7 +61,8 @@ final class TaskWorkspace: DesktopSurface {
     super.viewWillMove(toWindow: newWindow)
   }
 
-  func update(_ w: TaskList) {
+  func update(_ w: TaskList, invalidated invalidation: WorkspaceInvalidation = .all) {
+    w.taskWindow?.workspaceView = self
     if primary == nil {
       let pane = TaskPane(w)
       primary = pane
@@ -89,10 +90,46 @@ final class TaskWorkspace: DesktopSurface {
       secondary = w.secondPane.map(TaskPane.init)
       if let secondary { addSubview(secondary, positioned: .below, relativeTo: divider) }
     }
-    primary?.refresh()
-    secondary?.refresh()
+    if let desktop = w.taskWindow { applyChromeGeometry(desktop.chromeGeometry) }
+    primary?.refresh(invalidation)
+    secondary?.refresh(invalidation)
     if w.accessoryVisible { (accessory?.host as? TaskAccessorySidebar)?.refresh() }
     needsLayout = true
+  }
+
+  var paneViews: [TaskPane] { [primary, secondary].compactMap { $0 } }
+  func pane(for w: TaskList) -> TaskPane? { paneViews.first { $0.w === w } }
+
+  /// Applies a route-preserving invalidation after layout and refreshes the
+  /// shared contextual sidebar when its owning page is visible.
+  func applyCommit(_ invalidation: WorkspaceInvalidation, for w: TaskList) {
+    for pane in paneViews where pane.w === w || (w.sourceLibrary == nil && pane.w === w.secondPane) {
+      pane.commit(invalidation)
+    }
+  }
+
+  /// Forwards the window's shared header axis to every pane navigation bar and
+  /// the contextual sidebar so all controls align to the native traffic lights.
+  func applyChromeGeometry(_ geometry: WindowChromeGeometry) {
+    for pane in paneViews { pane.applyChromeGeometry(geometry) }
+    (accessory?.host as? TaskAccessorySidebar)?.chromeGeometry = geometry
+  }
+
+  /// Window-scoped appearance changes (theme, privacy lock) apply to every
+  /// pane immediately and show/hide native renderers accordingly.
+  func applyAppearance(_ invalidation: WorkspaceInvalidation = [.appearance]) {
+    for pane in paneViews {
+      pane.refresh(invalidation)
+      pane.commit(invalidation)
+    }
+    needsLayout = true
+  }
+
+  func releaseCaches() {
+    for pane in paneViews {
+      pane.pageHost.discardInactive()
+      pane.w.releaseLayoutCaches()
+    }
   }
 
   override func layout() {
@@ -151,7 +188,6 @@ final class TaskWorkspace: DesktopSurface {
     if divider.frame != dividerFrame { divider.frame = dividerFrame }
   }
 }
-
 final class TaskDivider: NSView {
   var resize: ((CGFloat) -> Void)?
   override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
@@ -164,85 +200,28 @@ final class TaskDivider: NSView {
     NSRect(x: 3, y: 0, width: 1, height: bounds.height).fill()
   }
 }
-
-/// Retains native List, Board and Matrix renderers inside their pane. Inactive
-/// views stay mounted for warm reuse but stop drawing, hit testing and
-/// accessibility until the pane activates them again.
-@MainActor final class PaneSurfaceHost: NSView {
-  private(set) weak var activeRenderer: NSView?
-
-  override var isFlipped: Bool { true }
-  override init(frame frameRect: NSRect = .zero) {
-    super.init(frame: frameRect)
-    wantsLayer = true
-    clipsToBounds = true
-  }
-  required init?(coder: NSCoder) { nil }
-
-  func prepare(_ view: NSView, frame: CGRect) {
-    if view.superview !== self {
-      view.removeFromSuperview()
-      view.isHidden = true
-      addSubview(view, positioned: .below, relativeTo: nil)
-    }
-    if view.frame != frame { view.frame = frame }
-  }
-
-  func activate(_ view: NSView) {
-    if let active = activeRenderer, active !== view {
-      active.isHidden = true
-      active.setAccessibilityChildren([])
-    }
-    activeRenderer = view
-    view.isHidden = false
-    view.setAccessibilityChildren(nil)
-  }
-
-  func deactivate(_ view: NSView) {
-    if activeRenderer === view { activeRenderer = nil }
-    view.isHidden = true
-    view.setAccessibilityChildren([])
-  }
-
-  func discardInactive(keeping active: NSView? = nil) {
-    for view in subviews where view !== active { view.removeFromSuperview() }
-    if active == nil { activeRenderer = nil }
-  }
-
-  override func hitTest(_ point: NSPoint) -> NSView? {
-    guard activeRenderer != nil else { return nil }
-    return super.hitTest(point)
-  }
-}
-
 final class TaskPane: DesktopSurface {
   let w: TaskList
-  let rendererHost = PaneSurfaceHost()
-  private let paneID = UUID()
+  let navigationBar: PaneNavigationBar
+  let pageHost: TaskPageHost
   private let stripHost = NSView()
-  private var surface: NSView?
-  private var controller: NSViewController?
-  private var identity = ""
   private var strip: TaskViewStrip?
-  private var header: TaskPaneHeader?
   private var batch: BatchBar?
   private var focus: TaskFocusPresentation?
-  private struct SurfaceEntry {
-    let view: NSView
-    let controller: NSViewController?
-  }
-  private var surfaceCache: [String: SurfaceEntry] = [:]
-  private var surfaceOrder: [String] = []
-  private static let surfaceCacheLimit = 8
-  var currentSurface: NSView? { surface }
-  var currentRenderer: NSView? { rendererHost.activeRenderer }
+  private var lastRoute: TaskPageRoute?
+  private var lastChrome: PaneChromeState?
 
   init(_ w: TaskList) {
     self.w = w
+    let owner = w.sourceLibrary as? TaskList ?? w
+    navigationBar = PaneNavigationBar(w: w, owner: owner)
+    pageHost = TaskPageHost(w: w)
     super.init()
     clipsToBounds = true
-    addSubview(rendererHost)
+    addSubview(pageHost)
+    stripHost.isHidden = true
     addSubview(stripHost)
+    addSubview(navigationBar)
   }
   required init?(coder: NSCoder) { nil }
 
@@ -251,125 +230,40 @@ final class TaskPane: DesktopSurface {
     super.viewWillMove(toWindow: newWindow)
   }
 
+  /// Tears down pane-owned pages and presenter state when the pane leaves its
+  /// window. Renderer and retained-surface caches are released here, not on
+  /// page change.
   func detach() {
-    releaseSurfaceCache()
-    w.taskWindow?.remove(w, owner: paneID)
+    navigationBar.dismissConfiguration(.paneClosed)
+    pageHost.releaseAll()
+    strip?.removeFromSuperview()
+    strip = nil
+    focus = nil
+    batch = nil
+    lastRoute = nil
+    lastChrome = nil
   }
 
-  func releaseSurfaceCache() {
-    for entry in surfaceCache.values {
-      (entry.view as? RetainedSurface)?.deactivate()
-      entry.view.removeFromSuperview()
-    }
-    surfaceCache.removeAll()
-    surfaceOrder.removeAll()
-  }
+  var currentSurface: NSView? { pageHost.currentSurface }
+  var currentRenderer: NSView? { pageHost.activeCollectionRenderer }
+  var rendererHost: PaneSurfaceHost { pageHost.collectionPage.rendererHost }
+  var currentRoute: TaskPageRoute? { pageHost.activeRoute }
+  var currentDetail: TaskDetailView? { pageHost.activeDetailView }
+  var chromeState: PaneChromeState? { lastChrome }
 
-  private func cacheSurface(_ view: NSView, controller: NSViewController?, for key: String) {
-    guard !key.isEmpty else { return }
-    (view as? RetainedSurface)?.deactivate()
-    view.isHidden = true
-    view.setAccessibilityHidden(true)
-    // Retained surfaces stay mounted so window attachment (calendar
-    // connection, title fields, viewport binders) is not torn down and rebuilt
-    // on every switch. Other surfaces detach to stop their model subscriptions.
-    if !(view is RetainedSurface) {
-      view.removeFromSuperview()
-    }
-    surfaceCache[key] = SurfaceEntry(view: view, controller: controller)
-    surfaceOrder.removeAll { $0 == key }
-    surfaceOrder.append(key)
-    while surfaceOrder.count > Self.surfaceCacheLimit {
-      let evicted = surfaceOrder.removeFirst()
-      if let entry = surfaceCache.removeValue(forKey: evicted) {
-        (entry.view as? RetainedSurface)?.deactivate()
-        entry.view.removeFromSuperview()
-      }
-    }
-  }
-
-  private func makeSurface() -> NSView? {
-    let detail = w.showsTaskDetail ? w.item(w.selected) : nil
-    let habit = w.selectedHabit
-    if let habit { return HabitDetail(w: w, record: habit) }
-    if let detail { return TaskDetailView(w: w, row: detail) }
-    if let root = w.graphFocus { return GraphSheet(w: w, focus: root, projection: .all) }
-    if w.scope == .trash && w.group.isEmpty { return HaruTrashView(w: w) }
-    if w.scope == .habits { return HabitTracker(w: w, count: bounds.width < 440 ? 1 : bounds.width < 680 ? 3 : 7) }
-    if w.scope == .habitHistory { return HabitHistory(w: w) }
-    if w.scope == .sessionHistory { return SessionHistory(w: w) }
-    guard !w.isHistory && w.scope != .trash else { return nil }
-    switch w.paneLayout {
-    case .calendar: return CalendarPanel(w: w, calendar: w.workspaceCalendar)
-    case .projects: return ProjectPortfolio(w: w)
-    case .overview:
-      return w.currentProject.map { ProjectOverviewCanvas(w: w, project: $0) }
-    case .timeline, .graph:
-      guard let mode = w.paneLayout.reviewMode else { return nil }
-      let review = TaskReview(w: w, mode: mode) { [weak w] in w?.selected = $0.id }
-      controller = review
-      return review.view
-    default: return nil
-    }
-  }
-
-  private func computedHeaderFrame() -> CGRect? {
-    guard let window, bounds.width > 0 else { return nil }
-    let paneOrigin = convert(bounds, to: nil).minX
-    let padding = w.sourceLibrary == nil
-      ? TaskHeaderLayout(windowWidth: window.frame.width).padding(at: paneOrigin) : 0
-    return CGRect(x: padding + 16, y: 0, width: max(0, bounds.width - padding - 32), height: 44)
-  }
-
-  func refresh() {
+  func refresh(_ invalidation: WorkspaceInvalidation = .all) {
     if w.selecting && (w.searchActive || w.editingRowID != nil) { w.endSelection() }
-    let detail = w.showsTaskDetail ? w.item(w.selected) : nil
-    let habit = w.selectedHabit
-    let key = [w.viewKey, w.paneLayout.rawValue, w.scope.rawValue, w.graphFocus?.uuidString,
-      detail?.id.uuidString, habit?.id].compactMap { $0 }.joined(separator: "|")
-    var surfaceChanged = false
-    if identity != key {
-      let previousIdentity = identity
-      if let old = surface {
-        cacheSurface(old, controller: controller, for: previousIdentity)
-      }
-      identity = key
-      surfaceChanged = true
-      controller = nil
-      if let cached = surfaceCache.removeValue(forKey: key) {
-        surfaceOrder.removeAll { $0 == key }
-        surface = cached.view
-        controller = cached.controller
-      } else {
-        surface = makeSurface()
-      }
-      if let surface {
-        if surface.superview !== self {
-          addSubview(surface, positioned: .below, relativeTo: nil)
-        }
-        surface.isHidden = false
-        surface.setAccessibilityHidden(false)
-        (surface as? RetainedSurface)?.activate()
-        (surface as? TaskDetailView)?.refresh()
-      }
-    }
-    if !surfaceChanged { (surface as? TaskDetailView)?.refresh() }
-    let needsHeader = !w.usesCollectionToolbar || detail != nil || habit != nil
-    let wasHeaderHidden = header?.isHidden ?? true
-    if needsHeader && header == nil { header = TaskPaneHeader(w); addSubview(header!) }
-    header?.isHidden = !needsHeader
-    if needsHeader {
-      if let frame = computedHeaderFrame(), header?.frame != frame { header?.frame = frame }
-      header?.update()
-      // Header layout settles in the display pass. Forcing layoutSubtree on
-      // first reveal charged navigation for the breadcrumb/pill measurement.
-      if wasHeaderHidden { header?.needsLayout = true }
-    }
-    let needsStrip = w.canUseViews && w.graphFocus == nil && detail == nil && habit == nil
+    let route = w.resolvedPageRoute
+    let chrome = w.paneChromeState(for: route)
+    let routeChanged = route != lastRoute
+    let chromeChanged = routeChanged || chrome != lastChrome
+    lastRoute = route
+    lastChrome = chrome
+    let needsStrip = chrome.capabilities.showsViewStrip
     if needsStrip && strip == nil {
       // Toggle visibility on a plain host. TaskViewStrip rebuilds its pills in
-      // isHidden.didSet, which made every Projects→Calendar transition pay for
-      // rebuilding and unhiding the strip during the workspace commit.
+      // isHidden.didSet, which made every destination switch pay for rebuilding
+      // the strip during the workspace commit.
       let view = TaskViewStrip(w: w)
       view.autoresizingMask = [.width, .height]
       view.frame = stripHost.bounds
@@ -377,21 +271,44 @@ final class TaskPane: DesktopSurface {
       strip = view
     }
     stripHost.isHidden = !needsStrip
-    if surfaceChanged, let surface, bounds.width > 0 {
-      let top: CGFloat = needsStrip ? 76 : 44
-      surface.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bounds.height - top))
+    if needsStrip, let strip, strip.frame != stripHost.bounds, !stripHost.bounds.isEmpty {
+      strip.frame = stripHost.bounds
     }
-    let selecting = w.selecting && !w.selection.isEmpty && w.scope != .trash
-    if selecting && batch == nil { batch = BatchBar(w: w); addSubview(batch!) }
-    batch?.isHidden = !selecting
+    pageHost.prepare(route: route, invalidated: invalidation)
+    updateBatchBar()
     if w.focusRequest != nil && w.focusRequest != .manageActiveSession && focus == nil {
       focus = TaskFocusPresentation(w, in: self) { [weak self] in self?.focus = nil }
     }
-    if let desktop = w.taskWindow {
-      if w.sourceLibrary == nil { desktop.primaryDetail = surface as? TaskDetailView }
-      else { desktop.secondaryDetail = surface as? TaskDetailView }
+    applyGeometry()
+    if chromeChanged || invalidation.contains(.route) || invalidation.contains(.chrome) {
+      navigationBar.apply(chrome)
+      navigationBar.layout()
     }
     needsLayout = true
+  }
+
+  /// Applied after layout has settled so native renderer swaps and selection
+  /// refreshes see the final pane size.
+  func commit(_ invalidation: WorkspaceInvalidation) {
+    let route = lastRoute ?? w.resolvedPageRoute
+    pageHost.commit(route: route, invalidated: invalidation)
+    applyGeometry()
+  }
+
+  /// Route-preserving invalidation used for selection, inspector and pointer
+  /// updates. Chrome and page ownership are left untouched.
+  func apply(_ invalidation: WorkspaceInvalidation) {
+    if invalidation.intersects([
+      .route, .chrome, .navigation, .navigationSelection, .taskRows, .presentation, .appearance, .geometry,
+    ]) {
+      refresh(invalidation)
+    } else if invalidation.contains(.selection) {
+      updateBatchBar()
+      pageHost.apply(invalidation)
+      needsLayout = true
+    } else {
+      pageHost.apply(invalidation)
+    }
   }
 
   override func layout() {
@@ -399,19 +316,78 @@ final class TaskPane: DesktopSurface {
       WorkspaceTransitionMetrics.paneLayouts += 1
     #endif
     super.layout()
-    guard window != nil, let desktop = w.taskWindow else { return }
-    let rect = convert(bounds, to: desktop)
-    if rendererHost.frame != bounds { rendererHost.frame = bounds }
-    if w.sourceLibrary == nil { desktop.leftHost = self } else { desktop.rightHost = self }
-    if w.sourceLibrary == nil { desktop.primaryDetail = surface as? TaskDetailView } else { desktop.secondaryDetail = surface as? TaskDetailView }
-    desktop.place(w, in: rect, owner: paneID, taskPane: self)
-    if let frame = computedHeaderFrame(), header?.frame != frame { header?.frame = frame }
-    stripHost.frame = CGRect(x: 16, y: 44, width: max(0, bounds.width - 32), height: 32)
-    if let strip, strip.frame != stripHost.bounds { strip.frame = stripHost.bounds }
-    let top: CGFloat = stripHost.isHidden ? 44 : 76
-    surface?.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(0, bounds.height - top))
-    let width = min(bounds.width - 32, 440)
-    batch?.frame = CGRect(x: (bounds.width - width) / 2, y: bounds.height - 60, width: width, height: 44)
+    applyGeometry()
+  }
+
+  func applyChromeGeometry(_ geometry: WindowChromeGeometry) {
+    if navigationBar.chromeGeometry != geometry {
+      navigationBar.chromeGeometry = geometry
+    }
+  }
+
+  private func updateBatchBar() {
+    let selecting = w.selecting && !w.selection.isEmpty && w.scope != .trash
+    if selecting && batch == nil {
+      batch = BatchBar(w: w)
+      addSubview(batch!)
+    }
+    batch?.isHidden = !selecting
+  }
+
+  private func layoutEnvironment() -> PaneLayoutEnvironment {
+    let originX = convert(CGPoint.zero, to: nil).x
+    let width = window?.contentView?.bounds.width ?? window?.frame.width ?? bounds.width
+    return PaneLayoutEnvironment(
+      windowWidth: width, paneOriginX: originX, isPrimaryPane: w.sourceLibrary == nil)
+  }
+
+  private func applyGeometry() {
+    guard bounds.width > 0, bounds.height > 0 else { return }
+    let chrome = lastChrome ?? w.paneChromeState(for: w.resolvedPageRoute)
+    let environment = layoutEnvironment()
+    let geometry = PaneLayout.resolve(bounds: bounds, chrome: chrome, environment: environment)
+    let inset = PaneLayout.leadingInset(for: environment)
+    if navigationBar.leadingInset != inset {
+      navigationBar.leadingInset = inset
+      navigationBar.needsLayout = true
+    }
+    if navigationBar.frame != geometry.navigation {
+      navigationBar.frame = geometry.navigation
+      navigationBar.needsLayout = true
+    }
+    if let frame = geometry.viewStrip {
+      if stripHost.frame != frame { stripHost.frame = frame }
+      if let strip, strip.frame != stripHost.bounds, !stripHost.bounds.isEmpty {
+        strip.frame = stripHost.bounds
+      }
+    }
+    if pageHost.frame != geometry.content {
+      pageHost.frame = geometry.content
+    }
+    pageHost.layoutPages()
+    if let batch {
+      let width = min(bounds.width - 32, 440)
+      let frame = CGRect(x: (bounds.width - width) / 2, y: bounds.height - 60, width: width, height: 44)
+      if batch.frame != frame { batch.frame = frame }
+    }
+  }
+
+  func focusAnchor(for id: UUID) -> CGPoint? {
+    pageHost.collectionPage.focusAnchor(for: id, in: self)
+  }
+
+  func handleKey(_ event: NSEvent) -> Bool {
+    if let detail = pageHost.activeDetailView, detail.window != nil {
+      return detail.handle(event)
+    }
+    guard w.ownsKeyboard, w.panel == nil, w.editingRowID == nil, !w.searchActive else { return false }
+    if [36, 48, 49].contains(event.keyCode),
+      window?.firstResponder is AppKitTaskCell || window?.firstResponder is NSButton
+    {
+      return false
+    }
+    if navigationBar.handleKey(event) { return true }
+    return pageHost.collectionPage.mode == .list && w.handleKey(event)
   }
 }
 
@@ -437,6 +413,8 @@ final class TaskDetailView: DesktopSurface, RetainedSurface {
   private var modelChange: AnyCancellable?
   private var layoutScheduled = false
   private var previous: Todo
+  var pendingRestorationOffset: CGFloat?
+  var readingOffset: CGFloat { scroll.contentView.bounds.origin.y }
 
   init(w: TaskList, row: Todo) {
     self.w = w
@@ -716,6 +694,13 @@ final class TaskDetailView: DesktopSurface, RetainedSurface {
       x: 0, y: 0,
       width: documentWidth,
       height: totalHeight)
+    if let offset = pendingRestorationOffset {
+      pendingRestorationOffset = nil
+      let maxY = max(0, document.frame.height - scroll.contentSize.height)
+      let y = max(0, min(offset, maxY))
+      scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+      scroll.reflectScrolledClipView(scroll.contentView)
+    }
   }
 
   func handle(_ event: NSEvent) -> Bool {

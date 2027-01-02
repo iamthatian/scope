@@ -371,7 +371,7 @@ import SwiftUI
         func verifySurface(_ layout: TaskLayout) {
           let desktop = window.contentView as! TaskWindowContent
           let onScreen = allViews(desktop).filter { !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty }
-          precondition(onScreen.filter { $0 is TaskToolbar }.count == 1)
+          precondition(onScreen.filter { $0 is PaneNavigationBar }.count == 1)
           let surfaces = onScreen.filter { $0 is BoardRoot || $0 is TaskListTable || $0 is PriorityMatrix }
           precondition(surfaces.count == 1)
           switch layout {
@@ -441,7 +441,7 @@ import SwiftUI
           }
           if check == "surfaces" || check == "surfaceActions" {
             let desktop = window.contentView as! TaskWindowContent
-            let toolbar = desktop.subviews.compactMap { $0 as? TaskToolbar }.first!
+            let toolbar = allViews(desktop).compactMap { $0 as? PaneNavigationBar }.first!
             func visibleButton(_ name: String) -> NSButton {
               toolbar.subviews.compactMap { $0 as? NSButton }
                 .first { !$0.isHidden && $0.accessibilityLabel() == name }!
@@ -501,7 +501,7 @@ import SwiftUI
             let hit = desktop.hitTest(cell.convert(CGPoint(x: 125, y: cell.bounds.midY), to: nil))
             precondition(hit === cell)
             precondition((cell.accessibilityChildren()?.count ?? 0) > 4)
-            for surface in allViews(desktop) where surface is TaskToolbar || surface is TaskListTable ||
+            for surface in allViews(desktop) where surface is PaneNavigationBar || surface is TaskListTable ||
               surface is PriorityMatrix || surface is BoardRoot {
               precondition(!views(surface).contains { String(describing: type(of: $0)).contains("Hosting") })
             }
@@ -542,7 +542,7 @@ import SwiftUI
             w.layout = .board
             pump(0.3)
             precondition(boards().count == 1)
-            let toolbar = desktop.subviews.compactMap { $0 as? TaskToolbar }.first!
+            let toolbar = allViews(desktop).compactMap { $0 as? PaneNavigationBar }.first!
             let display = toolbar.subviews.compactMap { $0 as? BoardButton }.first { $0.accessibilityLabel() == "Display" }!
             display.performClick(nil)
             pressPopoverControl("Columns")

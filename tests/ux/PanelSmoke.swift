@@ -160,7 +160,7 @@ func checkSuggestionSurface() -> Bool {
   func settle(_ delay: Double = 0.25) { RunLoop.main.run(until: Date(timeIntervalSinceNow: delay)) }
   func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
   settle()
-  let toolbar = desktop.subviews.compactMap { $0 as? TaskToolbar }.first!
+  let toolbar = descendants(desktop).compactMap { $0 as? PaneNavigationBar }.first!
   let anchor = toolbar.subviews.compactMap { $0 as? BoardButton }.first { $0.accessibilityLabel() == "Display" }!
   let frame = toolbar.frame
   let presenter = toolbar.display
@@ -241,7 +241,7 @@ func checkSuggestionSurface() -> Bool {
       desktop.layoutSubtreeIfNeeded()
     }
     precondition(model.layout == layout && button.state == .on)
-    precondition(toolbar.superview === desktop && !toolbar.isHidden && toolbar.frame == frame)
+    precondition(toolbar.superview != nil && !toolbar.isHiddenOrHasHiddenAncestor && toolbar.frame == frame)
     precondition(presenter.anchor === anchor && presenter.popover === pop && presenter.isPresented)
     precondition(pop.contentViewController === controller && pop.targetSize.width == 316)
     if [.graph, .calendar, .matrix].contains(layout) { precondition(pop.targetSize.height < height) }
@@ -284,12 +284,12 @@ func checkSuggestionSurface() -> Bool {
   precondition(!window.interaction.nativeTracking)
   model.toggleSplit()
   settle()
-  let bars = desktop.subviews.compactMap { $0 as? TaskToolbar }.filter { !$0.isHidden }
+  let bars = descendants(desktop).compactMap { $0 as? PaneNavigationBar }
+    .filter { !$0.isHiddenOrHasHiddenAncestor }
   precondition(bars.count == 2)
-  // The secondary model is on the leading side in a mirrored split.
-  let host = desktop.rightHost!
-  let center = desktop.convert(host.bounds, from: host).midX
-  let secondary = bars.first { $0.frame.minX <= center && $0.frame.maxX >= center }!
+  let panes = descendants(desktop).compactMap { $0 as? TaskPane }
+  let secondaryPane = panes.first { $0.w === model.secondPane }!
+  let secondary = descendants(secondaryPane).compactMap { $0 as? PaneNavigationBar }.first!
   let secondAnchor = secondary.subviews.compactMap { $0 as? BoardButton }.first { $0.accessibilityLabel() == "Display" }!
   secondAnchor.performClick(nil)
   settle()

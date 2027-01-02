@@ -2031,7 +2031,7 @@ import SwiftUI
     w.selected = nil
     w.highlighted = nil
 
-    let toolbar = TaskToolbar(w: w, owner: w)
+    let toolbar = PaneNavigationBar(w: w, owner: w)
     toolbar.frame = CGRect(x: 0, y: 0, width: 1024, height: 44)
     func hasSessionControl() -> Bool {
       toolbar.update()

@@ -89,7 +89,7 @@ import AppKit
   @discardableResult
   func sample(checkDestination: Bool) -> Bool {
     var ok = true
-    let allToolbars = workspaceDescendants(desktop).compactMap { $0 as? TaskToolbar }
+    let allNavigationBars = workspaceDescendants(desktop).compactMap { $0 as? PaneNavigationBar }
     for pane in panes where pane.window === desktop.window && pane.window != nil {
       let paneRect = pane.convert(pane.bounds, to: desktop)
       guard !paneRect.isEmpty else { continue }
@@ -99,12 +99,9 @@ import AppKit
       let surface = pane.currentSurface.flatMap {
         !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty ? $0 : nil
       }
-      let headers = workspaceDescendants(pane).compactMap { $0 as? TaskPaneHeader }.filter {
-        !$0.isHiddenOrHasHiddenAncestor && !$0.visibleRect.isEmpty
-      }
-      let toolbars = allToolbars.filter { toolbar in
-        guard !toolbar.isHiddenOrHasHiddenAncestor, !toolbar.visibleRect.isEmpty else { return false }
-        let rect = toolbar.convert(toolbar.bounds, to: desktop)
+      let navigationBars = allNavigationBars.filter { bar in
+        guard !bar.isHiddenOrHasHiddenAncestor, !bar.visibleRect.isEmpty else { return false }
+        let rect = bar.convert(bar.bounds, to: desktop)
         return abs(rect.minX - paneRect.minX) < 2 && abs(rect.minY - paneRect.minY) < 2
       }
       if native.count > 1 {
@@ -118,15 +115,16 @@ import AppKit
         ok = false
         record("native renderer overlapped pane surface")
       }
-      if toolbars.count > 1 {
+      if navigationBars.count > 1 {
         competingHeaders += 1
         ok = false
-        record("multiple visible toolbars for one pane")
+        record("multiple visible navigation bars for one pane")
       }
-      if toolbars.count + headers.count > 1 {
+      let barOK = navigationBars.count == 1 && navigationBars[0].bounds.width > 100
+      if !barOK {
         competingHeaders += 1
         ok = false
-        record("competing pane toolbar and pane header")
+        record("persistent pane navigation bar missing or invalid: \(navigationBars.count)")
       }
       guard checkDestination else { continue }
       let expected = workspaceExpectedKind(pane.w)
@@ -140,18 +138,16 @@ import AppKit
         case TaskLayout.matrix.rawValue: typeOK = native.first is PriorityMatrix
         default: typeOK = false
         }
-        matches = typeOK && surface == nil && toolbars.count == 1 && headers.isEmpty
+        matches = typeOK && surface == nil && barOK
       } else if expected == "calendar" {
-        // Calendar keeps the collection toolbar and view strip above its surface.
-        matches = surface.map(workspaceSurfaceKind) == "calendar" && native.isEmpty
-          && toolbars.count == 1 && headers.isEmpty
+        matches = surface.map(workspaceSurfaceKind) == "calendar" && native.isEmpty && barOK
       } else if expected == "review" {
-        matches = surface != nil && native.isEmpty && toolbars.isEmpty && headers.count == 1
+        matches = surface != nil && native.isEmpty && barOK
       } else if expected != "none" {
         matches = surface != nil && workspaceSurfaceKind(surface!) == expected
-          && native.isEmpty && toolbars.isEmpty && headers.count == 1
+          && native.isEmpty && barOK
       } else {
-        matches = native.isEmpty && surface == nil && toolbars.isEmpty
+        matches = native.isEmpty && surface == nil && barOK
       }
       if !matches {
         staleDestinationSamples += 1
@@ -161,7 +157,7 @@ import AppKit
           let rect = raw?.frame ?? .zero
           let visible = raw?.visibleRect ?? .zero
           let rawKind = raw.map(workspaceSurfaceKind) ?? "nil"
-          record("[\(context)] pane=\(ObjectIdentifier(pane)) panes=\(panes.count) expected=\(expected) native=\(native.count) surface=\(surface.map { workspaceSurfaceKind($0) } ?? "nil") rawSurface=\(rawKind) hidden=\(hidden) frame=\(rect) visible=\(visible) toolbars=\(toolbars.count) headers=\(headers.count) rect=\(paneRect)")
+          record("[\(context)] pane=\(ObjectIdentifier(pane)) panes=\(panes.count) expected=\(expected) native=\(native.count) surface=\(surface.map { workspaceSurfaceKind($0) } ?? "nil") rawSurface=\(rawKind) hidden=\(hidden) frame=\(rect) visible=\(visible) bars=\(navigationBars.count) rect=\(paneRect)")
         }
         if native.isEmpty && surface == nil && expected != "none" { missingContentSamples += 1 }
         ok = false
@@ -540,6 +536,10 @@ import AppKit
     }
     precondition(probe.mixedDestinationFrames == 0 && probe.competingHeaders == 0,
       "Display cadence probe observed a mixed or competing frame")
+
+    WindowChromeIntegrationChecks.run(window: window, desktop: desktop, model: model) {
+      settle($0)
+    }
 
     let p95 = WorkspaceTransitionMetrics.percentile(WorkspaceTransitionMetrics.preparationTimes, 0.95)
     print(String(format: "PASS workspace transitions (mixed=0 competing=0 stale=0 renderers=0 sidebarReloads=0 prepP95=%.2fms)",

@@ -6,8 +6,8 @@ import Foundation
 /// Typed invalidation categories for the native Tasks workspace.
 ///
 /// Each category names a boundary that can be refreshed without reconciling
-/// unrelated surfaces. Geometry and drag projection in particular must never
-/// escalate to a full workspace refresh or a navigation-tree reload.
+/// unrelated surfaces. Selection and pointer updates never escalate to header
+/// or page reconciliation; a page transition is represented by `.route`.
 struct WorkspaceInvalidation: OptionSet, Hashable, Sendable {
   let rawValue: UInt32
 
@@ -23,14 +23,20 @@ struct WorkspaceInvalidation: OptionSet, Hashable, Sendable {
   /// Presentation-only section disclosure. Reconciles the owning list
   /// renderer without touching storage, navigation or workspace chrome.
   static let disclosure = Self(rawValue: 1 << 9)
+  /// The resolved page destination of a pane changed.
+  static let route = Self(rawValue: 1 << 10)
+  /// Navigation bar content (breadcrumbs, title, contextual actions) changed.
+  static let chrome = Self(rawValue: 1 << 11)
 
   static let all: Self = [
-    .navigation, .navigationSelection, .taskRows, .selection, .inspector, .presentation, .geometry, .appearance, .dragProjection,
-    .disclosure,
+    .navigation, .navigationSelection, .route, .chrome, .taskRows, .selection, .inspector, .presentation, .geometry,
+    .appearance, .dragProjection, .disclosure,
   ]
 
   /// Categories that can change a pane's model-facing surface identity.
-  static let content: Self = [.navigation, .navigationSelection, .taskRows, .selection, .inspector, .presentation]
+  static let content: Self = [
+    .navigation, .navigationSelection, .route, .chrome, .taskRows, .selection, .inspector, .presentation,
+  ]
 
   /// Rendering categories that never need workspace or navigation reconciliation.
   static let surfaceOnly: Self = [.geometry, .dragProjection, .appearance, .disclosure]
@@ -42,19 +48,23 @@ struct WorkspaceInvalidation: OptionSet, Hashable, Sendable {
 
 #if TASKS && os(macOS)
   extension TaskWorkspace {
-    /// Scoped workspace reconciliation. Navigation, rows and appearance still
-    /// use the full pane lifecycle; selection and inspector updates only touch
-    /// the panes that own the view and the contextual sidebar.
+    /// Scoped workspace reconciliation. Route, navigation, row and appearance
+    /// updates refresh pane chrome and pages; selection, inspector, disclosure
+    /// and pointer updates only reach the affected panes and contextual sidebar.
     func applyInvalidation(_ invalidation: WorkspaceInvalidation, for w: TaskList) {
-      if invalidation.intersects([.navigation, .navigationSelection, .taskRows, .appearance]) {
-        update(w)
+      if invalidation.intersects([
+        .route, .chrome, .navigation, .navigationSelection, .taskRows, .presentation, .appearance, .geometry,
+      ]) {
+        if w.sourceLibrary == nil {
+          update(w, invalidated: invalidation)
+        } else {
+          pane(for: w)?.refresh(invalidation)
+          needsLayout = true
+        }
         return
       }
-      if invalidation.contains(.selection) {
-        for pane in subviews.compactMap({ $0 as? TaskPane })
-        where pane.w === w || pane.w === w.secondPane {
-          pane.refresh()
-        }
+      for pane in paneViews where pane.w === w || (w.sourceLibrary == nil && pane.w === w.secondPane) {
+        pane.apply(invalidation)
       }
       if invalidation.intersects([.selection, .inspector]), !w.showsTaskDetail,
         let sidebar = descendantSidebar(in: self)

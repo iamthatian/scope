@@ -641,6 +641,9 @@ final class TaskPropertyRowView: UIView {
 #if os(macOS)
 final class TaskMetadataFooterView: NSView {
   private let dateLabel = NSTextField(labelWithString: "")
+  private var renderedDay: Date?
+  private var renderedShortYear: Bool?
+  private var renderedHelp = ""
 
   init(created: Date?, accessories: [TaskInspectorIconButton]) {
     super.init(frame: .zero)
@@ -673,12 +676,23 @@ final class TaskMetadataFooterView: NSView {
   func updateCreated(_ created: Date?) {
     dateLabel.isHidden = created == nil
     guard let created else { return }
-    let short = Calendar.current.isDate(created, equalTo: .now, toGranularity: .year)
-    let day = short
-      ? created.formatted(.dateTime.month().day())
-      : created.formatted(date: .abbreviated, time: .omitted)
-    dateLabel.stringValue = String(localized: "Created \(day)")
-    dateLabel.setAccessibilityHelp(created.formatted(date: .long, time: .shortened))
+    let calendar = Calendar.current
+    let dayStart = calendar.startOfDay(for: created)
+    let short = calendar.isDate(created, equalTo: .now, toGranularity: .year)
+    if renderedDay != dayStart || renderedShortYear != short {
+      renderedDay = dayStart
+      renderedShortYear = short
+      let day = short
+        ? created.formatted(.dateTime.month().day())
+        : created.formatted(date: .abbreviated, time: .omitted)
+      let title = String(localized: "Created \(day)")
+      if dateLabel.stringValue != title { dateLabel.stringValue = title }
+    }
+    let help = created.formatted(date: .long, time: .shortened)
+    if renderedHelp != help {
+      renderedHelp = help
+      dateLabel.setAccessibilityHelp(help)
+    }
   }
 
   required init?(coder: NSCoder) { nil }
@@ -690,6 +704,9 @@ final class TaskMetadataFooterView: NSView {
 #else
 final class TaskMetadataFooterView: UIView {
   private let dateLabel = UILabel()
+  private var renderedDay: Date?
+  private var renderedShortYear: Bool?
+  private var renderedHelp = ""
 
   init(created: Date?, accessories: [TaskInspectorIconButton]) {
     super.init(frame: .zero)
@@ -724,12 +741,23 @@ final class TaskMetadataFooterView: UIView {
   func updateCreated(_ created: Date?) {
     dateLabel.isHidden = created == nil
     guard let created else { return }
-    let short = Calendar.current.isDate(created, equalTo: .now, toGranularity: .year)
-    let day = short
-      ? created.formatted(.dateTime.month().day())
-      : created.formatted(date: .abbreviated, time: .omitted)
-    dateLabel.text = String(localized: "Created \(day)")
-    dateLabel.accessibilityHint = created.formatted(date: .long, time: .shortened)
+    let calendar = Calendar.current
+    let dayStart = calendar.startOfDay(for: created)
+    let short = calendar.isDate(created, equalTo: .now, toGranularity: .year)
+    if renderedDay != dayStart || renderedShortYear != short {
+      renderedDay = dayStart
+      renderedShortYear = short
+      let day = short
+        ? created.formatted(.dateTime.month().day())
+        : created.formatted(date: .abbreviated, time: .omitted)
+      let title = String(localized: "Created \(day)")
+      if dateLabel.text != title { dateLabel.text = title }
+    }
+    let help = created.formatted(date: .long, time: .shortened)
+    if renderedHelp != help {
+      renderedHelp = help
+      dateLabel.accessibilityHint = help
+    }
   }
 
   required init?(coder: NSCoder) { nil }
