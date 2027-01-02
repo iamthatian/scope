@@ -242,6 +242,19 @@ import AppKit
     run("L05", "• Alpha\n• Beta", 3, 2, nil, enter)
     run("L07", "• Alpha\n• Beta", 7) { $0.deleteForward(nil) }
     run("L09", "1. Alpha\n2. Beta", 5) { enter($0); $0.undo(nil) }
+    run("L11", "• Alpha\n• Beta", 5) { $0.doCommand(by: #selector(NSResponder.insertLineBreak(_:))) }
+    run("L11-return", "• Alp\u{2028}ha\n• Beta", 7, 0, nil, enter)
+    run("L11-indent", "• Parent\n• Alp\u{2028}ha", 16) { $0.insertTab(nil) }
+    run("L11-lift", "• Parent\n  • Alp\u{2028}ha", 18) { $0.insertBacktab(nil) }
+    run("L02-second", "• Alpha\n• Beta", 10) { back($0); back($0) }
+    for stage in ["split", "undo", "redo"] {
+      run("L09-\(stage)", "9. Alpha\n10. Beta", 4, 2) { view in
+        enter(view)
+        if stage != "split" { view.undo(nil) }
+        if stage == "redo" { view.redo(nil) }
+      }
+    }
+    run("L05-nested", "• Parent\n  9. Alpha\n  10. Beta\n• End", 15, 2, nil, enter)
     run("H06", "abcdef", 3, 0, "heading") { $0.doCommand(by: #selector(NSResponder.insertLineBreak(_:))) }
     run("H07", "abcdef", 3, 0, "heading", enter)
     run("P01", "abcdef", 3, 0, "fence") { paste($0, "xx", plain: true) }

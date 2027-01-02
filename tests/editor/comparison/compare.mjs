@@ -21,9 +21,10 @@ for (const line of readFileSync(process.argv[2], 'utf8').trim().split('\n')) {
 const results = {}
 const p = text => '<p>' + text + '</p>'
 const item = text => '<li>' + p(text) + '</li>'
-const list = (ordered, items) => {
+const list = (ordered, items, start = 1) => {
   const tag = ordered ? 'ol' : 'ul'
-  return '<' + tag + '>' + items.map(item).join('') + '</' + tag + '>'
+  const attrs = start === 1 ? '' : ' start="' + start + '"'
+  return '<' + tag + attrs + '>' + items.map(item).join('') + '</' + tag + '>'
 }
 const code = text => '<pre><code class="language-swift">' + text + '</code></pre>'
 
@@ -101,6 +102,21 @@ run('L04', nested('Beta'), 1, 0, 'Backspace')
 run('L05', bullets, 0, 1, 'Enter', 2)
 run('L07', bullets, 0, 5, 'Delete')
 run('L09', list(true, ['Alpha', 'Beta']), 0, 2, ({ key, editor }) => { key('Enter'); assert(editor.commands.undo()) })
+run('L11', bullets, 0, 3, 'Shift-Enter')
+const continued = 'Alp<br>ha'
+run('L11-return', list(false, [continued, 'Beta']), 0, 5, 'Enter')
+run('L11-indent', list(false, ['Parent', continued]), 1, 5, 'Tab')
+run('L11-lift', '<ul><li>' + p('Parent') + list(false, [continued]) + '</li></ul>', 1, 5, 'Shift-Tab')
+run('L02-second', bullets, 1, 0, ({ key }) => { key('Backspace'); key('Backspace') })
+const nine = list(true, ['Alpha', 'Beta'], 9)
+for (const stage of ['split', 'undo', 'redo']) {
+  run('L09-' + stage, nine, 0, 1, ({ key, editor }) => {
+    key('Enter')
+    if (stage !== 'split') assert(editor.commands.undo())
+    if (stage === 'redo') assert(editor.commands.redo())
+  }, 2)
+}
+run('L05-nested', '<ul><li>' + p('Parent') + nine + '</li>' + item('End') + '</ul>', 1, 1, 'Enter', 2)
 run('H06', heading, 0, 3, 'Shift-Enter')
 run('H07', heading, 0, 3, 'Enter')
 const paste = text => ({ view }) => assert(view.pasteText(text, new window.Event('paste')))

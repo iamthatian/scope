@@ -6,6 +6,15 @@
   "L05": {"haru": {"caret": 6, "length": 0, "marks": [], "text": "• A\n• ha\n• Beta"}, "tiptap": {"text": "• A\n• ha\n• Beta", "caret": 6, "length": 0, "marks": []}},
   "L07": {"haru": {"caret": 7, "length": 0, "marks": [], "text": "• AlphaBeta"}, "tiptap": {"text": "• AlphaBeta", "caret": 7, "length": 0, "marks": []}},
   "L09": {"haru": {"caret": 5, "length": 0, "marks": [], "text": "1. Alpha\n2. Beta"}, "tiptap": {"text": "1. Alpha\n2. Beta", "caret": 5, "length": 0, "marks": []}},
+  "L11": {"haru": {"caret": 6, "length": 0, "marks": [], "text": "• Alp ha\n• Beta"}, "tiptap": {"text": "• Alp ha\n• Beta", "caret": 6, "length": 0, "marks": []}},
+  "L11-return": {"haru": {"caret": 10, "length": 0, "marks": [], "text": "• Alp h\n• a\n• Beta"}, "tiptap": {"text": "• Alp h\n• a\n• Beta", "caret": 10, "length": 0, "marks": []}},
+  "L11-indent": {"haru": {"caret": 18, "length": 0, "marks": [], "text": "• Parent\n  • Alp ha"}, "tiptap": {"text": "• Parent\n  • Alp ha", "caret": 18, "length": 0, "marks": []}},
+  "L11-lift": {"haru": {"caret": 16, "length": 0, "marks": [], "text": "• Parent\n• Alp ha"}, "tiptap": {"text": "• Parent\n• Alp ha", "caret": 16, "length": 0, "marks": []}},
+  "L02-second": {"haru": {"caret": 7, "length": 0, "marks": [], "text": "• AlphaBeta"}, "tiptap": {"text": "• AlphaBeta", "caret": 7, "length": 0, "marks": []}},
+  "L09-split": {"haru": {"caret": 9, "length": 0, "marks": [], "text": "9. A\n10. ha\n11. Beta"}, "tiptap": {"text": "9. A\n10. ha\n11. Beta", "caret": 9, "length": 0, "marks": []}},
+  "L09-undo": {"haru": {"caret": 4, "length": 2, "marks": [], "text": "9. Alpha\n10. Beta"}, "tiptap": {"text": "9. Alpha\n10. Beta", "caret": 4, "length": 2, "marks": []}},
+  "L09-redo": {"haru": {"caret": 9, "length": 0, "marks": [], "text": "9. A\n10. ha\n11. Beta"}, "tiptap": {"text": "9. A\n10. ha\n11. Beta", "caret": 9, "length": 0, "marks": []}},
+  "L05-nested": {"haru": {"caret": 22, "length": 0, "marks": [], "text": "• Parent\n  9. A\n  10. ha\n  11. Beta\n• End"}, "tiptap": {"text": "• Parent\n  9. A\n  10. ha\n  11. Beta\n• End", "caret": 22, "length": 0, "marks": []}},
   "H06": {"haru": {"caret": 4, "length": 0, "marks": ["heading:0+7"], "text": "abc def"}, "tiptap": {"text": "abc def", "caret": 4, "length": 0, "marks": ["heading:0+7"]}},
   "H07": {"haru": {"caret": 4, "length": 0, "marks": ["heading:0+3", "heading:4+3"], "text": "abc\ndef"}, "tiptap": {"text": "abc\ndef", "caret": 4, "length": 0, "marks": ["heading:0+3", "heading:4+3"]}},
   "P01": {"haru": {"caret": 5, "length": 0, "marks": ["fence:0+8"], "text": "abcxxdef"}, "tiptap": {"text": "abcxxdef", "caret": 5, "length": 0, "marks": ["fence:0+8"]}},
