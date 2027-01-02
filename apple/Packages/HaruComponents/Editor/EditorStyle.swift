@@ -1674,7 +1674,10 @@ extension Formatting {
         // Only an explicit closing fence leaves a code block. Empty code lines
         // remain code; Cmd + Return is the dedicated exit gesture.
         if ["```", "~~~"].contains(current) {
-          replaceRich(line, NSAttributedString(string: "\n"))
+          // Replace the whole closing-fence line including its terminator so
+          // the code block retains its content newline and exits with a single
+          // body paragraph break instead of adding an extra blank line.
+          replaceRich(lineRange, NSAttributedString(string: "\n"))
           return true
         }
       }
