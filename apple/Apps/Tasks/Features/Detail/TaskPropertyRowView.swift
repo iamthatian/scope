@@ -640,24 +640,16 @@ final class TaskPropertyRowView: UIView {
 
 #if os(macOS)
 final class TaskMetadataFooterView: NSView {
+  private let dateLabel = NSTextField(labelWithString: "")
+
   init(created: Date?, accessories: [TaskInspectorIconButton]) {
     super.init(frame: .zero)
     translatesAutoresizingMaskIntoConstraints = false
-    let dateLabel = NSTextField(labelWithString: "")
     dateLabel.font = HaruTypography.supporting
     dateLabel.textColor = HaruColors.textSecondary
     dateLabel.lineBreakMode = .byTruncatingTail
     dateLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    if let created {
-      let short = Calendar.current.isDate(created, equalTo: .now, toGranularity: .year)
-      let day = short
-        ? created.formatted(.dateTime.month().day())
-        : created.formatted(date: .abbreviated, time: .omitted)
-      dateLabel.stringValue = String(localized: "Created \(day)")
-      dateLabel.setAccessibilityHelp(created.formatted(date: .long, time: .shortened))
-    } else {
-      dateLabel.isHidden = true
-    }
+    updateCreated(created)
     let spacer = NSView()
     spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
     var views: [NSView] = [dateLabel, spacer]
@@ -678,6 +670,17 @@ final class TaskMetadataFooterView: NSView {
     ])
   }
 
+  func updateCreated(_ created: Date?) {
+    dateLabel.isHidden = created == nil
+    guard let created else { return }
+    let short = Calendar.current.isDate(created, equalTo: .now, toGranularity: .year)
+    let day = short
+      ? created.formatted(.dateTime.month().day())
+      : created.formatted(date: .abbreviated, time: .omitted)
+    dateLabel.stringValue = String(localized: "Created \(day)")
+    dateLabel.setAccessibilityHelp(created.formatted(date: .long, time: .shortened))
+  }
+
   required init?(coder: NSCoder) { nil }
 
   override var intrinsicContentSize: NSSize {
@@ -686,26 +689,18 @@ final class TaskMetadataFooterView: NSView {
 }
 #else
 final class TaskMetadataFooterView: UIView {
+  private let dateLabel = UILabel()
+
   init(created: Date?, accessories: [TaskInspectorIconButton]) {
     super.init(frame: .zero)
     translatesAutoresizingMaskIntoConstraints = false
-    let dateLabel = UILabel()
     dateLabel.font = HaruTypography.supporting
     dateLabel.adjustsFontForContentSizeCategory = true
     dateLabel.textColor = HaruColors.textSecondary
     dateLabel.lineBreakMode = .byTruncatingTail
     dateLabel.numberOfLines = 1
     dateLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    if let created {
-      let short = Calendar.current.isDate(created, equalTo: .now, toGranularity: .year)
-      let day = short
-        ? created.formatted(.dateTime.month().day())
-        : created.formatted(date: .abbreviated, time: .omitted)
-      dateLabel.text = String(localized: "Created \(day)")
-      dateLabel.accessibilityHint = created.formatted(date: .long, time: .shortened)
-    } else {
-      dateLabel.isHidden = true
-    }
+    updateCreated(created)
     let spacer = UIView()
     spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
     var views: [UIView] = [dateLabel, spacer]
@@ -724,6 +719,17 @@ final class TaskMetadataFooterView: UIView {
       stack.topAnchor.constraint(equalTo: topAnchor),
       stack.bottomAnchor.constraint(equalTo: bottomAnchor),
     ])
+  }
+
+  func updateCreated(_ created: Date?) {
+    dateLabel.isHidden = created == nil
+    guard let created else { return }
+    let short = Calendar.current.isDate(created, equalTo: .now, toGranularity: .year)
+    let day = short
+      ? created.formatted(.dateTime.month().day())
+      : created.formatted(date: .abbreviated, time: .omitted)
+    dateLabel.text = String(localized: "Created \(day)")
+    dateLabel.accessibilityHint = created.formatted(date: .long, time: .shortened)
   }
 
   required init?(coder: NSCoder) { nil }

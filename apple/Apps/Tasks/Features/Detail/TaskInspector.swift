@@ -36,7 +36,12 @@ final class TaskPropertiesInspector: TaskFormController, RetainedSurface {
     let stateSymbol: String
   }
   private var renderedKey: ReuseKey?
+  private weak var metadataFooter: TaskMetadataFooterView?
   private var pendingRefresh = false
+  private enum ReuseKeyInput {
+    case pending
+    case computed(ReuseKey?)
+  }
   private var active = true
   private var refreshWhenActive = false
   private var exportTask: Task<Void, Never>?
@@ -175,17 +180,23 @@ final class TaskPropertiesInspector: TaskFormController, RetainedSurface {
     #else
       let blocked = false
     #endif
-    if active, !blocked, let key = reuseKey(for: row), key == renderedKey,
+    let key = reuseKey(for: row)
+    if active, !blocked, let key, key == renderedKey,
       previousCatalogRevision == w.catalogRevision, previousLibraryRevision == w.libraryRevision
     {
       previous = row
+      metadataFooter?.updateCreated(row.created)
       return
     }
     previous = nil
     previousLibraryRevision = nil
     previousCatalogRevision = nil
     renderedKey = nil
-    if active { refresh() } else { refreshWhenActive = true }
+    if active, !blocked {
+      refresh(keyInput: .computed(key))
+    } else {
+      refreshWhenActive = true
+    }
   }
 
   func dismissPresentations() {
@@ -201,7 +212,7 @@ final class TaskPropertiesInspector: TaskFormController, RetainedSurface {
     #endif
   }
 
-  private func refresh() {
+  private func refresh(keyInput: ReuseKeyInput = .pending) {
     guard active else {
       refreshWhenActive = true
       return
@@ -218,7 +229,11 @@ final class TaskPropertiesInspector: TaskFormController, RetainedSurface {
     previous = row
     previousLibraryRevision = libraryRevision
     previousCatalogRevision = w.catalogRevision
-    renderedKey = reuseKey(for: row)
+    switch keyInput {
+    case .pending: renderedKey = reuseKey(for: row)
+    case .computed(let key): renderedKey = key
+    }
+    metadataFooter = nil
     form.clear()
     build(row: row)
   }
@@ -238,7 +253,7 @@ final class TaskPropertiesInspector: TaskFormController, RetainedSurface {
       row.milestone != true, row.githubURL?.isEmpty != false,
       row.isSubscribed, !w.hasWorkflow(for: row), !w.isReadOnly(row.id),
       w.inspectorConnections(for: row).isEmpty,
-      w.blockedTooltipDetail(for: row)?.isEmpty != false,
+      w.availability(for: row) == nil,
       w.displayedParentID(of: row) == nil,
       w.project(row)?.milestones.isEmpty != false
     else { return nil }
@@ -1087,7 +1102,9 @@ final class TaskPropertiesInspector: TaskFormController, RetainedSurface {
     if let last = form.arrangedSubviews.last {
       form.setCustomSpacing(HaruMetrics.TaskDetail.metadataSpacing, after: last)
     }
-    form.append(TaskMetadataFooterView(created: row.created, accessories: accessories))
+    let footer = TaskMetadataFooterView(created: row.created, accessories: accessories)
+    metadataFooter = footer
+    form.append(footer)
   }
 
   // MARK: - Editors and actions

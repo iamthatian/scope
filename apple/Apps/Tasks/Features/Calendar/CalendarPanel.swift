@@ -249,6 +249,7 @@ struct CalendarDayIndex {
   func deactivate() {
     guard active else { return }
     active = false
+    if renderQueued { renderWhenActive = true }
     renderGeneration &+= 1
     renderQueued = false
   }

@@ -2157,7 +2157,8 @@ enum Scope: String, CaseIterable {
       return !other.trashed && other.id != row.id &&
         (targets.contains(other.id) || other.duplicateOf == key ||
           other.links.contains { $0.target == row.ref } ||
-          outbound.contains(other.id) || other.body.range(of: reference, options: .literal) != nil)
+          outbound.contains(other.id) ||
+          (!other.body.isEmpty && other.body.range(of: reference, options: .literal) != nil))
     }
     connectionLookup = (libraryRevision, row.id, row.body, targets, offsets)
     return offsets.map { rows[$0] }

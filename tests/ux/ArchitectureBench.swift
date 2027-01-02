@@ -374,7 +374,7 @@ private final class DisclosureDraggingInfo: NSObject, NSDraggingInfo {
     let traceTiming = ProcessInfo.processInfo.environment["HARU_ARCH_TRACE"] != nil
     WorkspaceTransitionMetrics.reset()
     var switchTimesMs: [Double] = []
-    for step in 0..<20 {
+    for step in 0..<40 {
       let target: Scope = step % 2 == 0 ? .today : .inbox
       let t0 = CACurrentMediaTime()
       model.browse(target)
@@ -443,7 +443,7 @@ private final class DisclosureDraggingInfo: NSObject, NSDraggingInfo {
     let initialInspectorID = ObjectIdentifier(initialEditor.inspector)
 
     var selectionTimesMs: [Double] = []
-    for i in 0..<20 {
+    for i in 0..<40 {
       let target = visible[(i + 1) % visible.count].id
       let t0 = CACurrentMediaTime()
       model.highlighted = target
