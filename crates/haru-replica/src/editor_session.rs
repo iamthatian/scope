@@ -15,8 +15,10 @@
 //!   undo stack across incoming CRDT operations so local undo removes only the
 //!   local peer's contribution.
 
-use crate::editor_tree::{EditorTreeReplica, FIELD_ORIGIN};
-use haru_model::editor_v3::{DocumentV3, Selection};
+use crate::editor_tree::{
+    char_to_utf16_offset, utf16_to_char_offset, EditorTreeReplica, FIELD_ORIGIN,
+};
+use haru_model::editor_v3::{Affinity, DocumentV3, Selection};
 use haru_model::Result;
 use loro::{
     CommitOptions, LoroMap, LoroText, LoroTree, LoroValue, TreeID, TreeParentId, UndoManager,
@@ -361,6 +363,12 @@ impl EditLocation {
     }
 }
 
+struct PendingReplay {
+    token: String,
+    tx_id: String,
+    undo: bool,
+}
+
 /// Authoritative editing session over one Loro document.
 pub struct EditorSession {
     document_id: String,
@@ -374,6 +382,7 @@ pub struct EditorSession {
     /// native payload bytes in their local cache.
     history_ids: Vec<String>,
     redo_history_ids: Vec<String>,
+    pending_replay: Option<PendingReplay>,
     replica: EditorTreeReplica,
     undo: UndoManager,
     policy: EditorHistoryPolicy,
@@ -424,6 +433,7 @@ impl EditorSession {
             typing_group: None,
             history_ids: Vec::new(),
             redo_history_ids: Vec::new(),
+            pending_replay: None,
             replica,
             undo,
             policy,
@@ -555,26 +565,74 @@ impl EditorSession {
         Ok(())
     }
 
-    pub fn history_undo(&mut self, expected_tx_id: &str) -> Result<String> {
-        if self.history_ids.last().map(String::as_str) != Some(expected_tx_id) {
+    pub fn replay_pending(&self) -> bool {
+        self.pending_replay.is_some()
+    }
+
+    fn validate_replay(&self, tx_id: &str, undo: bool) -> Result<()> {
+        let top = if undo {
+            self.history_ids.last()
+        } else {
+            self.redo_history_ids.first()
+        };
+        if top.map(String::as_str) != Some(tx_id) {
             return Err(haru_model::Error::Invalid(
-                "stale history undo request".into(),
+                "stale history replay request".into(),
             ));
         }
-        let id = self.history_ids.pop().expect("validated history top");
-        self.redo_history_ids.insert(0, id.clone());
-        Ok(id)
+        Ok(())
+    }
+
+    /// Reserve the current top while the platform applies its attributed
+    /// inverse. No session lock is held across the native callback.
+    pub fn prepare_replay(&mut self, token: &str, tx_id: &str, undo: bool) -> Result<()> {
+        if token.is_empty() || self.replay_pending() || self.revision == u64::MAX {
+            return Err("Cannot reserve history replay".into());
+        }
+        self.validate_replay(tx_id, undo)?;
+        self.pending_replay = Some(PendingReplay {
+            token: token.to_owned(),
+            tx_id: tx_id.to_owned(),
+            undo,
+        });
+        Ok(())
+    }
+
+    pub fn finish_replay(&mut self, token: &str, applied: bool) -> Result<Option<String>> {
+        let pending = self
+            .pending_replay
+            .as_ref()
+            .filter(|p| p.token == token)
+            .ok_or("Invalid replay token")?;
+        let moved = if applied {
+            let tx_id = pending.tx_id.clone();
+            Some(self.move_history(&tx_id, pending.undo)?)
+        } else {
+            None
+        };
+        self.pending_replay = None;
+        Ok(moved)
+    }
+
+    fn move_history(&mut self, tx_id: &str, undo: bool) -> Result<String> {
+        self.validate_replay(tx_id, undo)?;
+        if undo {
+            let id = self.history_ids.pop().expect("validated history top");
+            self.redo_history_ids.insert(0, id.clone());
+            Ok(id)
+        } else {
+            let id = self.redo_history_ids.remove(0);
+            self.history_ids.push(id.clone());
+            Ok(id)
+        }
+    }
+
+    pub fn history_undo(&mut self, expected_tx_id: &str) -> Result<String> {
+        self.move_history(expected_tx_id, true)
     }
 
     pub fn history_redo(&mut self, expected_tx_id: &str) -> Result<String> {
-        if self.redo_history_ids.first().map(String::as_str) != Some(expected_tx_id) {
-            return Err(haru_model::Error::Invalid(
-                "stale history redo request".into(),
-            ));
-        }
-        let id = self.redo_history_ids.remove(0);
-        self.history_ids.push(id.clone());
-        Ok(id)
+        self.move_history(expected_tx_id, false)
     }
 
     pub fn history_drop(&mut self, ids: &[String]) {
@@ -993,6 +1051,45 @@ impl EditorSession {
     pub fn import_remote(&mut self, update: &[u8]) -> Result<EditorUpdate> {
         let frontier = self.replica.doc.oplog_vv();
         let before = flattened_texts(&self.replica.project_v3()?);
+        let mut legacy = Vec::new();
+        let mut points = Vec::new();
+        let mut nodes = HashMap::new();
+        for item in self
+            .undo_bookmarks
+            .iter_mut()
+            .chain(&mut self.redo_bookmarks)
+        {
+            for bookmark in [&mut item.selection_before, &mut item.selection_after] {
+                match bookmark {
+                    Bookmark::Legacy(selection) => legacy.push(selection),
+                    Bookmark::Semantic(Selection::Text { anchor, head }) => {
+                        if nodes.is_empty() {
+                            self.replica
+                                .collect_existing_nodes(TreeParentId::Root, &mut nodes);
+                        }
+                        for point in [anchor, head] {
+                            let id = point.node_id.as_str();
+                            let Some(old) = before.get(id) else { continue };
+                            // Upstream follows the preceding scalar, downstream the next.
+                            // The upstream start of a node always stays at zero.
+                            let upstream = point.affinity == Affinity::Upstream;
+                            if upstream && point.offset == 0 {
+                                continue;
+                            }
+                            let cursor = nodes.get(id).and_then(|tid| {
+                                let index = utf16_to_char_offset(old, point.offset)?;
+                                self.replica.text_of(*tid).get_cursor(
+                                    index - usize::from(upstream),
+                                    loro::cursor::Side::Right,
+                                )
+                            });
+                            points.push((point, old, cursor));
+                        }
+                    }
+                    Bookmark::Semantic(_) => {}
+                }
+            }
+        }
         self.replica
             .doc
             .import(update)
@@ -1001,28 +1098,20 @@ impl EditorSession {
         if self.replica.doc.oplog_vv() != frontier {
             self.revision = self.revision.saturating_add(1);
         }
-        for item in self
-            .undo_bookmarks
-            .iter_mut()
-            .chain(&mut self.redo_bookmarks)
-        {
-            for bookmark in [&mut item.selection_before, &mut item.selection_after] {
-                match bookmark {
-                    Bookmark::Legacy(selection) => {
-                        *selection = map_bookmark(selection, &before, &after)
-                    }
-                    Bookmark::Semantic(Selection::Text { anchor, head }) => {
-                        for point in [anchor, head] {
-                            if let (Some(old), Some(new)) = (
-                                before.get(point.node_id.as_str()),
-                                after.get(point.node_id.as_str()),
-                            ) {
-                                map_semantic_point(point, old, new);
-                            }
-                        }
-                    }
-                    Bookmark::Semantic(_) => {}
-                }
+        for selection in legacy {
+            *selection = map_bookmark(selection, &before, &after);
+        }
+        for (point, old, cursor) in points {
+            let Some(new) = after.get(point.node_id.as_str()) else {
+                continue;
+            };
+            if let Some(pos) = cursor.and_then(|c| self.replica.doc.get_cursor_pos(&c).ok()) {
+                // A deleted scalar resolves to the gap itself, not a live predecessor.
+                let advance = point.affinity == Affinity::Upstream && pos.update.is_none();
+                point.offset = char_to_utf16_offset(new, pos.current.pos + usize::from(advance));
+            } else {
+                // A historical endpoint may be outside the current local text.
+                map_semantic_point(point, old, new);
             }
         }
         // Loro may split an open group on conflicting remote changes.
@@ -1628,6 +1717,58 @@ mod tests {
         assert_eq!(text_of(&undone.document, "p1"), "Hello");
         assert_eq!(session.redo().unwrap().semantic_selection, Some(boundary));
         assert_eq!(session.revision(), 4);
+    }
+
+    #[test]
+    fn semantic_history_maps_disjoint_remote_edits_and_deleted_anchors() {
+        use haru_model::editor_v3::{NodeId, Step, TextPoint, Transaction, TransactionOrigin};
+        let doc = DocumentV3::new(vec![
+            Node::paragraph("p1", "Hello"),
+            Node::paragraph("p2", "a🌱bcd"),
+        ]);
+        let mut session = EditorSession::with_document("doc", 1, &doc).unwrap();
+        let mut peer = session.fork(2);
+        let range = |left, right| Selection::Text {
+            anchor: TextPoint {
+                node_id: NodeId::new("p2"),
+                offset: left,
+                affinity: Affinity::Upstream,
+            },
+            head: TextPoint {
+                node_id: NodeId::new("p2"),
+                offset: right,
+                affinity: Affinity::Downstream,
+            },
+        };
+        session
+            .apply_engine_transaction(Transaction {
+                base_revision: 0,
+                origin: TransactionOrigin::Command,
+                selection_before: range(3, 3),
+                selection_after: Some(range(3, 3)),
+                history_group: None,
+                steps: vec![Step::ReplaceText {
+                    node_id: NodeId::new("p1"),
+                    start: 5,
+                    removed_len: 0,
+                    text: "!".into(),
+                }],
+            })
+            .unwrap();
+        peer.apply(typing("p2", 5, "!", 5, 6)).unwrap();
+        peer.apply(typing("p2", 2, "🚲", 2, 3)).unwrap();
+        peer.apply(typing("p2", 0, "🍁", 0, 1)).unwrap();
+        session.sync_with(&mut peer).unwrap();
+        let undone = session.undo().unwrap();
+        assert_eq!(text_of(&undone.document, "p2"), "🍁a🌱🚲bcd!");
+        assert_eq!(undone.semantic_selection, Some(range(5, 7)));
+
+        // Both tracked scalars disappear while the selection is on the redo stack.
+        peer.apply(delete_backward("p2", 2, 3, 5, 2)).unwrap();
+        session.sync_with(&mut peer).unwrap();
+        let redone = session.redo().unwrap();
+        assert_eq!(text_of(&redone.document, "p2"), "🍁acd!");
+        assert_eq!(redone.semantic_selection, Some(range(3, 3)));
     }
 
     #[test]

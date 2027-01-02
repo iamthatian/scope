@@ -121,15 +121,30 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
     runs = byKind.keys.sorted().flatMap { byKind[$0]! }
   }
 
-  /// Moving a contiguous range across a gap swaps two adjacent groups of
-  /// native paragraphs. Counts survive changes in separator placement at EOF.
+  /// Identity changes accompany the native text splice through undo and redo.
+  /// Store only the changed IDs, even when a list renumbers many siblings.
   enum IdentityChange {
     case move(left: Int, right: Int)
+    case replace(removed: [String], inserted: [String])
+
+    static func replacing(_ before: SemanticBlocks, with after: SemanticBlocks) -> Self? {
+      let old = before.blocks.map(\.id), new = after.blocks.map(\.id)
+      guard old != new else { return nil }
+      var start = 0
+      // Retain a shared neighbor for insertions and deletions so both
+      // directions can locate the operation after unrelated remote edits.
+      while start + 1 < min(old.count, new.count), old[start] == new[start] { start += 1 }
+      var end = 0
+      while min(old.count, new.count) - end > start + 1,
+        old[old.count - 1 - end] == new[new.count - 1 - end] { end += 1 }
+      return .replace(removed: Array(old[start..<(old.count - end)]), inserted: Array(new[start..<(new.count - end)]))
+    }
     case split(original: String, inserted: String)
     case join(original: String, removed: String)
 
     var inverse: Self {
       switch self {
+      case .replace(let removed, let inserted): return .replace(removed: inserted, inserted: removed)
       case .move(let left, let right): return .move(left: right, right: left)
       case .split(let original, let inserted): return .join(original: original, removed: inserted)
       case .join(let original, let removed): return .split(original: original, inserted: removed)
@@ -140,6 +155,15 @@ struct SemanticBlocks: Codable, Equatable, Sendable {
   mutating func applyIdentity(_ change: IdentityChange, at offset: Int, from previous: Self) {
     let first = Self.index(at: offset, in: previous.starts)
     switch change {
+    case .replace(let removed, let inserted):
+      guard let anchor = removed.first,
+        let start = previous.blocks.firstIndex(where: { $0.id == anchor }),
+        previous.blocks.count - removed.count + inserted.count == blocks.count,
+        previous.blocks.dropFirst(start).prefix(removed.count).map(\.id) == removed else { return }
+      var ids = previous.blocks.map(\.id)
+      ids.replaceSubrange(start..<(start + removed.count), with: inserted)
+      guard Set(ids).count == ids.count else { return }
+      for i in blocks.indices { blocks[i].id = ids[i] }
     case .split(let original, let inserted):
       guard previous.blocks[first].id == original, blocks.count == previous.blocks.count + 1,
         !previous.blocks.contains(where: { $0.id == inserted }) else { return }

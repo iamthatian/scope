@@ -106,7 +106,7 @@ pub(crate) fn configure_styles(doc: &LoroDoc) {
     doc.config_text_style(styles);
 }
 
-fn utf16_to_char_offset(text: &str, target: usize) -> Option<usize> {
+pub(crate) fn utf16_to_char_offset(text: &str, target: usize) -> Option<usize> {
     let mut units = 0;
     for (index, ch) in text.chars().enumerate() {
         if units == target {
@@ -120,7 +120,7 @@ fn utf16_to_char_offset(text: &str, target: usize) -> Option<usize> {
     (units == target).then_some(text.chars().count())
 }
 
-fn char_to_utf16_offset(text: &str, target: usize) -> usize {
+pub(crate) fn char_to_utf16_offset(text: &str, target: usize) -> usize {
     text.chars().take(target).map(char::len_utf16).sum()
 }
 
@@ -564,7 +564,11 @@ impl EditorTreeReplica {
         Ok(())
     }
 
-    fn collect_existing_nodes(&self, parent: TreeParentId, out: &mut HashMap<String, TreeID>) {
+    pub(crate) fn collect_existing_nodes(
+        &self,
+        parent: TreeParentId,
+        out: &mut HashMap<String, TreeID>,
+    ) {
         if let Some(children) = self.tree.children(parent) {
             for tid in children {
                 let meta = self.meta_of(tid);

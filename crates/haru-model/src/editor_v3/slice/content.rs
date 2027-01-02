@@ -220,7 +220,11 @@ pub(super) fn trim(node: &mut Node, path: &[usize], offset: usize, prefix: bool)
             kids.drain(..i);
         }
     } else {
-        node.native = None;
+        // Keeping the suffix also keeps its line break. Code layout spans
+        // multiple lines and cannot be carried across a partial extraction.
+        if prefix || node.text_content().is_none() {
+            node.native = None;
+        }
         let part = |content: &TextContent| {
             if prefix {
                 slice_text_content(content, 0, offset)

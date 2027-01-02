@@ -591,18 +591,25 @@ final class NativeEditorReplica {
   var undoStack: [HistoryEvent] { order.0.compactMap { payloads[$0] } }
   var redoStack: [HistoryEvent] { order.1.compactMap { payloads[$0] } }
 
-  @discardableResult private func commit(_ op: String, _ fields: [String: Any]) -> Bool {
+  @discardableResult private func commit(_ op: String, _ fields: [String: Any],
+    on owner: Ledger? = nil) -> Bool {
+    let ledger = owner ?? self.ledger
     do {
       let replica = ledger.replica
       try replica.openIfNeeded(documentID: documentID, document: projection?.session.documentJSON)
       let result = try replica.request(op, fields)
+      if op == "historyPrepare" {
+        guard ledger.order == result else { throw CocoaError(.coderReadCorrupt) }
+        ledger.failure = nil
+        return true
+      }
       let live = Set(result.0 + result.1)
       guard live.count == result.0.count + result.1.count,
-        live.allSatisfy({ payloads[$0] != nil }) else { throw CocoaError(.coderReadCorrupt) }
-      order = result
-      for id in Array(payloads.keys) where !live.contains(id) { payloads[id] = nil }
+        live.allSatisfy({ ledger.payloads[$0] != nil }) else { throw CocoaError(.coderReadCorrupt) }
+      ledger.order = result
+      for id in Array(ledger.payloads.keys) where !live.contains(id) { ledger.payloads[id] = nil }
       ledger.failure = nil
-      ledger.bytes = payloads.values.reduce(0) { $0 + $1.estimatedBytes }
+      ledger.bytes = ledger.payloads.values.reduce(0) { $0 + $1.estimatedBytes }
       return true
     } catch {
       // Preserve the last acknowledged projection for recovery. Never replay
@@ -737,8 +744,16 @@ final class NativeEditorReplica {
     let owner = ledger
     owner.replaying = true
     defer { owner.replaying = false }
-    let fields = ["txId": id.uuidString]
-    guard commit(undo ? "historyUndo" : "historyRedo", fields) else { return nil }
+    // Reserve without moving the ID. A responder can refuse before applying
+    // the inverse, and a synchronous publication can rebind this view.
+    let token = UUID().uuidString
+    guard commit("historyPrepare", ["token": token, "txId": id.uuidString, "undo": undo],
+      on: owner) else {
+      // A malformed response may have arrived after Rust reserved the ID.
+      // Only this attempt's token can release it. Keep the original error.
+      _ = try? owner.replica.request("historyFinish", ["token": token, "applied": false])
+      return nil
+    }
     let endpoint = event.originatingView.flatMap { owner.endpoints.object(forKey: $0 as NSUUID) }
     let routed: Bool?
     if let endpoint, endpoint !== self, endpoint.ledger === owner {
@@ -746,12 +761,11 @@ final class NativeEditorReplica {
     } else {
       routed = nil
     }
-    guard routed ?? apply(event) else {
-      commit(undo ? "historyRedo" : "historyUndo", fields)
-      return nil
-    }
+    let applied = routed ?? apply(event)
+    guard commit("historyFinish", ["token": token, "applied": applied], on: owner),
+      applied else { return nil }
     event.isClosed = true
-    payloads[id] = event
+    owner.payloads[id] = event
     return event
   }
 

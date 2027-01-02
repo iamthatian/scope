@@ -140,6 +140,18 @@ fn append(to: &mut TextContent, from: &TextContent) {
     }));
 }
 
+// A marked line break belongs to the unselected suffix. Its native line ID
+// must follow the paragraph that receives the suffix, including on a split.
+fn suffix_layout(suffix: &mut Node, id: &NodeId) -> Option<NativeLayout> {
+    let mut layout = suffix.native.take()?;
+    for line in &mut layout.lines {
+        if line.id == suffix.id.0 {
+            line.id = id.0.clone();
+        }
+    }
+    Some(layout)
+}
+
 /// Join only the open edges. A closed block never absorbs destination text.
 fn splice_prose(
     mut left: Node,
@@ -150,7 +162,9 @@ fn splice_prose(
     let mut nodes = std::mem::take(&mut fragment.nodes);
     let same = left.id == right.id;
     if same {
-        right.id = engine.allocate_id("suffix");
+        let id = engine.allocate_id("suffix");
+        right.native = suffix_layout(&mut right, &id);
+        right.id = id;
     }
     if fragment.open_start == 1 && nodes[0].text_content().is_some() {
         append(
@@ -162,6 +176,7 @@ fn splice_prose(
         nodes.insert(0, left);
     } else if same
         && right.text_content().unwrap().text.is_empty()
+        && right.native.is_none()
         && nodes.last().unwrap().children().is_some()
     {
         // A list/container already supplies an editable trailing position.
@@ -171,6 +186,7 @@ fn splice_prose(
     let last = nodes.last_mut().unwrap();
     let after = if fragment.open_end == 1 && last.text_content().is_some() {
         let after = end_of(last);
+        last.native = suffix_layout(&mut right, &last.id);
         append(
             last.text_content_mut().unwrap(),
             right.text_content().unwrap(),
@@ -346,7 +362,7 @@ fn fit_items(
     let left_kids = left.children_mut().unwrap();
     let right_kids = right.children_mut().unwrap();
     let mut first = left_kids.pop().unwrap();
-    let last = right_kids.remove(0);
+    let mut last = right_kids.remove(0);
     if first.text_content().is_none() || last.text_content().is_none() {
         return Err("Unsupported list edge".into());
     }
@@ -369,6 +385,7 @@ fn fit_items(
     let back = inserted.last_mut().unwrap().children_mut().unwrap();
     let edge = back.last_mut().unwrap();
     let after = end_of(edge);
+    edge.native = suffix_layout(&mut last, &edge.id);
     append(
         edge.text_content_mut()
             .ok_or("Unsupported nested list edge")?,

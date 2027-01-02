@@ -435,3 +435,32 @@ fn large_utf16_edges_keep_inline_occurrences_and_redo_identity() {
         assert_eq!(engine.doc, pasted);
     }
 }
+
+#[test]
+fn prose_paste_keeps_unselected_native_line_break() {
+    use crate::editor_v3::v2::{migrate_from_v2, project_to_v2_derived};
+    let blocks = serde_json::json!([{
+        "id": "p", "kind": "paragraph", "text": "ab\n", "objects": [],
+        "marks": [{"kind": "bold", "value": "1", "start": 2, "length": 1}]
+    }]);
+    let original = migrate_from_v2(&blocks).unwrap();
+    let mut e = EditorEngine::new(original.clone()).unwrap();
+    e.selection = Selection::caret("p", 1);
+    snippet("X").paste_into(&mut e).unwrap();
+    let (projected, body) = project_to_v2_derived(&e.doc).unwrap().unwrap();
+    assert_eq!(body, "aXb\n");
+    assert_eq!(projected[0]["marks"][0]["start"], 3);
+    e.undo().unwrap();
+    assert_eq!(e.doc, original);
+
+    let two = DocumentSlice::new(
+        vec![Node::paragraph("x", "X"), Node::paragraph("y", "Y")],
+        1,
+        1,
+    );
+    two.paste_into(&mut e).unwrap();
+    let (projected, body) = project_to_v2_derived(&e.doc).unwrap().unwrap();
+    assert_eq!(body, "aX\nYb\n");
+    assert_eq!(projected[1]["marks"][0]["start"], 2);
+    assert_eq!(migrate_from_v2(&projected).unwrap(), e.doc);
+}

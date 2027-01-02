@@ -598,7 +598,7 @@ extension EditorReplacement {
 
 extension EditorProjection {
   // Keep promised large copies lazy. Objects still require the resource-aware importer.
-  private func transferDraft(_ storage: NSTextStorage, _ range: NSRange) throws -> EditorSession {
+  private func transferDraft(_ storage: NSTextStorage, _ range: NSRange) throws -> (EditorSession, SemanticBlocks) {
     guard supportsEditing, storage.length < 32_768,
       session.projectedRevision == nil || session.projectedRevision == session.revision
     else { throw CocoaError(.coderInvalidValue) }
@@ -610,7 +610,7 @@ extension EditorProjection {
     try draft.install(SemanticDocumentV3.converting(current).dictionary(), revision: session.revision)
     guard draft.projection.totalUTF16Length == body.utf16.count else { throw CocoaError(.coderInvalidValue) }
     try draft.adoptSelection(anchor: range.location, head: NSMaxRange(range))
-    return draft
+    return (draft, current)
   }
 
   private func transferMarkers(_ current: SemanticBlocks, _ storage: NSAttributedString) throws -> [String: Int] {
@@ -628,11 +628,12 @@ extension EditorProjection {
   }
 
   func copySlice(in storage: NSTextStorage, range: NSRange) -> Data? {
-    guard range.length > 0, let draft = try? transferDraft(storage, range),
+    guard range.length > 0, let (draft, _) = try? transferDraft(storage, range),
       let doc = draft.documentJSON, let selection = draft.selection,
       let result = try? draft.callRust(op: "extractSlice", payload: ["doc": doc, "selection": selection]),
       let slice = result["slice"] as? [String: Any], (slice["attachments"] as? [String])?.isEmpty == true,
-      let data = try? JSONSerialization.data(withJSONObject: ["version": 3, "slice": slice]),
+      let plain = result["plainText"] as? String,
+      let data = try? JSONSerialization.data(withJSONObject: ["version": 3, "slice": slice, "plainText": plain]),
       data.count <= 1_048_576 else { return nil }
     return data
   }
@@ -640,7 +641,7 @@ extension EditorProjection {
   func pasteSlice(_ data: Data, in storage: NSTextStorage, range: NSRange) -> EditorReplacement? {
     guard data.count <= 1_048_576, let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
       envelope["version"] as? Int == 3, let slice = envelope["slice"] as? [String: Any],
-      let draft = try? transferDraft(storage, range), let doc = draft.documentJSON,
+      let (draft, before) = try? transferDraft(storage, range), let doc = draft.documentJSON,
       let selection = draft.selection else { return nil }
     let fields: [String: Any] = ["slice": slice, "allowedResources": [String](), "editable": true,
       "singleLine": false, "requireNativeProjection": true]
@@ -682,7 +683,8 @@ extension EditorProjection {
     draft.markerLengths = committedMarkers
     draft.rebuildProjection()
     guard (try? session.publishNativeInput(draft)) != nil else { return nil }
-    blocks = actual
+    blocks = before
+    patch.identityChange = .replacing(before, with: actual)
     return patch
   }
 }
