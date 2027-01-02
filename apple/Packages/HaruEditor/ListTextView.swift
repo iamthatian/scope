@@ -222,7 +222,8 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
 
   // Let TextKit estimate offscreen paragraphs. A full document layout here
   // retains thousands of fragments that must be discarded on the next resize.
-  var usesViewportSizing: Bool { (textStorage?.length ?? 0) >= 32_768 }
+  static let viewportThreshold = 32_768
+  var usesViewportSizing: Bool { (textStorage?.length ?? 0) >= Self.viewportThreshold }
   // A viewport containing mostly tables can overestimate the document by
   // several times. For bounded mixed documents use the existing incremental
   // fragment-height cache, while still drawing only the visible range.
@@ -3354,7 +3355,7 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
     // can never reach it. Resolve this seek once, outside the layout loop.
     if pendingReveal == nil, usesViewportSizing, !estimatesDocumentHeight,
       rect.minY > document.bounds.maxY + visible.height,
-      range.location < (textStorage?.length ?? 0),
+      range.location < (textStorage.map { HaruBlockSentinel.logicalLength(of: $0) } ?? 0),
       lastOutOfBoundsSeek?.revision != layoutRevision ||
         lastOutOfBoundsSeek?.width != bounds.width || lastOutOfBoundsSeek?.location != range.location,
       let layout = textLayoutManager, let manager = layout.textContentManager,
@@ -3375,6 +3376,22 @@ final class ListTextView: NSTextView, NSTextContentStorageDelegate, AttachmentRe
     } else { return }
     let constrained = clip.constrainBoundsRect(target)
     guard abs(constrained.minY - clip.bounds.minY) >= 0.5 else { return }
+    // The outer clip moves independently of TextKit. Anchor long seeks
+    // before redraw so an estimated paragraph origin cannot move the caret.
+    if usesViewportSizing, !estimatesDocumentHeight, let storage = textStorage,
+      range.location == HaruBlockSentinel.logicalLength(of: storage),
+      abs(constrained.minY - visible.minY) > visible.height,
+      let layout = textLayoutManager, let content = layout.textContentManager,
+      let location = content.location(content.documentRange.location, offsetBy: range.location) {
+      let controller = layout.textViewportLayoutController
+      let anchor = controller.relocateViewport(to: location)
+      if caret.minY > bounds.maxY + visible.height {
+        // A cold line can lie far beyond the measured document. Center its
+        // viewport anchor within the final screen before AppKit redraws.
+        let target = bounds.maxY - textContainerInset.height - caret.height
+        controller.adjustViewport(byVerticalOffset: target - controller.viewportBounds.height / 2 - anchor)
+      }
+    }
     clip.scroll(to: constrained.origin)
     parent.reflectScrolledClipView(clip)
   }

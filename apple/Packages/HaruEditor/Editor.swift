@@ -181,8 +181,8 @@ struct WritingView: NSViewRepresentable {
     view.insertionPointColor = .textInsertionPointColor
     view.textContainer?.lineFragmentPadding = 0
     view.textContainer?.widthTracksTextView = true
-    view.isVerticallyResizable = true
-    view.autoresizingMask = [.width]
+    view.isVerticallyResizable = !fitsContent
+    view.autoresizingMask = fitsContent ? [.width, .height] : [.width]
     view.maxSize = NSSize(
       width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
     let initialSnapshot = resolvedSnapshot
@@ -270,8 +270,24 @@ struct WritingView: NSViewRepresentable {
       HaruEditorTrace.count("sizeThatFits.incremental")
       return CGSize(width: width, height: measured.height)
     }
-    let measured = Self.fullHeightMeasurement(
-      layout: layout, textLength: textLength, inset: inset)
+    let measured: HeightMeasurement
+    if view.usesViewportSizing, let storage = view.textStorage {
+      // Full layout on the editing stack makes TextKit update every later
+      // paragraph on each insertion. Keep that work on a disposable stack.
+      let system = NativeTextSystem()
+      system.container.size = container.size
+      system.container.lineFragmentPadding = container.lineFragmentPadding
+      system.content.addTextLayoutManager(system.layout)
+      system.layout.textContainer = system.container
+      let backing = NSTextStorage(attributedString: storage)
+      system.content.textStorage = backing
+      measured = withExtendedLifetime((system, backing)) {
+        Self.fullHeightMeasurement(layout: system.layout, textLength: textLength, inset: inset)
+      }
+    } else {
+      measured = Self.fullHeightMeasurement(
+        layout: layout, textLength: textLength, inset: inset)
+    }
     coordinator.storeMeasurement(
       measured, for: key, documentRevision: view.documentRevision,
       layoutRevision: view.layoutRevision, editSerial: view.layoutEditSerial)
@@ -468,7 +484,9 @@ struct WritingView: NSViewRepresentable {
       }
     }
     var raw = max(0, cached.rawHeight - removedHeight + newHeight)
-    if newEdit.location == textLength || NSMaxRange(newEdit) == textLength {
+    // After a long seek TextKit's absolute Y is an estimate. The
+    // measured fragments already include the extra insertion line.
+    if textLength < ListTextView.viewportThreshold, NSMaxRange(newEdit) == textLength {
       raw = max(raw, finalCaretBottom(layout: layout, textLength: textLength) ?? 0)
     }
     return HeightMeasurement(

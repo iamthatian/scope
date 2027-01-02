@@ -3415,6 +3415,13 @@ struct EditorBenchmark {
       if visible.isEmpty || (host.view.textLayoutManager?.usageBoundsForTextContainer.maxY ?? 0) < visible.minY {
         emptyFrames += 1
       }
+      if let operation, ["jumpToEnd", "typing", "insert", "markedHangulCommit"].contains(operation) {
+        let view = host.view
+        if let caret = view.caretSelectionRect(for: view.selectedRange()),
+          !view.visibleRect.insetBy(dx: -1, dy: -1).contains(NSPoint(x: caret.midX, y: caret.midY)) {
+          failures.append("offscreen caret after " + operation)
+        }
+      }
       let elapsed = ms(nowNanos() - start)
       if let operation { operations[operation, default: []].append(elapsed) }
       work.append(elapsed)
