@@ -41,7 +41,7 @@ import Observation
     center.publisher(for: NSWindow.willCloseNotification, object: window)
       .sink { [weak self] _ in self?.dismiss(.windowClosed) }.store(in: &observers)
     Privacy.shared.$locked.filter { $0 }.sink { [weak self] _ in self?.dismiss(.privacyLocked) }.store(in: &observers)
-    for name in [NSLocale.currentLocaleDidChangeNotification, NSUserDefaults.didChangeNotification,
+    for name in [NSLocale.currentLocaleDidChangeNotification, UserDefaults.didChangeNotification,
                  NSWindow.didChangeScreenNotification] {
       center.publisher(for: name).receive(on: RunLoop.main).sink { [weak self] _ in
         self?.update(force: name == NSLocale.currentLocaleDidChangeNotification)
